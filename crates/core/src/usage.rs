@@ -288,21 +288,38 @@ impl UsageStats {
         }
     }
 
-    /// Write atomically with mode 0600. A directory-sync error is returned in
-    /// the outcome after the rename has already made the new file visible; it
-    /// is not a failed write and must not be retried as though it had no effect.
-    pub fn save(&self, path: &Path) -> std::io::Result<UsageSaveOutcome> {
+    /// Write atomically with mode 0600. An error about syncing the parent
+    /// directory occurs after rename, when the new file is already visible;
+    /// reload it before retrying if durability is uncertain.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let _lock = UsageLock::acquire(path)?;
-        self.save_locked(path)
+        let outcome = self.save_locked(path)?;
+        outcome.directory_sync_error.map_or(Ok(()), |error| {
+            Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "usage statistics file was replaced, but directory durability is uncertain; reload before retrying: {error}"
+                ),
+            ))
+        })
     }
 
     /// Merge pending daemon counters with the current file under one lock, so
     /// concurrent `stats --clear` cannot race a load/merge/save cycle.
-    /// The returned directory-sync error means the rename succeeded but its
-    /// survival across sudden power loss is uncertain. Do not retry the merge
-    /// automatically, because the counters may already be visible on disk.
-    pub fn merge_and_save(path: &Path, delta: &UsageStats) -> std::io::Result<UsageSaveOutcome> {
-        Self::merge_and_save_measured(path, delta)
+    /// A directory-sync error is reported after rename, so the merged counters
+    /// may already be visible. Do not retry that error as a failed merge; use
+    /// [`merge_and_save_measured`](Self::merge_and_save_measured) when the
+    /// caller needs to inspect the post-rename durability outcome directly.
+    pub fn merge_and_save(path: &Path, delta: &UsageStats) -> std::io::Result<()> {
+        let outcome = Self::merge_and_save_measured(path, delta)?;
+        outcome.directory_sync_error.map_or(Ok(()), |error| {
+            Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "usage counters were merged and the file was replaced, but directory durability is uncertain; do not retry this merge: {error}"
+                ),
+            ))
+        })
     }
 
     /// Merge and save, returning the number of bytes serialized for this
@@ -461,7 +478,7 @@ mod locking_tests {
     }
 
     #[test]
-    fn merge_and_save_returns_the_outcome_for_the_visible_replacement() {
+    fn measured_merge_and_save_returns_the_outcome_for_the_visible_replacement() {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -475,7 +492,7 @@ mod locking_tests {
         let mut delta = UsageStats::default();
         delta.record(&event("example"));
 
-        let outcome = UsageStats::merge_and_save(&path, &delta).unwrap();
+        let outcome = UsageStats::merge_and_save_measured(&path, &delta).unwrap();
 
         assert!(outcome.serialized_bytes > 0);
         assert!(outcome.directory_sync_error.is_none());
