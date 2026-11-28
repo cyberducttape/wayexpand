@@ -705,6 +705,11 @@ pub struct TriggerRisk {
     pub reason: String,
 }
 
+struct TriggerAppScope {
+    unrestricted: bool,
+    filters: Vec<AppFilter>,
+}
+
 /// Triggers likely to expand by accident or to shadow each other.
 pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
     let enabled: Vec<_> = config
@@ -724,14 +729,23 @@ pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
         .collect();
     all_triggers.sort_unstable();
     all_triggers.dedup();
-    let app_scopes: Vec<Vec<AppFilter>> = enabled
+    let title_matching_disabled = config.organization.disable_title_matching;
+    let app_scopes: Vec<TriggerAppScope> = enabled
         .iter()
         .map(|expansion| {
-            expansion
+            let unrestricted = expansion.app_filter.is_empty();
+            let filters = expansion
                 .app_filter
                 .iter()
                 .filter_map(|raw| AppFilter::parse(raw))
-                .collect()
+                .filter(|filter| {
+                    !title_matching_disabled || !matches!(filter, AppFilter::TitleContains(_))
+                })
+                .collect();
+            TriggerAppScope {
+                unrestricted,
+                filters,
+            }
         })
         .collect();
     let mut risks = Vec::new();
@@ -785,12 +799,16 @@ pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
     risks
 }
 
-fn app_scopes_may_overlap(left: &[AppFilter], right: &[AppFilter]) -> bool {
-    if left.is_empty() || right.is_empty() {
+fn app_scopes_may_overlap(left: &TriggerAppScope, right: &TriggerAppScope) -> bool {
+    if left.unrestricted || right.unrestricted {
         return true;
     }
-    left.iter().any(|left| {
+    if left.filters.is_empty() || right.filters.is_empty() {
+        return false;
+    }
+    left.filters.iter().any(|left| {
         right
+            .filters
             .iter()
             .any(|right| app_filters_may_overlap(left, right))
     })
@@ -835,6 +853,19 @@ mod tests {
         assert!(trigger_risks(&overlapping)
             .iter()
             .any(|risk| risk.trigger == ":mail" && risk.reason.contains(":mail-signature")));
+    }
+
+    #[test]
+    fn trigger_prefix_risks_ignore_title_scopes_disabled_by_policy() {
+        let config = Config::parse(concat!(
+            "[organization]\ndisable_title_matching = true\n\n",
+            "[[expansion]]\ntrigger = ':mail'\nreplacement = 'short'\n",
+            "app_filter = ['title_contains:mail']\n\n",
+            "[[expansion]]\ntrigger = ':mail-signature'\nreplacement = 'long'\n",
+            "app_filter = ['title_contains:mail']\n",
+        ))
+        .unwrap();
+        assert!(trigger_risks(&config).is_empty());
     }
 
     #[test]
