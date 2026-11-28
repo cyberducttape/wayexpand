@@ -36,7 +36,10 @@ impl GuiApp {
             intent,
             attempts: 0,
         };
-        if self.pending_save.is_some() || self.conflicted_save.is_some() {
+        if self.pending_save.is_some()
+            || self.queued_save.is_some()
+            || self.conflicted_save.is_some()
+        {
             // Candidates are derived from `self.config`, which does not yet
             // hold the save in flight. Keep every queued change by folding
             // it into the queue rather than replacing it.
@@ -51,11 +54,24 @@ impl GuiApp {
     }
 
     pub(crate) fn dispatch_save(&mut self, pending: PendingSave) -> bool {
-        self.try_dispatch_save(pending).is_none()
+        if let Some(pending) = self.try_dispatch_save(pending) {
+            self.defer_save_for_retry(pending);
+        }
+        // A full worker queue is temporary backpressure, not a rejected edit.
+        // The candidate is retained and retried from the GUI event loop.
+        true
+    }
+
+    fn defer_save_for_retry(&mut self, pending: PendingSave) {
+        self.queued_save = Some(match self.queued_save.take() {
+            Some(queued) => combine_changes(queued, pending),
+            None => pending,
+        });
+        self.save_retry_at = Some(Instant::now() + BUSY_SAVE_RETRY_DELAY);
     }
 
     /// Start saving `pending`, or hand it back if the background queue is
-    /// full so the caller can keep it.
+    /// full so the change can be retained for retry.
     fn try_dispatch_save(&mut self, pending: PendingSave) -> Option<PendingSave> {
         let request_id = pending.request_id;
         let Some(sender) = self.runtime_sender.as_ref() else {
@@ -136,7 +152,7 @@ impl GuiApp {
                     ..failed
                 };
                 if let Some(retry) = self.try_dispatch_save(retry) {
-                    self.keep_failed_save(retry);
+                    self.defer_save_for_retry(retry);
                 }
             }
             Err(conflicts) => {
@@ -160,6 +176,7 @@ impl GuiApp {
         let Some(mut queued) = self.queued_save.take() else {
             return;
         };
+        self.save_retry_at = None;
         if queued.base != self.config {
             // Replay the change onto the configuration that now holds the
             // earlier save; writing the stale snapshot would revert it.
@@ -175,12 +192,13 @@ impl GuiApp {
                 }
                 Err(conflicts) => {
                     self.status = Status::error(self.strings.status_not_saved_conflict(&conflicts));
+                    self.keep_failed_save(queued);
                     return;
                 }
             }
         }
         if let Some(queued) = self.try_dispatch_save(queued) {
-            self.keep_failed_save(queued);
+            self.defer_save_for_retry(queued);
         }
     }
 
@@ -489,16 +507,24 @@ impl GuiApp {
         match merged {
             Ok(candidate) => {
                 let base = self.config.clone();
-                if let Some(merged) = self.try_dispatch_save(PendingSave {
+                let mut merged = PendingSave {
                     candidate,
                     base,
                     ..conflicted
-                }) {
-                    self.keep_failed_save(merged);
+                };
+                if let Some(queued) = self.queued_save.take() {
+                    merged = combine_changes(merged, queued);
+                }
+                if let Some(merged) = self.try_dispatch_save(merged) {
+                    self.defer_save_for_retry(merged);
                 }
             }
             Err(conflicts) => {
-                self.queued_save = None;
+                let retained = match self.queued_save.take() {
+                    Some(queued) => combine_changes(conflicted, queued),
+                    None => conflicted,
+                };
+                self.keep_failed_save(retained);
                 self.status = Status::error(self.strings.status_not_saved_conflict(&conflicts));
             }
         }

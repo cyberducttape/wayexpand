@@ -2611,6 +2611,58 @@ fn the_guide_adds_its_example_without_offering_it_as_an_undo() {
 }
 
 #[test]
+fn a_full_background_queue_keeps_the_edit_and_retries_it() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-full-save-queue-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let config = Config {
+        expansion: vec![import_expansion(":queue", "before")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    sender.try_send(runtime::Request::SupportPreview).unwrap();
+    app.runtime_sender = Some(sender);
+
+    let mut candidate = app.config.clone();
+    candidate.expansion[0].replacement = "after".into();
+    assert!(app.queue_save_config(
+        candidate,
+        SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        }
+    ));
+    assert!(app.pending_save.is_none());
+    assert!(
+        app.queued_save.is_some(),
+        "a busy queue must retain the edit"
+    );
+    assert!(app.save_retry_at.is_some());
+
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(runtime::Request::SupportPreview)
+    ));
+    app.retry_busy_save(Instant::now() + Duration::from_secs(1));
+    let request = receiver
+        .try_recv()
+        .expect("the retained edit should be retried when capacity returns");
+    let runtime::Request::SaveConfig { candidate, .. } = request else {
+        panic!("expected a save request after retry");
+    };
+    assert_eq!(candidate.expansion[0].replacement, "after");
+    assert!(app.pending_save.is_some());
+    assert!(app.queued_save.is_none());
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn first_run_does_not_queue_a_duplicate_example_while_startup_save_is_pending() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-first-run-pending-example-{}.toml",
@@ -3450,6 +3502,54 @@ fn settings_change(app: &GuiApp) -> Config {
     let mut candidate = app.config.clone();
     candidate.settings.max_buffer_chars += 7;
     candidate
+}
+
+#[test]
+fn queued_edits_survive_an_overlapping_external_conflict() {
+    let (path, mut app) = failed_save_test_app("queued-conflict-retention");
+    let base = app.config.clone();
+    let mut conflicted_candidate = base.clone();
+    conflicted_candidate.expansion[0].replacement = "my edit".into();
+    let mut later_candidate = base.clone();
+    later_candidate.expansion[1].replacement = "later edit".into();
+    app.conflicted_save = Some(PendingSave {
+        request_id: 1,
+        candidate: conflicted_candidate,
+        base: base.clone(),
+        preview_revision: app.preview_revision,
+        intent: SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        },
+        attempts: 0,
+    });
+    app.queued_save = Some(PendingSave {
+        request_id: 2,
+        candidate: later_candidate,
+        base,
+        preview_revision: app.preview_revision,
+        intent: SaveIntent::Snippet {
+            is_new: false,
+            index: 1,
+        },
+        attempts: 0,
+    });
+
+    let mut external = app.config.clone();
+    external.expansion[0].replacement = "external edit".into();
+    external.save_atomic(&path).unwrap();
+    let snapshot = runtime::load_config_snapshot(path.clone()).unwrap();
+    app.resolve_conflicted_save(snapshot);
+
+    let retained = app
+        .failed_save
+        .as_ref()
+        .expect("both local edits must remain available after conflict detection");
+    assert_eq!(retained.candidate.expansion[0].replacement, "my edit");
+    assert_eq!(retained.candidate.expansion[1].replacement, "later edit");
+    assert!(app.queued_save.is_none());
+    assert_eq!(app.config.expansion[0].replacement, "external edit");
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
