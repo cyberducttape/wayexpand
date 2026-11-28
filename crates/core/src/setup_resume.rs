@@ -17,8 +17,15 @@ static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 fn marker_path(config_path: &Path) -> PathBuf {
     config_path
         .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join(GNOME_IBUS_RESUME_MARKER)
+}
+
+fn marker_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// True only for a current, versioned GNOME Wayland transaction that has not
@@ -104,7 +111,7 @@ fn is_current_transaction(contents: &str, now: u64) -> bool {
 /// timestamp. No user choices or consent are stored.
 pub fn mark_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> {
     let path = marker_path(config_path);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = marker_parent(&path);
     // Use a unique temporary name so a process crash before rename cannot
     // strand a fixed `.tmp` file that blocks every later setup continuation.
     let (temporary, mut file) = create_resume_temporary(parent)?;
@@ -161,8 +168,8 @@ pub fn clear_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> 
             if metadata.file_type().is_file() && metadata.uid() == unsafe { libc::geteuid() } =>
         {
             fs::remove_file(path)?;
-            let parent = marker_path(config_path);
-            let parent = parent.parent().unwrap_or_else(|| Path::new("."));
+            let path = marker_path(config_path);
+            let parent = marker_parent(&path);
             fs::File::open(parent)?.sync_all()?;
             Ok(())
         }
