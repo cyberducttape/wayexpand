@@ -841,7 +841,7 @@ fn active_configuration_check(config_path: &Path) -> Check {
             component: "active_configuration",
             status: "not_configured",
             path: config_path.display().to_string(),
-            detail: "active configuration is not created yet; setup creates a private empty configuration, and the GUI offers a harmless starter snippet",
+            detail: "active configuration is not created yet; setup can create one from the bundled starter template",
         },
         _ if config_path.is_file()
             && wayexpand_core::Config::load_read_only(config_path).is_ok() =>
@@ -2373,7 +2373,7 @@ mod tests {
 
         let missing = active_configuration_check(&config);
         assert_eq!(missing.status, "not_configured");
-        assert!(missing.detail.contains("private empty configuration"));
+        assert!(missing.detail.contains("bundled starter template"));
         assert!(!config.exists(), "preflight must not create user config");
 
         std::fs::write(&config, "not = [valid").unwrap();
