@@ -746,7 +746,11 @@ impl GuiApp {
         // 800px-wide laptop windows, the guide itself is only about 500px
         // wide; use its compact header there so the first desktop action
         // remains visible above the fold.
-        let compact_first_run = ui.available_width() < 560.0;
+        let compact_first_run = ui.available_width() < 700.0 || ui.available_height() < 420.0;
+        // At the minimum supported window height, the desktop action can fall
+        // below the first visible area. Put the same primary action in the
+        // status card there, and leave the normal-height layout unchanged.
+        let turn_on_in_summary = not_turned_on && ui.available_height() < 420.0;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("first_run_guide")
@@ -871,6 +875,9 @@ impl GuiApp {
                             self.skip_onboarding();
                         }
                     });
+                    if turn_on_in_summary {
+                        self.turn_on_button(ui, palette);
+                    }
                     if let Some(notice) = picker_policy_notice {
                         ui.label(RichText::new(notice).color(palette.warning));
                     }
@@ -921,7 +928,9 @@ impl GuiApp {
                                 RichText::new(self.strings.onboarding_turn_on_help())
                                     .color(palette.muted),
                             );
-                            self.turn_on_button(ui, palette);
+                            if !turn_on_in_summary {
+                                self.turn_on_button(ui, palette);
+                            }
                             if self.status.is_error() {
                                 ui.colored_label(palette.danger, self.status.text());
                                 ui.label(
