@@ -442,6 +442,8 @@ struct GuiApp {
     library_revision: u64,
     /// The Quick Picker's global shortcut, from the last diagnostics run.
     picker_shortcut: Option<runtime::PickerShortcut>,
+    picker_start_receiver: Option<mpsc::Receiver<Result<(), String>>>,
+    picker_start_finishes_onboarding: bool,
     /// What first-run setup established, from `gui-setup.toml`.
     setup_record: Option<setup_record::SetupRecord>,
     /// Whether `setup_record` reached disk; a confirmation that could not
@@ -921,6 +923,8 @@ impl GuiApp {
             search_index,
             library_revision: 0,
             picker_shortcut: None,
+            picker_start_receiver: None,
+            picker_start_finishes_onboarding: false,
             setup_record: setup_record::load(),
             setup_record_saved: true,
             ibus_instance: None,
@@ -1144,6 +1148,7 @@ impl eframe::App for GuiApp {
         self.poll_runtime(ctx);
         self.poll_command_preview(ctx);
         self.poll_setup(ctx);
+        self.poll_picker_start(ctx);
         self.poll_sync(ctx);
         self.reap_app_detection_without_editor(ctx);
         if self.theme_refresh_pending {

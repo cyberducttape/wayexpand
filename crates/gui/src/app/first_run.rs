@@ -274,6 +274,7 @@ impl GuiApp {
     }
 
     pub(crate) fn finish_onboarding(&mut self) {
+        self.picker_start_finishes_onboarding = false;
         if !self.expansion_observed() {
             self.onboarding_visible = true;
             self.status = Status::warning(self.strings.status_first_run_not_complete());
@@ -285,6 +286,7 @@ impl GuiApp {
     /// Dismiss the guide for good at the user's explicit request. Unlike
     /// finishing it, this records no real-application verification.
     pub(crate) fn skip_onboarding(&mut self) {
+        self.picker_start_finishes_onboarding = false;
         // Skipping records that nothing was verified, without erasing an
         // earlier confirmed test.
         let verified = self
@@ -304,6 +306,7 @@ impl GuiApp {
     /// Finish first run by choosing the safe copy-and-paste workflow. This
     /// closes the guide without claiming that automatic insertion works.
     pub(crate) fn finish_onboarding_with_copy_only(&mut self) {
+        self.picker_start_finishes_onboarding = false;
         let already_verified = self
             .setup_record
             .as_ref()
@@ -323,13 +326,11 @@ impl GuiApp {
     }
 
     fn use_quick_picker_for_first_run(&mut self) {
-        self.open_copy_only_picker();
-        if !self.status.is_error() {
-            self.finish_onboarding_with_copy_only();
-        }
+        self.start_copy_only_picker(true);
     }
 
     pub(crate) fn defer_onboarding(&mut self) {
+        self.picker_start_finishes_onboarding = false;
         // Let users continue working for this session while preserving the
         // incomplete state. They can still finish with the copy-only workflow
         // without claiming a real-application verification.
@@ -338,17 +339,14 @@ impl GuiApp {
     }
 
     pub(crate) fn open_copy_only_picker(&mut self) {
-        match crate::picker::focus_existing_picker_copy_only() {
-            Ok(true) => {
-                self.status = Status::info(self.strings.status_picker_copy_only());
-                return;
-            }
-            Ok(false) => {}
-            Err(error) => {
-                self.status =
-                    Status::error(self.strings.status_picker_open_failed(error.to_string()));
-                return;
-            }
+        self.start_copy_only_picker(false);
+    }
+
+    /// Existing picker focus and new picker startup both run in the background
+    /// so slow acknowledgments never freeze the onboarding window.
+    fn start_copy_only_picker(&mut self, finish_onboarding: bool) {
+        if self.picker_start_receiver.is_some() {
+            return;
         }
         let executable = match env::current_exe() {
             Ok(executable) => executable,
@@ -360,13 +358,63 @@ impl GuiApp {
                 return;
             }
         };
-        match crate::picker::launch_copy_only_picker(&executable, &self.path) {
-            Ok(()) => {
-                self.status = Status::info(self.strings.status_picker_copy_only());
+        let config_path = self.path.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        match thread::Builder::new()
+            .name("wayexpand-picker-startup".into())
+            .spawn(move || {
+                let result = (|| {
+                    if crate::picker::focus_existing_picker_copy_only()? {
+                        return Ok(());
+                    }
+                    crate::picker::launch_copy_only_picker(&executable, &config_path)
+                })()
+                .map_err(|error: anyhow::Error| error.to_string());
+                let _ = sender.send(result);
+            }) {
+            Ok(_) => {
+                self.picker_start_receiver = Some(receiver);
+                self.picker_start_finishes_onboarding = finish_onboarding;
+                self.status = Status::info(self.strings.status_picker_opening());
             }
             Err(error) => {
                 self.status =
                     Status::error(self.strings.status_picker_open_failed(error.to_string()));
+            }
+        }
+    }
+
+    pub(crate) fn poll_picker_start(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.picker_start_receiver.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.picker_start_receiver = None;
+                let finish_onboarding =
+                    std::mem::replace(&mut self.picker_start_finishes_onboarding, false);
+                match result {
+                    Ok(()) => {
+                        self.status = Status::info(self.strings.status_picker_copy_only());
+                        if finish_onboarding {
+                            self.finish_onboarding_with_copy_only();
+                        }
+                    }
+                    Err(error) => {
+                        self.status = Status::error(self.strings.status_picker_open_failed(error));
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.picker_start_receiver = None;
+                self.picker_start_finishes_onboarding = false;
+                self.status = Status::error(
+                    self.strings
+                        .status_picker_open_failed("picker startup worker stopped"),
+                );
             }
         }
     }

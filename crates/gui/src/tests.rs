@@ -2780,12 +2780,17 @@ fn first_run_cannot_be_recorded_complete_without_desktop_verification() {
     assert!(app.onboarding_visible);
     assert!(app.status.text().contains("verify an exact insertion"));
 
+    app.picker_start_finishes_onboarding = true;
     app.defer_onboarding();
     assert!(
         !app.onboarding_completed,
         "deferring is not completing onboarding"
     );
     assert!(!app.onboarding_visible);
+    assert!(
+        !app.picker_start_finishes_onboarding,
+        "a late picker startup must not undo the user's defer action"
+    );
     fs::remove_file(path).unwrap();
 }
 
