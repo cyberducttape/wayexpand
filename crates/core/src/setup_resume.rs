@@ -5,12 +5,14 @@ use std::{
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const GNOME_IBUS_RESUME_MARKER: &str = "setup-resume-gnome-ibus";
 const MARKER_VERSION: &str = "wayexpand-setup-resume-v2";
 const MAX_RESUME_AGE_SECS: u64 = 14 * 24 * 60 * 60;
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn marker_path(config_path: &Path) -> PathBuf {
     config_path
@@ -103,15 +105,9 @@ fn is_current_transaction(contents: &str, now: u64) -> bool {
 pub fn mark_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> {
     let path = marker_path(config_path);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let temporary = parent.join(format!(
-        ".{GNOME_IBUS_RESUME_MARKER}.{}.tmp",
-        std::process::id()
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    // Use a unique temporary name so a process crash before rename cannot
+    // strand a fixed `.tmp` file that blocks every later setup continuation.
+    let (temporary, mut file) = create_resume_temporary(parent)?;
     let result = (|| {
         write!(
             file,
@@ -127,6 +123,35 @@ pub fn mark_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+fn create_resume_temporary(parent: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    for _ in 0..128 {
+        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = parent.join(format!(
+            ".{GNOME_IBUS_RESUME_MARKER}.{}.{nonce}.{sequence}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique setup continuation temporary file",
+    ))
 }
 
 pub fn clear_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> {
