@@ -662,6 +662,10 @@ impl GuiApp {
         let no_automatic_route = !route_ready
             && !setup_check_pending
             && self.diagnostics_checked_at.is_some()
+            // A timestamp only says some diagnostics finished; if the route
+            // planner did not return a plan (for example because the daemon
+            // is off), there is no evidence that setup is unavailable.
+            && self.route_plan.is_some()
             && !route_setup_available;
         let quick_picker_is_primary = quick_picker_available && no_automatic_route;
         let status_value = |key: &str| {
