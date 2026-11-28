@@ -360,16 +360,8 @@ impl GuiApp {
                 return;
             }
         };
-        match std::process::Command::new(executable)
-            .arg("--picker")
-            .arg("--copy-only")
-            .arg(&self.path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(_) => {
+        match crate::picker::launch_copy_only_picker(&executable, &self.path) {
+            Ok(()) => {
                 self.status = Status::info(self.strings.status_picker_copy_only());
             }
             Err(error) => {

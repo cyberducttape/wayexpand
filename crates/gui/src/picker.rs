@@ -61,6 +61,8 @@ const MAX_PICKER_FOCUS_CLIENTS: usize = 16;
 const PICKER_FOCUS_ACK: u8 = 0x06;
 const PICKER_FOCUS_REJECTED: u8 = 0x15;
 const PICKER_REQUEST_REJECTED: u8 = 0x17;
+const PICKER_READY: u8 = 0x18;
+const PICKER_NOT_READY: u8 = 0x19;
 /// The live picker accepted the request and asked the compositor for focus,
 /// but focus was not confirmed in time. Wayland compositors may refuse focus
 /// without an activation token, so this still means "a picker is open"; the
@@ -74,6 +76,7 @@ struct PickerInstance {
     focus_request_state: Arc<Mutex<FocusRequestState>>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     socket: PickerSocket,
 }
@@ -90,6 +93,7 @@ enum PickerRequest {
     #[default]
     Focus,
     CopyOnly,
+    Ready,
 }
 
 struct PickerSocket {
@@ -162,7 +166,9 @@ impl PickerInstance {
             let (sender, focus_requests) = mpsc::sync_channel(1);
             let focus_request_state = Arc::new(Mutex::new(FocusRequestState::default()));
             let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(AtomicBool::new(false));
             let worker_stop = Arc::clone(&stop);
+            let worker_ready = Arc::clone(&ready);
             let repaint_context = Arc::new(Mutex::new(None));
             let worker_context = Arc::clone(&repaint_context);
             let worker_focus_request_state = Arc::clone(&focus_request_state);
@@ -173,6 +179,7 @@ impl PickerInstance {
                         listener,
                         sender,
                         worker_stop,
+                        worker_ready,
                         worker_context,
                         worker_focus_request_state,
                     )
@@ -182,6 +189,7 @@ impl PickerInstance {
                 focus_request_state,
                 repaint_context,
                 stop,
+                ready,
                 worker: Some(worker),
                 socket,
             }));
@@ -235,6 +243,7 @@ fn serve_picker_requests(
     listener: UnixListener,
     sender: SyncSender<PickerRequest>,
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
     focus_request_state: Arc<Mutex<FocusRequestState>>,
 ) {
@@ -261,6 +270,7 @@ fn serve_picker_requests(
                 }
                 let client_sender = sender.clone();
                 let client_stop = Arc::clone(&stop);
+                let client_ready = Arc::clone(&ready);
                 let client_context = Arc::clone(&repaint_context);
                 let client_request_state = Arc::clone(&focus_request_state);
                 if let Ok(client) = thread::Builder::new()
@@ -270,6 +280,7 @@ fn serve_picker_requests(
                             stream,
                             client_sender,
                             client_stop,
+                            client_ready,
                             client_context,
                             client_request_state,
                         )
@@ -291,13 +302,24 @@ fn serve_focus_request(
     mut stream: UnixStream,
     sender: SyncSender<PickerRequest>,
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
     focus_request_state: Arc<Mutex<FocusRequestState>>,
 ) {
     let _ = stream.set_read_timeout(Some(PICKER_SOCKET_READ_TIMEOUT));
     let (acknowledgement, acknowledged) = mpsc::sync_channel(1);
+    let request = read_focus_request(&mut stream);
+    if request == Some(PickerRequest::Ready) {
+        let response = if ready.load(Ordering::Acquire) {
+            PICKER_READY
+        } else {
+            PICKER_NOT_READY
+        };
+        let _ = stream.write_all(&[response]);
+        return;
+    }
     let accepted = !stop.load(Ordering::Acquire)
-        && read_focus_request(&mut stream).is_some_and(|request| {
+        && request.is_some_and(|request| {
             queue_focus_request(&sender, &focus_request_state, request, acknowledgement)
         });
     if accepted {
@@ -362,6 +384,7 @@ fn read_focus_request(stream: &mut UnixStream) -> Option<PickerRequest> {
     match &request {
         b"focus" => Some(PickerRequest::Focus),
         b"copy!" => Some(PickerRequest::CopyOnly),
+        b"ready" => Some(PickerRequest::Ready),
         _ => None,
     }
 }
@@ -447,6 +470,59 @@ pub(crate) fn focus_existing_picker_copy_only() -> anyhow::Result<bool> {
     let socket_path = runtime_dir.join(PICKER_SOCKET_NAME);
     validate_private_runtime_dir(&runtime_dir)?;
     request_existing_picker(&socket_path, true)
+}
+
+/// Return whether the singleton picker has completed GUI and configuration
+/// initialization. A false result means it is not listening yet or has not
+/// reached the initialized state.
+pub(crate) fn existing_picker_is_ready() -> anyhow::Result<bool> {
+    let runtime_dir = picker_runtime_dir()?;
+    let socket_path = runtime_dir.join(PICKER_SOCKET_NAME);
+    picker_is_ready_at(&socket_path)
+}
+
+fn picker_is_ready_at(socket_path: &Path) -> anyhow::Result<bool> {
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return Ok(false);
+    };
+    stream.set_write_timeout(Some(PICKER_SOCKET_READ_TIMEOUT))?;
+    stream.set_read_timeout(Some(PICKER_SOCKET_READ_TIMEOUT))?;
+    stream.write_all(b"ready")?;
+    let mut response = [0u8; 1];
+    stream.read_exact(&mut response)?;
+    match response[0] {
+        PICKER_READY => Ok(true),
+        PICKER_NOT_READY => Ok(false),
+        _ => anyhow::bail!("the Quick Picker returned an invalid startup response"),
+    }
+}
+
+/// Launch the copy-only picker and wait briefly for its GUI to initialize so
+/// first-run setup never records a picker that immediately failed to start.
+pub(crate) fn launch_copy_only_picker(executable: &Path, config_path: &Path) -> anyhow::Result<()> {
+    let mut child = std::process::Command::new(executable)
+        .arg("--picker")
+        .arg("--copy-only")
+        .arg(config_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if existing_picker_is_ready()? {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("Quick Picker exited before it finished opening ({status})");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Quick Picker did not finish opening within ten seconds");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Rank `entry` against `query` (both compared case-insensitively). A
@@ -2470,6 +2546,7 @@ pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
                 target_focus,
             );
             app.screenshot = crate::screenshot::ScreenshotCapture::from_env();
+            picker_instance.ready.store(true, Ordering::Release);
             app.picker_instance = Some(picker_instance);
             Ok(Box::new(app))
         }),
@@ -2673,6 +2750,31 @@ mod tests {
         MAX_RESULTS,
     };
     use super::{PickerInstance, PickerRequest};
+
+    #[test]
+    fn picker_readiness_requires_gui_initialization() {
+        use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::atomic::Ordering};
+
+        let dir: PathBuf = std::env::temp_dir().join(format!(
+            "wayexpand-picker-ready-test-{}-{}",
+            unsafe { libc::geteuid() },
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join("picker.sock");
+        let instance = PickerInstance::acquire_at(&socket, false)
+            .unwrap()
+            .expect("test owns the picker");
+
+        assert!(!super::picker_is_ready_at(&socket).unwrap());
+        instance.ready.store(true, Ordering::Release);
+        assert!(super::picker_is_ready_at(&socket).unwrap());
+
+        drop(instance);
+        fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn picker_launches_focus_the_single_live_instance_and_cleanup_releases_ownership() {
