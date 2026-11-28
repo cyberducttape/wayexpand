@@ -165,7 +165,8 @@ impl eframe::App for RecoveryApp {
 /// recent backups cannot hide an older good one. Damaged backups newer than
 /// those stay listed (at most five) so the user sees why they are skipped.
 fn find_backups(path: &Path) -> Vec<Backup> {
-    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+    let folder = parent_directory(path);
+    let Some(name) = path.file_name() else {
         return Vec::new();
     };
     let prefix = format!("{}.bak", name.to_string_lossy());
@@ -198,6 +199,12 @@ fn find_backups(path: &Path) -> Vec<Backup> {
         }
     }
     shown
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Accept only the exact backup name or a numbered backup (`.bak.1`). A
@@ -260,15 +267,11 @@ fn restore_backup_with(
     let contents = read_valid_backup(backup)?;
     let staged = StagedFile::create(path)?;
     staged.write(&contents)?;
-    let kept = preserve_broken(path)?;
-    let installed = before_rename().and_then(|()| staged.install(path));
-    if installed.is_err() {
-        // The live file was never touched; drop the duplicate link to it.
-        if let Some(kept) = kept {
-            let _ = fs::remove_file(kept);
-        }
-    }
-    installed
+    preserve_broken(path)?;
+    // Keep the old configuration link on every error. In particular, install
+    // can report a directory-sync error after rename has already replaced the
+    // live path; deleting the link then would discard the only old copy.
+    before_rename().and_then(|()| staged.install(path))
 }
 
 /// The library lock `wayexpand sync` also takes (`.wayexpand-sync.lock`
@@ -384,13 +387,19 @@ impl StagedFile {
 
     /// Atomically rename the staged file over `path` and make the rename
     /// durable by syncing the folder.
-    fn install(mut self, path: &Path) -> std::io::Result<()> {
+    fn install(self, path: &Path) -> std::io::Result<()> {
+        self.install_with(path, |folder| fs::File::open(folder)?.sync_all())
+    }
+
+    fn install_with(
+        mut self,
+        path: &Path,
+        sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         self.file.take();
         fs::rename(&self.path, path)?;
         self.path = PathBuf::new();
-        if let Some(folder) = path.parent() {
-            fs::File::open(folder)?.sync_all()?;
-        }
+        sync_directory(parent_directory(path))?;
         Ok(())
     }
 }
@@ -427,7 +436,15 @@ fn preserve_broken(path: &Path) -> std::io::Result<Option<PathBuf>> {
         }
         let kept = PathBuf::from(kept);
         match fs::hard_link(path, &kept) {
-            Ok(()) => return Ok(Some(kept)),
+            Ok(()) => {
+                if let Err(error) = fs::File::open(parent_directory(path))
+                    .and_then(|directory| directory.sync_all())
+                {
+                    let _ = fs::remove_file(&kept);
+                    return Err(error);
+                }
+                return Ok(Some(kept));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
@@ -443,11 +460,9 @@ fn preserve_broken(path: &Path) -> std::io::Result<Option<PathBuf>> {
 /// removed only after the link succeeds, so it is never lost.
 fn keep_broken(path: &Path) -> std::io::Result<Option<PathBuf>> {
     let kept = preserve_broken(path)?;
-    if let Some(kept) = &kept {
-        if let Err(error) = fs::remove_file(path) {
-            let _ = fs::remove_file(kept);
-            return Err(error);
-        }
+    if kept.is_some() {
+        fs::remove_file(path)?;
+        fs::File::open(parent_directory(path))?.sync_all()?;
     }
     Ok(kept)
 }
@@ -494,6 +509,31 @@ mod tests {
             fs::read_to_string(kept[0].path()).unwrap(),
             "this is = = not toml"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_sync_failure_keeps_the_previous_config_recoverable() {
+        let dir = scratch("sync-failure");
+        let config = dir.join("expansions.toml");
+        write_private(&config, "broken configuration");
+        let backup = dir.join("expansions.toml.bak");
+        write_private(&backup, VALID);
+
+        let _lock = LibraryLock::acquire(&config).unwrap();
+        let contents = read_valid_backup(&backup).unwrap();
+        let staged = StagedFile::create(&config).unwrap();
+        staged.write(&contents).unwrap();
+        let kept = preserve_broken(&config).unwrap().unwrap();
+        let error = staged
+            .install_with(&config, |_| {
+                Err(std::io::Error::other("simulated sync failure"))
+            })
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "simulated sync failure");
+        assert_eq!(fs::read_to_string(&config).unwrap(), VALID);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "broken configuration");
         fs::remove_dir_all(dir).unwrap();
     }
 
