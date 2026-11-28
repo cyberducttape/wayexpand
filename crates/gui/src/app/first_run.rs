@@ -643,6 +643,9 @@ impl GuiApp {
                         | super::Problem::RouteStatusUnknown
                 )
             );
+        let quick_picker_available = !self.config.expansion.is_empty() && picker_copy_allowed;
+        let no_automatic_route = !route_ready && !setup_check_pending && recommendation.is_none();
+        let quick_picker_is_primary = quick_picker_available && no_automatic_route;
         let status_value = |key: &str| {
             self.daemon_status
                 .split(" · ")
@@ -853,15 +856,13 @@ impl GuiApp {
                                 },
                             ),
                         );
-                        if !self.config.expansion.is_empty() && picker_copy_allowed {
+                        if quick_picker_available {
                             // Copy and paste is the clear next action only
                             // when this desktop has no automatic route to set
                             // up. Otherwise step 1 carries the one primary
                             // action (Turn on, a repair, or a recheck), and
                             // two highlighted buttons would compete.
-                            let no_automatic_route =
-                                !route_ready && !setup_check_pending && recommendation.is_none();
-                            let quick_picker_button = if !no_automatic_route {
+                            let quick_picker_button = if !quick_picker_is_primary {
                                 ui.button(self.strings.first_run_use_quick_picker())
                             } else {
                                 theme::primary_button(
@@ -886,7 +887,7 @@ impl GuiApp {
                         }
                     });
                     if turn_on_in_summary {
-                        self.turn_on_button(ui, palette);
+                        self.turn_on_button(ui, palette, !quick_picker_is_primary);
                     }
                     if let Some(notice) = picker_policy_notice {
                         ui.label(RichText::new(notice).color(palette.warning));
@@ -939,7 +940,7 @@ impl GuiApp {
                                     .color(palette.muted),
                             );
                             if !turn_on_in_summary {
-                                self.turn_on_button(ui, palette);
+                                self.turn_on_button(ui, palette, !quick_picker_is_primary);
                             }
                             if self.status.is_error() {
                                 ui.colored_label(palette.danger, self.status.text());

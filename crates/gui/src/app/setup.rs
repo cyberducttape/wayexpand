@@ -1393,19 +1393,20 @@ impl GuiApp {
     }
 
     /// The "Turn on WayExpand" call to action, shown while no daemon runs.
-    pub(crate) fn turn_on_button(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+    pub(crate) fn turn_on_button(&mut self, ui: &mut egui::Ui, palette: &Palette, primary: bool) {
         let running = self.setup_task.is_some();
         let response = ui
             .add_enabled_ui(!running, |ui| {
-                theme::primary_button(
-                    ui,
-                    palette,
-                    if running {
-                        self.strings.turning_on()
-                    } else {
-                        self.strings.turn_on()
-                    },
-                )
+                let label = if running {
+                    self.strings.turning_on()
+                } else {
+                    self.strings.turn_on()
+                };
+                if primary {
+                    theme::primary_button(ui, palette, label)
+                } else {
+                    theme::secondary_button(ui, palette, label)
+                }
             })
             .inner
             .on_hover_text(self.strings.turn_on_tooltip());
