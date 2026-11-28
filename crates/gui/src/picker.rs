@@ -562,6 +562,7 @@ struct PreviewDependencies {
     second: bool,
     host_context: bool,
     uncached: bool,
+    max_include_depth: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -778,43 +779,89 @@ fn preview_dependencies(template: &str) -> PreviewDependencies {
     preview_dependencies_with_snippets(template, &SnippetLibrary::default())
 }
 
+#[cfg(test)]
 fn preview_dependencies_with_snippets(
     template: &str,
     snippets: &SnippetLibrary,
+) -> PreviewDependencies {
+    let mut memo = HashMap::new();
+    preview_dependencies_with_memo(template, snippets, &mut memo)
+}
+
+fn preview_dependencies_for_library(
+    expansions: &[ExpansionConfig],
+    snippets: &SnippetLibrary,
+) -> Vec<PreviewDependencies> {
+    let mut memo = HashMap::new();
+    expansions
+        .iter()
+        .map(|expansion| {
+            preview_dependencies_with_memo(&expansion.replacement, snippets, &mut memo)
+        })
+        .collect()
+}
+
+fn preview_dependencies_with_memo(
+    template: &str,
+    snippets: &SnippetLibrary,
+    memo: &mut HashMap<String, PreviewDependencies>,
 ) -> PreviewDependencies {
     let mut dependencies = PreviewDependencies::default();
     collect_preview_dependencies(
         template,
         snippets,
-        0,
         &mut HashSet::new(),
+        memo,
         &mut dependencies,
     );
+    // The renderer permits at most eight nested include edges. Any deeper
+    // graph renders as unavailable and is conservatively kept out of cache.
+    if dependencies.max_include_depth > 8 {
+        dependencies.uncached = true;
+    }
     dependencies
 }
 
 fn collect_preview_dependencies(
     template: &str,
     snippets: &SnippetLibrary,
-    depth: usize,
     visiting: &mut HashSet<String>,
+    memo: &mut HashMap<String, PreviewDependencies>,
     dependencies: &mut PreviewDependencies,
 ) {
     for name in template_variables(template) {
         if let Some(trigger) = name.strip_prefix("snippet:") {
             let trigger = trigger.trim();
-            if depth >= 8 || !visiting.insert(trigger.to_owned()) {
+            if !visiting.insert(trigger.to_owned()) {
                 dependencies.uncached = true;
+                dependencies.max_include_depth = dependencies.max_include_depth.max(1);
                 continue;
             }
-            if let Some(included) = snippets.get(trigger) {
-                collect_preview_dependencies(included, snippets, depth + 1, visiting, dependencies);
+            let nested = if let Some(cached) = memo.get(trigger).copied() {
+                cached
+            } else if let Some(included) = snippets.get(trigger) {
+                let mut nested = PreviewDependencies::default();
+                collect_preview_dependencies(included, snippets, visiting, memo, &mut nested);
+                memo.insert(trigger.to_owned(), nested);
+                nested
             } else {
                 // Match the renderer's error behavior conservatively: an
                 // unresolved include must not become a persistent cached row.
-                dependencies.uncached = true;
-            }
+                PreviewDependencies {
+                    uncached: true,
+                    max_include_depth: 0,
+                    ..PreviewDependencies::default()
+                }
+            };
             visiting.remove(trigger);
+            dependencies.utc_day |= nested.utc_day;
+            dependencies.local_day |= nested.local_day;
+            dependencies.second |= nested.second;
+            dependencies.host_context |= nested.host_context;
+            dependencies.uncached |= nested.uncached;
+            dependencies.max_include_depth = dependencies
+                .max_include_depth
+                .max(1_usize.saturating_add(nested.max_include_depth));
             continue;
         }
         let clock = name.split(':').next().unwrap_or(name);
@@ -996,16 +1043,8 @@ impl PickerApp {
         target_focus: Option<FocusTarget>,
     ) -> Self {
         let template_context = config.template_context(None);
-        let preview_dependencies = config
-            .expansion
-            .iter()
-            .map(|expansion| {
-                preview_dependencies_with_snippets(
-                    &expansion.replacement,
-                    &template_context.snippets,
-                )
-            })
-            .collect();
+        let preview_dependencies =
+            preview_dependencies_for_library(&config.expansion, &template_context.snippets);
         Self {
             search_index: config
                 .expansion
@@ -1114,16 +1153,8 @@ impl PickerApp {
             clipboard_fallback_allowed_by_policy(&config.organization);
         self.config_revision = revision;
         self.template_context = config.template_context(None);
-        self.preview_dependencies = config
-            .expansion
-            .iter()
-            .map(|expansion| {
-                preview_dependencies_with_snippets(
-                    &expansion.replacement,
-                    &self.template_context.snippets,
-                )
-            })
-            .collect();
+        self.preview_dependencies =
+            preview_dependencies_for_library(&config.expansion, &self.template_context.snippets);
         self.config = config;
         self.preview_cache.clear();
         self.cached_query = None;
@@ -4417,6 +4448,27 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
                 )
                 .uncached,
                 "included generated values must not be persistently cached"
+            );
+            let deep_includes = (0..9)
+                .map(|index| {
+                    let replacement = if index == 8 {
+                        "{{date}}".to_owned()
+                    } else {
+                        format!("{{{{snippet:step{}}}}}", index + 1)
+                    };
+                    (
+                        format!("step{index}"),
+                        std::sync::Arc::<str>::from(replacement),
+                    )
+                })
+                .collect();
+            assert!(
+                super::super::preview_dependencies_with_snippets(
+                    "{{snippet:step0}}",
+                    &deep_includes,
+                )
+                .uncached,
+                "includes beyond the renderer's depth limit are not cacheable"
             );
 
             let mut app = picker(
