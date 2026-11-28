@@ -1066,19 +1066,11 @@ impl PickerApp {
         path: &Path,
         policy: &wayexpand_core::OrganizationPolicy,
     ) -> anyhow::Result<()> {
-        let loaded = Config::load_versioned(path).map_err(|error| {
-            anyhow::anyhow!(
-                "could not refresh picker configuration: {}",
-                error.safe_summary()
-            )
-        })?;
-        let mut config = loaded.config;
-        config
-            .apply_administrator_policy(policy)
-            .map_err(|error| anyhow::anyhow!("picker configuration policy is invalid: {error}"))?;
+        let (config, revision) = load_picker_config(path, policy)
+            .map_err(|error| anyhow::anyhow!("could not refresh picker configuration: {error}"))?;
         self.clipboard_fallback_allowed =
             clipboard_fallback_allowed_by_policy(&config.organization);
-        self.config_revision = loaded.revision;
+        self.config_revision = revision;
         self.template_context = config.template_context(None);
         self.preview_dependencies = config
             .expansion
@@ -1707,6 +1699,47 @@ impl PickerApp {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
+}
+
+/// Load the same effective library the daemon expands: the primary config,
+/// user snippets, organization layers, and installed packs, all under the
+/// administrator's policy. The picker must expose every active snippet, not
+/// just the editable primary file.
+fn load_picker_config(
+    path: &Path,
+    policy: &wayexpand_core::OrganizationPolicy,
+) -> anyhow::Result<(Config, ConfigRevision)> {
+    let loaded = Config::load_versioned(path)
+        .map_err(|error| anyhow::anyhow!("{}", error.safe_summary()))?;
+    let base_source = loaded.source().to_owned();
+    let revision = loaded.revision;
+    let user_policy = loaded.config.organization.clone();
+    let fleet = wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
+        loaded.config,
+        &base_source,
+        policy,
+    )
+    .map_err(|error| anyhow::anyhow!("{}", error.safe_summary()))?;
+    Ok((
+        picker_config_from_fleet(fleet, user_policy, policy)?,
+        revision,
+    ))
+}
+
+fn picker_config_from_fleet(
+    fleet: wayexpand_core::FleetConfig,
+    user_policy: wayexpand_core::OrganizationPolicy,
+    administrator_policy: &wayexpand_core::OrganizationPolicy,
+) -> anyhow::Result<Config> {
+    let mut config = fleet.config;
+    // Fleet layers carry snippets and settings, never user policy. Preserve
+    // the primary file's policy exactly as the previous picker loader did,
+    // then reapply administrator policy so it remains authoritative.
+    config.organization = user_policy;
+    config
+        .apply_administrator_policy(administrator_policy)
+        .map_err(|error| anyhow::anyhow!("{}", error.safe_summary()))?;
+    Ok(config)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2545,19 +2578,12 @@ pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
     };
     let policy = wayexpand_core::load_organization_policy()
         .map_err(|error| anyhow::anyhow!("could not load organization policy: {error}"))?;
-    let loaded = Config::load_versioned(&path)
-        .map_err(|error| anyhow::anyhow!("configuration invalid: {}", error.safe_summary()))?;
-    let mut config = loaded.config;
-    config
-        .apply_administrator_policy(&policy)
-        .map_err(|error| {
-            anyhow::anyhow!("configuration policy invalid: {}", error.safe_summary())
-        })?;
+    let (config, config_revision) = load_picker_config(&path, &policy)
+        .map_err(|error| anyhow::anyhow!("configuration invalid: {error}"))?;
     // The default external policy preserves user-embedded policy. Evaluate the
     // merged config so copy-only delivery observes the same effective policy
     // as automatic matching and insertion.
     let clipboard_fallback_allowed = clipboard_fallback_allowed_by_policy(&config.organization);
-    let config_revision = loaded.revision;
     let prefs = crate::settings::load_gui_prefs();
     let focus_info = if !picker_needs_daemon_focus(copy_only) {
         None
@@ -3867,6 +3893,50 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
 
     mod availability {
         use super::super::{picker_availability, Availability, PickerApp};
+
+        #[test]
+        fn picker_effective_library_includes_fleet_snippets_and_keeps_user_policy() {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(
+                directory.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            let layer = directory.path().join("operations.toml");
+            std::fs::write(
+                &layer,
+                "[[expansion]]\ntrigger = ';fleetcheck'\nreplacement = 'Fleet snippet'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&layer, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let fleet = wayexpand_core::FleetConfig::load_layers(vec![(
+                wayexpand_core::Layer::User,
+                directory.path().to_path_buf(),
+            )])
+            .unwrap();
+            let user_policy = wayexpand_core::OrganizationPolicy {
+                safe_mode: true,
+                require_verified_insert_target: true,
+                ..wayexpand_core::OrganizationPolicy::default()
+            };
+
+            let config = super::super::picker_config_from_fleet(
+                fleet,
+                user_policy,
+                &wayexpand_core::OrganizationPolicy::default(),
+            )
+            .unwrap();
+
+            assert!(config
+                .expansion
+                .iter()
+                .any(|expansion| expansion.trigger == ";fleetcheck"));
+            assert!(config.organization.safe_mode);
+            assert!(!super::super::clipboard_fallback_allowed_by_policy(
+                &config.organization
+            ));
+        }
 
         fn picker(toml: &str, safe_direct_insert: bool) -> PickerApp {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
