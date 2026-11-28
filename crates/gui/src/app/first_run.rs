@@ -647,8 +647,10 @@ impl GuiApp {
         // `recommendation` above describes the leading route candidate, even
         // when it is unsupported. `recommended_route` is present only when
         // setup has an actual route it can configure.
-        let no_automatic_route =
-            !route_ready && !setup_check_pending && self.recommended_route.is_none();
+        let no_automatic_route = !route_ready
+            && !setup_check_pending
+            && self.diagnostics_checked_at.is_some()
+            && self.recommended_route.is_none();
         let quick_picker_is_primary = quick_picker_available && no_automatic_route;
         let status_value = |key: &str| {
             self.daemon_status
