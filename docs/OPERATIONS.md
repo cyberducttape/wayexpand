@@ -787,8 +787,14 @@ wayexpand doctor --json ~/.config/wayexpand/expansions.toml
 ```
 
 The JSON document contains `healthy`, `config`, `control_socket`, `wayland`,
-and `backends` fields. It exits non-zero when the configuration is invalid or
-when a configured runtime socket is missing. It intentionally does not run
+and `backends` fields. `daemon_resources` reports best-effort memory, task,
+and open-file headroom for the WayExpand user services, alongside
+`action_broker_resources`. Open-file headroom uses the busiest process in each
+unit because systemd's `LimitNOFILE` applies per process. Resource failure
+hints contain only known exhaustion categories, never journal text. These
+fields may be unavailable when the user manager or `/proc` does not expose the
+needed counters. The command exits non-zero when the configuration is invalid
+or a configured runtime socket is missing. It intentionally does not run
 compositor connection probes, so checks remain bounded and side-effect free.
 
 For a running daemon, prefer the control API for liveness and operational
@@ -797,6 +803,11 @@ state:
 ```sh
 wayexpand status --json
 ```
+
+The human-readable doctor output also shows resource headroom for active
+WayExpand daemon services and the optional Action Broker. These observations
+help explain `EMFILE`, `EAGAIN`, and cgroup memory failures; they do not change
+the services' configured limits.
 
 The control socket is user-owned and mode `0600`; do not expose it through a
 shared filesystem or proxy it over a network.
