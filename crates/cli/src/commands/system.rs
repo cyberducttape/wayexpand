@@ -400,7 +400,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         if default_config_path().exists() {
             "validate existing configuration"
         } else {
-            "create default configuration"
+            "create bundled starter configuration"
         }
     );
     for action in setup_plan_actions(
