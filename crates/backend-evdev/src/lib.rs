@@ -214,6 +214,15 @@ pub struct EvdevSource {
     topology_refresh_pending: bool,
 }
 
+impl Drop for EvdevSource {
+    fn drop(&mut self) {
+        for event in &mut self.pending {
+            event.zeroize_sensitive_data();
+        }
+        self.pending.clear();
+    }
+}
+
 impl EvdevSource {
     /// Content-free capture diagnostics. These counters distinguish a quiet
     /// device from keys received by evdev but refused because no trustworthy

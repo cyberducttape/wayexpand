@@ -349,6 +349,7 @@ pub(crate) fn apply_evdev_gating(
                     absorb_evdev_delimiter(&mut results, *character);
                     // The delimiter is represented in the adjusted result and
                     // must not be replayed a second time through the matcher.
+                    follow_up[0].zeroize_sensitive_data();
                     follow_up.clear();
                 } else {
                     // Other input arrived: don't inject (avoid cursor misplacement)
@@ -514,8 +515,9 @@ pub(crate) fn replay_evdev_follow_up_with_pending_buffer(
     pending_results: &mut Vec<wayexpand_core::PendingExpansionResult>,
     ready_results: &mut Vec<ExpansionResult>,
 ) -> std::result::Result<(), Box<EventError>> {
-    for event in follow_up {
-        process_event_with_pending_buffer(
+    let mut follow_up = follow_up.into_iter();
+    while let Some(event) = follow_up.next() {
+        if let Err(error) = process_event_with_pending_buffer(
             engine,
             event,
             None,
@@ -523,7 +525,12 @@ pub(crate) fn replay_evdev_follow_up_with_pending_buffer(
             active_backend,
             pending_results,
             ready_results,
-        )?;
+        ) {
+            for mut abandoned in follow_up {
+                abandoned.zeroize_sensitive_data();
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }

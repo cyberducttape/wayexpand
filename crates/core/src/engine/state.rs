@@ -149,9 +149,42 @@ mod sensitive_text_tests {
         let residual = unsafe { std::slice::from_raw_parts(pointer, length) };
         assert!(residual.iter().all(|byte| *byte == 0));
     }
+
+    #[test]
+    fn input_events_redact_text_from_debug_and_zeroize_discarded_payloads() {
+        let mut event = super::InputEvent::Text("sensitive typed text".to_owned());
+        let pointer = match &event {
+            super::InputEvent::Text(text) => text.as_ptr(),
+            _ => unreachable!(),
+        };
+        let length = match &event {
+            super::InputEvent::Text(text) => text.len(),
+            _ => unreachable!(),
+        };
+        assert!(!format!("{event:?}").contains("sensitive typed text"));
+
+        event.zeroize_sensitive_data();
+
+        let residual = unsafe { std::slice::from_raw_parts(pointer, length) };
+        assert!(residual.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn input_event_debug_redacts_window_metadata() {
+        let event = super::InputEvent::WindowChanged(Some(super::WindowContext {
+            app_id: Some("private.application".into()),
+            title: Some("password: hunter2".into()),
+            instance_id: Some("secret-instance".into()),
+        }));
+        let debug = format!("{event:?}");
+        assert!(debug.contains("redacted"));
+        assert!(!debug.contains("private.application"));
+        assert!(!debug.contains("hunter2"));
+        assert!(!debug.contains("secret-instance"));
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum InputEvent {
     /// One committed Unicode scalar. Physical key routes use this to avoid
     /// allocating an owned string for ordinary printable keys.
@@ -170,6 +203,65 @@ pub enum InputEvent {
     },
     PauseChanged(bool),
     WindowChanged(Option<WindowContext>),
+}
+
+impl InputEvent {
+    /// Overwrite user text and focused-window metadata before dropping an
+    /// event that was discarded at a subsystem boundary.
+    pub fn zeroize_sensitive_data(&mut self) {
+        match self {
+            Self::Text(text) => text.zeroize(),
+            Self::TextChar(character) | Self::Delimiter(character) => character.zeroize(),
+            Self::WindowChanged(Some(window)) => {
+                if let Some(app_id) = &mut window.app_id {
+                    app_id.zeroize();
+                }
+                if let Some(title) = &mut window.title {
+                    title.zeroize();
+                }
+                if let Some(instance_id) = &mut window.instance_id {
+                    instance_id.zeroize();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl fmt::Debug for InputEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(_) => formatter.debug_tuple("Text").field(&"[redacted]").finish(),
+            Self::TextChar(_) => formatter
+                .debug_tuple("TextChar")
+                .field(&"[redacted]")
+                .finish(),
+            Self::Delimiter(_) => formatter
+                .debug_tuple("Delimiter")
+                .field(&"[redacted]")
+                .finish(),
+            Self::WindowChanged(Some(_)) => formatter
+                .debug_tuple("WindowChanged")
+                .field(&"[redacted]")
+                .finish(),
+            Self::Key(chord) => formatter.debug_tuple("Key").field(chord).finish(),
+            Self::WindowChanged(None) => formatter.write_str("WindowChanged(None)"),
+            Self::Backspace => formatter.write_str("Backspace"),
+            Self::EndOfInput => formatter.write_str("EndOfInput"),
+            Self::Reset => formatter.write_str("Reset"),
+            Self::FocusChanged { sensitive } => formatter
+                .debug_struct("FocusChanged")
+                .field("sensitive", sensitive)
+                .finish(),
+            Self::CompositionChanged { active } => formatter
+                .debug_struct("CompositionChanged")
+                .field("active", active)
+                .finish(),
+            Self::PauseChanged(paused) => {
+                formatter.debug_tuple("PauseChanged").field(paused).finish()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

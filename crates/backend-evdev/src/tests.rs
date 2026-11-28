@@ -861,7 +861,7 @@ fn press(state: &mut State, code: u16) -> Option<InputEvent> {
         topology_refresh_pending: false,
     };
     source.translate(event);
-    *state = source.state;
+    *state = std::mem::replace(&mut source.state, test_state());
     assert!(
         matches!(source.pending.pop_front(), Some(InputEvent::Key(_))),
         "expected a candidate hotkey chord to be queued first"

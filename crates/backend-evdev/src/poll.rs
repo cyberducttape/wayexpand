@@ -278,10 +278,14 @@ impl EvdevSource {
     /// replacement point. Dropping only the newest event could leave the
     /// matcher/application streams out of sync, so overflow abandons the
     /// pending transaction and emits one reset boundary instead.
-    pub(super) fn queue_event(&mut self, event: InputEvent) {
+    pub(super) fn queue_event(&mut self, mut event: InputEvent) {
         if self.pending.len() >= MAX_PENDING_EVENTS {
             INPUT_QUEUE_OVERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for queued in &mut self.pending {
+                queued.zeroize_sensitive_data();
+            }
             self.pending.clear();
+            event.zeroize_sensitive_data();
             self.pending.push_back(InputEvent::Reset);
             tracing::warn!(
                 maximum = MAX_PENDING_EVENTS,

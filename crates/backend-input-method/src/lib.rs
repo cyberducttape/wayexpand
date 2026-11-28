@@ -497,24 +497,7 @@ impl StateData {
 
 fn zeroize_input_events(events: &mut VecDeque<InputEvent>) {
     for event in events.iter_mut() {
-        match event {
-            InputEvent::Text(text) => text.zeroize(),
-            InputEvent::TextChar(character) | InputEvent::Delimiter(character) => {
-                character.zeroize();
-            }
-            InputEvent::WindowChanged(Some(window)) => {
-                if let Some(app_id) = &mut window.app_id {
-                    app_id.zeroize();
-                }
-                if let Some(title) = &mut window.title {
-                    title.zeroize();
-                }
-                if let Some(instance_id) = &mut window.instance_id {
-                    instance_id.zeroize();
-                }
-            }
-            _ => {}
-        }
+        event.zeroize_sensitive_data();
     }
 }
 
@@ -1171,6 +1154,9 @@ impl InputMethodSource {
 impl Drop for InputMethodSource {
     fn drop(&mut self) {
         self.release_virtual_keys();
+        clear_input_events(&mut self.state.events);
+        clear_surrounding_text(&mut self.state.surrounding_text);
+        clear_surrounding_text(&mut self.state.pending_surrounding_text);
     }
 }
 
