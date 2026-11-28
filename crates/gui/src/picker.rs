@@ -446,7 +446,7 @@ fn request_existing_picker(socket_path: &Path, copy_only: bool) -> anyhow::Resul
                     anyhow::bail!("the existing picker is shutting down and could not accept the focus request; try opening it again")
                 }
                 PICKER_REQUEST_REJECTED => {
-                    anyhow::bail!("the existing picker cannot switch to copy-only mode because clipboard copying is disabled by policy")
+                    anyhow::bail!("the existing picker could not refresh its configuration or policy, or clipboard copying is disabled by policy")
                 }
                 _ => anyhow::bail!("the existing picker returned an invalid focus acknowledgment"),
             }
@@ -894,6 +894,9 @@ pub(crate) struct PickerApp {
     selected: usize,
     safe_direct_insert: bool,
     clipboard_fallback_allowed: bool,
+    /// Present for the live GUI picker so a copy-only handoff can refresh
+    /// snippets and policy after another WayExpand window saved changes.
+    config_path: Option<PathBuf>,
     copied: Option<String>,
     focus_requested: bool,
     target_focus: Option<FocusTarget>,
@@ -1010,6 +1013,7 @@ impl PickerApp {
             selected: 0,
             safe_direct_insert,
             clipboard_fallback_allowed,
+            config_path: None,
             copied: None,
             focus_requested: false,
             target_focus,
@@ -1025,31 +1029,91 @@ impl PickerApp {
         if request == PickerRequest::Focus {
             return true;
         }
+        let Ok(policy) = wayexpand_core::load_organization_policy() else {
+            self.clipboard_fallback_allowed = false;
+            self.rebuild_search_index();
+            return false;
+        };
+        self.apply_copy_only_request_with_policy(&policy)
+    }
+
+    fn apply_copy_only_request_with_policy(
+        &mut self,
+        policy: &wayexpand_core::OrganizationPolicy,
+    ) -> bool {
+        if let Some(path) = self.config_path.clone() {
+            if self
+                .refresh_copy_only_config_with_policy(&path, policy)
+                .is_err()
+            {
+                self.clipboard_fallback_allowed = false;
+                self.rebuild_search_index();
+                return false;
+            }
+        }
         if !self.clipboard_fallback_allowed {
+            self.rebuild_search_index();
             return false;
         }
-        if self.safe_direct_insert || self.target_focus.is_some() {
-            self.safe_direct_insert = false;
-            self.target_focus = None;
-            self.search_index = self
-                .config
-                .expansion
-                .iter()
-                .map(|expansion| {
-                    SearchEntry::from_expansion_with_policy(
-                        expansion,
-                        false,
-                        self.clipboard_fallback_allowed,
-                    )
-                })
-                .collect();
-            self.cached_query = None;
-            self.cached_revision = None;
-            self.cached_show_unavailable = None;
-            self.candidate_indices.clear();
-            self.result_indices.clear();
-        }
+        self.safe_direct_insert = false;
+        self.target_focus = None;
+        self.rebuild_search_index();
         true
+    }
+
+    fn refresh_copy_only_config_with_policy(
+        &mut self,
+        path: &Path,
+        policy: &wayexpand_core::OrganizationPolicy,
+    ) -> anyhow::Result<()> {
+        let loaded = Config::load_versioned(path).map_err(|error| {
+            anyhow::anyhow!(
+                "could not refresh picker configuration: {}",
+                error.safe_summary()
+            )
+        })?;
+        let mut config = loaded.config;
+        config
+            .apply_administrator_policy(policy)
+            .map_err(|error| anyhow::anyhow!("picker configuration policy is invalid: {error}"))?;
+        self.clipboard_fallback_allowed =
+            clipboard_fallback_allowed_by_policy(&config.organization);
+        self.config_revision = loaded.revision;
+        self.template_context = config.template_context(None);
+        self.preview_dependencies = config
+            .expansion
+            .iter()
+            .map(|expansion| preview_dependencies(&expansion.replacement))
+            .collect();
+        self.config = config;
+        self.preview_cache.clear();
+        self.cached_query = None;
+        self.cached_revision = None;
+        self.cached_show_unavailable = None;
+        self.candidate_indices.clear();
+        self.result_indices.clear();
+        Ok(())
+    }
+
+    fn rebuild_search_index(&mut self) {
+        self.search_index = self
+            .config
+            .expansion
+            .iter()
+            .map(|expansion| {
+                SearchEntry::from_expansion_with_policy(
+                    expansion,
+                    self.safe_direct_insert,
+                    self.clipboard_fallback_allowed,
+                )
+            })
+            .collect();
+        self.cached_query = None;
+        self.cached_revision = None;
+        self.cached_show_unavailable = None;
+        self.candidate_indices.clear();
+        self.result_indices.clear();
+        self.selected = 0;
     }
 
     /// Cache matching snippet indices, best match first. Snippets the picker
@@ -2517,6 +2581,7 @@ pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
             .with_icon(crate::app_icon()),
         ..Default::default()
     };
+    let picker_config_path = path.clone();
     eframe::run_native(
         "WayExpand picker",
         options,
@@ -2545,6 +2610,7 @@ pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
                 clipboard_fallback_allowed,
                 target_focus,
             );
+            app.config_path = Some(picker_config_path);
             app.screenshot = crate::screenshot::ScreenshotCapture::from_env();
             picker_instance.ready.store(true, Ordering::Release);
             app.picker_instance = Some(picker_instance);
@@ -3863,6 +3929,108 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
             policy_blocked.clipboard_fallback_allowed = false;
             assert!(!policy_blocked.apply_instance_request(super::super::PickerRequest::CopyOnly));
             assert!(policy_blocked.safe_direct_insert);
+        }
+
+        #[test]
+        fn copy_only_refresh_uses_the_latest_saved_library() {
+            let path = std::env::temp_dir().join(format!(
+                "wayexpand-picker-copy-refresh-{}-{}.toml",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';old'\nreplacement = 'Old library'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let loaded = wayexpand_core::Config::load_versioned(&path).unwrap();
+            let mut app = PickerApp::new(
+                loaded.config,
+                loaded.revision,
+                crate::lang::Language::English,
+                crate::colorpack::ColorPack::Default,
+                true,
+                true,
+                true,
+                Some(super::super::FocusTarget {
+                    generation: 1,
+                    token: "old-target".into(),
+                }),
+            );
+            app.config_path = Some(path.clone());
+
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';new'\nreplacement = 'New library'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            assert!(app.apply_copy_only_request_with_policy(
+                &wayexpand_core::OrganizationPolicy::default(),
+            ));
+
+            assert_eq!(app.config.expansion[0].trigger, ";new");
+            assert!(!app.safe_direct_insert);
+            assert!(app.target_focus.is_none());
+            assert!(app.search_index.iter().any(|entry| entry.trigger == ";new"));
+            assert!(!app.search_index.iter().any(|entry| entry.trigger == ";old"));
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn copy_only_refresh_enforces_the_latest_clipboard_policy() {
+            let path = std::env::temp_dir().join(format!(
+                "wayexpand-picker-policy-refresh-{}-{}.toml",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';sig'\nreplacement = 'Signature'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let loaded = wayexpand_core::Config::load_versioned(&path).unwrap();
+            let mut app = PickerApp::new(
+                loaded.config,
+                loaded.revision,
+                crate::lang::Language::English,
+                crate::colorpack::ColorPack::Default,
+                true,
+                true,
+                true,
+                Some(super::super::FocusTarget {
+                    generation: 1,
+                    token: "old-target".into(),
+                }),
+            );
+            app.config_path = Some(path.clone());
+
+            std::fs::write(
+                &path,
+                "[organization]\nsafe_mode = true\nrequire_verified_insert_target = true\n\
+                 [[expansion]]\ntrigger = ';sig'\nreplacement = 'Signature'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+
+            assert!(!app.apply_copy_only_request_with_policy(
+                &wayexpand_core::OrganizationPolicy::default(),
+            ));
+            assert!(!app.clipboard_fallback_allowed);
+            assert!(app.target_focus.is_some());
+            let _ = std::fs::remove_file(path);
         }
 
         #[test]
