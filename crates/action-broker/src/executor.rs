@@ -1773,7 +1773,10 @@ mod tests {
         let started_marker = directory.join("started");
         let effect_marker = directory.join("effect");
         let script = format!(
-            "printf started > '{}'; sleep 1; printf happened > '{}'",
+            // The action runs with a deliberately empty PATH, so invoke sleep
+            // by its absolute path. Otherwise the shell continues after the
+            // missing command and performs the side effect immediately.
+            "printf started > '{}'; /bin/sleep 5; printf happened > '{}'",
             started_marker.display(),
             effect_marker.display()
         );
