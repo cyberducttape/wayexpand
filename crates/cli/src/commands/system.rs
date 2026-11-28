@@ -642,6 +642,7 @@ pub(crate) fn doctor_command(args: Args) -> Result<()> {
             .as_ref(),
     );
     print_action_broker_resource_headroom();
+    print_daemon_resource_headroom();
     let evdev_consent_ok = crate::doctor::backends::print_evdev_consent_diagnostics();
     let capture_ready = print_backend_diagnostics(true);
     print_capabilities_diagnostics();
@@ -666,6 +667,35 @@ fn print_action_broker_resource_headroom() {
         );
         return;
     }
+    print_resource_headroom("Action Broker", &report);
+}
+
+fn print_daemon_resource_headroom() {
+    for report in crate::services::daemon_resource_headroom() {
+        if report["available"].as_bool() != Some(true) {
+            continue;
+        }
+        let active = report["active"].as_bool() == Some(true);
+        let has_failure = report["systemd_resource_failure"].as_bool() == Some(true)
+            || report["failure_cause_hints"]
+                .as_array()
+                .is_some_and(|causes| !causes.is_empty());
+        // Keep the normal report short while preserving useful diagnostics for
+        // a stopped unit whose last failure points at a resource limit.
+        if !active && !has_failure {
+            continue;
+        }
+        let unit = report["unit"].as_str().unwrap_or("WayExpand daemon");
+        let label = unit
+            .strip_prefix("wayexpand-")
+            .unwrap_or(unit)
+            .strip_suffix(".service")
+            .unwrap_or(unit);
+        print_resource_headroom(&format!("WayExpand {label} service"), &report);
+    }
+}
+
+fn print_resource_headroom(label: &str, report: &serde_json::Value) {
     let quantity = |name: &str, unit: &str| {
         let current = report[name]["current"].as_u64();
         let limit = report[name]["limit"].as_u64();
@@ -683,7 +713,7 @@ fn print_action_broker_resource_headroom() {
             _ => "unavailable".into(),
         }
     };
-    println!("Action Broker resource headroom:");
+    println!("{label} resource headroom:");
     println!("  Memory: {}", quantity("memory_bytes", "MiB"));
     println!("  Tasks: {}", quantity("tasks", "count"));
     println!("  Open files: {}", quantity("open_files", "count"));
