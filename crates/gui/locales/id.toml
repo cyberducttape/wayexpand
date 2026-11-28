@@ -529,6 +529,7 @@ status_setup_running = "Mengaktifkan WayExpand… (Anda mungkin diminta kata san
 status_setup_cancelling = "Membatalkan penyiapan…"
 status_setup_done = "Rute masukan telah dikonfigurasi. Penyisipan desktop belum diverifikasi; uji di kolom teks biasa."
 onboarding_turn_on_help = "Mengaktifkan jalur masukan teraman yang dideteksi WayExpand di desktop ini. Desktop Anda mungkin meminta izin."
+onboarding_no_automatic_route_help = "Tidak ada jalur pengetikan otomatis yang aman di sesi ini. Gunakan Quick Picker di atas atau periksa detail kompatibilitas desktop di bawah."
 onboarding_snippet_help = "Mulai dengan cuplikan uji, tulis sendiri, atau bawa pustaka Espanso Anda."
 picker_form_title = "Isi templat"
 picker_form_preview = "Pratinjau · teks ini akan disalin"

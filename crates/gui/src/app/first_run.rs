@@ -767,7 +767,8 @@ impl GuiApp {
         // At the minimum supported window height, the desktop action can fall
         // below the first visible area. Put the same primary action in the
         // status card there, and leave the normal-height layout unchanged.
-        let turn_on_in_summary = not_turned_on && ui.available_height() < 420.0;
+        let turn_on_in_summary =
+            not_turned_on && !no_automatic_route && ui.available_height() < 420.0;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("first_run_guide")
@@ -841,6 +842,10 @@ impl GuiApp {
                         ui.label(
                             RichText::new(if setup_check_pending {
                                 self.strings.first_run_checking()
+                            } else if no_automatic_route
+                                && outcome == FirstRunOutcome::SetupIncomplete
+                            {
+                                first_run_outcome_label(&self.strings, outcome)
                             } else if not_turned_on && outcome == FirstRunOutcome::SetupIncomplete {
                                 self.strings.outcome_not_turned_on()
                             } else {
@@ -939,12 +944,30 @@ impl GuiApp {
                                 problem == super::Problem::InstallationIncomplete
                             }))
                         {
-                            ui.label(
-                                RichText::new(self.strings.onboarding_turn_on_help())
+                            if no_automatic_route {
+                                ui.label(
+                                    RichText::new(
+                                        self.strings.onboarding_no_automatic_route_help(),
+                                    )
                                     .color(palette.muted),
-                            );
-                            if !turn_on_in_summary {
-                                self.turn_on_button(ui, palette, !quick_picker_is_primary);
+                                );
+                                if theme::secondary_button(
+                                    ui,
+                                    palette,
+                                    self.strings.first_run_check_again(),
+                                )
+                                .clicked()
+                                {
+                                    self.refresh_diagnostics(true);
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new(self.strings.onboarding_turn_on_help())
+                                        .color(palette.muted),
+                                );
+                                if !turn_on_in_summary {
+                                    self.turn_on_button(ui, palette, !quick_picker_is_primary);
+                                }
                             }
                             if self.status.is_error() {
                                 ui.colored_label(palette.danger, self.status.text());
