@@ -1026,14 +1026,28 @@ impl PickerApp {
     }
 
     fn apply_instance_request(&mut self, request: PickerRequest) -> bool {
-        if request == PickerRequest::Focus {
-            return true;
-        }
         let Ok(policy) = wayexpand_core::load_organization_policy() else {
             self.clipboard_fallback_allowed = false;
+            self.safe_direct_insert = false;
             self.rebuild_search_index();
             return false;
         };
+        if request == PickerRequest::Focus {
+            if let Some(path) = self.config_path.clone() {
+                if self
+                    .refresh_copy_only_config_with_policy(&path, &policy)
+                    .is_err()
+                {
+                    self.clipboard_fallback_allowed = false;
+                    self.safe_direct_insert = false;
+                    self.target_focus = None;
+                    self.rebuild_search_index();
+                    return false;
+                }
+                self.rebuild_search_index();
+            }
+            return true;
+        }
         self.apply_copy_only_request_with_policy(&policy)
     }
 
@@ -4085,6 +4099,68 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
                 .any(|expansion| expansion.trigger == ";new"));
             assert!(!app.safe_direct_insert);
             assert!(app.target_focus.is_none());
+            assert!(app.search_index.iter().any(|entry| entry.trigger == ";new"));
+            assert!(!app.search_index.iter().any(|entry| entry.trigger == ";old"));
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn focus_request_refreshes_the_latest_saved_library_and_policy() {
+            let path = std::env::temp_dir().join(format!(
+                "wayexpand-picker-focus-refresh-{}-{}.toml",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';old'\nreplacement = 'Old library'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let loaded = wayexpand_core::Config::load_versioned(&path).unwrap();
+            let mut app = PickerApp::new(
+                loaded.config,
+                loaded.revision,
+                crate::lang::Language::English,
+                crate::colorpack::ColorPack::Default,
+                true,
+                true,
+                true,
+                Some(super::super::FocusTarget {
+                    generation: 1,
+                    token: "current-target".into(),
+                }),
+            );
+            app.config_path = Some(path.clone());
+
+            std::fs::write(
+                &path,
+                "[organization]\nsafe_mode = true\nrequire_verified_insert_target = true\n\
+                 [[expansion]]\ntrigger = ';new'\nreplacement = 'New library'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+
+            assert!(app.apply_instance_request(super::super::PickerRequest::Focus));
+
+            assert!(app
+                .config
+                .expansion
+                .iter()
+                .any(|item| item.trigger == ";new"));
+            assert!(!app
+                .config
+                .expansion
+                .iter()
+                .any(|item| item.trigger == ";old"));
+            assert!(!app.clipboard_fallback_allowed);
+            assert!(app.safe_direct_insert);
+            assert!(app.target_focus.is_some());
             assert!(app.search_index.iter().any(|entry| entry.trigger == ";new"));
             assert!(!app.search_index.iter().any(|entry| entry.trigger == ";old"));
             let _ = std::fs::remove_file(path);
