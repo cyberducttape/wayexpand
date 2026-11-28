@@ -644,7 +644,11 @@ impl GuiApp {
                 )
             );
         let quick_picker_available = !self.config.expansion.is_empty() && picker_copy_allowed;
-        let no_automatic_route = !route_ready && !setup_check_pending && recommendation.is_none();
+        // `recommendation` above describes the leading route candidate, even
+        // when it is unsupported. `recommended_route` is present only when
+        // setup has an actual route it can configure.
+        let no_automatic_route =
+            !route_ready && !setup_check_pending && self.recommended_route.is_none();
         let quick_picker_is_primary = quick_picker_available && no_automatic_route;
         let status_value = |key: &str| {
             self.daemon_status
@@ -1195,15 +1199,22 @@ impl GuiApp {
                                     self.strings.confirmed_in_application(application)
                                 },
                             );
-                        } else if !route_ready {
-                            ui.label(
-                                RichText::new(self.strings.first_run_test_needs_connection())
-                                    .color(palette.muted),
-                            );
                         } else if test_snippet.is_none() {
                             ui.label(
                                 RichText::new(self.strings.first_run_test_needs_snippet())
                                     .color(palette.muted),
+                            );
+                        } else if !route_ready && quick_picker_available {
+                            ui.label(
+                                RichText::new(self.strings.first_run_test_needs_connection())
+                                    .color(palette.muted),
+                            );
+                        } else if !route_ready {
+                            ui.label(
+                                RichText::new(
+                                    self.strings.first_run_test_needs_connection_insert_only(),
+                                )
+                                .color(palette.muted),
                             );
                         } else if !replacement_test_admitted {
                             ui.colored_label(
