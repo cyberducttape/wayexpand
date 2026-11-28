@@ -10,7 +10,7 @@
 //! pastes and closes it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     hash::{Hash, Hasher},
     io::{Read, Write},
@@ -32,7 +32,7 @@ use eframe::egui::{self, Color32, RichText, TextEdit};
 use wayexpand_core::{
     form_fields, render_template_preview, render_template_with_cursor, template_variables, Config,
     ConfigRevision, ExpansionConfig, ExpansionDelivery, FormField, FormFieldKind, FormValues,
-    TemplateContext,
+    SnippetLibrary, TemplateContext,
 };
 
 use crate::{
@@ -773,9 +773,50 @@ impl SearchEntry {
     }
 }
 
+#[cfg(test)]
 fn preview_dependencies(template: &str) -> PreviewDependencies {
+    preview_dependencies_with_snippets(template, &SnippetLibrary::default())
+}
+
+fn preview_dependencies_with_snippets(
+    template: &str,
+    snippets: &SnippetLibrary,
+) -> PreviewDependencies {
     let mut dependencies = PreviewDependencies::default();
+    collect_preview_dependencies(
+        template,
+        snippets,
+        0,
+        &mut HashSet::new(),
+        &mut dependencies,
+    );
+    dependencies
+}
+
+fn collect_preview_dependencies(
+    template: &str,
+    snippets: &SnippetLibrary,
+    depth: usize,
+    visiting: &mut HashSet<String>,
+    dependencies: &mut PreviewDependencies,
+) {
     for name in template_variables(template) {
+        if let Some(trigger) = name.strip_prefix("snippet:") {
+            let trigger = trigger.trim();
+            if depth >= 8 || !visiting.insert(trigger.to_owned()) {
+                dependencies.uncached = true;
+                continue;
+            }
+            if let Some(included) = snippets.get(trigger) {
+                collect_preview_dependencies(included, snippets, depth + 1, visiting, dependencies);
+            } else {
+                // Match the renderer's error behavior conservatively: an
+                // unresolved include must not become a persistent cached row.
+                dependencies.uncached = true;
+            }
+            visiting.remove(trigger);
+            continue;
+        }
         let clock = name.split(':').next().unwrap_or(name);
         let base = clock
             .find(['+', '-'])
@@ -806,7 +847,6 @@ fn preview_dependencies(template: &str) -> PreviewDependencies {
             _ => {}
         }
     }
-    dependencies
 }
 
 impl PreviewDependencies {
@@ -955,10 +995,16 @@ impl PickerApp {
         clipboard_fallback_allowed: bool,
         target_focus: Option<FocusTarget>,
     ) -> Self {
+        let template_context = config.template_context(None);
         let preview_dependencies = config
             .expansion
             .iter()
-            .map(|expansion| preview_dependencies(&expansion.replacement))
+            .map(|expansion| {
+                preview_dependencies_with_snippets(
+                    &expansion.replacement,
+                    &template_context.snippets,
+                )
+            })
             .collect();
         Self {
             search_index: config
@@ -972,7 +1018,7 @@ impl PickerApp {
                     )
                 })
                 .collect(),
-            template_context: config.template_context(None),
+            template_context,
             config,
             config_revision,
             cached_query: None,
@@ -1071,7 +1117,12 @@ impl PickerApp {
         self.preview_dependencies = config
             .expansion
             .iter()
-            .map(|expansion| preview_dependencies(&expansion.replacement))
+            .map(|expansion| {
+                preview_dependencies_with_snippets(
+                    &expansion.replacement,
+                    &self.template_context.snippets,
+                )
+            })
             .collect();
         self.config = config;
         self.preview_cache.clear();
@@ -4309,21 +4360,25 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
         fn clock_preview_changes_do_not_evict_static_previews() {
             let mut app = picker(
                 "[[expansion]]\ntrigger = ':static'\nreplacement = 'Fixed text'\n\n\
-                 [[expansion]]\ntrigger = ':date'\nreplacement = '{{date}}'\n",
+                 [[expansion]]\ntrigger = ':date'\nreplacement = '{{date}}'\n\n\
+                 [[expansion]]\ntrigger = ':date-parent'\nreplacement = '{{snippet::date}}'\n",
                 false,
             );
             app.template_context.unix_timestamp = 1_700_000_000;
             app.last_preview_context_refresh = std::time::Instant::now();
             let static_before = app.preview_at(0);
             let date_before = app.preview_at(1);
-            assert_eq!(app.preview_cache.len(), 2);
+            let included_date_before = app.preview_at(2);
+            assert_eq!(app.preview_cache.len(), 3);
 
             app.template_context.unix_timestamp += 86_400;
             app.last_preview_context_refresh = std::time::Instant::now();
             let date_after = app.preview_at(1);
+            let included_date_after = app.preview_at(2);
             assert_ne!(date_before, date_after);
+            assert_ne!(included_date_before, included_date_after);
             assert_eq!(app.preview_at(0), static_before);
-            assert_eq!(app.preview_cache.len(), 2);
+            assert_eq!(app.preview_cache.len(), 3);
         }
 
         #[test]
@@ -4351,6 +4406,18 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
                     "dynamic template {template:?} must not be persistently cached"
                 );
             }
+            let included = std::collections::HashMap::from([(
+                ":generated".to_owned(),
+                std::sync::Arc::<str>::from("{{uuid}}"),
+            )]);
+            assert!(
+                super::super::preview_dependencies_with_snippets(
+                    "{{snippet::generated}}",
+                    &included,
+                )
+                .uncached,
+                "included generated values must not be persistently cached"
+            );
 
             let mut app = picker(
                 "[[expansion]]\ntrigger = ':uuid'\nreplacement = '{{uuid}}'\n",
