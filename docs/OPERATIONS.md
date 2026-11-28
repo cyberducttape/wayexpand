@@ -105,8 +105,9 @@ For the first-run path, use `wayexpand setup --check` to inspect the detected
 desktop, installation identity, PATH resolution, and setup recommendation.
 An absent user configuration is reported as `not_configured`, not as a broken
 installation; the read-only check leaves it untouched, and `setup --apply`
-creates it from the bundled starter template. A present but invalid
-configuration remains a failure and is not overwritten. Then run
+creates a private empty configuration. Opening the GUI adds a harmless starter
+snippet for the first-run test. A present but invalid configuration remains a
+failure and is not overwritten. Then run
 `wayexpand setup --apply`. Interactive setup offers a real-app test
 using an enabled static snippet. The harmless tutorial snippet is preferred,
 then `;;hello`, then another eligible static snippet; the sample is not
