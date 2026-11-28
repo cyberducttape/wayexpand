@@ -2611,6 +2611,84 @@ fn the_guide_adds_its_example_without_offering_it_as_an_undo() {
 }
 
 #[test]
+fn first_run_does_not_queue_a_duplicate_example_while_startup_save_is_pending() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-pending-example-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let config = Config {
+        expansion: vec![import_expansion(":existing", "Existing snippet")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_visible = true;
+    let (sender, _receiver) = std::sync::mpsc::sync_channel(4);
+    app.runtime_sender = Some(sender);
+    app.ensure_onboarding_test_snippet();
+
+    let pending = app
+        .pending_save
+        .as_ref()
+        .expect("startup should queue the harmless example asynchronously");
+    assert_eq!(pending.candidate.expansion.len(), 2);
+    assert_eq!(
+        pending
+            .candidate
+            .expansion
+            .iter()
+            .filter(|expansion| expansion.tags.iter().any(|tag| tag == "tutorial"))
+            .count(),
+        1
+    );
+
+    assert!(!app.create_test_snippet());
+    assert_eq!(
+        app.pending_save.as_ref().unwrap().candidate.expansion.len(),
+        2,
+        "a click during the first save must not queue a second tutorial trigger"
+    );
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 1200.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_editor(ui, &palette);
+        },
+    );
+    let semantics = format!(
+        "{:?}",
+        frame
+            .platform_output
+            .accesskit_update
+            .expect("accessible")
+            .nodes
+    );
+    assert!(
+        semantics.contains(app.strings.status_saving()),
+        "{semantics}"
+    );
+    assert!(
+        !semantics.contains(app.strings.create_test_snippet()),
+        "the creation action should stay hidden until the queued example commits"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn first_run_screen_renders_and_creates_a_real_test_expansion() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-first-run-{}.toml",

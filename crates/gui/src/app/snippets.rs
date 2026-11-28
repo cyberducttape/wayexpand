@@ -116,6 +116,12 @@ impl GuiApp {
         show_onboarding: bool,
         record_undo: bool,
     ) -> bool {
+        // Startup may already be saving the guide's example while the first
+        // frame is being drawn. Refuse a second copy so queued saves cannot
+        // combine two snippets with the same trigger and fail validation.
+        if show_onboarding && self.onboarding_test_snippet_exists_or_queued() {
+            return false;
+        }
         let base_trigger = ";hello";
         let mut trigger = base_trigger.to_owned();
         let mut suffix = 2;

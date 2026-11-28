@@ -172,11 +172,21 @@ impl GuiApp {
         let config_identity = self.path.to_string_lossy().into_owned();
         if !self.onboarding_visible
             || self.onboarding_test_snippet_created_for.as_deref() == Some(config_identity.as_str())
-            || onboarding_test_snippet(&self.config).is_some()
-            || self
-                .pending_save
-                .as_ref()
-                .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
+            || self.onboarding_test_snippet_exists_or_queued()
+        {
+            return;
+        }
+        // Failure is reported by create_test_snippet itself; nothing follows.
+        let _ = self.add_onboarding_example();
+    }
+
+    /// The guide may be rendered before the asynchronous save that adds its
+    /// example has committed. Keep the create action unavailable while any
+    /// saved, queued, conflicted, or failed candidate already contains it.
+    pub(super) fn onboarding_test_snippet_save_pending(&self) -> bool {
+        self.pending_save
+            .as_ref()
+            .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
             || self
                 .queued_save
                 .as_ref()
@@ -185,15 +195,18 @@ impl GuiApp {
                 .conflicted_save
                 .as_ref()
                 .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
-            || self
-                .failed_save
-                .as_ref()
-                .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
-        {
-            return;
-        }
-        // Failure is reported by create_test_snippet itself; nothing follows.
-        let _ = self.add_onboarding_example();
+    }
+
+    pub(super) fn onboarding_test_snippet_save_failed(&self) -> bool {
+        self.failed_save
+            .as_ref()
+            .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
+    }
+
+    pub(super) fn onboarding_test_snippet_exists_or_queued(&self) -> bool {
+        onboarding_test_snippet(&self.config).is_some()
+            || self.onboarding_test_snippet_save_pending()
+            || self.onboarding_test_snippet_save_failed()
     }
 
     /// Record the tutorial only after its config save has committed. The
@@ -593,6 +606,10 @@ impl GuiApp {
         };
         let test_snippet = onboarding_test_snippet(&self.config)
             .map(|expansion| (expansion.trigger.clone(), expansion.replacement.clone()));
+        let test_snippet_save_pending =
+            test_snippet.is_none() && self.onboarding_test_snippet_save_pending();
+        let test_snippet_save_failed =
+            test_snippet.is_none() && self.onboarding_test_snippet_save_failed();
         let picker_policy = crate::picker::PickerPolicy::merge(
             &self.config.organization,
             self.administrator_policy.as_ref(),
@@ -1167,6 +1184,16 @@ impl GuiApp {
                                 self.strings.first_run_expected_output(),
                                 &[replacement],
                             ));
+                        } else if test_snippet_save_pending {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(self.strings.status_saving())
+                                        .color(palette.muted),
+                                );
+                            });
+                        } else if test_snippet_save_failed {
+                            ui.colored_label(palette.warning, self.status.text());
                         } else {
                             ui.label(
                                 RichText::new(self.strings.onboarding_snippet_help())
