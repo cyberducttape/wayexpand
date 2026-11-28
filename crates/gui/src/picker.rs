@@ -788,6 +788,10 @@ fn preview_dependencies(template: &str) -> PreviewDependencies {
             }
             "username" | "hostname" => dependencies.host_context = true,
             _ if name == "clipboard"
+                || name == "uuid"
+                || name.starts_with("uuid:")
+                || name.starts_with("random:")
+                || name.starts_with("choice:")
                 || name.starts_with("env:")
                 || name.starts_with("context:")
                 || name.starts_with("field:")
@@ -4332,6 +4336,21 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
             let id = app.config.expansion[0].id.clone();
             let _ = app.preview_at(0);
             assert!(!app.preview_cache.contains_key(&id));
+        }
+
+        #[test]
+        fn generated_and_choice_previews_are_not_persistently_cached() {
+            for template in [
+                "{{uuid}}",
+                "{{uuid:incident}}",
+                "{{random:digits:6}}",
+                "{{choice:region}}",
+            ] {
+                assert!(
+                    super::super::preview_dependencies(template).uncached,
+                    "dynamic template {template:?} must not be persistently cached"
+                );
+            }
         }
 
         #[test]
