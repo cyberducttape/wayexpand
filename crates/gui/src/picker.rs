@@ -4351,6 +4351,16 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
                     "dynamic template {template:?} must not be persistently cached"
                 );
             }
+
+            let mut app = picker(
+                "[[expansion]]\ntrigger = ':uuid'\nreplacement = '{{uuid}}'\n",
+                false,
+            );
+            let id = app.config.expansion[0].id.clone();
+            let first = app.preview_at(0);
+            let second = app.preview_at(0);
+            assert_ne!(first, second, "UUID preview should be rendered again");
+            assert!(!app.preview_cache.contains_key(&id));
         }
 
         #[test]
