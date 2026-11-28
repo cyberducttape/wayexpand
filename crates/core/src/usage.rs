@@ -31,6 +31,12 @@ const SECONDS_PER_DAY: u64 = 86_400;
 const USAGE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 static USAGE_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Latest process-local sequence assigned to an applied expansion event.
 /// Hosts can use this to establish a precise boundary for clearing buffered
 /// usage events without coupling the engine to a persistence worker.
@@ -48,7 +54,7 @@ struct UsageLock(fs::File);
 
 impl UsageLock {
     fn acquire(path: &Path) -> std::io::Result<Self> {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = parent_directory(path);
         let name = path
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new(USAGE_FILE));
@@ -146,10 +152,7 @@ pub struct UsageSaveOutcome {
 
 /// Where usage statistics for `config_path` are kept.
 pub fn usage_stats_path(config_path: &Path) -> PathBuf {
-    config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(USAGE_FILE)
+    parent_directory(config_path).join(USAGE_FILE)
 }
 
 impl UsageStats {
@@ -345,7 +348,7 @@ impl UsageStats {
     }
 
     fn save_locked(&self, path: &Path) -> std::io::Result<UsageSaveOutcome> {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = parent_directory(path);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -501,6 +504,35 @@ mod locking_tests {
             1
         );
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn save_and_merge_sync_the_current_directory_for_bare_relative_paths() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(
+            "wayexpand-relative-usage-{}-{suffix}.json",
+            std::process::id()
+        );
+        let path = PathBuf::from(&name);
+        let lock_path = PathBuf::from(format!(".{name}.wayexpand.lock"));
+
+        let mut initial = UsageStats::default();
+        initial.record(&event("example"));
+        initial.save(&path).unwrap();
+
+        let mut delta = UsageStats::default();
+        delta.record(&event("example"));
+        UsageStats::merge_and_save(&path, &delta).unwrap();
+
+        assert_eq!(
+            UsageStats::load(&path).unwrap().snippets["example"].count,
+            2
+        );
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(lock_path);
     }
 
     #[test]
