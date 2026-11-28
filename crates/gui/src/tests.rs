@@ -2663,6 +2663,49 @@ fn a_full_background_queue_keeps_the_edit_and_retries_it() {
 }
 
 #[test]
+fn a_stopped_background_worker_keeps_the_edit_without_retrying_forever() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-stopped-save-worker-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let config = Config {
+        expansion: vec![import_expansion(":worker", "before")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<runtime::Request>(1);
+    drop(receiver);
+    app.runtime_sender = Some(sender);
+
+    let mut candidate = app.config.clone();
+    candidate.expansion[0].replacement = "after".into();
+    assert!(!app.queue_save_config(
+        candidate,
+        SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        }
+    ));
+    assert_eq!(
+        app.failed_save
+            .as_ref()
+            .expect("the disconnected worker must not discard the edit")
+            .candidate
+            .expansion[0]
+            .replacement,
+        "after"
+    );
+    assert!(app.queued_save.is_none());
+    assert!(app.save_retry_at.is_none());
+    assert_eq!(app.status.tone_for_test(), StatusTone::Error);
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn first_run_does_not_queue_a_duplicate_example_while_startup_save_is_pending() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-first-run-pending-example-{}.toml",

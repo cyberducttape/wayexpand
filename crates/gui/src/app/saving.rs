@@ -2,6 +2,11 @@
 
 use crate::*;
 
+enum SaveDispatchFailure {
+    QueueFull(Box<PendingSave>),
+    WorkerStopped(Box<PendingSave>),
+}
+
 impl GuiApp {
     pub(crate) fn remember_undo(&mut self, previous: Config) {
         let Some(entry) = UndoEntry::between(&previous, &self.config) else {
@@ -54,12 +59,29 @@ impl GuiApp {
     }
 
     pub(crate) fn dispatch_save(&mut self, pending: PendingSave) -> bool {
-        if let Some(pending) = self.try_dispatch_save(pending) {
-            self.defer_save_for_retry(pending);
+        match self.try_dispatch_save(pending) {
+            Ok(()) => true,
+            Err(failure) => self.retain_dispatch_failure(failure),
         }
-        // A full worker queue is temporary backpressure, not a rejected edit.
-        // The candidate is retained and retried from the GUI event loop.
-        true
+    }
+
+    fn retain_dispatch_failure(&mut self, failure: SaveDispatchFailure) -> bool {
+        match failure {
+            SaveDispatchFailure::QueueFull(pending) => {
+                // Temporary backpressure: retain the edit and retry from the
+                // GUI event loop when the bounded worker queue has capacity.
+                self.defer_save_for_retry(*pending);
+                true
+            }
+            SaveDispatchFailure::WorkerStopped(pending) => {
+                // A disconnected worker will never accept another request.
+                // Keep the edit in the explicit retry/discard surface instead
+                // of spinning forever on a retry timer.
+                self.keep_failed_save(*pending);
+                self.status = Status::error(self.strings.background_runtime_stopped());
+                false
+            }
+        }
     }
 
     fn defer_save_for_retry(&mut self, pending: PendingSave) {
@@ -72,7 +94,7 @@ impl GuiApp {
 
     /// Start saving `pending`, or hand it back if the background queue is
     /// full so the change can be retained for retry.
-    fn try_dispatch_save(&mut self, pending: PendingSave) -> Option<PendingSave> {
+    fn try_dispatch_save(&mut self, pending: PendingSave) -> Result<(), SaveDispatchFailure> {
         let request_id = pending.request_id;
         let Some(sender) = self.runtime_sender.as_ref() else {
             // Headless unit tests construct GuiApp without the application
@@ -85,24 +107,28 @@ impl GuiApp {
             );
             self.pending_save = Some(pending);
             self.finish_save(request_id, result);
-            return None;
+            return Ok(());
         };
-        if sender
-            .try_send(runtime::Request::SaveConfig {
-                request_id,
-                path: self.path.clone(),
-                candidate: Box::new(pending.candidate.clone()),
-                base_document: Box::new(self.config_document.clone()),
-                expected_revision: self.config_revision.clone(),
-            })
-            .is_err()
-        {
-            self.status = Status::warning(self.strings.status_save_busy());
-            return Some(pending);
+        let request = runtime::Request::SaveConfig {
+            request_id,
+            path: self.path.clone(),
+            candidate: Box::new(pending.candidate.clone()),
+            base_document: Box::new(self.config_document.clone()),
+            expected_revision: self.config_revision.clone(),
+        };
+        match sender.try_send(request) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.status = Status::warning(self.strings.status_save_busy());
+                return Err(SaveDispatchFailure::QueueFull(Box::new(pending)));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                return Err(SaveDispatchFailure::WorkerStopped(Box::new(pending)));
+            }
         }
         self.pending_save = Some(pending);
         self.status = Status::info(self.strings.status_saving());
-        None
+        Ok(())
     }
 
     /// Keep a change that could not be saved for an explicit retry or
@@ -151,8 +177,8 @@ impl GuiApp {
                     attempts: 0,
                     ..failed
                 };
-                if let Some(retry) = self.try_dispatch_save(retry) {
-                    self.defer_save_for_retry(retry);
+                if let Err(failure) = self.try_dispatch_save(retry) {
+                    self.retain_dispatch_failure(failure);
                 }
             }
             Err(conflicts) => {
@@ -197,8 +223,8 @@ impl GuiApp {
                 }
             }
         }
-        if let Some(queued) = self.try_dispatch_save(queued) {
-            self.defer_save_for_retry(queued);
+        if let Err(failure) = self.try_dispatch_save(queued) {
+            self.retain_dispatch_failure(failure);
         }
     }
 
@@ -515,8 +541,8 @@ impl GuiApp {
                 if let Some(queued) = self.queued_save.take() {
                     merged = combine_changes(merged, queued);
                 }
-                if let Some(merged) = self.try_dispatch_save(merged) {
-                    self.defer_save_for_retry(merged);
+                if let Err(failure) = self.try_dispatch_save(merged) {
+                    self.retain_dispatch_failure(failure);
                 }
             }
             Err(conflicts) => {
