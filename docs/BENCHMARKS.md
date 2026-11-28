@@ -71,22 +71,25 @@ rescored. Fixtures contain synthetic lowercase triggers and descriptions at
 iteration only; they exclude GUI event processing, result selection, rendering,
 and configuration construction.
 
-An exploratory Criterion `--quick` run on an AMD Ryzen 7 7735U / Linux x86_64
-with Rust 1.96.0 measured:
+Criterion's default sampling on an AMD Ryzen 7 7735U / Linux x86_64 with Rust
+1.96.0 (100 samples, 3 s warmup, 5 s target measurement) measured:
 
 | Entries | Full scan | Extended query candidates |
 | ---: | ---: | ---: |
-| 100 | 15.75 µs | 16.59 µs |
-| 1,000 | 173.56 µs | 41.12 µs |
-| 5,000 | 875.98 µs | 248.81 µs |
-| 10,000 | 1.762 ms | 510.84 µs |
+| 100 | 16.00 µs | 15.92 µs |
+| 1,000 | 187.45 µs | 41.74 µs |
+| 5,000 | 879.94 µs | 246.74 µs |
+| 10,000 | 1.756 ms | 509.72 µs |
 
-This short run is indicative only, not a stable baseline or p95 latency
-measurement. The 10,000-entry scorer remains well below the proposed 50 ms
-search target in this fixture, and extension filtering substantially narrows
-the later query. Current evidence does not justify a debounce or a search
-database. Recheck with normal Criterion sampling and a representative library
-before changing search behavior for performance.
+Criterion's reported 95% intervals were 15.76–16.44 µs / 15.87–15.98 µs
+(100 entries), 179.96–197.00 µs / 41.19–42.42 µs (1,000), 876.68–884.09 µs /
+246.18–247.45 µs (5,000), and 1.753–1.761 ms / 508.61–511.09 µs (10,000),
+shown as full scan / extension. These are scorer-only results, not end-to-end
+latency or p95 user-visible measurements. The 10,000-entry full scan remains
+well below the proposed 50 ms search target in this fixture, and extension
+filtering substantially narrows the later query. Current evidence does not
+justify a debounce or a search database; repeat on representative libraries
+and reference desktops before changing search behavior for performance.
 
 Run it with:
 
