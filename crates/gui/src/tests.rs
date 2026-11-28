@@ -4165,6 +4165,33 @@ fn arrow_keys_move_the_selection_through_the_snippet_list() {
 }
 
 #[test]
+fn first_run_hides_the_library_sidebar_on_compact_windows() {
+    let mut app = header_test_app("first-run-sidebar-width");
+    app.onboarding_visible = true;
+
+    for (width, expect_sidebar) in [(800.0, false), (1000.0, true)] {
+        let ctx = egui::Context::default();
+        run_gui_test_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let available_before = ui.available_width();
+                let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+                app.render_snippet_list(ui, &palette);
+                let available_after = ui.available_width();
+                assert_eq!(available_before > available_after, expect_sidebar);
+            },
+        );
+    }
+}
+
+#[test]
 fn toolbar_leaves_room_for_the_editor_and_never_overlaps_its_brand() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-toolbar-fit-{}.toml",

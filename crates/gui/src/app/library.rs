@@ -104,7 +104,7 @@ impl GuiApp {
         // The guide needs the full workspace width on compact windows. The
         // user can leave onboarding to browse or edit the library; wider
         // windows keep it visible beside the setup steps.
-        if self.onboarding_visible && root.available_width() < 800.0 {
+        if self.onboarding_visible && root.available_width() < 900.0 {
             return;
         }
         // Proportional first-open width so a small window still leaves the
