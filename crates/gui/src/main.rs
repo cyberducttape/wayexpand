@@ -10,6 +10,7 @@ mod lang;
 mod library;
 mod persistence;
 mod picker;
+mod picker_search;
 mod playground;
 mod preview;
 mod recovery;

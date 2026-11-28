@@ -60,6 +60,40 @@ Run it with:
 cargo bench --locked -p wayexpand-core --bench matcher
 ```
 
+### Quick Picker changed-query scoring: 2026-11-28
+
+`crates/gui/benches/gui_edit.rs` now benchmarks the same normalized scoring
+function used by the Quick Picker. It compares a full scan for
+`:snippet0000` with the existing incremental path after extending
+`:snippet000` to that query, where the previous query's matching indices are
+rescored. Fixtures contain synthetic lowercase triggers and descriptions at
+100, 1,000, 5,000, and 10,000 entries. These times cover scoring and candidate
+iteration only; they exclude GUI event processing, result selection, rendering,
+and configuration construction.
+
+An exploratory Criterion `--quick` run on an AMD Ryzen 7 7735U / Linux x86_64
+with Rust 1.96.0 measured:
+
+| Entries | Full scan | Extended query candidates |
+| ---: | ---: | ---: |
+| 100 | 15.75 µs | 16.59 µs |
+| 1,000 | 173.56 µs | 41.12 µs |
+| 5,000 | 875.98 µs | 248.81 µs |
+| 10,000 | 1.762 ms | 510.84 µs |
+
+This short run is indicative only, not a stable baseline or p95 latency
+measurement. The 10,000-entry scorer remains well below the proposed 50 ms
+search target in this fixture, and extension filtering substantially narrows
+the later query. Current evidence does not justify a debounce or a search
+database. Recheck with normal Criterion sampling and a representative library
+before changing search behavior for performance.
+
+Run it with:
+
+```sh
+cargo bench --locked -p wayexpand-gui --bench gui_edit -- quick_picker_query_ranking
+```
+
 ## Baseline: 2026-10-01
 
 Captured on an AMD Ryzen 7 7735U (16 logical CPUs), Linux x86_64, with
