@@ -60,6 +60,7 @@ const PICKER_FOCUS_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PICKER_FOCUS_CLIENTS: usize = 16;
 const PICKER_FOCUS_ACK: u8 = 0x06;
 const PICKER_FOCUS_REJECTED: u8 = 0x15;
+const PICKER_REQUEST_REJECTED: u8 = 0x17;
 /// The live picker accepted the request and asked the compositor for focus,
 /// but focus was not confirmed in time. Wayland compositors may refuse focus
 /// without an activation token, so this still means "a picker is open"; the
@@ -69,7 +70,7 @@ const PICKER_FOCUS_UNCONFIRMED: u8 = 0x16;
 /// Owns the one picker instance for this login session. Its lifetime also
 /// anchors Wayland clipboard ownership; closing the picker releases both.
 struct PickerInstance {
-    focus_requests: Receiver<()>,
+    focus_requests: Receiver<PickerRequest>,
     focus_request_state: Arc<Mutex<FocusRequestState>>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
     stop: Arc<AtomicBool>,
@@ -80,7 +81,15 @@ struct PickerInstance {
 #[derive(Default)]
 struct FocusRequestState {
     pending: bool,
-    acknowledgements: Vec<SyncSender<bool>>,
+    copy_only: bool,
+    acknowledgements: Vec<SyncSender<Option<bool>>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PickerRequest {
+    #[default]
+    Focus,
+    CopyOnly,
 }
 
 struct PickerSocket {
@@ -103,12 +112,12 @@ impl Drop for PickerSocket {
 
 impl PickerInstance {
     /// Returns `None` after asking an existing picker to focus itself.
-    fn acquire() -> anyhow::Result<Option<Self>> {
+    fn acquire(copy_only: bool) -> anyhow::Result<Option<Self>> {
         let runtime_dir = picker_runtime_dir()?;
-        Self::acquire_at(&runtime_dir.join(PICKER_SOCKET_NAME))
+        Self::acquire_at(&runtime_dir.join(PICKER_SOCKET_NAME), copy_only)
     }
 
-    fn acquire_at(socket_path: &Path) -> anyhow::Result<Option<Self>> {
+    fn acquire_at(socket_path: &Path, copy_only: bool) -> anyhow::Result<Option<Self>> {
         validate_private_runtime_dir(
             socket_path
                 .parent()
@@ -116,7 +125,7 @@ impl PickerInstance {
         )?;
 
         for _ in 0..2 {
-            if request_existing_picker(socket_path)? {
+            if request_existing_picker(socket_path, copy_only)? {
                 return Ok(None);
             }
 
@@ -179,22 +188,28 @@ impl PickerInstance {
         }
 
         // A competing launch won the bind race. Ask it to focus and exit.
-        request_existing_picker(socket_path).map(|_| None)
+        request_existing_picker(socket_path, copy_only).map(|_| None)
     }
 
-    fn take_focus_request(&self) -> Vec<SyncSender<bool>> {
-        let mut received = false;
-        while self.focus_requests.try_recv().is_ok() {
-            received = true;
-        }
-        if !received {
-            return Vec::new();
+    fn take_focus_request(&self) -> Option<(PickerRequest, Vec<SyncSender<Option<bool>>>)> {
+        let mut request = self.focus_requests.try_recv().ok()?;
+        while let Ok(next) = self.focus_requests.try_recv() {
+            if next == PickerRequest::CopyOnly {
+                request = PickerRequest::CopyOnly;
+            }
         }
         let Ok(mut state) = self.focus_request_state.lock() else {
-            return Vec::new();
+            return None;
         };
+        if !state.pending {
+            return None;
+        }
+        if state.copy_only {
+            request = PickerRequest::CopyOnly;
+        }
         state.pending = false;
-        std::mem::take(&mut state.acknowledgements)
+        state.copy_only = false;
+        Some((request, std::mem::take(&mut state.acknowledgements)))
     }
 
     fn set_repaint_context(&self, context: egui::Context) {
@@ -218,7 +233,7 @@ impl Drop for PickerInstance {
 
 fn serve_picker_requests(
     listener: UnixListener,
-    sender: SyncSender<()>,
+    sender: SyncSender<PickerRequest>,
     stop: Arc<AtomicBool>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
     focus_request_state: Arc<Mutex<FocusRequestState>>,
@@ -239,7 +254,7 @@ fn serve_picker_requests(
                 if clients.len() >= MAX_PICKER_FOCUS_CLIENTS {
                     let mut stream = stream;
                     let _ = stream.set_read_timeout(Some(PICKER_SOCKET_READ_TIMEOUT));
-                    if read_focus_request(&mut stream) {
+                    if read_focus_request(&mut stream).is_some() {
                         let _ = stream.write_all(&[PICKER_FOCUS_REJECTED]);
                     }
                     continue;
@@ -274,7 +289,7 @@ fn serve_picker_requests(
 
 fn serve_focus_request(
     mut stream: UnixStream,
-    sender: SyncSender<()>,
+    sender: SyncSender<PickerRequest>,
     stop: Arc<AtomicBool>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
     focus_request_state: Arc<Mutex<FocusRequestState>>,
@@ -282,8 +297,9 @@ fn serve_focus_request(
     let _ = stream.set_read_timeout(Some(PICKER_SOCKET_READ_TIMEOUT));
     let (acknowledgement, acknowledged) = mpsc::sync_channel(1);
     let accepted = !stop.load(Ordering::Acquire)
-        && read_focus_request(&mut stream)
-        && queue_focus_request(&sender, &focus_request_state, acknowledgement);
+        && read_focus_request(&mut stream).is_some_and(|request| {
+            queue_focus_request(&sender, &focus_request_state, request, acknowledgement)
+        });
     if accepted {
         if let Ok(context) = repaint_context.lock() {
             if let Some(context) = context.as_ref() {
@@ -295,10 +311,11 @@ fn serve_focus_request(
         PICKER_FOCUS_REJECTED
     } else {
         match acknowledged.recv_timeout(PICKER_FOCUS_ACK_TIMEOUT) {
-            Ok(true) => PICKER_FOCUS_ACK,
+            Ok(Some(true)) => PICKER_FOCUS_ACK,
+            Ok(None) => PICKER_REQUEST_REJECTED,
             // Focus was requested but not granted, or the UI was slow to
             // report it; the picker is still running either way.
-            Ok(false) | Err(mpsc::RecvTimeoutError::Timeout) => PICKER_FOCUS_UNCONFIRMED,
+            Ok(Some(false)) | Err(mpsc::RecvTimeoutError::Timeout) => PICKER_FOCUS_UNCONFIRMED,
             // The picker dropped the request while closing.
             Err(mpsc::RecvTimeoutError::Disconnected) => PICKER_FOCUS_REJECTED,
         }
@@ -307,23 +324,30 @@ fn serve_focus_request(
 }
 
 fn queue_focus_request(
-    sender: &SyncSender<()>,
+    sender: &SyncSender<PickerRequest>,
     state: &Arc<Mutex<FocusRequestState>>,
-    acknowledgement: SyncSender<bool>,
+    request: PickerRequest,
+    acknowledgement: SyncSender<Option<bool>>,
 ) -> bool {
     let Ok(mut state) = state.lock() else {
         return false;
     };
     state.acknowledgements.push(acknowledgement);
+    state.copy_only |= request == PickerRequest::CopyOnly;
     if state.pending {
         return true;
     }
-    match sender.try_send(()) {
-        Ok(()) | Err(mpsc::TrySendError::Full(())) => {
+    let request = if state.copy_only {
+        PickerRequest::CopyOnly
+    } else {
+        PickerRequest::Focus
+    };
+    match sender.try_send(request) {
+        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {
             state.pending = true;
             true
         }
-        Err(mpsc::TrySendError::Disconnected(())) => {
+        Err(mpsc::TrySendError::Disconnected(_)) => {
             state.acknowledgements.pop();
             false
         }
@@ -332,9 +356,14 @@ fn queue_focus_request(
 
 /// Unix stream reads may return only part of an application-level request.
 /// Each connection carries exactly one fixed-size command.
-fn read_focus_request(stream: &mut UnixStream) -> bool {
+fn read_focus_request(stream: &mut UnixStream) -> Option<PickerRequest> {
     let mut request = [0u8; b"focus".len()];
-    stream.read_exact(&mut request).is_ok() && request == *b"focus"
+    stream.read_exact(&mut request).ok()?;
+    match &request {
+        b"focus" => Some(PickerRequest::Focus),
+        b"copy!" => Some(PickerRequest::CopyOnly),
+        _ => None,
+    }
 }
 
 fn picker_runtime_dir() -> anyhow::Result<PathBuf> {
@@ -380,18 +409,21 @@ fn remove_stale_picker_socket(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn request_existing_picker(socket_path: &Path) -> anyhow::Result<bool> {
+fn request_existing_picker(socket_path: &Path, copy_only: bool) -> anyhow::Result<bool> {
     match UnixStream::connect(socket_path) {
         Ok(mut stream) => {
             stream.set_write_timeout(Some(PICKER_SOCKET_READ_TIMEOUT))?;
             stream.set_read_timeout(Some(PICKER_FOCUS_ACK_TIMEOUT + Duration::from_secs(1)))?;
-            stream.write_all(b"focus")?;
+            stream.write_all(if copy_only { b"copy!" } else { b"focus" })?;
             let mut response = [0u8; 1];
             stream.read_exact(&mut response)?;
             match response[0] {
                 PICKER_FOCUS_ACK | PICKER_FOCUS_UNCONFIRMED => Ok(true),
                 PICKER_FOCUS_REJECTED => {
                     anyhow::bail!("the existing picker is shutting down and could not accept the focus request; try opening it again")
+                }
+                PICKER_REQUEST_REJECTED => {
+                    anyhow::bail!("the existing picker cannot switch to copy-only mode because clipboard copying is disabled by policy")
                 }
                 _ => anyhow::bail!("the existing picker returned an invalid focus acknowledgment"),
             }
@@ -409,13 +441,12 @@ fn request_existing_picker(socket_path: &Path) -> anyhow::Result<bool> {
     }
 }
 
-/// Focus the existing picker without launching a helper process. Returns
-/// false when the caller should start the first picker instance.
-pub(crate) fn focus_existing_picker() -> anyhow::Result<bool> {
+/// Ask a live picker to permanently disable direct insertion for this session.
+pub(crate) fn focus_existing_picker_copy_only() -> anyhow::Result<bool> {
     let runtime_dir = picker_runtime_dir()?;
     let socket_path = runtime_dir.join(PICKER_SOCKET_NAME);
     validate_private_runtime_dir(&runtime_dir)?;
-    request_existing_picker(&socket_path)
+    request_existing_picker(&socket_path, true)
 }
 
 /// Rank `entry` against `query` (both compared case-insensitively). A
@@ -782,7 +813,7 @@ pub(crate) struct PickerApp {
     strings: Strings,
     palette: Palette,
     query: String,
-    pending_focus_acknowledgements: Vec<SyncSender<bool>>,
+    pending_focus_acknowledgements: Vec<SyncSender<Option<bool>>>,
     focus_ack_deadline: Option<Instant>,
     selected: usize,
     safe_direct_insert: bool,
@@ -912,6 +943,37 @@ impl PickerApp {
             workflow: None,
             show_unavailable: true,
         }
+    }
+
+    fn apply_instance_request(&mut self, request: PickerRequest) -> bool {
+        if request == PickerRequest::Focus {
+            return true;
+        }
+        if !self.clipboard_fallback_allowed {
+            return false;
+        }
+        if self.safe_direct_insert || self.target_focus.is_some() {
+            self.safe_direct_insert = false;
+            self.target_focus = None;
+            self.search_index = self
+                .config
+                .expansion
+                .iter()
+                .map(|expansion| {
+                    SearchEntry::from_expansion_with_policy(
+                        expansion,
+                        false,
+                        self.clipboard_fallback_allowed,
+                    )
+                })
+                .collect();
+            self.cached_query = None;
+            self.cached_revision = None;
+            self.cached_show_unavailable = None;
+            self.candidate_indices.clear();
+            self.result_indices.clear();
+        }
+        true
     }
 
     /// Cache matching snippet indices, best match first. Snippets the picker
@@ -1550,22 +1612,28 @@ fn bring_back(ctx: &egui::Context) {
 impl eframe::App for PickerApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
-        let focus_acknowledgements = if let Some(instance) = self.picker_instance.as_ref() {
+        let focus_request = if let Some(instance) = self.picker_instance.as_ref() {
             instance.set_repaint_context(ctx.clone());
             instance.take_focus_request()
         } else {
-            Vec::new()
+            None
         };
-        if !focus_acknowledgements.is_empty() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
-            ));
-            ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("picker_search")));
-            self.pending_focus_acknowledgements
-                .extend(focus_acknowledgements);
-            self.focus_ack_deadline = Some(Instant::now() + PICKER_FOCUS_CONFIRM_TIMEOUT);
+        if let Some((request, focus_acknowledgements)) = focus_request {
+            if self.apply_instance_request(request) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("picker_search")));
+                self.pending_focus_acknowledgements
+                    .extend(focus_acknowledgements);
+                self.focus_ack_deadline = Some(Instant::now() + PICKER_FOCUS_CONFIRM_TIMEOUT);
+            } else {
+                for acknowledgement in focus_acknowledgements {
+                    let _ = acknowledgement.send(None);
+                }
+            }
         }
         if !self.pending_focus_acknowledgements.is_empty() {
             let focused = ctx.input(|input| input.viewport().focused == Some(true));
@@ -1576,7 +1644,7 @@ impl eframe::App for PickerApp {
                 let acknowledgements = std::mem::take(&mut self.pending_focus_acknowledgements);
                 self.focus_ack_deadline = None;
                 for acknowledgement in acknowledgements {
-                    let _ = acknowledgement.send(focused);
+                    let _ = acknowledgement.send(Some(focused));
                 }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(50));
@@ -2332,7 +2400,7 @@ pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
     // A second launcher raises the live picker and exits. Keeping one process
     // per session is also necessary for clipboard managers that request the
     // Wayland selection after the copy operation has completed.
-    let Some(picker_instance) = PickerInstance::acquire()? else {
+    let Some(picker_instance) = PickerInstance::acquire(copy_only)? else {
         return Ok(());
     };
     let policy = wayexpand_core::load_organization_policy()
@@ -2595,7 +2663,6 @@ fn top_ranked_into(ranked: &mut Vec<(i64, usize)>, limit: usize, result: &mut Ve
 
 #[cfg(test)]
 mod tests {
-    use super::PickerInstance;
     use super::PickerMessage;
     use super::{
         clipboard_fallback_allowed_by_policy, copy_snippet, delivery_verdict,
@@ -2605,6 +2672,7 @@ mod tests {
         top_ranked, top_ranked_into, Availability, FocusInfo, FocusTarget, SearchEntry,
         MAX_RESULTS,
     };
+    use super::{PickerInstance, PickerRequest};
 
     #[test]
     fn picker_launches_focus_the_single_live_instance_and_cleanup_releases_ownership() {
@@ -2628,25 +2696,23 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.join("picker.sock");
 
-        let primary = PickerInstance::acquire_at(&socket)
+        let primary = PickerInstance::acquire_at(&socket, false)
             .unwrap()
             .expect("first launch owns the picker");
         let socket_for_second_launch = socket.clone();
         let second_launch =
-            thread::spawn(move || PickerInstance::acquire_at(&socket_for_second_launch));
+            thread::spawn(move || PickerInstance::acquire_at(&socket_for_second_launch, false));
 
         let deadline = Instant::now() + Duration::from_secs(1);
-        let mut acknowledgements = Vec::new();
-        while acknowledgements.is_empty() && Instant::now() < deadline {
-            acknowledgements = primary.take_focus_request();
+        let mut request = None;
+        while request.is_none() && Instant::now() < deadline {
+            request = primary.take_focus_request();
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            !acknowledgements.is_empty(),
-            "second launch notifies the live picker"
-        );
+        let (kind, acknowledgements) = request.expect("second launch notifies the live picker");
+        assert_eq!(kind, PickerRequest::Focus);
         for acknowledgement in acknowledgements {
-            let _ = acknowledgement.send(true);
+            let _ = acknowledgement.send(Some(true));
         }
         assert!(second_launch.join().unwrap().unwrap().is_none());
 
@@ -2655,36 +2721,60 @@ mod tests {
         thread::sleep(Duration::from_millis(25));
         split_request.write_all(b"cus").unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
-        let mut split_acknowledgements = Vec::new();
-        while split_acknowledgements.is_empty() && Instant::now() < deadline {
-            split_acknowledgements = primary.take_focus_request();
+        let mut split_queued = None;
+        while split_queued.is_none() && Instant::now() < deadline {
+            split_queued = primary.take_focus_request();
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            !split_acknowledgements.is_empty(),
-            "split request is queued"
-        );
+        let (kind, split_acknowledgements) = split_queued.expect("split request is queued");
+        assert_eq!(kind, PickerRequest::Focus);
         for acknowledgement in split_acknowledgements {
-            let _ = acknowledgement.send(true);
+            let _ = acknowledgement.send(Some(true));
         }
         let mut response = [0u8; 1];
         split_request.read_exact(&mut response).unwrap();
         assert_eq!(response[0], super::PICKER_FOCUS_ACK);
         drop(split_request);
+
+        let socket_for_copy_request = socket.clone();
+        let copy_request =
+            thread::spawn(move || super::request_existing_picker(&socket_for_copy_request, true));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut copy_request_kind = None;
+        while copy_request_kind.is_none() && Instant::now() < deadline {
+            copy_request_kind = primary
+                .take_focus_request()
+                .map(|(kind, acknowledgements)| {
+                    for acknowledgement in acknowledgements {
+                        let _ = acknowledgement.send(Some(true));
+                    }
+                    kind
+                });
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(copy_request_kind, Some(PickerRequest::CopyOnly));
+        assert!(copy_request.join().unwrap().unwrap());
+
         let (focus_sender, focus_requests) = std::sync::mpsc::sync_channel(1);
         let focus_state =
             std::sync::Arc::new(std::sync::Mutex::new(super::FocusRequestState::default()));
         let mut responses = Vec::new();
-        for _ in 0..3 {
+        for index in 0..3 {
             let (acknowledgement, response) = std::sync::mpsc::sync_channel(1);
             assert!(super::queue_focus_request(
                 &focus_sender,
                 &focus_state,
+                if index == 0 {
+                    PickerRequest::Focus
+                } else {
+                    PickerRequest::CopyOnly
+                },
                 acknowledgement
             ));
             responses.push(response);
         }
-        assert!(focus_requests.try_recv().is_ok());
+        assert_eq!(focus_requests.try_recv().unwrap(), PickerRequest::Focus);
+        assert!(focus_state.lock().unwrap().copy_only);
         assert!(matches!(
             focus_requests.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
@@ -2692,16 +2782,21 @@ mod tests {
         let acknowledgements = {
             let mut state = focus_state.lock().unwrap();
             state.pending = false;
+            assert!(
+                state.copy_only,
+                "coalesced requests retain copy-only intent"
+            );
+            state.copy_only = false;
             std::mem::take(&mut state.acknowledgements)
         };
         assert_eq!(acknowledgements.len(), responses.len());
         for acknowledgement in acknowledgements {
-            let _ = acknowledgement.send(true);
+            let _ = acknowledgement.send(Some(true));
         }
         for response in responses {
-            assert!(response.recv().unwrap());
+            assert_eq!(response.recv().unwrap(), Some(true));
         }
-        assert!(primary.take_focus_request().is_empty());
+        assert!(primary.take_focus_request().is_none());
         drop(primary);
         assert!(!socket.exists(), "closing the picker removes its socket");
         fs::remove_dir(&dir).unwrap();
@@ -2729,11 +2824,14 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         let worker = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            assert!(super::read_focus_request(&mut stream));
+            assert_eq!(
+                super::read_focus_request(&mut stream),
+                Some(PickerRequest::Focus)
+            );
             stream.write_all(&[super::PICKER_FOCUS_REJECTED]).unwrap();
         });
 
-        let error = super::request_existing_picker(&socket).unwrap_err();
+        let error = super::request_existing_picker(&socket, false).unwrap_err();
         assert!(error
             .to_string()
             .contains("could not accept the focus request"));
@@ -2746,13 +2844,32 @@ mod tests {
             let listener = UnixListener::bind(&socket).unwrap();
             thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                assert!(super::read_focus_request(&mut stream));
+                assert_eq!(
+                    super::read_focus_request(&mut stream),
+                    Some(PickerRequest::Focus)
+                );
                 stream
                     .write_all(&[super::PICKER_FOCUS_UNCONFIRMED])
                     .unwrap();
             })
         };
-        assert!(super::request_existing_picker(&socket).unwrap());
+        assert!(super::request_existing_picker(&socket, false).unwrap());
+        worker.join().unwrap();
+
+        fs::remove_file(&socket).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(
+                super::read_focus_request(&mut stream),
+                Some(PickerRequest::CopyOnly)
+            );
+            stream.write_all(&[super::PICKER_REQUEST_REJECTED]).unwrap();
+        });
+        let error = super::request_existing_picker(&socket, true).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("clipboard copying is disabled by policy"));
         worker.join().unwrap();
         fs::remove_file(&socket).unwrap();
         fs::remove_dir(&dir).unwrap();
@@ -3615,6 +3732,36 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
              app_filter = ['org.example.Editor']\n\n\
              [[expansion]]\ntrigger = ';off'\nreplacement = 'off'\nenabled = false\n\n\
              [[expansion]]\ntrigger = ';sig'\nreplacement = 'Best regards'\n";
+
+        #[test]
+        fn copy_only_instance_request_disables_direct_insert_and_reindexes_scopes() {
+            let mut app = picker(LIBRARY, true);
+            app.target_focus = Some(super::super::FocusTarget {
+                generation: 1,
+                token: "window-token".into(),
+            });
+            assert!(app.safe_direct_insert);
+            assert!(app
+                .search_index
+                .iter()
+                .find(|entry| entry.trigger == ";scoped")
+                .is_some_and(|entry| entry.selectable()));
+
+            assert!(app.apply_instance_request(super::super::PickerRequest::CopyOnly));
+
+            assert!(!app.safe_direct_insert);
+            assert!(app.target_focus.is_none());
+            assert!(app
+                .search_index
+                .iter()
+                .find(|entry| entry.trigger == ";scoped")
+                .is_some_and(|entry| !entry.selectable()));
+
+            let mut policy_blocked = picker(LIBRARY, true);
+            policy_blocked.clipboard_fallback_allowed = false;
+            assert!(!policy_blocked.apply_instance_request(super::super::PickerRequest::CopyOnly));
+            assert!(policy_blocked.safe_direct_insert);
+        }
 
         #[test]
         fn picker_lists_actionable_workflows_and_explains_blocked_entries() {

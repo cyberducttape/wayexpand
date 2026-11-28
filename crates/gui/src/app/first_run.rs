@@ -338,7 +338,7 @@ impl GuiApp {
     }
 
     pub(crate) fn open_copy_only_picker(&mut self) {
-        match crate::picker::focus_existing_picker() {
+        match crate::picker::focus_existing_picker_copy_only() {
             Ok(true) => {
                 self.status = Status::info(self.strings.status_picker_copy_only());
                 return;
