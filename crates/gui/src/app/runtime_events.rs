@@ -31,13 +31,13 @@ impl GuiApp {
             }
         }
         if disconnected {
+            self.retain_unsaved_after_runtime_disconnect();
             self.runtime_receiver = None;
             self.runtime_sender = None;
             self.diagnostics_sender = None;
             self.diagnostics_running = false;
             self.pending_control = 0;
             self.pending_reload_revision = None;
-            self.pending_save = None;
             self.daemon_reachable = Some(false);
             self.route_state = None;
             self.status = Status::error(self.strings.background_runtime_stopped());

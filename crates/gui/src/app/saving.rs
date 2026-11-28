@@ -141,6 +141,23 @@ impl GuiApp {
         self.close_warned_failed_save = false;
     }
 
+    /// Retain every edit whose completion may have been lost when the
+    /// background runtime disconnected. A successful channel send only
+    /// means the request was queued; it does not prove that it was saved.
+    pub(crate) fn retain_unsaved_after_runtime_disconnect(&mut self) {
+        for change in [
+            self.pending_save.take(),
+            self.queued_save.take(),
+            self.conflicted_save.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.keep_failed_save(change);
+        }
+        self.save_retry_at = None;
+    }
+
     /// Keep the change that was waiting on a conflict reload that failed.
     pub(crate) fn keep_conflicted_save(&mut self) {
         if let Some(conflicted) = self.conflicted_save.take() {
