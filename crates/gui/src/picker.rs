@@ -925,6 +925,9 @@ struct PickerForm {
 
 enum InsertState {
     Ready,
+    Delivered {
+        trigger: String,
+    },
     Waiting {
         trigger: String,
         text: String,
@@ -947,6 +950,9 @@ enum InsertState {
 
 /// The parts of `InsertState` the picker shows, copied for one frame.
 enum ShownInsertState {
+    Delivered {
+        trigger: String,
+    },
     Waiting {
         trigger: String,
         cancel_refused: bool,
@@ -1026,6 +1032,9 @@ impl PickerApp {
     }
 
     fn apply_instance_request(&mut self, request: PickerRequest) -> bool {
+        if matches!(&self.insert_state, InsertState::Delivered { .. }) {
+            self.insert_state = InsertState::Ready;
+        }
         let Ok(policy) = wayexpand_core::load_organization_policy() else {
             self.clipboard_fallback_allowed = false;
             self.safe_direct_insert = false;
@@ -1417,9 +1426,16 @@ impl PickerApp {
             error,
         };
         match receiver.try_recv() {
-            Ok(InsertOutcome::OutputAcknowledged | InsertOutcome::Cancelled) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+            Ok(InsertOutcome::OutputAcknowledged) => {
+                self.insert_state = InsertState::Delivered {
+                    trigger: trigger.clone(),
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
             }
+            Ok(InsertOutcome::Cancelled) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Ok(InsertOutcome::Failed(message)) => {
                 self.insert_state = failed(self.strings.picker_message(&message));
                 bring_back(ctx);
@@ -1960,6 +1976,9 @@ impl eframe::App for PickerApp {
                 // Copy what the cards show out of the state, so the failure
                 // card's buttons can update the picker while it renders.
                 let shown_state = match &self.insert_state {
+                    InsertState::Delivered { trigger } => ShownInsertState::Delivered {
+                        trigger: trigger.clone(),
+                    },
                     InsertState::Waiting {
                         trigger,
                         cancel_refused,
@@ -1989,6 +2008,21 @@ impl eframe::App for PickerApp {
                     InsertState::Ready => ShownInsertState::Ready,
                 };
                 match &shown_state {
+                    ShownInsertState::Delivered { trigger } => {
+                        theme::card(ui, &palette, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(self.strings.picker_insert_delivered(trigger))
+                                    .strong()
+                                    .color(palette.success),
+                            );
+                            ui.label(self.strings.picker_insert_delivered_detail());
+                            if ui.button(self.strings.picker_done()).clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
                     ShownInsertState::Waiting {
                         trigger,
                         cancel_refused,
@@ -3692,6 +3726,10 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
             assert!(Strings::new(language)
                 .picker_message(&PickerMessage::OlderService)
                 .contains("wayexpand service restart --yes"));
+            assert!(!Strings::new(language)
+                .picker_insert_delivered_detail()
+                .is_empty());
+            assert!(!Strings::new(language).picker_done().is_empty());
         }
     }
 
@@ -3734,6 +3772,57 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
                     result_reply: result_reply.into(),
                 }
             }
+        }
+
+        fn picker_app() -> PickerApp {
+            let path = std::env::temp_dir().join(format!(
+                "wayexpand-picker-delivered-{}.toml",
+                std::process::id()
+            ));
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';sig'\nreplacement = 'x'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let loaded = wayexpand_core::Config::load_versioned(&path).unwrap();
+            let _ = std::fs::remove_file(path);
+            PickerApp::new(
+                loaded.config,
+                loaded.revision,
+                crate::lang::Language::English,
+                crate::colorpack::ColorPack::Default,
+                true,
+                true,
+                true,
+                Some(target(1)),
+            )
+        }
+
+        #[test]
+        fn confirmed_delivery_is_kept_as_a_visible_outcome() {
+            use super::super::InsertState;
+            let mut app = picker_app();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender.send(InsertOutcome::OutputAcknowledged).unwrap();
+            app.insert_state = InsertState::Waiting {
+                trigger: ";sig".into(),
+                text: String::new(),
+                receiver,
+                handoff: InsertHandoff::new(),
+                cancel_refused: false,
+            };
+
+            app.poll_insert(&eframe::egui::Context::default());
+
+            assert!(matches!(
+                &app.insert_state,
+                InsertState::Delivered { trigger } if trigger == ";sig"
+            ));
+            let detail = app.strings.picker_insert_delivered_detail();
+            assert!(detail.contains("backend confirmed"));
+            assert!(detail.contains("confirm the text appeared"));
         }
 
         impl PickerDaemon for FakeDaemon {

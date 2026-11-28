@@ -142,4 +142,34 @@ impl Strings {
             }
         }
     }
+
+    pub(crate) fn picker_insert_delivered(&self, trigger: &str) -> String {
+        match self.lang {
+            Language::English => format!("Output delivered for {trigger}"),
+            Language::German => format!("Ausgabe für {trigger} zugestellt"),
+            Language::Indonesian => format!("Keluaran untuk {trigger} terkirim"),
+        }
+    }
+
+    pub(crate) fn picker_insert_delivered_detail(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "The backend confirmed delivery. Check your application to confirm the text appeared."
+            }
+            Language::German => {
+                "Das Backend hat die Zustellung bestätigt. Prüfen Sie in der Anwendung, ob der Text erschienen ist."
+            }
+            Language::Indonesian => {
+                "Backend mengonfirmasi pengiriman. Periksa aplikasi untuk memastikan teks muncul."
+            }
+        }
+    }
+
+    pub(crate) fn picker_done(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Done",
+            Language::German => "Fertig",
+            Language::Indonesian => "Selesai",
+        }
+    }
 }
