@@ -4353,6 +4353,20 @@ fn first_run_offers_turn_on_only_after_the_service_is_known_to_be_off() {
     let off = render(&mut app);
     assert!(!off.contains("Checking this desktop"), "{off}");
     assert!(off.contains("Turn on"), "{off}");
+
+    app.route_plan = Some(wayexpand_backend_selection::RoutePlan { routes: vec![] });
+    app.diagnostics_checked_at = Some(std::time::Instant::now());
+    let unsupported = render(&mut app);
+    assert!(
+        unsupported.contains("Automatic expansion needs attention"),
+        "{unsupported}"
+    );
+    assert!(
+        unsupported.contains("No safe automatic typing route is available"),
+        "{unsupported}"
+    );
+    assert!(unsupported.contains("Check again"), "{unsupported}");
+    assert!(!unsupported.contains("Turn on WayExpand"), "{unsupported}");
     let _ = fs::remove_file(path);
 }
 

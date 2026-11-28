@@ -644,13 +644,25 @@ impl GuiApp {
                 )
             );
         let quick_picker_available = !self.config.expansion.is_empty() && picker_copy_allowed;
-        // `recommendation` above describes the leading route candidate, even
-        // when it is unsupported. `recommended_route` is present only when
-        // setup has an actual route it can configure.
+        // A route that needs explicit consent is still configurable from the
+        // guided setup flow. Only show the copy-only fallback as the sole
+        // path after diagnostics confirm that every route is unavailable or
+        // blocked by policy.
+        let route_setup_available = self.recommended_route.is_some()
+            || self.route_plan.as_ref().is_some_and(|plan| {
+                plan.routes.iter().any(|route| {
+                    matches!(
+                        route.standing,
+                        wayexpand_backend_selection::RouteStanding::Recommended
+                            | wayexpand_backend_selection::RouteStanding::Available
+                            | wayexpand_backend_selection::RouteStanding::RequiresConsent
+                    )
+                })
+            });
         let no_automatic_route = !route_ready
             && !setup_check_pending
             && self.diagnostics_checked_at.is_some()
-            && self.recommended_route.is_none();
+            && !route_setup_available;
         let quick_picker_is_primary = quick_picker_available && no_automatic_route;
         let status_value = |key: &str| {
             self.daemon_status
