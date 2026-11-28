@@ -842,7 +842,7 @@ fn active_configuration_check(config_path: &Path) -> Check {
             status: "not_configured",
             path: config_path.display().to_string(),
             detail:
-                "no user configuration yet; setup can create one from the bundled starter template",
+                "active configuration is not created yet; setup can create one from the bundled starter template",
         },
         _ if config_path.is_file()
             && wayexpand_core::Config::load_read_only(config_path).is_ok() =>
@@ -2339,7 +2339,14 @@ mod tests {
 
     #[test]
     fn installation_audit_separates_bundled_template_from_active_configuration() {
-        let rows = checks();
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let config = std::env::temp_dir().join(format!(
+            "wayexpand-install-template-check-{}-{}.toml",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let rows = checks_for_config(&config);
         let template = rows
             .iter()
             .find(|check| check.component == "default_config_template")
