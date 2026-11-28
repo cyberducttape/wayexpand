@@ -1617,7 +1617,7 @@ fn persist_gnome_setup_resume(
     if !session_restart_required {
         return Ok(());
     }
-    wayexpand_core::mark_gnome_ibus_setup_resume(config_path)
+    wayexpand_core::mark_gnome_ibus_setup_resume_detailed(config_path)
 }
 
 fn gnome_extension_retention_note() -> &'static str {

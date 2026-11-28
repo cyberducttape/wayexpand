@@ -25,6 +25,12 @@ impl SetupResumeError {
     pub fn marker_is_visible(&self) -> bool {
         matches!(self, Self::DurabilityUncertain(_))
     }
+
+    fn kind(&self) -> std::io::ErrorKind {
+        match self {
+            Self::NotCommitted(error) | Self::DurabilityUncertain(error) => error.kind(),
+        }
+    }
 }
 
 impl fmt::Display for SetupResumeError {
@@ -142,7 +148,15 @@ fn is_current_transaction(contents: &str, now: u64) -> bool {
 
 /// Persist only the fixed continuation action and its originating session and
 /// timestamp. No user choices or consent are stored.
-pub fn mark_gnome_ibus_setup_resume(config_path: &Path) -> Result<(), SetupResumeError> {
+pub fn mark_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> {
+    mark_gnome_ibus_setup_resume_detailed(config_path)
+        .map_err(|error| std::io::Error::new(error.kind(), error))
+}
+
+/// As [`mark_gnome_ibus_setup_resume`], while distinguishing a pre-rename
+/// failure from a post-rename directory-sync failure. Callers that may roll
+/// back setup work must not treat the latter as though the marker were absent.
+pub fn mark_gnome_ibus_setup_resume_detailed(config_path: &Path) -> Result<(), SetupResumeError> {
     mark_gnome_ibus_setup_resume_with_sync(config_path, |parent| fs::File::open(parent)?.sync_all())
 }
 
