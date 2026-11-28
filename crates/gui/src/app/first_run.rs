@@ -345,6 +345,10 @@ impl GuiApp {
     /// Existing picker focus and new picker startup both run in the background
     /// so slow acknowledgments never freeze the onboarding window.
     fn start_copy_only_picker(&mut self, finish_onboarding: bool) {
+        if self.save_in_flight() || self.failed_save.is_some() {
+            self.status = Status::warning(self.strings.status_picker_waiting_for_config_save());
+            return;
+        }
         if self.picker_start_receiver.is_some() {
             return;
         }
@@ -397,7 +401,13 @@ impl GuiApp {
                     Ok(()) => {
                         self.status = Status::info(self.strings.status_picker_copy_only());
                         if finish_onboarding {
-                            self.finish_onboarding_with_copy_only();
+                            if self.save_in_flight() || self.failed_save.is_some() {
+                                self.status = Status::warning(
+                                    self.strings.status_picker_waiting_for_config_save(),
+                                );
+                            } else {
+                                self.finish_onboarding_with_copy_only();
+                            }
                         }
                     }
                     Err(error) => {
@@ -1695,6 +1705,40 @@ mod guided_setup_tests {
 mod tests {
     use super::onboarding_test_snippet;
     use wayexpand_core::{Config, ExpansionConfig};
+
+    #[test]
+    fn copy_only_picker_waits_until_pending_library_changes_are_saved() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-gui-picker-pending-save-{}-{suffix}.toml",
+            std::process::id()
+        ));
+        let mut app = crate::GuiApp::load(path.clone()).unwrap();
+        let (sender, _receiver) = std::sync::mpsc::sync_channel(1);
+        app.runtime_sender = Some(sender);
+        let mut candidate = app.config.clone();
+        candidate.settings.allow_clipboard = !candidate.settings.allow_clipboard;
+        assert!(app.queue_save_config(candidate, crate::SaveIntent::Settings));
+        assert!(app.save_in_flight());
+
+        app.start_copy_only_picker(true);
+
+        assert!(app.picker_start_receiver.is_none());
+        assert!(!app.picker_start_finishes_onboarding);
+        assert!(!app.onboarding_completed);
+        assert_eq!(
+            app.status.text(),
+            crate::lang::Strings::new(crate::lang::Language::English)
+                .status_picker_waiting_for_config_save()
+        );
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn first_run_uses_only_the_global_harmless_tutorial_snippet() {
