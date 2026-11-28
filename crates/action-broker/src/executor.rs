@@ -1770,16 +1770,11 @@ mod tests {
         ));
         std::fs::create_dir(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let started_marker = directory.join("started");
         let effect_marker = directory.join("effect");
-        let script = format!(
-            // The action runs with a deliberately empty PATH, so invoke sleep
-            // by its absolute path. Otherwise the shell continues after the
-            // missing command and performs the side effect immediately.
-            "printf started > '{}'; /bin/sleep 5; printf happened > '{}'",
-            started_marker.display(),
-            effect_marker.display()
-        );
+        let started_marker = directory.join("started");
+        let helper = directory.join("action-helper");
+        std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let mut config = BrokerConfig::default();
         config.actions.insert(
@@ -1788,8 +1783,13 @@ mod tests {
                 capability_profile: None,
                 parameters: HashMap::new(),
                 sandbox: None,
-                program: "/bin/sh".to_string(),
-                args: vec!["-c".to_string(), script],
+                program: helper.to_string_lossy().into_owned(),
+                args: vec![
+                    "--exact".into(),
+                    "executor::tests::delayed_side_effect_probe".into(),
+                    "--ignored".into(),
+                    "--nocapture".into(),
+                ],
                 timeout_ms: 10_000,
                 server_env: vec![],
                 client_forward_env: vec![],
@@ -1801,7 +1801,22 @@ mod tests {
                 description: None,
             },
         );
-        let executor = Arc::new(ActionExecutor::new(&config).unwrap());
+        config
+            .actions
+            .get_mut("delayed-side-effect")
+            .expect("action was inserted")
+            .server_env
+            .push("WAYEXPAND_TEST_EFFECT_PATH".into());
+        let executor = Arc::new(
+            ActionExecutor::new_with_server_environment(
+                &config,
+                Some(HashMap::from([(
+                    "WAYEXPAND_TEST_EFFECT_PATH".into(),
+                    effect_marker.as_os_str().to_owned(),
+                )])),
+            )
+            .unwrap(),
+        );
         let shutdown = Arc::new(AtomicBool::new(false));
         let action_executor = Arc::clone(&executor);
         let action_shutdown = Arc::clone(&shutdown);
@@ -1821,6 +1836,8 @@ mod tests {
                 .await
         });
 
+        // The helper writes this marker before sleeping, so shutdown is only
+        // published after the action has actually entered its delay.
         tokio::time::timeout(Duration::from_secs(2), async {
             while !started_marker.exists() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1844,6 +1861,17 @@ mod tests {
             "descendant completed a delayed side effect after shutdown"
         );
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    #[ignore = "invoked by the broker shutdown cancellation regression"]
+    fn delayed_side_effect_probe() {
+        let effect = std::env::var_os("WAYEXPAND_TEST_EFFECT_PATH")
+            .expect("broker supplied the test effect marker path");
+        let started = std::path::PathBuf::from(&effect).with_file_name("started");
+        std::fs::write(started, b"started").expect("write action started marker");
+        std::thread::sleep(Duration::from_secs(5));
+        std::fs::write(effect, b"happened").expect("write delayed side effect marker");
     }
 
     #[cfg(unix)]
