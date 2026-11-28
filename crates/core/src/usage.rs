@@ -654,7 +654,11 @@ pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
     let mut emitted_prefix_risks = std::collections::HashSet::new();
     for expansion in &enabled {
         for trigger in std::iter::once(&expansion.trigger).chain(&expansion.aliases) {
-            let plain_word = trigger.chars().all(char::is_alphabetic);
+            // The matcher canonicalizes triggers to NFC before matching.
+            // Apply the ordinary-word and short-trigger diagnostics to the
+            // same visible sequence so decomposed accents cannot evade them.
+            let normalized: String = trigger.nfc().collect();
+            let plain_word = normalized.chars().all(char::is_alphabetic);
             if plain_word && expansion.match_mode == MatchMode::Immediate {
                 risks.push(TriggerRisk {
                     trigger: trigger.clone(),
@@ -662,7 +666,7 @@ pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
                              contain it; add a prefix like ';' or use word-boundary mode"
                         .into(),
                 });
-            } else if trigger.chars().count() <= 2 && plain_word {
+            } else if normalized.chars().count() <= 2 && plain_word {
                 risks.push(TriggerRisk {
                     trigger: trigger.clone(),
                     reason: "very short: likely to collide with ordinary typing".into(),
@@ -776,6 +780,24 @@ mod tests {
         assert!(trigger_risks(&config)
             .iter()
             .any(|risk| risk.trigger == ":é" && risk.reason.contains(":éx")));
+    }
+
+    #[test]
+    fn word_and_short_trigger_risks_use_nfc_normalization() {
+        let config = Config::parse(&format!(
+            "[[expansion]]\ntrigger = 'cafe{}'\nreplacement = 'word'\n\n\
+             [[expansion]]\ntrigger = 'e{}'\nreplacement = 'short'\nmatch_mode = 'word-boundary'\n",
+            '\u{301}', '\u{301}'
+        ))
+        .unwrap();
+        let risks = trigger_risks(&config);
+        assert!(risks.iter().any(|risk| {
+            risk.trigger == format!("cafe{}", '\u{301}')
+                && risk.reason.contains("ordinary letters in immediate mode")
+        }));
+        assert!(risks.iter().any(|risk| {
+            risk.trigger == format!("e{}", '\u{301}') && risk.reason.contains("very short")
+        }));
     }
 
     #[test]
