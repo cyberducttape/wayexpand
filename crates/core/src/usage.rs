@@ -138,6 +138,7 @@ pub struct UsageStats {
 /// Result of replacing the statistics file. A directory-sync failure occurs
 /// after the rename, so the replacement is visible but its crash durability
 /// is uncertain and must not be blindly retried as a failed write.
+#[derive(Debug)]
 pub struct UsageSaveOutcome {
     pub serialized_bytes: u64,
     pub directory_sync_error: Option<std::io::Error>,
@@ -287,18 +288,21 @@ impl UsageStats {
         }
     }
 
-    /// Write atomically with mode 0600.
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+    /// Write atomically with mode 0600. A directory-sync error is returned in
+    /// the outcome after the rename has already made the new file visible; it
+    /// is not a failed write and must not be retried as though it had no effect.
+    pub fn save(&self, path: &Path) -> std::io::Result<UsageSaveOutcome> {
         let _lock = UsageLock::acquire(path)?;
-        let outcome = self.save_locked(path)?;
-        outcome.directory_sync_error.map_or(Ok(()), Err)
+        self.save_locked(path)
     }
 
     /// Merge pending daemon counters with the current file under one lock, so
     /// concurrent `stats --clear` cannot race a load/merge/save cycle.
-    pub fn merge_and_save(path: &Path, delta: &UsageStats) -> std::io::Result<()> {
-        let outcome = Self::merge_and_save_measured(path, delta)?;
-        outcome.directory_sync_error.map_or(Ok(()), Err)
+    /// The returned directory-sync error means the rename succeeded but its
+    /// survival across sudden power loss is uncertain. Do not retry the merge
+    /// automatically, because the counters may already be visible on disk.
+    pub fn merge_and_save(path: &Path, delta: &UsageStats) -> std::io::Result<UsageSaveOutcome> {
+        Self::merge_and_save_measured(path, delta)
     }
 
     /// Merge and save, returning the number of bytes serialized for this
@@ -453,6 +457,32 @@ mod locking_tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(UsageStats::load(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), corrupted);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn merge_and_save_returns_the_outcome_for_the_visible_replacement() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-usage-outcome-{}-{suffix}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(USAGE_FILE);
+        let mut delta = UsageStats::default();
+        delta.record(&event("example"));
+
+        let outcome = UsageStats::merge_and_save(&path, &delta).unwrap();
+
+        assert!(outcome.serialized_bytes > 0);
+        assert!(outcome.directory_sync_error.is_none());
+        assert_eq!(
+            UsageStats::load(&path).unwrap().snippets["example"].count,
+            1
+        );
         let _ = fs::remove_dir_all(directory);
     }
 
