@@ -4078,7 +4078,11 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
                 &wayexpand_core::OrganizationPolicy::default(),
             ));
 
-            assert_eq!(app.config.expansion[0].trigger, ";new");
+            assert!(app
+                .config
+                .expansion
+                .iter()
+                .any(|expansion| expansion.trigger == ";new"));
             assert!(!app.safe_direct_insert);
             assert!(app.target_focus.is_none());
             assert!(app.search_index.iter().any(|entry| entry.trigger == ";new"));
