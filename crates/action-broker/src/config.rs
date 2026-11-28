@@ -248,6 +248,14 @@ impl ActionConfig {
                     "capability_profile requires sandbox.runtime_profile = `minimal`".into(),
                 );
             }
+            if self.inherit_env
+                || !self.server_env.is_empty()
+                || !self.client_forward_env.is_empty()
+            {
+                return Err(
+                    "capability_profile cannot inherit or forward environment values".into(),
+                );
+            }
             match self.capability_profile {
                 Some(ActionCapabilityProfile::TextGeneration)
                     if !sandbox.write_paths.is_empty() =>
@@ -717,6 +725,36 @@ mod tests {
             .validate()
             .unwrap_err()
             .contains("explicit sandbox.read_paths"));
+    }
+
+    #[test]
+    fn capability_profiles_reject_inherited_or_forwarded_environment_values() {
+        let mut action = config_with_timeout(1_000);
+        action.capability_profile = Some(ActionCapabilityProfile::TextGeneration);
+        action.sandbox = Some(ActionSandbox {
+            runtime_profile: RuntimeProfile::Minimal,
+            deny_network: true,
+            ..ActionSandbox::default()
+        });
+        action.server_env.push("SERVICE_TOKEN".into());
+        assert!(action
+            .validate()
+            .unwrap_err()
+            .contains("cannot inherit or forward environment values"));
+
+        action.server_env.clear();
+        action.client_forward_env.push("DEPLOY_TOKEN".into());
+        assert!(action
+            .validate()
+            .unwrap_err()
+            .contains("cannot inherit or forward environment values"));
+
+        action.client_forward_env.clear();
+        action.inherit_env = true;
+        assert!(action
+            .validate()
+            .unwrap_err()
+            .contains("cannot inherit or forward environment values"));
     }
 
     #[test]

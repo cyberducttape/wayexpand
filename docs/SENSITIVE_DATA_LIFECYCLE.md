@@ -31,8 +31,11 @@ sockets. Optional per-action Landlock/seccomp controls therefore remain
 important. Configured `capability_profile` values require an explicit action
 sandbox with direct network socket denial. The currently supported labels are
 `text-generation` and `local-diagnostics`; they do not grant additional access
-by themselves. Filesystem access is still the explicit `read_paths` and
-`write_paths` policy (plus the selected runtime profile).
+by themselves and reject environment inheritance or forwarding. Filesystem
+access is still the explicit `read_paths` and `write_paths` policy (plus the
+selected runtime profile). Explicitly granted paths may contain credentials,
+and same-UID processes or local Unix-socket proxies remain outside this
+per-action boundary.
 
 Remote diagnostics and deployment profiles are intentionally not available in
 the packaged runner: the service denies IP networking globally, while local

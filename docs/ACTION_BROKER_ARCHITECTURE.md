@@ -399,11 +399,14 @@ deny_devices = true
 
 `text-generation` cannot grant write paths. `local-diagnostics` requires
 explicit read paths; any write paths remain individually configured. These
-labels select a narrow per-action posture; they do not claim isolation from
-same-UID processes or indirect Unix-socket proxying. Network-enabled remote
-diagnostics and deployment profiles are not supported by this packaged runner.
-They need a separately isolated execution service and scoped credentials.
-Basic text expansion remains independent of these optional profiles.
+profiles reject inherited, broker-provided, and client-forwarded environment
+values so an action cannot receive credentials through the configured
+environment channels. The labels select a narrow per-action posture; they do
+not claim isolation from same-UID processes or indirect Unix-socket proxying.
+Network-enabled remote diagnostics and deployment profiles are not supported
+by this packaged runner. They need a separately isolated execution service and
+scoped credentials. Basic text expansion remains independent of these optional
+profiles.
 
 The broker socket is created only in a broker-user-owned private directory
 (no group or other permissions). The broker executable also sets `umask(0077)`
