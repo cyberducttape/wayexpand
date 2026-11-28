@@ -4686,6 +4686,7 @@ dependencies = [
  "wayexpand-build-info",
  "wayexpand-core",
  "wayexpand-process-supervisor",
+ "zeroize",
 ]
 
 [[package]]

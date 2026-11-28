@@ -7,7 +7,8 @@
 //! exits 0; a cancel exits 1, and the daemon leaves the typed trigger alone.
 
 use std::{
-    collections::HashMap,
+    io::Write,
+    ops::{Deref, DerefMut},
     sync::{Arc, Mutex},
 };
 
@@ -27,11 +28,45 @@ pub(crate) struct FormSpec {
     pub(crate) context_notice: Option<String>,
 }
 
-type Outcome = Arc<Mutex<Option<HashMap<String, String>>>>;
+type Outcome = Arc<Mutex<Option<FormValues>>>;
+
+/// The live form buffer owns user-entered values and wipes them on cancel,
+/// window close, construction failure, or after submission.
+struct SensitiveFormFields(Vec<String>);
+
+impl Deref for SensitiveFormFields {
+    type Target = [String];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for SensitiveFormFields {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for SensitiveFormFields {
+    fn drop(&mut self) {
+        zeroize_form_values(&mut self.0);
+    }
+}
+
+fn zeroize_form_values(values: &mut [String]) {
+    for value in values {
+        zeroize::Zeroize::zeroize(value);
+    }
+}
+
+fn encode_form_values(values: &FormValues) -> serde_json::Result<wayexpand_core::SensitiveText> {
+    serde_json::to_string(&**values).map(wayexpand_core::SensitiveText::from)
+}
 
 pub(crate) struct FormApp {
     spec: FormSpec,
-    values: Vec<String>,
+    values: SensitiveFormFields,
     palette: Palette,
     outcome: Outcome,
     focused_once: bool,
@@ -42,7 +77,10 @@ pub(crate) struct FormApp {
 
 impl FormApp {
     pub(crate) fn new(spec: FormSpec, palette: Palette, outcome: Outcome) -> anyhow::Result<Self> {
-        let values = initial_values(&spec.fields, wayexpand_core::today_local_date)?;
+        let values = SensitiveFormFields(initial_values(
+            &spec.fields,
+            wayexpand_core::today_local_date,
+        )?);
         let date_months =
             initial_date_months(&spec.fields, &values, wayexpand_core::today_local_date)?;
         let preview_template = spec
@@ -64,20 +102,17 @@ impl FormApp {
     }
 
     fn submit(&mut self, ctx: &egui::Context) {
-        for (field, value) in self.spec.fields.iter().zip(&self.values) {
+        for (field, value) in self.spec.fields.iter().zip(self.values.iter()) {
             if let Err(error) = field.validate_value(value) {
                 self.error = Some(format!("{}: {error}", field.label));
                 return;
             }
         }
         self.error = None;
-        let values = self
-            .spec
-            .fields
-            .iter()
-            .zip(&self.values)
-            .map(|(field, value)| (field.key.clone(), value.clone()))
-            .collect();
+        let mut values = FormValues::default();
+        for (field, value) in self.spec.fields.iter().zip(self.values.iter_mut()) {
+            values.insert(field.key.clone(), std::mem::take(value));
+        }
         if let Ok(mut outcome) = self.outcome.lock() {
             *outcome = Some(values);
         }
@@ -237,7 +272,7 @@ impl FormApp {
                         .spec
                         .fields
                         .iter()
-                        .zip(&self.values)
+                        .zip(self.values.iter())
                         .map(|(field, value)| (field.key.clone(), value.clone()))
                         .collect();
                     let preview = preview_template
@@ -423,7 +458,11 @@ pub(crate) fn run(spec_json: &str) -> anyhow::Result<()> {
     let values = outcome.lock().ok().and_then(|mut outcome| outcome.take());
     match values {
         Some(values) => {
-            println!("{}", serde_json::to_string(&values)?);
+            let encoded = encode_form_values(&values)?;
+            let stdout = std::io::stdout();
+            let mut stdout = stdout.lock();
+            stdout.write_all(encoded.as_bytes())?;
+            stdout.write_all(b"\n")?;
             Ok(())
         }
         None => std::process::exit(1),
@@ -433,6 +472,34 @@ pub(crate) fn run(spec_json: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_buffers_zeroize_values_in_place() {
+        let mut values = vec!["synthetic form password".to_owned()];
+        let pointer = values[0].as_ptr();
+        let length = values[0].len();
+
+        zeroize_form_values(&mut values);
+
+        let residual = unsafe { std::slice::from_raw_parts(pointer, length) };
+        assert!(residual.iter().all(|byte| *byte == 0));
+        assert!(values[0].is_empty());
+    }
+
+    #[test]
+    fn submitted_form_json_uses_redacted_sensitive_storage() {
+        let mut values = FormValues::default();
+        values.insert("password".into(), "synthetic password".into());
+
+        let encoded = encode_form_values(&values).unwrap();
+
+        assert_eq!(
+            serde_json::from_str::<std::collections::HashMap<String, String>>(&encoded).unwrap()
+                ["password"],
+            "synthetic password"
+        );
+        assert_eq!(format!("{encoded:?}"), "[REDACTED]");
+    }
 
     #[test]
     fn calendar_grid_uses_monday_first_and_leap_days() {
