@@ -742,7 +742,11 @@ impl GuiApp {
             && self
                 .current_next_step()
                 .is_none_or(|(problem, _)| problem != super::Problem::InstallationIncomplete);
-        let compact_first_run = ui.available_width() < 400.0;
+        // The library pane shares the window with the guide. At common
+        // 800px-wide laptop windows, the guide itself is only about 500px
+        // wide; use its compact header there so the first desktop action
+        // remains visible above the fold.
+        let compact_first_run = ui.available_width() < 560.0;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("first_run_guide")
