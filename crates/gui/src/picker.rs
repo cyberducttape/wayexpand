@@ -2570,6 +2570,20 @@ fn focus_returned_to_target(target: &FocusTarget, current: &FocusTarget) -> bool
 /// Run the picker. Insertion remains inside the picker until the guarded
 /// focus handoff succeeds, so a safe failure remains visible to the user.
 pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
+    // The desktop action can be the user's first launch. Give a pristine
+    // install the full first-run guide (which creates the tutorial snippet)
+    // instead of opening an empty picker against a config that does not exist.
+    if primary_config_is_missing(&path)? {
+        let executable = std::env::current_exe()?;
+        std::process::Command::new(executable)
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| anyhow::anyhow!("could not open first-run setup: {error}"))?;
+        return Ok(());
+    }
     // A second launcher raises the live picker and exits. Keeping one process
     // per session is also necessary for clipboard managers that request the
     // Wayland selection after the copy operation has completed.
@@ -2645,6 +2659,14 @@ pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
     )
     .map_err(|error| anyhow::anyhow!("picker failed: {error}"))?;
     Ok(())
+}
+
+fn primary_config_is_missing(path: &Path) -> anyhow::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn picker_focus_state(
@@ -3893,6 +3915,16 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
 
     mod availability {
         use super::super::{picker_availability, Availability, PickerApp};
+
+        #[test]
+        fn pristine_quick_insert_detects_missing_config_without_following_links() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = directory.path().join("expansions.toml");
+            assert!(super::super::primary_config_is_missing(&config).unwrap());
+
+            std::os::unix::fs::symlink(directory.path().join("missing-target"), &config).unwrap();
+            assert!(!super::super::primary_config_is_missing(&config).unwrap());
+        }
 
         #[test]
         fn picker_effective_library_includes_fleet_snippets_and_keeps_user_policy() {
