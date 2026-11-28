@@ -2570,10 +2570,17 @@ fn focus_returned_to_target(target: &FocusTarget, current: &FocusTarget) -> bool
 /// Run the picker. Insertion remains inside the picker until the guarded
 /// focus handoff succeeds, so a safe failure remains visible to the user.
 pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
+    // A second launcher raises the live picker and exits. Keeping one process
+    // per session is also necessary for clipboard managers that request the
+    // Wayland selection after the copy operation has completed.
+    let Some(picker_instance) = PickerInstance::acquire(copy_only)? else {
+        return Ok(());
+    };
     // The desktop action can be the user's first launch. Give a pristine
     // install the full first-run guide (which creates the tutorial snippet)
     // instead of opening an empty picker against a config that does not exist.
     if primary_config_is_missing(&path)? {
+        drop(picker_instance);
         let executable = std::env::current_exe()?;
         std::process::Command::new(executable)
             .arg(&path)
@@ -2584,12 +2591,6 @@ pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
             .map_err(|error| anyhow::anyhow!("could not open first-run setup: {error}"))?;
         return Ok(());
     }
-    // A second launcher raises the live picker and exits. Keeping one process
-    // per session is also necessary for clipboard managers that request the
-    // Wayland selection after the copy operation has completed.
-    let Some(picker_instance) = PickerInstance::acquire(copy_only)? else {
-        return Ok(());
-    };
     let policy = wayexpand_core::load_organization_policy()
         .map_err(|error| anyhow::anyhow!("could not load organization policy: {error}"))?;
     let (config, config_revision) = load_picker_config(&path, &policy)
