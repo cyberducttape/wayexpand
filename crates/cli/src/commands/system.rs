@@ -229,9 +229,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // registry until setup refreshes IBus. Treat that as an available setup
     // route so the one-command first-run flow can register/activate it.
     let ibus_setup_available = crate::setup_ibus::setup_route_available()
-        || ibus_engine_available()
-        || ibus_engine_installed();
-    let ibus_route_ready = ibus_engine_available() || ibus_engine_installed();
+        || ibus_engine_installed()
+        || ibus_engine_available();
+    let ibus_route_ready = ibus_engine_installed() || ibus_engine_available();
     let automatic =
         recommended_setup_backend_with_ibus(&capabilities, ibus_setup_available, &policy);
     let existing_backend = existing_setup_backend(&policy);
