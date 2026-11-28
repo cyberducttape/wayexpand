@@ -1610,13 +1610,14 @@ fn ensure_replacement_consent(
     Ok(false)
 }
 
-fn persist_gnome_setup_resume(session_restart_required: bool, config_path: &Path) -> Result<()> {
+fn persist_gnome_setup_resume(
+    session_restart_required: bool,
+    config_path: &Path,
+) -> std::result::Result<(), wayexpand_core::SetupResumeError> {
     if !session_restart_required {
         return Ok(());
     }
     wayexpand_core::mark_gnome_ibus_setup_resume(config_path)
-        .context("could not save the GNOME setup continuation")?;
-    Ok(())
 }
 
 fn gnome_extension_retention_note() -> &'static str {
@@ -2912,15 +2913,28 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions) -> Result<()> {
             crate::gnome_extension::SetupOutcome::SessionRestartRequired(extension_transaction) => {
                 transaction.gnome_extension = Some(extension_transaction);
                 let config_path = default_config_path();
-                if let Err(error) = persist_gnome_setup_resume(true, &config_path) {
-                    let rollback = transaction.rollback();
-                    let summary = transaction_rollback_summary(rollback);
-                    bail!("WX-GNOME-SESSION-RESTART-001: GNOME requires a logout/login, but WayExpand could not save the resume marker: {error}. The extension may remain installed or enabled; run `wayexpand doctor --gnome` and retry setup manually.\n{summary}");
-                }
+                let resume_marker_durability_uncertain = match persist_gnome_setup_resume(
+                    true,
+                    &config_path,
+                ) {
+                    Ok(()) => false,
+                    Err(error) if error.marker_is_visible() => {
+                        println!("WARNING: {error}");
+                        true
+                    }
+                    Err(error) => {
+                        let rollback = transaction.rollback();
+                        let summary = transaction_rollback_summary(rollback);
+                        bail!("WX-GNOME-SESSION-RESTART-001: GNOME requires a logout/login, but WayExpand could not save the resume marker: {error}. The extension may remain installed or enabled; run `wayexpand doctor --gnome` and retry setup manually.\n{summary}");
+                    }
+                };
                 println!("SETUP RESULT: ACTION REQUIRED");
                 println!("WX-GNOME-SESSION-RESTART-001: GNOME must load the WayExpand Shell extension before IBus setup can continue.");
                 println!("The verified extension build is installed and enabled. IBus activation has not started.");
                 println!("Next: log out of GNOME and log back in, then reopen WayExpand or run `wayexpand setup` to resume. Any required replacement consent and administrator authorization remain separate.");
+                if resume_marker_durability_uncertain {
+                    println!("If setup does not resume after login, run `wayexpand setup --backend ibus` manually; the extension is already installed.");
+                }
                 for change in transaction.retained_prepared_changes() {
                     println!("  Prepared change: {change}");
                 }
