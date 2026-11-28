@@ -76,6 +76,12 @@ pub struct TemplateContext {
 pub struct FormValues(HashMap<String, String>);
 
 impl FormValues {
+    /// Get a value for in-place editing, creating an empty value if absent.
+    /// This avoids making unprotected copies of potentially sensitive form data.
+    pub fn get_mut_or_default(&mut self, key: &str) -> &mut String {
+        self.0.entry(key.to_owned()).or_default()
+    }
+
     /// Insert a value, wiping any value it replaces. Returns whether the key
     /// was already present.
     pub fn insert(&mut self, key: String, value: String) -> bool {

@@ -1514,54 +1514,34 @@ impl PickerApp {
                                 for (index, field) in form.fields.iter().enumerate() {
                                     ui.push_id(("picker_form_field", index), |ui| {
                                         ui.label(&field.label);
-                                        let current = form
-                                            .values
-                                            .get(&field.key)
-                                            .cloned()
-                                            .unwrap_or_default();
+                                        let value = form.values.get_mut_or_default(&field.key);
                                         match &field.kind {
                                             FormFieldKind::Text { .. } => {
-                                                let mut value = current;
-                                                if ui
-                                                    .add(
-                                                        TextEdit::singleline(&mut value)
-                                                            .desired_width(f32::INFINITY),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    form.values.insert(field.key.clone(), value);
-                                                }
+                                                ui.add(
+                                                    TextEdit::singleline(value)
+                                                        .desired_width(f32::INFINITY),
+                                                );
                                             }
                                             FormFieldKind::Choice { options, .. } => {
-                                                let mut value = current;
                                                 egui::ComboBox::from_id_salt("value")
-                                                    .selected_text(&value)
+                                                    .selected_text(&*value)
                                                     .width(ui.available_width())
                                                     .show_ui(ui, |ui| {
                                                         for option in options {
                                                             ui.selectable_value(
-                                                                &mut value,
+                                                                value,
                                                                 option.clone(),
                                                                 option,
                                                             );
                                                         }
                                                     });
-                                                if form.values.get(&field.key) != Some(&value) {
-                                                    form.values.insert(field.key.clone(), value);
-                                                }
                                             }
                                             FormFieldKind::Date { .. } => {
-                                                let mut value = current;
-                                                if ui
-                                                    .add(
-                                                        TextEdit::singleline(&mut value)
-                                                            .hint_text("YYYY-MM-DD")
-                                                            .desired_width(f32::INFINITY),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    form.values.insert(field.key.clone(), value);
-                                                }
+                                                ui.add(
+                                                    TextEdit::singleline(value)
+                                                        .hint_text("YYYY-MM-DD")
+                                                        .desired_width(f32::INFINITY),
+                                                );
                                             }
                                         }
                                     });
