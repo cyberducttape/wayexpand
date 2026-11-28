@@ -37,6 +37,7 @@ pub(crate) struct RecoveryApp {
 
 impl RecoveryApp {
     pub(crate) fn new(path: PathBuf, error: String, strings: Strings) -> Self {
+        let path = resolve_recovery_path(&path);
         let backups = find_backups(&path);
         Self {
             path,
@@ -63,6 +64,21 @@ impl RecoveryApp {
             self.status = Some(self.strings.recovery_open_failed(error.to_string()));
         }
     }
+}
+
+/// Use the same target that configuration loading resolves. Without this,
+/// recovery of a config symlink would replace the link itself and leave the
+/// unreadable target untouched, reopening the same recovery screen forever.
+fn resolve_recovery_path(path: &Path) -> PathBuf {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return resolved;
+    }
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    fs::canonicalize(parent_directory(path))
+        .map(|parent| parent.join(name))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 impl eframe::App for RecoveryApp {
@@ -556,6 +572,20 @@ mod tests {
             "expansions.toml.bak.",
             "expansions.toml.bak"
         ));
+    }
+
+    #[test]
+    fn recovery_follows_an_existing_config_symlink_to_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch("symlink-target");
+        let target = dir.join("real.toml");
+        write_private(&target, "broken");
+        let alias = dir.join("expansions.toml");
+        symlink(&target, &alias).unwrap();
+
+        assert_eq!(resolve_recovery_path(&alias), target);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     const VALID: &str = "[[expansion]]\ntrigger = \";ok\"\nreplacement = \"fine\"\n";
