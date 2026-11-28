@@ -267,15 +267,20 @@ impl UsageStats {
                     self.snippets.remove(&id);
                 }
             } else {
-                // Drop the least recently used entries first when a merge
-                // brings in a larger batch of excess entries.
-                let mut by_age: Vec<(u64, String)> = self
+                // Partition around the oldest `excess` entries instead of
+                // sorting the complete collection. Keep borrowed IDs in the
+                // selection buffer and allocate only the IDs we will remove.
+                let mut by_age: Vec<(u64, &str)> = self
                     .snippets
                     .iter()
-                    .map(|(id, usage)| (usage.last_used, id.clone()))
+                    .map(|(id, usage)| (usage.last_used, id.as_str()))
                     .collect();
-                by_age.sort();
-                for (_, id) in by_age.into_iter().take(excess) {
+                by_age.select_nth_unstable(excess);
+                let evicted: Vec<String> = by_age[..excess]
+                    .iter()
+                    .map(|(_, id)| (*id).to_owned())
+                    .collect();
+                for id in evicted {
                     self.snippets.remove(&id);
                 }
             }
@@ -822,5 +827,30 @@ mod tests {
         assert_eq!(usage.chars_inserted, 15);
         assert_eq!(usage.last_used, 1_700_000_002);
         assert_eq!(saved.daily.values().copied().sum::<u64>(), 3);
+    }
+
+    #[test]
+    fn batch_eviction_partitions_oldest_entries_and_breaks_ties_by_id() {
+        let mut stats = UsageStats::default();
+        for index in 0..(MAX_SNIPPET_ENTRIES + 4) {
+            let last_used = if index < 6 { 0 } else { index as u64 };
+            stats.snippets.insert(
+                format!("snippet-{index:05}"),
+                SnippetUsage {
+                    last_used,
+                    ..SnippetUsage::default()
+                },
+            );
+        }
+
+        stats.enforce_limits();
+
+        assert_eq!(stats.snippets.len(), MAX_SNIPPET_ENTRIES);
+        for index in 0..4 {
+            assert!(!stats.snippets.contains_key(&format!("snippet-{index:05}")));
+        }
+        for index in 4..6 {
+            assert!(stats.snippets.contains_key(&format!("snippet-{index:05}")));
+        }
     }
 }

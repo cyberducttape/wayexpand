@@ -1,8 +1,9 @@
 //! Persists engine usage events away from the input reactor.
 //!
 //! The reactor only drains and enqueues bounded event batches. A dedicated
-//! worker merges and writes them at most once a minute. Shutdown drains the
-//! queue and gives the worker a bounded opportunity to finish its final save.
+//! worker merges and writes them at an adaptive interval based on pending
+//! volume. Shutdown drains the queue and gives the worker a bounded
+//! opportunity to finish its final save.
 
 use std::{
     path::PathBuf,
