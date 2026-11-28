@@ -446,7 +446,13 @@ fn request_existing_picker(socket_path: &Path, copy_only: bool) -> anyhow::Resul
                     anyhow::bail!("the existing picker is shutting down and could not accept the focus request; try opening it again")
                 }
                 PICKER_REQUEST_REJECTED => {
-                    anyhow::bail!("the existing picker could not refresh its configuration or policy, or clipboard copying is disabled by policy")
+                    if copy_only {
+                        anyhow::bail!("the existing picker could not refresh its configuration or policy, or clipboard copying is disabled by policy")
+                    } else {
+                        anyhow::bail!(
+                            "the existing picker could not refresh its configuration or policy"
+                        )
+                    }
                 }
                 _ => anyhow::bail!("the existing picker returned an invalid focus acknowledgment"),
             }
@@ -3135,6 +3141,22 @@ mod tests {
         assert!(error
             .to_string()
             .contains("clipboard copying is disabled by policy"));
+        worker.join().unwrap();
+
+        fs::remove_file(&socket).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(
+                super::read_focus_request(&mut stream),
+                Some(PickerRequest::Focus)
+            );
+            stream.write_all(&[super::PICKER_REQUEST_REJECTED]).unwrap();
+        });
+        let error = super::request_existing_picker(&socket, false).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("could not refresh its configuration or policy"));
+        assert!(!message.contains("clipboard copying is disabled"));
         worker.join().unwrap();
         fs::remove_file(&socket).unwrap();
         fs::remove_dir(&dir).unwrap();
