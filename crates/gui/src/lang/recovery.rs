@@ -19,9 +19,9 @@ impl Strings {
 
     pub fn recovery_intro(&self) -> &'static str {
         self.pick(
-            "The configuration file failed validation. Nothing has been changed. Choose how to repair it:",
-            "Die Konfigurationsdatei hat die Prüfung nicht bestanden. Es wurde nichts verändert. Wählen Sie, wie Sie sie reparieren möchten:",
-            "Berkas konfigurasi gagal divalidasi. Belum ada yang diubah. Pilih cara memperbaikinya:",
+            "WayExpand could not load this file. Review the reason below, then choose how to continue:",
+            "WayExpand konnte diese Datei nicht laden. Prüfen Sie den Grund unten und wählen Sie, wie Sie fortfahren möchten:",
+            "WayExpand tidak dapat memuat berkas ini. Tinjau alasannya di bawah, lalu pilih cara melanjutkan:",
         )
     }
 

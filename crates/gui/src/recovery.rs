@@ -1,6 +1,6 @@
 //! Recovery screen shown when the snippet library cannot be loaded.
 //!
-//! A configuration that fails validation used to stop the GUI before its
+//! A configuration that cannot be loaded used to stop the GUI before its
 //! window opened, turning a graphical repair into a terminal exercise. This
 //! screen shows the (content-free) error and offers the repairs that never
 //! lose the original file: edit it, restore a validated backup, or start a
@@ -174,7 +174,7 @@ fn find_backups(path: &Path) -> Vec<Backup> {
     };
     let mut found: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|entry| is_backup_name(&entry.file_name().to_string_lossy(), &prefix))
         .filter_map(|entry| {
             let metadata = entry.metadata().ok()?;
             metadata
@@ -198,6 +198,19 @@ fn find_backups(path: &Path) -> Vec<Backup> {
         }
     }
     shown
+}
+
+/// Accept only the exact backup name or a numbered backup (`.bak.1`). A
+/// simple prefix check also picked up unrelated files such as `.backup-notes`
+/// and offered them as if they were generated configuration backups.
+fn is_backup_name(name: &str, prefix: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    suffix.is_empty()
+        || suffix.strip_prefix('.').is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 /// Read a backup once and validate exactly those bytes with the
@@ -482,6 +495,27 @@ mod tests {
             "this is = = not toml"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backup_discovery_ignores_files_that_only_share_the_backup_prefix() {
+        assert!(is_backup_name("expansions.toml.bak", "expansions.toml.bak"));
+        assert!(is_backup_name(
+            "expansions.toml.bak.12",
+            "expansions.toml.bak"
+        ));
+        assert!(!is_backup_name(
+            "expansions.toml.backup",
+            "expansions.toml.bak"
+        ));
+        assert!(!is_backup_name(
+            "expansions.toml.bak.notes",
+            "expansions.toml.bak"
+        ));
+        assert!(!is_backup_name(
+            "expansions.toml.bak.",
+            "expansions.toml.bak"
+        ));
     }
 
     const VALID: &str = "[[expansion]]\ntrigger = \";ok\"\nreplacement = \"fine\"\n";
