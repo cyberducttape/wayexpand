@@ -887,7 +887,6 @@ first_run_picker_direct_shortcut_with_keys = "Untuk menyisipkan langsung, pindah
 onboarding_copy_only_note = "Quick Picker siap untuk menyalin dan menempel. Pilihan ini tidak memverifikasi ekspansi otomatis."
 onboarding_copy_only_not_saved = "Pilihan salin dan tempel tidak dapat disimpan; panduan tetap terbuka."
 onboarding_copy_only_unavailable = "Salin dan tempel tidak lagi tersedia dengan pengaturan saat ini. Siapkan rute pengetikan yang disetujui atau hubungi administrator."
-onboarding_policy_unreadable = "Quick Picker dinonaktifkan karena WayExpand tidak dapat membaca kebijakan administrator. Minta administrator memeriksa berkas kebijakan."
 onboarding_complete_note = "Terima kasih atas konfirmasinya. Ini mencatat tes manual Anda; WayExpand tidak mengamati atau mensertifikasi penyisipan di aplikasi lain."
 onboarding_complete_observed_note = "WayExpand mengamati teks pengganti yang tepat di kolom uji terkontrolnya. Pemeriksaan ini hanya berlaku untuk kolom dan sesi ini."
 select_snippet_prompt = "Pilih cuplikan dari pustaka Anda untuk menyuntingnya."
