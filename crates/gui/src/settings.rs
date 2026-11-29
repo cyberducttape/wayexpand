@@ -372,6 +372,21 @@ mod tests {
     }
 
     #[test]
+    fn config_identity_matches_equivalent_path_spellings() {
+        let directory = test_directory();
+        let path = directory.join("config.toml");
+        fs::write(&path, "").unwrap();
+        let alias = directory.join(".").join("config.toml");
+        let alias_identity = alias.to_string_lossy();
+
+        assert_ne!(alias_identity, config_identity(&path));
+        assert!(matches_config_identity(&alias_identity, &path));
+        assert!(matches_config_identity(&config_identity(&path), &alias));
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn gui_preferences_keep_the_legacy_strict_schema() {
         let stored = StoredGuiPrefs {
             language: "en".into(),
