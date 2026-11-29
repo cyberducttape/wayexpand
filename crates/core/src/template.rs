@@ -88,8 +88,7 @@ impl std::fmt::Debug for TemplateContext {
 /// Values a user typed into a snippet form, keyed by field key. They are
 /// wiped from memory when the last owner drops them, and `Debug` never
 /// prints them.
-#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct FormValues(HashMap<String, String>);
 
 impl FormValues {
@@ -136,7 +135,41 @@ impl From<HashMap<String, String>> for FormValues {
 
 impl FromIterator<(String, String)> for FormValues {
     fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
+        let mut values = Self::default();
+        for (key, value) in iter {
+            values.insert(key, value);
+        }
+        values
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FormValues {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FormValuesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FormValuesVisitor {
+            type Value = FormValues;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of form field keys to values")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut values = FormValues::default();
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    values.insert(key, value);
+                }
+                Ok(values)
+            }
+        }
+
+        deserializer.deserialize_map(FormValuesVisitor)
     }
 }
 
@@ -3020,6 +3053,21 @@ mod form_values_tests {
     fn form_values_deserialize_from_a_json_object() {
         let values: FormValues = serde_json::from_str(r#"{"field:name":"Ada"}"#).unwrap();
         assert_eq!(values.get("field:name").map(String::as_str), Some("Ada"));
+    }
+
+    #[test]
+    fn duplicate_form_keys_keep_the_last_value_through_the_sensitive_insert_path() {
+        let values: FormValues =
+            serde_json::from_str(r#"{"field:token":"old","field:token":"new"}"#).unwrap();
+        assert_eq!(values.get("field:token").map(String::as_str), Some("new"));
+
+        let values: FormValues = [
+            ("field:token".into(), "old".into()),
+            ("field:token".into(), "new".into()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(values.get("field:token").map(String::as_str), Some("new"));
     }
 
     #[test]
