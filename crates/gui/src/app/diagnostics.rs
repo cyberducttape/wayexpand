@@ -100,6 +100,13 @@ impl GuiApp {
     }
 
     pub(crate) fn refresh_diagnostics(&mut self, announce: bool) {
+        // All existing "check again" actions share this entry point. If the
+        // worker stopped, a refresh must restore it instead of silently
+        // returning because its diagnostics sender was dropped.
+        if self.runtime_unavailable {
+            self.retry_background_runtime();
+            return;
+        }
         if self.diagnostics_running {
             return;
         }
