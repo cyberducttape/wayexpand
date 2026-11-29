@@ -36,14 +36,19 @@ const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Outcome of delivering text through the clipboard.
 #[derive(Debug)]
 pub(crate) enum PasteOutcome {
-    /// The application read the text from the clipboard.
+    /// The full text payload was written to a clipboard reader. This does
+    /// not prove that the intended application inserted it.
     Pasted,
     /// Paste mode could not start. Nothing was pressed and the clipboard
     /// is unchanged, so the text may be typed instead.
     Unavailable(&'static str),
-    /// The paste key was pressed, but the application never read the
-    /// clipboard: it may not have pasted anything.
+    /// No completed text transfer was observed after the paste key. The
+    /// intended application may or may not have received the text.
     NotRequested,
+    /// A reader started consuming the snippet but its pipe transfer did not
+    /// complete. The trigger may already be erased, so this cannot fall back
+    /// to typing or be retried automatically.
+    TransferUncertain(data_control::ClipboardTransfer),
 }
 
 /// Put `text` on the clipboard, call `press_paste` to send the paste key
@@ -88,7 +93,12 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::Unavailable(reason)) => {
             return Ok(PasteOutcome::Unavailable(reason))
         }
-        Ok(data_control::PasteEvent::Served | data_control::PasteEvent::Restored) | Err(_) => {
+        Ok(
+            data_control::PasteEvent::Served
+            | data_control::PasteEvent::TransferFailed(_)
+            | data_control::PasteEvent::Restored,
+        )
+        | Err(_) => {
             let _ = abort.send(());
             *previous = Some(events);
             return Ok(PasteOutcome::Unavailable(
@@ -103,6 +113,9 @@ pub(crate) fn paste_text<E>(
     }
     let outcome = match events.recv_timeout(PASTE_REQUEST_TIMEOUT) {
         Ok(data_control::PasteEvent::Served) => PasteOutcome::Pasted,
+        Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
+            PasteOutcome::TransferUncertain(transfer)
+        }
         _ => {
             let _ = abort.send(());
             PasteOutcome::NotRequested

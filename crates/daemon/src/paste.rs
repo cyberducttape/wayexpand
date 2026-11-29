@@ -256,7 +256,17 @@ impl PasteInjector {
                 UNREAD.fetch_add(1, Ordering::Relaxed);
                 Err(InjectorError {
                 backend: name,
-                    message: "the terminal did not read the clipboard after Ctrl+Shift+V; check its paste shortcut".into(),
+                    message: "no complete clipboard transfer was observed after Ctrl+Shift+V; some or all replacement text may have reached the application, so inspect it before retrying".into(),
+                    retryable: false,
+                })
+            }
+            PasteOutcome::TransferUncertain(transfer) => {
+                UNREAD.fetch_add(1, Ordering::Relaxed);
+                Err(InjectorError {
+                    backend: name,
+                    message: format!(
+                        "terminal clipboard transfer was incomplete ({transfer:?}); some or all replacement text may have reached the application, so inspect it before retrying"
+                    ),
                     retryable: false,
                 })
             }
@@ -282,7 +292,10 @@ impl TextInjector for PasteInjector {
     }
 
     fn replace_error_may_have_applied(&self) -> bool {
-        self.inner.replace_error_may_have_applied()
+        // A clipboard reader can consume a partial payload after the trigger
+        // has already been erased, even if the wrapped injector itself can
+        // prove its own failures were not submitted.
+        true
     }
 
     fn status_detail(&self) -> &'static str {

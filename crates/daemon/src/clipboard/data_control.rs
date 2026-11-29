@@ -304,11 +304,24 @@ pub(super) enum PasteEvent {
     Ready,
     /// Paste mode cannot be used; nothing on the clipboard was changed.
     Unavailable(&'static str),
-    /// The focused application read the snippet from the clipboard.
+    /// The complete text payload was written to a clipboard reader's pipe.
+    /// This does not confirm that the intended application inserted it.
     Served,
+    /// A clipboard reader requested the snippet, but transfer did not finish.
+    /// The caller must report an uncertain output result and must not retry.
+    TransferFailed(ClipboardTransfer),
     /// The previous clipboard contents are back (or the selection was
     /// cleared); another paste session may start.
     Restored,
+}
+
+/// Result of writing one clipboard offer to its requesting pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardTransfer {
+    Complete { bytes_written: usize },
+    Partial { bytes_written: usize },
+    Failed,
+    TimedOut,
 }
 
 /// A data-control device bound on its own Wayland connection.
@@ -492,6 +505,7 @@ pub(super) fn paste_session(
             !state.source_events.is_empty()
         });
         let mut cancelled = false;
+        let mut transfer_failed = false;
         for (tag, event) in std::mem::take(&mut state.source_events) {
             match (tag, event) {
                 (SourceTag::Paste, SourceEvent::Send { mime_type, fd }) => {
@@ -500,10 +514,23 @@ pub(super) fn paste_session(
                     } else {
                         text.as_bytes()
                     };
-                    write_all_with_deadline(fd, payload, Instant::now() + PASTE_WRITE_TIMEOUT);
+                    let transfer =
+                        write_all_with_deadline(fd, payload, Instant::now() + PASTE_WRITE_TIMEOUT);
                     if mime_type != SECRET_HINT_TYPE && served_at.is_none() {
-                        served_at = Some(Instant::now());
-                        let _ = events.send(PasteEvent::Served);
+                        match transfer {
+                            ClipboardTransfer::Complete { .. } => {
+                                served_at = Some(Instant::now());
+                                let _ = events.send(PasteEvent::Served);
+                            }
+                            incomplete => {
+                                let _ = events.send(PasteEvent::TransferFailed(incomplete));
+                                // The caller cannot safely replay after the
+                                // trigger may have been erased. Restore the
+                                // prior selection and finish this session.
+                                transfer_failed = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 (SourceTag::Paste, SourceEvent::Cancelled) => cancelled = true,
@@ -518,6 +545,9 @@ pub(super) fn paste_session(
             let _ = connection.flush();
             let _ = events.send(PasteEvent::Restored);
             return;
+        }
+        if transfer_failed {
+            break;
         }
         if !alive && connection.flush().is_err() {
             return;
@@ -614,11 +644,19 @@ fn restore(
         });
         for (tag, event) in std::mem::take(&mut state.source_events) {
             match (tag, event) {
-                (SourceTag::Restore, SourceEvent::Send { fd, .. }) => write_all_with_deadline(
-                    fd,
-                    previous.as_bytes(),
-                    Instant::now() + PASTE_WRITE_TIMEOUT,
-                ),
+                (SourceTag::Restore, SourceEvent::Send { fd, .. }) => {
+                    let transfer = write_all_with_deadline(
+                        fd,
+                        previous.as_bytes(),
+                        Instant::now() + PASTE_WRITE_TIMEOUT,
+                    );
+                    if !matches!(transfer, ClipboardTransfer::Complete { .. }) {
+                        tracing::warn!(
+                            ?transfer,
+                            "restored clipboard content was not fully served"
+                        );
+                    }
+                }
                 (SourceTag::Restore, SourceEvent::Cancelled) => {
                     source.destroy();
                     let _ = connection.flush();
@@ -635,21 +673,33 @@ fn restore(
 
 /// Write `bytes` to a requesting client's pipe, giving up at `deadline` so
 /// a client that never reads cannot stall the session.
-fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) {
+fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> ClipboardTransfer {
     use std::io::Write;
     if rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK).is_err() {
-        return;
+        return ClipboardTransfer::Failed;
     }
     let mut file = std::fs::File::from(fd);
+    let total_bytes = bytes.len();
     while !bytes.is_empty() {
+        if Instant::now() >= deadline {
+            return ClipboardTransfer::TimedOut;
+        }
         match file.write(bytes) {
-            Ok(0) => return,
+            Ok(0) => {
+                return if bytes.len() < total_bytes {
+                    ClipboardTransfer::Partial {
+                        bytes_written: total_bytes - bytes.len(),
+                    }
+                } else {
+                    ClipboardTransfer::Failed
+                };
+            }
             Ok(count) => bytes = &bytes[count..],
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return;
+                    return ClipboardTransfer::TimedOut;
                 }
                 let timeout = rustix::event::Timespec {
                     tv_sec: remaining.as_secs().try_into().unwrap_or(i64::MAX),
@@ -661,12 +711,32 @@ fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) {
                 )];
                 match rustix::event::poll(&mut fds, Some(&timeout)) {
                     Err(rustix::io::Errno::INTR) => {}
-                    Ok(0) | Err(_) => return,
+                    Ok(0) => return ClipboardTransfer::TimedOut,
+                    Err(_) => {
+                        return if bytes.len() < total_bytes {
+                            ClipboardTransfer::Partial {
+                                bytes_written: total_bytes - bytes.len(),
+                            }
+                        } else {
+                            ClipboardTransfer::Failed
+                        };
+                    }
                     Ok(_) => {}
                 }
             }
-            Err(_) => return,
+            Err(_) => {
+                return if bytes.len() < total_bytes {
+                    ClipboardTransfer::Partial {
+                        bytes_written: total_bytes - bytes.len(),
+                    }
+                } else {
+                    ClipboardTransfer::Failed
+                };
+            }
         }
+    }
+    ClipboardTransfer::Complete {
+        bytes_written: total_bytes,
     }
 }
 
@@ -767,6 +837,46 @@ mod tests {
         drop(writer);
         let deadline = Instant::now() + Duration::from_millis(150);
         assert_eq!(read_until_eof(reader.into(), deadline, 64), None);
+    }
+
+    #[test]
+    fn clipboard_pipe_writer_reports_complete_failed_and_timed_out_transfers() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert_eq!(
+            write_all_with_deadline(
+                writer.into(),
+                b"replacement",
+                Instant::now() + Duration::from_secs(1),
+            ),
+            ClipboardTransfer::Complete {
+                bytes_written: b"replacement".len()
+            }
+        );
+        assert_eq!(
+            read_until_eof(reader.into(), Instant::now() + Duration::from_secs(1), 64).as_deref(),
+            Some("replacement")
+        );
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        assert_eq!(
+            write_all_with_deadline(
+                writer.into(),
+                b"replacement",
+                Instant::now() + Duration::from_secs(1),
+            ),
+            ClipboardTransfer::Failed
+        );
+
+        let (_reader, writer) = std::io::pipe().unwrap();
+        assert_eq!(
+            write_all_with_deadline(
+                writer.into(),
+                &[b'x'; 1024 * 1024],
+                Instant::now() + Duration::from_millis(10),
+            ),
+            ClipboardTransfer::TimedOut
+        );
     }
 
     #[test]
