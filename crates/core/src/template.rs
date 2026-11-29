@@ -45,7 +45,7 @@ pub type SnippetLibrary = HashMap<String, Arc<str>>;
 /// built-ins are always available, `{{env:NAME}}` only reads names the user
 /// allowlisted, `{{snippet:...}}` only includes other static snippets, and
 /// `{{clipboard}}` only works when the user enabled it and policy allows it.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TemplateContext {
     pub username: String,
     pub hostname: String,
@@ -68,14 +68,44 @@ pub struct TemplateContext {
     pub session_context: Option<crate::SessionContextReport>,
 }
 
+impl std::fmt::Debug for TemplateContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TemplateContext")
+            .field("username", &"[redacted]")
+            .field("hostname", &"[redacted]")
+            .field("unix_timestamp", &self.unix_timestamp)
+            .field("env_variable_count", &self.env.len())
+            .field("snippet_count", &self.snippets.len())
+            .field("clipboard_available", &self.clipboard.is_some())
+            .field("validating", &self.validating)
+            .field("fields", &self.fields)
+            .field("session_context_available", &self.session_context.is_some())
+            .finish()
+    }
+}
+
 /// Values a user typed into a snippet form, keyed by field key. They are
 /// wiped from memory when the last owner drops them, and `Debug` never
 /// prints them.
-#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct FormValues(HashMap<String, String>);
 
 impl FormValues {
+    /// Get a value for in-place editing, creating an empty value if absent.
+    /// This avoids making unprotected copies of potentially sensitive form data.
+    pub fn get_mut_or_default(&mut self, key: &str) -> &mut String {
+        self.0.entry(key.to_owned()).or_default()
+    }
+
+    /// Wipe and remove every value while retaining no sensitive preview data.
+    pub fn clear(&mut self) {
+        for value in self.0.values_mut() {
+            zeroize::Zeroize::zeroize(value);
+        }
+        self.0.clear();
+    }
+
     /// Insert a value, wiping any value it replaces. Returns whether the key
     /// was already present.
     pub fn insert(&mut self, key: String, value: String) -> bool {
@@ -105,7 +135,41 @@ impl From<HashMap<String, String>> for FormValues {
 
 impl FromIterator<(String, String)> for FormValues {
     fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
+        let mut values = Self::default();
+        for (key, value) in iter {
+            values.insert(key, value);
+        }
+        values
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FormValues {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FormValuesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for FormValuesVisitor {
+            type Value = FormValues;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of form field keys to values")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut values = FormValues::default();
+                while let Some((key, value)) = map.next_entry::<String, String>()? {
+                    values.insert(key, value);
+                }
+                Ok(values)
+            }
+        }
+
+        deserializer.deserialize_map(FormValuesVisitor)
     }
 }
 
@@ -2967,7 +3031,8 @@ mod tests {
 
 #[cfg(test)]
 mod form_values_tests {
-    use super::FormValues;
+    use super::{FormValues, TemplateContext};
+    use std::sync::Arc;
 
     #[test]
     fn form_values_redact_debug_and_report_replaced_keys() {
@@ -2988,5 +3053,62 @@ mod form_values_tests {
     fn form_values_deserialize_from_a_json_object() {
         let values: FormValues = serde_json::from_str(r#"{"field:name":"Ada"}"#).unwrap();
         assert_eq!(values.get("field:name").map(String::as_str), Some("Ada"));
+    }
+
+    #[test]
+    fn duplicate_form_keys_keep_the_last_value_through_the_sensitive_insert_path() {
+        let values: FormValues =
+            serde_json::from_str(r#"{"field:token":"old","field:token":"new"}"#).unwrap();
+        assert_eq!(values.get("field:token").map(String::as_str), Some("new"));
+
+        let values: FormValues = [
+            ("field:token".into(), "old".into()),
+            ("field:token".into(), "new".into()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(values.get("field:token").map(String::as_str), Some("new"));
+    }
+
+    #[test]
+    fn clearing_form_values_removes_them_from_the_sensitive_owner() {
+        let mut values = FormValues::default();
+        values.insert("field:token".into(), "synthetic-form-secret".into());
+
+        values.clear();
+
+        assert!(values.is_empty());
+        assert!(!format!("{values:?}").contains("synthetic-form-secret"));
+    }
+
+    #[test]
+    fn template_context_debug_redacts_value_bearing_fields() {
+        let mut context = TemplateContext {
+            username: "synthetic-context-username".into(),
+            hostname: "synthetic-context-hostname".into(),
+            ..TemplateContext::default()
+        };
+        Arc::make_mut(&mut context.env)
+            .insert("TOKEN".into(), "synthetic-environment-secret".into());
+        Arc::make_mut(&mut context.snippets)
+            .insert(";private".into(), Arc::from("synthetic-snippet-secret"));
+        Arc::make_mut(&mut context.fields)
+            .get_mut_or_default("field:token")
+            .push_str("synthetic-form-secret");
+
+        let debug = format!("{context:?}");
+
+        for secret in [
+            "synthetic-context-username",
+            "synthetic-context-hostname",
+            "synthetic-environment-secret",
+            "synthetic-snippet-secret",
+            "synthetic-form-secret",
+        ] {
+            assert!(
+                !debug.contains(secret),
+                "template context debug output must redact sensitive values"
+            );
+        }
     }
 }

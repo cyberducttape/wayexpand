@@ -2595,7 +2595,7 @@ fn the_guide_adds_its_example_without_offering_it_as_an_undo() {
     let mut app = GuiApp::load(path.clone()).unwrap();
     app.onboarding_completed = false;
     app.onboarding_visible = true;
-    app.onboarding_test_snippet_created_for = None;
+    app.onboarding_test_snippet_created_for = Vec::new();
     app.ensure_onboarding_test_snippet();
     assert_eq!(app.config.expansion.len(), 1, "{}", app.status.text());
     assert!(
@@ -2607,6 +2607,376 @@ fn the_guide_adds_its_example_without_offering_it_as_an_undo() {
     app.config.expansion.clear();
     assert!(app.create_test_snippet());
     assert_eq!(app.undo.len(), 1);
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn a_full_background_queue_keeps_the_edit_and_retries_it() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-full-save-queue-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let config = Config {
+        expansion: vec![import_expansion(":queue", "before")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    sender.try_send(runtime::Request::SupportPreview).unwrap();
+    app.runtime_sender = Some(sender);
+
+    let mut candidate = app.config.clone();
+    candidate.expansion[0].replacement = "after".into();
+    assert!(app.queue_save_config(
+        candidate,
+        SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        }
+    ));
+    assert!(app.pending_save.is_none());
+    assert!(
+        app.queued_save.is_some(),
+        "a busy queue must retain the edit"
+    );
+    assert!(app.save_retry_at.is_some());
+
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(runtime::Request::SupportPreview)
+    ));
+    app.retry_busy_save(Instant::now() + Duration::from_secs(1));
+    let request = receiver
+        .try_recv()
+        .expect("the retained edit should be retried when capacity returns");
+    let runtime::Request::SaveConfig { candidate, .. } = request else {
+        panic!("expected a save request after retry");
+    };
+    assert_eq!(candidate.expansion[0].replacement, "after");
+    assert!(app.pending_save.is_some());
+    assert!(app.queued_save.is_none());
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn a_stopped_background_worker_keeps_the_edit_without_retrying_forever() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-stopped-save-worker-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let config = Config {
+        expansion: vec![import_expansion(":worker", "before")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<runtime::Request>(1);
+    drop(receiver);
+    app.runtime_sender = Some(sender);
+
+    let mut candidate = app.config.clone();
+    candidate.expansion[0].replacement = "after".into();
+    assert!(!app.queue_save_config(
+        candidate,
+        SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        }
+    ));
+    assert_eq!(
+        app.failed_save
+            .as_ref()
+            .expect("the disconnected worker must not discard the edit")
+            .candidate
+            .expansion[0]
+            .replacement,
+        "after"
+    );
+    assert!(app.queued_save.is_none());
+    assert!(app.save_retry_at.is_none());
+    assert_eq!(app.status.tone_for_test(), StatusTone::Error);
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn runtime_disconnect_retains_unacknowledged_and_queued_saves() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-disconnected-save-worker-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let config = Config {
+        expansion: vec![import_expansion(":worker", "before")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let (request_sender, _request_receiver) = std::sync::mpsc::sync_channel(2);
+    app.runtime_sender = Some(request_sender);
+    let (completion_sender, completion_receiver) = std::sync::mpsc::channel();
+    drop(completion_sender);
+    app.runtime_receiver = Some(completion_receiver);
+
+    let mut first = app.config.clone();
+    first.expansion[0].replacement = "first".into();
+    assert!(app.queue_save_config(
+        first,
+        SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        }
+    ));
+    let mut second = app.config.clone();
+    second.expansion[0].replacement = "second".into();
+    assert!(app.queue_save_config(
+        second,
+        SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        }
+    ));
+    assert!(app.pending_save.is_some());
+    assert!(app.queued_save.is_some());
+
+    app.poll_runtime(&egui::Context::default());
+
+    assert!(app.pending_save.is_none());
+    assert!(app.queued_save.is_none());
+    assert_eq!(
+        app.failed_save
+            .as_ref()
+            .expect("unacknowledged edits must remain recoverable")
+            .candidate
+            .expansion[0]
+            .replacement,
+        "second"
+    );
+    assert_eq!(app.status.tone_for_test(), StatusTone::Error);
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn runtime_disconnect_applies_queued_save_completion_before_retaining_pending_edits() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-disconnect-confirmed-save-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let config = Config {
+        expansion: vec![import_expansion(":worker", "before")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let (request_sender, _request_receiver) = std::sync::mpsc::sync_channel(2);
+    app.runtime_sender = Some(request_sender);
+    let (completion_sender, completion_receiver) = std::sync::mpsc::channel();
+    app.runtime_receiver = Some(completion_receiver);
+
+    let mut candidate = app.config.clone();
+    candidate.expansion[0].replacement = "confirmed on disk".into();
+    assert!(app.queue_save_config(
+        candidate.clone(),
+        SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        }
+    ));
+    let request_id = app.pending_save.as_ref().unwrap().request_id;
+    let result = runtime::save_config(
+        path.clone(),
+        candidate,
+        app.config_document.clone(),
+        app.config_revision.clone(),
+    );
+    completion_sender
+        .send(runtime::Completion::ConfigSaved { request_id, result })
+        .unwrap();
+    drop(completion_sender);
+
+    app.poll_runtime(&egui::Context::default());
+
+    assert!(
+        app.failed_save.is_none(),
+        "a confirmed save must not be moved into the failed-save state"
+    );
+    assert_eq!(app.config.expansion[0].replacement, "confirmed on disk");
+    assert_eq!(
+        Config::load(&path).unwrap().expansion[0].replacement,
+        "confirmed on disk"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn first_run_does_not_queue_a_duplicate_example_while_startup_save_is_pending() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-pending-example-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let config = Config {
+        expansion: vec![import_expansion(":existing", "Existing snippet")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_visible = true;
+    let (sender, _receiver) = std::sync::mpsc::sync_channel(4);
+    app.runtime_sender = Some(sender);
+    app.ensure_onboarding_test_snippet();
+
+    let pending = app
+        .pending_save
+        .as_ref()
+        .expect("startup should queue the harmless example asynchronously");
+    assert_eq!(pending.candidate.expansion.len(), 2);
+    assert_eq!(
+        pending
+            .candidate
+            .expansion
+            .iter()
+            .filter(|expansion| expansion.tags.iter().any(|tag| tag == "tutorial"))
+            .count(),
+        1
+    );
+
+    assert!(!app.create_test_snippet());
+    assert_eq!(
+        app.pending_save.as_ref().unwrap().candidate.expansion.len(),
+        2,
+        "a click during the first save must not queue a second tutorial trigger"
+    );
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 1200.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_editor(ui, &palette);
+        },
+    );
+    let semantics = format!(
+        "{:?}",
+        frame
+            .platform_output
+            .accesskit_update
+            .expect("accessible")
+            .nodes
+    );
+    assert!(
+        semantics.contains(app.strings.status_saving()),
+        "{semantics}"
+    );
+    assert!(
+        semantics.contains(app.strings.welcome_intro_preparing_example()),
+        "the welcome text should match the pending example save: {semantics}"
+    );
+    assert!(
+        !semantics.contains(app.strings.welcome_intro_needs_example()),
+        "the guide should not ask for an example that is already being saved: {semantics}"
+    );
+    assert!(
+        !semantics.contains(app.strings.create_test_snippet()),
+        "the creation action should stay hidden until the queued example commits"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn first_run_does_not_attempt_to_add_an_example_to_a_full_library() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-full-onboarding-library-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let mut sample = import_expansion(":sample-0", "sample");
+    for index in 1..wayexpand_core::limits::MAX_EXPANSIONS {
+        let mut expansion = sample.clone();
+        expansion.id = wayexpand_core::ExpansionConfig::new_id();
+        expansion.trigger = format!(":sample-{index}");
+        app.config.expansion.push(expansion);
+    }
+    sample.trigger = ":sample-0".into();
+    app.config.expansion.insert(0, sample);
+    app.onboarding_visible = true;
+
+    app.ensure_onboarding_test_snippet();
+
+    assert_eq!(
+        app.config.expansion.len(),
+        wayexpand_core::limits::MAX_EXPANSIONS
+    );
+    assert!(!app.save_in_flight());
+    assert!(app.failed_save.is_none());
+    assert_eq!(app.status.tone_for_test(), StatusTone::Warning);
+    assert!(app.status.text().contains("10,000 snippet limit"));
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn first_run_capacity_check_includes_a_pending_library_expansion() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-pending-full-onboarding-library-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let mut sample = import_expansion(":sample-0", "sample");
+    for index in 1..(wayexpand_core::limits::MAX_EXPANSIONS - 1) {
+        let mut expansion = sample.clone();
+        expansion.id = wayexpand_core::ExpansionConfig::new_id();
+        expansion.trigger = format!(":sample-{index}");
+        app.config.expansion.push(expansion);
+    }
+    sample.trigger = ":sample-0".into();
+    app.config.expansion.insert(0, sample);
+    assert_eq!(
+        app.config.expansion.len(),
+        wayexpand_core::limits::MAX_EXPANSIONS - 1
+    );
+    let (sender, _receiver) = std::sync::mpsc::sync_channel(1);
+    app.runtime_sender = Some(sender);
+    let mut candidate = app.config.clone();
+    candidate
+        .expansion
+        .push(import_expansion(":pending", "pending"));
+    assert!(app.queue_save_config(candidate, SaveIntent::Settings));
+    app.onboarding_visible = true;
+
+    app.ensure_onboarding_test_snippet();
+
+    assert!(app.pending_save.is_some());
+    assert!(app.queued_save.is_none());
+    assert_eq!(
+        app.config.expansion.len(),
+        wayexpand_core::limits::MAX_EXPANSIONS - 1
+    );
+    assert!(app.onboarding_library_at_capacity());
+    assert!(app.status.text().contains("10,000 snippet limit"));
     let _ = fs::remove_file(path);
 }
 
@@ -2708,13 +3078,17 @@ fn first_run_screen_renders_and_creates_a_real_test_expansion() {
         [
             "Working in tested application",
             "Configured, awaiting test",
-            "Automatic replacement unavailable · copy and paste",
+            "Automatic replacement needs review · copy and paste is available",
             "Automatic expansion needs attention",
             "Automatic expansion is not turned on yet",
         ]
         .iter()
         .any(|state| guide_semantics.contains(*state)),
         "first-run must expose an operational state: {guide_semantics}"
+    );
+    assert!(
+        guide_semantics.contains("Your snippet library and Quick Picker are ready"),
+        "welcome should confirm the usable library and picker: {guide_semantics}"
     );
     let non_atomic_consent =
         "WayExpand needs permission to remove a typed trigger and replace it with your snippet.";
@@ -2734,7 +3108,7 @@ fn first_run_screen_renders_and_creates_a_real_test_expansion() {
     }
     // The local matcher check above is reported, but never as a desktop
     // verification.
-    assert!(guide_semantics.contains("Matcher preview: this rule matches locally."));
+    assert!(guide_semantics.contains("Example check: this rule matches inside WayExpand."));
     assert!(!guide_semantics.contains("Working in tested application"));
     assert!(!guide_semantics.contains("Verified working: yes"));
     // The copy-and-paste fallback is always offered until a real test passes.
@@ -2748,8 +3122,8 @@ fn first_run_screen_renders_and_creates_a_real_test_expansion() {
     assert!(guide_semantics.contains("Troubleshooting details"));
     assert!(!guide_semantics.contains("Backend probes show"));
     assert!(!guide_semantics.contains("It expanded correctly"));
-    assert!(guide_semantics.contains("TEST TRIGGER"));
-    assert!(guide_semantics.contains("Copy trigger"));
+    assert!(guide_semantics.contains("Type this text"));
+    assert!(guide_semantics.contains("Copy text to try"));
     assert!(guide_semantics.contains("Expected output: WayExpand is working!"));
 
     app.filter = "working".into();
@@ -2760,6 +3134,104 @@ fn first_run_screen_renders_and_creates_a_real_test_expansion() {
     assert_eq!(app.visible_indices(), vec![0]);
     assert_eq!(Config::load(&path).unwrap().expansion.len(), 1);
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn first_run_keeps_copy_only_option_when_background_runtime_fails() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-runtime-failure-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_visible = true;
+    // With no production runtime, the onboarding example save uses the
+    // synchronous path and remains available to the copy-only picker.
+    app.ensure_onboarding_test_snippet();
+    assert_eq!(app.config.expansion.len(), 1);
+    app.runtime_unavailable = true;
+    app.daemon_reachable = Some(false);
+    app.status = Status::error(app.strings.background_runtime_unavailable(
+        app.clipboard_fallback_allowed(),
+        app.copy_only_picker_available(),
+    ));
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let render = |app: &mut GuiApp| {
+        let mut draw = |ui: &mut egui::Ui| {
+            app.render_editor(ui, &Palette::for_pack(app.colorpack, app.dark_mode));
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        run_gui_test_frame(&ctx, input, &mut draw);
+        let output = run_gui_test_frame(&ctx, egui::RawInput::default(), &mut draw);
+        format!(
+            "{:?}",
+            output
+                .platform_output
+                .accesskit_update
+                .expect("degraded first-run guide should remain accessible")
+                .nodes
+        )
+    };
+    let semantics = render(&mut app);
+    assert!(
+        semantics.contains("Not checked"),
+        "the integration row should stay brief because the summary explains why checks are unavailable: {semantics}"
+    );
+    assert!(
+        semantics.contains("Quick Picker is ready for copy and paste"),
+        "{semantics}"
+    );
+    assert!(
+        semantics.contains("Use Quick Picker (copy & paste)"),
+        "{semantics}"
+    );
+    assert!(
+        semantics.contains("Retry desktop checks"),
+        "the unavailable runtime must offer an in-app recovery action: {semantics}"
+    );
+    assert!(
+        !semantics.contains("No safe automatic typing route is available"),
+        "runtime failure must not be presented as proof that no route exists: {semantics}"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn unconfirmed_existing_picker_does_not_complete_copy_only_onboarding() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-picker-focus-unconfirmed-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_completed = false;
+    app.onboarding_visible = true;
+    app.picker_start_finishes_onboarding = true;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender
+        .send(Ok(Some(picker::ExistingPickerFocus::Unconfirmed)))
+        .unwrap();
+    drop(sender);
+    app.picker_start_receiver = Some(receiver);
+
+    app.poll_picker_start(&egui::Context::default());
+
+    assert!(!app.onboarding_completed);
+    assert!(app.onboarding_visible);
+    assert_eq!(app.status.tone_for_test(), StatusTone::Warning);
+    assert_eq!(
+        app.status.text(),
+        app.strings.status_picker_focus_unconfirmed()
+    );
+    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -2780,12 +3252,22 @@ fn first_run_cannot_be_recorded_complete_without_desktop_verification() {
     assert!(app.onboarding_visible);
     assert!(app.status.text().contains("verify an exact insertion"));
 
+    app.picker_start_finishes_onboarding = true;
+    app.picker_start_waiting_for_save = true;
     app.defer_onboarding();
     assert!(
         !app.onboarding_completed,
         "deferring is not completing onboarding"
     );
     assert!(!app.onboarding_visible);
+    assert!(
+        !app.picker_start_finishes_onboarding,
+        "a late picker startup must not undo the user's defer action"
+    );
+    assert!(
+        !app.picker_start_waiting_for_save,
+        "deferring must cancel a picker launch queued behind a config save"
+    );
     fs::remove_file(path).unwrap();
 }
 
@@ -2894,6 +3376,8 @@ fn raw_input_setup_command_is_hidden_until_explicit_acknowledgement() {
     ));
     let _ = fs::remove_file(&path);
     let mut app = GuiApp::load(path.clone()).unwrap();
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
     app.evdev_setup_open = true;
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
@@ -2915,7 +3399,10 @@ fn raw_input_setup_command_is_hidden_until_explicit_acknowledgement() {
     };
 
     let before_acknowledgement = render(&mut app);
-    assert!(before_acknowledgement.contains("password-field"));
+    assert!(
+        before_acknowledgement.contains("password-field"),
+        "the raw keyboard warning must be visible before acknowledgement: {before_acknowledgement}"
+    );
     assert!(!before_acknowledgement.contains("wayexpand setup --mode maximum"));
 
     app.evdev_setup_acknowledged = true;
@@ -3370,6 +3857,54 @@ fn settings_change(app: &GuiApp) -> Config {
 }
 
 #[test]
+fn queued_edits_survive_an_overlapping_external_conflict() {
+    let (path, mut app) = failed_save_test_app("queued-conflict-retention");
+    let base = app.config.clone();
+    let mut conflicted_candidate = base.clone();
+    conflicted_candidate.expansion[0].replacement = "my edit".into();
+    let mut later_candidate = base.clone();
+    later_candidate.expansion[1].replacement = "later edit".into();
+    app.conflicted_save = Some(PendingSave {
+        request_id: 1,
+        candidate: conflicted_candidate,
+        base: base.clone(),
+        preview_revision: app.preview_revision,
+        intent: SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        },
+        attempts: 0,
+    });
+    app.queued_save = Some(PendingSave {
+        request_id: 2,
+        candidate: later_candidate,
+        base,
+        preview_revision: app.preview_revision,
+        intent: SaveIntent::Snippet {
+            is_new: false,
+            index: 1,
+        },
+        attempts: 0,
+    });
+
+    let mut external = app.config.clone();
+    external.expansion[0].replacement = "external edit".into();
+    external.save_atomic(&path).unwrap();
+    let snapshot = runtime::load_config_snapshot(path.clone()).unwrap();
+    app.resolve_conflicted_save(snapshot);
+
+    let retained = app
+        .failed_save
+        .as_ref()
+        .expect("both local edits must remain available after conflict detection");
+    assert_eq!(retained.candidate.expansion[0].replacement, "my edit");
+    assert_eq!(retained.candidate.expansion[1].replacement, "later edit");
+    assert!(app.queued_save.is_none());
+    assert_eq!(app.config.expansion[0].replacement, "external edit");
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn a_change_whose_conflict_reload_fails_is_kept_and_saves_on_retry() {
     let (path, mut app) = failed_save_test_app("conflict-reload-fails");
     let wanted = app.config.settings.max_buffer_chars + 7;
@@ -3410,9 +3945,13 @@ fn a_failed_write_is_kept_until_it_is_discarded() {
     app.finish_save(5, Err(runtime::SaveFailure::Failed("disk full".into())));
     assert!(app.failed_save.is_some(), "the change was dropped");
     assert!(app.pending_save.is_none());
+    app.picker_start_waiting_for_save = true;
+    app.picker_start_finishes_onboarding = true;
 
     app.discard_failed_save();
     assert!(app.failed_save.is_none());
+    assert!(!app.picker_start_waiting_for_save);
+    assert!(!app.picker_start_finishes_onboarding);
     assert_eq!(
         Config::load(&path).unwrap().settings.max_buffer_chars,
         original.settings.max_buffer_chars
@@ -4160,6 +4699,292 @@ fn arrow_keys_move_the_selection_through_the_snippet_list() {
 }
 
 #[test]
+fn first_run_hides_the_library_sidebar_on_compact_windows() {
+    let mut app = header_test_app("first-run-sidebar-width");
+    app.onboarding_visible = true;
+
+    for (width, expect_sidebar) in [(800.0, false), (1000.0, true)] {
+        let ctx = egui::Context::default();
+        run_gui_test_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let available_before = ui.available_width();
+                let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+                app.render_snippet_list(ui, &palette);
+                let available_after = ui.available_width();
+                assert_eq!(available_before > available_after, expect_sidebar);
+            },
+        );
+    }
+}
+
+#[test]
+fn first_run_keeps_turn_on_action_visible_at_minimum_window_size() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-minimum-window-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_completed = false;
+    app.onboarding_visible = true;
+    app.daemon_reachable = Some(false);
+    for (language, font_scale) in [
+        (Language::English, FontScale::Normal),
+        (Language::German, FontScale::Large),
+        (Language::Indonesian, FontScale::Normal),
+    ] {
+        app.language = language;
+        app.strings.set_language(language);
+        app.settings_font_scale = font_scale;
+        let ctx = egui::Context::default();
+        theme::install_pack(&ctx, app.colorpack, font_scale);
+        ctx.enable_accesskit();
+        let frame = run_gui_test_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 460.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+                app.render_editor(ui, &palette);
+            },
+        );
+        let update = frame
+            .platform_output
+            .accesskit_update
+            .expect("first-run guide should expose accessible controls");
+        let action_label = match language {
+            Language::English => "Turn on WayExpand",
+            Language::German => "WayExpand einschalten",
+            Language::Indonesian => "Aktifkan WayExpand",
+        };
+        let turn_on = update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| {
+                node.label()
+                    .is_some_and(|label| label.contains(action_label))
+            })
+            .unwrap_or_else(|| {
+                panic!("minimum-size {language:?} first-run window should expose setup action")
+            });
+        let bounds = turn_on
+            .bounds()
+            .expect("primary setup action should have screen bounds");
+        assert!(
+            bounds.y0 >= 0.0 && bounds.y1 <= 460.0,
+            "primary setup action must be visible without scrolling at minimum window size ({language:?}, {font_scale:?}): {bounds:?}"
+        );
+    }
+
+    // If the setup worker fails before Quick Picker is available, retry is
+    // the only recovery action. Keep it visible as the primary first-run CTA.
+    app.runtime_unavailable = true;
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 460.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_editor(ui, &palette);
+        },
+    );
+    let update = frame
+        .platform_output
+        .accesskit_update
+        .expect("first-run recovery should expose accessible controls");
+    let retry = update
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| {
+            node.label()
+                .is_some_and(|label| label.contains("Retry desktop checks"))
+        })
+        .expect("minimum-size first-run should expose the retry action");
+    let bounds = retry
+        .bounds()
+        .expect("retry action should have screen bounds");
+    assert!(
+        bounds.y0 >= 0.0 && bounds.y1 <= 460.0,
+        "the recovery action must be visible without scrolling at minimum window size: {bounds:?}"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn first_run_keeps_copy_only_fallback_visible_at_minimum_window_size() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-fallback-minimum-window-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_completed = false;
+    app.onboarding_visible = true;
+    app.daemon_reachable = Some(false);
+    app.route_plan = Some(wayexpand_backend_selection::RoutePlan { routes: vec![] });
+    app.diagnostics_checked_at = Some(Instant::now());
+    app.config
+        .expansion
+        .push(import_expansion(":sample", "A sample snippet"));
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 460.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_editor(ui, &palette);
+        },
+    );
+    let update = frame
+        .platform_output
+        .accesskit_update
+        .expect("first-run guide should expose accessible controls");
+    let picker = update
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| {
+            node.label()
+                .is_some_and(|label| label.contains(app.strings.first_run_use_quick_picker()))
+        })
+        .expect("the confirmed no-route fallback should be available at minimum size");
+    let bounds = picker
+        .bounds()
+        .expect("copy-only fallback should have screen bounds");
+    assert!(
+        bounds.y0 >= 0.0 && bounds.y1 <= 460.0,
+        "copy-and-paste fallback must be visible without scrolling at minimum window size: {bounds:?}"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn first_run_does_not_offer_copy_only_picker_when_policy_forbids_copying() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-copy-policy-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_completed = false;
+    app.onboarding_visible = true;
+    app.daemon_reachable = Some(false);
+    app.route_plan = Some(wayexpand_backend_selection::RoutePlan { routes: vec![] });
+    app.diagnostics_checked_at = Some(Instant::now());
+    app.config.organization.require_verified_insert_target = true;
+    app.config.organization.safe_mode = true;
+    app.administrator_policy = Some(wayexpand_core::OrganizationPolicy::default());
+    app.config
+        .expansion
+        .push(import_expansion(":safe", "Safe text"));
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 1200.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_editor(ui, &palette);
+        },
+    );
+    let semantics = format!(
+        "{:?}",
+        frame
+            .platform_output
+            .accesskit_update
+            .expect("first-run guide should expose accessible controls")
+            .nodes
+    );
+    assert!(
+        semantics.contains(
+            "Your snippet library is ready. Copy and paste is unavailable under the current policy"
+        ),
+        "the welcome should explain why copy-and-paste is unavailable: {semantics}"
+    );
+    assert!(
+        semantics.contains("copying is unavailable under the current policy"),
+        "first-run should explain why the picker cannot copy: {semantics}"
+    );
+    assert!(
+        !semantics.contains("Use Quick Picker (copy & paste)"),
+        "policy must suppress the copy-only action: {semantics}"
+    );
+
+    app.runtime_unavailable = true;
+    let frame = run_gui_test_frame(&ctx, egui::RawInput::default(), |ui| {
+        let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+        app.render_editor(ui, &palette);
+    });
+    let runtime_failure_semantics = format!(
+        "{:?}",
+        frame
+            .platform_output
+            .accesskit_update
+            .expect("first-run guide should expose runtime failure guidance")
+            .nodes
+    );
+    assert!(
+        runtime_failure_semantics.contains(
+            "The current policy blocks copying and pasting, so Quick Picker is unavailable"
+        ),
+        "runtime failure should preserve the copy restriction in its guidance: {runtime_failure_semantics}"
+    );
+    assert!(
+        !runtime_failure_semantics.contains("Quick Picker remains available for copy and paste")
+            && !runtime_failure_semantics.contains("Use Quick Picker to copy and paste"),
+        "runtime failure must not recommend policy-blocked copying: {runtime_failure_semantics}"
+    );
+    assert!(
+        runtime_failure_semantics.contains("Retry desktop checks"),
+        "when copying is blocked, retrying desktop checks should remain an obvious recovery action: {runtime_failure_semantics}"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn toolbar_leaves_room_for_the_editor_and_never_overlaps_its_brand() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-toolbar-fit-{}.toml",
@@ -4342,12 +5167,30 @@ fn first_run_offers_turn_on_only_after_the_service_is_known_to_be_off() {
     app.daemon_reachable = None;
     let checking = render(&mut app);
     assert!(checking.contains("Checking this desktop"), "{checking}");
+    assert!(
+        checking.contains("Your snippet library is ready"),
+        "the library should be presented as ready while route checks run: {checking}"
+    );
     assert!(!checking.contains("Turn on WayExpand"), "{checking}");
 
     app.daemon_reachable = Some(false);
     let off = render(&mut app);
     assert!(!off.contains("Checking this desktop"), "{off}");
     assert!(off.contains("Turn on"), "{off}");
+
+    app.route_plan = Some(wayexpand_backend_selection::RoutePlan { routes: vec![] });
+    app.diagnostics_checked_at = Some(std::time::Instant::now());
+    let unsupported = render(&mut app);
+    assert!(
+        unsupported.contains("Automatic expansion needs attention"),
+        "{unsupported}"
+    );
+    assert!(
+        unsupported.contains("No safe automatic typing route is available"),
+        "{unsupported}"
+    );
+    assert!(unsupported.contains("Check again"), "{unsupported}");
+    assert!(!unsupported.contains("Turn on WayExpand"), "{unsupported}");
     let _ = fs::remove_file(path);
 }
 
@@ -4521,11 +5364,12 @@ fn desktop_test_candidates_follow_library_changes_including_reloads() {
     let mut app = GuiApp::load(path.clone()).unwrap();
     assert_eq!(app.cached_desktop_tests(false).len(), 1);
 
-    // Saved through the GUI: the tutorial snippet is added and, on first
-    // run, offered first.
+    // Saved through the GUI: the tutorial snippet is added and is the only
+    // first-run test candidate; the existing personal snippet stays out of
+    // the test output.
     app.create_test_snippet();
     let first_run = app.cached_desktop_tests(true);
-    assert_eq!(first_run.len(), 2);
+    assert_eq!(first_run.len(), 1);
     assert_eq!(app.config.expansion[first_run[0]].trigger, ";hello");
 
     // Changed on disk and reloaded: the cache must not keep the old list.

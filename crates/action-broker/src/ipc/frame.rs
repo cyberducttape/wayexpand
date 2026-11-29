@@ -4,6 +4,7 @@ use crate::protocol::{
 use serde_json;
 use std::io::{BufRead, Write};
 use std::os::unix::net::UnixStream;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::IpcError;
 
@@ -11,8 +12,10 @@ const MAX_STREAM_OUTPUT_BYTES: usize = MAX_OUTPUT_BYTES / 2;
 
 pub(super) const MAX_MESSAGE_BYTES: usize = 1024 * 1024; // 1 MiB
 
-pub(super) fn encode_frame<T: serde::Serialize>(message: &T) -> Result<Vec<u8>, IpcError> {
-    let json = serde_json::to_vec(message)?;
+pub(super) fn encode_frame<T: serde::Serialize>(
+    message: &T,
+) -> Result<Zeroizing<Vec<u8>>, IpcError> {
+    let json = Zeroizing::new(serde_json::to_vec(message)?);
     let frame_size = json.len().saturating_add(1); // Include the newline delimiter.
     if frame_size > MAX_MESSAGE_BYTES {
         return Err(IpcError::MessageTooLarge(frame_size, MAX_MESSAGE_BYTES));
@@ -66,7 +69,7 @@ pub(super) fn bounded_response(response: &ActionResponse) -> ActionResponse {
     }
 }
 
-pub(super) fn encode_bounded_response(response: &ActionResponse) -> Vec<u8> {
+pub(super) fn encode_bounded_response(response: &ActionResponse) -> Zeroizing<Vec<u8>> {
     let bounded = bounded_response(response);
     match encode_frame(&bounded) {
         Ok(json) => json,
@@ -79,7 +82,9 @@ pub(super) fn encode_bounded_response(response: &ActionResponse) -> Vec<u8> {
             encode_frame(&fallback).unwrap_or_else(|_| {
                 // The constant above is far below MAX_MESSAGE_BYTES; retain a
                 // final protocol-valid fallback even if serialization changes.
-                br#"{"Error":{"Internal":{"reason":"broker response unavailable"}}}"#.to_vec()
+                Zeroizing::new(
+                    br#"{"Error":{"Internal":{"reason":"broker response unavailable"}}}"#.to_vec(),
+                )
             })
         }
     }
@@ -96,11 +101,11 @@ pub(super) fn is_socket_timeout(error: &std::io::Error) -> bool {
 pub(super) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     limit: usize,
-) -> Result<String, IpcError> {
+) -> Result<Zeroizing<String>, IpcError> {
     // Accumulate bytes before decoding. A UTF-8 code point can straddle two
     // reads; decoding each fill_buf() chunk independently would reject valid
     // JSON whenever that happened at a buffer boundary.
-    let mut line = Vec::new();
+    let mut line = Zeroizing::new(Vec::new());
     let mut total = 0;
 
     loop {
@@ -132,7 +137,13 @@ pub(super) fn read_bounded_line<R: BufRead>(
         reader.consume(available_len);
     }
 
-    String::from_utf8(line).map_err(|_| IpcError::InvalidFormat)
+    match String::from_utf8(std::mem::take(&mut *line)) {
+        Ok(line) => Ok(Zeroizing::new(line)),
+        Err(error) => {
+            error.into_bytes().zeroize();
+            Err(IpcError::InvalidFormat)
+        }
+    }
 }
 
 /// Decode one request frame exactly as the server does: a newline-terminated,

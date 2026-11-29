@@ -11,7 +11,10 @@ use std::sync::Arc;
 use eframe::egui;
 
 /// Frames to let layout, fonts and the theme settle before capturing.
-const SETTLE_FRAMES: u32 = 60;
+// Background diagnostics and the first-run example save complete on worker
+// threads. Allow several seconds for those results to reach the guide before
+// capturing its final layout.
+const SETTLE_FRAMES: u32 = 180;
 
 pub(crate) struct ScreenshotCapture {
     path: PathBuf,

@@ -1,22 +1,70 @@
 //! Small, content-free continuation marker for setup that spans a desktop login.
 
+use std::{error::Error, fmt};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const GNOME_IBUS_RESUME_MARKER: &str = "setup-resume-gnome-ibus";
 const MARKER_VERSION: &str = "wayexpand-setup-resume-v2";
 const MAX_RESUME_AGE_SECS: u64 = 14 * 24 * 60 * 60;
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub enum SetupResumeError {
+    NotCommitted(std::io::Error),
+    DurabilityUncertain(std::io::Error),
+}
+
+impl SetupResumeError {
+    pub fn marker_is_visible(&self) -> bool {
+        matches!(self, Self::DurabilityUncertain(_))
+    }
+
+    fn kind(&self) -> std::io::ErrorKind {
+        match self {
+            Self::NotCommitted(error) | Self::DurabilityUncertain(error) => error.kind(),
+        }
+    }
+}
+
+impl fmt::Display for SetupResumeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotCommitted(error) => write!(formatter, "setup continuation was not saved: {error}"),
+            Self::DurabilityUncertain(error) => write!(
+                formatter,
+                "setup continuation was written, but its directory entry could not be synchronized; durability is uncertain: {error}"
+            ),
+        }
+    }
+}
+
+impl Error for SetupResumeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotCommitted(error) | Self::DurabilityUncertain(error) => Some(error),
+        }
+    }
+}
 
 fn marker_path(config_path: &Path) -> PathBuf {
     config_path
         .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join(GNOME_IBUS_RESUME_MARKER)
+}
+
+fn marker_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// True only for a current, versioned GNOME Wayland transaction that has not
@@ -101,32 +149,72 @@ fn is_current_transaction(contents: &str, now: u64) -> bool {
 /// Persist only the fixed continuation action and its originating session and
 /// timestamp. No user choices or consent are stored.
 pub fn mark_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> {
+    mark_gnome_ibus_setup_resume_detailed(config_path)
+        .map_err(|error| std::io::Error::new(error.kind(), error))
+}
+
+/// As [`mark_gnome_ibus_setup_resume`], while distinguishing a pre-rename
+/// failure from a post-rename directory-sync failure. Callers that may roll
+/// back setup work must not treat the latter as though the marker were absent.
+pub fn mark_gnome_ibus_setup_resume_detailed(config_path: &Path) -> Result<(), SetupResumeError> {
+    mark_gnome_ibus_setup_resume_with_sync(config_path, |parent| fs::File::open(parent)?.sync_all())
+}
+
+fn mark_gnome_ibus_setup_resume_with_sync(
+    config_path: &Path,
+    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), SetupResumeError> {
     let path = marker_path(config_path);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let temporary = parent.join(format!(
-        ".{GNOME_IBUS_RESUME_MARKER}.{}.tmp",
-        std::process::id()
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    let result = (|| {
-        write!(
-            file,
-            "{MARKER_VERSION}\ndesktop=gnome\nsession=wayland\ncreated_at_unix={}\n",
-            unix_now()
-        )?;
-        file.sync_all()?;
-        fs::rename(&temporary, &path)?;
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
+    let parent = marker_parent(&path);
+    // Use a unique temporary name so a process crash before rename cannot
+    // strand a fixed `.tmp` file that blocks every later setup continuation.
+    let (temporary, mut file) =
+        create_resume_temporary(parent).map_err(SetupResumeError::NotCommitted)?;
+    let prepared = write!(
+        file,
+        "{MARKER_VERSION}\ndesktop=gnome\nsession=wayland\ncreated_at_unix={}\n",
+        unix_now()
+    )
+    .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = prepared {
         let _ = fs::remove_file(temporary);
+        return Err(SetupResumeError::NotCommitted(error));
     }
-    result
+    if let Err(error) = fs::rename(&temporary, &path) {
+        let _ = fs::remove_file(temporary);
+        return Err(SetupResumeError::NotCommitted(error));
+    }
+    sync_directory(parent).map_err(SetupResumeError::DurabilityUncertain)
+}
+
+fn create_resume_temporary(parent: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    for _ in 0..128 {
+        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let candidate = parent.join(format!(
+            ".{GNOME_IBUS_RESUME_MARKER}.{}.{nonce}.{sequence}.tmp",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique setup continuation temporary file",
+    ))
 }
 
 pub fn clear_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> {
@@ -136,8 +224,8 @@ pub fn clear_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> 
             if metadata.file_type().is_file() && metadata.uid() == unsafe { libc::geteuid() } =>
         {
             fs::remove_file(path)?;
-            let parent = marker_path(config_path);
-            let parent = parent.parent().unwrap_or_else(|| Path::new("."));
+            let path = marker_path(config_path);
+            let parent = marker_parent(&path);
             fs::File::open(parent)?.sync_all()?;
             Ok(())
         }
@@ -207,6 +295,30 @@ mod tests {
 
         clear_gnome_ibus_setup_resume(&config).unwrap();
         assert!(!gnome_ibus_setup_resume_marker_present(&config));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_sync_failure_reports_an_installed_marker() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "wayexpand-setup-resume-sync-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("expansions.toml");
+
+        let error = mark_gnome_ibus_setup_resume_with_sync(&config, |_| {
+            Err(std::io::Error::other("simulated directory sync failure"))
+        })
+        .unwrap_err();
+
+        assert!(error.marker_is_visible());
+        assert!(gnome_ibus_setup_resume_pending_for_session(
+            &config, true, true
+        ));
+        clear_gnome_ibus_setup_resume(&config).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

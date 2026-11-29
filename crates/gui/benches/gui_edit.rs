@@ -18,6 +18,75 @@ mod preview;
 mod library;
 #[path = "../src/persistence.rs"]
 mod persistence;
+#[path = "../src/picker_search.rs"]
+mod picker_search;
+
+fn bench_quick_picker_search(c: &mut Criterion) {
+    let mut group = c.benchmark_group("quick_picker_query_ranking");
+    for count in [100, 1_000, 5_000, 10_000] {
+        let entries: Vec<(String, String)> = (0..count)
+            .map(|index| {
+                (
+                    format!(":snippet{index:05}"),
+                    format!("snippet {index} replacement and operational notes"),
+                )
+            })
+            .collect();
+        let query = ":snippet0000";
+        group.bench_with_input(
+            BenchmarkId::new("full_scan", count),
+            &entries,
+            |bench, entries| {
+                bench.iter(|| {
+                    let mut matches = 0usize;
+                    for (trigger, description) in entries {
+                        matches += usize::from(
+                            picker_search::score_normalized(
+                                black_box(query),
+                                black_box(trigger),
+                                black_box(description),
+                            )
+                            .is_some(),
+                        );
+                    }
+                    black_box(matches)
+                });
+            },
+        );
+
+        // Model the picker after the user extends `:snippet000` to
+        // `:snippet0000`: only candidates from the previous query are rescored.
+        let candidates: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (trigger, description))| {
+                picker_search::score_normalized(":snippet000", trigger, description).map(|_| index)
+            })
+            .collect();
+        group.bench_with_input(
+            BenchmarkId::new("extended_query", count),
+            &candidates,
+            |bench, candidates| {
+                bench.iter(|| {
+                    let mut matches = 0usize;
+                    for index in candidates {
+                        let (trigger, description) = &entries[*index];
+                        matches += usize::from(
+                            picker_search::score_normalized(
+                                black_box(query),
+                                black_box(trigger),
+                                black_box(description),
+                            )
+                            .is_some(),
+                        );
+                    }
+                    black_box(matches)
+                });
+            },
+        );
+    }
+    group.finish();
+}
 
 fn library_config(count: usize) -> Config {
     let mut text = String::with_capacity(count * 180);
@@ -215,6 +284,7 @@ fn bench_search_keystroke(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_editor_feedback,
+    bench_quick_picker_search,
     bench_gui_typing_preview,
     bench_gui_save,
     bench_search_index_build,

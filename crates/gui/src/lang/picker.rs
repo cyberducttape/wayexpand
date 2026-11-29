@@ -52,9 +52,9 @@ impl Strings {
             (R::Copies(why), En) => format!("Quick Picker: Enter copies the snippet for you to paste, because {}.", reason(why)),
             (R::Copies(why), De) => format!("Schnellwähler: Enter kopiert das Snippet zum Einfügen, weil {}.", reason(why)),
             (R::Copies(why), Id) => format!("Picker: Enter menyalin cuplikan untuk Anda tempel, karena {}.", reason(why)),
-            (R::Unavailable(why), En) => format!("Quick Picker: cannot insert here, because {} and your organization's policy does not allow copying.", reason(why)),
-            (R::Unavailable(why), De) => format!("Schnellwähler: kann hier nicht einfügen, weil {} und die Richtlinie Ihrer Organisation kein Kopieren erlaubt.", reason(why)),
-            (R::Unavailable(why), Id) => format!("Picker: tidak dapat menyisipkan di sini, karena {} dan kebijakan organisasi Anda tidak mengizinkan penyalinan.", reason(why)),
+            (R::Unavailable(why), En) => format!("Quick Picker: cannot insert here, because {}; copying is unavailable under the current policy.", reason(why)),
+            (R::Unavailable(why), De) => format!("Schnellwähler: kann hier nicht einfügen, weil {}; Kopieren ist nach den aktuellen Richtlinien nicht verfügbar.", reason(why)),
+            (R::Unavailable(why), Id) => format!("Picker: tidak dapat menyisipkan di sini, karena {}; penyalinan tidak tersedia menurut kebijakan saat ini.", reason(why)),
         }
     }
 
@@ -73,9 +73,9 @@ impl Strings {
             (M::RenderFailed(error), En) => format!("Could not prepare this snippet: {error}"),
             (M::RenderFailed(error), De) => format!("Dieses Snippet ließ sich nicht vorbereiten: {error}"),
             (M::RenderFailed(error), Id) => format!("Cuplikan ini tidak dapat disiapkan: {error}"),
-            (M::CopyNotAllowedByPolicy, En) => "Your organization's policy does not allow copying snippets for pasting.".into(),
-            (M::CopyNotAllowedByPolicy, De) => "Die Richtlinie Ihrer Organisation erlaubt kein Kopieren von Snippets zum Einfügen.".into(),
-            (M::CopyNotAllowedByPolicy, Id) => "Kebijakan organisasi Anda tidak mengizinkan menyalin cuplikan untuk ditempel.".into(),
+            (M::CopyNotAllowedByPolicy, En) => "Copying snippets is unavailable under the current policy.".into(),
+            (M::CopyNotAllowedByPolicy, De) => "Das Kopieren von Snippets ist nach den aktuellen Richtlinien nicht verfügbar.".into(),
+            (M::CopyNotAllowedByPolicy, Id) => "Penyalinan cuplikan tidak tersedia menurut kebijakan saat ini.".into(),
             (M::CopyNotAllowedForSnippet, En) => "This snippet cannot be copied: it is limited to specific apps or reads the clipboard, and a paste cannot check where it goes.".into(),
             (M::CopyNotAllowedForSnippet, De) => "Dieses Snippet kann nicht kopiert werden: Es ist auf bestimmte Apps beschränkt oder liest die Zwischenablage, und beim Einfügen lässt sich das Ziel nicht prüfen.".into(),
             (M::CopyNotAllowedForSnippet, Id) => "Cuplikan ini tidak bisa disalin: terbatas untuk aplikasi tertentu atau membaca papan klip, dan penempelan tidak bisa memeriksa tujuannya.".into(),
@@ -140,6 +140,36 @@ impl Strings {
                 };
                 format!("{reason} {nothing}")
             }
+        }
+    }
+
+    pub(crate) fn picker_insert_delivered(&self, trigger: &str) -> String {
+        match self.lang {
+            Language::English => format!("Output delivered for {trigger}"),
+            Language::German => format!("Ausgabe für {trigger} zugestellt"),
+            Language::Indonesian => format!("Keluaran untuk {trigger} terkirim"),
+        }
+    }
+
+    pub(crate) fn picker_insert_delivered_detail(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "The backend confirmed delivery. Check your application to confirm the text appeared."
+            }
+            Language::German => {
+                "Das Backend hat die Zustellung bestätigt. Prüfen Sie in der Anwendung, ob der Text erschienen ist."
+            }
+            Language::Indonesian => {
+                "Backend mengonfirmasi pengiriman. Periksa aplikasi untuk memastikan teks muncul."
+            }
+        }
+    }
+
+    pub(crate) fn picker_done(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Done",
+            Language::German => "Fertig",
+            Language::Indonesian => "Selesai",
         }
     }
 }

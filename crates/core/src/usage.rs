@@ -31,6 +31,12 @@ const SECONDS_PER_DAY: u64 = 86_400;
 const USAGE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 static USAGE_EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Latest process-local sequence assigned to an applied expansion event.
 /// Hosts can use this to establish a precise boundary for clearing buffered
 /// usage events without coupling the engine to a persistence worker.
@@ -48,7 +54,7 @@ struct UsageLock(fs::File);
 
 impl UsageLock {
     fn acquire(path: &Path) -> std::io::Result<Self> {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = parent_directory(path);
         let name = path
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new(USAGE_FILE));
@@ -138,6 +144,7 @@ pub struct UsageStats {
 /// Result of replacing the statistics file. A directory-sync failure occurs
 /// after the rename, so the replacement is visible but its crash durability
 /// is uncertain and must not be blindly retried as a failed write.
+#[derive(Debug)]
 pub struct UsageSaveOutcome {
     pub serialized_bytes: u64,
     pub directory_sync_error: Option<std::io::Error>,
@@ -145,10 +152,7 @@ pub struct UsageSaveOutcome {
 
 /// Where usage statistics for `config_path` are kept.
 pub fn usage_stats_path(config_path: &Path) -> PathBuf {
-    config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(USAGE_FILE)
+    parent_directory(config_path).join(USAGE_FILE)
 }
 
 impl UsageStats {
@@ -267,33 +271,58 @@ impl UsageStats {
                     self.snippets.remove(&id);
                 }
             } else {
-                // Drop the least recently used entries first when a merge
-                // brings in a larger batch of excess entries.
-                let mut by_age: Vec<(u64, String)> = self
+                // Partition around the oldest `excess` entries instead of
+                // sorting the complete collection. Keep borrowed IDs in the
+                // selection buffer and allocate only the IDs we will remove.
+                let mut by_age: Vec<(u64, &str)> = self
                     .snippets
                     .iter()
-                    .map(|(id, usage)| (usage.last_used, id.clone()))
+                    .map(|(id, usage)| (usage.last_used, id.as_str()))
                     .collect();
-                by_age.sort();
-                for (_, id) in by_age.into_iter().take(excess) {
+                by_age.select_nth_unstable(excess);
+                let evicted: Vec<String> = by_age[..excess]
+                    .iter()
+                    .map(|(_, id)| (*id).to_owned())
+                    .collect();
+                for id in evicted {
                     self.snippets.remove(&id);
                 }
             }
         }
     }
 
-    /// Write atomically with mode 0600.
+    /// Write atomically with mode 0600. An error about syncing the parent
+    /// directory occurs after rename, when the new file is already visible;
+    /// reload it before retrying if durability is uncertain.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let _lock = UsageLock::acquire(path)?;
         let outcome = self.save_locked(path)?;
-        outcome.directory_sync_error.map_or(Ok(()), Err)
+        outcome.directory_sync_error.map_or(Ok(()), |error| {
+            Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "usage statistics file was replaced, but directory durability is uncertain; reload before retrying: {error}"
+                ),
+            ))
+        })
     }
 
     /// Merge pending daemon counters with the current file under one lock, so
     /// concurrent `stats --clear` cannot race a load/merge/save cycle.
+    /// A directory-sync error is reported after rename, so the merged counters
+    /// may already be visible. Do not retry that error as a failed merge; use
+    /// [`merge_and_save_measured`](Self::merge_and_save_measured) when the
+    /// caller needs to inspect the post-rename durability outcome directly.
     pub fn merge_and_save(path: &Path, delta: &UsageStats) -> std::io::Result<()> {
         let outcome = Self::merge_and_save_measured(path, delta)?;
-        outcome.directory_sync_error.map_or(Ok(()), Err)
+        outcome.directory_sync_error.map_or(Ok(()), |error| {
+            Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "usage counters were merged and the file was replaced, but directory durability is uncertain; do not retry this merge: {error}"
+                ),
+            ))
+        })
     }
 
     /// Merge and save, returning the number of bytes serialized for this
@@ -309,17 +338,22 @@ impl UsageStats {
     }
 
     /// Clear the statistics file while excluding concurrent daemon flushes.
+    /// If syncing the parent directory fails, the file has already been
+    /// removed but the removal may not survive sudden power loss.
     pub fn clear(path: &Path) -> std::io::Result<bool> {
         let _lock = UsageLock::acquire(path)?;
         match fs::remove_file(path) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                fs::File::open(parent_directory(path))?.sync_all()?;
+                Ok(true)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
     }
 
     fn save_locked(&self, path: &Path) -> std::io::Result<UsageSaveOutcome> {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = parent_directory(path);
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -449,6 +483,61 @@ mod locking_tests {
         assert!(UsageStats::load(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), corrupted);
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn measured_merge_and_save_returns_the_outcome_for_the_visible_replacement() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-usage-outcome-{}-{suffix}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(USAGE_FILE);
+        let mut delta = UsageStats::default();
+        delta.record(&event("example"));
+
+        let outcome = UsageStats::merge_and_save_measured(&path, &delta).unwrap();
+
+        assert!(outcome.serialized_bytes > 0);
+        assert!(outcome.directory_sync_error.is_none());
+        assert_eq!(
+            UsageStats::load(&path).unwrap().snippets["example"].count,
+            1
+        );
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn save_and_merge_sync_the_current_directory_for_bare_relative_paths() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(
+            "wayexpand-relative-usage-{}-{suffix}.json",
+            std::process::id()
+        );
+        let path = PathBuf::from(&name);
+        let lock_path = PathBuf::from(format!(".{name}.wayexpand.lock"));
+
+        let mut initial = UsageStats::default();
+        initial.record(&event("example"));
+        initial.save(&path).unwrap();
+
+        let mut delta = UsageStats::default();
+        delta.record(&event("example"));
+        UsageStats::merge_and_save(&path, &delta).unwrap();
+
+        assert_eq!(
+            UsageStats::load(&path).unwrap().snippets["example"].count,
+            2
+        );
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(lock_path);
     }
 
     #[test]
@@ -621,6 +710,11 @@ pub struct TriggerRisk {
     pub reason: String,
 }
 
+struct TriggerAppScope {
+    unrestricted: bool,
+    filters: Vec<AppFilter>,
+}
+
 /// Triggers likely to expand by accident or to shadow each other.
 pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
     let enabled: Vec<_> = config
@@ -640,21 +734,34 @@ pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
         .collect();
     all_triggers.sort_unstable();
     all_triggers.dedup();
-    let app_scopes: Vec<Vec<AppFilter>> = enabled
+    let title_matching_disabled = config.organization.disable_title_matching;
+    let app_scopes: Vec<TriggerAppScope> = enabled
         .iter()
         .map(|expansion| {
-            expansion
+            let unrestricted = expansion.app_filter.is_empty();
+            let filters = expansion
                 .app_filter
                 .iter()
                 .filter_map(|raw| AppFilter::parse(raw))
-                .collect()
+                .filter(|filter| {
+                    !title_matching_disabled || !matches!(filter, AppFilter::TitleContains(_))
+                })
+                .collect();
+            TriggerAppScope {
+                unrestricted,
+                filters,
+            }
         })
         .collect();
     let mut risks = Vec::new();
     let mut emitted_prefix_risks = std::collections::HashSet::new();
     for expansion in &enabled {
         for trigger in std::iter::once(&expansion.trigger).chain(&expansion.aliases) {
-            let plain_word = trigger.chars().all(char::is_alphabetic);
+            // The matcher canonicalizes triggers to NFC before matching.
+            // Apply the ordinary-word and short-trigger diagnostics to the
+            // same visible sequence so decomposed accents cannot evade them.
+            let normalized: String = trigger.nfc().collect();
+            let plain_word = normalized.chars().all(char::is_alphabetic);
             if plain_word && expansion.match_mode == MatchMode::Immediate {
                 risks.push(TriggerRisk {
                     trigger: trigger.clone(),
@@ -662,7 +769,7 @@ pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
                              contain it; add a prefix like ';' or use word-boundary mode"
                         .into(),
                 });
-            } else if trigger.chars().count() <= 2 && plain_word {
+            } else if normalized.chars().count() <= 2 && plain_word {
                 risks.push(TriggerRisk {
                     trigger: trigger.clone(),
                     reason: "very short: likely to collide with ordinary typing".into(),
@@ -697,12 +804,16 @@ pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
     risks
 }
 
-fn app_scopes_may_overlap(left: &[AppFilter], right: &[AppFilter]) -> bool {
-    if left.is_empty() || right.is_empty() {
+fn app_scopes_may_overlap(left: &TriggerAppScope, right: &TriggerAppScope) -> bool {
+    if left.unrestricted || right.unrestricted {
         return true;
     }
-    left.iter().any(|left| {
+    if left.filters.is_empty() || right.filters.is_empty() {
+        return false;
+    }
+    left.filters.iter().any(|left| {
         right
+            .filters
             .iter()
             .any(|right| app_filters_may_overlap(left, right))
     })
@@ -750,6 +861,19 @@ mod tests {
     }
 
     #[test]
+    fn trigger_prefix_risks_ignore_title_scopes_disabled_by_policy() {
+        let config = Config::parse(concat!(
+            "[organization]\ndisable_title_matching = true\n\n",
+            "[[expansion]]\ntrigger = ':mail'\nreplacement = 'short'\n",
+            "app_filter = ['title_contains:mail']\n\n",
+            "[[expansion]]\ntrigger = ':mail-signature'\nreplacement = 'long'\n",
+            "app_filter = ['title_contains:mail']\n",
+        ))
+        .unwrap();
+        assert!(trigger_risks(&config).is_empty());
+    }
+
+    #[test]
     fn duplicate_content_reports_only_identical_static_enabled_snippets() {
         let config = Config::parse(
             "[[expansion]]\ntrigger = ':one'\nreplacement = 'same text'\n\n\
@@ -779,6 +903,24 @@ mod tests {
     }
 
     #[test]
+    fn word_and_short_trigger_risks_use_nfc_normalization() {
+        let config = Config::parse(&format!(
+            "[[expansion]]\ntrigger = 'cafe{}'\nreplacement = 'word'\n\n\
+             [[expansion]]\ntrigger = 'e{}'\nreplacement = 'short'\nmatch_mode = 'word-boundary'\n",
+            '\u{301}', '\u{301}'
+        ))
+        .unwrap();
+        let risks = trigger_risks(&config);
+        assert!(risks.iter().any(|risk| {
+            risk.trigger == format!("cafe{}", '\u{301}')
+                && risk.reason.contains("ordinary letters in immediate mode")
+        }));
+        assert!(risks.iter().any(|risk| {
+            risk.trigger == format!("e{}", '\u{301}') && risk.reason.contains("very short")
+        }));
+    }
+
+    #[test]
     fn merging_usage_deltas_preserves_counters_and_last_use() {
         let event = |timestamp| UsageEvent {
             snippet_id: "example".into(),
@@ -800,5 +942,30 @@ mod tests {
         assert_eq!(usage.chars_inserted, 15);
         assert_eq!(usage.last_used, 1_700_000_002);
         assert_eq!(saved.daily.values().copied().sum::<u64>(), 3);
+    }
+
+    #[test]
+    fn batch_eviction_partitions_oldest_entries_and_breaks_ties_by_id() {
+        let mut stats = UsageStats::default();
+        for index in 0..(MAX_SNIPPET_ENTRIES + 4) {
+            let last_used = if index < 6 { 0 } else { index as u64 };
+            stats.snippets.insert(
+                format!("snippet-{index:05}"),
+                SnippetUsage {
+                    last_used,
+                    ..SnippetUsage::default()
+                },
+            );
+        }
+
+        stats.enforce_limits();
+
+        assert_eq!(stats.snippets.len(), MAX_SNIPPET_ENTRIES);
+        for index in 0..4 {
+            assert!(!stats.snippets.contains_key(&format!("snippet-{index:05}")));
+        }
+        for index in 4..6 {
+            assert!(stats.snippets.contains_key(&format!("snippet-{index:05}")));
+        }
     }
 }

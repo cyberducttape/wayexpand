@@ -7,7 +7,8 @@
 //! exits 0; a cancel exits 1, and the daemon leaves the typed trigger alone.
 
 use std::{
-    collections::HashMap,
+    io::Write,
+    ops::{Deref, DerefMut},
     sync::{Arc, Mutex},
 };
 
@@ -27,11 +28,55 @@ pub(crate) struct FormSpec {
     pub(crate) context_notice: Option<String>,
 }
 
-type Outcome = Arc<Mutex<Option<HashMap<String, String>>>>;
+type Outcome = Arc<Mutex<Option<FormValues>>>;
+
+/// The live form buffer owns user-entered values and wipes them on cancel,
+/// window close, construction failure, or after submission.
+struct SensitiveFormFields(Vec<String>);
+
+impl Deref for SensitiveFormFields {
+    type Target = [String];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for SensitiveFormFields {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for SensitiveFormFields {
+    fn drop(&mut self) {
+        zeroize_form_values(&mut self.0);
+    }
+}
+
+fn zeroize_form_values(values: &mut [String]) {
+    for value in values {
+        zeroize::Zeroize::zeroize(value);
+    }
+}
+
+fn encode_form_values(values: &FormValues) -> serde_json::Result<wayexpand_core::SensitiveText> {
+    serde_json::to_string(&**values).map(wayexpand_core::SensitiveText::from)
+}
+
+/// egui keeps editable text snapshots in the widget's undo history. Form
+/// fields may contain secrets, so discard that history immediately after
+/// each frame instead of retaining extra plaintext copies for Ctrl+Z.
+fn clear_sensitive_text_undoer(ctx: &egui::Context, id: egui::Id) {
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+        state.clear_undoer();
+        state.store(ctx, id);
+    }
+}
 
 pub(crate) struct FormApp {
     spec: FormSpec,
-    values: Vec<String>,
+    values: SensitiveFormFields,
     palette: Palette,
     outcome: Outcome,
     focused_once: bool,
@@ -42,7 +87,10 @@ pub(crate) struct FormApp {
 
 impl FormApp {
     pub(crate) fn new(spec: FormSpec, palette: Palette, outcome: Outcome) -> anyhow::Result<Self> {
-        let values = initial_values(&spec.fields, wayexpand_core::today_local_date)?;
+        let values = SensitiveFormFields(initial_values(
+            &spec.fields,
+            wayexpand_core::today_local_date,
+        )?);
         let date_months =
             initial_date_months(&spec.fields, &values, wayexpand_core::today_local_date)?;
         let preview_template = spec
@@ -64,20 +112,17 @@ impl FormApp {
     }
 
     fn submit(&mut self, ctx: &egui::Context) {
-        for (field, value) in self.spec.fields.iter().zip(&self.values) {
+        for (field, value) in self.spec.fields.iter().zip(self.values.iter()) {
             if let Err(error) = field.validate_value(value) {
                 self.error = Some(format!("{}: {error}", field.label));
                 return;
             }
         }
         self.error = None;
-        let values = self
-            .spec
-            .fields
-            .iter()
-            .zip(&self.values)
-            .map(|(field, value)| (field.key.clone(), value.clone()))
-            .collect();
+        let mut values = FormValues::default();
+        for (field, value) in self.spec.fields.iter().zip(self.values.iter_mut()) {
+            values.insert(field.key.clone(), std::mem::take(value));
+        }
         if let Ok(mut outcome) = self.outcome.lock() {
             *outcome = Some(values);
         }
@@ -200,6 +245,7 @@ impl FormApp {
                                             .margin(theme::FIELD_MARGIN)
                                             .desired_width(320.0),
                                     );
+                                    clear_sensitive_text_undoer(ui.ctx(), response.id);
                                     if index == 0 && !self.focused_once {
                                         response.request_focus();
                                         self.focused_once = true;
@@ -237,7 +283,7 @@ impl FormApp {
                         .spec
                         .fields
                         .iter()
-                        .zip(&self.values)
+                        .zip(self.values.iter())
                         .map(|(field, value)| (field.key.clone(), value.clone()))
                         .collect();
                     let preview = preview_template
@@ -251,14 +297,15 @@ impl FormApp {
                         });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Command preview · inserted as text only").strong());
-                    let mut preview = preview;
-                    ui.add(
-                        egui::TextEdit::multiline(&mut preview)
+                    let mut preview = zeroize::Zeroizing::new(preview);
+                    let response = ui.add(
+                        egui::TextEdit::multiline(&mut *preview)
                             .code_editor()
                             .desired_rows(3)
                             .desired_width(f32::INFINITY)
                             .interactive(false),
                     );
+                    clear_sensitive_text_undoer(ui.ctx(), response.id);
                 }
                 ui.add_space(12.0);
                 if let Some(error) = &self.error {
@@ -332,6 +379,32 @@ fn date_picker(ui: &mut egui::Ui, value: &mut String, month: &mut (i32, u32), in
     });
     if let Some(selected) = selection {
         *value = selected;
+    }
+}
+
+#[cfg(test)]
+mod sensitive_text_tests {
+    use super::clear_sensitive_text_undoer;
+
+    #[test]
+    fn sensitive_text_widget_history_is_removed_from_egui_state() {
+        let context = egui::Context::default();
+        let id = egui::Id::new("sensitive-form-field");
+        let mut state = egui::text_edit::TextEditState::default();
+        let mut undoer = state.undoer();
+        let cursor = egui::text::CCursorRange::one(egui::text::CCursor::new(0));
+        undoer.feed_state(0.0, &(cursor, "first secret".to_owned()));
+        undoer.feed_state(2.0, &(cursor, "second secret".to_owned()));
+        state.set_undoer(undoer);
+        state.store(&context, id);
+
+        clear_sensitive_text_undoer(&context, id);
+
+        let state = egui::text_edit::TextEditState::load(&context, id).unwrap();
+        assert_eq!(
+            format!("{:?}", state.undoer()),
+            "Undoer { undo count: 0, redo count: 0 }"
+        );
     }
 }
 
@@ -423,7 +496,11 @@ pub(crate) fn run(spec_json: &str) -> anyhow::Result<()> {
     let values = outcome.lock().ok().and_then(|mut outcome| outcome.take());
     match values {
         Some(values) => {
-            println!("{}", serde_json::to_string(&values)?);
+            let encoded = encode_form_values(&values)?;
+            let stdout = std::io::stdout();
+            let mut stdout = stdout.lock();
+            stdout.write_all(encoded.as_bytes())?;
+            stdout.write_all(b"\n")?;
             Ok(())
         }
         None => std::process::exit(1),
@@ -433,6 +510,34 @@ pub(crate) fn run(spec_json: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_buffers_zeroize_values_in_place() {
+        let mut values = vec!["synthetic form password".to_owned()];
+        let pointer = values[0].as_ptr();
+        let length = values[0].len();
+
+        zeroize_form_values(&mut values);
+
+        let residual = unsafe { std::slice::from_raw_parts(pointer, length) };
+        assert!(residual.iter().all(|byte| *byte == 0));
+        assert!(values[0].is_empty());
+    }
+
+    #[test]
+    fn submitted_form_json_uses_redacted_sensitive_storage() {
+        let mut values = FormValues::default();
+        values.insert("password".into(), "synthetic password".into());
+
+        let encoded = encode_form_values(&values).unwrap();
+
+        assert_eq!(
+            serde_json::from_str::<std::collections::HashMap<String, String>>(&encoded).unwrap()
+                ["password"],
+            "synthetic password"
+        );
+        assert_eq!(format!("{encoded:?}"), "[REDACTED]");
+    }
 
     #[test]
     fn calendar_grid_uses_monday_first_and_leap_days() {

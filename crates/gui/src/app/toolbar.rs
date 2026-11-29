@@ -8,6 +8,9 @@ impl GuiApp {
         if self.pending_control > 0 {
             return;
         }
+        if self.runtime_unavailable {
+            self.retry_background_runtime();
+        }
         let paused = !self.paused;
         let daemon_operation = if paused {
             wayexpand_core::DaemonOperation::Pause
@@ -15,7 +18,14 @@ impl GuiApp {
             wayexpand_core::DaemonOperation::Resume
         };
         let Some(sender) = self.runtime_sender.as_ref() else {
-            self.status = Status::error(self.strings.background_runtime_stopped());
+            self.status = Status::error(if self.runtime_unavailable {
+                self.strings.background_runtime_unavailable(
+                    self.clipboard_fallback_allowed(),
+                    self.copy_only_picker_available(),
+                )
+            } else {
+                self.strings.background_runtime_stopped()
+            });
             return;
         };
         match sender.try_send(runtime::Request::Control {
@@ -547,6 +557,18 @@ impl GuiApp {
                     self.open_getting_started();
                     ui.close();
                 }
+                let picker_policy = crate::picker::PickerPolicy::merge(
+                    &self.config.organization,
+                    self.administrator_policy.as_ref(),
+                );
+                if crate::picker::copy_only_picker_available(
+                    &self.config,
+                    picker_policy.clipboard_allowed,
+                ) && ui.button(self.strings.open_quick_picker_copy()).clicked()
+                {
+                    self.open_copy_only_picker();
+                    ui.close();
+                }
                 if ui.button(self.strings.set_picker_shortcut()).clicked() {
                     self.set_picker_shortcut();
                     ui.close();
@@ -673,7 +695,7 @@ impl GuiApp {
                 0,
                 format!(
                     "{} → {}",
-                    self.strings.problem_text(problem),
+                    self.strings.user_problem_text(problem),
                     self.strings.action_label(action)
                 ),
             );
@@ -743,7 +765,17 @@ impl GuiApp {
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &detail));
             if response.on_hover_text(&detail).clicked() {
-                open_diagnostics = true;
+                if matches!(picker, crate::picker::PickerReadiness::Copies(_))
+                    && self.copy_only_picker_available()
+                {
+                    if self.onboarding_visible {
+                        self.use_quick_picker_for_first_run();
+                    } else {
+                        self.open_copy_only_picker();
+                    }
+                } else {
+                    open_diagnostics = true;
+                }
             }
         }
         if let Some((record, stale)) = self.verification_status() {
@@ -966,6 +998,12 @@ impl GuiApp {
         &crate::setup_record::SetupRecord,
         Option<crate::setup_record::Staleness>,
     )> {
+        // A persisted record may still match every environment field while a
+        // fresh first-run test is explicitly required. Do not present that
+        // older result as current until this session's required test passes.
+        if self.desktop_test_dialog_required && !self.desktop_test_verified {
+            return None;
+        }
         let record = self
             .setup_record
             .as_ref()

@@ -22,7 +22,7 @@ fn setup_plan_actions(
     terminals_requested: bool,
     evdev_apps_requested: bool,
 ) -> Vec<&'static str> {
-    let mut actions = vec!["Create the default configuration only if it is missing"];
+    let mut actions = vec!["Create the starter configuration only if it is missing"];
     match backend {
         "ibus" => {
             actions.push("Check IBus prerequisites, shared-manifest safety, and replacement policy before applying integration changes");
@@ -65,6 +65,51 @@ fn setup_can_apply_without_prompt(
     stdin_is_tty: bool,
 ) -> bool {
     assume_yes || apply_requested || stdin_is_tty
+}
+
+/// Initialize the CLI setup path from the same reviewed starter library that
+/// `install-check` verifies. Seed only a configuration this invocation found
+/// missing, and use its exact revision as the save guard so a concurrent GUI
+/// edit cannot be replaced by the starter file.
+fn ensure_setup_configuration(path: &std::path::Path) -> Result<()> {
+    let was_missing = match std::fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error.into()),
+    };
+    let loaded = Config::ensure_user_config(path).map_err(|error| {
+        config_error(format!(
+            "could not initialize configuration: {}",
+            error.safe_summary()
+        ))
+    })?;
+    if !was_missing {
+        return Ok(());
+    }
+
+    const STARTER_CONFIG: &str = include_str!("../../../../expansions.toml");
+    Config::parse(STARTER_CONFIG)
+        .map_err(|error| anyhow::anyhow!("bundled starter configuration is invalid: {error}"))?;
+    let empty = Config {
+        expansion: Vec::new(),
+        hotkey: Vec::new(),
+        settings: wayexpand_core::Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    if loaded.config != empty {
+        return Ok(());
+    }
+    match Config::save_atomic_text_if_revision_matches(path, STARTER_CONFIG, &loaded.revision) {
+        Ok(_) => Ok(()),
+        // Another WayExpand window saved after setup loaded the just-created
+        // empty file. Preserve that newer configuration; it is the user's
+        // current setup and will be validated by its own writer.
+        Err(wayexpand_core::ConfigError::RevisionConflict) => {
+            Config::load(path)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Preserve a route already selected by a compatible running daemon. Setup
@@ -229,9 +274,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // registry until setup refreshes IBus. Treat that as an available setup
     // route so the one-command first-run flow can register/activate it.
     let ibus_setup_available = crate::setup_ibus::setup_route_available()
-        || ibus_engine_available()
-        || ibus_engine_installed();
-    let ibus_route_ready = ibus_engine_available() || ibus_engine_installed();
+        || ibus_engine_installed()
+        || ibus_engine_available();
+    let ibus_route_ready = ibus_engine_installed() || ibus_engine_available();
     let automatic =
         recommended_setup_backend_with_ibus(&capabilities, ibus_setup_available, &policy);
     let existing_backend = existing_setup_backend(&policy);
@@ -355,7 +400,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         if default_config_path().exists() {
             "validate existing configuration"
         } else {
-            "create default configuration"
+            "create bundled starter configuration"
         }
     );
     for action in setup_plan_actions(
@@ -377,12 +422,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         println!("Setup plan declined. No configuration, GNOME extension, input-source, or service changes were made.");
         return Ok(());
     }
-    Config::ensure_user_config(default_config_path()).map_err(|error| {
-        config_error(format!(
-            "could not initialize configuration: {}",
-            error.safe_summary()
-        ))
-    })?;
+    ensure_setup_configuration(&default_config_path())?;
     let terminals_requested = terminals;
     let evdev_apps_requested = evdev_apps;
     let setup_result = configure_setup_backend(
@@ -642,6 +682,7 @@ pub(crate) fn doctor_command(args: Args) -> Result<()> {
             .as_ref(),
     );
     print_action_broker_resource_headroom();
+    print_daemon_resource_headroom();
     let evdev_consent_ok = crate::doctor::backends::print_evdev_consent_diagnostics();
     let capture_ready = print_backend_diagnostics(true);
     print_capabilities_diagnostics();
@@ -666,6 +707,35 @@ fn print_action_broker_resource_headroom() {
         );
         return;
     }
+    print_resource_headroom("Action Broker", &report);
+}
+
+fn print_daemon_resource_headroom() {
+    for report in crate::services::daemon_resource_headroom() {
+        if report["available"].as_bool() != Some(true) {
+            continue;
+        }
+        let active = report["active"].as_bool() == Some(true);
+        let has_failure = report["systemd_resource_failure"].as_bool() == Some(true)
+            || report["failure_cause_hints"]
+                .as_array()
+                .is_some_and(|causes| !causes.is_empty());
+        // Keep the normal report short while preserving useful diagnostics for
+        // a stopped unit whose last failure points at a resource limit.
+        if !active && !has_failure {
+            continue;
+        }
+        let unit = report["unit"].as_str().unwrap_or("WayExpand daemon");
+        let label = unit
+            .strip_prefix("wayexpand-")
+            .unwrap_or(unit)
+            .strip_suffix(".service")
+            .unwrap_or(unit);
+        print_resource_headroom(&format!("WayExpand {label} service"), &report);
+    }
+}
+
+fn print_resource_headroom(label: &str, report: &serde_json::Value) {
     let quantity = |name: &str, unit: &str| {
         let current = report[name]["current"].as_u64();
         let limit = report[name]["limit"].as_u64();
@@ -683,7 +753,7 @@ fn print_action_broker_resource_headroom() {
             _ => "unavailable".into(),
         }
     };
-    println!("Action Broker resource headroom:");
+    println!("{label} resource headroom:");
     println!("  Memory: {}", quantity("memory_bytes", "MiB"));
     println!("  Tasks: {}", quantity("tasks", "count"));
     println!("  Open files: {}", quantity("open_files", "count"));
@@ -1135,10 +1205,43 @@ pub(crate) fn live_explain_build_gate(
 #[cfg(test)]
 mod policy_check_tests {
     use super::{
-        policy_check_findings, setup_can_apply_without_prompt, setup_plan_actions,
-        setup_test_trigger,
+        ensure_setup_configuration, policy_check_findings, setup_can_apply_without_prompt,
+        setup_plan_actions, setup_test_trigger,
     };
     use wayexpand_core::{Config, OrganizationPolicy};
+
+    #[test]
+    fn cli_setup_seeds_a_missing_config_and_preserves_an_existing_library() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-cli-starter-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("expansions.toml");
+
+        ensure_setup_configuration(&path).unwrap();
+        let seeded = Config::load(&path).unwrap();
+        assert!(seeded.expansion.iter().any(|item| {
+            item.answers_to(";;hello") && item.replacement == "Hello from Wayland!"
+        }));
+        assert!(seeded.expansion.iter().any(|item| item.answers_to(":sig")));
+
+        let custom =
+            Config::parse("[[expansion]]\ntrigger = ';mine'\nreplacement = 'My library'\n")
+                .unwrap();
+        custom.save_atomic(&path).unwrap();
+        ensure_setup_configuration(&path).unwrap();
+        let preserved = Config::load(&path).unwrap();
+        assert_eq!(preserved.expansion.len(), 1);
+        assert_eq!(preserved.expansion[0].trigger, ";mine");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn read_only_ibus_setup_plan_discloses_possible_shared_registration_authorization() {

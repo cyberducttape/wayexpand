@@ -28,6 +28,7 @@ wayexpand-process-supervisor = { path = "../process-supervisor" }
 rustix = { workspace = true, features = ["process", "fs"] }
 shellexpand = "3"
 landlock = "0.4.7"
+zeroize = { workspace = true }
 
 [features]
 loom-tests = []

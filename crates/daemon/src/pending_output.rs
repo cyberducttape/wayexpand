@@ -305,9 +305,16 @@ impl Daemon {
 
     /// After a failure the synchronous typed path returned before replaying
     /// its follow-up; command completions and inserts still replayed it.
-    fn end_failed_batch(&mut self, origin: OutputOrigin, follow_up: Vec<InputEvent>) -> Result<()> {
+    fn end_failed_batch(
+        &mut self,
+        origin: OutputOrigin,
+        mut follow_up: Vec<InputEvent>,
+    ) -> Result<()> {
         match output_continuation(origin, false, false) {
             OutputContinuation::Quarantine => {
+                for event in &mut follow_up {
+                    event.zeroize_sensitive_data();
+                }
                 self.quarantine_evdev_input();
                 Ok(())
             }

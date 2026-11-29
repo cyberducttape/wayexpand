@@ -1,6 +1,6 @@
 //! Recovery screen shown when the snippet library cannot be loaded.
 //!
-//! A configuration that fails validation used to stop the GUI before its
+//! A configuration that cannot be loaded used to stop the GUI before its
 //! window opened, turning a graphical repair into a terminal exercise. This
 //! screen shows the (content-free) error and offers the repairs that never
 //! lose the original file: edit it, restore a validated backup, or start a
@@ -37,6 +37,7 @@ pub(crate) struct RecoveryApp {
 
 impl RecoveryApp {
     pub(crate) fn new(path: PathBuf, error: String, strings: Strings) -> Self {
+        let path = resolve_recovery_path(&path);
         let backups = find_backups(&path);
         Self {
             path,
@@ -63,6 +64,21 @@ impl RecoveryApp {
             self.status = Some(self.strings.recovery_open_failed(error.to_string()));
         }
     }
+}
+
+/// Use the same target that configuration loading resolves. Without this,
+/// recovery of a config symlink would replace the link itself and leave the
+/// unreadable target untouched, reopening the same recovery screen forever.
+fn resolve_recovery_path(path: &Path) -> PathBuf {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return resolved;
+    }
+    let Some(name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    fs::canonicalize(parent_directory(path))
+        .map(|parent| parent.join(name))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 impl eframe::App for RecoveryApp {
@@ -165,7 +181,8 @@ impl eframe::App for RecoveryApp {
 /// recent backups cannot hide an older good one. Damaged backups newer than
 /// those stay listed (at most five) so the user sees why they are skipped.
 fn find_backups(path: &Path) -> Vec<Backup> {
-    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+    let folder = parent_directory(path);
+    let Some(name) = path.file_name() else {
         return Vec::new();
     };
     let prefix = format!("{}.bak", name.to_string_lossy());
@@ -174,7 +191,7 @@ fn find_backups(path: &Path) -> Vec<Backup> {
     };
     let mut found: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|entry| is_backup_name(&entry.file_name().to_string_lossy(), &prefix))
         .filter_map(|entry| {
             let metadata = entry.metadata().ok()?;
             metadata
@@ -198,6 +215,25 @@ fn find_backups(path: &Path) -> Vec<Backup> {
         }
     }
     shown
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Accept only the exact backup name or a numbered backup (`.bak.1`). A
+/// simple prefix check also picked up unrelated files such as `.backup-notes`
+/// and offered them as if they were generated configuration backups.
+fn is_backup_name(name: &str, prefix: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    suffix.is_empty()
+        || suffix.strip_prefix('.').is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 /// Read a backup once and validate exactly those bytes with the
@@ -247,15 +283,11 @@ fn restore_backup_with(
     let contents = read_valid_backup(backup)?;
     let staged = StagedFile::create(path)?;
     staged.write(&contents)?;
-    let kept = preserve_broken(path)?;
-    let installed = before_rename().and_then(|()| staged.install(path));
-    if installed.is_err() {
-        // The live file was never touched; drop the duplicate link to it.
-        if let Some(kept) = kept {
-            let _ = fs::remove_file(kept);
-        }
-    }
-    installed
+    preserve_broken(path)?;
+    // Keep the old configuration link on every error. In particular, install
+    // can report a directory-sync error after rename has already replaced the
+    // live path; deleting the link then would discard the only old copy.
+    before_rename().and_then(|()| staged.install(path))
 }
 
 /// The library lock `wayexpand sync` also takes (`.wayexpand-sync.lock`
@@ -371,13 +403,19 @@ impl StagedFile {
 
     /// Atomically rename the staged file over `path` and make the rename
     /// durable by syncing the folder.
-    fn install(mut self, path: &Path) -> std::io::Result<()> {
+    fn install(self, path: &Path) -> std::io::Result<()> {
+        self.install_with(path, |folder| fs::File::open(folder)?.sync_all())
+    }
+
+    fn install_with(
+        mut self,
+        path: &Path,
+        sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         self.file.take();
         fs::rename(&self.path, path)?;
         self.path = PathBuf::new();
-        if let Some(folder) = path.parent() {
-            fs::File::open(folder)?.sync_all()?;
-        }
+        sync_directory(parent_directory(path))?;
         Ok(())
     }
 }
@@ -414,7 +452,15 @@ fn preserve_broken(path: &Path) -> std::io::Result<Option<PathBuf>> {
         }
         let kept = PathBuf::from(kept);
         match fs::hard_link(path, &kept) {
-            Ok(()) => return Ok(Some(kept)),
+            Ok(()) => {
+                if let Err(error) = fs::File::open(parent_directory(path))
+                    .and_then(|directory| directory.sync_all())
+                {
+                    let _ = fs::remove_file(&kept);
+                    return Err(error);
+                }
+                return Ok(Some(kept));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
@@ -430,11 +476,9 @@ fn preserve_broken(path: &Path) -> std::io::Result<Option<PathBuf>> {
 /// removed only after the link succeeds, so it is never lost.
 fn keep_broken(path: &Path) -> std::io::Result<Option<PathBuf>> {
     let kept = preserve_broken(path)?;
-    if let Some(kept) = &kept {
-        if let Err(error) = fs::remove_file(path) {
-            let _ = fs::remove_file(kept);
-            return Err(error);
-        }
+    if kept.is_some() {
+        fs::remove_file(path)?;
+        fs::File::open(parent_directory(path))?.sync_all()?;
     }
     Ok(kept)
 }
@@ -481,6 +525,66 @@ mod tests {
             fs::read_to_string(kept[0].path()).unwrap(),
             "this is = = not toml"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn directory_sync_failure_keeps_the_previous_config_recoverable() {
+        let dir = scratch("sync-failure");
+        let config = dir.join("expansions.toml");
+        write_private(&config, "broken configuration");
+        let backup = dir.join("expansions.toml.bak");
+        write_private(&backup, VALID);
+
+        let _lock = LibraryLock::acquire(&config).unwrap();
+        let contents = read_valid_backup(&backup).unwrap();
+        let staged = StagedFile::create(&config).unwrap();
+        staged.write(&contents).unwrap();
+        let kept = preserve_broken(&config).unwrap().unwrap();
+        let error = staged
+            .install_with(&config, |_| {
+                Err(std::io::Error::other("simulated sync failure"))
+            })
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "simulated sync failure");
+        assert_eq!(fs::read_to_string(&config).unwrap(), VALID);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "broken configuration");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backup_discovery_ignores_files_that_only_share_the_backup_prefix() {
+        assert!(is_backup_name("expansions.toml.bak", "expansions.toml.bak"));
+        assert!(is_backup_name(
+            "expansions.toml.bak.12",
+            "expansions.toml.bak"
+        ));
+        assert!(!is_backup_name(
+            "expansions.toml.backup",
+            "expansions.toml.bak"
+        ));
+        assert!(!is_backup_name(
+            "expansions.toml.bak.notes",
+            "expansions.toml.bak"
+        ));
+        assert!(!is_backup_name(
+            "expansions.toml.bak.",
+            "expansions.toml.bak"
+        ));
+    }
+
+    #[test]
+    fn recovery_follows_an_existing_config_symlink_to_its_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch("symlink-target");
+        let target = dir.join("real.toml");
+        write_private(&target, "broken");
+        let alias = dir.join("expansions.toml");
+        symlink(&target, &alias).unwrap();
+
+        assert_eq!(resolve_recovery_path(&alias), target);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -12,11 +12,14 @@ configuration from a verified real-application test.
 
 1. Install WayExpand and open it from your applications menu.
 2. Select **Turn on WayExpand** and accept the permissions your desktop asks for.
-3. Type the example trigger the guide shows into any text field.
+3. Follow the guide's prompt to test the example in a plain text field. The
+   result applies only to that application and session.
 
-If step 2 is not offered or the trigger does not expand, select **Use Quick
-Picker (copy & paste)**: it copies a snippet for you to paste and needs no input
-setup. The sections below explain each step.
+If automatic setup is unavailable, choose **Use Quick Picker (copy & paste)**
+when the guide offers it. This copies a snippet for you to paste and needs no
+input setup. If organization policy blocks copying, follow the direct-route
+guidance in the guide or ask your administrator. The sections below explain
+each step.
 
 ## Graphical first run
 
@@ -36,11 +39,12 @@ If the application is already installed but has no launcher, run
 ### 2. Start with the example snippet
 
 Every new library has one harmless example: the starter library's `;;hello`
-greeting, or a `;hello` example the guide adds when the library has none. The
-guide shows its trigger and expected text, so you can try the Quick Picker
-immediately or use the example for the automatic expansion check. Existing
-libraries are kept; the guide adds its example only when no harmless one is
-present.
+greeting, or a `;hello` example the guide adds when the library has no
+dedicated test example. The guide shows its trigger and expected text, so you
+can use the example for the automatic expansion check. When policy allows
+copying, Quick Picker can also copy it for manual paste. Existing snippets are
+kept, and the guide does not use their replacement text as test output; it
+reuses the starter greeting or a dedicated tutorial example when available.
 
 To make your own, select **+ New**, enter a trigger such as `;;thanks` and a
 replacement such as `Thanks for your help!`, then save. You can edit or remove
@@ -48,12 +52,12 @@ the example at any time.
 
 ### 3. Choose how to use it
 
-Quick Picker is ready to copy a snippet for manual paste. The first-run guide
-can also set its optional **Ctrl+Alt+Space** shortcut. For automatic expansion,
-follow the desktop route recommendation; the guide checks capabilities and
-explains permissions before applying changes, and does not enable raw keyboard
-capture automatically. The GUI distinguishes **Installed**, **Configured**,
-and **Verified working**.
+When organization policy allows copying, Quick Picker can copy a snippet for
+manual paste. The first-run guide can also set its optional **Ctrl+Alt+Space**
+shortcut. For automatic expansion, follow the desktop route recommendation;
+the guide checks capabilities and explains permissions before applying
+changes, and does not enable raw keyboard capture automatically. The GUI
+distinguishes **Installed**, **Configured**, and **Verified working**.
 
 ### 4. Verify automatic expansion in an application
 
@@ -68,12 +72,14 @@ awaiting test**, **Verified in the controlled test field**, and **Confirmed by
 you in the tested application**. Each result applies only to the tested field
 and session.
 
-If no automatic route is available, or you prefer manual paste, choose **Use
-Quick Picker (copy & paste)** in the guide. This opens copy-only mode, closes first
-run, and records that choice without claiming automatic expansion was verified.
-Choose a snippet, switch to the target application, and paste it yourself. It
-does not enable raw capture or attempt insertion. You can reopen the guide
-later from the menu.
+If no automatic route is available, or you prefer manual paste, and policy
+allows copying, choose **Use Quick Picker (copy & paste)** in the guide. This
+opens copy-only mode, closes first run, and records that choice without
+claiming automatic expansion was verified. Choose a snippet, switch to the
+target application, and paste it yourself. It does not enable raw capture or
+attempt insertion. If policy blocks copying, follow the guide's direct-route
+instructions or ask your administrator. You can reopen the guide later from
+the menu.
 
 ### If setup does not work
 
@@ -104,7 +110,9 @@ is still non-atomic and not certified for every browser field. Configure it
 only after reviewing [the sensitive-field limits](BACKENDS_SENSITIVE_FIELDS.md):
 `wayexpand setup --backend ibus --evdev-apps` previews the browser allowlist
 and ownership handoff before applying it. If you do not accept raw capture,
-open **Quick Picker (copy and paste)** from Diagnostics. Browser and
+open **Quick Picker (copy and paste)** from Diagnostics when organization
+policy permits copying; otherwise follow the guide's direct-route instructions
+or ask your administrator. Browser and
 embedded-editor support must be verified per client; success in one GTK field
 does not establish it.
 
@@ -201,9 +209,10 @@ the trigger and render the replacement. It does not send input to your desktop
 or prove that an application will receive a replacement.
 
 For the desktop check, use the GUI's **Test Expansion** action. It opens a
-dedicated harmless test field when Python GTK 3 bindings are available. If
-your library has no dedicated onboarding snippet, the GUI adds one once for
-this check; it does not use arbitrary personal snippet text as test output.
+dedicated harmless test field when Python GTK 3 bindings are available. The
+guide adds a dedicated harmless example when needed, unless you previously
+removed it. If no example is available, create one from the guide; the test
+does not substitute personal snippet text as output.
 You can start the same controlled field from the CLI:
 
 ```sh

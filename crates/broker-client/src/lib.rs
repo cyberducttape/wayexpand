@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 pub use wayexpand_broker_protocol::{ActionError, ActionOutput, ActionRequest, ActionResponse};
 pub use wayexpand_broker_protocol::{MAX_ACTION_ID_BYTES, MAX_OUTPUT_BYTES};
+use zeroize::Zeroizing;
 
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,8 +39,8 @@ impl IpcError {
     }
 }
 
-fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, IpcError> {
-    let json = serde_json::to_vec(message)?;
+fn encode<T: Serialize>(message: &T) -> Result<Zeroizing<Vec<u8>>, IpcError> {
+    let json = Zeroizing::new(serde_json::to_vec(message)?);
     let size = json.len().saturating_add(1);
     if size > MAX_MESSAGE_BYTES {
         return Err(IpcError::MessageTooLarge(size, MAX_MESSAGE_BYTES));
@@ -85,8 +86,8 @@ fn read_bounded_chunk<R: BufRead>(
     })
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, IpcError> {
-    let mut frame = Vec::new();
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<Zeroizing<Vec<u8>>, IpcError> {
+    let mut frame = Zeroizing::new(Vec::new());
     loop {
         match read_bounded_chunk(reader, &mut frame)? {
             FrameProgress::Eof if frame.is_empty() => {
@@ -147,7 +148,7 @@ impl BrokerClient {
         deadline: Instant,
         cancelled: Option<&AtomicBool>,
     ) -> Result<ActionResponse, IpcError> {
-        let mut frame = Vec::new();
+        let mut frame = Zeroizing::new(Vec::new());
         loop {
             if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err(IpcError::Cancelled);

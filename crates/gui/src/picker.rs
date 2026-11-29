@@ -10,7 +10,7 @@
 //! pastes and closes it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     hash::{Hash, Hasher},
     io::{Read, Write},
@@ -32,12 +32,13 @@ use eframe::egui::{self, Color32, RichText, TextEdit};
 use wayexpand_core::{
     form_fields, render_template_preview, render_template_with_cursor, template_variables, Config,
     ConfigRevision, ExpansionConfig, ExpansionDelivery, FormField, FormFieldKind, FormValues,
-    TemplateContext,
+    SnippetLibrary, TemplateContext,
 };
 
 use crate::{
     colorpack::ColorPack,
     lang::{Language, Strings},
+    picker_search::score_normalized,
     theme::{self, Palette},
 };
 
@@ -60,19 +61,29 @@ const PICKER_FOCUS_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PICKER_FOCUS_CLIENTS: usize = 16;
 const PICKER_FOCUS_ACK: u8 = 0x06;
 const PICKER_FOCUS_REJECTED: u8 = 0x15;
+const PICKER_REQUEST_REJECTED: u8 = 0x17;
+const PICKER_READY: u8 = 0x18;
+const PICKER_NOT_READY: u8 = 0x19;
 /// The live picker accepted the request and asked the compositor for focus,
 /// but focus was not confirmed in time. Wayland compositors may refuse focus
 /// without an activation token, so this still means "a picker is open"; the
 /// second launch must exit instead of reporting an error or starting another.
 const PICKER_FOCUS_UNCONFIRMED: u8 = 0x16;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExistingPickerFocus {
+    Confirmed,
+    Unconfirmed,
+}
+
 /// Owns the one picker instance for this login session. Its lifetime also
 /// anchors Wayland clipboard ownership; closing the picker releases both.
 struct PickerInstance {
-    focus_requests: Receiver<()>,
+    focus_requests: Receiver<PickerRequest>,
     focus_request_state: Arc<Mutex<FocusRequestState>>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     socket: PickerSocket,
 }
@@ -80,7 +91,16 @@ struct PickerInstance {
 #[derive(Default)]
 struct FocusRequestState {
     pending: bool,
-    acknowledgements: Vec<SyncSender<bool>>,
+    copy_only: bool,
+    acknowledgements: Vec<SyncSender<Option<bool>>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PickerRequest {
+    #[default]
+    Focus,
+    CopyOnly,
+    Ready,
 }
 
 struct PickerSocket {
@@ -103,12 +123,12 @@ impl Drop for PickerSocket {
 
 impl PickerInstance {
     /// Returns `None` after asking an existing picker to focus itself.
-    fn acquire() -> anyhow::Result<Option<Self>> {
+    fn acquire(copy_only: bool) -> anyhow::Result<Option<Self>> {
         let runtime_dir = picker_runtime_dir()?;
-        Self::acquire_at(&runtime_dir.join(PICKER_SOCKET_NAME))
+        Self::acquire_at(&runtime_dir.join(PICKER_SOCKET_NAME), copy_only)
     }
 
-    fn acquire_at(socket_path: &Path) -> anyhow::Result<Option<Self>> {
+    fn acquire_at(socket_path: &Path, copy_only: bool) -> anyhow::Result<Option<Self>> {
         validate_private_runtime_dir(
             socket_path
                 .parent()
@@ -116,7 +136,7 @@ impl PickerInstance {
         )?;
 
         for _ in 0..2 {
-            if request_existing_picker(socket_path)? {
+            if request_existing_picker(socket_path, copy_only)? {
                 return Ok(None);
             }
 
@@ -153,7 +173,9 @@ impl PickerInstance {
             let (sender, focus_requests) = mpsc::sync_channel(1);
             let focus_request_state = Arc::new(Mutex::new(FocusRequestState::default()));
             let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(AtomicBool::new(false));
             let worker_stop = Arc::clone(&stop);
+            let worker_ready = Arc::clone(&ready);
             let repaint_context = Arc::new(Mutex::new(None));
             let worker_context = Arc::clone(&repaint_context);
             let worker_focus_request_state = Arc::clone(&focus_request_state);
@@ -164,6 +186,7 @@ impl PickerInstance {
                         listener,
                         sender,
                         worker_stop,
+                        worker_ready,
                         worker_context,
                         worker_focus_request_state,
                     )
@@ -173,28 +196,35 @@ impl PickerInstance {
                 focus_request_state,
                 repaint_context,
                 stop,
+                ready,
                 worker: Some(worker),
                 socket,
             }));
         }
 
         // A competing launch won the bind race. Ask it to focus and exit.
-        request_existing_picker(socket_path).map(|_| None)
+        request_existing_picker(socket_path, copy_only).map(|_| None)
     }
 
-    fn take_focus_request(&self) -> Vec<SyncSender<bool>> {
-        let mut received = false;
-        while self.focus_requests.try_recv().is_ok() {
-            received = true;
-        }
-        if !received {
-            return Vec::new();
+    fn take_focus_request(&self) -> Option<(PickerRequest, Vec<SyncSender<Option<bool>>>)> {
+        let mut request = self.focus_requests.try_recv().ok()?;
+        while let Ok(next) = self.focus_requests.try_recv() {
+            if next == PickerRequest::CopyOnly {
+                request = PickerRequest::CopyOnly;
+            }
         }
         let Ok(mut state) = self.focus_request_state.lock() else {
-            return Vec::new();
+            return None;
         };
+        if !state.pending {
+            return None;
+        }
+        if state.copy_only {
+            request = PickerRequest::CopyOnly;
+        }
         state.pending = false;
-        std::mem::take(&mut state.acknowledgements)
+        state.copy_only = false;
+        Some((request, std::mem::take(&mut state.acknowledgements)))
     }
 
     fn set_repaint_context(&self, context: egui::Context) {
@@ -218,8 +248,9 @@ impl Drop for PickerInstance {
 
 fn serve_picker_requests(
     listener: UnixListener,
-    sender: SyncSender<()>,
+    sender: SyncSender<PickerRequest>,
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
     focus_request_state: Arc<Mutex<FocusRequestState>>,
 ) {
@@ -239,13 +270,14 @@ fn serve_picker_requests(
                 if clients.len() >= MAX_PICKER_FOCUS_CLIENTS {
                     let mut stream = stream;
                     let _ = stream.set_read_timeout(Some(PICKER_SOCKET_READ_TIMEOUT));
-                    if read_focus_request(&mut stream) {
+                    if read_focus_request(&mut stream).is_some() {
                         let _ = stream.write_all(&[PICKER_FOCUS_REJECTED]);
                     }
                     continue;
                 }
                 let client_sender = sender.clone();
                 let client_stop = Arc::clone(&stop);
+                let client_ready = Arc::clone(&ready);
                 let client_context = Arc::clone(&repaint_context);
                 let client_request_state = Arc::clone(&focus_request_state);
                 if let Ok(client) = thread::Builder::new()
@@ -255,6 +287,7 @@ fn serve_picker_requests(
                             stream,
                             client_sender,
                             client_stop,
+                            client_ready,
                             client_context,
                             client_request_state,
                         )
@@ -274,16 +307,28 @@ fn serve_picker_requests(
 
 fn serve_focus_request(
     mut stream: UnixStream,
-    sender: SyncSender<()>,
+    sender: SyncSender<PickerRequest>,
     stop: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     repaint_context: Arc<Mutex<Option<egui::Context>>>,
     focus_request_state: Arc<Mutex<FocusRequestState>>,
 ) {
     let _ = stream.set_read_timeout(Some(PICKER_SOCKET_READ_TIMEOUT));
     let (acknowledgement, acknowledged) = mpsc::sync_channel(1);
+    let request = read_focus_request(&mut stream);
+    if request == Some(PickerRequest::Ready) {
+        let response = if ready.load(Ordering::Acquire) {
+            PICKER_READY
+        } else {
+            PICKER_NOT_READY
+        };
+        let _ = stream.write_all(&[response]);
+        return;
+    }
     let accepted = !stop.load(Ordering::Acquire)
-        && read_focus_request(&mut stream)
-        && queue_focus_request(&sender, &focus_request_state, acknowledgement);
+        && request.is_some_and(|request| {
+            queue_focus_request(&sender, &focus_request_state, request, acknowledgement)
+        });
     if accepted {
         if let Ok(context) = repaint_context.lock() {
             if let Some(context) = context.as_ref() {
@@ -295,10 +340,11 @@ fn serve_focus_request(
         PICKER_FOCUS_REJECTED
     } else {
         match acknowledged.recv_timeout(PICKER_FOCUS_ACK_TIMEOUT) {
-            Ok(true) => PICKER_FOCUS_ACK,
+            Ok(Some(true)) => PICKER_FOCUS_ACK,
+            Ok(None) => PICKER_REQUEST_REJECTED,
             // Focus was requested but not granted, or the UI was slow to
             // report it; the picker is still running either way.
-            Ok(false) | Err(mpsc::RecvTimeoutError::Timeout) => PICKER_FOCUS_UNCONFIRMED,
+            Ok(Some(false)) | Err(mpsc::RecvTimeoutError::Timeout) => PICKER_FOCUS_UNCONFIRMED,
             // The picker dropped the request while closing.
             Err(mpsc::RecvTimeoutError::Disconnected) => PICKER_FOCUS_REJECTED,
         }
@@ -307,23 +353,30 @@ fn serve_focus_request(
 }
 
 fn queue_focus_request(
-    sender: &SyncSender<()>,
+    sender: &SyncSender<PickerRequest>,
     state: &Arc<Mutex<FocusRequestState>>,
-    acknowledgement: SyncSender<bool>,
+    request: PickerRequest,
+    acknowledgement: SyncSender<Option<bool>>,
 ) -> bool {
     let Ok(mut state) = state.lock() else {
         return false;
     };
     state.acknowledgements.push(acknowledgement);
+    state.copy_only |= request == PickerRequest::CopyOnly;
     if state.pending {
         return true;
     }
-    match sender.try_send(()) {
-        Ok(()) | Err(mpsc::TrySendError::Full(())) => {
+    let request = if state.copy_only {
+        PickerRequest::CopyOnly
+    } else {
+        PickerRequest::Focus
+    };
+    match sender.try_send(request) {
+        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {
             state.pending = true;
             true
         }
-        Err(mpsc::TrySendError::Disconnected(())) => {
+        Err(mpsc::TrySendError::Disconnected(_)) => {
             state.acknowledgements.pop();
             false
         }
@@ -332,9 +385,15 @@ fn queue_focus_request(
 
 /// Unix stream reads may return only part of an application-level request.
 /// Each connection carries exactly one fixed-size command.
-fn read_focus_request(stream: &mut UnixStream) -> bool {
+fn read_focus_request(stream: &mut UnixStream) -> Option<PickerRequest> {
     let mut request = [0u8; b"focus".len()];
-    stream.read_exact(&mut request).is_ok() && request == *b"focus"
+    stream.read_exact(&mut request).ok()?;
+    match &request {
+        b"focus" => Some(PickerRequest::Focus),
+        b"copy!" => Some(PickerRequest::CopyOnly),
+        b"ready" => Some(PickerRequest::Ready),
+        _ => None,
+    }
 }
 
 fn picker_runtime_dir() -> anyhow::Result<PathBuf> {
@@ -380,18 +439,35 @@ fn remove_stale_picker_socket(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn request_existing_picker(socket_path: &Path) -> anyhow::Result<bool> {
+fn request_existing_picker(socket_path: &Path, copy_only: bool) -> anyhow::Result<bool> {
+    Ok(request_existing_picker_focus(socket_path, copy_only)?.is_some())
+}
+
+fn request_existing_picker_focus(
+    socket_path: &Path,
+    copy_only: bool,
+) -> anyhow::Result<Option<ExistingPickerFocus>> {
     match UnixStream::connect(socket_path) {
         Ok(mut stream) => {
             stream.set_write_timeout(Some(PICKER_SOCKET_READ_TIMEOUT))?;
             stream.set_read_timeout(Some(PICKER_FOCUS_ACK_TIMEOUT + Duration::from_secs(1)))?;
-            stream.write_all(b"focus")?;
+            stream.write_all(if copy_only { b"copy!" } else { b"focus" })?;
             let mut response = [0u8; 1];
             stream.read_exact(&mut response)?;
             match response[0] {
-                PICKER_FOCUS_ACK | PICKER_FOCUS_UNCONFIRMED => Ok(true),
+                PICKER_FOCUS_ACK => Ok(Some(ExistingPickerFocus::Confirmed)),
+                PICKER_FOCUS_UNCONFIRMED => Ok(Some(ExistingPickerFocus::Unconfirmed)),
                 PICKER_FOCUS_REJECTED => {
                     anyhow::bail!("the existing picker is shutting down and could not accept the focus request; try opening it again")
+                }
+                PICKER_REQUEST_REJECTED => {
+                    if copy_only {
+                        anyhow::bail!("the existing picker could not refresh its configuration or policy, or clipboard copying is disabled by policy")
+                    } else {
+                        anyhow::bail!(
+                            "the existing picker could not refresh its configuration or policy"
+                        )
+                    }
                 }
                 _ => anyhow::bail!("the existing picker returned an invalid focus acknowledgment"),
             }
@@ -403,19 +479,71 @@ fn request_existing_picker(socket_path: &Path) -> anyhow::Result<bool> {
             ) =>
         {
             remove_stale_picker_socket(socket_path)?;
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error.into()),
     }
 }
 
-/// Focus the existing picker without launching a helper process. Returns
-/// false when the caller should start the first picker instance.
-pub(crate) fn focus_existing_picker() -> anyhow::Result<bool> {
+/// Ask a live picker to permanently disable direct insertion for this session.
+pub(crate) fn focus_existing_picker_copy_only() -> anyhow::Result<Option<ExistingPickerFocus>> {
     let runtime_dir = picker_runtime_dir()?;
     let socket_path = runtime_dir.join(PICKER_SOCKET_NAME);
     validate_private_runtime_dir(&runtime_dir)?;
-    request_existing_picker(&socket_path)
+    request_existing_picker_focus(&socket_path, true)
+}
+
+/// Return whether the singleton picker has completed GUI and configuration
+/// initialization. A false result means it is not listening yet or has not
+/// reached the initialized state.
+pub(crate) fn existing_picker_is_ready() -> anyhow::Result<bool> {
+    let runtime_dir = picker_runtime_dir()?;
+    let socket_path = runtime_dir.join(PICKER_SOCKET_NAME);
+    picker_is_ready_at(&socket_path)
+}
+
+fn picker_is_ready_at(socket_path: &Path) -> anyhow::Result<bool> {
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return Ok(false);
+    };
+    stream.set_write_timeout(Some(PICKER_SOCKET_READ_TIMEOUT))?;
+    stream.set_read_timeout(Some(PICKER_SOCKET_READ_TIMEOUT))?;
+    stream.write_all(b"ready")?;
+    let mut response = [0u8; 1];
+    stream.read_exact(&mut response)?;
+    match response[0] {
+        PICKER_READY => Ok(true),
+        PICKER_NOT_READY => Ok(false),
+        _ => anyhow::bail!("the Quick Picker returned an invalid startup response"),
+    }
+}
+
+/// Launch the copy-only picker and wait briefly for its GUI to initialize so
+/// first-run setup never records a picker that immediately failed to start.
+pub(crate) fn launch_copy_only_picker(executable: &Path, config_path: &Path) -> anyhow::Result<()> {
+    let mut child = std::process::Command::new(executable)
+        .arg("--picker")
+        .arg("--copy-only")
+        .arg(config_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if existing_picker_is_ready()? {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            anyhow::bail!("Quick Picker exited before it finished opening ({status})");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Quick Picker did not finish opening within ten seconds");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Rank `entry` against `query` (both compared case-insensitively). A
@@ -433,44 +561,6 @@ fn score(query: &str, trigger: &str, description: &str) -> Option<i64> {
     score_normalized(&query, &trigger, &description)
 }
 
-fn score_normalized(query: &str, trigger: &str, description: &str) -> Option<i64> {
-    if let Some(position) = find_char_position(trigger, query) {
-        return Some(3_000 - position as i64 + i64::from(trigger == query) * 1_000);
-    }
-    if let Some(position) = find_char_position(description, query) {
-        return Some(2_000 - position as i64);
-    }
-    let mut gaps = 0_i64;
-    let mut last = None;
-    let mut characters = trigger
-        .chars()
-        .chain(std::iter::once(' '))
-        .chain(description.chars());
-    let mut character_index = 0usize;
-    for wanted in query.chars().filter(|character| !character.is_whitespace()) {
-        let mut found = None;
-        for character in characters.by_ref() {
-            let index = character_index;
-            character_index += 1;
-            if character == wanted {
-                found = Some(index);
-                break;
-            }
-        }
-        let index = found?;
-        if let Some(previous) = last {
-            gaps += (index - previous - 1) as i64;
-        }
-        last = Some(index);
-    }
-    Some(1_000 - gaps.min(999))
-}
-
-fn find_char_position(text: &str, query: &str) -> Option<usize> {
-    text.find(query)
-        .map(|byte_position| text[..byte_position].chars().count())
-}
-
 #[derive(Debug, Clone)]
 struct SearchEntry {
     trigger: String,
@@ -486,6 +576,7 @@ struct PreviewDependencies {
     second: bool,
     host_context: bool,
     uncached: bool,
+    max_include_depth: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -537,6 +628,10 @@ fn picker_availability_with_policy(
 ) -> Availability {
     if !expansion.enabled {
         Availability::Hidden
+    } else if !safe_direct_insert && !expansion.app_filter.is_empty() {
+        // Copy-only mode cannot prove which application will receive a
+        // manual paste. Keep scoped entries hidden, including commands.
+        Availability::AppRestricted
     } else if expansion.command.is_some() {
         Availability::RunsCommand
     } else {
@@ -586,6 +681,38 @@ fn picker_availability_with_policy(
             Availability::Available
         }
     }
+}
+
+/// Whether the copy-only picker can produce text for the user's clipboard.
+/// Keep launcher affordances consistent with the picker; command review alone
+/// is not a usable copy-and-paste fallback.
+pub(crate) fn copy_only_picker_available(config: &Config, clipboard_allowed: bool) -> bool {
+    clipboard_allowed
+        && config.expansion.iter().any(|expansion| {
+            if !expansion.enabled {
+                return false;
+            }
+            // Copy-only mode cannot verify which application will receive
+            // the pasted text, so scoped entries are unavailable even when
+            // their output comes from a command.
+            if !expansion.app_filter.is_empty() {
+                return false;
+            }
+            // Command entries open a review screen; they do not copy text,
+            // so they cannot make the copy-and-paste fallback usable alone.
+            if expansion.command.is_some() {
+                return false;
+            }
+            // These common cases do not need template parsing. Apart from
+            // avoiding work for every frame of the first-run guide, this
+            // keeps large all-disabled or app-scoped libraries cheap to
+            // check when no candidate is selectable.
+            if !expansion.replacement.contains("{{") && !expansion.replacement.contains("}}") {
+                return true;
+            }
+            SearchEntry::from_expansion_with_policy(expansion, false, clipboard_allowed)
+                .selectable()
+        })
 }
 
 fn picker_form(expansion: &ExpansionConfig) -> Result<PickerForm, String> {
@@ -697,9 +824,96 @@ impl SearchEntry {
     }
 }
 
+#[cfg(test)]
 fn preview_dependencies(template: &str) -> PreviewDependencies {
+    preview_dependencies_with_snippets(template, &SnippetLibrary::default())
+}
+
+#[cfg(test)]
+fn preview_dependencies_with_snippets(
+    template: &str,
+    snippets: &SnippetLibrary,
+) -> PreviewDependencies {
+    let mut memo = HashMap::new();
+    preview_dependencies_with_memo(template, snippets, &mut memo)
+}
+
+fn preview_dependencies_for_library(
+    expansions: &[ExpansionConfig],
+    snippets: &SnippetLibrary,
+) -> Vec<PreviewDependencies> {
+    let mut memo = HashMap::new();
+    expansions
+        .iter()
+        .map(|expansion| {
+            preview_dependencies_with_memo(&expansion.replacement, snippets, &mut memo)
+        })
+        .collect()
+}
+
+fn preview_dependencies_with_memo(
+    template: &str,
+    snippets: &SnippetLibrary,
+    memo: &mut HashMap<String, PreviewDependencies>,
+) -> PreviewDependencies {
     let mut dependencies = PreviewDependencies::default();
+    collect_preview_dependencies(
+        template,
+        snippets,
+        &mut HashSet::new(),
+        memo,
+        &mut dependencies,
+    );
+    // The renderer permits at most eight nested include edges. Any deeper
+    // graph renders as unavailable and is conservatively kept out of cache.
+    if dependencies.max_include_depth > 8 {
+        dependencies.uncached = true;
+    }
+    dependencies
+}
+
+fn collect_preview_dependencies(
+    template: &str,
+    snippets: &SnippetLibrary,
+    visiting: &mut HashSet<String>,
+    memo: &mut HashMap<String, PreviewDependencies>,
+    dependencies: &mut PreviewDependencies,
+) {
     for name in template_variables(template) {
+        if let Some(trigger) = name.strip_prefix("snippet:") {
+            let trigger = trigger.trim();
+            if !visiting.insert(trigger.to_owned()) {
+                dependencies.uncached = true;
+                dependencies.max_include_depth = dependencies.max_include_depth.max(1);
+                continue;
+            }
+            let nested = if let Some(cached) = memo.get(trigger).copied() {
+                cached
+            } else if let Some(included) = snippets.get(trigger) {
+                let mut nested = PreviewDependencies::default();
+                collect_preview_dependencies(included, snippets, visiting, memo, &mut nested);
+                memo.insert(trigger.to_owned(), nested);
+                nested
+            } else {
+                // Match the renderer's error behavior conservatively: an
+                // unresolved include must not become a persistent cached row.
+                PreviewDependencies {
+                    uncached: true,
+                    max_include_depth: 0,
+                    ..PreviewDependencies::default()
+                }
+            };
+            visiting.remove(trigger);
+            dependencies.utc_day |= nested.utc_day;
+            dependencies.local_day |= nested.local_day;
+            dependencies.second |= nested.second;
+            dependencies.host_context |= nested.host_context;
+            dependencies.uncached |= nested.uncached;
+            dependencies.max_include_depth = dependencies
+                .max_include_depth
+                .max(1_usize.saturating_add(nested.max_include_depth));
+            continue;
+        }
         let clock = name.split(':').next().unwrap_or(name);
         let base = clock
             .find(['+', '-'])
@@ -712,6 +926,11 @@ fn preview_dependencies(template: &str) -> PreviewDependencies {
             }
             "username" | "hostname" => dependencies.host_context = true,
             _ if name == "clipboard"
+                || name == "secret"
+                || name == "uuid"
+                || name.starts_with("uuid:")
+                || name.starts_with("random:")
+                || name.starts_with("choice:")
                 || name.starts_with("env:")
                 || name.starts_with("context:")
                 || name.starts_with("field:")
@@ -726,7 +945,6 @@ fn preview_dependencies(template: &str) -> PreviewDependencies {
             _ => {}
         }
     }
-    dependencies
 }
 
 impl PreviewDependencies {
@@ -782,11 +1000,14 @@ pub(crate) struct PickerApp {
     strings: Strings,
     palette: Palette,
     query: String,
-    pending_focus_acknowledgements: Vec<SyncSender<bool>>,
+    pending_focus_acknowledgements: Vec<SyncSender<Option<bool>>>,
     focus_ack_deadline: Option<Instant>,
     selected: usize,
     safe_direct_insert: bool,
     clipboard_fallback_allowed: bool,
+    /// Present for the live GUI picker so a copy-only handoff can refresh
+    /// snippets and policy after another WayExpand window saved changes.
+    config_path: Option<PathBuf>,
     copied: Option<String>,
     focus_requested: bool,
     target_focus: Option<FocusTarget>,
@@ -815,6 +1036,9 @@ struct PickerForm {
 
 enum InsertState {
     Ready,
+    Delivered {
+        trigger: String,
+    },
     Waiting {
         trigger: String,
         text: String,
@@ -837,6 +1061,9 @@ enum InsertState {
 
 /// The parts of `InsertState` the picker shows, copied for one frame.
 enum ShownInsertState {
+    Delivered {
+        trigger: String,
+    },
     Waiting {
         trigger: String,
         cancel_refused: bool,
@@ -866,11 +1093,9 @@ impl PickerApp {
         clipboard_fallback_allowed: bool,
         target_focus: Option<FocusTarget>,
     ) -> Self {
-        let preview_dependencies = config
-            .expansion
-            .iter()
-            .map(|expansion| preview_dependencies(&expansion.replacement))
-            .collect();
+        let template_context = config.template_context(None);
+        let preview_dependencies =
+            preview_dependencies_for_library(&config.expansion, &template_context.snippets);
         Self {
             search_index: config
                 .expansion
@@ -883,7 +1108,7 @@ impl PickerApp {
                     )
                 })
                 .collect(),
-            template_context: config.template_context(None),
+            template_context,
             config,
             config_revision,
             cached_query: None,
@@ -903,6 +1128,7 @@ impl PickerApp {
             selected: 0,
             safe_direct_insert,
             clipboard_fallback_allowed,
+            config_path: None,
             copied: None,
             focus_requested: false,
             target_focus,
@@ -912,6 +1138,103 @@ impl PickerApp {
             workflow: None,
             show_unavailable: true,
         }
+    }
+
+    fn apply_instance_request(&mut self, request: PickerRequest) -> bool {
+        if matches!(&self.insert_state, InsertState::Delivered { .. }) {
+            self.insert_state = InsertState::Ready;
+        }
+        let Ok(policy) = wayexpand_core::load_organization_policy() else {
+            self.clipboard_fallback_allowed = false;
+            self.safe_direct_insert = false;
+            self.rebuild_search_index();
+            return false;
+        };
+        if request == PickerRequest::Focus {
+            if let Some(path) = self.config_path.clone() {
+                if self
+                    .refresh_copy_only_config_with_policy(&path, &policy)
+                    .is_err()
+                {
+                    self.clipboard_fallback_allowed = false;
+                    self.safe_direct_insert = false;
+                    self.target_focus = None;
+                    self.rebuild_search_index();
+                    return false;
+                }
+                self.rebuild_search_index();
+            }
+            return true;
+        }
+        self.apply_copy_only_request_with_policy(&policy)
+    }
+
+    fn apply_copy_only_request_with_policy(
+        &mut self,
+        policy: &wayexpand_core::OrganizationPolicy,
+    ) -> bool {
+        if let Some(path) = self.config_path.clone() {
+            if self
+                .refresh_copy_only_config_with_policy(&path, policy)
+                .is_err()
+            {
+                self.clipboard_fallback_allowed = false;
+                self.rebuild_search_index();
+                return false;
+            }
+        }
+        if !self.clipboard_fallback_allowed {
+            self.rebuild_search_index();
+            return false;
+        }
+        self.safe_direct_insert = false;
+        self.target_focus = None;
+        self.rebuild_search_index();
+        true
+    }
+
+    fn refresh_copy_only_config_with_policy(
+        &mut self,
+        path: &Path,
+        policy: &wayexpand_core::OrganizationPolicy,
+    ) -> anyhow::Result<()> {
+        let (config, revision) = load_picker_config(path, policy)
+            .map_err(|error| anyhow::anyhow!("could not refresh picker configuration: {error}"))?;
+        self.clipboard_fallback_allowed =
+            clipboard_fallback_allowed_by_policy(&config.organization);
+        self.config_revision = revision;
+        self.template_context = config.template_context(None);
+        self.preview_dependencies =
+            preview_dependencies_for_library(&config.expansion, &self.template_context.snippets);
+        self.config = config;
+        self.preview_cache.clear();
+        self.cached_query = None;
+        self.cached_revision = None;
+        self.cached_show_unavailable = None;
+        self.candidate_indices.clear();
+        self.result_indices.clear();
+        Ok(())
+    }
+
+    fn rebuild_search_index(&mut self) {
+        self.search_index = self
+            .config
+            .expansion
+            .iter()
+            .map(|expansion| {
+                SearchEntry::from_expansion_with_policy(
+                    expansion,
+                    self.safe_direct_insert,
+                    self.clipboard_fallback_allowed,
+                )
+            })
+            .collect();
+        self.cached_query = None;
+        self.cached_revision = None;
+        self.cached_show_unavailable = None;
+        self.candidate_indices.clear();
+        self.result_indices.clear();
+        self.selected = 0;
     }
 
     /// Cache matching snippet indices, best match first. Snippets the picker
@@ -1209,9 +1532,16 @@ impl PickerApp {
             error,
         };
         match receiver.try_recv() {
-            Ok(InsertOutcome::OutputAcknowledged | InsertOutcome::Cancelled) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close)
+            Ok(InsertOutcome::OutputAcknowledged) => {
+                self.insert_state = InsertState::Delivered {
+                    trigger: trigger.clone(),
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
             }
+            Ok(InsertOutcome::Cancelled) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Ok(InsertOutcome::Failed(message)) => {
                 self.insert_state = failed(self.strings.picker_message(&message));
                 bring_back(ctx);
@@ -1284,54 +1614,34 @@ impl PickerApp {
                                 for (index, field) in form.fields.iter().enumerate() {
                                     ui.push_id(("picker_form_field", index), |ui| {
                                         ui.label(&field.label);
-                                        let current = form
-                                            .values
-                                            .get(&field.key)
-                                            .cloned()
-                                            .unwrap_or_default();
+                                        let value = form.values.get_mut_or_default(&field.key);
                                         match &field.kind {
                                             FormFieldKind::Text { .. } => {
-                                                let mut value = current;
-                                                if ui
-                                                    .add(
-                                                        TextEdit::singleline(&mut value)
-                                                            .desired_width(f32::INFINITY),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    form.values.insert(field.key.clone(), value);
-                                                }
+                                                ui.add(
+                                                    TextEdit::singleline(value)
+                                                        .desired_width(f32::INFINITY),
+                                                );
                                             }
                                             FormFieldKind::Choice { options, .. } => {
-                                                let mut value = current;
                                                 egui::ComboBox::from_id_salt("value")
-                                                    .selected_text(&value)
+                                                    .selected_text(&*value)
                                                     .width(ui.available_width())
                                                     .show_ui(ui, |ui| {
                                                         for option in options {
                                                             ui.selectable_value(
-                                                                &mut value,
+                                                                value,
                                                                 option.clone(),
                                                                 option,
                                                             );
                                                         }
                                                     });
-                                                if form.values.get(&field.key) != Some(&value) {
-                                                    form.values.insert(field.key.clone(), value);
-                                                }
                                             }
                                             FormFieldKind::Date { .. } => {
-                                                let mut value = current;
-                                                if ui
-                                                    .add(
-                                                        TextEdit::singleline(&mut value)
-                                                            .hint_text("YYYY-MM-DD")
-                                                            .desired_width(f32::INFINITY),
-                                                    )
-                                                    .changed()
-                                                {
-                                                    form.values.insert(field.key.clone(), value);
-                                                }
+                                                ui.add(
+                                                    TextEdit::singleline(value)
+                                                        .hint_text("YYYY-MM-DD")
+                                                        .desired_width(f32::INFINITY),
+                                                );
                                             }
                                         }
                                     });
@@ -1507,6 +1817,47 @@ impl PickerApp {
     }
 }
 
+/// Load the same effective library the daemon expands: the primary config,
+/// user snippets, organization layers, and installed packs, all under the
+/// administrator's policy. The picker must expose every active snippet, not
+/// just the editable primary file.
+fn load_picker_config(
+    path: &Path,
+    policy: &wayexpand_core::OrganizationPolicy,
+) -> anyhow::Result<(Config, ConfigRevision)> {
+    let loaded = Config::load_versioned(path)
+        .map_err(|error| anyhow::anyhow!("{}", error.safe_summary()))?;
+    let base_source = loaded.source().to_owned();
+    let revision = loaded.revision;
+    let user_policy = loaded.config.organization.clone();
+    let fleet = wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
+        loaded.config,
+        &base_source,
+        policy,
+    )
+    .map_err(|error| anyhow::anyhow!("{}", error.safe_summary()))?;
+    Ok((
+        picker_config_from_fleet(fleet, user_policy, policy)?,
+        revision,
+    ))
+}
+
+fn picker_config_from_fleet(
+    fleet: wayexpand_core::FleetConfig,
+    user_policy: wayexpand_core::OrganizationPolicy,
+    administrator_policy: &wayexpand_core::OrganizationPolicy,
+) -> anyhow::Result<Config> {
+    let mut config = fleet.config;
+    // Fleet layers carry snippets and settings, never user policy. Preserve
+    // the primary file's policy exactly as the previous picker loader did,
+    // then reapply administrator policy so it remains authoritative.
+    config.organization = user_policy;
+    config
+        .apply_administrator_policy(administrator_policy)
+        .map_err(|error| anyhow::anyhow!("{}", error.safe_summary()))?;
+    Ok(config)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     Up,
@@ -1550,22 +1901,28 @@ fn bring_back(ctx: &egui::Context) {
 impl eframe::App for PickerApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
-        let focus_acknowledgements = if let Some(instance) = self.picker_instance.as_ref() {
+        let focus_request = if let Some(instance) = self.picker_instance.as_ref() {
             instance.set_repaint_context(ctx.clone());
             instance.take_focus_request()
         } else {
-            Vec::new()
+            None
         };
-        if !focus_acknowledgements.is_empty() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                egui::UserAttentionType::Informational,
-            ));
-            ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("picker_search")));
-            self.pending_focus_acknowledgements
-                .extend(focus_acknowledgements);
-            self.focus_ack_deadline = Some(Instant::now() + PICKER_FOCUS_CONFIRM_TIMEOUT);
+        if let Some((request, focus_acknowledgements)) = focus_request {
+            if self.apply_instance_request(request) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("picker_search")));
+                self.pending_focus_acknowledgements
+                    .extend(focus_acknowledgements);
+                self.focus_ack_deadline = Some(Instant::now() + PICKER_FOCUS_CONFIRM_TIMEOUT);
+            } else {
+                for acknowledgement in focus_acknowledgements {
+                    let _ = acknowledgement.send(None);
+                }
+            }
         }
         if !self.pending_focus_acknowledgements.is_empty() {
             let focused = ctx.input(|input| input.viewport().focused == Some(true));
@@ -1576,7 +1933,7 @@ impl eframe::App for PickerApp {
                 let acknowledgements = std::mem::take(&mut self.pending_focus_acknowledgements);
                 self.focus_ack_deadline = None;
                 for acknowledgement in acknowledgements {
-                    let _ = acknowledgement.send(focused);
+                    let _ = acknowledgement.send(Some(focused));
                 }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(50));
@@ -1705,6 +2062,9 @@ impl eframe::App for PickerApp {
                 // Copy what the cards show out of the state, so the failure
                 // card's buttons can update the picker while it renders.
                 let shown_state = match &self.insert_state {
+                    InsertState::Delivered { trigger } => ShownInsertState::Delivered {
+                        trigger: trigger.clone(),
+                    },
                     InsertState::Waiting {
                         trigger,
                         cancel_refused,
@@ -1734,6 +2094,21 @@ impl eframe::App for PickerApp {
                     InsertState::Ready => ShownInsertState::Ready,
                 };
                 match &shown_state {
+                    ShownInsertState::Delivered { trigger } => {
+                        theme::card(ui, &palette, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(self.strings.picker_insert_delivered(trigger))
+                                    .strong()
+                                    .color(palette.success),
+                            );
+                            ui.label(self.strings.picker_insert_delivered_detail());
+                            if ui.button(self.strings.picker_done()).clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                        ui.add_space(10.0);
+                    }
                     ShownInsertState::Waiting {
                         trigger,
                         cancel_refused,
@@ -2332,24 +2707,32 @@ pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
     // A second launcher raises the live picker and exits. Keeping one process
     // per session is also necessary for clipboard managers that request the
     // Wayland selection after the copy operation has completed.
-    let Some(picker_instance) = PickerInstance::acquire()? else {
+    let Some(picker_instance) = PickerInstance::acquire(copy_only)? else {
         return Ok(());
     };
+    // The desktop action can be the user's first launch. Give a pristine
+    // install the full first-run guide (which creates the tutorial snippet)
+    // instead of opening an empty picker against a config that does not exist.
+    if primary_config_is_missing(&path)? {
+        drop(picker_instance);
+        let executable = std::env::current_exe()?;
+        std::process::Command::new(executable)
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|error| anyhow::anyhow!("could not open first-run setup: {error}"))?;
+        return Ok(());
+    }
     let policy = wayexpand_core::load_organization_policy()
         .map_err(|error| anyhow::anyhow!("could not load organization policy: {error}"))?;
-    let loaded = Config::load_versioned(&path)
-        .map_err(|error| anyhow::anyhow!("configuration invalid: {}", error.safe_summary()))?;
-    let mut config = loaded.config;
-    config
-        .apply_administrator_policy(&policy)
-        .map_err(|error| {
-            anyhow::anyhow!("configuration policy invalid: {}", error.safe_summary())
-        })?;
+    let (config, config_revision) = load_picker_config(&path, &policy)
+        .map_err(|error| anyhow::anyhow!("configuration invalid: {error}"))?;
     // The default external policy preserves user-embedded policy. Evaluate the
     // merged config so copy-only delivery observes the same effective policy
     // as automatic matching and insertion.
     let clipboard_fallback_allowed = clipboard_fallback_allowed_by_policy(&config.organization);
-    let config_revision = loaded.revision;
     let prefs = crate::settings::load_gui_prefs();
     let focus_info = if !picker_needs_daemon_focus(copy_only) {
         None
@@ -2373,6 +2756,7 @@ pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
             .with_icon(crate::app_icon()),
         ..Default::default()
     };
+    let picker_config_path = path.clone();
     eframe::run_native(
         "WayExpand picker",
         options,
@@ -2401,13 +2785,23 @@ pub(crate) fn run(path: PathBuf, copy_only: bool) -> anyhow::Result<()> {
                 clipboard_fallback_allowed,
                 target_focus,
             );
+            app.config_path = Some(picker_config_path);
             app.screenshot = crate::screenshot::ScreenshotCapture::from_env();
+            picker_instance.ready.store(true, Ordering::Release);
             app.picker_instance = Some(picker_instance);
             Ok(Box::new(app))
         }),
     )
     .map_err(|error| anyhow::anyhow!("picker failed: {error}"))?;
     Ok(())
+}
+
+fn primary_config_is_missing(path: &Path) -> anyhow::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn picker_focus_state(
@@ -2595,16 +2989,78 @@ fn top_ranked_into(ranked: &mut Vec<(i64, usize)>, limit: usize, result: &mut Ve
 
 #[cfg(test)]
 mod tests {
-    use super::PickerInstance;
     use super::PickerMessage;
     use super::{
-        clipboard_fallback_allowed_by_policy, copy_snippet, delivery_verdict,
-        focus_returned_to_target, focus_target_from_response, format_app_scope,
+        clipboard_fallback_allowed_by_policy, copy_only_picker_available, copy_snippet,
+        delivery_verdict, focus_returned_to_target, focus_target_from_response, format_app_scope,
         picker_availability_with_policy, picker_copy_form_allowed, picker_expansion_is_eligible,
         picker_focus_state, picker_form, picker_needs_daemon_focus, render_picker_form, score,
         top_ranked, top_ranked_into, Availability, FocusInfo, FocusTarget, SearchEntry,
         MAX_RESULTS,
     };
+    use super::{PickerInstance, PickerRequest};
+
+    #[test]
+    fn copy_only_picker_launcher_requires_a_selectable_policy_allowed_entry() {
+        let mut config = Config::parse("").unwrap();
+        assert!(!copy_only_picker_available(&config, true));
+        assert!(!copy_only_picker_available(&config, false));
+
+        let mut expansion = ExpansionConfig {
+            id: ExpansionConfig::new_id(),
+            trigger: ":private".into(),
+            replacement: "{{secret}}".into(),
+            delivery: wayexpand_core::ExpansionDelivery::Insert,
+            description: String::new(),
+            tags: Vec::new(),
+            category: String::new(),
+            app_filter: Vec::new(),
+            match_mode: MatchMode::Immediate,
+            command: None,
+            enabled: true,
+            propagate_case: false,
+            aliases: Vec::new(),
+            output_file: None,
+        };
+        config.expansion.push(expansion.clone());
+        assert!(!copy_only_picker_available(&config, true));
+
+        expansion.replacement = "Safe text".into();
+        config.expansion.clear();
+        config.expansion.push(expansion.clone());
+        assert!(copy_only_picker_available(&config, true));
+        assert!(!copy_only_picker_available(&config, false));
+
+        expansion.app_filter.push("org.example.App".into());
+        config.expansion.clear();
+        config.expansion.push(expansion);
+        assert!(!copy_only_picker_available(&config, true));
+    }
+
+    #[test]
+    fn picker_readiness_requires_gui_initialization() {
+        use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::atomic::Ordering};
+
+        let dir: PathBuf = std::env::temp_dir().join(format!(
+            "wayexpand-picker-ready-test-{}-{}",
+            unsafe { libc::geteuid() },
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join("picker.sock");
+        let instance = PickerInstance::acquire_at(&socket, false)
+            .unwrap()
+            .expect("test owns the picker");
+
+        assert!(!super::picker_is_ready_at(&socket).unwrap());
+        instance.ready.store(true, Ordering::Release);
+        assert!(super::picker_is_ready_at(&socket).unwrap());
+
+        drop(instance);
+        fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn picker_launches_focus_the_single_live_instance_and_cleanup_releases_ownership() {
@@ -2628,25 +3084,23 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.join("picker.sock");
 
-        let primary = PickerInstance::acquire_at(&socket)
+        let primary = PickerInstance::acquire_at(&socket, false)
             .unwrap()
             .expect("first launch owns the picker");
         let socket_for_second_launch = socket.clone();
         let second_launch =
-            thread::spawn(move || PickerInstance::acquire_at(&socket_for_second_launch));
+            thread::spawn(move || PickerInstance::acquire_at(&socket_for_second_launch, false));
 
         let deadline = Instant::now() + Duration::from_secs(1);
-        let mut acknowledgements = Vec::new();
-        while acknowledgements.is_empty() && Instant::now() < deadline {
-            acknowledgements = primary.take_focus_request();
+        let mut request = None;
+        while request.is_none() && Instant::now() < deadline {
+            request = primary.take_focus_request();
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            !acknowledgements.is_empty(),
-            "second launch notifies the live picker"
-        );
+        let (kind, acknowledgements) = request.expect("second launch notifies the live picker");
+        assert_eq!(kind, PickerRequest::Focus);
         for acknowledgement in acknowledgements {
-            let _ = acknowledgement.send(true);
+            let _ = acknowledgement.send(Some(true));
         }
         assert!(second_launch.join().unwrap().unwrap().is_none());
 
@@ -2655,36 +3109,60 @@ mod tests {
         thread::sleep(Duration::from_millis(25));
         split_request.write_all(b"cus").unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
-        let mut split_acknowledgements = Vec::new();
-        while split_acknowledgements.is_empty() && Instant::now() < deadline {
-            split_acknowledgements = primary.take_focus_request();
+        let mut split_queued = None;
+        while split_queued.is_none() && Instant::now() < deadline {
+            split_queued = primary.take_focus_request();
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            !split_acknowledgements.is_empty(),
-            "split request is queued"
-        );
+        let (kind, split_acknowledgements) = split_queued.expect("split request is queued");
+        assert_eq!(kind, PickerRequest::Focus);
         for acknowledgement in split_acknowledgements {
-            let _ = acknowledgement.send(true);
+            let _ = acknowledgement.send(Some(true));
         }
         let mut response = [0u8; 1];
         split_request.read_exact(&mut response).unwrap();
         assert_eq!(response[0], super::PICKER_FOCUS_ACK);
         drop(split_request);
+
+        let socket_for_copy_request = socket.clone();
+        let copy_request =
+            thread::spawn(move || super::request_existing_picker(&socket_for_copy_request, true));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut copy_request_kind = None;
+        while copy_request_kind.is_none() && Instant::now() < deadline {
+            copy_request_kind = primary
+                .take_focus_request()
+                .map(|(kind, acknowledgements)| {
+                    for acknowledgement in acknowledgements {
+                        let _ = acknowledgement.send(Some(true));
+                    }
+                    kind
+                });
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(copy_request_kind, Some(PickerRequest::CopyOnly));
+        assert!(copy_request.join().unwrap().unwrap());
+
         let (focus_sender, focus_requests) = std::sync::mpsc::sync_channel(1);
         let focus_state =
             std::sync::Arc::new(std::sync::Mutex::new(super::FocusRequestState::default()));
         let mut responses = Vec::new();
-        for _ in 0..3 {
+        for index in 0..3 {
             let (acknowledgement, response) = std::sync::mpsc::sync_channel(1);
             assert!(super::queue_focus_request(
                 &focus_sender,
                 &focus_state,
+                if index == 0 {
+                    PickerRequest::Focus
+                } else {
+                    PickerRequest::CopyOnly
+                },
                 acknowledgement
             ));
             responses.push(response);
         }
-        assert!(focus_requests.try_recv().is_ok());
+        assert_eq!(focus_requests.try_recv().unwrap(), PickerRequest::Focus);
+        assert!(focus_state.lock().unwrap().copy_only);
         assert!(matches!(
             focus_requests.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
@@ -2692,16 +3170,21 @@ mod tests {
         let acknowledgements = {
             let mut state = focus_state.lock().unwrap();
             state.pending = false;
+            assert!(
+                state.copy_only,
+                "coalesced requests retain copy-only intent"
+            );
+            state.copy_only = false;
             std::mem::take(&mut state.acknowledgements)
         };
         assert_eq!(acknowledgements.len(), responses.len());
         for acknowledgement in acknowledgements {
-            let _ = acknowledgement.send(true);
+            let _ = acknowledgement.send(Some(true));
         }
         for response in responses {
-            assert!(response.recv().unwrap());
+            assert_eq!(response.recv().unwrap(), Some(true));
         }
-        assert!(primary.take_focus_request().is_empty());
+        assert!(primary.take_focus_request().is_none());
         drop(primary);
         assert!(!socket.exists(), "closing the picker removes its socket");
         fs::remove_dir(&dir).unwrap();
@@ -2729,11 +3212,14 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         let worker = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            assert!(super::read_focus_request(&mut stream));
+            assert_eq!(
+                super::read_focus_request(&mut stream),
+                Some(PickerRequest::Focus)
+            );
             stream.write_all(&[super::PICKER_FOCUS_REJECTED]).unwrap();
         });
 
-        let error = super::request_existing_picker(&socket).unwrap_err();
+        let error = super::request_existing_picker(&socket, false).unwrap_err();
         assert!(error
             .to_string()
             .contains("could not accept the focus request"));
@@ -2746,13 +3232,51 @@ mod tests {
             let listener = UnixListener::bind(&socket).unwrap();
             thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                assert!(super::read_focus_request(&mut stream));
+                assert_eq!(
+                    super::read_focus_request(&mut stream),
+                    Some(PickerRequest::Focus)
+                );
                 stream
                     .write_all(&[super::PICKER_FOCUS_UNCONFIRMED])
                     .unwrap();
             })
         };
-        assert!(super::request_existing_picker(&socket).unwrap());
+        assert_eq!(
+            super::request_existing_picker_focus(&socket, false).unwrap(),
+            Some(super::ExistingPickerFocus::Unconfirmed)
+        );
+        worker.join().unwrap();
+
+        fs::remove_file(&socket).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(
+                super::read_focus_request(&mut stream),
+                Some(PickerRequest::CopyOnly)
+            );
+            stream.write_all(&[super::PICKER_REQUEST_REJECTED]).unwrap();
+        });
+        let error = super::request_existing_picker(&socket, true).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("clipboard copying is disabled by policy"));
+        worker.join().unwrap();
+
+        fs::remove_file(&socket).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(
+                super::read_focus_request(&mut stream),
+                Some(PickerRequest::Focus)
+            );
+            stream.write_all(&[super::PICKER_REQUEST_REJECTED]).unwrap();
+        });
+        let error = super::request_existing_picker(&socket, false).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("could not refresh its configuration or policy"));
+        assert!(!message.contains("clipboard copying is disabled"));
         worker.join().unwrap();
         fs::remove_file(&socket).unwrap();
         fs::remove_dir(&dir).unwrap();
@@ -3344,6 +3868,10 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
             assert!(Strings::new(language)
                 .picker_message(&PickerMessage::OlderService)
                 .contains("wayexpand service restart --yes"));
+            assert!(!Strings::new(language)
+                .picker_insert_delivered_detail()
+                .is_empty());
+            assert!(!Strings::new(language).picker_done().is_empty());
         }
     }
 
@@ -3386,6 +3914,57 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
                     result_reply: result_reply.into(),
                 }
             }
+        }
+
+        fn picker_app() -> PickerApp {
+            let path = std::env::temp_dir().join(format!(
+                "wayexpand-picker-delivered-{}.toml",
+                std::process::id()
+            ));
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';sig'\nreplacement = 'x'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let loaded = wayexpand_core::Config::load_versioned(&path).unwrap();
+            let _ = std::fs::remove_file(path);
+            PickerApp::new(
+                loaded.config,
+                loaded.revision,
+                crate::lang::Language::English,
+                crate::colorpack::ColorPack::Default,
+                true,
+                true,
+                true,
+                Some(target(1)),
+            )
+        }
+
+        #[test]
+        fn confirmed_delivery_is_kept_as_a_visible_outcome() {
+            use super::super::InsertState;
+            let mut app = picker_app();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender.send(InsertOutcome::OutputAcknowledged).unwrap();
+            app.insert_state = InsertState::Waiting {
+                trigger: ";sig".into(),
+                text: String::new(),
+                receiver,
+                handoff: InsertHandoff::new(),
+                cancel_refused: false,
+            };
+
+            app.poll_insert(&eframe::egui::Context::default());
+
+            assert!(matches!(
+                &app.insert_state,
+                InsertState::Delivered { trigger } if trigger == ";sig"
+            ));
+            let detail = app.strings.picker_insert_delivered_detail();
+            assert!(detail.contains("backend confirmed"));
+            assert!(detail.contains("confirm the text appeared"));
         }
 
         impl PickerDaemon for FakeDaemon {
@@ -3583,6 +4162,60 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
     mod availability {
         use super::super::{picker_availability, Availability, PickerApp};
 
+        #[test]
+        fn pristine_quick_insert_detects_missing_config_without_following_links() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = directory.path().join("expansions.toml");
+            assert!(super::super::primary_config_is_missing(&config).unwrap());
+
+            std::os::unix::fs::symlink(directory.path().join("missing-target"), &config).unwrap();
+            assert!(!super::super::primary_config_is_missing(&config).unwrap());
+        }
+
+        #[test]
+        fn picker_effective_library_includes_fleet_snippets_and_keeps_user_policy() {
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(
+                directory.path(),
+                std::os::unix::fs::PermissionsExt::from_mode(0o700),
+            )
+            .unwrap();
+            let layer = directory.path().join("operations.toml");
+            std::fs::write(
+                &layer,
+                "[[expansion]]\ntrigger = ';fleetcheck'\nreplacement = 'Fleet snippet'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&layer, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let fleet = wayexpand_core::FleetConfig::load_layers(vec![(
+                wayexpand_core::Layer::User,
+                directory.path().to_path_buf(),
+            )])
+            .unwrap();
+            let user_policy = wayexpand_core::OrganizationPolicy {
+                safe_mode: true,
+                require_verified_insert_target: true,
+                ..wayexpand_core::OrganizationPolicy::default()
+            };
+
+            let config = super::super::picker_config_from_fleet(
+                fleet,
+                user_policy,
+                &wayexpand_core::OrganizationPolicy::default(),
+            )
+            .unwrap();
+
+            assert!(config
+                .expansion
+                .iter()
+                .any(|expansion| expansion.trigger == ";fleetcheck"));
+            assert!(config.organization.safe_mode);
+            assert!(!super::super::clipboard_fallback_allowed_by_policy(
+                &config.organization
+            ));
+        }
+
         fn picker(toml: &str, safe_direct_insert: bool) -> PickerApp {
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
@@ -3615,6 +4248,204 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
              app_filter = ['org.example.Editor']\n\n\
              [[expansion]]\ntrigger = ';off'\nreplacement = 'off'\nenabled = false\n\n\
              [[expansion]]\ntrigger = ';sig'\nreplacement = 'Best regards'\n";
+
+        #[test]
+        fn copy_only_instance_request_disables_direct_insert_and_reindexes_scopes() {
+            let mut app = picker(LIBRARY, true);
+            app.target_focus = Some(super::super::FocusTarget {
+                generation: 1,
+                token: "window-token".into(),
+            });
+            assert!(app.safe_direct_insert);
+            assert!(app
+                .search_index
+                .iter()
+                .find(|entry| entry.trigger == ";scoped")
+                .is_some_and(|entry| entry.selectable()));
+
+            assert!(app.apply_instance_request(super::super::PickerRequest::CopyOnly));
+
+            assert!(!app.safe_direct_insert);
+            assert!(app.target_focus.is_none());
+            assert!(app
+                .search_index
+                .iter()
+                .find(|entry| entry.trigger == ";scoped")
+                .is_some_and(|entry| !entry.selectable()));
+
+            let mut policy_blocked = picker(LIBRARY, true);
+            policy_blocked.clipboard_fallback_allowed = false;
+            assert!(!policy_blocked.apply_instance_request(super::super::PickerRequest::CopyOnly));
+            assert!(policy_blocked.safe_direct_insert);
+        }
+
+        #[test]
+        fn copy_only_refresh_uses_the_latest_saved_library() {
+            let path = std::env::temp_dir().join(format!(
+                "wayexpand-picker-copy-refresh-{}-{}.toml",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';old'\nreplacement = 'Old library'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let loaded = wayexpand_core::Config::load_versioned(&path).unwrap();
+            let mut app = PickerApp::new(
+                loaded.config,
+                loaded.revision,
+                crate::lang::Language::English,
+                crate::colorpack::ColorPack::Default,
+                true,
+                true,
+                true,
+                Some(super::super::FocusTarget {
+                    generation: 1,
+                    token: "old-target".into(),
+                }),
+            );
+            app.config_path = Some(path.clone());
+
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';new'\nreplacement = 'New library'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            assert!(app.apply_copy_only_request_with_policy(
+                &wayexpand_core::OrganizationPolicy::default(),
+            ));
+
+            assert!(app
+                .config
+                .expansion
+                .iter()
+                .any(|expansion| expansion.trigger == ";new"));
+            assert!(!app.safe_direct_insert);
+            assert!(app.target_focus.is_none());
+            assert!(app.search_index.iter().any(|entry| entry.trigger == ";new"));
+            assert!(!app.search_index.iter().any(|entry| entry.trigger == ";old"));
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn focus_request_refreshes_the_latest_saved_library_and_policy() {
+            let path = std::env::temp_dir().join(format!(
+                "wayexpand-picker-focus-refresh-{}-{}.toml",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';old'\nreplacement = 'Old library'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let loaded = wayexpand_core::Config::load_versioned(&path).unwrap();
+            let mut app = PickerApp::new(
+                loaded.config,
+                loaded.revision,
+                crate::lang::Language::English,
+                crate::colorpack::ColorPack::Default,
+                true,
+                true,
+                true,
+                Some(super::super::FocusTarget {
+                    generation: 1,
+                    token: "current-target".into(),
+                }),
+            );
+            app.config_path = Some(path.clone());
+
+            std::fs::write(
+                &path,
+                "[organization]\nsafe_mode = true\nrequire_verified_insert_target = true\n\
+                 [[expansion]]\ntrigger = ';new'\nreplacement = 'New library'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+
+            assert!(app.apply_instance_request(super::super::PickerRequest::Focus));
+
+            assert!(app
+                .config
+                .expansion
+                .iter()
+                .any(|item| item.trigger == ";new"));
+            assert!(!app
+                .config
+                .expansion
+                .iter()
+                .any(|item| item.trigger == ";old"));
+            assert!(!app.clipboard_fallback_allowed);
+            assert!(app.safe_direct_insert);
+            assert!(app.target_focus.is_some());
+            assert!(app.search_index.iter().any(|entry| entry.trigger == ";new"));
+            assert!(!app.search_index.iter().any(|entry| entry.trigger == ";old"));
+            let _ = std::fs::remove_file(path);
+        }
+
+        #[test]
+        fn copy_only_refresh_enforces_the_latest_clipboard_policy() {
+            let path = std::env::temp_dir().join(format!(
+                "wayexpand-picker-policy-refresh-{}-{}.toml",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::write(
+                &path,
+                "[[expansion]]\ntrigger = ';sig'\nreplacement = 'Signature'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+            let loaded = wayexpand_core::Config::load_versioned(&path).unwrap();
+            let mut app = PickerApp::new(
+                loaded.config,
+                loaded.revision,
+                crate::lang::Language::English,
+                crate::colorpack::ColorPack::Default,
+                true,
+                true,
+                true,
+                Some(super::super::FocusTarget {
+                    generation: 1,
+                    token: "old-target".into(),
+                }),
+            );
+            app.config_path = Some(path.clone());
+
+            std::fs::write(
+                &path,
+                "[organization]\nsafe_mode = true\nrequire_verified_insert_target = true\n\
+                 [[expansion]]\ntrigger = ';sig'\nreplacement = 'Signature'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+
+            assert!(!app.apply_copy_only_request_with_policy(
+                &wayexpand_core::OrganizationPolicy::default(),
+            ));
+            assert!(!app.clipboard_fallback_allowed);
+            assert!(app.target_focus.is_some());
+            let _ = std::fs::remove_file(path);
+        }
 
         #[test]
         fn picker_lists_actionable_workflows_and_explains_blocked_entries() {
@@ -3651,21 +4482,25 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
         fn clock_preview_changes_do_not_evict_static_previews() {
             let mut app = picker(
                 "[[expansion]]\ntrigger = ':static'\nreplacement = 'Fixed text'\n\n\
-                 [[expansion]]\ntrigger = ':date'\nreplacement = '{{date}}'\n",
+                 [[expansion]]\ntrigger = ':date'\nreplacement = '{{date}}'\n\n\
+                 [[expansion]]\ntrigger = ':date-parent'\nreplacement = '{{snippet::date}}'\n",
                 false,
             );
             app.template_context.unix_timestamp = 1_700_000_000;
             app.last_preview_context_refresh = std::time::Instant::now();
             let static_before = app.preview_at(0);
             let date_before = app.preview_at(1);
-            assert_eq!(app.preview_cache.len(), 2);
+            let included_date_before = app.preview_at(2);
+            assert_eq!(app.preview_cache.len(), 3);
 
             app.template_context.unix_timestamp += 86_400;
             app.last_preview_context_refresh = std::time::Instant::now();
             let date_after = app.preview_at(1);
+            let included_date_after = app.preview_at(2);
             assert_ne!(date_before, date_after);
+            assert_ne!(included_date_before, included_date_after);
             assert_eq!(app.preview_at(0), static_before);
-            assert_eq!(app.preview_cache.len(), 2);
+            assert_eq!(app.preview_cache.len(), 3);
         }
 
         #[test]
@@ -3678,6 +4513,100 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
             let id = app.config.expansion[0].id.clone();
             let _ = app.preview_at(0);
             assert!(!app.preview_cache.contains_key(&id));
+        }
+
+        #[test]
+        fn generated_and_choice_previews_are_not_persistently_cached() {
+            for template in [
+                "{{secret}}",
+                "{{uuid}}",
+                "{{uuid:incident}}",
+                "{{random:digits:6}}",
+                "{{choice:region}}",
+            ] {
+                assert!(
+                    super::super::preview_dependencies(template).uncached,
+                    "dynamic template {template:?} must not be persistently cached"
+                );
+            }
+            let included = std::collections::HashMap::from([(
+                ":generated".to_owned(),
+                std::sync::Arc::<str>::from("{{uuid}}"),
+            )]);
+            assert!(
+                super::super::preview_dependencies_with_snippets(
+                    "{{snippet::generated}}",
+                    &included,
+                )
+                .uncached,
+                "included generated values must not be persistently cached"
+            );
+            let included_secret = std::collections::HashMap::from([(
+                ":secret".to_owned(),
+                std::sync::Arc::<str>::from("{{secret}}"),
+            )]);
+            assert!(
+                super::super::preview_dependencies_with_snippets(
+                    "{{snippet::secret}}",
+                    &included_secret,
+                )
+                .uncached,
+                "included secret values must not be persistently cached"
+            );
+            let included_form = std::collections::HashMap::from([(
+                ":form".to_owned(),
+                std::sync::Arc::<str>::from("{{field:token}}"),
+            )]);
+            assert!(
+                super::super::preview_dependencies_with_snippets(
+                    "{{snippet::form}}",
+                    &included_form,
+                )
+                .uncached,
+                "included form values must not be persistently cached"
+            );
+            let deep_includes = (0..9)
+                .map(|index| {
+                    let replacement = if index == 8 {
+                        "{{date}}".to_owned()
+                    } else {
+                        format!("{{{{snippet:step{}}}}}", index + 1)
+                    };
+                    (
+                        format!("step{index}"),
+                        std::sync::Arc::<str>::from(replacement),
+                    )
+                })
+                .collect();
+            assert!(
+                super::super::preview_dependencies_with_snippets(
+                    "{{snippet:step0}}",
+                    &deep_includes,
+                )
+                .uncached,
+                "includes beyond the renderer's depth limit are not cacheable"
+            );
+
+            let mut app = picker(
+                "[[expansion]]\ntrigger = ':uuid'\nreplacement = '{{uuid}}'\n",
+                false,
+            );
+            let id = app.config.expansion[0].id.clone();
+            let first = app.preview_at(0);
+            let second = app.preview_at(0);
+            assert_ne!(first, second, "UUID preview should be rendered again");
+            assert!(!app.preview_cache.contains_key(&id));
+
+            let mut form_app = picker(
+                "[[expansion]]\ntrigger = ':form'\nreplacement = '{{field:token}}'\n",
+                true,
+            );
+            let form_id = form_app.config.expansion[0].id.clone();
+            let _ = form_app.preview_at(0);
+            assert!(
+                !form_app.preview_cache.contains_key(&form_id),
+                "rendered form previews must not remain in the cache"
+            );
         }
 
         #[test]

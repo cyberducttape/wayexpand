@@ -6,6 +6,7 @@ impl GuiApp {
     pub(crate) fn start_runtime(&mut self) -> Result<()> {
         let (control_sender, diagnostics_sender, receiver) =
             runtime::start().context("starting GUI background runtime")?;
+        self.runtime_unavailable = false;
         self.runtime_sender = Some(control_sender);
         self.diagnostics_sender = Some(diagnostics_sender);
         self.runtime_receiver = Some(receiver);
@@ -30,23 +31,12 @@ impl GuiApp {
                 }
             }
         }
-        if disconnected {
-            self.runtime_receiver = None;
-            self.runtime_sender = None;
-            self.diagnostics_sender = None;
-            self.diagnostics_running = false;
-            self.pending_control = 0;
-            self.pending_reload_revision = None;
-            self.pending_save = None;
-            self.daemon_reachable = Some(false);
-            self.route_state = None;
-            self.status = Status::error(self.strings.background_runtime_stopped());
-        }
         for completion in completions {
             match completion {
                 runtime::Completion::Diagnostics(snapshot) => {
                     let snapshot = *snapshot;
                     self.backend_status = snapshot.backend_status;
+                    self.administrator_policy = snapshot.administrator_policy;
                     self.recommended_route = snapshot.recommended_route;
                     self.route_plan = Some(snapshot.route_plan);
                     self.selection_capabilities = Some(snapshot.selection_capabilities);
@@ -71,12 +61,15 @@ impl GuiApp {
                     self.next_status_poll = Instant::now() + Duration::from_secs(2);
                     if self.guided_setup_waiting_for_route {
                         self.guided_setup_waiting_for_route = false;
-                        if let Some(route) = self.recommended_route {
-                            if route.setup_backend() == "ibus" {
-                                self.start_guided_setup();
-                            } else {
-                                self.start_setup();
-                            }
+                        if self.recommended_route.is_some()
+                            || super::setup::consent_guided_setup_backend(self.route_plan.as_ref())
+                                .is_some()
+                        {
+                            // Re-enter the same route-specific flow as the
+                            // initial Turn on action. This preserves IBus
+                            // preflight and passes other selected backends
+                            // explicitly to CLI setup.
+                            self.start_guided_setup();
                         } else {
                             self.status = Status::warning(self.strings.setup_no_route_available());
                             self.diagnostics_open = true;
@@ -197,6 +190,26 @@ impl GuiApp {
                     self.finish_save(request_id, result);
                 }
             }
+        }
+        if disconnected {
+            // Apply every message drained above before deciding which pending
+            // operations were lost. In particular, a successful ConfigSaved
+            // completion queued immediately before channel closure is proof
+            // of persistence and must not be demoted to an uncertain save.
+            self.runtime_unavailable = true;
+            self.runtime_receiver = None;
+            self.runtime_sender = None;
+            self.diagnostics_sender = None;
+            self.diagnostics_running = false;
+            self.pending_control = 0;
+            self.pending_reload_revision = None;
+            // A dead GUI worker cannot establish whether the separate daemon
+            // is reachable. Keep that state unknown instead of reporting it
+            // as stopped.
+            self.daemon_reachable = None;
+            self.route_state = None;
+            self.retain_unsaved_after_runtime_disconnect();
+            self.status = Status::error(self.strings.background_runtime_stopped());
         }
         let now = Instant::now();
         self.retry_busy_save(now);

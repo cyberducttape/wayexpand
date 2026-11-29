@@ -41,12 +41,27 @@ impl UserService {
 /// action broker unit. Values are best-effort: user managers may hide process
 /// details or use cgroup versions without the corresponding counters.
 pub(crate) fn broker_resource_headroom() -> serde_json::Value {
+    resource_headroom("wayexpand-action-broker.service")
+}
+
+/// Current resource consumption and configured hard limits for the active
+/// WayExpand daemon units. A daemon can fail to start or lose a worker when
+/// its systemd task, descriptor, or memory limits are exhausted, so doctor
+/// reports the same content-free headroom and failure hints as the broker.
+pub(crate) fn daemon_resource_headroom() -> Vec<serde_json::Value> {
+    UserService::ALL
+        .into_iter()
+        .map(|service| resource_headroom(service.unit()))
+        .collect()
+}
+
+fn resource_headroom(unit: &str) -> serde_json::Value {
     let output = crate::setup_ibus::command_output(
         "systemctl",
         &[
             "--user",
             "show",
-            "wayexpand-action-broker.service",
+            unit,
             "-p",
             "ActiveState",
             "-p",
@@ -89,13 +104,16 @@ pub(crate) fn broker_resource_headroom() -> serde_json::Value {
         .filter(|pids| !pids.is_empty());
     let fd_pids =
         cgroup_pids.unwrap_or_else(|| (pid > 0).then_some(pid as u32).into_iter().collect());
-    let open_files: Option<u64> = (!fd_pids.is_empty()).then(|| {
+    // LimitNOFILE applies to each process, not to the aggregate descriptor
+    // count of every process in the unit's cgroup. Report the busiest process
+    // so remaining headroom is meaningful for both daemon workers and broker
+    // actions that start child processes.
+    let open_files = max_process_open_files(
         fd_pids
             .iter()
             .filter_map(|pid| std::fs::read_dir(format!("/proc/{pid}/fd")).ok())
-            .map(|entries| entries.count() as u64)
-            .sum()
-    });
+            .map(|entries| entries.count() as u64),
+    );
     let memory_current = number("MemoryCurrent");
     let memory_max = number("MemoryMax");
     let tasks_current = number("TasksCurrent");
@@ -105,16 +123,7 @@ pub(crate) fn broker_resource_headroom() -> serde_json::Value {
     // in the report because command output may contain private action data.
     let journal = crate::setup_ibus::command_output(
         "journalctl",
-        &[
-            "--user",
-            "-u",
-            "wayexpand-action-broker.service",
-            "-n",
-            "80",
-            "--no-pager",
-            "-o",
-            "cat",
-        ],
+        &["--user", "-u", unit, "-n", "80", "--no-pager", "-o", "cat"],
     )
     .unwrap_or_default()
     .to_ascii_lowercase();
@@ -144,7 +153,7 @@ pub(crate) fn broker_resource_headroom() -> serde_json::Value {
     };
     serde_json::json!({
         "available": true,
-        "unit": "wayexpand-action-broker.service",
+        "unit": unit,
         "active": fields.get("ActiveState").copied() == Some("active"),
         "result": fields.get("Result"),
         "memory_bytes": {"current": memory_current, "limit": memory_max, "remaining": headroom(memory_current, memory_max)},
@@ -159,6 +168,21 @@ pub(crate) fn broker_resource_headroom() -> serde_json::Value {
             Some("resources" | "oom-kill")
         ),
     })
+}
+
+fn max_process_open_files(counts: impl Iterator<Item = u64>) -> Option<u64> {
+    counts.max()
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::max_process_open_files;
+
+    #[test]
+    fn open_file_headroom_uses_the_busiest_process_not_cgroup_sum() {
+        assert_eq!(max_process_open_files([28, 4, 3].into_iter()), Some(28));
+        assert_eq!(max_process_open_files([].into_iter()), None);
+    }
 }
 
 /// What systemd reports for one unit.

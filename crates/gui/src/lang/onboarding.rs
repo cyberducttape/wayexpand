@@ -3,6 +3,80 @@
 use super::{Language, Strings};
 
 impl Strings {
+    pub(crate) fn background_runtime_unavailable(
+        &self,
+        clipboard_allowed: bool,
+        picker_available: bool,
+    ) -> &'static str {
+        match (self.lang, clipboard_allowed, picker_available) {
+            (Language::English, true, true) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Quick Picker is ready for copy and paste; use Retry desktop checks below to restore setup.",
+            (Language::German, true, true) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Der Schnellwähler ist zum Kopieren und Einfügen bereit. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“, um die Einrichtung fortzusetzen.",
+            (Language::Indonesian, true, true) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Quick Picker siap untuk menyalin dan menempel; pilih Coba lagi pemeriksaan desktop di bawah untuk memulihkan penyiapan.",
+            (Language::English, true, false) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Copying is allowed; add an eligible snippet or retry desktop checks below.",
+            (Language::German, true, false) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Das Kopieren ist erlaubt; fügen Sie ein geeignetes Snippet hinzu oder wiederholen Sie unten die Desktop-Prüfungen.",
+            (Language::Indonesian, true, false) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Penyalinan diizinkan; tambahkan cuplikan yang memenuhi syarat atau coba lagi pemeriksaan desktop di bawah.",
+            (Language::English, false, _) => "The current policy blocks copying and pasting, so Quick Picker is unavailable. Retry desktop checks below or ask your administrator.",
+            (Language::German, false, _) => "Die aktuelle Richtlinie verhindert das Kopieren und Einfügen, daher ist der Schnellwähler nicht verfügbar. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“ oder wenden Sie sich an die Administration.",
+            (Language::Indonesian, false, _) => "Kebijakan saat ini melarang penyalinan dan penempelan, sehingga Quick Picker tidak tersedia. Pilih Coba lagi pemeriksaan desktop di bawah atau hubungi administrator.",
+        }
+    }
+
+    pub(crate) fn first_run_retry_background(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Retry desktop checks",
+            Language::German => "Desktop-Prüfungen erneut versuchen",
+            Language::Indonesian => "Coba lagi pemeriksaan desktop",
+        }
+    }
+
+    pub(crate) fn onboarding_no_automatic_route_help(
+        &self,
+        quick_picker_available: bool,
+        clipboard_allowed: bool,
+    ) -> &'static str {
+        match (self.lang, quick_picker_available, clipboard_allowed) {
+            (Language::English, true, _) => "No safe automatic typing route is available to turn on from this guide. Your snippet library and the rest of WayExpand remain available; use Quick Picker above for copy and paste, or review desktop compatibility details below.",
+            (Language::German, true, _) => "Über diese Anleitung lässt sich kein sicherer automatischer Eingabeweg einschalten. Ihre Snippet-Bibliothek und die übrigen WayExpand-Funktionen bleiben verfügbar. Verwenden Sie oben den Schnellwähler zum Kopieren und Einfügen oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
+            (Language::Indonesian, true, _) => "Tidak ada jalur pengetikan otomatis yang aman untuk diaktifkan dari panduan ini. Pustaka cuplikan dan fitur WayExpand lainnya tetap tersedia; gunakan Quick Picker di atas untuk menyalin dan menempel, atau periksa detail kompatibilitas desktop di bawah.",
+            (Language::English, false, true) => "No safe automatic typing route is available to turn on from this guide yet. Add or import a snippet, or review the desktop compatibility details below.",
+            (Language::German, false, true) => "Über diese Anleitung lässt sich noch kein sicherer automatischer Eingabeweg einschalten. Fügen Sie ein Snippet hinzu oder importieren Sie eines, oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
+            (Language::Indonesian, false, true) => "Belum ada jalur pengetikan otomatis yang aman untuk diaktifkan dari panduan ini. Tambahkan atau impor cuplikan, atau periksa detail kompatibilitas desktop di bawah.",
+            (Language::English, false, false) => "No safe automatic typing route is available to turn on from this guide, and copy and paste is unavailable under the current policy. Set up an approved route or ask your administrator; your snippet library remains available.",
+            (Language::German, false, false) => "Über diese Anleitung lässt sich kein sicherer automatischer Eingabeweg einschalten, und Kopieren und Einfügen ist nach den aktuellen Richtlinien nicht verfügbar. Richten Sie einen genehmigten Weg ein oder wenden Sie sich an die Administration; Ihre Snippet-Bibliothek bleibt verfügbar.",
+            (Language::Indonesian, false, false) => "Tidak ada jalur pengetikan otomatis yang aman untuk diaktifkan dari panduan ini, dan menyalin serta menempel tidak tersedia menurut kebijakan saat ini. Siapkan jalur yang disetujui atau hubungi administrator; pustaka cuplikan Anda tetap tersedia.",
+        }
+    }
+
+    pub(crate) fn status_picker_focus_unconfirmed(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Quick Picker may be open in another window, but WayExpand could not confirm it came to the front. Switch to it before finishing copy-only setup.",
+            Language::German => "Der Schnellwähler ist möglicherweise in einem anderen Fenster geöffnet, aber WayExpand konnte nicht bestätigen, dass er in den Vordergrund kam. Wechseln Sie zu ihm, bevor Sie die Nur-Kopieren-Einrichtung abschließen.",
+            Language::Indonesian => "Quick Picker mungkin terbuka di jendela lain, tetapi WayExpand tidak dapat memastikan jendela tersebut tampil di depan. Beralihlah ke sana sebelum menyelesaikan penyiapan salin-saja.",
+        }
+    }
+
+    pub(crate) fn setup_outcome_not_saved(&self) -> &'static str {
+        match self.lang {
+            Language::English => "The setup outcome could not be saved and may be asked again after restart.",
+            Language::German => "Das Einrichtungsergebnis konnte nicht gespeichert werden und wird nach einem Neustart möglicherweise erneut abgefragt.",
+            Language::Indonesian => "Hasil penyiapan tidak dapat disimpan dan mungkin akan ditanyakan lagi setelah dimulai ulang.",
+        }
+    }
+
+    pub(crate) fn onboarding_snippet_capacity_reached(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "Your library has reached the 10,000 snippet limit. Remove one snippet to create the test example."
+            }
+            Language::German => {
+                "Ihre Bibliothek hat das Limit von 10.000 Snippets erreicht. Entfernen Sie ein Snippet, um das Testbeispiel zu erstellen."
+            }
+            Language::Indonesian => {
+                "Pustaka Anda telah mencapai batas 10.000 cuplikan. Hapus satu cuplikan untuk membuat contoh uji."
+            }
+        }
+    }
+
     /// Describe the actual persisted consent mode. In particular, do not
     /// label `untracked-focus` as `tracked-focus`: users need to know which
     /// non-atomic replacement policy is already active before continuing.
@@ -145,3 +219,77 @@ impl Strings {
 // The three-step first-run guide: connect, create, test.
 
 // The optional Quick Picker shortcut step.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_recovery_messages_follow_clipboard_policy_in_every_language() {
+        for language in [Language::English, Language::German, Language::Indonesian] {
+            let strings = Strings::new(language);
+            let blocked = strings.background_runtime_unavailable(false, false);
+            let (policy_warning, copy_guidance) = match language {
+                Language::English => ("blocks copying", "Quick Picker is ready for copy and paste"),
+                Language::German => ("verhindert das Kopieren", "Kopieren und Einfügen bereit"),
+                Language::Indonesian => ("melarang penyalinan", "menyalin dan menempel"),
+            };
+            assert!(blocked.contains(policy_warning), "{language:?}: {blocked}");
+            assert!(
+                !blocked.contains(copy_guidance),
+                "policy-blocked recovery must not offer copy guidance ({language:?}): {blocked}"
+            );
+
+            let available = strings.background_runtime_unavailable(true, true);
+            let allowed_copy_guidance = match language {
+                Language::English => "Quick Picker is ready for copy and paste",
+                Language::German => "Kopieren und Einfügen bereit",
+                Language::Indonesian => "Quick Picker siap untuk menyalin dan menempel",
+            };
+            assert!(
+                available.contains(allowed_copy_guidance),
+                "{language:?}: {available}"
+            );
+
+            let no_eligible_snippet = strings.background_runtime_unavailable(true, false);
+            let add_snippet_guidance = match language {
+                Language::English => "add an eligible snippet",
+                Language::German => "geeignetes Snippet",
+                Language::Indonesian => "cuplikan yang memenuhi syarat",
+            };
+            assert!(
+                no_eligible_snippet.contains(add_snippet_guidance),
+                "{language:?}: {no_eligible_snippet}"
+            );
+        }
+    }
+
+    #[test]
+    fn resumable_setup_guidance_avoids_backend_names() {
+        for language in [Language::English, Language::German, Language::Indonesian] {
+            let strings = Strings::new(language);
+            let text = format!(
+                "{} {}",
+                strings.gnome_resume_body(),
+                strings.gnome_select_help()
+            );
+            for backend_term in [
+                "IBus",
+                "GNOME",
+                "input-source",
+                "Eingabequellen",
+                "sumber input",
+            ] {
+                assert!(
+                    !text.contains(backend_term),
+                    "resumable setup copy leaked {backend_term} in {language:?}: {text}"
+                );
+            }
+            for internal_name in ["extension", "Erweiterung", "Ekstensi"] {
+                assert!(
+                    !text.contains(internal_name),
+                    "resumable setup copy leaked {internal_name} in {language:?}: {text}"
+                );
+            }
+        }
+    }
+}

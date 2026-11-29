@@ -10,6 +10,7 @@ mod lang;
 mod library;
 mod persistence;
 mod picker;
+mod picker_search;
 mod playground;
 mod preview;
 mod recovery;
@@ -27,7 +28,7 @@ use dialogs::{AppDetection, PendingAction};
 use editor::{broker_action_ids, broker_action_parameters, Draft};
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
 use lang::{Language, Strings};
-use settings::{load_gui_prefs, save_gui_prefs};
+use settings::{load_gui_prefs, load_onboarding_state, onboarding_completion_for_config};
 use status::Status;
 use std::{
     env,
@@ -47,7 +48,7 @@ use wayexpand_backend_selection::{
 };
 use wayexpand_core::{
     default_config_path, BackendState, BackendStatus, Config, ExpansionConfig, FontScale,
-    MatchMode, OrganizationPolicy, Settings,
+    FormValues, MatchMode, OrganizationPolicy, Settings,
 };
 
 /// Use the same compositor and session-type evidence as `wayexpand setup`
@@ -442,6 +443,11 @@ struct GuiApp {
     library_revision: u64,
     /// The Quick Picker's global shortcut, from the last diagnostics run.
     picker_shortcut: Option<runtime::PickerShortcut>,
+    picker_start_receiver:
+        Option<mpsc::Receiver<Result<Option<picker::ExistingPickerFocus>, String>>>,
+    picker_start_waiting_for_save: bool,
+    picker_start_finishes_onboarding: bool,
+    runtime_unavailable: bool,
     /// What first-run setup established, from `gui-setup.toml`.
     setup_record: Option<setup_record::SetupRecord>,
     /// Whether `setup_record` reached disk; a confirmation that could not
@@ -488,6 +494,7 @@ struct GuiApp {
     backend_test_help_open: bool,
     service_restart_confirm_open: bool,
     service_restart_unit: Option<String>,
+    service_restart_reset_portal_token: bool,
     reset_dialog_open: bool,
     reset_confirm_open: bool,
     reset_scope: String,
@@ -581,8 +588,12 @@ struct GuiApp {
     settings_error: Option<String>,
     dark_mode: bool,
     onboarding_visible: bool,
+    onboarding_completed_for: Vec<String>,
     onboarding_completed: bool,
-    onboarding_test_snippet_created_for: Option<String>,
+    onboarding_test_snippet_created_for: Vec<String>,
+    onboarding_test_required_for: Vec<String>,
+    legacy_onboarding_completed: bool,
+    legacy_onboarding_test_snippet_created_for: Option<String>,
     /// The post-setup desktop test must be completed before onboarding can
     /// persist a successful first-run state.
     desktop_test_dialog_required: bool,
@@ -656,7 +667,7 @@ struct GuiApp {
     /// Matcher preview state: the saved library expanding as the user types.
     playground: playground::Playground,
     /// Form values used only by the editor's local template playground.
-    form_preview_values: std::collections::HashMap<String, String>,
+    form_preview_values: FormValues,
     try_live_open: bool,
     /// The user's basic/advanced editor choice this session; `None` follows
     /// the snippet (advanced options open when it uses them).
@@ -898,12 +909,17 @@ impl GuiApp {
         let settings_terminal_paste = config.settings.terminal_paste;
         let settings_refusal_notifications = config.settings.refusal_notifications;
         let prefs = load_gui_prefs();
-        let onboarding_completed = prefs.onboarding_completed;
-        let onboarding_test_snippet_created_for = prefs.onboarding_test_snippet_created_for;
+        let mut onboarding_state = load_onboarding_state();
+        let onboarding_completed =
+            onboarding_completion_for_config(&path, &prefs, &mut onboarding_state);
+        let desktop_test_dialog_required =
+            settings::onboarding_test_required_for_config(&path, &onboarding_state);
+        let onboarding_completed = onboarding_completed && !desktop_test_dialog_required;
         // Show the guide until setup is completed or explicitly skipped. It
         // used to depend on the library being empty, so a migrated library
         // (Espanso import, another machine) never saw it.
-        let onboarding_visible = gnome_setup_resume_pending || !onboarding_completed;
+        let onboarding_visible =
+            gnome_setup_resume_pending || desktop_test_dialog_required || !onboarding_completed;
         let settings_font_scale = prefs.font_scale;
         let strings = Strings::new(prefs.language);
         Ok(Self {
@@ -921,6 +937,10 @@ impl GuiApp {
             search_index,
             library_revision: 0,
             picker_shortcut: None,
+            picker_start_receiver: None,
+            picker_start_waiting_for_save: false,
+            picker_start_finishes_onboarding: false,
+            runtime_unavailable: false,
             setup_record: setup_record::load(),
             setup_record_saved: true,
             ibus_instance: None,
@@ -954,6 +974,7 @@ impl GuiApp {
             backend_test_help_open: false,
             service_restart_confirm_open: false,
             service_restart_unit: None,
+            service_restart_reset_portal_token: false,
             reset_dialog_open: false,
             reset_confirm_open: false,
             reset_scope: "integration".into(),
@@ -1048,9 +1069,13 @@ impl GuiApp {
             settings_error: None,
             dark_mode: prefs.dark_mode.unwrap_or(true),
             onboarding_visible,
+            onboarding_completed_for: onboarding_state.completed_for,
             onboarding_completed,
-            onboarding_test_snippet_created_for,
-            desktop_test_dialog_required: false,
+            onboarding_test_snippet_created_for: onboarding_state.tutorial_created_for,
+            onboarding_test_required_for: onboarding_state.test_required_for,
+            legacy_onboarding_completed: prefs.onboarding_completed,
+            legacy_onboarding_test_snippet_created_for: prefs.onboarding_test_snippet_created_for,
+            desktop_test_dialog_required,
             gnome_setup_resume_pending,
             onboarding_show_troubleshooting: false,
             language: prefs.language,
@@ -1076,7 +1101,7 @@ impl GuiApp {
             close_after_confirm: false,
             window_title: String::new(),
             playground: playground::Playground::default(),
-            form_preview_values: std::collections::HashMap::new(),
+            form_preview_values: FormValues::default(),
             // Collapsed by default so the snippet form gets the window's
             // height; its header stays visible as a one-line bar.
             // The in-process matcher check is useful even when a desktop
@@ -1144,6 +1169,7 @@ impl eframe::App for GuiApp {
         self.poll_runtime(ctx);
         self.poll_command_preview(ctx);
         self.poll_setup(ctx);
+        self.poll_picker_start(ctx);
         self.poll_sync(ctx);
         self.reap_app_detection_without_editor(ctx);
         if self.theme_refresh_pending {
@@ -1356,8 +1382,18 @@ fn main() -> Result<()> {
         Ok(app) => app,
         Err(error) => return run_recovery(path, error.to_string()),
     };
-    app.start_runtime()?;
+    if let Err(error) = app.start_runtime() {
+        eprintln!("WayExpand background runtime could not start: {error:#}");
+        app.runtime_unavailable = true;
+        app.daemon_reachable = None;
+    }
     app.ensure_onboarding_test_snippet();
+    if app.runtime_unavailable {
+        app.status = Status::error(app.strings.background_runtime_unavailable(
+            app.clipboard_fallback_allowed(),
+            app.copy_only_picker_available(),
+        ));
+    }
     let saved_dark_mode = load_gui_prefs().dark_mode;
     let colorpack = app.colorpack;
     let icon = app_icon();

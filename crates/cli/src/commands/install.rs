@@ -813,14 +813,7 @@ fn checks_for_config(config_path: &Path) -> Vec<Check> {
             },
         });
     }
-    let valid =
-        config_path.is_file() && wayexpand_core::Config::load_read_only(config_path).is_ok();
-    out.push(Check {
-        component: "active_configuration",
-        status: if valid { "pass" } else { "fail" },
-        path: config_path.display().to_string(),
-        detail: "user's active configuration exists and parses",
-    });
+    out.push(active_configuration_check(config_path));
     let contract: toml::Value =
         toml::from_str(include_str!("../../../../installer-components.toml"))
             .expect("checked-in installer component contract must be valid TOML");
@@ -840,6 +833,33 @@ fn checks_for_config(config_path: &Path) -> Vec<Check> {
         }
     }
     out
+}
+
+fn active_configuration_check(config_path: &Path) -> Check {
+    match fs::symlink_metadata(config_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Check {
+            component: "active_configuration",
+            status: "not_configured",
+            path: config_path.display().to_string(),
+            detail: "active configuration is not created yet; setup can create one from the bundled starter template",
+        },
+        _ if config_path.is_file()
+            && wayexpand_core::Config::load_read_only(config_path).is_ok() =>
+        {
+            Check {
+                component: "active_configuration",
+                status: "pass",
+                path: config_path.display().to_string(),
+                detail: "user's active configuration exists and parses",
+            }
+        }
+        _ => Check {
+            component: "active_configuration",
+            status: "fail",
+            path: config_path.display().to_string(),
+            detail: "user's active configuration exists but cannot be read or parsed",
+        },
+    }
 }
 fn print_report_for_config(title: &str, json: bool, config_path: &Path) -> Result<bool> {
     let rows = checks_for_config(config_path);
@@ -1177,8 +1197,12 @@ pub(crate) fn setup_check(json: bool) -> Result<()> {
     let rows = checks();
     let caps = wayexpand_backend_selection::probe_capabilities();
     let policy = crate::doctor::policy::load_policy()?;
-    let ibus_available =
-        wayexpand_backend_ibus::engine_available() || wayexpand_backend_ibus::engine_installed();
+    // Setup can provision a missing registry entry. Prefer filesystem and
+    // executable evidence here so the preflight does not start an IBus client
+    // merely to decide whether IBus is a possible setup route.
+    let ibus_available = crate::setup_ibus::setup_route_available()
+        || wayexpand_backend_ibus::engine_installed()
+        || wayexpand_backend_ibus::engine_available();
     let recommendation =
         crate::setup::recommended_setup_backend_with_ibus(&caps, ibus_available, &policy);
     let route_plan = wayexpand_backend_selection::plan_routes(&caps, ibus_available, |route| {
@@ -1478,9 +1502,9 @@ pub(crate) fn setup_check(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Width of the status column in `setup --check` rows: "UNAVAILABLE" and a
-/// space.
-const CHECK_STATUS_COLUMN: usize = 13;
+/// Width of the status column in `setup --check` rows, including
+/// "NOT CONFIGURED" and a separating space.
+const CHECK_STATUS_COLUMN: usize = 16;
 
 /// One `setup --check` row: status, check name and detail on one line when
 /// it fits in 80 columns, otherwise the detail wrapped under the name.
@@ -1781,22 +1805,27 @@ mod tests {
     #[test]
     fn setup_check_rows_fit_80_columns_and_align_their_details() {
         let short = super::check_row("pass", "cli", "/usr/bin/wayexpand");
-        assert_eq!(short, "  PASS         cli — /usr/bin/wayexpand\n");
+        assert_eq!(short, "  PASS            cli — /usr/bin/wayexpand\n");
         let long = super::check_row(
             "not_tested",
             "target_insertion",
             "setup preflight never claims successful insertion; run the interactive desktop integration test",
         );
         let lines: Vec<&str> = long.lines().collect();
-        assert_eq!(lines[0], "  NOT TESTED   target_insertion");
+        assert_eq!(lines[0], "  NOT TESTED      target_insertion");
         for line in &lines[1..] {
-            assert!(line.starts_with(&" ".repeat(17)), "{line:?}");
+            assert!(line.starts_with(&" ".repeat(20)), "{line:?}");
             assert!(line.chars().count() <= crate::help::WIDTH, "{line:?}");
         }
         let unavailable = super::check_row("unavailable", "daemon_runtime", "x");
         assert!(
-            unavailable.starts_with("  UNAVAILABLE  daemon_runtime"),
+            unavailable.starts_with("  UNAVAILABLE     daemon_runtime"),
             "{unavailable:?}"
+        );
+        let not_configured = super::check_row("not_configured", "active_configuration", "x");
+        assert!(
+            not_configured.starts_with("  NOT CONFIGURED  active_configuration"),
+            "{not_configured:?}"
         );
         let row = super::labelled_row("Recommended:", &"word ".repeat(30));
         for line in row.lines().skip(1) {
@@ -2309,7 +2338,14 @@ mod tests {
 
     #[test]
     fn installation_audit_separates_bundled_template_from_active_configuration() {
-        let rows = checks();
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let config = std::env::temp_dir().join(format!(
+            "wayexpand-install-template-check-{}-{}.toml",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let rows = checks_for_config(&config);
         let template = rows
             .iter()
             .find(|check| check.component == "default_config_template")
@@ -2321,6 +2357,31 @@ mod tests {
         assert!(template.detail.contains("template"));
         assert!(active.detail.contains("active configuration"));
         assert_ne!(template.component, active.component);
+    }
+
+    #[test]
+    fn missing_user_configuration_does_not_block_first_setup_but_invalid_config_does() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-install-config-readiness-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let config = directory.join("expansions.toml");
+
+        let missing = active_configuration_check(&config);
+        assert_eq!(missing.status, "not_configured");
+        assert!(missing.detail.contains("bundled starter template"));
+        assert!(!config.exists(), "preflight must not create user config");
+
+        std::fs::write(&config, "not = [valid").unwrap();
+        let invalid = active_configuration_check(&config);
+        assert_eq!(invalid.status, "fail");
+        assert!(invalid.detail.contains("cannot be read or parsed"));
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

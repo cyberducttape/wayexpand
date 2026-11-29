@@ -592,6 +592,9 @@ impl Strings {
             (Action::RunSetup, En) => "Fix with guided setup",
             (Action::RunSetup, De) => "Mit geführter Einrichtung beheben",
             (Action::RunSetup, Id) => "Perbaiki dengan penyiapan terpandu",
+            (Action::ReconnectPortal, En) => "Reconnect desktop permission",
+            (Action::ReconnectPortal, De) => "Desktop-Berechtigung erneut verbinden",
+            (Action::ReconnectPortal, Id) => "Sambungkan kembali izin desktop",
             (Action::CheckUpgrade, En) => "Check versions and restart safely",
             (Action::CheckUpgrade, De) => "Versionen prüfen und sicher neu starten",
             (Action::CheckUpgrade, Id) => "Periksa versi dan mulai ulang dengan aman",
@@ -619,6 +622,318 @@ impl Strings {
             (Action::ReviewSnippet, En) => "Back to snippets",
             (Action::ReviewSnippet, De) => "Zurück zu den Snippets",
             (Action::ReviewSnippet, Id) => "Kembali ke cuplikan",
+        }
+    }
+
+    /// Short descriptions for the first-run guide and the main status banner.
+    /// Keep backend and protocol names in Diagnostics, where users can get
+    /// the exact repair details without making the primary screen harder to
+    /// understand.
+    pub(crate) fn user_problem_text(&self, problem: Problem) -> &'static str {
+        use Language::{English as En, German as De, Indonesian as Id};
+        match (problem, self.lang) {
+            (Problem::InputSourceNotSetUp, En) => {
+                "Add WayExpand to your desktop's typing options."
+            }
+            (Problem::InputSourceNotSetUp, De) => {
+                "Fügen Sie WayExpand zu den Eingabeoptionen Ihres Desktops hinzu."
+            }
+            (Problem::InputSourceNotSetUp, Id) => {
+                "Tambahkan WayExpand ke opsi pengetikan desktop Anda."
+            }
+            (Problem::GnomeSourceStatusUnavailable, En) => {
+                "WayExpand cannot check which typing option your desktop is using yet."
+            }
+            (Problem::GnomeSourceStatusUnavailable, De) => {
+                "WayExpand kann noch nicht prüfen, welche Eingabeoption Ihr Desktop verwendet."
+            }
+            (Problem::GnomeSourceStatusUnavailable, Id) => {
+                "WayExpand belum dapat memeriksa opsi pengetikan yang digunakan desktop Anda."
+            }
+            (Problem::IbusManifestScopeInvalid, En) => {
+                "The desktop typing component needs a protected installation before it can be used."
+            }
+            (Problem::IbusManifestScopeInvalid, De) => {
+                "Die Desktop-Texteingabe benötigt eine geschützte Installation, bevor sie verwendet werden kann."
+            }
+            (Problem::IbusManifestScopeInvalid, Id) => {
+                "Komponen pengetikan desktop perlu dipasang dengan perlindungan sebelum digunakan."
+            }
+            (Problem::IbusDesktopRouteUnavailable, En) => {
+                "This desktop is not sending keyboard input to WayExpand yet."
+            }
+            (Problem::IbusDesktopRouteUnavailable, De) => {
+                "Dieser Desktop leitet Tastatureingaben noch nicht an WayExpand weiter."
+            }
+            (Problem::IbusDesktopRouteUnavailable, Id) => {
+                "Desktop ini belum mengirim ketikan ke WayExpand."
+            }
+            (Problem::IbusDesktopRouteRecentlyCrashed, En) => {
+                "The desktop typing component stopped recently. Test it before relying on expansion."
+            }
+            (Problem::IbusDesktopRouteRecentlyCrashed, De) => {
+                "Die Desktop-Texteingabe wurde kürzlich unterbrochen. Testen Sie sie, bevor Sie sich auf Erweiterungen verlassen."
+            }
+            (Problem::IbusDesktopRouteRecentlyCrashed, Id) => {
+                "Komponen pengetikan desktop sempat berhenti. Uji lagi sebelum mengandalkan ekspansi."
+            }
+            (Problem::IbusEngineNotRegistered, En) => {
+                "Your desktop cannot find WayExpand's typing component yet."
+            }
+            (Problem::IbusEngineNotRegistered, De) => {
+                "Ihr Desktop findet WayExpands Texteingabe noch nicht."
+            }
+            (Problem::IbusEngineNotRegistered, Id) => {
+                "Desktop Anda belum menemukan komponen pengetikan WayExpand."
+            }
+            (Problem::InputSourceNotSelected, En) => {
+                "Choose WayExpand in your desktop's typing options to use automatic expansion."
+            }
+            (Problem::InputSourceNotSelected, De) => {
+                "Wählen Sie WayExpand in den Eingabeoptionen Ihres Desktops, um automatische Erweiterungen zu verwenden."
+            }
+            (Problem::InputSourceNotSelected, Id) => {
+                "Pilih WayExpand di opsi pengetikan desktop untuk menggunakan ekspansi otomatis."
+            }
+            (Problem::InputStatusPending, En) => {
+                "WayExpand is checking whether desktop typing is ready."
+            }
+            (Problem::InputStatusPending, De) => {
+                "WayExpand prüft, ob die Desktop-Texteingabe bereit ist."
+            }
+            (Problem::InputStatusPending, Id) => {
+                "WayExpand sedang memeriksa apakah pengetikan desktop siap."
+            }
+            (Problem::IbusEngineUnavailable, En) => {
+                "WayExpand's desktop typing component is not running."
+            }
+            (Problem::IbusEngineUnavailable, De) => {
+                "Die Desktop-Texteingabe von WayExpand läuft nicht."
+            }
+            (Problem::IbusEngineUnavailable, Id) => {
+                "Komponen pengetikan desktop WayExpand tidak berjalan."
+            }
+            (Problem::IbusInputNotObserved, En) => {
+                "WayExpand has not received typing from the current text field yet."
+            }
+            (Problem::IbusInputNotObserved, De) => {
+                "WayExpand hat noch keine Eingabe aus dem aktuellen Textfeld erhalten."
+            }
+            (Problem::IbusInputNotObserved, Id) => {
+                "WayExpand belum menerima ketikan dari kolom teks ini."
+            }
+            (Problem::InputStatusStale, En) => {
+                "The desktop typing check is out of date. Run it again."
+            }
+            (Problem::InputStatusStale, De) => {
+                "Die Prüfung der Desktop-Texteingabe ist veraltet. Führen Sie sie erneut aus."
+            }
+            (Problem::InputStatusStale, Id) => {
+                "Pemeriksaan pengetikan desktop sudah usang. Jalankan lagi."
+            }
+            (Problem::IbusFieldTypeUnknown, En) => {
+                "WayExpand cannot confirm this is a regular text field, so it left typing capture off."
+            }
+            (Problem::IbusFieldTypeUnknown, De) => {
+                "WayExpand kann dieses Feld nicht als normales Textfeld bestätigen und hat die Eingabeerfassung ausgeschaltet."
+            }
+            (Problem::IbusFieldTypeUnknown, Id) => {
+                "WayExpand tidak dapat memastikan kolom ini adalah kolom teks biasa, jadi penangkapan ketikan tetap mati."
+            }
+            (Problem::TerminalFocusUnknown, En) => {
+                "WayExpand cannot confirm which app is active, so automatic expansion is paused. Use Quick Picker to copy and paste."
+            }
+            (Problem::TerminalFocusUnknown, De) => {
+                "WayExpand kann die aktive App nicht bestätigen. Automatische Erweiterungen sind pausiert; verwenden Sie den Schnellwähler zum Kopieren und Einfügen."
+            }
+            (Problem::TerminalFocusUnknown, Id) => {
+                "WayExpand tidak dapat memastikan aplikasi yang aktif, jadi ekspansi otomatis dijeda. Gunakan Quick Picker untuk menyalin dan menempel."
+            }
+            (Problem::TerminalCompositorIdentity, En) => {
+                "WayExpand cannot confirm which app is active, so automatic expansion is paused in this window."
+            }
+            (Problem::TerminalCompositorIdentity, De) => {
+                "WayExpand kann die aktive App nicht bestätigen. Automatische Erweiterungen sind in diesem Fenster pausiert."
+            }
+            (Problem::TerminalCompositorIdentity, Id) => {
+                "WayExpand tidak dapat memastikan aplikasi yang aktif, jadi ekspansi otomatis dijeda di jendela ini."
+            }
+            (Problem::RouteStatusUnknown, En) => {
+                "WayExpand is running, but cannot identify the desktop typing option in use."
+            }
+            (Problem::RouteStatusUnknown, De) => {
+                "WayExpand läuft, kann aber die verwendete Desktop-Texteingabe nicht erkennen."
+            }
+            (Problem::RouteStatusUnknown, Id) => {
+                "WayExpand berjalan, tetapi tidak dapat mengenali opsi pengetikan desktop yang digunakan."
+            }
+            _ => self.problem_text(problem),
+        }
+    }
+
+    /// Concise directions for the primary status banner. Detailed protocol
+    /// and command-line steps remain in Diagnostics.
+    pub(crate) fn user_next_step_instruction(
+        &self,
+        problem: Problem,
+        gnome_ibus: bool,
+    ) -> &'static str {
+        use Language::{English as En, German as De, Indonesian as Id};
+        match (problem, self.lang) {
+            (Problem::InputSourceNotSetUp, En) => {
+                "Use guided setup to add WayExpand to your desktop's typing options."
+            }
+            (Problem::InputSourceNotSetUp, De) => {
+                "Fügen Sie WayExpand mit der geführten Einrichtung zu den Eingabeoptionen Ihres Desktops hinzu."
+            }
+            (Problem::InputSourceNotSetUp, Id) => {
+                "Gunakan penyiapan terpandu untuk menambahkan WayExpand ke opsi pengetikan desktop."
+            }
+            (Problem::InputStatusPending, En) => {
+                "Refresh desktop checks. Open Diagnostics for details if the status stays unknown."
+            }
+            (Problem::InputStatusPending, De) => {
+                "Aktualisieren Sie die Desktop-Prüfungen. Bleibt der Status unbekannt, öffnen Sie die Diagnose."
+            }
+            (Problem::InputStatusPending, Id) => {
+                "Perbarui pemeriksaan desktop. Buka Diagnostik jika status tetap tidak diketahui."
+            }
+            (Problem::InputStatusStale, En) => {
+                "Refresh desktop checks before using automatic expansion."
+            }
+            (Problem::InputStatusStale, De) => {
+                "Aktualisieren Sie die Desktop-Prüfungen, bevor Sie automatische Erweiterungen verwenden."
+            }
+            (Problem::InputStatusStale, Id) => {
+                "Perbarui pemeriksaan desktop sebelum menggunakan ekspansi otomatis."
+            }
+            (Problem::ReplacementConsentUnknown, En) => {
+                "Review the setup checks and refresh them before allowing automatic replacement."
+            }
+            (Problem::ReplacementConsentUnknown, De) => {
+                "Prüfen und aktualisieren Sie die Einrichtung, bevor Sie automatische Ersetzungen erlauben."
+            }
+            (Problem::ReplacementConsentUnknown, Id) => {
+                "Tinjau dan perbarui pemeriksaan penyiapan sebelum mengizinkan penggantian otomatis."
+            }
+            (Problem::IbusInputNotObserved, En) => {
+                "Run the test below in a regular text field to check whether typing reaches WayExpand."
+            }
+            (Problem::IbusInputNotObserved, De) => {
+                "Führen Sie den Test unten in einem normalen Textfeld aus, um zu prüfen, ob Eingaben WayExpand erreichen."
+            }
+            (Problem::IbusInputNotObserved, Id) => {
+                "Jalankan tes di bawah pada kolom teks biasa untuk memeriksa apakah ketikan mencapai WayExpand."
+            }
+            (Problem::IbusFieldTypeUnknown, En) => {
+                "Try the test in a regular text field. WayExpand left typing capture off because it could not confirm this field's type."
+            }
+            (Problem::IbusFieldTypeUnknown, De) => {
+                "Testen Sie in einem normalen Textfeld. WayExpand hat die Eingabeerfassung ausgeschaltet, weil der Feldtyp nicht bestätigt werden konnte."
+            }
+            (Problem::IbusFieldTypeUnknown, Id) => {
+                "Coba tes di kolom teks biasa. WayExpand membiarkan penangkapan ketikan mati karena jenis kolom ini tidak dapat dipastikan."
+            }
+            (Problem::TerminalFocusUnknown, En) => {
+                "Use Quick Picker to copy and paste for now. Open Diagnostics for help restoring automatic expansion."
+            }
+            (Problem::TerminalFocusUnknown, De) => {
+                "Verwenden Sie vorerst den Schnellwähler zum Kopieren und Einfügen. Die Diagnose hilft, automatische Erweiterungen wiederherzustellen."
+            }
+            (Problem::TerminalFocusUnknown, Id) => {
+                "Untuk sementara, gunakan Quick Picker untuk menyalin dan menempel. Buka Diagnostik untuk memulihkan ekspansi otomatis."
+            }
+            (Problem::ApplicationOutsideScope, En) => {
+                "Use Quick Picker to copy and paste here. Automatic expansion is limited to the apps you selected."
+            }
+            (Problem::ApplicationOutsideScope, De) => {
+                "Verwenden Sie hier den Schnellwähler zum Kopieren und Einfügen. Automatische Erweiterungen gelten nur für ausgewählte Apps."
+            }
+            (Problem::ApplicationOutsideScope, Id) => {
+                "Gunakan Quick Picker untuk menyalin dan menempel di sini. Ekspansi otomatis hanya berlaku pada aplikasi yang dipilih."
+            }
+            (Problem::InputSourceNotSelected, En) => {
+                "Choose WayExpand in your desktop's typing settings, then run the test again."
+            }
+            (Problem::InputSourceNotSelected, De) => {
+                "Wählen Sie WayExpand in den Eingabeeinstellungen Ihres Desktops und führen Sie den Test erneut aus."
+            }
+            (Problem::InputSourceNotSelected, Id) => {
+                "Pilih WayExpand di pengaturan pengetikan desktop, lalu jalankan tes lagi."
+            }
+            (Problem::GnomeSourceStatusUnavailable, En) => {
+                "Refresh desktop checks. Open Diagnostics for the detailed status error."
+            }
+            (Problem::GnomeSourceStatusUnavailable, De) => {
+                "Aktualisieren Sie die Desktop-Prüfungen. Die Diagnose zeigt den genauen Statusfehler."
+            }
+            (Problem::GnomeSourceStatusUnavailable, Id) => {
+                "Perbarui pemeriksaan desktop. Diagnostik menampilkan kesalahan status secara rinci."
+            }
+            (Problem::IbusManifestScopeInvalid, En) => {
+                "Use guided setup to repair the desktop component's installation."
+            }
+            (Problem::IbusManifestScopeInvalid, De) => {
+                "Reparieren Sie die Installation der Desktop-Komponente mit der geführten Einrichtung."
+            }
+            (Problem::IbusManifestScopeInvalid, Id) => {
+                "Gunakan penyiapan terpandu untuk memperbaiki pemasangan komponen desktop."
+            }
+            (Problem::IbusDesktopRouteUnavailable, En) => {
+                "Use guided setup to connect WayExpand to desktop typing, then test it."
+            }
+            (Problem::IbusDesktopRouteUnavailable, De) => {
+                "Verbinden Sie WayExpand mit der Desktop-Texteingabe und testen Sie es anschließend."
+            }
+            (Problem::IbusDesktopRouteUnavailable, Id) => {
+                "Hubungkan WayExpand ke pengetikan desktop dengan penyiapan terpandu, lalu uji."
+            }
+            (Problem::IbusDesktopRouteRecentlyCrashed, En) => {
+                "Run the test below. If typing still does not arrive, open Diagnostics for recovery steps."
+            }
+            (Problem::IbusDesktopRouteRecentlyCrashed, De) => {
+                "Führen Sie den Test unten aus. Wenn keine Eingabe ankommt, öffnen Sie die Diagnose für Wiederherstellungsschritte."
+            }
+            (Problem::IbusDesktopRouteRecentlyCrashed, Id) => {
+                "Jalankan tes di bawah. Jika ketikan tetap tidak diterima, buka Diagnostik untuk langkah pemulihan."
+            }
+            (Problem::IbusEngineNotRegistered, En) => {
+                "Use guided setup to finish installing the desktop typing component."
+            }
+            (Problem::IbusEngineNotRegistered, De) => {
+                "Schließen Sie die Installation der Desktop-Texteingabe mit der geführten Einrichtung ab."
+            }
+            (Problem::IbusEngineNotRegistered, Id) => {
+                "Selesaikan pemasangan komponen pengetikan desktop dengan penyiapan terpandu."
+            }
+            (Problem::IbusEngineUnavailable, En) => {
+                "Use guided setup to reconnect desktop typing, then run the test again."
+            }
+            (Problem::IbusEngineUnavailable, De) => {
+                "Verbinden Sie die Desktop-Texteingabe mit der geführten Einrichtung erneut und testen Sie sie."
+            }
+            (Problem::IbusEngineUnavailable, Id) => {
+                "Sambungkan kembali pengetikan desktop dengan penyiapan terpandu, lalu uji lagi."
+            }
+            (Problem::TerminalCompositorIdentity, En) => {
+                "Use Quick Picker to copy and paste in this terminal. Open Diagnostics for details."
+            }
+            (Problem::TerminalCompositorIdentity, De) => {
+                "Verwenden Sie in diesem Terminal den Schnellwähler zum Kopieren und Einfügen. Details finden Sie in der Diagnose."
+            }
+            (Problem::TerminalCompositorIdentity, Id) => {
+                "Gunakan Quick Picker untuk menyalin dan menempel di terminal ini. Buka Diagnostik untuk detailnya."
+            }
+            (Problem::RouteStatusUnknown, En) => {
+                "Refresh desktop checks. Open Diagnostics to see why the active typing option is unknown."
+            }
+            (Problem::RouteStatusUnknown, De) => {
+                "Aktualisieren Sie die Desktop-Prüfungen. Die Diagnose erklärt, warum die aktive Eingabeoption unbekannt ist."
+            }
+            (Problem::RouteStatusUnknown, Id) => {
+                "Perbarui pemeriksaan desktop. Buka Diagnostik untuk mengetahui opsi pengetikan aktif yang belum diketahui."
+            }
+            _ => self.next_step_instruction(problem, gnome_ibus),
         }
     }
 
@@ -1086,5 +1401,55 @@ impl Strings {
                 "Konfirmasi Anda tidak dapat disimpan, jadi hanya berlaku untuk sesi ini; WayExpand akan bertanya lagi setelah dimulai ulang."
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod user_problem_text_tests {
+    use super::{Language, Problem, Strings};
+
+    #[test]
+    fn primary_desktop_guidance_uses_capability_language() {
+        let technical_problems = [
+            Problem::InputSourceNotSetUp,
+            Problem::GnomeSourceStatusUnavailable,
+            Problem::IbusManifestScopeInvalid,
+            Problem::IbusDesktopRouteUnavailable,
+            Problem::IbusDesktopRouteRecentlyCrashed,
+            Problem::IbusEngineNotRegistered,
+            Problem::InputSourceNotSelected,
+            Problem::InputStatusPending,
+            Problem::IbusEngineUnavailable,
+            Problem::IbusInputNotObserved,
+            Problem::InputStatusStale,
+            Problem::IbusFieldTypeUnknown,
+            Problem::TerminalFocusUnknown,
+            Problem::TerminalCompositorIdentity,
+            Problem::RouteStatusUnknown,
+        ];
+        for language in [Language::English, Language::German, Language::Indonesian] {
+            let strings = Strings::new(language);
+            for problem in technical_problems {
+                let user_text = format!(
+                    "{} {}",
+                    strings.user_problem_text(problem),
+                    strings.user_next_step_instruction(problem, false)
+                );
+                for technical_term in ["IBus", "GNOME", "KWin", "compositor"] {
+                    assert!(
+                        !user_text.contains(technical_term),
+                        "primary guidance leaked {technical_term} for {problem:?} in {language:?}: {user_text}"
+                    );
+                }
+            }
+        }
+
+        let english = Strings::new(Language::English);
+        assert!(english
+            .problem_text(Problem::IbusEngineNotRegistered)
+            .contains("IBus"));
+        assert!(!english
+            .user_problem_text(Problem::IbusEngineNotRegistered)
+            .contains("IBus"));
     }
 }

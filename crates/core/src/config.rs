@@ -1046,14 +1046,17 @@ impl Config {
                         )?;
                     }
                 }
-                let config = Self {
-                    expansion: Vec::new(),
-                    hotkey: Vec::new(),
-                    settings: Settings::default(),
-                    organization: OrganizationPolicy::default(),
-                };
-                config.save_atomic(path)?;
-                Self::load_versioned(path)
+                let resolved = resolve_config_target(path)?;
+                validate_parent_directories(&resolved)?;
+                {
+                    // Another GUI process may have initialized the library
+                    // after our first read. Recheck while holding the same
+                    // lock as ordinary config writers so we never replace
+                    // that process's first edit with an empty default.
+                    let _lock = ConfigWriteLock::acquire(&resolved)?;
+                    Self::create_user_config_if_missing_locked(&resolved)?;
+                }
+                Self::load_versioned(&resolved)
             }
             Err(error) => Err(error),
         }
@@ -1061,6 +1064,26 @@ impl Config {
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         Self::load_versioned(path).map(|loaded| loaded.config)
+    }
+
+    /// Ensure a per-user config exists while the caller holds its write lock.
+    fn create_user_config_if_missing_locked(path: &Path) -> Result<(), ConfigError> {
+        match Self::load_versioned_once(path) {
+            Ok(_) => Ok(()),
+            Err(ConfigError::Read { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                let config = Self {
+                    expansion: Vec::new(),
+                    hotkey: Vec::new(),
+                    settings: Settings::default(),
+                    organization: OrganizationPolicy::default(),
+                };
+                let serialized = toml::to_string_pretty(&config)?;
+                Self::save_atomic_serialized(path, serialized.as_bytes())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Load and validate a configuration with the same secure read as

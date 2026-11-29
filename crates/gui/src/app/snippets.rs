@@ -2,6 +2,31 @@
 
 use crate::*;
 
+fn unique_trigger(config: &wayexpand_core::Config, candidate: &ExpansionConfig) -> String {
+    let used = config
+        .expansion
+        .iter()
+        .filter(|expansion| expansion.is_keyboard_matchable())
+        .flat_map(ExpansionConfig::effective_triggers)
+        .collect::<std::collections::HashSet<_>>();
+    let base = candidate.trigger.as_str();
+    let mut probe = candidate.clone();
+    let mut trigger = base.to_owned();
+    let mut suffix = 2;
+    loop {
+        probe.trigger.clone_from(&trigger);
+        if !probe
+            .effective_triggers()
+            .iter()
+            .any(|effective| used.contains(effective))
+        {
+            return trigger;
+        }
+        trigger = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+}
+
 impl GuiApp {
     pub(crate) fn save_selected(&mut self) {
         let Some(draft) = self.draft.as_ref().cloned() else {
@@ -60,20 +85,9 @@ impl GuiApp {
     }
 
     pub(crate) fn create_new_snippet(&mut self) {
-        let mut trigger = ":new".to_owned();
-        let mut suffix = 2;
-        while self
-            .config
-            .expansion
-            .iter()
-            .any(|item| item.answers_to(&trigger))
-        {
-            trigger = format!(":new-{suffix}");
-            suffix += 1;
-        }
-        let draft_expansion = ExpansionConfig {
+        let mut draft_expansion = ExpansionConfig {
             id: ExpansionConfig::new_id(),
-            trigger,
+            trigger: ":new".into(),
             replacement: String::new(),
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: String::new(),
@@ -87,6 +101,7 @@ impl GuiApp {
             aliases: Vec::new(),
             output_file: None,
         };
+        draft_expansion.trigger = unique_trigger(&self.config, &draft_expansion);
         self.new_draft_origin = self.selected_id.clone();
         self.new_draft = true;
         self.set_selected_index(None);
@@ -116,22 +131,19 @@ impl GuiApp {
         show_onboarding: bool,
         record_undo: bool,
     ) -> bool {
-        let base_trigger = ";hello";
-        let mut trigger = base_trigger.to_owned();
-        let mut suffix = 2;
-        while self
-            .config
-            .expansion
-            .iter()
-            .any(|expansion| expansion.answers_to(&trigger))
-        {
-            trigger = format!("{base_trigger}-{suffix}");
-            suffix += 1;
+        // Startup may already be saving the guide's example while the first
+        // frame is being drawn. Refuse a second copy so queued saves cannot
+        // combine two snippets with the same trigger and fail validation.
+        if show_onboarding && self.onboarding_test_snippet_exists_or_queued() {
+            return false;
         }
-        let mut candidate = self.config.clone();
-        candidate.expansion.push(ExpansionConfig {
+        if show_onboarding && self.onboarding_library_at_capacity() {
+            self.status = Status::warning(self.strings.onboarding_snippet_capacity_reached());
+            return false;
+        }
+        let mut example = ExpansionConfig {
             id: ExpansionConfig::new_id(),
-            trigger,
+            trigger: ";hello".into(),
             replacement: "WayExpand is working!".into(),
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: self.strings.onboarding_sample_description().into(),
@@ -144,7 +156,10 @@ impl GuiApp {
             propagate_case: false,
             aliases: Vec::new(),
             output_file: None,
-        });
+        };
+        example.trigger = unique_trigger(&self.config, &example);
+        let mut candidate = self.config.clone();
+        candidate.expansion.push(example);
         self.onboarding_visible = show_onboarding;
         self.queue_save_config(candidate, SaveIntent::Created { record_undo })
     }
@@ -156,21 +171,11 @@ impl GuiApp {
         };
         let mut duplicate = self.config.expansion[index].clone();
         let base = format!("{}-copy", duplicate.trigger);
-        let mut trigger = base.clone();
-        let mut suffix = 2;
-        while self
-            .config
-            .expansion
-            .iter()
-            .any(|item| item.answers_to(&trigger))
-        {
-            trigger = format!("{base}-{suffix}");
-            suffix += 1;
-        }
-        duplicate.trigger = trigger;
+        duplicate.trigger = base;
         // The original keeps its aliases; a copy answering to the same ones
         // would be rejected as a duplicate trigger, so it starts without any.
         duplicate.aliases.clear();
+        duplicate.trigger = unique_trigger(&self.config, &duplicate);
         duplicate.id = ExpansionConfig::new_id();
         if !duplicate.description.is_empty() {
             duplicate.description.push_str(" (copy)");

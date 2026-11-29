@@ -1,8 +1,76 @@
 //! Settings dialog and appearance/language/engine preference changes.
 
+use crate::settings::save_gui_prefs;
 use crate::*;
 
 impl GuiApp {
+    pub(crate) fn persist_gui_preferences(&mut self) -> Result<(), String> {
+        save_gui_prefs(
+            self.language,
+            self.colorpack,
+            self.settings_font_scale,
+            self.dark_mode,
+            self.legacy_onboarding_completed,
+            self.legacy_onboarding_test_snippet_created_for.clone(),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn persist_onboarding_state(
+        &mut self,
+        completion: Option<bool>,
+        tutorial_created: bool,
+        test_required: Option<bool>,
+    ) -> Result<(), String> {
+        let config_identity = crate::settings::config_identity(&self.path);
+        let mut completed_for = self.onboarding_completed_for.clone();
+        if let Some(completed) = completion {
+            if completed {
+                if !completed_for.contains(&config_identity) {
+                    completed_for.push(config_identity.clone());
+                }
+            } else {
+                completed_for.retain(|identity| identity != &config_identity);
+            }
+        }
+        let mut tutorial_created_for = self.onboarding_test_snippet_created_for.clone();
+        if tutorial_created
+            && !tutorial_created_for
+                .iter()
+                .any(|identity| crate::settings::matches_config_identity(identity, &self.path))
+        {
+            tutorial_created_for.push(config_identity.clone());
+        }
+        let mut test_required_for = self.onboarding_test_required_for.clone();
+        if let Some(required) = test_required {
+            if required {
+                if !test_required_for
+                    .iter()
+                    .any(|identity| crate::settings::matches_config_identity(identity, &self.path))
+                {
+                    test_required_for.push(config_identity);
+                }
+            } else {
+                test_required_for.retain(|identity| {
+                    !crate::settings::matches_config_identity(identity, &self.path)
+                });
+            }
+        }
+        crate::settings::save_onboarding_state(&crate::settings::OnboardingState {
+            completed_for: completed_for.clone(),
+            tutorial_created_for: tutorial_created_for.clone(),
+            test_required_for: test_required_for.clone(),
+            has_persisted_state: true,
+        })?;
+        self.onboarding_completed_for = completed_for;
+        self.onboarding_test_snippet_created_for = tutorial_created_for;
+        self.onboarding_test_required_for = test_required_for;
+        if let Some(completion) = completion {
+            self.onboarding_completed = completion;
+        }
+        Ok(())
+    }
+
     /// Opens the settings window with the editable fields reset to what is
     /// currently persisted, so a previously abandoned edit never reappears.
     pub(crate) fn open_settings(&mut self) {
@@ -28,14 +96,7 @@ impl GuiApp {
         } else {
             egui::ThemePreference::Light
         });
-        if let Err(error) = save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        ) {
+        if let Err(error) = self.persist_gui_preferences() {
             self.status = Status::warning(self.strings.status_appearance_save_failed(&error));
         }
     }
@@ -43,14 +104,7 @@ impl GuiApp {
     pub(crate) fn set_language(&mut self, language: Language) {
         self.language = language;
         self.strings.set_language(language);
-        if let Err(error) = save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        ) {
+        if let Err(error) = self.persist_gui_preferences() {
             self.status = Status::warning(self.strings.status_appearance_save_failed(&error));
         }
     }
@@ -58,14 +112,7 @@ impl GuiApp {
     pub(crate) fn set_colorpack(&mut self, ctx: &egui::Context, pack: ColorPack) {
         self.colorpack = pack;
         theme::install_pack(ctx, pack, self.settings_font_scale);
-        if let Err(error) = save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        ) {
+        if let Err(error) = self.persist_gui_preferences() {
             self.status = Status::warning(self.strings.status_appearance_save_failed(&error));
         }
     }
@@ -83,14 +130,7 @@ impl GuiApp {
         // reported rather than silently producing a scale that resets on
         // the next launch.
         theme::install_pack(ctx, self.colorpack, scale);
-        match save_gui_prefs(
-            self.language,
-            self.colorpack,
-            scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        ) {
+        match self.persist_gui_preferences() {
             Ok(()) => self.status = Status::success(self.strings.status_font_size_saved()),
             Err(error) => {
                 self.status = Status::warning(self.strings.status_appearance_save_failed(&error))

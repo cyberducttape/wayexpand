@@ -15,6 +15,66 @@ impl Strings {
         }
     }
 
+    pub fn portal_reconnect_unavailable(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "WayExpand could not identify the active typing service to reconnect. Open Diagnostics for route details."
+            }
+            Language::Indonesian => {
+                "WayExpand tidak dapat mengenali layanan pengetikan aktif untuk disambungkan kembali. Buka Diagnostik untuk detail rute."
+            }
+            Language::German => {
+                "WayExpand konnte den aktiven Texteingabedienst zum erneuten Verbinden nicht erkennen. Öffnen Sie die Diagnose für Routendetails."
+            }
+        }
+    }
+
+    pub fn portal_reconnect_reset_notice(&self) -> &'static str {
+        match self.lang {
+            Language::English => "WayExpand will clear the saved desktop permission and restart the typing service. Your desktop may ask you to approve access again.",
+            Language::Indonesian => "WayExpand akan menghapus izin desktop yang tersimpan dan memulai ulang layanan pengetikan. Desktop mungkin meminta Anda menyetujui akses lagi.",
+            Language::German => "WayExpand löscht die gespeicherte Desktop-Berechtigung und startet den Texteingabedienst neu. Ihr Desktop fragt möglicherweise erneut nach Ihrer Zustimmung.",
+        }
+    }
+
+    pub fn portal_reconnect_resetting(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Clearing saved desktop permission before reconnecting…",
+            Language::Indonesian => {
+                "Menghapus izin desktop tersimpan sebelum menyambungkan kembali…"
+            }
+            Language::German => {
+                "Gespeicherte Desktop-Berechtigung wird vor dem Neuverbinden gelöscht …"
+            }
+        }
+    }
+
+    pub fn portal_reconnect_reset_done(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "Saved desktop permission cleared; reconnecting the typing service…"
+            }
+            Language::Indonesian => {
+                "Izin desktop tersimpan dihapus; menyambungkan kembali layanan pengetikan…"
+            }
+            Language::German => {
+                "Gespeicherte Desktop-Berechtigung gelöscht; Texteingabedienst wird neu verbunden …"
+            }
+        }
+    }
+
+    pub fn portal_reconnect_failed(&self, error: &str) -> String {
+        match self.lang {
+            Language::English => format!("Could not reconnect desktop permission. {error}"),
+            Language::Indonesian => {
+                format!("Izin desktop tidak dapat disambungkan kembali. {error}")
+            }
+            Language::German => {
+                format!("Die Desktop-Berechtigung konnte nicht erneut verbunden werden. {error}")
+            }
+        }
+    }
+
     pub fn status_imported_with_report(
         &self,
         fully_migrated: usize,

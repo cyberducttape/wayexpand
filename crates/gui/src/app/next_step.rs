@@ -71,6 +71,7 @@ pub(crate) enum Action {
     TurnOn,
     Resume,
     RunSetup,
+    ReconnectPortal,
     CheckUpgrade,
     SelectInputSource,
     ReviewConsent,
@@ -531,7 +532,7 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
             }
         }
         Some(R::PermissionRequired) => Some((Problem::PermissionNeeded, Action::RunSetup)),
-        Some(R::PortalRevoked) => Some((Problem::PermissionRevoked, Action::RunSetup)),
+        Some(R::PortalRevoked) => Some((Problem::PermissionRevoked, Action::ReconnectPortal)),
         Some(R::Starting | R::Reconnecting) => Some((Problem::Connecting, Action::CheckAgain)),
         Some(R::Failed | R::Stopped) => Some((Problem::RouteFailed, Action::RunSetup)),
         Some(R::Unsupported) => Some((Problem::Unsupported, Action::QuickPicker)),
@@ -833,6 +834,7 @@ impl GuiApp {
         match action {
             Action::RepairInstallation => self.check_installation_repairs(),
             Action::TurnOn | Action::RunSetup => self.start_guided_setup(),
+            Action::ReconnectPortal => self.confirm_portal_reconnect(),
             Action::ReviewConsent => self.review_replacement_consent(),
             Action::Resume => self.toggle_pause(),
             Action::CheckUpgrade => self.check_upgrade_runtime(),
@@ -910,25 +912,34 @@ impl GuiApp {
             .show(root, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(self.strings.problem_text(problem))
+                        RichText::new(self.strings.user_problem_text(problem))
                             .color(ui.visuals().strong_text_color()),
                     );
-                    ui.label(
-                        self.strings
-                            .next_step_instruction(problem, self.situation().gnome_ibus),
-                    );
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(self.strings.action_label(action)))
-                        .clicked()
-                    {
-                        self.perform_next_step(action);
+                    let picker_available = self.copy_only_picker_available();
+                    if action == Action::QuickPicker && !picker_available {
+                        ui.label(self.strings.onboarding_copy_only_unavailable());
+                    } else {
+                        ui.label(
+                            self.strings
+                                .user_next_step_instruction(problem, self.situation().gnome_ibus),
+                        );
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(self.strings.action_label(action)),
+                            )
+                            .clicked()
+                        {
+                            self.perform_next_step(action);
+                        }
                     }
                     // Keep the diagnosed repair as the primary action, but
                     // make the safe fallback available without sending the
                     // user to a separate diagnostics screen. The picker uses
                     // copy-only delivery here; it does not claim that the
                     // target application received or applied the text.
-                    if action != Action::QuickPicker
+                    if picker_available
+                        && action != Action::QuickPicker
                         && (problem != Problem::NoEnabledExpansions
                             || self.config.expansion.iter().any(|entry| entry.enabled))
                         && ui
@@ -1029,7 +1040,7 @@ mod tests {
             ),
             (
                 running(RouteState::PortalRevoked),
-                Some((Problem::PermissionRevoked, Action::RunSetup)),
+                Some((Problem::PermissionRevoked, Action::ReconnectPortal)),
             ),
             (
                 running(RouteState::Reconnecting),

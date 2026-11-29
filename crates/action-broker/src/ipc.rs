@@ -804,7 +804,7 @@ mod bounded_frame_tests {
             .expect("write UTF-8 frame");
 
         let line = read_bounded_line(&mut reader, MAX_MESSAGE_BYTES).expect("valid UTF-8 frame");
-        assert_eq!(line, "{\"action_id\":\"café\"}\n");
+        assert_eq!(line.as_str(), "{\"action_id\":\"café\"}\n");
     }
 }
 

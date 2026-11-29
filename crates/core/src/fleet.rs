@@ -522,6 +522,11 @@ impl FleetConfig {
         base_fields: BTreeSet<String>,
         policy: &OrganizationPolicy,
     ) -> Result<Self, FleetError> {
+        // `ConfigMerger` intentionally carries snippets, hotkeys, and settings
+        // only. Keep the primary file's user-owned policy separately so the
+        // merge cannot silently erase it; the administrator policy is applied
+        // by the caller after this base policy is restored.
+        let base_organization_policy = base.organization.clone();
         let mut setting_candidates = fleet.setting_candidates.clone();
         let base_provenance = Provenance {
             file: "expansions.toml".into(),
@@ -681,6 +686,7 @@ impl FleetConfig {
         let mut merged = merger.merge()?;
         merged.config.settings = fleet_settings;
         merged.config.settings.compatibility_mode = compatibility_mode;
+        merged.config.organization = base_organization_policy;
         fleet.config = merged.config;
         fleet.effective_settings_sources = effective_settings_sources;
         // These fields are reported alongside the active arrays by the CLI;
@@ -1509,10 +1515,7 @@ replacement = "third"
 
     #[test]
     fn organization_policy_preserved_during_merge() {
-        // Regression test for fleet policy loss bug.
-        // Verifies that organization policy set during load_layer() is preserved
-        // through merge() instead of being replaced with default.
-        let config1 = Config::parse(
+        let base = Config::parse(
             r#"
 [[expansion]]
 trigger = ":test"
@@ -1520,30 +1523,30 @@ replacement = "test"
 
 [organization]
 safe_mode = true
-disable_commands = false
+disable_commands = true
 "#,
         )
         .unwrap();
+        let fleet = ConfigMerger::new().merge().unwrap();
 
-        // Mark that this config has organization policy
-        assert!(config1.organization.safe_mode);
+        let mut merged =
+            FleetConfig::apply_base_and_policy(fleet, base, &OrganizationPolicy::default())
+                .unwrap();
 
-        // Load another config without policy
-        let config2 = Config::parse(
-            r#"
-[[expansion]]
-trigger = ":other"
-replacement = "other"
-"#,
-        )
-        .unwrap();
+        assert!(merged.config.organization.safe_mode);
+        assert!(merged.config.organization.disable_commands);
+        assert!(merged.all_triggers().contains(&":test"));
 
-        assert!(!config2.organization.safe_mode);
-
-        // Both configs should be valid (this was the issue:
-        // policy was loaded but never stored in ConfigMerger)
-        assert!(config1.organization.is_active());
-        assert!(!config2.organization.is_active());
+        let administrator_policy = OrganizationPolicy {
+            safe_mode: true,
+            ..OrganizationPolicy::default()
+        };
+        merged
+            .config
+            .apply_administrator_policy(&administrator_policy)
+            .unwrap();
+        assert!(merged.config.organization.safe_mode);
+        assert!(!merged.config.organization.disable_commands);
     }
 
     #[test]

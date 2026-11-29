@@ -7,24 +7,27 @@ use crate::*;
 /// trigger and replacement from the library and copies one only to start a
 /// test.
 pub(crate) fn desktop_test_indices(config: &Config, first_run: bool) -> Vec<usize> {
-    let mut indices: Vec<usize> = config
+    if first_run {
+        // First-run must not silently select a user's private or unexpectedly
+        // large replacement as test output. It uses only the dedicated
+        // harmless tutorial or the shipped starter greeting.
+        return super::first_run::onboarding_test_snippet(config)
+            .and_then(|default| {
+                config
+                    .expansion
+                    .iter()
+                    .position(|candidate| std::ptr::eq(candidate, default))
+            })
+            .into_iter()
+            .collect();
+    }
+    let indices: Vec<usize> = config
         .expansion
         .iter()
         .enumerate()
         .filter(|(_, expansion)| super::first_run::desktop_testable(expansion))
         .map(|(index, _)| index)
         .collect();
-    if first_run {
-        if let Some(default) = super::first_run::onboarding_test_snippet(config) {
-            if let Some(position) = indices
-                .iter()
-                .position(|index| std::ptr::eq(&config.expansion[*index], default))
-            {
-                let index = indices.remove(position);
-                indices.insert(0, index);
-            }
-        }
-    }
     indices
 }
 
@@ -100,6 +103,13 @@ impl GuiApp {
     }
 
     pub(crate) fn refresh_diagnostics(&mut self, announce: bool) {
+        // All existing "check again" actions share this entry point. If the
+        // worker stopped, a refresh must restore it instead of silently
+        // returning because its diagnostics sender was dropped.
+        if self.runtime_unavailable {
+            self.retry_background_runtime();
+            return;
+        }
         if self.diagnostics_running {
             return;
         }
@@ -1610,6 +1620,7 @@ impl GuiApp {
                         )
                         .clicked()
                     {
+                        self.service_restart_reset_portal_token = false;
                         self.service_restart_unit = Some(unit.to_owned());
                         self.service_restart_confirm_open = true;
                     }
@@ -1683,7 +1694,7 @@ impl GuiApp {
                     && current_backend.is_some_and(|backend| backend != "ibus")
                 {
                     ui.label(
-                        RichText::new(self.strings.onboarding_ibus_field_limitation())
+                        RichText::new(self.onboarding_ibus_field_limitation())
                             .small()
                             .color(palette.muted),
                     );
@@ -1825,8 +1836,8 @@ impl GuiApp {
         let mut open = self.test_expansion_dialog_open;
         let mut close = false;
         let first_run_verification = self.desktop_test_dialog_required;
-        // First-run offers every testable snippet, with the tutorial snippet
-        // first when it exists; it is a default, not a requirement.
+        // First-run tests only the dedicated harmless example. Other saved
+        // snippets remain available as choices for non-first-run diagnostics.
         let desktop_tests = self.cached_desktop_tests(first_run_verification);
         let trigger_at = |index: usize| self.config.expansion[index].trigger.as_str();
         if !desktop_tests
@@ -2172,7 +2183,7 @@ impl GuiApp {
             self.status = Status::warning(self.strings.dg_desktop_test_result_remains_unverified());
             self.desktop_test_review = None;
         }
-        if let Some(error) = save_error {
+        if let Some(error) = save_error.filter(|_| !self.setup_record_saved) {
             // The confirmation still holds for this session.
             self.status = self.status.clone().with_caveat(error);
         }
@@ -2187,6 +2198,7 @@ impl GuiApp {
         }
         let mut open = self.service_restart_confirm_open;
         let mut close_clicked = false;
+        let mut restart_requested = false;
         egui::Window::new(self.strings.dg_restart_wayexpand_service())
             .id(egui::Id::new("diagnostics_restart_confirmation"))
             .order(egui::Order::Foreground)
@@ -2203,21 +2215,36 @@ impl GuiApp {
                     palette.warning,
                     self.strings.dg_the_input_route_may_be_interrupted(),
                 );
+                if self.service_restart_reset_portal_token {
+                    ui.label(self.strings.portal_reconnect_reset_notice());
+                }
                 ui.horizontal(|ui| {
                     if ui.button(self.strings.dg_restart_service()).clicked() {
+                        let reset_portal_token =
+                            std::mem::take(&mut self.service_restart_reset_portal_token);
                         if let Some(unit) = self.service_restart_unit.take() {
-                            self.start_service_restart(unit);
+                            if reset_portal_token {
+                                self.start_portal_reconnect(unit);
+                            } else {
+                                self.start_service_restart(unit);
+                            }
                         }
+                        restart_requested = true;
                         close_clicked = true;
                     }
                     if ui.button(self.strings.cancel()).clicked() {
                         self.service_restart_unit = None;
+                        self.service_restart_reset_portal_token = false;
                         close_clicked = true;
                     }
                 });
             });
         if close_clicked {
             open = false;
+        }
+        if !open && !restart_requested {
+            self.service_restart_unit = None;
+            self.service_restart_reset_portal_token = false;
         }
         self.service_restart_confirm_open = open;
     }

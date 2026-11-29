@@ -295,13 +295,25 @@ struct ExtensionInstallTransaction {
 
 impl ExtensionInstallTransaction {
     fn commit(&mut self) -> Result<()> {
-        write_install_journal(
+        let journal_result = write_install_journal(
             &self.journal,
             "committed",
             &self.stage_name,
             &self.expected_identity,
             self.had_previous,
-        )?;
+        );
+        if let Err(error) = journal_result {
+            if error.downcast_ref::<JournalDurabilityUncertain>().is_some() {
+                // The committed marker is visible. Preserve the new version
+                // and leave the journal for recovery on the next install.
+                self.committed = true;
+                eprintln!(
+                    "warning: committed GNOME extension journal durability is uncertain: {error}"
+                );
+                return Ok(());
+            }
+            return Err(error);
+        }
         self.committed = true;
         if let Some(previous) = self.previous.as_ref() {
             if let Err(error) = fs::remove_dir_all(previous) {
@@ -530,6 +542,39 @@ fn write_install_journal(
     expected_identity: &str,
     had_previous: bool,
 ) -> Result<()> {
+    write_install_journal_with_sync(
+        journal,
+        phase,
+        stage_name,
+        expected_identity,
+        had_previous,
+        |parent| fs::File::open(parent).and_then(|parent| parent.sync_all()),
+    )
+}
+
+#[derive(Debug)]
+struct JournalDurabilityUncertain(std::io::Error);
+
+impl std::fmt::Display for JournalDurabilityUncertain {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "journal was renamed but its directory sync failed: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for JournalDurabilityUncertain {}
+
+fn write_install_journal_with_sync(
+    journal: &std::path::Path,
+    phase: &str,
+    stage_name: &std::ffi::OsStr,
+    expected_identity: &str,
+    had_previous: bool,
+    sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let stage_name = stage_name
         .to_str()
         .context("GNOME extension staging name is not valid UTF-8")?;
@@ -579,7 +624,8 @@ fn write_install_journal(
         )?;
         file.sync_all()?;
         fs::rename(&temporary, journal)?;
-        fs::File::open(parent)?.sync_all()?;
+        sync_parent(parent)
+            .map_err(|error| anyhow::Error::new(JournalDurabilityUncertain(error)))?;
         Ok(())
     })();
     if result.is_err() {
@@ -1857,6 +1903,34 @@ mod tests {
         recover_interrupted_extension_install(&directory, &journal).unwrap();
         assert!(!temporary.exists());
         assert!(!journal.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn journal_reports_directory_sync_failure_after_rename_as_uncertain() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-gnome-ext-journal-sync-failure-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let journal = root.join("transaction");
+        let error = write_install_journal_with_sync(
+            &journal,
+            "committed",
+            std::ffi::OsStr::new(".extension.1.2.staged"),
+            &wayexpand_backend_gnome_window::bundled_extension_build_identity(),
+            false,
+            |_| Err(std::io::Error::other("injected sync failure")),
+        )
+        .unwrap_err();
+
+        assert!(error.downcast_ref::<JournalDurabilityUncertain>().is_some());
+        assert!(
+            journal.exists(),
+            "rename completed before directory sync failed"
+        );
+        assert!(install_journal_temp_paths(&journal).unwrap().is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 

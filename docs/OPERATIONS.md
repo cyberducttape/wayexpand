@@ -103,7 +103,12 @@ or review a snippet and pass its trigger explicitly.
 
 For the first-run path, use `wayexpand setup --check` to inspect the detected
 desktop, installation identity, PATH resolution, and setup recommendation.
-Then run `wayexpand setup --apply`. Interactive setup offers a real-app test
+An absent user configuration is reported as `not_configured`, not as a broken
+installation; the read-only check leaves it untouched, and `setup --apply`
+creates it from the bundled starter template. The starter includes a harmless
+greeting for the first-run test. A present but invalid configuration remains a
+failure and is not overwritten. Then run
+`wayexpand setup --apply`. Interactive setup offers a real-app test
 using an enabled static snippet. The harmless tutorial snippet is preferred,
 then `;;hello`, then another eligible static snippet; the sample is not
 required. Setup asks you to confirm the exact replacement in a focused text
@@ -666,7 +671,8 @@ Recommended, Maximum compatibility, and Experimental modes, then selects the
 safest detected path. `--yes` supports reviewed automation. It never changes
 raw-input permissions or grants portal consent; those remain explicit security
 decisions. The GUI's one-click setup runs this command off the UI thread and
-aborts it after 30 seconds; the in-progress operation can also be cancelled.
+allows up to three minutes for authentication and desktop integration to
+finish; the in-progress operation can also be cancelled.
 Use `wayexpand explain-backend` for protocol-level diagnostics.
 
 For expert manual backend selection, the input-method and evdev services remain
@@ -783,8 +789,14 @@ wayexpand doctor --json ~/.config/wayexpand/expansions.toml
 ```
 
 The JSON document contains `healthy`, `config`, `control_socket`, `wayland`,
-and `backends` fields. It exits non-zero when the configuration is invalid or
-when a configured runtime socket is missing. It intentionally does not run
+and `backends` fields. `daemon_resources` reports best-effort memory, task,
+and open-file headroom for the WayExpand user services, alongside
+`action_broker_resources`. Open-file headroom uses the busiest process in each
+unit because systemd's `LimitNOFILE` applies per process. Resource failure
+hints contain only known exhaustion categories, never journal text. These
+fields may be unavailable when the user manager or `/proc` does not expose the
+needed counters. The command exits non-zero when the configuration is invalid
+or a configured runtime socket is missing. It intentionally does not run
 compositor connection probes, so checks remain bounded and side-effect free.
 
 For a running daemon, prefer the control API for liveness and operational
@@ -793,6 +805,11 @@ state:
 ```sh
 wayexpand status --json
 ```
+
+The human-readable doctor output also shows resource headroom for active
+WayExpand daemon services and the optional Action Broker. These observations
+help explain `EMFILE`, `EAGAIN`, and cgroup memory failures; they do not change
+the services' configured limits.
 
 The control socket is user-owned and mode `0600`; do not expose it through a
 shared filesystem or proxy it over a network.

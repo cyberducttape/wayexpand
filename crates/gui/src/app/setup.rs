@@ -4,6 +4,7 @@ use crate::*;
 use std::{
     io::Read,
     os::fd::AsRawFd,
+    os::unix::ffi::OsStringExt,
     process::{ChildStderr, ChildStdout},
 };
 use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
@@ -67,6 +68,23 @@ pub(super) fn current_guided_setup_backend(
     route_is_available.then_some(backend)
 }
 
+/// A route that can continue through its consent-aware guided setup after the
+/// user clicks Turn on. Raw keyboard capture stays in its separate, explicit
+/// compatibility flow and is never treated as a one-click route.
+pub(super) fn consent_guided_setup_backend(
+    route_plan: Option<&wayexpand_backend_selection::RoutePlan>,
+) -> Option<String> {
+    route_plan?
+        .routes
+        .iter()
+        .find(|route| {
+            route.standing == wayexpand_backend_selection::RouteStanding::RequiresConsent
+                && route.assessment.policy_allowed
+                && route.contract.setup_backend != "evdev"
+        })
+        .map(|route| route.contract.setup_backend.clone())
+}
+
 fn set_nonblocking<R: AsRawFd>(stream: &R) -> Result<(), String> {
     let fd = stream.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -112,29 +130,33 @@ fn setup_failure_report(stdout: &[u8], stderr: &[u8], reason: &str) -> String {
     let stdout = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
     let combined = format!("{stdout}\n{stderr}\n{reason}");
-    let summary = stderr
-        .lines()
-        .rev()
-        .find(|line| {
-            let line = line.trim();
-            !line.is_empty()
-                && !line.starts_with("Next:")
-                && !line.starts_with("Fix:")
-                && !line.starts_with("Remedy:")
-        })
-        .map(str::trim)
-        .filter(|line| !line.starts_with("Usage:"))
-        .or_else(|| {
-            stdout.lines().rev().find(|line| {
+    let summary = if reason == "Setup cancelled" {
+        "Setup was cancelled."
+    } else {
+        stderr
+            .lines()
+            .rev()
+            .find(|line| {
                 let line = line.trim();
-                line.starts_with("Error:")
-                    || line.starts_with("FAIL:")
-                    || line.contains(" failed:")
-                    || line.starts_with("SETUP RESULT: ACTION REQUIRED")
+                !line.is_empty()
+                    && !line.starts_with("Next:")
+                    && !line.starts_with("Fix:")
+                    && !line.starts_with("Remedy:")
             })
-        })
-        .unwrap_or(reason)
-        .trim_start_matches("Error: ");
+            .map(str::trim)
+            .filter(|line| !line.starts_with("Usage:"))
+            .or_else(|| {
+                stdout.lines().rev().find(|line| {
+                    let line = line.trim();
+                    line.starts_with("Error:")
+                        || line.starts_with("FAIL:")
+                        || line.contains(" failed:")
+                        || line.starts_with("SETUP RESULT: ACTION REQUIRED")
+                })
+            })
+            .unwrap_or(reason)
+            .trim_start_matches("Error: ")
+    };
     let stage = stdout
         .lines()
         .rev()
@@ -325,22 +347,245 @@ fn run_user_systemctl(
     }
 }
 
+fn run_user_systemctl_capture(
+    arguments: &[&str],
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    const MAX_OUTPUT_BYTES: usize = 4096;
+
+    let mut command = std::process::Command::new("systemctl");
+    configure_process_group(&mut command);
+    let mut child = command
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not start systemctl: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "systemctl stdout was not captured".to_owned())?;
+    let mut supervisor = ChildSupervisor::new(child);
+    if let Err(error) = set_nonblocking(&stdout) {
+        supervisor.kill_group();
+        let _ = supervisor.reap();
+        return Err(error);
+    }
+    let mut output = Vec::new();
+    let mut stdout_eof = false;
+    let mut status = None;
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if !stdout_eof {
+            stdout_eof = match drain_setup_output(&mut stdout, &mut output) {
+                Ok(eof) => eof,
+                Err(error) => {
+                    supervisor.kill_group();
+                    if status.is_none() {
+                        let _ = supervisor.reap();
+                    }
+                    return Err(error);
+                }
+            };
+            if output.len() > MAX_OUTPUT_BYTES {
+                supervisor.kill_group();
+                if status.is_none() {
+                    let _ = supervisor.reap();
+                }
+                return Err("systemctl output exceeded the safety limit".to_owned());
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            supervisor.kill_group();
+            if status.is_none() {
+                let _ = supervisor.reap();
+            }
+            return Err("systemctl lookup cancelled".into());
+        }
+        if Instant::now() >= deadline && (!stdout_eof || status.is_none()) {
+            supervisor.kill_group();
+            if status.is_none() {
+                let cleanup = supervisor.reap();
+                return Err(format!(
+                    "systemctl {} timed out; process cleanup {}",
+                    arguments.join(" "),
+                    if cleanup.is_ok() {
+                        "completed"
+                    } else {
+                        "failed"
+                    }
+                ));
+            }
+            return Err(format!(
+                "systemctl {} output did not close before the timeout",
+                arguments.join(" ")
+            ));
+        }
+        if status.is_none() {
+            match supervisor.has_exited() {
+                Ok(true) => status = Some(supervisor.reap().map_err(|error| error.to_string())?),
+                Ok(false) => {}
+                Err(error) => {
+                    supervisor.kill_group();
+                    let cleanup = supervisor.reap();
+                    return Err(format!(
+                        "could not monitor systemctl {} ({error}); process cleanup {}",
+                        arguments.join(" "),
+                        if cleanup.is_ok() {
+                            "completed"
+                        } else {
+                            "failed"
+                        }
+                    ));
+                }
+            }
+        }
+        if stdout_eof {
+            if let Some(status) = status {
+                return Ok((status, output));
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn run_portal_token_reset(
+    config_path: &std::path::Path,
+    portal_token_path: &std::path::Path,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let cli = runtime::cli_executable();
+    let mut command = std::process::Command::new(&cli);
+    configure_cli_task_command(&mut command, config_path);
+    command.env("WAYEXPAND_PORTAL_TOKEN_PATH", portal_token_path);
+    configure_process_group(&mut command);
+    let child = command
+        .args(["portal", "reset"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not start the WayExpand CLI: {error}"))?;
+    let mut supervisor = ChildSupervisor::new(child);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            supervisor.kill_group();
+            let _ = supervisor.reap();
+            return Err("portal permission reset cancelled".into());
+        }
+        match supervisor.has_exited() {
+            Ok(true) => {
+                let status = supervisor.reap().map_err(|error| error.to_string())?;
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("`wayexpand portal reset` exited with {status}"))
+                };
+            }
+            Ok(false) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Ok(false) => {
+                supervisor.kill_group();
+                let cleanup = supervisor.reap();
+                return Err(format!(
+                    "portal permission reset timed out; process cleanup {}",
+                    if cleanup.is_ok() {
+                        "completed"
+                    } else {
+                        "failed"
+                    }
+                ));
+            }
+            Err(error) => {
+                supervisor.kill_group();
+                let cleanup = supervisor.reap();
+                return Err(format!(
+                    "could not monitor portal permission reset ({error}); process cleanup {}",
+                    if cleanup.is_ok() {
+                        "completed"
+                    } else {
+                        "failed"
+                    }
+                ));
+            }
+        }
+    }
+}
+
+fn active_service_portal_token_path(
+    unit: &str,
+    cancelled: &AtomicBool,
+) -> Result<std::path::PathBuf, String> {
+    let (status, stdout) = run_user_systemctl_capture(
+        &[
+            "--user",
+            "--no-pager",
+            "show",
+            "--property=MainPID",
+            "--value",
+            unit,
+        ],
+        Duration::from_secs(5),
+        cancelled,
+    )?;
+    if !status.success() {
+        return Err(format!("systemd could not inspect {unit}"));
+    }
+    let pid = String::from_utf8_lossy(&stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != 0)
+        .ok_or_else(|| format!("systemd did not report an active process for {unit}"))?;
+    let environment = std::fs::read(format!("/proc/{pid}/environ"))
+        .map_err(|error| format!("could not read {unit}'s runtime environment: {error}"))?;
+    let value = |name: &str| {
+        let mut prefix = name.as_bytes().to_vec();
+        prefix.push(b'=');
+        environment
+            .split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(prefix.as_slice()))
+            .map(|value| std::ffi::OsString::from_vec(value.to_vec()))
+    };
+    if let Some(path) = value("WAYEXPAND_PORTAL_TOKEN_PATH") {
+        let path = std::path::PathBuf::from(path);
+        return path
+            .is_absolute()
+            .then_some(path)
+            .ok_or_else(|| format!("{unit} has a non-absolute portal token path"));
+    }
+    if let Some(config_home) = value("XDG_CONFIG_HOME")
+        .filter(|path| path.to_str().is_some())
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(config_home.join("wayexpand").join("libei-portal-token"));
+    }
+    value("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".config/wayexpand/libei-portal-token"))
+        .ok_or_else(|| format!("{unit} has no usable portal token path environment"))
+}
+
 impl GuiApp {
     /// Run setup off the UI thread. The additional IBus flags are included
     /// only after the user explicitly accepts replacement and, when needed,
     /// system-wide manifest registration.
-    pub(crate) fn start_setup(&mut self) {
-        self.desktop_test_verified = false;
-        self.desktop_test_verified_application = None;
-        self.start_setup_with_replacement_consent(false, false, None);
-    }
-
     fn start_setup_with_replacement_consent(
         &mut self,
         replacement_consent: bool,
         system_integration_consent: bool,
         backend: Option<&str>,
     ) {
+        self.desktop_test_verified = false;
+        self.desktop_test_verified_application = None;
         let mut arguments = vec!["setup".into(), "--yes".into()];
         if let Some(backend) = backend {
             arguments.push("--backend".into());
@@ -361,6 +606,7 @@ impl GuiApp {
 
     pub(crate) fn start_guided_setup(&mut self) {
         let situation = self.situation();
+        let consent_route_backend = consent_guided_setup_backend(self.route_plan.as_ref());
         // Desktop-managed IBus can cover browser/editor fields that a
         // terminal-restricted evdev route cannot. When IBus readiness is the
         // reported blocker, guided setup must preflight that route instead of
@@ -368,6 +614,7 @@ impl GuiApp {
         let ibus_route = self.gnome_setup_resume_pending
             || situation.gnome_ibus
             || situation.ibus_route_expected
+            || consent_route_backend.as_deref() == Some("ibus")
             || self
                 .recommended_route
                 .is_some_and(|route| route.setup_backend() == "ibus");
@@ -378,6 +625,11 @@ impl GuiApp {
         );
         if !ibus_route {
             if let Some(backend) = current_backend.filter(|backend| *backend != "ibus") {
+                self.guided_setup_waiting_for_route = false;
+                self.start_setup_with_replacement_consent(false, false, Some(backend));
+                return;
+            }
+            if let Some(backend) = consent_route_backend.as_deref() {
                 self.guided_setup_waiting_for_route = false;
                 self.start_setup_with_replacement_consent(false, false, Some(backend));
                 return;
@@ -394,12 +646,31 @@ impl GuiApp {
                 self.cli_task_kind = Some("setup-preflight".into());
             }
         } else if self.recommended_route.is_none() {
+            let diagnostics_was_running = self.diagnostics_running;
             self.guided_setup_waiting_for_route = true;
             self.refresh_diagnostics(false);
-            self.status = Status::info(self.strings.setup_waiting_for_routes());
+            if !diagnostics_was_running && !self.diagnostics_running && !self.runtime_unavailable {
+                // The diagnostics queue can reject a request when it is full.
+                // Do not leave a guided setup request waiting for a completion
+                // that will never arrive; the visible action can be retried.
+                self.guided_setup_waiting_for_route = false;
+                self.status = Status::warning(self.strings.background_queue_full());
+            } else {
+                self.status = Status::info(self.strings.setup_waiting_for_routes());
+            }
         } else {
             self.guided_setup_waiting_for_route = false;
-            self.start_setup();
+            // Pass the route chosen by the GUI's current assessment. The CLI
+            // has additional installation probes for IBus, so its generic
+            // recommendation can differ from the route the user just saw.
+            // IBus recommendations were handled by the preflight above.
+            if let Some(route) = self.recommended_route {
+                self.start_setup_with_replacement_consent(
+                    false,
+                    false,
+                    Some(route.setup_backend()),
+                );
+            }
         }
     }
 
@@ -574,6 +845,7 @@ impl GuiApp {
                     .and_then(serde_json::Value::as_str);
                 if let Some(unit) = unit {
                     self.service_restart_unit = Some(unit.to_owned());
+                    self.service_restart_reset_portal_token = false;
                     self.service_restart_confirm_open = true;
                     Status::warning(self.strings.upgrade_restart_available())
                 } else {
@@ -843,7 +1115,18 @@ impl GuiApp {
         output: &str,
         fallback: String,
     ) -> (Status, bool) {
-        if output.contains("WX-GNOME-SESSION-RESTART-001")
+        if output
+            .lines()
+            .any(|line| line.trim() == "Summary: Setup was cancelled.")
+        {
+            let rollback_confirmed = output.lines().any(|line| {
+                line.trim() == "Rollback: Succeeded, or no persistent changes required rollback."
+            });
+            (
+                Status::warning(strings.status_setup_cancelled()),
+                !rollback_confirmed,
+            )
+        } else if output.contains("WX-GNOME-SESSION-RESTART-001")
             || output
                 .to_ascii_lowercase()
                 .contains("log out of gnome and log back in")
@@ -1276,6 +1559,9 @@ impl GuiApp {
                             self.installation_repair_dialog_open = false;
                             self.diagnostics_open = true;
                             Status::warning(self.strings.repair_result_unreadable())
+                        } else if task_kind.as_deref() == Some("portal-reconnect") {
+                            self.diagnostics_open = true;
+                            Status::error(self.strings.portal_reconnect_failed(&detail))
                         } else if task_kind.as_deref() == Some("gnome-source-repair") {
                             let report = setup_failure_report(
                                 &[],
@@ -1334,6 +1620,12 @@ impl GuiApp {
                     self.installation_repair_dialog_open = false;
                     self.diagnostics_open = true;
                     self.status = Status::warning(self.strings.repair_result_unreadable());
+                } else if task_kind.as_deref() == Some("portal-reconnect") {
+                    self.diagnostics_open = true;
+                    self.status = Status::error(
+                        self.strings
+                            .portal_reconnect_failed("the worker stopped unexpectedly"),
+                    );
                 } else {
                     self.status = Status::error(self.strings.status_setup_failed("worker stopped"));
                 }
@@ -1392,20 +1684,166 @@ impl GuiApp {
         }
     }
 
+    /// Ask before restarting the active typing service so a revoked desktop
+    /// portal session can be opened again and request permission afresh.
+    pub(crate) fn confirm_portal_reconnect(&mut self) {
+        if self.setup_task.is_some()
+            || self.daemon_reachable != Some(true)
+            || self.route_state != Some(runtime::RouteState::PortalRevoked)
+        {
+            self.diagnostics_open = true;
+            self.refresh_diagnostics(false);
+            self.status = Status::warning(self.strings.portal_reconnect_unavailable());
+            return;
+        }
+        let status = wayexpand_core::DaemonStatus::parse(&self.daemon_status);
+        if status.status_schema() != Some(wayexpand_core::CONTROL_STATUS_SCHEMA)
+            || !status.field_is_unique("source")
+        {
+            self.diagnostics_open = true;
+            self.status = Status::warning(self.strings.portal_reconnect_unavailable());
+            return;
+        }
+        let unit = match status.field("source") {
+            Some("evdev") => "wayexpand-evdev.service",
+            Some("input-method" | "input-method-v2") => "wayexpand-input-method.service",
+            _ => {
+                self.diagnostics_open = true;
+                self.status = Status::warning(self.strings.portal_reconnect_unavailable());
+                return;
+            }
+        };
+        self.service_restart_unit = Some(unit.to_owned());
+        self.service_restart_reset_portal_token = true;
+        self.service_restart_confirm_open = true;
+    }
+
+    pub(crate) fn start_portal_reconnect(&mut self, unit: String) {
+        if self.setup_task.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_unit = unit.clone();
+        let config_path = self.path.clone();
+        let spawned = thread::Builder::new()
+            .name("wayexpand-portal-reconnect".into())
+            .spawn(move || {
+                let result = (|| {
+                    let active = run_user_systemctl(
+                        &["--user", "is-active", "--quiet", worker_unit.as_str()],
+                        Duration::from_secs(5),
+                        &worker_cancel,
+                    )?;
+                    if !active.success() {
+                        return Err(format!(
+                            "{worker_unit} is not active; refusing to start a different route implicitly"
+                        ));
+                    }
+                    let portal_token_path =
+                        active_service_portal_token_path(&worker_unit, &worker_cancel)?;
+                    let stopped = run_user_systemctl(
+                        &["--user", "stop", worker_unit.as_str()],
+                        Duration::from_secs(60),
+                        &worker_cancel,
+                    );
+                    if !matches!(stopped, Ok(status) if status.success()) {
+                        let never_cancel = AtomicBool::new(false);
+                        let restored = run_user_systemctl(
+                            &["--user", "start", worker_unit.as_str()],
+                            Duration::from_secs(60),
+                            &never_cancel,
+                        );
+                        let stop_detail = match stopped {
+                            Ok(status) => format!("systemctl stop exited with {status}"),
+                            Err(error) => error,
+                        };
+                        return Err(format!(
+                            "could not stop {worker_unit}: {stop_detail}; service restore {}",
+                            if matches!(restored, Ok(status) if status.success()) {
+                                "completed"
+                            } else {
+                                "failed"
+                            }
+                        ));
+                    }
+                    if let Err(error) = run_portal_token_reset(
+                        &config_path,
+                        &portal_token_path,
+                        Duration::from_secs(15),
+                        &worker_cancel,
+                    ) {
+                        let never_cancel = AtomicBool::new(false);
+                        let restored = run_user_systemctl(
+                            &["--user", "start", worker_unit.as_str()],
+                            Duration::from_secs(60),
+                            &never_cancel,
+                        );
+                        return Err(format!(
+                            "could not clear the saved portal permission: {error}; service restore {}",
+                            if matches!(restored, Ok(status) if status.success()) {
+                                "completed"
+                            } else {
+                                "failed"
+                            }
+                        ));
+                    }
+                    // Once stopped and the stale token is removed, finish the
+                    // start even if the user closes the progress UI. Leaving
+                    // the typing service down would be a worse recovery state.
+                    let never_cancel = AtomicBool::new(false);
+                    let started = run_user_systemctl(
+                        &["--user", "start", worker_unit.as_str()],
+                        Duration::from_secs(60),
+                        &never_cancel,
+                    )?;
+                    if started.success() {
+                        Ok(worker_unit)
+                    } else {
+                        Err(format!(
+                            "portal permission was cleared, but systemctl could not start {worker_unit} ({started})"
+                        ))
+                    }
+                })();
+                let _ = sender.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.cli_task_kind = Some("portal-reconnect".into());
+                self.setup_task = Some(SetupTask {
+                    receiver,
+                    cancel,
+                    success_message: self.strings.portal_reconnect_reset_done().into(),
+                    is_setup: false,
+                });
+                self.status = Status::info(self.strings.portal_reconnect_resetting());
+            }
+            Err(error) => {
+                self.service_restart_unit = None;
+                self.service_restart_reset_portal_token = false;
+                self.status = Status::error(self.strings.portal_reconnect_failed(&format!(
+                    "could not start reconnect worker: {error}"
+                )));
+            }
+        }
+    }
+
     /// The "Turn on WayExpand" call to action, shown while no daemon runs.
-    pub(crate) fn turn_on_button(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+    pub(crate) fn turn_on_button(&mut self, ui: &mut egui::Ui, palette: &Palette, primary: bool) {
         let running = self.setup_task.is_some();
         let response = ui
             .add_enabled_ui(!running, |ui| {
-                theme::primary_button(
-                    ui,
-                    palette,
-                    if running {
-                        self.strings.turning_on()
-                    } else {
-                        self.strings.turn_on()
-                    },
-                )
+                let label = if running {
+                    self.strings.turning_on()
+                } else {
+                    self.strings.turn_on()
+                };
+                if primary {
+                    theme::primary_button(ui, palette, label)
+                } else {
+                    theme::secondary_button(ui, palette, label)
+                }
             })
             .inner
             .on_hover_text(self.strings.turn_on_tooltip());
@@ -1741,6 +2179,10 @@ impl GuiApp {
             }
             ui.add_space(8.0);
             ui.label(self.strings.non_atomic_setup_warning());
+            let copy_only_available = self.copy_only_picker_available();
+            if copy_only_available {
+                ui.label(self.strings.setup_copy_alternative());
+            }
             if self.config.settings.compatibility_mode == wayexpand_core::CompatibilityMode::Off {
                 ui.checkbox(
                     &mut self.setup_consent_acknowledged,
@@ -1772,6 +2214,20 @@ impl GuiApp {
                         self.setup_system_integration_required,
                         Some("ibus"),
                     );
+                }
+                if copy_only_available
+                    && ui
+                        .button(self.strings.first_run_use_quick_picker())
+                        .clicked()
+                {
+                    self.setup_consent_open = false;
+                    self.setup_consent_acknowledged = false;
+                    self.setup_system_integration_required = false;
+                    if self.onboarding_visible {
+                        self.use_quick_picker_for_first_run();
+                    } else {
+                        self.open_copy_only_picker();
+                    }
                 }
                 if ui.button(self.strings.cancel()).clicked() {
                     self.setup_consent_open = false;
@@ -1914,15 +2370,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_run_consent_explains_interleaving_partial_writes_and_no_retry() {
+    fn first_run_consent_explains_interleaving_risk_and_no_retry() {
         for required_warning in [
+            "removes the trigger",
+            "separate step",
             "If you keep typing",
-            "interleave with the snippet",
-            "partial or corrupted text",
-            "cannot be rolled back",
-            "will not retry an uncertain result",
-            "Headless tests do not certify physical-session target integrity",
-            "no accepted physical-session certification for this route",
+            "switch windows during that gap",
+            "text can be incomplete or go to another app",
+            "Sent text cannot be undone",
+            "will not retry uncertain output",
+            "test each app before relying on it",
         ] {
             assert!(
                 crate::lang::Strings::new(crate::lang::Language::English)
@@ -2039,6 +2496,45 @@ mod tests {
         assert_eq!(
             setup_failure_summary(&report),
             "WX-GNOME-IBUS-RESTART: engine did not become available"
+        );
+    }
+
+    #[test]
+    fn cancelled_setup_is_not_reported_as_an_ordinary_failure() {
+        let report = setup_failure_report(
+            b"Activating IBus\nRollback was incomplete.\n",
+            b"A previous setup warning\n",
+            "Setup cancelled",
+        );
+        assert!(report.contains("Summary: Setup was cancelled."));
+        assert!(report.contains("Rollback: Incomplete; review the remaining changes listed below."));
+        let (status, open_diagnostics) = GuiApp::setup_completion_status(
+            &crate::lang::Strings::new(crate::lang::Language::English),
+            &report,
+            "generic failure".into(),
+        );
+        assert_eq!(
+            status.text(),
+            "Setup was cancelled. Check the report for changes that may need attention."
+        );
+        assert!(
+            open_diagnostics,
+            "incomplete rollback needs diagnostics open"
+        );
+
+        let clean_report = setup_failure_report(
+            b"No persistent setup changes needed rollback.\n",
+            b"",
+            "Setup cancelled",
+        );
+        let (_, open_diagnostics) = GuiApp::setup_completion_status(
+            &crate::lang::Strings::new(crate::lang::Language::English),
+            &clean_report,
+            "generic failure".into(),
+        );
+        assert!(
+            !open_diagnostics,
+            "clean rollback should return to the guide"
         );
     }
 

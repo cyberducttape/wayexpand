@@ -476,7 +476,7 @@ pub(crate) fn save(record: &SetupRecord) -> Result<(), String> {
         .map_err(|error| format!("could not create preferences directory: {error}"))?;
     let contents = toml_edit::ser::to_string_pretty(record)
         .map_err(|error| format!("could not serialize the setup record: {error}"))?;
-    crate::settings::write_gui_prefs_atomic(&path, &contents, |parent| {
+    crate::settings::write_gui_state_atomic(&path, &contents, |parent| {
         fs::File::open(parent)?.sync_all()
     })
 }

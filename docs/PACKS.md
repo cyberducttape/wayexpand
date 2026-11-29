@@ -67,6 +67,7 @@ text.
 | Pack | Contents |
 | --- | --- |
 | `linux-administration` | Bash, SSH, systemd, and journalctl templates |
+| `sysadmin-diagnostics` | Insert-only TLS, service, port, HTTP, SSH, and filesystem diagnostics |
 | `docker` | Docker, Podman, and Compose inspection templates |
 | `kubernetes` | Explicit-context, parameterized, read-only `kubectl` inspection commands |
 | `ansible` | Playbook, inventory, and role starters with syntax checks |

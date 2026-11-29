@@ -10,10 +10,10 @@ all-features = true
 [advisories]
 db-urls = ["https://github.com/rustsec/advisory-db"]
 # zvariant, zvariant_derive and zbus_names (RUSTSEC-2026-0370/-0371/-0372,
-# "unmaintained", not vulnerabilities) were folded into zbus 6. The zbus 5
-# line still uses them, and both zbus 5 consumers here are upstream: ashpd
-# 0.13 (the libei portal) and egui's AT-SPI accessibility stack. Drop these
-# once ashpd and atspi release on zbus 6 and the lockfile moves.
+# "unmaintained", not vulnerabilities) were folded into zbus 6. The workspace
+# still uses zbus 5 APIs, and egui's AT-SPI accessibility stack also depends on
+# zbus 5. ashpd 0.14 already uses zbus 6. Drop these exceptions after the
+# workspace integrations and AT-SPI stack move to zbus 6.
 ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",

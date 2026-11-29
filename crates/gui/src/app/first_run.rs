@@ -14,12 +14,14 @@ enum FirstRunOutcome {
     UserConfirmedInTestedApplication,
     ConfiguredAwaitingTest,
     SafeFallback,
+    SetupConsentRequired,
     SetupIncomplete,
 }
 
 fn first_run_outcome(
     route_ready: bool,
     replacement_admitted: bool,
+    quick_picker_available: bool,
     test_snippet_available: bool,
     real_app_test_verified: bool,
     machine_observed: bool,
@@ -34,8 +36,10 @@ fn first_run_outcome(
         }
     } else if replacement_admitted {
         FirstRunOutcome::ConfiguredAwaitingTest
-    } else {
+    } else if quick_picker_available {
         FirstRunOutcome::SafeFallback
+    } else {
+        FirstRunOutcome::SetupConsentRequired
     }
 }
 
@@ -45,6 +49,7 @@ fn first_run_outcome_label(strings: &Strings, outcome: FirstRunOutcome) -> &'sta
         FirstRunOutcome::UserConfirmedInTestedApplication => strings.outcome_user_confirmed(),
         FirstRunOutcome::ConfiguredAwaitingTest => strings.outcome_configured_awaiting_test(),
         FirstRunOutcome::SafeFallback => strings.outcome_safe_fallback(),
+        FirstRunOutcome::SetupConsentRequired => strings.outcome_review_setup(),
         FirstRunOutcome::SetupIncomplete => strings.outcome_setup_incomplete(),
     }
 }
@@ -164,19 +169,55 @@ pub(super) fn onboarding_test_snippet(config: &Config) -> Option<&ExpansionConfi
 }
 
 impl GuiApp {
+    pub(crate) fn clipboard_fallback_allowed(&self) -> bool {
+        crate::picker::PickerPolicy::merge(
+            &self.config.organization,
+            self.administrator_policy.as_ref(),
+        )
+        .clipboard_allowed
+    }
+
+    pub(crate) fn copy_only_picker_available(&self) -> bool {
+        crate::picker::copy_only_picker_available(&self.config, self.clipboard_fallback_allowed())
+    }
+
+    pub(crate) fn onboarding_ibus_field_limitation(&self) -> &'static str {
+        if !self.clipboard_fallback_allowed() {
+            self.strings.onboarding_ibus_field_limitation_no_copy()
+        } else if self.copy_only_picker_available() {
+            self.strings.onboarding_ibus_field_limitation()
+        } else {
+            self.strings
+                .onboarding_ibus_field_limitation_no_eligible_snippet()
+        }
+    }
+
     /// Add one harmless, globally applicable tutorial snippet the first time
-    /// onboarding needs a real insertion test. Existing testable snippets are
-    /// always reused, and the preference prevents an intentionally removed
-    /// tutorial from reappearing on every launch.
+    /// onboarding needs a real insertion test. Reuse only the shipped
+    /// greeting or a dedicated tutorial; never choose arbitrary user text as
+    /// test output. The preference prevents an intentionally removed tutorial
+    /// from reappearing on every launch.
     pub(crate) fn ensure_onboarding_test_snippet(&mut self) {
-        let config_identity = self.path.to_string_lossy().into_owned();
         if !self.onboarding_visible
-            || self.onboarding_test_snippet_created_for.as_deref() == Some(config_identity.as_str())
-            || onboarding_test_snippet(&self.config).is_some()
             || self
-                .pending_save
-                .as_ref()
-                .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
+                .onboarding_test_snippet_created_for
+                .iter()
+                .any(|identity| crate::settings::matches_config_identity(identity, &self.path))
+            || self.onboarding_test_snippet_exists_or_queued()
+        {
+            return;
+        }
+        // Failure is reported by create_test_snippet itself; nothing follows.
+        let _ = self.add_onboarding_example();
+    }
+
+    /// The guide may be rendered before the asynchronous save that adds its
+    /// example has committed. Keep the create action unavailable while any
+    /// saved, queued, conflicted, or failed candidate already contains it.
+    pub(super) fn onboarding_test_snippet_save_pending(&self) -> bool {
+        self.pending_save
+            .as_ref()
+            .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
             || self
                 .queued_save
                 .as_ref()
@@ -185,15 +226,34 @@ impl GuiApp {
                 .conflicted_save
                 .as_ref()
                 .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
-            || self
-                .failed_save
-                .as_ref()
-                .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
-        {
-            return;
-        }
-        // Failure is reported by create_test_snippet itself; nothing follows.
-        let _ = self.add_onboarding_example();
+    }
+
+    pub(super) fn onboarding_test_snippet_save_failed(&self) -> bool {
+        self.failed_save
+            .as_ref()
+            .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
+    }
+
+    pub(super) fn onboarding_test_snippet_exists_or_queued(&self) -> bool {
+        onboarding_test_snippet(&self.config).is_some()
+            || self.onboarding_test_snippet_save_pending()
+            || self.onboarding_test_snippet_save_failed()
+    }
+
+    /// Do not construct an onboarding save that would exceed the library
+    /// limit after an already accepted background edit completes.
+    pub(crate) fn onboarding_library_at_capacity(&self) -> bool {
+        let maximum = wayexpand_core::limits::MAX_EXPANSIONS;
+        self.config.expansion.len() >= maximum
+            || [
+                self.pending_save.as_ref(),
+                self.queued_save.as_ref(),
+                self.conflicted_save.as_ref(),
+                self.failed_save.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|pending| pending.candidate.expansion.len() >= maximum)
     }
 
     /// Record the tutorial only after its config save has committed. The
@@ -201,23 +261,16 @@ impl GuiApp {
     /// writing it before an asynchronous config save succeeds could strand a
     /// first-run library with no example at all.
     pub(crate) fn record_onboarding_test_snippet_saved(&mut self) -> Result<(), String> {
-        let config_identity = self.path.to_string_lossy().into_owned();
         if !self.onboarding_visible
-            || self.onboarding_test_snippet_created_for.as_deref() == Some(config_identity.as_str())
+            || self
+                .onboarding_test_snippet_created_for
+                .iter()
+                .any(|identity| crate::settings::matches_config_identity(identity, &self.path))
             || onboarding_test_snippet(&self.config).is_none()
         {
             return Ok(());
         }
-        self.onboarding_test_snippet_created_for = Some(config_identity);
-        save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        )
-        .map_err(|error| error.to_string())
+        self.persist_onboarding_state(None, true, None)
     }
 
     /// Persist the pending-test state so a previously completed guide reopens
@@ -229,16 +282,8 @@ impl GuiApp {
         self.desktop_test_verified = false;
         self.desktop_test_verified_application = None;
         self.ensure_onboarding_test_snippet();
-        save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            false,
-            self.onboarding_test_snippet_created_for.clone(),
-        )
-        .err()
-        .map(|error| error.to_string())
+        self.persist_onboarding_state(Some(false), false, Some(true))
+            .err()
     }
 
     pub(super) fn start_onboarding_desktop_test(&mut self) {
@@ -274,45 +319,140 @@ impl GuiApp {
     }
 
     pub(crate) fn finish_onboarding(&mut self) {
-        if !self.expansion_observed() {
+        self.picker_start_waiting_for_save = false;
+        self.picker_start_finishes_onboarding = false;
+        if !self.expansion_observed()
+            || self.desktop_test_dialog_required && !self.desktop_test_verified
+        {
             self.onboarding_visible = true;
             self.status = Status::warning(self.strings.status_first_run_not_complete());
             return;
         }
-        self.persist_onboarding(self.strings.onboarding_complete_note());
+        // The verified result lives in memory even if its first disk write
+        // failed. Never mark onboarding complete while that report is still
+        // unsaved; the visible Finish setup action retries this write.
+        if !self.setup_record_saved {
+            let Some(record) = self.setup_record.as_ref() else {
+                self.onboarding_visible = true;
+                self.status = Status::warning(self.strings.verification_not_saved());
+                return;
+            };
+            if let Err(error) = crate::setup_record::save(record) {
+                self.onboarding_visible = true;
+                self.status = Status::warning(format!(
+                    "{} ({error})",
+                    self.strings.verification_not_saved()
+                ));
+                return;
+            }
+            self.setup_record_saved = true;
+        }
+        let completion_note = match self
+            .setup_record
+            .as_ref()
+            .and_then(|record| record.verification_method)
+        {
+            Some(crate::setup_record::VerificationMethod::MachineObserved) => {
+                self.strings.onboarding_complete_observed_note()
+            }
+            Some(crate::setup_record::VerificationMethod::UserConfirmed) | None => {
+                self.strings.onboarding_complete_note()
+            }
+        };
+        self.persist_onboarding(completion_note);
     }
 
     /// Dismiss the guide for good at the user's explicit request. Unlike
     /// finishing it, this records no real-application verification.
     pub(crate) fn skip_onboarding(&mut self) {
-        // Skipping records that nothing was verified, without erasing an
-        // earlier confirmed test.
-        let verified = self
-            .setup_record
-            .as_ref()
-            .is_some_and(|record| record.outcome == crate::setup_record::SetupOutcome::Verified);
-        if !verified {
+        self.picker_start_waiting_for_save = false;
+        self.picker_start_finishes_onboarding = false;
+        // Keep an earlier confirmed test only when no fresh test is pending.
+        // Once setup changes require retesting, skipping must not preserve
+        // the old result as current verification.
+        let verified = self.setup_record_saved
+            && (!self.desktop_test_dialog_required || self.desktop_test_verified)
+            && self.setup_record.as_ref().is_some_and(|record| {
+                record.outcome == crate::setup_record::SetupOutcome::Verified
+            });
+        let record_save_error = if !verified {
             let mut record = crate::setup_record::SetupRecord::skipped();
             record.inherit_application_checks(self.setup_record.as_ref());
-            if crate::setup_record::save(&record).is_ok() {
-                self.setup_record = Some(record);
+            let result = crate::setup_record::save(&record);
+            self.setup_record = Some(record);
+            match result {
+                Ok(()) => {
+                    self.setup_record_saved = true;
+                    None
+                }
+                Err(error) => {
+                    self.setup_record_saved = false;
+                    Some(error)
+                }
             }
+        } else {
+            None
+        };
+        let skipped_note = self.strings.onboarding_skipped_note();
+        // If a fresh test was required and the skipped outcome could not be
+        // written, keep that requirement on disk. Otherwise an older
+        // Verified report could survive the failed write and look current on
+        // the next launch.
+        let keep_test_required = record_save_error.is_some() && self.desktop_test_dialog_required;
+        let result = self.persist_onboarding_state(Some(true), false, Some(keep_test_required));
+        self.finish_onboarding_persistence(skipped_note, result);
+        if keep_test_required && self.onboarding_completed {
+            // The user's skip closes this session's guide, but the unresolved
+            // verification must be shown again after restart.
+            self.desktop_test_dialog_required = true;
         }
-        self.persist_onboarding(self.strings.onboarding_skipped_note());
+        // The explicit skip still dismisses the guide when only the optional
+        // setup report could not be saved. Make that durability loss visible
+        // instead of silently claiming the report is on disk.
+        if record_save_error.is_some() && self.onboarding_completed {
+            self.status = Status::warning(format!(
+                "{skipped_note} {}",
+                self.strings.setup_outcome_not_saved()
+            ));
+        }
     }
 
     /// Finish first run by choosing the safe copy-and-paste workflow. This
     /// closes the guide without claiming that automatic insertion works.
     pub(crate) fn finish_onboarding_with_copy_only(&mut self) {
-        let already_verified = self
+        self.picker_start_waiting_for_save = false;
+        self.picker_start_finishes_onboarding = false;
+        if !self.copy_only_picker_available() {
+            self.status = Status::warning(self.strings.onboarding_copy_only_unavailable());
+            return;
+        }
+        let already_verified = (!self.desktop_test_dialog_required || self.desktop_test_verified)
+            && self.setup_record.as_ref().is_some_and(|record| {
+                record.outcome == crate::setup_record::SetupOutcome::Verified
+            });
+        let already_copy_only = self
             .setup_record
             .as_ref()
-            .is_some_and(|record| record.outcome == crate::setup_record::SetupOutcome::Verified);
-        if !already_verified {
+            .is_some_and(|record| record.outcome == crate::setup_record::SetupOutcome::CopyOnly);
+        if already_verified || already_copy_only {
+            // Keep the existing report, but do not treat an in-memory record
+            // as durable merely because copy-only setup was selected.
+            if !self.setup_record_saved {
+                let Some(record) = self.setup_record.as_ref() else {
+                    self.status = Status::warning(self.strings.onboarding_copy_only_not_saved());
+                    return;
+                };
+                if crate::setup_record::save(record).is_err() {
+                    self.status = Status::warning(self.strings.onboarding_copy_only_not_saved());
+                    return;
+                }
+            }
+        } else {
             let mut record = crate::setup_record::SetupRecord::copy_only();
             record.inherit_application_checks(self.setup_record.as_ref());
             if crate::setup_record::save(&record).is_err() {
                 self.setup_record_saved = false;
+                self.setup_record = Some(record);
                 self.status = Status::warning(self.strings.onboarding_copy_only_not_saved());
                 return;
             }
@@ -322,14 +462,13 @@ impl GuiApp {
         self.persist_onboarding(self.strings.onboarding_copy_only_note());
     }
 
-    fn use_quick_picker_for_first_run(&mut self) {
-        self.open_copy_only_picker();
-        if !self.status.is_error() {
-            self.finish_onboarding_with_copy_only();
-        }
+    pub(crate) fn use_quick_picker_for_first_run(&mut self) {
+        self.start_copy_only_picker(true);
     }
 
     pub(crate) fn defer_onboarding(&mut self) {
+        self.picker_start_waiting_for_save = false;
+        self.picker_start_finishes_onboarding = false;
         // Let users continue working for this session while preserving the
         // incomplete state. They can still finish with the copy-only workflow
         // without claiming a real-application verification.
@@ -338,18 +477,29 @@ impl GuiApp {
     }
 
     pub(crate) fn open_copy_only_picker(&mut self) {
-        match crate::picker::focus_existing_picker() {
-            Ok(true) => {
-                self.status = Status::info(self.strings.status_picker_copy_only());
-                return;
-            }
-            Ok(false) => {}
-            Err(error) => {
-                self.status =
-                    Status::error(self.strings.status_picker_open_failed(error.to_string()));
-                return;
-            }
+        self.start_copy_only_picker(false);
+    }
+
+    /// Existing picker focus and new picker startup both run in the background
+    /// so slow acknowledgments never freeze the onboarding window.
+    fn start_copy_only_picker(&mut self, finish_onboarding: bool) {
+        if self.picker_start_receiver.is_some() {
+            self.picker_start_finishes_onboarding |= finish_onboarding;
+            return;
         }
+        let finish_onboarding = self.picker_start_finishes_onboarding || finish_onboarding;
+        if self.save_in_flight() || self.failed_save.is_some() {
+            self.picker_start_waiting_for_save = true;
+            self.picker_start_finishes_onboarding |= finish_onboarding;
+            self.status = Status::info(self.strings.status_picker_waiting_for_config_save());
+            return;
+        }
+        self.picker_start_waiting_for_save = false;
+        self.launch_copy_only_picker(finish_onboarding);
+    }
+
+    fn launch_copy_only_picker(&mut self, finish_onboarding: bool) {
+        self.picker_start_finishes_onboarding = false;
         let executable = match env::current_exe() {
             Ok(executable) => executable,
             Err(error) => {
@@ -360,40 +510,116 @@ impl GuiApp {
                 return;
             }
         };
-        match std::process::Command::new(executable)
-            .arg("--picker")
-            .arg("--copy-only")
-            .arg(&self.path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
+        let config_path = self.path.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        match thread::Builder::new()
+            .name("wayexpand-picker-startup".into())
+            .spawn(move || {
+                let result = (|| {
+                    if let Some(focus) = crate::picker::focus_existing_picker_copy_only()? {
+                        return Ok(Some(focus));
+                    }
+                    crate::picker::launch_copy_only_picker(&executable, &config_path)?;
+                    Ok(None)
+                })()
+                .map_err(|error: anyhow::Error| error.to_string());
+                let _ = sender.send(result);
+            }) {
             Ok(_) => {
-                self.status = Status::info(self.strings.status_picker_copy_only());
+                self.picker_start_receiver = Some(receiver);
+                self.picker_start_finishes_onboarding = finish_onboarding;
+                self.status = Status::info(self.strings.status_picker_opening());
             }
             Err(error) => {
+                self.picker_start_finishes_onboarding = false;
                 self.status =
                     Status::error(self.strings.status_picker_open_failed(error.to_string()));
             }
         }
     }
 
+    fn take_ready_picker_start(&mut self) -> Option<bool> {
+        if !self.picker_start_waiting_for_save
+            || self.save_in_flight()
+            || self.failed_save.is_some()
+        {
+            return None;
+        }
+        self.picker_start_waiting_for_save = false;
+        Some(self.picker_start_finishes_onboarding)
+    }
+
+    pub(crate) fn poll_picker_start(&mut self, ctx: &egui::Context) {
+        if self.picker_start_receiver.is_none() {
+            if let Some(finish_onboarding) = self.take_ready_picker_start() {
+                self.launch_copy_only_picker(finish_onboarding);
+            } else if self.picker_start_waiting_for_save && self.failed_save.is_none() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        let Some(receiver) = self.picker_start_receiver.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.picker_start_receiver = None;
+                let finish_onboarding =
+                    std::mem::replace(&mut self.picker_start_finishes_onboarding, false);
+                match result {
+                    Ok(Some(crate::picker::ExistingPickerFocus::Unconfirmed)) => {
+                        self.status =
+                            Status::warning(self.strings.status_picker_focus_unconfirmed());
+                    }
+                    Ok(Some(crate::picker::ExistingPickerFocus::Confirmed)) | Ok(None) => {
+                        self.status = Status::info(self.strings.status_picker_copy_only());
+                        if finish_onboarding {
+                            if self.save_in_flight() || self.failed_save.is_some() {
+                                self.status = Status::warning(
+                                    self.strings.status_picker_waiting_for_config_save(),
+                                );
+                            } else {
+                                self.finish_onboarding_with_copy_only();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.status = Status::error(self.strings.status_picker_open_failed(error));
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.picker_start_receiver = None;
+                self.picker_start_waiting_for_save = false;
+                self.picker_start_finishes_onboarding = false;
+                self.status = Status::error(
+                    self.strings
+                        .status_picker_open_failed("picker startup worker stopped"),
+                );
+            }
+        }
+    }
+
     fn persist_onboarding(&mut self, message: &str) {
-        self.onboarding_completed = true;
-        self.onboarding_visible = false;
-        self.desktop_test_dialog_required = false;
-        self.onboarding_show_troubleshooting = false;
-        match save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        ) {
-            Ok(()) => self.status = Status::success(message),
+        let result = self.persist_onboarding_state(Some(true), false, Some(false));
+        self.finish_onboarding_persistence(message, result);
+    }
+
+    fn finish_onboarding_persistence(&mut self, message: &str, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.onboarding_completed = true;
+                self.onboarding_visible = false;
+                self.desktop_test_dialog_required = false;
+                self.onboarding_show_troubleshooting = false;
+                self.status = Status::success(message);
+            }
             Err(error) => {
+                // Keep the guide visible and incomplete until the user's
+                // choice is durable. Otherwise the UI would dismiss setup
+                // for this session even though the next launch repeats it.
                 self.status = Status::warning(format!("{message} ({error})"));
             }
         }
@@ -404,6 +630,27 @@ impl GuiApp {
         self.onboarding_show_troubleshooting = false;
         self.ensure_onboarding_test_snippet();
         self.refresh_diagnostics(false);
+    }
+
+    /// Retry a transient failure to start the GUI's diagnostics and setup
+    /// workers without asking the user to close and relaunch the application.
+    pub(crate) fn retry_background_runtime(&mut self) {
+        self.runtime_unavailable = false;
+        self.daemon_reachable = None;
+        self.diagnostics_checked_at = None;
+        self.route_plan = None;
+        match self.start_runtime() {
+            Ok(()) => self.status = Status::info(self.strings.first_run_checking()),
+            Err(error) => {
+                eprintln!("WayExpand background runtime could not start: {error:#}");
+                self.runtime_unavailable = true;
+                self.daemon_reachable = None;
+                self.status = Status::error(self.strings.background_runtime_unavailable(
+                    self.clipboard_fallback_allowed(),
+                    self.copy_only_picker_available(),
+                ));
+            }
+        }
     }
 
     fn cancel_gnome_setup_resume(&mut self) {
@@ -516,57 +763,70 @@ impl GuiApp {
         let ibus_only = self.ibus_route_active() && (!daemon_running || control_only);
         let terminal_scoped_active_route =
             terminal_only_daemon && !ibus_only && !gnome_ibus && !kde_ibus;
-        let checking = self.daemon_reachable.is_none() && !ibus_only && !gnome_ibus && !kde_ibus;
+        let checking = !self.runtime_unavailable
+            && self.daemon_reachable.is_none()
+            && !ibus_only
+            && !gnome_ibus
+            && !kde_ibus;
         // A running IBus engine is only a configured GNOME route when GNOME
         // has registered and actually selected the source. A connection by
         // itself must never look like a working desktop integration.
-        let route_ready = if self.installation_audit.ready == Some(false) {
-            false
-        } else if gnome_ibus {
-            self.gnome_ibus_route_ready()
-        } else if kde_ibus {
-            self.ibus_route_active()
-                && self.ibus_check_state("manifest-scope")
-                    == wayexpand_backend_ibus::chain::IbusCheckState::Pass
-                && !(self.ibus_route.as_ref().is_some_and(|report| {
-                    report.check("desktop").is_some_and(|check| {
-                        check.problem_id == Some("WX-KWIN-IBUS-001")
-                            && check.state == wayexpand_backend_ibus::chain::IbusCheckState::Fail
-                    })
-                }))
-                && !self.paused
-        } else {
-            ibus_only && !self.paused
-                || route_connected
-                    && !daemon_matching_unavailable
-                    && daemon_build == Some(runtime::DaemonBuildState::Current)
-        };
+        let route_ready = !self.runtime_unavailable
+            && (if self.installation_audit.ready == Some(false) {
+                false
+            } else if gnome_ibus {
+                self.gnome_ibus_route_ready()
+            } else if kde_ibus {
+                self.ibus_route_active()
+                    && self.ibus_check_state("manifest-scope")
+                        == wayexpand_backend_ibus::chain::IbusCheckState::Pass
+                    && !(self.ibus_route.as_ref().is_some_and(|report| {
+                        report.check("desktop").is_some_and(|check| {
+                            check.problem_id == Some("WX-KWIN-IBUS-001")
+                                && check.state
+                                    == wayexpand_backend_ibus::chain::IbusCheckState::Fail
+                        })
+                    }))
+                    && !self.paused
+            } else {
+                ibus_only && !self.paused
+                    || route_connected
+                        && !daemon_matching_unavailable
+                        && daemon_build == Some(runtime::DaemonBuildState::Current)
+            });
         let test_snippet = onboarding_test_snippet(&self.config)
             .map(|expansion| (expansion.trigger.clone(), expansion.replacement.clone()));
+        let test_snippet_save_pending =
+            test_snippet.is_none() && self.onboarding_test_snippet_save_pending();
+        let test_snippet_save_failed =
+            test_snippet.is_none() && self.onboarding_test_snippet_save_failed();
+        let onboarding_library_full = self.onboarding_library_at_capacity();
         let picker_policy = crate::picker::PickerPolicy::merge(
             &self.config.organization,
             self.administrator_policy.as_ref(),
         );
         let picker_copy_allowed = picker_policy.clipboard_allowed;
         let picker_readiness = self.picker_readiness();
-        let picker_policy_notice = (!self.config.expansion.is_empty() && !picker_copy_allowed)
-            .then(|| match picker_readiness {
-                crate::picker::PickerReadiness::TypesDirectly => {
-                    if let Some(keys) = self
-                        .picker_shortcut
-                        .as_ref()
-                        .and_then(|shortcut| shortcut.keys.as_deref())
-                    {
-                        crate::lang::fill(
-                            self.strings.first_run_picker_direct_shortcut_with_keys(),
-                            &[&keys],
-                        )
-                    } else {
-                        self.strings.first_run_picker_direct_shortcut().to_owned()
-                    }
+        let picker_policy_notice = (!self.config.expansion.is_empty()
+            && !picker_copy_allowed
+            && self.administrator_policy.is_some())
+        .then(|| match picker_readiness {
+            crate::picker::PickerReadiness::TypesDirectly => {
+                if let Some(keys) = self
+                    .picker_shortcut
+                    .as_ref()
+                    .and_then(|shortcut| shortcut.keys.as_deref())
+                {
+                    crate::lang::fill(
+                        self.strings.first_run_picker_direct_shortcut_with_keys(),
+                        &[&keys],
+                    )
+                } else {
+                    self.strings.first_run_picker_direct_shortcut().to_owned()
                 }
-                readiness => self.strings.picker_readiness_detail(readiness),
-            });
+            }
+            readiness => self.strings.picker_readiness_detail(readiness),
+        });
         let sample_trigger = test_snippet
             .as_ref()
             .map(|(trigger, _)| trigger.clone())
@@ -593,6 +853,35 @@ impl GuiApp {
                         | super::Problem::RouteStatusUnknown
                 )
             );
+        // The dedicated first-run sample is known to be a selectable static
+        // entry, so the usual case avoids another scan of the library every
+        // frame. Inspect other entries only when no sample is available.
+        let quick_picker_available = picker_copy_allowed
+            && (test_snippet.is_some()
+                || crate::picker::copy_only_picker_available(&self.config, picker_copy_allowed));
+        // Consent-based routes can continue through guided setup after the
+        // user clicks Turn on. Raw evdev is a separate advanced choice and
+        // must not suppress the working copy-only path.
+        let route_setup_available = self.recommended_route.is_some()
+            || self.route_plan.as_ref().is_some_and(|plan| {
+                plan.routes.iter().any(|route| {
+                    matches!(
+                        route.standing,
+                        wayexpand_backend_selection::RouteStanding::Recommended
+                            | wayexpand_backend_selection::RouteStanding::Available
+                    )
+                }) || super::setup::consent_guided_setup_backend(Some(plan)).is_some()
+            });
+        let no_automatic_route = self.runtime_unavailable
+            || (!route_ready
+                && !setup_check_pending
+                && self.diagnostics_checked_at.is_some()
+                // A timestamp only says some diagnostics finished; if the
+                // route planner did not return a plan (for example because
+                // the daemon is off), setup is not known to be unavailable.
+                && self.route_plan.is_some()
+                && !route_setup_available);
+        let quick_picker_is_primary = quick_picker_available && no_automatic_route;
         let status_value = |key: &str| {
             self.daemon_status
                 .split(" · ")
@@ -611,6 +900,7 @@ impl GuiApp {
         let restart_command = restart_command.as_deref();
         let detail = |key: &str| self.strings.onboarding_route_detail(key).to_owned();
         let route_state_detail = match self.route_state {
+            _ if self.runtime_unavailable => detail("waiting"),
             _ if self.paused => detail("paused"),
             // A companion's own route state says nothing about the IBus route.
             _ if route_ready && terminal_scoped_active_route => detail("terminal_only_ready"),
@@ -664,16 +954,20 @@ impl GuiApp {
                 )
             })
         };
+        let test_observed = self.expansion_observed()
+            && (!self.desktop_test_dialog_required || self.desktop_test_verified);
         let outcome = first_run_outcome(
             route_ready,
             replacement_test_admitted,
+            quick_picker_available,
             test_snippet.is_some(),
-            self.expansion_observed(),
-            self.verification_status().is_some_and(|(record, stale)| {
-                stale.is_none()
-                    && record.verification_method
-                        == Some(crate::setup_record::VerificationMethod::MachineObserved)
-            }),
+            test_observed,
+            test_observed
+                && self.verification_status().is_some_and(|(record, stale)| {
+                    stale.is_none()
+                        && record.verification_method
+                            == Some(crate::setup_record::VerificationMethod::MachineObserved)
+                }),
         );
         let compatibility_replacement_active = compatibility_replacement_is_active(
             route_ready,
@@ -702,7 +996,16 @@ impl GuiApp {
             && self
                 .current_next_step()
                 .is_none_or(|(problem, _)| problem != super::Problem::InstallationIncomplete);
-        let compact_first_run = ui.available_width() < 400.0;
+        // The library pane shares the window with the guide. At common
+        // 800px-wide laptop windows, the guide itself is only about 500px
+        // wide; use its compact header there so the first desktop action
+        // remains visible above the fold.
+        let compact_first_run = ui.available_width() < 700.0 || ui.available_height() < 420.0;
+        // At the minimum supported window height, the desktop action can fall
+        // below the first visible area. Put the same primary action in the
+        // status card there, and leave the normal-height layout unchanged.
+        let turn_on_in_summary =
+            not_turned_on && !no_automatic_route && ui.available_height() < 420.0;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("first_run_guide")
@@ -722,9 +1025,15 @@ impl GuiApp {
                     );
                     ui.label(
                         RichText::new(if !picker_copy_allowed {
-                            self.strings.welcome_intro_insert_only()
+                            if self.administrator_policy.is_none() {
+                                self.strings.welcome_intro_policy_unreadable()
+                            } else {
+                                self.strings.welcome_intro_insert_only()
+                            }
                         } else if test_snippet.is_some() {
                             self.strings.welcome_intro()
+                        } else if test_snippet_save_pending {
+                            self.strings.welcome_intro_preparing_example()
                         } else {
                             self.strings.welcome_intro_needs_example()
                         })
@@ -774,8 +1083,21 @@ impl GuiApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(if setup_check_pending {
+                            RichText::new(if self.runtime_unavailable {
+                                self.strings.background_runtime_unavailable(
+                                    self.clipboard_fallback_allowed(),
+                                    self.copy_only_picker_available(),
+                                )
+                            } else if setup_check_pending {
                                 self.strings.first_run_checking()
+                            } else if no_automatic_route
+                                && outcome == FirstRunOutcome::SetupIncomplete
+                            {
+                                if quick_picker_available {
+                                    self.strings.outcome_picker_ready()
+                                } else {
+                                    first_run_outcome_label(&self.strings, outcome)
+                                }
                             } else if not_turned_on && outcome == FirstRunOutcome::SetupIncomplete {
                                 self.strings.outcome_not_turned_on()
                             } else {
@@ -795,15 +1117,13 @@ impl GuiApp {
                                 },
                             ),
                         );
-                        if !self.config.expansion.is_empty() && picker_copy_allowed {
+                        if quick_picker_available {
                             // Copy and paste is the clear next action only
                             // when this desktop has no automatic route to set
                             // up. Otherwise step 1 carries the one primary
                             // action (Turn on, a repair, or a recheck), and
                             // two highlighted buttons would compete.
-                            let no_automatic_route =
-                                !route_ready && !setup_check_pending && recommendation.is_none();
-                            let quick_picker_button = if !no_automatic_route {
+                            let quick_picker_button = if !quick_picker_is_primary {
                                 ui.button(self.strings.first_run_use_quick_picker())
                             } else {
                                 theme::primary_button(
@@ -814,6 +1134,24 @@ impl GuiApp {
                             };
                             if quick_picker_button.clicked() {
                                 self.use_quick_picker_for_first_run();
+                            }
+                        }
+                        if self.runtime_unavailable {
+                            let retry_button = if quick_picker_available {
+                                theme::secondary_button(
+                                    ui,
+                                    palette,
+                                    self.strings.first_run_retry_background(),
+                                )
+                            } else {
+                                theme::primary_button(
+                                    ui,
+                                    palette,
+                                    self.strings.first_run_retry_background(),
+                                )
+                            };
+                            if retry_button.clicked() {
+                                self.retry_background_runtime();
                             }
                         }
                         if ui.small_button(self.strings.onboarding_defer()).clicked() {
@@ -827,6 +1165,9 @@ impl GuiApp {
                             self.skip_onboarding();
                         }
                     });
+                    if turn_on_in_summary {
+                        self.turn_on_button(ui, palette, !quick_picker_is_primary);
+                    }
                     if let Some(notice) = picker_policy_notice {
                         ui.label(RichText::new(notice).color(palette.warning));
                     }
@@ -842,16 +1183,15 @@ impl GuiApp {
                     );
                     ui.indent("first_run_connect", |ui| {
                         ui.label(
-                            RichText::new(self.strings.onboarding_desktop(&desktop, is_wayland))
-                                .small()
-                                .color(palette.muted),
-                        );
-                        ui.label(
-                            RichText::new(self.strings.onboarding_integration_state(
-                                checking,
-                                route_ready,
-                                recommendation,
-                            ))
+                            RichText::new(if self.runtime_unavailable {
+                                self.strings.onboarding_integration_unavailable()
+                            } else {
+                                self.strings.onboarding_integration_state(
+                                    checking,
+                                    route_ready,
+                                    recommendation,
+                                )
+                            })
                             .strong()
                             .color(if route_ready {
                                 palette.success
@@ -873,11 +1213,50 @@ impl GuiApp {
                                 problem == super::Problem::InstallationIncomplete
                             }))
                         {
-                            ui.label(
-                                RichText::new(self.strings.onboarding_turn_on_help())
+                            if self.runtime_unavailable {
+                                // The card above already explains that route
+                                // checks are unavailable and offers retry. Do
+                                // not turn missing evidence into a claim that
+                                // no safe route exists.
+                            } else if no_automatic_route {
+                                ui.label(
+                                    RichText::new(self.strings.onboarding_no_automatic_route_help(
+                                        quick_picker_available,
+                                        picker_copy_allowed,
+                                    ))
                                     .color(palette.muted),
-                            );
-                            self.turn_on_button(ui, palette);
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    if theme::secondary_button(
+                                        ui,
+                                        palette,
+                                        self.strings.first_run_check_again(),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.refresh_diagnostics(true);
+                                    }
+                                    if not_turned_on
+                                        && theme::secondary_button(
+                                            ui,
+                                            palette,
+                                            self.strings.onboarding_open_diagnostics(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.diagnostics_open = true;
+                                        self.refresh_diagnostics(false);
+                                    }
+                                });
+                            } else {
+                                ui.label(
+                                    RichText::new(self.strings.onboarding_turn_on_help())
+                                        .color(palette.muted),
+                                );
+                                if !turn_on_in_summary {
+                                    self.turn_on_button(ui, palette, !quick_picker_is_primary);
+                                }
+                            }
                             if self.status.is_error() {
                                 ui.colored_label(palette.danger, self.status.text());
                                 ui.label(
@@ -905,7 +1284,7 @@ impl GuiApp {
                                 Some((problem, action)) => {
                                     ui.colored_label(
                                         palette.warning,
-                                        self.strings.problem_text(problem),
+                                        self.strings.user_problem_text(problem),
                                     );
                                     let help = match problem {
                                         super::Problem::InputSourceNotSetUp => {
@@ -919,8 +1298,18 @@ impl GuiApp {
                                     if let Some(help) = help {
                                         ui.label(RichText::new(help).color(palette.muted));
                                     }
+                                    let picker_available = self.copy_only_picker_available();
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui
+                                        if action == super::NextAction::QuickPicker
+                                            && !picker_available
+                                        {
+                                            ui.label(
+                                                RichText::new(
+                                                    self.strings.onboarding_copy_only_unavailable(),
+                                                )
+                                                .color(palette.warning),
+                                            );
+                                        } else if ui
                                             .add_enabled_ui(!busy, |ui| {
                                                 theme::primary_button(
                                                     ui,
@@ -1005,7 +1394,7 @@ impl GuiApp {
                             && current_backend.is_some_and(|backend| backend != "ibus")
                         {
                             ui.label(
-                                RichText::new(self.strings.onboarding_ibus_field_limitation())
+                                RichText::new(self.onboarding_ibus_field_limitation())
                                     .small()
                                     .color(palette.muted),
                             );
@@ -1042,12 +1431,13 @@ impl GuiApp {
                                     palette.success,
                                     RichText::new(trigger).strong().monospace(),
                                 );
-                                if theme::secondary_button(
-                                    ui,
-                                    palette,
-                                    self.strings.first_run_copy_trigger(),
-                                )
-                                .clicked()
+                                if picker_copy_allowed
+                                    && theme::secondary_button(
+                                        ui,
+                                        palette,
+                                        self.strings.first_run_copy_trigger(),
+                                    )
+                                    .clicked()
                                 {
                                     ui.ctx().copy_text(trigger.clone());
                                     self.status =
@@ -1058,6 +1448,33 @@ impl GuiApp {
                                 self.strings.first_run_expected_output(),
                                 &[replacement],
                             ));
+                        } else if test_snippet_save_pending {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(self.strings.status_saving())
+                                        .color(palette.muted),
+                                );
+                            });
+                        } else if test_snippet_save_failed {
+                            ui.colored_label(
+                                palette.warning,
+                                self.strings.onboarding_test_snippet_save_failed(),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !self.save_in_flight(),
+                                    egui::Button::new(self.strings.retry_save()),
+                                )
+                                .clicked()
+                            {
+                                self.retry_failed_save();
+                            }
+                        } else if onboarding_library_full {
+                            ui.colored_label(
+                                palette.warning,
+                                self.strings.onboarding_snippet_capacity_reached(),
+                            );
                         } else {
                             ui.label(
                                 RichText::new(self.strings.onboarding_snippet_help())
@@ -1109,7 +1526,22 @@ impl GuiApp {
                         ),
                     );
                     ui.indent("first_run_test", |ui| {
-                        if matches!(
+                        let copy_only_selected = self.onboarding_visible
+                            && quick_picker_available
+                            && self.setup_record.as_ref().is_some_and(|record| {
+                                record.outcome == crate::setup_record::SetupOutcome::CopyOnly
+                            });
+                        if copy_only_selected {
+                            ui.label(
+                                RichText::new(self.strings.onboarding_copy_only_note())
+                                    .color(palette.muted),
+                            );
+                            if theme::primary_button(ui, palette, self.strings.onboarding_finish())
+                                .clicked()
+                            {
+                                self.finish_onboarding_with_copy_only();
+                            }
+                        } else if matches!(
                             outcome,
                             FirstRunOutcome::WorkingInTestedApplication
                                 | FirstRunOutcome::UserConfirmedInTestedApplication
@@ -1131,21 +1563,40 @@ impl GuiApp {
                                     self.strings.confirmed_in_application(application)
                                 },
                             );
-                        } else if !route_ready {
-                            ui.label(
-                                RichText::new(self.strings.first_run_test_needs_connection())
-                                    .color(palette.muted),
-                            );
+                            if self.onboarding_visible
+                                && theme::primary_button(
+                                    ui,
+                                    palette,
+                                    self.strings.onboarding_finish(),
+                                )
+                                .clicked()
+                            {
+                                self.finish_onboarding();
+                            }
                         } else if test_snippet.is_none() {
                             ui.label(
                                 RichText::new(self.strings.first_run_test_needs_snippet())
                                     .color(palette.muted),
                             );
-                        } else if !replacement_test_admitted {
-                            ui.colored_label(
-                                palette.warning,
-                                self.strings.authorize_or_use_picker(),
+                        } else if !route_ready && quick_picker_available {
+                            ui.label(
+                                RichText::new(self.strings.first_run_test_needs_connection())
+                                    .color(palette.muted),
                             );
+                        } else if !route_ready {
+                            ui.label(
+                                RichText::new(
+                                    self.strings.first_run_test_needs_connection_insert_only(),
+                                )
+                                .color(palette.muted),
+                            );
+                        } else if !replacement_test_admitted {
+                            let consent_help = if quick_picker_available {
+                                self.strings.authorize_or_use_picker()
+                            } else {
+                                self.strings.authorize_when_picker_unavailable()
+                            };
+                            ui.colored_label(palette.warning, consent_help);
                             if theme::primary_button(
                                 ui,
                                 palette,
@@ -1222,7 +1673,14 @@ impl GuiApp {
                         RichText::new(self.strings.step_shortcut_title()).color(palette.muted),
                     )
                     .id_salt("first_run_optional_picker_shortcut")
-                    .default_open(false)
+                    // When policy forbids clipboard use, a verified direct
+                    // picker is still available through a desktop shortcut.
+                    // Surface that path immediately instead of hiding the
+                    // only permitted picker workflow under an optional step.
+                    .default_open(
+                        !picker_copy_allowed
+                            && picker_readiness == crate::picker::PickerReadiness::TypesDirectly,
+                    )
                     .show(ui, |ui| {
                         match (&self.picker_shortcut, &shortcut_keys) {
                             (_, Some(keys)) => {
@@ -1435,29 +1893,34 @@ mod guided_setup_tests {
     #[test]
     fn first_run_outcome_requires_a_ready_route_and_a_real_app_confirmation() {
         assert_eq!(
-            first_run_outcome(false, false, false, false, false),
+            first_run_outcome(false, false, false, false, false, false),
             FirstRunOutcome::SetupIncomplete
         );
         assert_eq!(
-            first_run_outcome(false, true, true, true, true),
+            first_run_outcome(false, true, true, true, true, true),
             FirstRunOutcome::SetupIncomplete,
             "a stale success cannot hide an unavailable route"
         );
         assert_eq!(
-            first_run_outcome(true, true, true, false, false),
+            first_run_outcome(true, true, true, true, false, false),
             FirstRunOutcome::ConfiguredAwaitingTest
         );
         assert_eq!(
-            first_run_outcome(true, true, true, true, true),
+            first_run_outcome(true, true, true, true, true, true),
             FirstRunOutcome::WorkingInTestedApplication
         );
         assert_eq!(
-            first_run_outcome(true, false, true, true, true),
+            first_run_outcome(true, false, true, true, true, true),
             FirstRunOutcome::SafeFallback,
             "a consent change invalidates the previous ready state"
         );
         assert_eq!(
-            first_run_outcome(true, true, false, true, true),
+            first_run_outcome(true, false, false, true, true, true),
+            FirstRunOutcome::SetupConsentRequired,
+            "do not recommend copy and paste when policy blocks the clipboard"
+        );
+        assert_eq!(
+            first_run_outcome(true, true, true, false, true, true),
             FirstRunOutcome::ConfiguredAwaitingTest,
             "removing the test snippet invalidates the previous ready state"
         );
@@ -1476,12 +1939,51 @@ mod guided_setup_tests {
         );
         assert_eq!(
             first_run_outcome_label(&strings, FirstRunOutcome::SafeFallback),
-            "Automatic replacement unavailable · copy and paste"
+            "Automatic replacement needs review · copy and paste is available"
+        );
+        assert_eq!(
+            first_run_outcome_label(&strings, FirstRunOutcome::SetupConsentRequired),
+            "Review setup before testing"
         );
         assert_eq!(
             first_run_outcome_label(&strings, FirstRunOutcome::SetupIncomplete),
             "Automatic expansion needs attention"
         );
+    }
+
+    #[test]
+    fn policy_blocked_setup_outcome_is_localized() {
+        let english = crate::lang::Strings::new(crate::lang::Language::English)
+            .outcome_review_setup()
+            .to_owned();
+        assert_eq!(english, "Review setup before testing");
+        for language in [
+            crate::lang::Language::German,
+            crate::lang::Language::Indonesian,
+        ] {
+            assert_ne!(
+                crate::lang::Strings::new(language).outcome_review_setup(),
+                english,
+                "the setup outcome should be translated for {language:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_route_help_only_recommends_quick_picker_when_it_is_available() {
+        let strings = crate::lang::Strings::new(crate::lang::Language::English);
+        let copy_fallback = strings.onboarding_no_automatic_route_help(true, true);
+        assert!(copy_fallback.contains("use Quick Picker above"));
+        assert!(copy_fallback.contains("the rest of WayExpand remain available"));
+
+        let no_snippets = strings.onboarding_no_automatic_route_help(false, true);
+        assert!(no_snippets.contains("Add or import a snippet"));
+        assert!(!no_snippets.contains("Use Quick Picker"));
+
+        let policy_blocked = strings.onboarding_no_automatic_route_help(false, false);
+        assert!(policy_blocked.contains("ask your administrator"));
+        assert!(policy_blocked.contains("library remains available"));
+        assert!(!policy_blocked.contains("Use Quick Picker"));
     }
 
     #[test]
@@ -1641,7 +2143,81 @@ mod guided_setup_tests {
 #[cfg(test)]
 mod tests {
     use super::onboarding_test_snippet;
+    use crate::status::StatusTone;
     use wayexpand_core::{Config, ExpansionConfig};
+
+    #[test]
+    fn failed_onboarding_persistence_keeps_the_guide_open() {
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-gui-onboarding-prefs-failure-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut app = crate::GuiApp::load(path.clone()).unwrap();
+        app.onboarding_completed = false;
+        app.onboarding_visible = true;
+        app.desktop_test_dialog_required = true;
+        app.onboarding_show_troubleshooting = true;
+
+        app.finish_onboarding_persistence("done", Err("disk full".into()));
+
+        assert!(!app.onboarding_completed);
+        assert!(app.onboarding_visible);
+        assert!(app.desktop_test_dialog_required);
+        assert!(app.onboarding_show_troubleshooting);
+        assert_eq!(app.status.tone_for_test(), StatusTone::Warning);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn copy_only_picker_waits_until_pending_library_changes_are_saved() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-gui-picker-pending-save-{}-{suffix}.toml",
+            std::process::id()
+        ));
+        let mut app = crate::GuiApp::load(path.clone()).unwrap();
+        let (sender, _receiver) = std::sync::mpsc::sync_channel(1);
+        app.runtime_sender = Some(sender);
+        let mut candidate = app.config.clone();
+        candidate.settings.allow_clipboard = !candidate.settings.allow_clipboard;
+        assert!(app.queue_save_config(candidate, crate::SaveIntent::Settings));
+        assert!(app.save_in_flight());
+
+        app.start_copy_only_picker(true);
+
+        assert!(app.picker_start_receiver.is_none());
+        assert!(app.picker_start_waiting_for_save);
+        assert!(app.picker_start_finishes_onboarding);
+        assert!(!app.onboarding_completed);
+        assert_eq!(
+            app.status.text(),
+            crate::lang::Strings::new(crate::lang::Language::English)
+                .status_picker_waiting_for_config_save()
+        );
+        assert_eq!(app.status.tone_for_test(), StatusTone::Info);
+        assert_eq!(app.take_ready_picker_start(), None);
+        app.pending_save = None;
+        app.failed_save = Some(crate::PendingSave {
+            request_id: 0,
+            candidate: app.config.clone(),
+            base: app.config.clone(),
+            preview_revision: 0,
+            intent: crate::SaveIntent::Settings,
+            attempts: 0,
+        });
+        assert_eq!(app.take_ready_picker_start(), None);
+        app.failed_save = None;
+        assert_eq!(app.take_ready_picker_start(), Some(true));
+        assert!(!app.picker_start_waiting_for_save);
+        drop(app);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn first_run_uses_only_the_global_harmless_tutorial_snippet() {

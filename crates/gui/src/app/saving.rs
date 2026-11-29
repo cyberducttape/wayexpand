@@ -2,6 +2,11 @@
 
 use crate::*;
 
+enum SaveDispatchFailure {
+    QueueFull(Box<PendingSave>),
+    WorkerStopped(Box<PendingSave>),
+}
+
 impl GuiApp {
     pub(crate) fn remember_undo(&mut self, previous: Config) {
         let Some(entry) = UndoEntry::between(&previous, &self.config) else {
@@ -36,7 +41,10 @@ impl GuiApp {
             intent,
             attempts: 0,
         };
-        if self.pending_save.is_some() || self.conflicted_save.is_some() {
+        if self.pending_save.is_some()
+            || self.queued_save.is_some()
+            || self.conflicted_save.is_some()
+        {
             // Candidates are derived from `self.config`, which does not yet
             // hold the save in flight. Keep every queued change by folding
             // it into the queue rather than replacing it.
@@ -51,12 +59,42 @@ impl GuiApp {
     }
 
     pub(crate) fn dispatch_save(&mut self, pending: PendingSave) -> bool {
-        self.try_dispatch_save(pending).is_none()
+        match self.try_dispatch_save(pending) {
+            Ok(()) => true,
+            Err(failure) => self.retain_dispatch_failure(failure),
+        }
+    }
+
+    fn retain_dispatch_failure(&mut self, failure: SaveDispatchFailure) -> bool {
+        match failure {
+            SaveDispatchFailure::QueueFull(pending) => {
+                // Temporary backpressure: retain the edit and retry from the
+                // GUI event loop when the bounded worker queue has capacity.
+                self.defer_save_for_retry(*pending);
+                true
+            }
+            SaveDispatchFailure::WorkerStopped(pending) => {
+                // A disconnected worker will never accept another request.
+                // Keep the edit in the explicit retry/discard surface instead
+                // of spinning forever on a retry timer.
+                self.keep_failed_save(*pending);
+                self.status = Status::error(self.strings.background_runtime_stopped());
+                false
+            }
+        }
+    }
+
+    fn defer_save_for_retry(&mut self, pending: PendingSave) {
+        self.queued_save = Some(match self.queued_save.take() {
+            Some(queued) => combine_changes(queued, pending),
+            None => pending,
+        });
+        self.save_retry_at = Some(Instant::now() + BUSY_SAVE_RETRY_DELAY);
     }
 
     /// Start saving `pending`, or hand it back if the background queue is
-    /// full so the caller can keep it.
-    fn try_dispatch_save(&mut self, pending: PendingSave) -> Option<PendingSave> {
+    /// full so the change can be retained for retry.
+    fn try_dispatch_save(&mut self, pending: PendingSave) -> Result<(), SaveDispatchFailure> {
         let request_id = pending.request_id;
         let Some(sender) = self.runtime_sender.as_ref() else {
             // Headless unit tests construct GuiApp without the application
@@ -69,24 +107,28 @@ impl GuiApp {
             );
             self.pending_save = Some(pending);
             self.finish_save(request_id, result);
-            return None;
+            return Ok(());
         };
-        if sender
-            .try_send(runtime::Request::SaveConfig {
-                request_id,
-                path: self.path.clone(),
-                candidate: Box::new(pending.candidate.clone()),
-                base_document: Box::new(self.config_document.clone()),
-                expected_revision: self.config_revision.clone(),
-            })
-            .is_err()
-        {
-            self.status = Status::warning(self.strings.status_save_busy());
-            return Some(pending);
+        let request = runtime::Request::SaveConfig {
+            request_id,
+            path: self.path.clone(),
+            candidate: Box::new(pending.candidate.clone()),
+            base_document: Box::new(self.config_document.clone()),
+            expected_revision: self.config_revision.clone(),
+        };
+        match sender.try_send(request) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.status = Status::warning(self.strings.status_save_busy());
+                return Err(SaveDispatchFailure::QueueFull(Box::new(pending)));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                return Err(SaveDispatchFailure::WorkerStopped(Box::new(pending)));
+            }
         }
         self.pending_save = Some(pending);
         self.status = Status::info(self.strings.status_saving());
-        None
+        Ok(())
     }
 
     /// Keep a change that could not be saved for an explicit retry or
@@ -97,6 +139,23 @@ impl GuiApp {
             None => change,
         });
         self.close_warned_failed_save = false;
+    }
+
+    /// Retain every edit whose completion may have been lost when the
+    /// background runtime disconnected. A successful channel send only
+    /// means the request was queued; it does not prove that it was saved.
+    pub(crate) fn retain_unsaved_after_runtime_disconnect(&mut self) {
+        for change in [
+            self.pending_save.take(),
+            self.queued_save.take(),
+            self.conflicted_save.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.keep_failed_save(change);
+        }
+        self.save_retry_at = None;
     }
 
     /// Keep the change that was waiting on a conflict reload that failed.
@@ -135,8 +194,8 @@ impl GuiApp {
                     attempts: 0,
                     ..failed
                 };
-                if let Some(retry) = self.try_dispatch_save(retry) {
-                    self.keep_failed_save(retry);
+                if let Err(failure) = self.try_dispatch_save(retry) {
+                    self.retain_dispatch_failure(failure);
                 }
             }
             Err(conflicts) => {
@@ -148,6 +207,10 @@ impl GuiApp {
 
     pub(crate) fn discard_failed_save(&mut self) {
         if self.failed_save.take().is_some() {
+            // A picker launch queued behind this save must not run against a
+            // library the user explicitly chose not to persist.
+            self.picker_start_waiting_for_save = false;
+            self.picker_start_finishes_onboarding = false;
             self.close_warned_failed_save = false;
             self.status = Status::info(self.strings.status_unsaved_change_discarded());
         }
@@ -160,6 +223,7 @@ impl GuiApp {
         let Some(mut queued) = self.queued_save.take() else {
             return;
         };
+        self.save_retry_at = None;
         if queued.base != self.config {
             // Replay the change onto the configuration that now holds the
             // earlier save; writing the stale snapshot would revert it.
@@ -175,12 +239,13 @@ impl GuiApp {
                 }
                 Err(conflicts) => {
                     self.status = Status::error(self.strings.status_not_saved_conflict(&conflicts));
+                    self.keep_failed_save(queued);
                     return;
                 }
             }
         }
-        if let Some(queued) = self.try_dispatch_save(queued) {
-            self.keep_failed_save(queued);
+        if let Err(failure) = self.try_dispatch_save(queued) {
+            self.retain_dispatch_failure(failure);
         }
     }
 
@@ -423,8 +488,24 @@ impl GuiApp {
     pub(crate) fn set_saved_status(&mut self, status: Status) {
         self.invalidate_preview();
         self.clear_command_preview();
+        if self.runtime_unavailable {
+            self.retry_background_runtime();
+        }
         let Some(sender) = self.runtime_sender.as_ref() else {
-            self.status = status;
+            self.status = if self.runtime_unavailable {
+                status.with_caveat(
+                    self.strings.status_daemon_not_reloaded(
+                        self.strings
+                            .background_runtime_unavailable(
+                                self.clipboard_fallback_allowed(),
+                                self.copy_only_picker_available(),
+                            )
+                            .to_owned(),
+                    ),
+                )
+            } else {
+                status
+            };
             return;
         };
         match sender.try_send(runtime::Request::Control {
@@ -445,8 +526,18 @@ impl GuiApp {
         if self.pending_reload_revision.is_some() {
             return;
         }
+        if self.runtime_unavailable {
+            self.retry_background_runtime();
+        }
         let Some(sender) = self.runtime_sender.as_ref() else {
-            self.status = Status::error(self.strings.background_runtime_stopped());
+            self.status = Status::error(if self.runtime_unavailable {
+                self.strings.background_runtime_unavailable(
+                    self.clipboard_fallback_allowed(),
+                    self.copy_only_picker_available(),
+                )
+            } else {
+                self.strings.background_runtime_stopped()
+            });
             return;
         };
         match sender.try_send(runtime::Request::ReloadConfig {
@@ -489,16 +580,24 @@ impl GuiApp {
         match merged {
             Ok(candidate) => {
                 let base = self.config.clone();
-                if let Some(merged) = self.try_dispatch_save(PendingSave {
+                let mut merged = PendingSave {
                     candidate,
                     base,
                     ..conflicted
-                }) {
-                    self.keep_failed_save(merged);
+                };
+                if let Some(queued) = self.queued_save.take() {
+                    merged = combine_changes(merged, queued);
+                }
+                if let Err(failure) = self.try_dispatch_save(merged) {
+                    self.retain_dispatch_failure(failure);
                 }
             }
             Err(conflicts) => {
-                self.queued_save = None;
+                let retained = match self.queued_save.take() {
+                    Some(queued) => combine_changes(conflicted, queued),
+                    None => conflicted,
+                };
+                self.keep_failed_save(retained);
                 self.status = Status::error(self.strings.status_not_saved_conflict(&conflicts));
             }
         }

@@ -194,6 +194,7 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
         },
     });
     let action_broker_resources = crate::services::broker_resource_headroom();
+    let daemon_resources = crate::services::daemon_resource_headroom();
     let ibus_route = crate::commands::ibus::report_json(
         &wayexpand_backend_ibus::chain::diagnose(),
         &crate::commands::ibus::RouteOverlap::from_status(daemon_status_snapshot.as_ref()),
@@ -242,6 +243,7 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
             "production_readiness": production_readiness,
             "action_broker": broker,
             "action_broker_resources": action_broker_resources,
+            "daemon_resources": daemon_resources,
             "ibus": {
                 "installed": ibus_installed,
                 "status": if ibus_installed { "available to configure" } else { "not installed" },

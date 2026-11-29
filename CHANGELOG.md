@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GUI menu now opens Quick Picker in copy-only mode when clipboard use is
+  allowed, so users can reopen it without first configuring a desktop shortcut.
+- `scripts/wlroots-live-certification.sh` guides a reviewer through live
+  certification of the input-method-v2 route on a real Sway or Hyprland
+  desktop with a physical keyboard, as `scripts/kde-live-certification.sh`
+  does for IBus on KDE. It checks that the installed CLI and the running
+  daemon are the certified commit, the daemon is on input-method-v2 and the
+  window tracker is connected, then reuses the live driver (renamed
+  `scripts/live-certification-driver.sh`, now accepting either route).
 - The IBus engine now serves the same snippet library as the daemon. It
   used to read only the primary configuration file, so snippets in
   `snippets.d/`, organization layers in `/etc/wayexpand/snippets.d/` and

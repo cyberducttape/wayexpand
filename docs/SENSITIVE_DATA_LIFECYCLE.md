@@ -9,11 +9,11 @@ may retain copies outside the ownership controls listed here.
 
 | Data | Main owners and boundaries | Current controls and limits |
 |---|---|---|
-| Raw typed characters | Input backend, event queue, engine matcher | The engine wipes owned `InputEvent::Text` after processing and wipes its matcher buffer. `TextChar` avoids a heap copy on supported routes. Earlier backend/event copies are outside that final owner. |
+| Raw typed characters | Input backend, event queue, engine matcher | The engine wipes owned `InputEvent::Text` after processing and wipes its matcher buffer. `TextChar` avoids a heap copy on supported routes. Evdev and IBus queues wipe abandoned events when drained or dropped; the input-method queue also clears retained surrounding context. Backend libraries, IPC/kernel buffers, and events already handed to another process remain outside this ownership boundary. |
 | Command output | Child process pipes, worker result, command cache, template renderer | Output is moved into `SensitiveText`; cache expiry and drop wipe owned text. OS pipe buffers and child-process copies are external. |
 | Clipboard content | Clipboard worker/prefetch slot, template renderer, replacement result | Clipboard reads move into protected template output where possible; prefetch and desktop clipboard machinery can have other copies. Clipboard history behavior depends on compositor/manager. |
 | Replacement text | Engine result, output transaction, backend request, target app | Engine results and transaction text use `SensitiveText`; backend/protocol buffers and the receiving application may retain copies. Delivery confirmation describes the backend contract, not erasure. |
-| Form values | GUI input, daemon IPC, `FormValues`, template renderer | `FormValues` redacts Debug and wipes value strings on drop. GUI widgets, serialized IPC frames, temporary deserialization buffers, and map keys are not all protected by the same type. |
+| Form values | GUI input, daemon IPC, `FormValues`, template renderer | `FormValues` redacts Debug and wipes value strings on drop. Standalone GUI form fields are held in a wiping owner, and JSON output is encoded in `SensitiveText` before writing. GUI widgets, serialized daemon IPC frames, temporary deserialization buffers, and map keys are not all protected by the same type. |
 | Secrets | Template context, command environment/arguments, subprocess | Access is policy-gated and command output is protected after capture. Environment/argv strings are ordinary OS process data and can be copied by the child or inspected by same-UID tools. Avoid putting secrets in argv. |
 | Undo data | Engine undo state | Owned replacement text is protected and cleared on invalidation; copies already passed to an output backend or target remain outside the engine. |
 
@@ -31,8 +31,11 @@ sockets. Optional per-action Landlock/seccomp controls therefore remain
 important. Configured `capability_profile` values require an explicit action
 sandbox with direct network socket denial. The currently supported labels are
 `text-generation` and `local-diagnostics`; they do not grant additional access
-by themselves. Filesystem access is still the explicit `read_paths` and
-`write_paths` policy (plus the selected runtime profile).
+by themselves and reject environment inheritance or forwarding. Filesystem
+access is still the explicit `read_paths` and `write_paths` policy (plus the
+selected runtime profile). Explicitly granted paths may contain credentials,
+and same-UID processes or local Unix-socket proxies remain outside this
+per-action boundary.
 
 Remote diagnostics and deployment profiles are intentionally not available in
 the packaged runner: the service denies IP networking globally, while local

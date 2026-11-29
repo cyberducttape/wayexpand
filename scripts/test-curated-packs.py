@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,8 +27,25 @@ def main() -> None:
     cli = sys.argv[1] if len(sys.argv) > 1 else "target/debug/wayexpand"
     root = Path(__file__).resolve().parents[1]
     packs = root / "packs"
+    pack_paths = sorted(
+        path for path in packs.iterdir() if (path / "wayexpand-pack.toml").is_file()
+    )
+    pack_names = {path.name for path in pack_paths}
+    pack_doc = (root / "docs/PACKS.md").read_text()
+    documented_count = re.search(r"catalog contains (\d+) optional packs", pack_doc)
+    documented_names = set(re.findall(r"^\| `([^`]+)` \|", pack_doc, re.MULTILINE))
+    if documented_count is None or int(documented_count.group(1)) != len(pack_names):
+        raise SystemExit(
+            f"docs/PACKS.md pack count does not match the {len(pack_names)} curated packs"
+        )
+    if documented_names != pack_names:
+        missing = sorted(pack_names - documented_names)
+        extra = sorted(documented_names - pack_names)
+        raise SystemExit(
+            f"docs/PACKS.md catalog entries differ from packs (missing={missing}, extra={extra})"
+        )
     checked = 0
-    for pack in sorted(path for path in packs.iterdir() if (path / "wayexpand-pack.toml").is_file()):
+    for pack in pack_paths:
         manifest = tomllib.loads((pack / "wayexpand-pack.toml").read_text())
         for field in ("maintainer", "compatibility", "risk", "review", "verification"):
             if not manifest.get(field):

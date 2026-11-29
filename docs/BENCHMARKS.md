@@ -60,6 +60,43 @@ Run it with:
 cargo bench --locked -p wayexpand-core --bench matcher
 ```
 
+### Quick Picker changed-query scoring: 2026-11-28
+
+`crates/gui/benches/gui_edit.rs` now benchmarks the same normalized scoring
+function used by the Quick Picker. It compares a full scan for
+`:snippet0000` with the existing incremental path after extending
+`:snippet000` to that query, where the previous query's matching indices are
+rescored. Fixtures contain synthetic lowercase triggers and descriptions at
+100, 1,000, 5,000, and 10,000 entries. These times cover scoring and candidate
+iteration only; they exclude GUI event processing, result selection, rendering,
+and configuration construction.
+
+Criterion's default sampling on an AMD Ryzen 7 7735U / Linux x86_64 with Rust
+1.96.0 (100 samples, 3 s warmup, 5 s target measurement) measured:
+
+| Entries | Full scan | Extended query candidates |
+| ---: | ---: | ---: |
+| 100 | 16.00 µs | 15.92 µs |
+| 1,000 | 187.45 µs | 41.74 µs |
+| 5,000 | 879.94 µs | 246.74 µs |
+| 10,000 | 1.756 ms | 509.72 µs |
+
+Criterion's reported 95% intervals were 15.76–16.44 µs / 15.87–15.98 µs
+(100 entries), 179.96–197.00 µs / 41.19–42.42 µs (1,000), 876.68–884.09 µs /
+246.18–247.45 µs (5,000), and 1.753–1.761 ms / 508.61–511.09 µs (10,000),
+shown as full scan / extension. These are scorer-only results, not end-to-end
+latency or p95 user-visible measurements. The 10,000-entry full scan remains
+well below the proposed 50 ms search target in this fixture, and extension
+filtering substantially narrows the later query. Current evidence does not
+justify a debounce or a search database; repeat on representative libraries
+and reference desktops before changing search behavior for performance.
+
+Run it with:
+
+```sh
+cargo bench --locked -p wayexpand-gui --bench gui_edit -- quick_picker_query_ranking
+```
+
 ## Baseline: 2026-10-01
 
 Captured on an AMD Ryzen 7 7735U (16 logical CPUs), Linux x86_64, with
@@ -884,3 +921,49 @@ establish a desktop-visible or general Unicode latency improvement. The
 implementation also adds mutable scratch state to matching, so correctness is
 covered by a regression that verifies decomposed-to-composed matching, raw
 trigger offsets, and retained buffer capacity across repeated input.
+
+## Current-source full-buffer Unicode remeasurement: 2026-11-29
+
+I reran the long-buffer and adversarial Unicode cases on the AMD Ryzen 7
+7735U / Linux 7.0.0-44-generic / Rust 1.96.0 host, using Criterion with 10
+samples, a 1 s warmup, and a 2 s measurement. These figures are fresh local
+measurements, not end-to-end typing latency or a stable cross-machine target.
+
+| Maximum-buffer case | Type/backspace | Near-miss trigger |
+| --- | ---: | ---: |
+| ASCII prose (4,096 chars) | 4.73 µs | — |
+| Decomposed accents (NFD, 4,096 chars) | 60.05 µs | — |
+| Combining cluster spans the buffer | 66.64 µs (backspace) | — |
+| Single combining cluster | 3.79 µs | 5.94 µs |
+| Zalgo marks | 3.83 µs | 5.88 µs |
+| ZWJ emoji | 3.78 µs | 5.89 µs |
+| Regional indicators | 3.81 µs | 5.82 µs |
+| Hangul jamo | 3.79 µs | 5.77 µs |
+
+The decomposed-accent case is the only ordinary-looking workload near 60 µs,
+but it deliberately fills the 4,096-character configured maximum. The default
+buffer is 128 characters. The other adversarial grapheme cases stayed below
+7 µs for the measured operations. This run does not show enough desktop-visible
+benefit to justify changing grapheme-boundary handling; retain the current
+exact fallback and compare these paths with physical-key-to-visible-text
+measurements before considering incremental normalized suffix state.
+
+## Current-source Quick Picker scorer remeasurement: 2026-11-29
+
+I reran the Quick Picker scoring benchmark on the same host with 10 samples, a
+1 s warmup, and a 2 s measurement. The fixture and scorer-only scope are the
+same as the 2026-11-28 run above. Estimates were:
+
+| Entries | Full scan | Extended query candidates |
+| ---: | ---: | ---: |
+| 100 | 16.93 µs | 17.16 µs |
+| 1,000 | 174.68 µs | 41.68 µs |
+| 5,000 | 959.44 µs | 272.12 µs |
+| 10,000 | 1.941 ms | 583.27 µs |
+
+These short samples include several high outliers, so treat them as a
+directional repeat rather than a replacement for the longer run above. The
+10,000-entry scorer remains around 2 ms for a full changed query and below
+0.6 ms after query extension. This does not measure GUI event-to-render p95;
+it gives no reason to add a debounce or search database without slower
+reference-desktop measurements.
