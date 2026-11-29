@@ -915,7 +915,7 @@ impl GuiApp {
                     );
                     ui.label(
                         self.strings
-                            .next_step_instruction(problem, self.situation().gnome_ibus),
+                            .user_next_step_instruction(problem, self.situation().gnome_ibus),
                     );
                     if ui
                         .add_enabled(!busy, egui::Button::new(self.strings.action_label(action)))
