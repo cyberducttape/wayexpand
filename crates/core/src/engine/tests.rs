@@ -4492,6 +4492,10 @@ fn sync_and_deferred_paths_have_matching_snippet_semantics() {
     assert_eq!(static_sync.trigger, static_deferred.trigger);
     assert_eq!(static_sync.matched_text, static_deferred.matched_text);
     assert_eq!(static_sync.insert, static_deferred.insert);
+    assert_eq!(
+        static_sync.insert.clipboard_content_class(),
+        static_deferred.insert.clipboard_content_class()
+    );
     assert_eq!(static_sync.cursor_offset, static_deferred.cursor_offset);
 
     let command_sync = deferred

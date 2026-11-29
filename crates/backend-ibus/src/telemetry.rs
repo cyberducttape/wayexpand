@@ -17,7 +17,7 @@ use std::{
 };
 
 /// Version of the status file contract read by `wayexpand doctor`.
-pub const IBUS_STATUS_SCHEMA: u32 = 1;
+pub const IBUS_STATUS_SCHEMA: u32 = 2;
 const STATUS_FILE_NAME: &str = "wayexpand-ibus-status.json";
 const MAX_RECENT_FIELDS: usize = 8;
 const MAX_RECENT_OUTPUTS: usize = 8;
@@ -123,6 +123,21 @@ pub enum IbusLatestMatch {
     OutputSubmitted,
 }
 
+/// Terminal state of the most recent IBus configuration reload attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReloadOutcome {
+    /// Sources were checked and no configuration change was found.
+    #[default]
+    Unchanged,
+    /// The requested generation became effective.
+    Applied,
+    /// The requested generation was invalid or could not be published.
+    Rejected,
+    /// A transient failure is being retried by the configuration store.
+    RetryPending,
+}
+
 /// Totals since the engine process started.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IbusTotals {
@@ -153,13 +168,16 @@ pub struct IbusStatus {
     /// publish.
     #[serde(default)]
     pub config_generation_requested: u64,
+    /// Terminal state of the latest reload attempt.
+    #[serde(default)]
+    pub config_reload_outcome: ReloadOutcome,
     /// Count of live contexts that do not have the requested generation installed.
     #[serde(default)]
     pub config_generation_mismatches: u64,
-    /// Number of generations that failed to publish to every live context.
+    /// Number of reload attempts that were rejected or are pending retry.
     #[serde(default)]
     pub config_reload_failures: u64,
-    /// Stable error identifier for the last failed generation handoff.
+    /// Stable, content-free error identifier for the last failed reload attempt.
     #[serde(default)]
     pub config_reload_error: Option<String>,
     /// Engine objects IBus currently holds.
@@ -232,6 +250,7 @@ impl IbusTelemetry {
                     config_generation_diagnostics_available: false,
                     config_generation: 0,
                     config_generation_requested: 0,
+                    config_reload_outcome: ReloadOutcome::Unchanged,
                     config_generation_mismatches: 0,
                     config_reload_failures: 0,
                     config_reload_error: None,
@@ -289,13 +308,13 @@ impl IbusTelemetry {
     /// complete handoff. The mismatch count is content-free and doesn't
     /// expose context object paths.
     pub fn config_generation_published(&self, generation: u64, mismatches: usize) {
-        self.update(|state| {
-            state.status.config_generation_diagnostics_available = true;
-            state.status.config_generation = generation;
-            state.status.config_generation_requested = generation;
-            state.status.config_generation_mismatches = mismatches as u64;
-            state.status.config_reload_error = None;
-        });
+        self.config_reload_finished(
+            ReloadOutcome::Applied,
+            generation,
+            generation,
+            mismatches,
+            None,
+        );
     }
 
     /// Keep the last successful generation visible and expose a stable
@@ -306,13 +325,39 @@ impl IbusTelemetry {
         error_id: &'static str,
         mismatches: usize,
     ) {
+        let effective_generation = self.snapshot().config_generation;
+        self.config_reload_finished(
+            ReloadOutcome::Rejected,
+            requested_generation,
+            effective_generation,
+            mismatches,
+            Some(error_id),
+        );
+    }
+
+    /// Publish a complete reload result without exposing configuration data.
+    pub fn config_reload_finished(
+        &self,
+        outcome: ReloadOutcome,
+        requested_generation: u64,
+        effective_generation: u64,
+        mismatches: usize,
+        error_id: Option<&'static str>,
+    ) {
         self.update(|state| {
             state.status.config_generation_diagnostics_available = true;
             state.status.config_generation_requested = requested_generation;
+            state.status.config_generation = effective_generation;
+            state.status.config_reload_outcome = outcome;
             state.status.config_generation_mismatches = mismatches as u64;
-            state.status.config_reload_failures =
-                state.status.config_reload_failures.saturating_add(1);
-            state.status.config_reload_error = Some(error_id.to_owned());
+            if matches!(
+                outcome,
+                ReloadOutcome::Rejected | ReloadOutcome::RetryPending
+            ) {
+                state.status.config_reload_failures =
+                    state.status.config_reload_failures.saturating_add(1);
+            }
+            state.status.config_reload_error = error_id.map(str::to_owned);
         });
     }
 

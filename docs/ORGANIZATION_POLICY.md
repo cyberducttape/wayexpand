@@ -329,6 +329,16 @@ does not alter an already-running daemon or IBus engine until the relevant
 WayExpand user service or IBus session is restarted. Invalid or insecure policy
 continues to fail closed at the next startup/diagnostic check.
 
+When `require_signed_packs = true`, changes to the configured trusted signer
+file are part of the active fleet revision. Removing a signer or making the
+file unavailable causes signed packs to be revalidated and packs that no
+longer verify to be excluded on reload. The daemon checks this revision during
+its periodic integrity scan (up to 60 seconds), and IBus checks it during its
+reload poll (up to 30 seconds); filesystem notifications can make either react
+sooner. The policy file itself remains startup-loaded, so changing
+`pack_signers_file` or other policy settings still requires restarting the
+relevant service or IBus session.
+
 ## Audit Logging
 
 Policy violations are logged to journald with the configured prefix:

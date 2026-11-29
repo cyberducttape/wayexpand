@@ -256,10 +256,27 @@ impl PasteInjector {
                 UNREAD.fetch_add(1, Ordering::Relaxed);
                 Err(InjectorError {
                 backend: name,
-                    message: "the terminal did not read the clipboard after Ctrl+Shift+V; check its paste shortcut".into(),
+                    message: "no complete clipboard transfer was observed after Ctrl+Shift+V; some or all replacement text may have reached the application, so inspect it before retrying".into(),
                     retryable: false,
                 })
             }
+            PasteOutcome::TransferUncertain(transfer) => {
+                UNREAD.fetch_add(1, Ordering::Relaxed);
+                Err(InjectorError {
+                    backend: name,
+                    message: format!(
+                        "terminal clipboard transfer was incomplete ({transfer:?}); some or all replacement text may have reached the application, so inspect it before retrying"
+                    ),
+                    retryable: false,
+                })
+            }
+            PasteOutcome::ClipboardUncertain(reason) => Err(InjectorError {
+                backend: name,
+                message: format!(
+                    "terminal paste may have changed the clipboard ({reason}); inspect the clipboard and target before retrying"
+                ),
+                retryable: false,
+            }),
         }
     }
 }
@@ -282,7 +299,10 @@ impl TextInjector for PasteInjector {
     }
 
     fn replace_error_may_have_applied(&self) -> bool {
-        self.inner.replace_error_may_have_applied()
+        // A clipboard reader can consume a partial payload after the trigger
+        // has already been erased, even if the wrapped injector itself can
+        // prove its own failures were not submitted.
+        true
     }
 
     fn status_detail(&self) -> &'static str {
@@ -334,9 +354,46 @@ impl TextInjector for PasteInjector {
     }
 
     fn replace(&mut self, trigger: &str, text: &str) -> Result<(), InjectorError> {
+        self.replace_classified(
+            trigger,
+            text,
+            wayexpand_core::ClipboardContentClass::default(),
+        )
+    }
+
+    fn replace_classified(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
-        if self.pastes(text) && self.paste(text, |inner| inner.erase(trigger))? {
-            return Ok(());
+        if self.pastes(text) {
+            let policy =
+                wayexpand_core::load_organization_policy().map_err(|message| InjectorError {
+                    backend: self.inner.name(),
+                    message: format!("terminal clipboard delivery refused: {message}"),
+                    retryable: false,
+                })?;
+            if !wayexpand_core::clipboard_action_allowed(
+                &policy,
+                class,
+                wayexpand_core::ClipboardAction::TemporaryDelivery {
+                    // The output transaction's focus and cancellation
+                    // checkpoints run immediately before erasing the trigger
+                    // and again before the paste key.
+                    verified_target: true,
+                },
+            ) {
+                return Err(InjectorError {
+                    backend: self.inner.name(),
+                    message: "terminal clipboard delivery is blocked by organization policy".into(),
+                    retryable: false,
+                });
+            }
+            if self.paste(text, |inner| inner.erase(trigger))? {
+                return Ok(());
+            }
         }
         self.inner.preflight_text(text)?;
         self.inner.replace(trigger, text)

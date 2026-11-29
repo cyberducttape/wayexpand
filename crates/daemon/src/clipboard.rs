@@ -16,7 +16,8 @@
 //! the very next render, and then dropped; nothing monitors the clipboard.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::mpsc::SyncSender;
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
@@ -29,27 +30,37 @@ mod data_control;
 /// How long the clipboard may take to save the current selection and offer
 /// the snippet before paste mode gives up and the text is typed instead.
 const PASTE_PREPARE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long the focused application may take to request the clipboard after
-/// the paste key is pressed.
+/// How long we wait for a complete text transfer after pressing the paste key.
 const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Outcome of delivering text through the clipboard.
 #[derive(Debug)]
 pub(crate) enum PasteOutcome {
-    /// The application read the text from the clipboard.
+    /// The full text payload was written to a clipboard reader. This does
+    /// not prove that the intended application inserted it.
     Pasted,
-    /// Paste mode could not start. Nothing was pressed and the clipboard
-    /// is unchanged, so the text may be typed instead.
+    /// Paste mode could not start before the paste key. No clipboard
+    /// mutation remains active, so the text may be typed instead.
     Unavailable(&'static str),
-    /// The paste key was pressed, but the application never read the
-    /// clipboard: it may not have pasted anything.
+    /// No completed text transfer was observed after the paste key. The
+    /// intended application may or may not have received the text.
     NotRequested,
+    /// A reader started consuming the snippet but its pipe transfer did not
+    /// complete. The trigger may already be erased, so this cannot fall back
+    /// to typing or be retried automatically.
+    TransferUncertain(data_control::ClipboardTransfer),
+    /// Clipboard mutation was attempted, but ownership or restoration could
+    /// not be confirmed. Do not fall back to a route that assumes the
+    /// clipboard remained unchanged.
+    ClipboardUncertain(&'static str),
 }
 
 /// Put `text` on the clipboard, call `press_paste` to send the paste key
-/// once it is offered, and wait for the focused application to read it.
-/// The previous clipboard text is restored afterwards on a background
-/// thread, which keeps serving it until another client takes the clipboard.
+/// once it is offered, and wait for a complete text transfer to a clipboard
+/// reader. This cannot prove that the intended application inserted it.
+/// The previous clipboard text is restored on a best-effort basis by a
+/// background thread, which keeps serving it until another client takes the
+/// clipboard. Wayland provides no atomic ownership-conditional restoration.
 /// Never logs or retains the text.
 pub(crate) fn paste_text<E>(
     text: &str,
@@ -88,7 +99,23 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::Unavailable(reason)) => {
             return Ok(PasteOutcome::Unavailable(reason))
         }
-        Ok(data_control::PasteEvent::Served | data_control::PasteEvent::Restored) | Err(_) => {
+        Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
+            *previous = Some(events);
+            return Ok(PasteOutcome::ClipboardUncertain(reason));
+        }
+        Ok(data_control::PasteEvent::RestoreFailed) => {
+            *previous = Some(events);
+            return Ok(PasteOutcome::ClipboardUncertain(
+                "the previous clipboard selection could not be restored",
+            ));
+        }
+        Ok(
+            data_control::PasteEvent::Served
+            | data_control::PasteEvent::TransferFailed(_)
+            | data_control::PasteEvent::Restored
+            | data_control::PasteEvent::OwnershipChanged,
+        )
+        | Err(_) => {
             let _ = abort.send(());
             *previous = Some(events);
             return Ok(PasteOutcome::Unavailable(
@@ -103,6 +130,15 @@ pub(crate) fn paste_text<E>(
     }
     let outcome = match events.recv_timeout(PASTE_REQUEST_TIMEOUT) {
         Ok(data_control::PasteEvent::Served) => PasteOutcome::Pasted,
+        Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
+            PasteOutcome::TransferUncertain(transfer)
+        }
+        Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
+            PasteOutcome::ClipboardUncertain(reason)
+        }
+        Ok(data_control::PasteEvent::RestoreFailed) => PasteOutcome::ClipboardUncertain(
+            "the previous clipboard selection could not be restored",
+        ),
         _ => {
             let _ = abort.send(());
             PasteOutcome::NotRequested
@@ -116,18 +152,63 @@ pub(crate) fn paste_text<E>(
 /// offering it on a background thread until another client takes the
 /// clipboard. Never logs the text.
 pub(crate) fn copy_text(text: zeroize::Zeroizing<String>) {
-    let spawned = std::thread::Builder::new()
-        .name("wayexpand-copy".into())
-        .spawn(move || {
-            if let Err(reason) = data_control::copy_session(text) {
-                tracing::warn!(
-                    reason,
-                    "could not copy the refused snippet to the clipboard"
-                );
-            }
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "could not start the clipboard copy thread");
+    if let Some(sender) = copy_service_sender() {
+        if let Err(error) = sender.try_send(text) {
+            tracing::warn!(
+                ?error,
+                "clipboard copy service is busy; copy request was dropped"
+            );
+        }
+    }
+}
+
+type CopyRequest = zeroize::Zeroizing<String>;
+static COPY_SERVICE: OnceLock<Option<SyncSender<CopyRequest>>> = OnceLock::new();
+
+fn copy_service_sender() -> Option<&'static SyncSender<CopyRequest>> {
+    COPY_SERVICE
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("wayexpand-copy-supervisor".into())
+                .spawn(move || copy_supervisor(receiver))
+                .map(|_| sender)
+                .map_err(|error| {
+                    tracing::warn!(%error, "could not start the clipboard copy supervisor");
+                })
+                .ok()
+        })
+        .as_ref()
+}
+
+fn copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) {
+    COPY_SUPERVISOR_RUNNING.store(1, Ordering::Relaxed);
+    let mut active: Option<(SyncSender<()>, std::thread::JoinHandle<()>)> = None;
+    while let Ok(text) = receiver.recv() {
+        if let Some((cancel, worker)) = active.take() {
+            let _ = cancel.try_send(());
+            let _ = worker.join();
+        }
+        let (cancel_sender, cancel_receiver) = mpsc::sync_channel(1);
+        match std::thread::Builder::new()
+            .name("wayexpand-copy-session".into())
+            .spawn(move || {
+                COPY_SESSION_ACTIVE.store(1, Ordering::Relaxed);
+                if let Err(reason) = data_control::copy_session(text, cancel_receiver) {
+                    tracing::warn!(
+                        reason,
+                        "could not copy the refused snippet to the clipboard"
+                    );
+                }
+                COPY_SESSION_ACTIVE.store(0, Ordering::Relaxed);
+            }) {
+            Ok(worker) => active = Some((cancel_sender, worker)),
+            Err(error) => tracing::warn!(%error, "could not start the clipboard copy session"),
+        }
+    }
+    if let Some((cancel, worker)) = active {
+        let _ = cancel.try_send(());
+        let _ = worker.join();
     }
 }
 
@@ -142,11 +223,17 @@ fn wait_for_restore(events: &mpsc::Receiver<data_control::PasteEvent>, deadline:
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match events.recv_timeout(remaining) {
-            Ok(data_control::PasteEvent::Restored) => return true,
+            Ok(data_control::PasteEvent::Restored | data_control::PasteEvent::OwnershipChanged) => {
+                return true
+            }
+            Ok(
+                data_control::PasteEvent::RestoreFailed
+                | data_control::PasteEvent::ClipboardUncertain(_),
+            ) => return false,
             Ok(_) => {}
-            // A session that ended without restoring (its thread exited) has
-            // nothing left on the clipboard to protect.
-            Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            // A dead session cannot confirm whether its last clipboard
+            // selection was restored; fail closed for the next paste.
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             Err(mpsc::RecvTimeoutError::Timeout) => return false,
         }
     }
@@ -163,6 +250,8 @@ const PREFETCH_MAX_AGE: Duration = Duration::from_secs(2);
 const CLIPBOARD_TIMEOUT_MS: u64 = 150;
 
 static WORKER_THREADS: AtomicUsize = AtomicUsize::new(0);
+static COPY_SUPERVISOR_RUNNING: AtomicUsize = AtomicUsize::new(0);
+static COPY_SESSION_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static READS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static READS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static READ_FAILURES_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -181,7 +270,9 @@ pub(crate) struct MetricsSnapshot {
 
 pub(crate) fn metrics_snapshot() -> MetricsSnapshot {
     MetricsSnapshot {
-        worker_threads: WORKER_THREADS.load(Ordering::Relaxed),
+        worker_threads: WORKER_THREADS.load(Ordering::Relaxed)
+            + COPY_SUPERVISOR_RUNNING.load(Ordering::Relaxed)
+            + COPY_SESSION_ACTIVE.load(Ordering::Relaxed),
         reads_in_flight: READS_IN_FLIGHT.load(Ordering::Relaxed),
         reads_total: READS_TOTAL.load(Ordering::Relaxed),
         read_failures_total: READ_FAILURES_TOTAL.load(Ordering::Relaxed),
@@ -559,6 +650,16 @@ fn clipboard_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnected_paste_session_does_not_confirm_clipboard_restoration() {
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        assert!(!wait_for_restore(
+            &receiver,
+            Instant::now() + Duration::from_millis(20)
+        ));
+    }
 
     #[test]
     fn clearing_prefetched_clipboard_overwrites_the_retained_value() {

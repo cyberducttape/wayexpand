@@ -32,7 +32,7 @@
 use crate::{Config, ConfigError, OrganizationPolicy};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet, HashMap},
+    collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     hash::{Hash, Hasher},
     os::unix::fs::MetadataExt,
@@ -41,9 +41,16 @@ use std::{
 use thiserror::Error;
 
 mod discovery;
+use crate::limits::{
+    MAX_FLEET_EXPANSION_CANDIDATES, MAX_FLEET_FILES, MAX_FLEET_HOTKEY_CANDIDATES, MAX_FLEET_PACKS,
+    MAX_FLEET_SOURCE_BYTES,
+};
 #[cfg(test)]
 use discovery::{discover_layer_dirs, discover_pack_dirs};
-use discovery::{discover_layer_files, pack_name, settings_source_allowed, standard_layer_dirs};
+use discovery::{
+    discover_layer_files, discover_pack_source_files, pack_name, settings_source_allowed,
+    standard_layer_dirs,
+};
 
 /// Errors that can occur during fleet configuration merging.
 #[derive(Debug, Error)]
@@ -68,6 +75,11 @@ pub enum FleetError {
     OrganizationPathNotRootOwned { path: String, uid: u32 },
     #[error("organization fleet directory {path} must be a real, non-writable directory")]
     InvalidOrganizationDirectory { path: String },
+    #[error("fleet {resource} limit exceeded (maximum {maximum})")]
+    LimitExceeded {
+        resource: &'static str,
+        maximum: usize,
+    },
 }
 
 impl FleetError {
@@ -88,9 +100,73 @@ impl FleetError {
             } => format!("duplicate hotkey {chord} (first defined in {existing_file})"),
             Self::OrganizationPolicyInLayer { .. }
             | Self::OrganizationPathNotRootOwned { .. }
-            | Self::InvalidOrganizationDirectory { .. } => self.to_string(),
+            | Self::InvalidOrganizationDirectory { .. }
+            | Self::LimitExceeded { .. } => self.to_string(),
         }
     }
+}
+
+/// Bound discovery before any fleet source is parsed. This includes signed
+/// pack metadata and review fixtures because they participate in trust
+/// decisions and are read during pack verification.
+fn preflight_sources(
+    sources: &[(PathBuf, String)],
+    policy: &OrganizationPolicy,
+    base_source_bytes: Option<u64>,
+) -> Result<(), FleetError> {
+    let mut files = usize::from(base_source_bytes.is_some());
+    let mut bytes = base_source_bytes.unwrap_or_default();
+    let mut packs = BTreeSet::new();
+    let mut seen_paths = HashSet::new();
+
+    for (directory, layer) in sources {
+        let is_pack = layer.starts_with("pack:");
+        if is_pack {
+            let name = layer.strip_prefix("pack:").unwrap_or_default();
+            if policy.safe_mode && !policy.pack_allowed(name) {
+                continue;
+            }
+            packs.insert(name.to_owned());
+            if packs.len() > MAX_FLEET_PACKS {
+                return Err(FleetError::LimitExceeded {
+                    resource: "pack count",
+                    maximum: MAX_FLEET_PACKS,
+                });
+            }
+        }
+
+        let paths = if is_pack {
+            discover_pack_source_files(directory)?
+        } else {
+            discover_layer_files(directory, layer == "organization")?
+        };
+        for path in paths {
+            if !seen_paths.insert(path.clone()) {
+                continue;
+            }
+            files = files.saturating_add(1);
+            if files > MAX_FLEET_FILES {
+                return Err(FleetError::LimitExceeded {
+                    resource: "source file count",
+                    maximum: MAX_FLEET_FILES,
+                });
+            }
+            let metadata = fs::metadata(&path).map_err(|source| {
+                FleetError::Config(ConfigError::Read {
+                    path: path.display().to_string(),
+                    source,
+                })
+            })?;
+            bytes = bytes.saturating_add(metadata.len());
+            if bytes > MAX_FLEET_SOURCE_BYTES {
+                return Err(FleetError::LimitExceeded {
+                    resource: "aggregate source bytes",
+                    maximum: usize::try_from(MAX_FLEET_SOURCE_BYTES).unwrap_or(usize::MAX),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reject_embedded_policy(config: &Config, path: &Path) -> Result<(), FleetError> {
@@ -151,71 +227,96 @@ fn settings_rank(provenance: &Provenance) -> u8 {
     }
 }
 
+#[derive(Debug, Clone)]
+struct EffectiveSetting<T> {
+    value: T,
+    source: Provenance,
+    explicitly_configured: bool,
+}
+
+fn resolve_effective_setting<T: Clone>(
+    candidates: &[SettingCandidate],
+    policy: &OrganizationPolicy,
+    field: &str,
+    default: T,
+    eligible: impl Fn(&SettingCandidate) -> bool,
+    value: impl Fn(&crate::Settings) -> T,
+) -> EffectiveSetting<T> {
+    let selected = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            candidate.fields.contains(field)
+                && settings_source_allowed(&candidate.provenance, policy)
+                && eligible(candidate)
+        })
+        .max_by_key(|(index, candidate)| (settings_rank(&candidate.provenance), *index));
+    match selected {
+        Some((_, candidate)) => EffectiveSetting {
+            value: value(&candidate.settings),
+            source: candidate.provenance.clone(),
+            explicitly_configured: true,
+        },
+        None => EffectiveSetting {
+            value: default,
+            source: Provenance {
+                file: "built-in defaults".into(),
+                layer: "default".into(),
+            },
+            explicitly_configured: false,
+        },
+    }
+}
+
 fn resolve_setting_candidates(
     candidates: &[SettingCandidate],
     policy: &OrganizationPolicy,
 ) -> (crate::Settings, BTreeMap<String, Provenance>) {
-    let mut ordered: Vec<_> = candidates
-        .iter()
-        .filter(|candidate| settings_source_allowed(&candidate.provenance, policy))
-        .collect();
-    ordered.sort_by_key(|candidate| settings_rank(&candidate.provenance));
-
     let mut settings = crate::Settings::default();
     let mut sources = BTreeMap::new();
-    for candidate in ordered {
-        for field in &candidate.fields {
-            // Compatibility consent has a stricter user/admin-only rule and
-            // is resolved separately in apply_base_and_policy.
-            if field == "compatibility_mode" {
-                continue;
-            }
-            // A signed content pack cannot opt a machine into globally
-            // observed raw-keyboard matching or redirect applications to it.
-            if matches!(
-                field.as_str(),
-                "raw_capture_apps" | "raw_capture_fallback_enabled" | "terminal_paste"
-            ) && candidate.provenance.layer.starts_with("pack:")
-            {
-                continue;
-            }
-            macro_rules! copy_field { ($($name:ident),+ $(,)?) => { match field.as_str() {
-                $(stringify!($name) => settings.$name = candidate.settings.$name.clone(),)+
-                _ => continue,
-            }}; }
-            copy_field!(
-                max_buffer_chars,
-                undo_chord,
-                font_scale,
-                libei_token_persistence,
-                fcitx5_direct_commit,
-                template_env,
-                allow_clipboard,
-                clipboard_mode,
-                usage_stats,
-                keystroke_max_chars,
-                terminal_apps,
-                raw_capture_apps,
-                raw_capture_fallback_enabled,
-                terminal_paste,
-                refusal_notifications,
+    macro_rules! resolve_field {
+        ($field:ident, $eligible:expr) => {{
+            let effective = resolve_effective_setting(
+                candidates,
+                policy,
+                stringify!($field),
+                settings.$field.clone(),
+                $eligible,
+                |candidate: &crate::Settings| candidate.$field.clone(),
             );
-            sources.insert(field.clone(), candidate.provenance.clone());
-        }
+            settings.$field = effective.value;
+            if effective.explicitly_configured {
+                sources.insert(stringify!($field).to_owned(), effective.source);
+            }
+        }};
     }
-    if let Some(source) = candidates
-        .iter()
-        .filter(|candidate| {
-            matches!(
-                candidate.provenance.layer.as_str(),
-                "base" | "user" | "organization"
-            ) && candidate.settings.compatibility_mode != crate::CompatibilityMode::Off
-        })
-        .max_by_key(|candidate| settings_rank(&candidate.provenance))
-    {
-        settings.compatibility_mode = source.settings.compatibility_mode;
-        sources.insert("compatibility_mode".into(), source.provenance.clone());
-    }
+    let all_sources = |_: &SettingCandidate| true;
+    resolve_field!(max_buffer_chars, all_sources);
+    resolve_field!(undo_chord, all_sources);
+    resolve_field!(font_scale, all_sources);
+    resolve_field!(libei_token_persistence, all_sources);
+    resolve_field!(fcitx5_direct_commit, all_sources);
+    resolve_field!(template_env, all_sources);
+    resolve_field!(allow_clipboard, all_sources);
+    resolve_field!(clipboard_mode, all_sources);
+    resolve_field!(usage_stats, all_sources);
+    resolve_field!(compatibility_mode, |candidate: &SettingCandidate| {
+        matches!(
+            candidate.provenance.layer.as_str(),
+            "base" | "user" | "organization"
+        )
+    });
+    resolve_field!(keystroke_max_chars, all_sources);
+    resolve_field!(terminal_apps, all_sources);
+    // A signed content pack cannot opt a machine into globally observed
+    // raw-keyboard matching or redirect applications to it.
+    let non_pack_sources =
+        |candidate: &SettingCandidate| !candidate.provenance.layer.starts_with("pack:");
+    resolve_field!(raw_capture_apps, non_pack_sources);
+    resolve_field!(raw_capture_fallback_enabled, non_pack_sources);
+    resolve_field!(terminal_paste, non_pack_sources);
+    resolve_field!(refusal_notifications, all_sources);
+
     for field in [
         "max_buffer_chars",
         "undo_chord",
@@ -363,29 +464,98 @@ impl FleetConfig {
     /// ~/.local/share/wayexpand/packs (curated packs).
     /// Falls back gracefully if layers don't exist.
     pub fn load_standard() -> Result<Self, FleetError> {
+        Self::load_standard_with_policy(&OrganizationPolicy::default())
+    }
+
+    fn load_standard_with_policy(policy: &OrganizationPolicy) -> Result<Self, FleetError> {
+        Self::load_sources_with_policy(standard_layer_dirs()?, policy, None)
+    }
+
+    fn load_sources_with_policy(
+        sources: Vec<(PathBuf, String)>,
+        policy: &OrganizationPolicy,
+        base_source_bytes: Option<u64>,
+    ) -> Result<Self, FleetError> {
+        preflight_sources(&sources, policy, base_source_bytes)?;
         let mut merger = ConfigMerger::new();
         let mut pack_directories = BTreeMap::new();
-        for (dir, layer_name) in standard_layer_dirs()? {
-            if let Some(name) = layer_name.strip_prefix("pack:") {
-                pack_directories.insert(name.to_owned(), dir.clone());
+        let mut policy_violations = Vec::new();
+        for (dir, layer_name) in sources {
+            let Some(name) = layer_name.strip_prefix("pack:") else {
+                merger.load_layer_named(dir, layer_name)?;
+                continue;
+            };
+            let name = name.to_owned();
+            pack_directories.insert(name.clone(), dir.clone());
+            let allowed = policy.pack_allowed(&name);
+            if !allowed {
+                policy_violations.push(format!(
+                    "pack '{name}' is not in allowed_packs: {:?}",
+                    policy.allowed_packs
+                ));
+                if policy.safe_mode {
+                    continue;
+                }
             }
-            merger.load_layer_named(dir, layer_name)?;
+
+            if policy.safe_mode && policy.require_signed_packs && allowed {
+                match crate::pack::load_signed_pack(&dir, Path::new(&policy.pack_signers_file)) {
+                    Ok(configs) => merger.load_snapshot_pack(configs, &dir, &name)?,
+                    Err(error) => {
+                        policy_violations.push(format!(
+                            "pack '{name}' is not signed by a trusted signer: {error}"
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                merger.load_layer_named(dir.clone(), layer_name)?;
+                if policy.require_signed_packs {
+                    if let Err(error) =
+                        crate::verify_pack_signature(&dir, Path::new(&policy.pack_signers_file))
+                    {
+                        policy_violations.push(format!(
+                            "pack '{name}' is not signed by a trusted signer: {error}"
+                        ));
+                    }
+                }
+            }
         }
         let mut fleet = merger.merge()?;
         fleet.pack_directories = pack_directories;
+        fleet.policy_violations = policy_violations;
         Ok(fleet)
     }
 
     /// Return the configuration files resolved by the standard fleet loader.
     /// Reload watchers use this list so nested pack sources are covered too.
     pub fn standard_source_files() -> Result<Vec<PathBuf>, FleetError> {
+        Self::standard_source_files_for_policy(&OrganizationPolicy::default())
+    }
+
+    /// Return standard fleet files plus trust material used by `policy`.
+    /// The policy is loaded at service startup; hashing its effective value
+    /// into the generation signature detects in-process policy revisions,
+    /// while the signer file itself remains live-reloadable.
+    pub fn standard_source_files_for_policy(
+        policy: &OrganizationPolicy,
+    ) -> Result<Vec<PathBuf>, FleetError> {
         let mut files = Vec::new();
         for (dir, layer_name) in standard_layer_dirs()? {
-            files.extend(discover_layer_files(
-                &dir,
-                layer_name == Layer::Organization.name(),
-            )?);
+            if layer_name.starts_with("pack:") {
+                files.extend(crate::fleet::discovery::discover_pack_source_files(&dir)?);
+            } else {
+                files.extend(discover_layer_files(
+                    &dir,
+                    layer_name == Layer::Organization.name(),
+                )?);
+            }
         }
+        if policy.require_signed_packs {
+            files.push(PathBuf::from(&policy.pack_signers_file));
+        }
+        files.sort();
+        files.dedup();
         Ok(files)
     }
 
@@ -393,8 +563,22 @@ impl FleetConfig {
     /// It changes when a layer file is added, removed, replaced or edited, and
     /// never reads file contents, so it is cheap enough to poll.
     pub fn standard_source_signature() -> u64 {
-        match Self::standard_source_files() {
-            Ok(paths) => Self::source_metadata_signature(paths),
+        Self::standard_source_signature_for_policy(&OrganizationPolicy::default())
+    }
+
+    /// Metadata signature of fleet content, signer trust, and the effective
+    /// startup policy. Policy-file edits still require a service restart, but
+    /// signer-file edits invalidate active signed packs on the next reload.
+    pub fn standard_source_signature_for_policy(policy: &OrganizationPolicy) -> u64 {
+        match Self::standard_source_files_for_policy(policy) {
+            Ok(paths) => {
+                let mut hasher = DefaultHasher::new();
+                Self::source_metadata_signature(paths).hash(&mut hasher);
+                toml::to_string(policy)
+                    .unwrap_or_default()
+                    .hash(&mut hasher);
+                hasher.finish()
+            }
             Err(error) => {
                 let mut hasher = DefaultHasher::new();
                 error.to_string().hash(&mut hasher);
@@ -456,7 +640,7 @@ impl FleetConfig {
         policy: &OrganizationPolicy,
     ) -> Result<Self, FleetError> {
         let fields = setting_fields_from_non_defaults(&base.settings);
-        Self::load_standard_with_base_fields_and_policy(base, fields, policy)
+        Self::load_standard_with_base_fields_and_policy(base, fields, policy, Some(0))
     }
 
     /// Load fleet layers using the exact primary-config setting keys. This
@@ -468,15 +652,22 @@ impl FleetConfig {
         policy: &OrganizationPolicy,
     ) -> Result<Self, FleetError> {
         let fields = setting_fields_from_source(base_source);
-        Self::load_standard_with_base_fields_and_policy(base, fields, policy)
+        Self::load_standard_with_base_fields_and_policy(
+            base,
+            fields,
+            policy,
+            Some(base_source.len() as u64),
+        )
     }
 
     fn load_standard_with_base_fields_and_policy(
         base: Config,
         base_fields: BTreeSet<String>,
         policy: &OrganizationPolicy,
+        base_source_bytes: Option<u64>,
     ) -> Result<Self, FleetError> {
-        let fleet = Self::load_standard()?;
+        let fleet =
+            Self::load_sources_with_policy(standard_layer_dirs()?, policy, base_source_bytes)?;
         let mut merged = Self::apply_base_and_policy_with_fields(fleet, base, base_fields, policy)?;
         merged
             .config
@@ -490,6 +681,8 @@ impl FleetConfig {
     /// organization layers and installed packs, while using the same merge
     /// rules as the daemon's fleet loader.
     pub fn validate_library(base: Config, directory: impl AsRef<Path>) -> Result<(), FleetError> {
+        let sources = vec![(directory.as_ref().join("snippets.d"), "user".to_owned())];
+        preflight_sources(&sources, &OrganizationPolicy::default(), Some(0))?;
         let mut merger = ConfigMerger::new();
         merger.read_only = true;
         merger.add_config(
@@ -528,6 +721,16 @@ impl FleetConfig {
         // by the caller after this base policy is restored.
         let base_organization_policy = base.organization.clone();
         let mut setting_candidates = fleet.setting_candidates.clone();
+        // In safe mode, pack settings are admitted only by the policy-aware
+        // loader, which authenticates a complete immutable pack snapshot
+        // before adding it. Also retain this allowlist filter for callers that
+        // construct a FleetConfig through the lower-level test/library APIs.
+        if policy.safe_mode {
+            setting_candidates.retain(|candidate| {
+                !candidate.provenance.layer.starts_with("pack:")
+                    || policy.pack_allowed(pack_name(&candidate.provenance))
+            });
+        }
         let base_provenance = Provenance {
             file: "expansions.toml".into(),
             layer: "base".into(),
@@ -541,50 +744,7 @@ impl FleetConfig {
         }
         let (fleet_settings, effective_settings_sources) =
             resolve_setting_candidates(&setting_candidates, policy);
-        // Consent to unverified keystroke erasure belongs to the user (primary
-        // config or user layer) or the administrator (organization layer),
-        // never to a curated pack. Unlike other settings it is therefore not
-        // taken wholesale from the last settings layer.
-        let compatibility_mode = std::iter::once(base.settings.compatibility_mode)
-            .chain(
-                fleet
-                    .settings_sources
-                    .iter()
-                    .filter(|(_, provenance)| {
-                        matches!(provenance.layer.as_str(), "user" | "organization")
-                    })
-                    .map(|(settings, _)| settings.compatibility_mode),
-            )
-            .rev()
-            .find(|mode| *mode != crate::CompatibilityMode::Off)
-            .unwrap_or_default();
-        // Packs that must be signed but do not verify against a trusted,
-        // root-owned signers file.
-        let unsigned_packs: BTreeMap<String, String> = if policy.require_signed_packs {
-            let signers = Path::new(&policy.pack_signers_file);
-            fleet
-                .expansions_source
-                .values()
-                .chain(fleet.hotkeys_source.values())
-                .filter(|provenance| provenance.layer.starts_with("pack:"))
-                .map(|provenance| pack_name(provenance).to_owned())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .filter_map(|name| {
-                    let Some(directory) = fleet.pack_directories.get(&name) else {
-                        return Some((name, "pack directory unknown".to_owned()));
-                    };
-                    crate::trusted_signers_file(signers)
-                        .and_then(|()| crate::verify_pack_signature(directory, signers))
-                        .err()
-                        .map(|error| (name, error.to_string()))
-                })
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
-        let pack_permitted =
-            |name: &str| policy.pack_allowed(name) && !unsigned_packs.contains_key(name);
+        let pack_permitted = |name: &str| policy.pack_allowed(name);
 
         let disallowed_packs: BTreeSet<_> = fleet
             .expansions_source
@@ -600,21 +760,17 @@ impl FleetConfig {
             .map(pack_name)
             .filter(|name| !policy.pack_allowed(name))
             .collect();
-        fleet.policy_violations = disallowed_packs
-            .into_iter()
-            .map(|name| {
+        fleet
+            .policy_violations
+            .extend(disallowed_packs.into_iter().map(|name| {
                 format!(
                     "pack '{name}' is not in allowed_packs: {:?}",
                     policy.allowed_packs
                 )
-            })
-            .chain(unsigned_packs.iter().map(|(name, reason)| {
-                format!("pack '{name}' is not signed by a trusted signer: {reason}")
-            }))
-            .collect();
+            }));
 
         // Enforce the same audited decision only when safe mode is enabled.
-        if (!policy.allowed_packs.is_empty() || !unsigned_packs.is_empty()) && policy.safe_mode {
+        if !policy.allowed_packs.is_empty() && policy.safe_mode {
             fleet.config.expansion.retain(|expansion| {
                 if let Some(prov) = fleet.expansions_source.get(&expansion.trigger) {
                     // Keep organization and user layers, filter packs
@@ -685,7 +841,6 @@ impl FleetConfig {
         }
         let mut merged = merger.merge()?;
         merged.config.settings = fleet_settings;
-        merged.config.settings.compatibility_mode = compatibility_mode;
         merged.config.organization = base_organization_policy;
         fleet.config = merged.config;
         fleet.effective_settings_sources = effective_settings_sources;
@@ -706,6 +861,21 @@ impl FleetConfig {
 
     /// Load and merge from custom layer directories.
     pub fn load_layers(layers: Vec<(Layer, PathBuf)>) -> Result<Self, FleetError> {
+        let sources = layers
+            .iter()
+            .map(|(layer, path)| {
+                (
+                    path.clone(),
+                    match layer {
+                        Layer::Organization => "organization",
+                        Layer::User => "user",
+                        Layer::Pack => "pack:root",
+                    }
+                    .to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        preflight_sources(&sources, &OrganizationPolicy::default(), None)?;
         let mut merger = ConfigMerger::new();
         for (layer, path) in layers {
             merger.load_layer(path, layer)?;
@@ -744,6 +914,8 @@ struct ConfigMerger {
     expansion_ids: HashMap<String, String>,
     hotkeys: BTreeMap<String, (crate::HotkeyConfig, Provenance)>,
     settings: Vec<SettingCandidate>,
+    expansion_candidates: usize,
+    hotkey_candidates: usize,
     stats: MergeStats,
     /// Validation only: load layers without persisting legacy-ID migration.
     read_only: bool,
@@ -756,6 +928,8 @@ impl ConfigMerger {
             expansion_ids: HashMap::new(),
             hotkeys: BTreeMap::new(),
             settings: Vec::new(),
+            expansion_candidates: 0,
+            hotkey_candidates: 0,
             stats: MergeStats::default(),
             read_only: false,
         }
@@ -766,6 +940,13 @@ impl ConfigMerger {
         expansion: crate::ExpansionConfig,
         provenance: Provenance,
     ) -> Result<(), FleetError> {
+        self.expansion_candidates = self.expansion_candidates.saturating_add(1);
+        if self.expansion_candidates > MAX_FLEET_EXPANSION_CANDIDATES {
+            return Err(FleetError::LimitExceeded {
+                resource: "expansion candidate count",
+                maximum: MAX_FLEET_EXPANSION_CANDIDATES,
+            });
+        }
         let previous_trigger = self.expansion_ids.get(&expansion.id).cloned();
         if let Some((_, existing_provenance)) = self.expansions.get(&expansion.trigger) {
             let same_identity = previous_trigger.as_deref() == Some(&expansion.trigger);
@@ -809,6 +990,13 @@ impl ConfigMerger {
             self.add_expansion(expansion, provenance.clone())?;
         }
         for hotkey in config.hotkey {
+            self.hotkey_candidates = self.hotkey_candidates.saturating_add(1);
+            if self.hotkey_candidates > MAX_FLEET_HOTKEY_CANDIDATES {
+                return Err(FleetError::LimitExceeded {
+                    resource: "hotkey candidate count",
+                    maximum: MAX_FLEET_HOTKEY_CANDIDATES,
+                });
+            }
             if self.hotkeys.contains_key(&hotkey.chord) {
                 let existing = &self.hotkeys[&hotkey.chord].1;
                 return Err(FleetError::DuplicateHotkey {
@@ -893,6 +1081,37 @@ impl ConfigMerger {
             .layers_applied
             .push(format!("{} ({})", layer_name, dir.display()));
 
+        Ok(())
+    }
+
+    /// Add TOML configs already parsed from an authenticated pack snapshot.
+    /// Source text is kept solely to preserve explicit setting assignments;
+    /// the path is provenance and is never reopened here.
+    fn load_snapshot_pack(
+        &mut self,
+        configs: Vec<(PathBuf, String, Config)>,
+        pack_dir: &Path,
+        name: &str,
+    ) -> Result<(), FleetError> {
+        let layer_name = format!("pack:{name}");
+        for (path, source, config) in configs {
+            let relative = path
+                .strip_prefix(pack_dir)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let provenance = Provenance {
+                file: relative,
+                layer: layer_name.clone(),
+            };
+            let fields = setting_fields_from_source(&source);
+            reject_embedded_policy(&config, &path)?;
+            self.stats.total_files_loaded += 1;
+            self.add_config_with_settings_fields(config, provenance, fields)?;
+        }
+        self.stats
+            .layers_applied
+            .push(format!("{layer_name} ({})", pack_dir.display()));
         Ok(())
     }
 
@@ -1362,6 +1581,80 @@ replacement = "third"
     }
 
     #[test]
+    fn compatibility_mode_uses_explicit_precedence_for_all_layer_combinations() {
+        #[derive(Debug, Clone, Copy)]
+        enum State {
+            Unspecified,
+            Disabled,
+            Enabled,
+        }
+
+        let states = [State::Unspecified, State::Disabled, State::Enabled];
+        // Fleet settings are collected organization, user, then packs; the
+        // primary config candidate is appended last and wins equal-rank ties.
+        let layers = ["organization", "user", "pack:approved", "base"];
+        let mode_for = |state| match state {
+            State::Unspecified | State::Disabled => crate::CompatibilityMode::Off,
+            State::Enabled => crate::CompatibilityMode::TrackedFocus,
+        };
+        for base in states {
+            for user in states {
+                for organization in states {
+                    for pack in states {
+                        let values = [organization, user, pack, base];
+                        let candidates = layers
+                            .iter()
+                            .zip(values)
+                            .map(|(layer, state)| SettingCandidate {
+                                settings: crate::Settings {
+                                    compatibility_mode: mode_for(state),
+                                    ..crate::Settings::default()
+                                },
+                                provenance: Provenance {
+                                    file: "settings.toml".to_owned(),
+                                    layer: (*layer).to_owned(),
+                                },
+                                fields: if matches!(state, State::Unspecified) {
+                                    BTreeSet::new()
+                                } else {
+                                    BTreeSet::from(["compatibility_mode".to_owned()])
+                                },
+                            })
+                            .collect::<Vec<_>>();
+                        let expected = [base, user, organization]
+                            .into_iter()
+                            .find(|state| !matches!(state, State::Unspecified))
+                            .map(mode_for)
+                            .unwrap_or(crate::CompatibilityMode::Off);
+                        let (settings, sources) =
+                            resolve_setting_candidates(&candidates, &OrganizationPolicy::default());
+                        assert_eq!(
+                            settings.compatibility_mode,
+                            expected,
+                            "base/user/organization/pack = {base:?}/{user:?}/{organization:?}/{pack:?}",
+                        );
+                        let expected_source = if !matches!(base, State::Unspecified) {
+                            Some("base")
+                        } else if !matches!(user, State::Unspecified) {
+                            Some("user")
+                        } else if !matches!(organization, State::Unspecified) {
+                            Some("organization")
+                        } else {
+                            Some("default")
+                        };
+                        assert_eq!(
+                            sources
+                                .get("compatibility_mode")
+                                .map(|source| source.layer.as_str()),
+                            expected_source,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn disallowed_pack_settings_are_filtered() {
         let mut merger = ConfigMerger::new();
         add_settings_candidate(&mut merger, 4096, "pack:disallowed");
@@ -1653,12 +1946,20 @@ disable_commands = true
             pack_signers_file: signers.display().to_string(),
             ..OrganizationPolicy::default()
         };
-        let fleet = FleetConfig::apply_base_and_policy(
-            fleet_with_pack(&root),
-            Config::parse("").unwrap(),
-            &policy,
+        let pack = manifest_pack(&root, "team");
+        fs::write(
+            pack.join("snippets/main.toml"),
+            "[settings]\nallow_clipboard = true\n[[expansion]]\ntrigger = \";;team\"\nreplacement = \"from the team pack\"\n",
         )
         .unwrap();
+        let fleet = FleetConfig::load_sources_with_policy(
+            vec![(pack, "pack:team".to_owned())],
+            &policy,
+            None,
+        )
+        .unwrap();
+        let fleet =
+            FleetConfig::apply_base_and_policy(fleet, Config::parse("").unwrap(), &policy).unwrap();
         assert!(!fleet
             .config
             .expansion
@@ -1668,24 +1969,102 @@ disable_commands = true
             .policy_violations
             .iter()
             .any(|violation| violation.contains("pack 'team' is not signed by a trusted signer")));
+        assert!(!fleet.config.settings.allow_clipboard);
 
         // Audit mode reports the same pack but keeps it.
         let audit = OrganizationPolicy {
             safe_mode: false,
             ..policy
         };
-        let fleet = FleetConfig::apply_base_and_policy(
-            fleet_with_pack(&root),
-            Config::parse("").unwrap(),
-            &audit,
+        let pack = manifest_pack(&root, "team");
+        fs::write(
+            pack.join("snippets/main.toml"),
+            "[settings]\nallow_clipboard = true\n[[expansion]]\ntrigger = \";;team\"\nreplacement = \"from the team pack\"\n",
         )
         .unwrap();
+        let fleet = FleetConfig::load_sources_with_policy(
+            vec![(pack, "pack:team".to_owned())],
+            &audit,
+            None,
+        )
+        .unwrap();
+        let fleet =
+            FleetConfig::apply_base_and_policy(fleet, Config::parse("").unwrap(), &audit).unwrap();
         assert!(fleet
             .config
             .expansion
             .iter()
             .any(|expansion| expansion.trigger == ";;team"));
+        assert!(fleet.config.settings.allow_clipboard);
         assert!(!fleet.policy_violations.is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn signer_file_is_part_of_the_policy_fleet_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-fleet-signers-revision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let signers = root.join("allowed_signers");
+        let policy = OrganizationPolicy {
+            require_signed_packs: true,
+            pack_signers_file: signers.display().to_string(),
+            ..OrganizationPolicy::default()
+        };
+
+        let sources = FleetConfig::standard_source_files_for_policy(&policy).unwrap();
+        assert!(sources.contains(&signers));
+        let missing = FleetConfig::standard_source_signature_for_policy(&policy);
+        fs::write(&signers, "alice ssh-ed25519 AAAA\n").unwrap();
+        let present = FleetConfig::standard_source_signature_for_policy(&policy);
+        assert_ne!(missing, present);
+        let strict_policy = OrganizationPolicy {
+            safe_mode: true,
+            ..policy.clone()
+        };
+        assert_ne!(
+            present,
+            FleetConfig::standard_source_signature_for_policy(&strict_policy)
+        );
+        fs::write(&signers, "alice ssh-ed25519 BBBB\n").unwrap();
+        let revoked = FleetConfig::standard_source_signature_for_policy(&policy);
+        assert_ne!(present, revoked);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pack_trust_metadata_and_review_fixtures_are_reload_sources() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-fleet-watch-pack-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pack = manifest_pack(&root, "team");
+        fs::write(pack.join("wayexpand-pack.sig"), "signature").unwrap();
+        fs::create_dir_all(pack.join("examples/nested")).unwrap();
+        fs::write(pack.join("examples/nested/review.txt"), "review").unwrap();
+        fs::create_dir_all(pack.join("tests")).unwrap();
+        fs::write(pack.join("tests/cases.toml"), "cases").unwrap();
+
+        let files = crate::fleet::discovery::discover_pack_source_files(&pack).unwrap();
+        for relative in [
+            "wayexpand-pack.toml",
+            "wayexpand-pack.sig",
+            "snippets/main.toml",
+            "examples/nested/review.txt",
+            "tests/cases.toml",
+        ] {
+            assert!(files.contains(&pack.join(relative)), "missing {relative}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

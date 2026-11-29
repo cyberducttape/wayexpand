@@ -30,9 +30,10 @@ use std::{
 
 use eframe::egui::{self, Color32, RichText, TextEdit};
 use wayexpand_core::{
-    form_fields, render_template_preview, render_template_with_cursor, template_variables, Config,
-    ConfigRevision, ExpansionConfig, ExpansionDelivery, FormField, FormFieldKind, FormValues,
-    SnippetLibrary, TemplateContext,
+    classify_clipboard_content, clipboard_action_allowed, form_fields, render_template_preview,
+    render_template_with_cursor, template_variables, ClipboardAction, ClipboardContentClass,
+    Config, ConfigRevision, ExpansionConfig, ExpansionDelivery, FormField, FormFieldKind,
+    FormValues, SnippetLibrary, TemplateContext,
 };
 
 use crate::{
@@ -567,6 +568,7 @@ struct SearchEntry {
     description: String,
     app_scope: String,
     availability: Availability,
+    clipboard_class: ClipboardContentClass,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -626,6 +628,25 @@ fn picker_availability_with_policy(
     safe_direct_insert: bool,
     clipboard_fallback_allowed: bool,
 ) -> Availability {
+    let class = classify_clipboard_content(
+        &expansion.replacement,
+        &SnippetLibrary::default(),
+        expansion.command.is_some(),
+    );
+    picker_availability_with_class(
+        expansion,
+        safe_direct_insert,
+        clipboard_fallback_allowed,
+        class,
+    )
+}
+
+fn picker_availability_with_class(
+    expansion: &ExpansionConfig,
+    safe_direct_insert: bool,
+    clipboard_fallback_allowed: bool,
+    clipboard_class: ClipboardContentClass,
+) -> Availability {
     if !expansion.enabled {
         Availability::Hidden
     } else if !safe_direct_insert && !expansion.app_filter.is_empty() {
@@ -645,10 +666,7 @@ fn picker_availability_with_policy(
             // app-scoped template is safe for an unverified manual paste.
             if !expansion.app_filter.is_empty() {
                 Availability::AppRestricted
-            } else if template_variables(&expansion.replacement)
-                .iter()
-                .any(|variable| matches!(*variable, "clipboard" | "secret"))
-            {
+            } else if !clipboard_class.is_safe_for_manual_export() {
                 Availability::ReadsClipboard
             } else if !clipboard_fallback_allowed {
                 Availability::PolicyRestricted
@@ -664,18 +682,12 @@ fn picker_availability_with_policy(
         {
             Availability::AppRestricted
         } else if expansion.delivery == ExpansionDelivery::GenerateOnly
-            && template_variables(&expansion.replacement)
-                .iter()
-                .any(|variable| matches!(*variable, "clipboard" | "secret"))
+            && !clipboard_class.is_safe_for_manual_export()
         {
             Availability::ReadsClipboard
         } else if !safe_direct_insert && !expansion.app_filter.is_empty() {
             Availability::AppRestricted
-        } else if !safe_direct_insert
-            && template_variables(&expansion.replacement)
-                .iter()
-                .any(|variable| matches!(*variable, "clipboard" | "secret"))
-        {
+        } else if !safe_direct_insert && !clipboard_class.is_safe_for_manual_export() {
             Availability::ReadsClipboard
         } else {
             Availability::Available
@@ -773,9 +785,6 @@ fn render_picker_form(config: &Config, form: &PickerForm) -> Result<String, Stri
 }
 
 fn picker_copy_form_allowed(config: &Config, form: &PickerForm, clipboard_allowed: bool) -> bool {
-    if !clipboard_allowed {
-        return false;
-    }
     let Some(expansion) = config
         .expansion
         .iter()
@@ -783,7 +792,19 @@ fn picker_copy_form_allowed(config: &Config, form: &PickerForm, clipboard_allowe
     else {
         return false;
     };
-    picker_availability_with_policy(expansion, false, clipboard_allowed) == Availability::NeedsInput
+    clipboard_action_allowed(
+        &config.organization,
+        classify_clipboard_content(
+            &expansion.replacement,
+            &config.template_context(None).snippets,
+            expansion.command.is_some(),
+        ),
+        ClipboardAction::ManualSnippetExport {
+            verified_target: false,
+        },
+    ) && clipboard_allowed
+        && picker_availability_with_policy(expansion, false, clipboard_allowed)
+            == Availability::NeedsInput
         && render_picker_form(config, form).is_ok()
 }
 
@@ -797,6 +818,25 @@ impl SearchEntry {
         safe_direct_insert: bool,
         clipboard_fallback_allowed: bool,
     ) -> Self {
+        let clipboard_class = classify_clipboard_content(
+            &expansion.replacement,
+            &SnippetLibrary::default(),
+            expansion.command.is_some(),
+        );
+        Self::from_expansion_with_class(
+            expansion,
+            safe_direct_insert,
+            clipboard_fallback_allowed,
+            clipboard_class,
+        )
+    }
+
+    fn from_expansion_with_class(
+        expansion: &ExpansionConfig,
+        safe_direct_insert: bool,
+        clipboard_fallback_allowed: bool,
+        clipboard_class: ClipboardContentClass,
+    ) -> Self {
         Self {
             trigger: crate::library::trigger_search_text(expansion),
             description: expansion.description.to_lowercase(),
@@ -804,11 +844,13 @@ impl SearchEntry {
             // Eligibility does not change while the picker is open. Parse
             // forms and template variables once here instead of repeating
             // that work for every search edit.
-            availability: picker_availability_with_policy(
+            availability: picker_availability_with_class(
                 expansion,
                 safe_direct_insert,
                 clipboard_fallback_allowed,
+                clipboard_class,
             ),
+            clipboard_class,
         }
     }
 
@@ -1101,10 +1143,15 @@ impl PickerApp {
                 .expansion
                 .iter()
                 .map(|expansion| {
-                    SearchEntry::from_expansion_with_policy(
+                    SearchEntry::from_expansion_with_class(
                         expansion,
                         safe_direct_insert,
                         clipboard_fallback_allowed,
+                        classify_clipboard_content(
+                            &expansion.replacement,
+                            &template_context.snippets,
+                            expansion.command.is_some(),
+                        ),
                     )
                 })
                 .collect(),
@@ -1222,10 +1269,15 @@ impl PickerApp {
             .expansion
             .iter()
             .map(|expansion| {
-                SearchEntry::from_expansion_with_policy(
+                SearchEntry::from_expansion_with_class(
                     expansion,
                     self.safe_direct_insert,
                     self.clipboard_fallback_allowed,
+                    classify_clipboard_content(
+                        &expansion.replacement,
+                        &self.template_context.snippets,
+                        expansion.command.is_some(),
+                    ),
                 )
             })
             .collect();
@@ -1358,6 +1410,21 @@ impl PickerApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             return;
         }
+        let class = classify_clipboard_content(
+            &expansion.replacement,
+            &self.template_context.snippets,
+            expansion.command.is_some(),
+        );
+        if !self.current_manual_export_allowed(class) {
+            self.insert_state = InsertState::Failed {
+                trigger: expansion.trigger.clone(),
+                text: String::new(),
+                error: self
+                    .strings
+                    .picker_message(&PickerMessage::CopyNotAllowedByPolicy),
+            };
+            return;
+        }
         // Preview context is intentionally separate from execution context.
         // Refresh this at selection time so date/time values do not reflect
         // when the picker happened to open. Clipboard fallback has no daemon
@@ -1380,10 +1447,16 @@ impl PickerApp {
     }
 
     fn activate_entry(&mut self, ctx: &egui::Context, expansion: &ExpansionConfig) {
-        match picker_availability_with_policy(
+        let clipboard_class = classify_clipboard_content(
+            &expansion.replacement,
+            &self.template_context.snippets,
+            expansion.command.is_some(),
+        );
+        match picker_availability_with_class(
             expansion,
             self.safe_direct_insert,
             self.clipboard_fallback_allowed,
+            clipboard_class,
         ) {
             Availability::Available => self.choose(ctx, expansion),
             Availability::NeedsInput => match picker_form(expansion) {
@@ -1426,7 +1499,7 @@ impl PickerApp {
     /// it (app-restricted, or reading the clipboard or a secret). A failed
     /// insert must never widen what can reach the clipboard.
     fn fallback_copy_blocked(&self, trigger: &str) -> Option<String> {
-        if !self.clipboard_fallback_allowed {
+        if !self.current_manual_export_allowed_for_trigger(trigger) {
             return Some(
                 self.strings
                     .picker_message(&PickerMessage::CopyNotAllowedByPolicy),
@@ -1441,6 +1514,42 @@ impl PickerApp {
             self.strings
                 .picker_message(&PickerMessage::CopyNotAllowedForSnippet)
         })
+    }
+
+    fn current_manual_export_allowed_for_trigger(&self, trigger: &str) -> bool {
+        let Some(expansion) = self
+            .config
+            .expansion
+            .iter()
+            .find(|item| item.trigger == trigger)
+        else {
+            return false;
+        };
+        self.current_manual_export_allowed(classify_clipboard_content(
+            &expansion.replacement,
+            &self.template_context.snippets,
+            expansion.command.is_some(),
+        ))
+    }
+
+    fn current_manual_export_allowed(&self, class: ClipboardContentClass) -> bool {
+        let Ok(administrator_policy) = wayexpand_core::load_organization_policy() else {
+            return false;
+        };
+        let mut effective = self.config.clone();
+        if effective
+            .apply_administrator_policy(&administrator_policy)
+            .is_err()
+        {
+            return false;
+        }
+        clipboard_action_allowed(
+            &effective.organization,
+            class,
+            ClipboardAction::ManualSnippetExport {
+                verified_target: false,
+            },
+        )
     }
 
     /// The text a user explicitly chooses to copy, after the same checks as
@@ -1471,6 +1580,15 @@ impl PickerApp {
             self.last_preview_context_refresh = Instant::now();
         }
         let expansion = &self.config.expansion[index];
+        if !clipboard_action_allowed(
+            &self.config.organization,
+            self.search_index[index].clipboard_class,
+            ClipboardAction::Preview,
+        ) {
+            return self
+                .strings
+                .picker_message(&PickerMessage::CopyNotAllowedForSnippet);
+        }
         if expansion.command.is_some() {
             return self.strings.picker_review_no_execution().to_owned();
         }
@@ -1707,11 +1825,25 @@ impl PickerApp {
                 } else {
                     if copy_requested && self.clipboard_fallback_allowed {
                         if let Some(text) = copy_text {
-                            if picker_copy_form_allowed(
-                                &self.config,
-                                &form,
-                                self.clipboard_fallback_allowed,
-                            ) {
+                            let class = self
+                                .config
+                                .expansion
+                                .iter()
+                                .find(|expansion| expansion.id == form.expansion_id)
+                                .map(|expansion| {
+                                    classify_clipboard_content(
+                                        &expansion.replacement,
+                                        &self.template_context.snippets,
+                                        expansion.command.is_some(),
+                                    )
+                                });
+                            if class.is_some_and(|class| self.current_manual_export_allowed(class))
+                                && picker_copy_form_allowed(
+                                    &self.config,
+                                    &form,
+                                    self.clipboard_fallback_allowed,
+                                )
+                            {
                                 self.copied = Some(copy_snippet(ctx, text, &trigger));
                                 self.workflow = None;
                                 return;
@@ -2838,9 +2970,13 @@ fn copy_snippet(ctx: &egui::Context, text: String, trigger: &str) -> String {
 }
 
 fn clipboard_fallback_allowed_by_policy(policy: &wayexpand_core::OrganizationPolicy) -> bool {
-    !policy
-        .effective_enforcement_policy()
-        .require_verified_insert_target
+    clipboard_action_allowed(
+        policy,
+        ClipboardContentClass::public_text(),
+        ClipboardAction::ManualSnippetExport {
+            verified_target: false,
+        },
+    )
 }
 
 /// What the Quick Picker would do with a snippet if it opened now. The main

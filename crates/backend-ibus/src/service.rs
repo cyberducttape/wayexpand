@@ -1,5 +1,5 @@
 use super::{
-    telemetry::{self, IbusTelemetry},
+    telemetry::{self, IbusTelemetry, ReloadOutcome},
     IbusAction, IbusEngineAdapter,
 };
 use notify::{RecursiveMode, Watcher};
@@ -8,7 +8,7 @@ use std::{
     env,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -18,8 +18,8 @@ use wayexpand_backend_gnome_window::GnomeWindowTracker;
 use wayexpand_backend_ipc_window::{HyprlandWindowTracker, SwayWindowTracker};
 use wayexpand_backend_kwin_window::KwinWindowTracker;
 use wayexpand_core::{
-    default_config_path, Config, ConfigSnapshot, ConfigStore, FleetConfig, OrganizationPolicy,
-    ValidatedConfig, WindowContext, WindowTracker,
+    default_config_path, Config, ConfigError, ConfigSnapshot, ConfigStore, FleetConfig,
+    OrganizationPolicy, ValidatedConfig, WindowContext, WindowTracker,
 };
 use zbus::{
     blocking::{connection::Builder, Connection},
@@ -374,7 +374,7 @@ fn build_effective_config(
             .map_err(|error| error.safe_summary());
     }
     for _ in 0..FLEET_CONSISTENCY_ATTEMPTS {
-        let before = FleetConfig::standard_source_signature();
+        let before = FleetConfig::standard_source_signature_for_policy(policy);
         let base = (*snapshot.config).clone();
         let merged = match snapshot.source.as_deref() {
             Some(source) => {
@@ -383,7 +383,7 @@ fn build_effective_config(
             None => FleetConfig::load_standard_with_base_and_policy(base, policy),
         }
         .map_err(|error| error.safe_summary())?;
-        let after = FleetConfig::standard_source_signature();
+        let after = FleetConfig::standard_source_signature_for_policy(policy);
         if before != after {
             continue;
         }
@@ -785,9 +785,14 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     std::thread::Builder::new()
         .name("wayexpand-ibus-config".into())
         .spawn(move || {
-            let (watch_sender, watch_receiver) = mpsc::channel();
-            let mut watcher = notify::recommended_watcher(move |event| {
-                let _ = watch_sender.send(event);
+            // Filesystem notifications are hints to rescan, not work items.
+            // Keep one wake token and coalesce all changes behind the flag.
+            let watch_dirty = Arc::new(AtomicBool::new(false));
+            let callback_dirty = Arc::clone(&watch_dirty);
+            let (watch_sender, watch_receiver) = mpsc::sync_channel(1);
+            let mut watcher = notify::recommended_watcher(move |_event| {
+                callback_dirty.store(true, Ordering::Release);
+                let _ = watch_sender.try_send(());
             })
             .ok();
             if let Some(active_watcher) = watcher.as_mut() {
@@ -816,12 +821,38 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                     watch_new_layer_dirs(active_watcher, &mut watched_layer_dirs);
                 }
                 if watcher.is_some() {
-                    let _ = watch_receiver.recv_timeout(Duration::from_secs(30));
+                    if watch_receiver
+                        .recv_timeout(Duration::from_secs(30))
+                        .is_ok()
+                    {
+                        // Debounce bursts, with a ceiling so a continuously
+                        // active directory cannot postpone a reload forever.
+                        let maximum = Instant::now() + Duration::from_millis(500);
+                        watch_dirty.swap(false, Ordering::AcqRel);
+                        loop {
+                            let now = Instant::now();
+                            if now >= maximum {
+                                break;
+                            }
+                            let quiet_until = (now + Duration::from_millis(100)).min(maximum);
+                            match watch_receiver
+                                .recv_timeout(quiet_until.saturating_duration_since(now))
+                            {
+                                Ok(()) => {
+                                    watch_dirty.swap(false, Ordering::AcqRel);
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    }
                 } else {
                     std::thread::sleep(Duration::from_millis(250));
                 }
+                let mut store_changed = false;
                 match reload_store.reload_if_changed() {
                     Ok(true) => {
+                        store_changed = true;
                         let status = reload_store.status();
                         if reload_error.take().is_some() {
                             info!(
@@ -834,6 +865,25 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                     Ok(false) => {}
                     Err(error) => {
                         let summary = error.safe_summary();
+                        generation = generation.wrapping_add(1);
+                        let retry_pending = matches!(error, ConfigError::Read { .. } | ConfigError::Busy { .. });
+                        let outcome = if retry_pending {
+                            ReloadOutcome::RetryPending
+                        } else {
+                            ReloadOutcome::Rejected
+                        };
+                        let error_id = if retry_pending {
+                            "WX-IBUS-RELOAD-002"
+                        } else {
+                            "WX-IBUS-RELOAD-003"
+                        };
+                        reload_telemetry.config_reload_finished(
+                            outcome,
+                            generation,
+                            reload_config_generation.load(Ordering::Acquire),
+                            reload_telemetry.snapshot().engines as usize,
+                            Some(error_id),
+                        );
                         if reload_error.as_deref() != Some(summary.as_str()) {
                             let status = reload_store.status();
                             warn!(
@@ -844,6 +894,10 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                             );
                             reload_error = Some(summary);
                         }
+                        // Do not build from a stale primary snapshot after its
+                        // requested reload failed. Transient reads will be
+                        // retried by ConfigStore; invalid content stays rejected.
+                        continue;
                     }
                 }
                 let mut primary_changed = false;
@@ -851,8 +905,20 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                     primary_changed = true;
                 }
                 let layers_changed =
-                    fleet && FleetConfig::standard_source_signature() != fleet_signature;
-                if !primary_changed && !layers_changed {
+                    fleet
+                        && FleetConfig::standard_source_signature_for_policy(&reload_policy)
+                            != fleet_signature;
+                if !store_changed && !primary_changed && !layers_changed {
+                    if reload_error.is_none() {
+                        let effective = reload_config_generation.load(Ordering::Acquire);
+                        reload_telemetry.config_reload_finished(
+                            ReloadOutcome::Unchanged,
+                            generation,
+                            effective,
+                            0,
+                            None,
+                        );
+                    }
                     continue;
                 }
                 let snapshot = reload_store.snapshot();
@@ -864,10 +930,13 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                             validated
                         }
                         Err(summary) => {
+                            generation = next_generation;
                             // Do not retry the same broken layers on every
                             // wakeup; the next edit changes the signature.
                             if fleet {
-                                fleet_signature = FleetConfig::standard_source_signature();
+                                fleet_signature = FleetConfig::standard_source_signature_for_policy(
+                                    &reload_policy,
+                                );
                             }
                             if reload_error.as_deref() != Some(summary.as_str()) {
                                 warn!(
@@ -876,6 +945,13 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                                 );
                                 reload_error = Some(summary);
                             }
+                            reload_telemetry.config_reload_finished(
+                                ReloadOutcome::Rejected,
+                                generation,
+                                reload_config_generation.load(Ordering::Acquire),
+                                reload_telemetry.snapshot().engines as usize,
+                                Some("WX-IBUS-RELOAD-004"),
+                            );
                             continue;
                         }
                     };
@@ -904,10 +980,12 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                             } else {
                                 mismatches
                             };
-                            reload_telemetry.config_generation_failed(
+                            reload_telemetry.config_reload_finished(
+                                ReloadOutcome::Rejected,
                                 generation,
-                                error_id,
+                                reload_config_generation.load(Ordering::Acquire),
                                 mismatches,
+                                Some(error_id),
                             );
                             if reload_error.as_deref() != Some(error_id) {
                                 warn!(
@@ -924,7 +1002,13 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                 } else {
                     let error_id = "WX-IBUS-RELOAD-001";
                     let mismatches = reload_telemetry.snapshot().engines as usize;
-                    reload_telemetry.config_generation_failed(generation, error_id, mismatches);
+                    reload_telemetry.config_reload_finished(
+                        ReloadOutcome::Rejected,
+                        generation,
+                        reload_config_generation.load(Ordering::Acquire),
+                        mismatches,
+                        Some(error_id),
+                    );
                     warn!(
                         problem_id = error_id,
                         config_generation = generation,

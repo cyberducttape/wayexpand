@@ -407,14 +407,16 @@ fn reload_enforcing_unavailable_route_capability_disables_expansion_until_policy
 }
 
 #[test]
-fn applying_reload_keeps_the_worker_captured_fleet_signature() {
+fn applying_reload_records_the_worker_source_revision() {
     let path = temporary_config();
     write_config(&path, &config_text("old"));
     let mut config =
         ReloadableConfig::load_with_policy(&path, OrganizationPolicy::default()).unwrap();
     let engine = ExpansionEngine::new(Config::parse(&config_text("new")).unwrap()).unwrap();
-    let stamp = file_stamp(&path);
-    let captured_signature = 0x51_7a_9e;
+    let revision = SourceRevision {
+        primary: file_stamp(&path),
+        fleet: 0x51_7a_9e,
+    };
 
     config.apply_reload(
         Ok(BuiltConfig {
@@ -423,13 +425,11 @@ fn applying_reload_keeps_the_worker_captured_fleet_signature() {
             enabled_expansions: 1,
             disabled_expansions: 0,
             generate_only_expansions: 0,
-            stamp,
-            fleet_signature: captured_signature,
         }),
-        stamp,
+        revision,
     );
 
-    assert_eq!(config.fleet_signature, captured_signature);
+    assert_eq!(config.source_revision, Some(revision));
     let _ = fs::remove_file(path);
 }
 
@@ -643,16 +643,11 @@ fn a_change_during_a_reload_is_built_after_it() {
     // been collected yet. This makes the reload overlap deterministic:
     // the next request must queue a rebuild instead of racing a worker
     // thread that might finish before the second edit.
-    let stale_build = build_config(&path, false, &config.policy)
-        .unwrap_or_else(|_| panic!("fixture configuration must build"));
-    let requested_stamp = file_stamp(&path);
     let (sender, result) = mpsc::sync_channel(1);
-    assert!(sender.send(Ok(stale_build)).is_ok());
+    assert!(sender.send(ConfigWorkResult::Stale).is_ok());
     config.in_flight = Some(InFlightReload {
         result,
         path: path.clone(),
-        current: requested_stamp,
-        fleet_signature: 0,
     });
 
     write_config(&path, &config_text("second"));
@@ -676,16 +671,11 @@ fn a_completed_stale_snapshot_is_not_promoted() {
         ReloadableConfig::load_with_policy(&path, OrganizationPolicy::default()).unwrap();
 
     write_config(&path, &config_text("first"));
-    let stale_build = build_config(&path, false, &config.policy)
-        .unwrap_or_else(|_| panic!("fixture configuration must build"));
-    let requested_stamp = file_stamp(&path);
     let (sender, result) = mpsc::sync_channel(1);
-    assert!(sender.send(Ok(stale_build)).is_ok());
+    assert!(sender.send(ConfigWorkResult::Stale).is_ok());
     config.in_flight = Some(InFlightReload {
         result,
         path: path.clone(),
-        current: requested_stamp,
-        fleet_signature: 0,
     });
 
     // The worker has completed a valid build, but the source changes
@@ -862,7 +852,6 @@ fn watcher_event_reloads_when_metadata_stamp_is_unchanged() {
     // stamp unchanged after an in-place write. The watcher notification
     // must still cause a background read and validated engine swap.
     write_config(&path, &config_text("new"));
-    config.observed = file_stamp(&path);
     config.watch_check_after = Some(Instant::now() - WATCH_DEBOUNCE);
     config.watch_dirty.store(true, Ordering::Release);
     config.reload_if_changed();
@@ -902,10 +891,10 @@ fn unchanged_configuration_does_not_scan_until_integrity_deadline() {
     config.watch_check_after = None;
     config.watch_dirty.store(false, Ordering::Release);
 
-    let stamp = config.observed.unwrap();
+    let revision = config.source_revision.unwrap();
     config.last_integrity_check = Instant::now();
     config.reload_if_changed();
-    assert_eq!(config.observed, Some(stamp));
+    assert_eq!(config.source_revision, Some(revision));
     assert!(config.watch_check_after.is_none());
     let _ = fs::remove_file(&path);
     let filename = path.file_name().unwrap().to_string_lossy();

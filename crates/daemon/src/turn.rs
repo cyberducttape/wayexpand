@@ -782,7 +782,12 @@ impl Daemon {
             None
         };
         if let Some(reason) = reason.filter(|_| self.config.engine.refusal_notifications()) {
-            crate::refusal_notice::announce(reason, error.result.replacement_text());
+            crate::refusal_notice::announce(
+                reason,
+                error.result.replacement_text(),
+                error.result.insert.clipboard_content_class(),
+                &self.policy,
+            );
         }
     }
 

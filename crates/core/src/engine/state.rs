@@ -1,65 +1,92 @@
 //! Input and expansion state contracts owned by the engine.
 
-use crate::{CommandConfig, KeyChord};
+use crate::{ClipboardContentClass, CommandConfig, KeyChord};
 use std::{fmt, ops::Deref, sync::Arc};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Owned transient text that is overwritten when its last owner is dropped.
 /// Clones receive their own protected allocation, and Debug never exposes
 /// plaintext payloads.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct SensitiveText(Zeroizing<String>);
+#[derive(Clone, Default)]
+pub struct SensitiveText {
+    text: Zeroizing<String>,
+    clipboard_class: ClipboardContentClass,
+}
+
+// Equality is about the payload. Privacy classification is separate metadata
+// queried explicitly by clipboard policy and must not make equivalent text
+// compare unequal in backend actions or expansion-result parity checks.
+impl PartialEq for SensitiveText {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SensitiveText {}
 
 impl SensitiveText {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(Zeroizing::new(value.into()))
+        Self {
+            text: Zeroizing::new(value.into()),
+            clipboard_class: ClipboardContentClass::default(),
+        }
     }
 
     pub fn as_str(&self) -> &str {
-        self.0.as_str()
+        self.text.as_str()
     }
 
     /// Move the protected allocation into an ordinary string for a public API
     /// that explicitly returns rendered text to its caller.
     pub fn into_string(mut self) -> String {
-        std::mem::take(&mut *self.0)
+        std::mem::take(&mut *self.text)
     }
 
     pub fn into_zeroizing(self) -> Zeroizing<String> {
-        self.0
+        self.text
+    }
+
+    /// Origin metadata used by manual clipboard export policy. Default
+    /// constructed sensitive text is unclassified and cannot be exported.
+    pub fn clipboard_content_class(&self) -> ClipboardContentClass {
+        self.clipboard_class
+    }
+
+    pub(crate) fn set_clipboard_content_class(&mut self, class: ClipboardContentClass) {
+        self.clipboard_class = class;
     }
 
     pub fn push(&mut self, character: char) {
         self.reserve_zeroizing(character.len_utf8());
-        self.0.push(character);
+        self.text.push(character);
     }
 
     pub fn push_str(&mut self, value: &str) {
         self.reserve_zeroizing(value.len());
-        self.0.push_str(value);
+        self.text.push_str(value);
     }
 
     /// Grow without letting the allocator free an unwiped copy. A plain
     /// `String::push_str` reallocation releases the old buffer as-is, which
     /// would leave plaintext behind in freed heap memory.
     fn reserve_zeroizing(&mut self, additional: usize) {
-        let needed = self.0.len().saturating_add(additional);
-        if needed <= self.0.capacity() {
+        let needed = self.text.len().saturating_add(additional);
+        if needed <= self.text.capacity() {
             return;
         }
-        let mut grown = String::with_capacity(needed.max(self.0.capacity().saturating_mul(2)));
-        grown.push_str(&self.0);
+        let mut grown = String::with_capacity(needed.max(self.text.capacity().saturating_mul(2)));
+        grown.push_str(&self.text);
         // Dropping the Zeroizing wrapper wipes the old allocation, including
         // its spare capacity, before it is released.
-        drop(Zeroizing::new(std::mem::replace(&mut *self.0, grown)));
+        drop(Zeroizing::new(std::mem::replace(&mut *self.text, grown)));
     }
 
     pub fn pop(&mut self) -> Option<char> {
-        self.0.pop()
+        self.text.pop()
     }
 
     pub fn zeroize(&mut self) {
-        self.0.zeroize();
+        self.text.zeroize();
     }
 }
 
@@ -73,7 +100,7 @@ impl Deref for SensitiveText {
     type Target = String;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.text
     }
 }
 
@@ -143,7 +170,7 @@ mod sensitive_text_tests {
         let mut value = SensitiveText::from("transaction plaintext");
         let pointer = value.as_ptr();
         let length = value.len();
-        value.0.zeroize();
+        value.text.zeroize();
 
         assert!(value.is_empty());
         let residual = unsafe { std::slice::from_raw_parts(pointer, length) };

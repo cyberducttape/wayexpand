@@ -379,7 +379,11 @@ impl ExpansionEngine {
         // expansion just to hand out references to the copies.
         match result.reinsert_after {
             None => {
-                if let Err(source) = injector.replace(&result.matched_text, &result.insert) {
+                if let Err(source) = injector.replace_classified(
+                    &result.matched_text,
+                    &result.insert,
+                    result.insert.clipboard_content_class(),
+                ) {
                     let atomic = injector.capabilities().has_atomic_replacement_contract();
                     let outcome = if source.is_pre_output_refusal()
                         || (atomic && !injector.replace_error_may_have_applied())
@@ -403,7 +407,11 @@ impl ExpansionEngine {
                 insert.push(character);
                 let erase = SensitiveText::from(erase);
                 let insert = SensitiveText::from(insert);
-                if let Err(source) = injector.replace(erase.as_str(), insert.as_str()) {
+                if let Err(source) = injector.replace_classified(
+                    erase.as_str(),
+                    insert.as_str(),
+                    result.insert.clipboard_content_class(),
+                ) {
                     let atomic = injector.capabilities().has_atomic_replacement_contract();
                     let outcome = if source.is_pre_output_refusal()
                         || (atomic && !injector.replace_error_may_have_applied())

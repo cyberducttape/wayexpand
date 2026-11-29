@@ -437,7 +437,8 @@ impl ExpansionEngine {
             .flatten();
         let form_template = (form.is_some() && expansion.command.is_none())
             .then(|| Arc::clone(&compiled.replacement));
-        let (replacement_text, cursor_offset) = if expansion.command.is_some() || form.is_some() {
+        let (mut replacement_text, cursor_offset) = if expansion.command.is_some() || form.is_some()
+        {
             // Command or form rendering supplies the replacement later;
             // retaining the configured source here would copy an unused
             // string. Form sources are retained by Arc below.
@@ -446,6 +447,12 @@ impl ExpansionEngine {
             let (rendered, cursor_offset) = self.render_replacement(config_index).ok()?;
             (rendered, cursor_offset)
         };
+        let clipboard_class = crate::classify_clipboard_content(
+            &expansion.replacement,
+            &self.validated.snippets,
+            expansion.command.is_some(),
+        );
+        replacement_text.set_clipboard_content_class(clipboard_class);
         let start = self.buffer.len().saturating_sub(length);
         let matched_text: String = self.buffer.iter().skip(start).collect();
         Some(MatchPlan {

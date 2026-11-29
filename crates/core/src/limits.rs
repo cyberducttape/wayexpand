@@ -11,6 +11,19 @@ pub const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_EXPANSIONS: usize = 10_000;
 /// Hotkeys per configuration.
 pub const MAX_HOTKEYS: usize = 1_024;
+/// Aggregate source files considered by one fleet load, including pack review
+/// metadata and fixtures.
+pub const MAX_FLEET_FILES: usize = 4_096;
+/// Aggregate bytes statted before a fleet load begins parsing sources.
+pub const MAX_FLEET_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+/// Pack directories admitted in one fleet load, including the legacy root.
+pub const MAX_FLEET_PACKS: usize = 64;
+/// Expansion definitions admitted before stable-ID overrides are merged.
+pub const MAX_FLEET_EXPANSION_CANDIDATES: usize = 20_000;
+/// Hotkey definitions admitted before conflict processing.
+pub const MAX_FLEET_HOTKEY_CANDIDATES: usize = 4_096;
+/// Recursive review/example directory depth accepted during discovery.
+pub const MAX_FLEET_DIRECTORY_DEPTH: usize = 16;
 pub const MAX_HOTKEY_DESCRIPTION_CHARS: usize = 256;
 pub const MAX_DESCRIPTION_CHARS: usize = 512;
 pub const MAX_TAGS: usize = 32;

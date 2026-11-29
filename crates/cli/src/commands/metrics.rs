@@ -182,13 +182,18 @@ pub(crate) fn metrics_command(args: Args) -> Result<()> {
 }
 
 fn config_metrics(path: &Path) -> ConfigMetrics {
-    let Ok(base) = Config::load(path) else {
+    let Ok(loaded) = Config::load_versioned(path) else {
         return ConfigMetrics::Invalid;
     };
+    let base_source = loaded.source().to_owned();
     let Ok(policy) = load_policy() else {
         return ConfigMetrics::Invalid;
     };
-    match FleetConfig::load_standard_with_base_and_policy(base, &policy) {
+    match FleetConfig::load_standard_with_base_source_and_policy(
+        loaded.config,
+        &base_source,
+        &policy,
+    ) {
         Ok(fleet) => ConfigMetrics::Valid {
             files_loaded: fleet.stats.total_files_loaded,
             expansions: fleet.stats.total_expansions,

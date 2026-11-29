@@ -14,6 +14,15 @@ command -v ssh-keygen >/dev/null || { echo "ssh-keygen is required" >&2; exit 2;
 ssh-keygen -q -t ed25519 -N '' -C support-team -f "$root/team" </dev/null
 ssh-keygen -q -t ed25519 -N '' -C stranger -f "$root/stranger" </dev/null
 printf 'support@example.com namespaces="wayexpand-pack" %s\n' "$(cat "$root/team.pub")" >"$root/allowed_signers"
+# The production trust store deliberately accepts only root-owned signer
+# files. Keep the integration fixture subject to the same check in CI.
+if [ "$(id -u)" -eq 0 ]; then
+    chown root:root "$root/allowed_signers"
+    chmod 644 "$root/allowed_signers"
+else
+    sudo -n chown root:root "$root/allowed_signers"
+    sudo -n chmod 644 "$root/allowed_signers"
+fi
 
 pack="$root/support-team"
 mkdir -p "$pack/snippets"

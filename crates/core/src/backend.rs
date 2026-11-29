@@ -773,6 +773,19 @@ pub trait TextInjector: Send {
         self.erase(trigger)?;
         self.insert(text)
     }
+
+    /// Replace output carrying its template origin classification. Most
+    /// injectors deliver directly and need no clipboard-specific decision;
+    /// clipboard-assisted routes override this method to apply the shared
+    /// temporary-delivery policy separately from manual export policy.
+    fn replace_classified(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        _class: crate::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        self.replace(trigger, text)
+    }
     /// Move the text-insertion cursor left by `count` grapheme clusters, for
     /// a `{{cursor}}` placement marker. Backends synthesize one Left key per
     /// cluster; toolkit cursor behavior may vary. A failure is reported as an
