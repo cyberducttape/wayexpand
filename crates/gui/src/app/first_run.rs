@@ -1449,6 +1449,7 @@ impl GuiApp {
                     );
                     ui.indent("first_run_test", |ui| {
                         let copy_only_selected = self.onboarding_visible
+                            && quick_picker_available
                             && self.setup_record.as_ref().is_some_and(|record| {
                                 record.outcome == crate::setup_record::SetupOutcome::CopyOnly
                             });
