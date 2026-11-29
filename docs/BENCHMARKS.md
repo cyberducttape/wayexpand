@@ -921,3 +921,29 @@ establish a desktop-visible or general Unicode latency improvement. The
 implementation also adds mutable scratch state to matching, so correctness is
 covered by a regression that verifies decomposed-to-composed matching, raw
 trigger offsets, and retained buffer capacity across repeated input.
+
+## Current-source full-buffer Unicode remeasurement: 2026-11-29
+
+I reran the long-buffer and adversarial Unicode cases on the AMD Ryzen 7
+7735U / Linux 7.0.0-44-generic / Rust 1.96.0 host, using Criterion with 10
+samples, a 1 s warmup, and a 2 s measurement. These figures are fresh local
+measurements, not end-to-end typing latency or a stable cross-machine target.
+
+| Maximum-buffer case | Type/backspace | Near-miss trigger |
+| --- | ---: | ---: |
+| ASCII prose (4,096 chars) | 4.73 µs | — |
+| Decomposed accents (NFD, 4,096 chars) | 60.05 µs | — |
+| Combining cluster spans the buffer | 66.64 µs (backspace) | — |
+| Single combining cluster | 3.79 µs | 5.94 µs |
+| Zalgo marks | 3.83 µs | 5.88 µs |
+| ZWJ emoji | 3.78 µs | 5.89 µs |
+| Regional indicators | 3.81 µs | 5.82 µs |
+| Hangul jamo | 3.79 µs | 5.77 µs |
+
+The decomposed-accent case is the only ordinary-looking workload near 60 µs,
+but it deliberately fills the 4,096-character configured maximum. The default
+buffer is 128 characters. The other adversarial grapheme cases stayed below
+7 µs for the measured operations. This run does not show enough desktop-visible
+benefit to justify changing grapheme-boundary handling; retain the current
+exact fallback and compare these paths with physical-key-to-visible-text
+measurements before considering incremental normalized suffix state.
