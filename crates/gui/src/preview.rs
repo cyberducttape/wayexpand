@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use wayexpand_core::{
     Config, ExpansionConfig, ExpansionEngine, InputEvent, OrganizationPolicy, Settings,
@@ -11,11 +11,11 @@ use crate::editor::Draft;
 /// not launch the form helper or read environment variables or the clipboard.
 pub(crate) fn render_form_template(
     template: &wayexpand_core::CompiledTemplate,
-    fields: &HashMap<String, String>,
+    fields: &wayexpand_core::FormValues,
     snippets: Arc<wayexpand_core::SnippetLibrary>,
 ) -> Result<(String, Option<usize>), String> {
     let mut context = TemplateContext::system();
-    context.fields = Arc::new(fields.clone().into());
+    context.fields = Arc::new(fields.clone());
     context.snippets = snippets;
     template
         .render_with_cursor(&context)

@@ -82,6 +82,14 @@ impl FormValues {
         self.0.entry(key.to_owned()).or_default()
     }
 
+    /// Wipe and remove every value while retaining no sensitive preview data.
+    pub fn clear(&mut self) {
+        for value in self.0.values_mut() {
+            zeroize::Zeroize::zeroize(value);
+        }
+        self.0.clear();
+    }
+
     /// Insert a value, wiping any value it replaces. Returns whether the key
     /// was already present.
     pub fn insert(&mut self, key: String, value: String) -> bool {
@@ -2994,5 +3002,16 @@ mod form_values_tests {
     fn form_values_deserialize_from_a_json_object() {
         let values: FormValues = serde_json::from_str(r#"{"field:name":"Ada"}"#).unwrap();
         assert_eq!(values.get("field:name").map(String::as_str), Some("Ada"));
+    }
+
+    #[test]
+    fn clearing_form_values_removes_them_from_the_sensitive_owner() {
+        let mut values = FormValues::default();
+        values.insert("field:token".into(), "synthetic-form-secret".into());
+
+        values.clear();
+
+        assert!(values.is_empty());
+        assert!(!format!("{values:?}").contains("synthetic-form-secret"));
     }
 }

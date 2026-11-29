@@ -48,7 +48,7 @@ use wayexpand_backend_selection::{
 };
 use wayexpand_core::{
     default_config_path, BackendState, BackendStatus, Config, ExpansionConfig, FontScale,
-    MatchMode, OrganizationPolicy, Settings,
+    FormValues, MatchMode, OrganizationPolicy, Settings,
 };
 
 /// Use the same compositor and session-type evidence as `wayexpand setup`
@@ -665,7 +665,7 @@ struct GuiApp {
     /// Matcher preview state: the saved library expanding as the user types.
     playground: playground::Playground,
     /// Form values used only by the editor's local template playground.
-    form_preview_values: std::collections::HashMap<String, String>,
+    form_preview_values: FormValues,
     try_live_open: bool,
     /// The user's basic/advanced editor choice this session; `None` follows
     /// the snippet (advanced options open when it uses them).
@@ -1093,7 +1093,7 @@ impl GuiApp {
             close_after_confirm: false,
             window_title: String::new(),
             playground: playground::Playground::default(),
-            form_preview_values: std::collections::HashMap::new(),
+            form_preview_values: FormValues::default(),
             // Collapsed by default so the snippet form gets the window's
             // height; its header stays visible as a one-line bar.
             // The in-process matcher check is useful even when a desktop

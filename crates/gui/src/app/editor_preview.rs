@@ -270,10 +270,10 @@ impl GuiApp {
                     }
                     wayexpand_core::FormFieldKind::Date { default } => default.clone(),
                 };
-                let value = self
-                    .form_preview_values
-                    .entry(field.key.clone())
-                    .or_insert(default);
+                if !self.form_preview_values.contains_key(&field.key) {
+                    self.form_preview_values.insert(field.key.clone(), default);
+                }
+                let value = self.form_preview_values.get_mut_or_default(&field.key);
                 ui.horizontal(|ui| {
                     ui.label(&field.label);
                     match &field.kind {
