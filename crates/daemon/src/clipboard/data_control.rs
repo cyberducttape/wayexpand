@@ -570,6 +570,10 @@ pub(super) fn paste_session(
             "the clipboard contains rich or non-text data that temporary paste cannot preserve",
         );
     }
+    // The pipe read below does not dispatch Wayland events. Save the observed
+    // generation so that ownership changes queued while the owner serves the
+    // bytes are rejected before we publish our temporary selection.
+    let snapshot_generation = state.selection_generation;
     // Only selections represented entirely by the text MIME types we offer
     // during restoration can be saved and reconstructed without dropping
     // formatting, file-transfer semantics, or application-specific data.
@@ -583,6 +587,17 @@ pub(super) fn paste_session(
         }
         None => return unavailable("the current clipboard selection was not announced"),
     };
+    // Drain events and wait for a compositor sync callback after snapshot
+    // acquisition. This closes the avoidable interval where a newer selection
+    // is already announced but has not yet been processed. The protocol has
+    // no compare-and-set operation, so a final race with a later copy remains.
+    if !sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline)
+        || !snapshot_is_current(&state, snapshot_generation)
+    {
+        return unavailable(
+            "the clipboard selection changed or could not be revalidated after it was read",
+        );
+    }
     for (offer, _) in state.offers.drain(..) {
         offer.destroy();
     }
@@ -598,7 +613,7 @@ pub(super) fn paste_session(
         state => state,
     };
     debug_assert_eq!(selection_state, ClipboardSelectionState::MutationPending);
-    let generation_before_request = state.selection_generation;
+    let generation_before_request = snapshot_generation;
     let owned_generation = generation_before_request.saturating_add(1);
     // Publish the transaction boundary before asking the compositor to mutate
     // the selection. If the caller has already gone away, don't mutate at all.
@@ -795,6 +810,10 @@ fn selection_complete(state: &State) -> bool {
             .any(|(offer, mime_types)| offer == selected && !mime_types.is_empty()),
         None => false,
     }
+}
+
+fn snapshot_is_current(state: &State, snapshot_generation: u64) -> bool {
+    !state.finished && state.selection_generation == snapshot_generation
 }
 
 fn sync_offer_events(
@@ -1310,5 +1329,18 @@ mod tests {
             selection_state_after_sync(true, false, 8, 8),
             ClipboardSelectionState::OwnershipUncertain
         );
+    }
+
+    #[test]
+    fn snapshot_is_rejected_when_selection_generation_changes_during_read() {
+        let mut state = State {
+            selection_generation: 12,
+            ..State::default()
+        };
+        assert!(snapshot_is_current(&state, 12));
+        state.selection_generation += 1;
+        assert!(!snapshot_is_current(&state, 12));
+        state.finished = true;
+        assert!(!snapshot_is_current(&state, 13));
     }
 }
