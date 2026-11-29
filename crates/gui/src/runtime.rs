@@ -900,26 +900,33 @@ fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot 
             wayexpand_backend_selection::route_allowed_by_policy(policy, route)
         })
     });
-    let fleet_status = match Config::load(config_path) {
-        Ok(config) => match wayexpand_core::load_organization_policy().and_then(|policy| {
-            FleetConfig::load_standard_with_base_and_policy(config, &policy)
+    let fleet_status = match Config::load_versioned(config_path) {
+        Ok(loaded) => {
+            let source = loaded.source().to_owned();
+            match wayexpand_core::load_organization_policy().and_then(|policy| {
+                FleetConfig::load_standard_with_base_source_and_policy(
+                    loaded.config,
+                    &source,
+                    &policy,
+                )
                 .map_err(|error| error.to_string())
-        }) {
-            Ok(fleet) => {
-                let mut status = format!(
-                    "active · {} files · {} expansions · {} hotkeys",
-                    fleet.stats.total_files_loaded,
-                    fleet.stats.total_expansions,
-                    fleet.stats.total_hotkeys
-                );
-                if !fleet.policy_violations.is_empty() {
-                    status.push_str(" · policy: ");
-                    status.push_str(&fleet.policy_violations.join("; "));
+            }) {
+                Ok(fleet) => {
+                    let mut status = format!(
+                        "active · {} files · {} expansions · {} hotkeys",
+                        fleet.stats.total_files_loaded,
+                        fleet.stats.total_expansions,
+                        fleet.stats.total_hotkeys
+                    );
+                    if !fleet.policy_violations.is_empty() {
+                        status.push_str(" · policy: ");
+                        status.push_str(&fleet.policy_violations.join("; "));
+                    }
+                    status
                 }
-                status
+                Err(error) => format!("invalid: {error}"),
             }
-            Err(error) => format!("invalid: {error}"),
-        },
+        }
         Err(error) => format!("invalid: {}", error.safe_summary()),
     };
     let protocol_probes = diagnostics::probe_protocols();

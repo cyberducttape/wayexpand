@@ -151,6 +151,44 @@ fn settings_rank(provenance: &Provenance) -> u8 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompatibilityPreference {
+    Unspecified,
+    Disabled,
+    ExplicitlyEnabled(crate::CompatibilityMode),
+}
+
+fn compatibility_preference(
+    candidates: &[SettingCandidate],
+) -> (CompatibilityPreference, Option<Provenance>) {
+    let selected = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| {
+            candidate.fields.contains("compatibility_mode")
+                && matches!(
+                    candidate.provenance.layer.as_str(),
+                    "base" | "user" | "organization"
+                )
+        })
+        .max_by_key(|(index, candidate)| (settings_rank(&candidate.provenance), *index));
+    match selected {
+        Some((_, candidate))
+            if candidate.settings.compatibility_mode == crate::CompatibilityMode::Off =>
+        {
+            (
+                CompatibilityPreference::Disabled,
+                Some(candidate.provenance.clone()),
+            )
+        }
+        Some((_, candidate)) => (
+            CompatibilityPreference::ExplicitlyEnabled(candidate.settings.compatibility_mode),
+            Some(candidate.provenance.clone()),
+        ),
+        None => (CompatibilityPreference::Unspecified, None),
+    }
+}
+
 fn resolve_setting_candidates(
     candidates: &[SettingCandidate],
     policy: &OrganizationPolicy,
@@ -203,18 +241,17 @@ fn resolve_setting_candidates(
             sources.insert(field.clone(), candidate.provenance.clone());
         }
     }
-    if let Some(source) = candidates
-        .iter()
-        .filter(|candidate| {
-            matches!(
-                candidate.provenance.layer.as_str(),
-                "base" | "user" | "organization"
-            ) && candidate.settings.compatibility_mode != crate::CompatibilityMode::Off
-        })
-        .max_by_key(|candidate| settings_rank(&candidate.provenance))
-    {
-        settings.compatibility_mode = source.settings.compatibility_mode;
-        sources.insert("compatibility_mode".into(), source.provenance.clone());
+    let (preference, source) = compatibility_preference(candidates);
+    match preference {
+        CompatibilityPreference::Unspecified | CompatibilityPreference::Disabled => {
+            settings.compatibility_mode = crate::CompatibilityMode::Off;
+        }
+        CompatibilityPreference::ExplicitlyEnabled(mode) => {
+            settings.compatibility_mode = mode;
+        }
+    }
+    if let Some(source) = source {
+        sources.insert("compatibility_mode".into(), source);
     }
     for field in [
         "max_buffer_chars",
@@ -632,23 +669,6 @@ impl FleetConfig {
         }
         let (fleet_settings, effective_settings_sources) =
             resolve_setting_candidates(&setting_candidates, policy);
-        // Consent to unverified keystroke erasure belongs to the user (primary
-        // config or user layer) or the administrator (organization layer),
-        // never to a curated pack. Unlike other settings it is therefore not
-        // taken wholesale from the last settings layer.
-        let compatibility_mode = std::iter::once(base.settings.compatibility_mode)
-            .chain(
-                fleet
-                    .settings_sources
-                    .iter()
-                    .filter(|(_, provenance)| {
-                        matches!(provenance.layer.as_str(), "user" | "organization")
-                    })
-                    .map(|(settings, _)| settings.compatibility_mode),
-            )
-            .rev()
-            .find(|mode| *mode != crate::CompatibilityMode::Off)
-            .unwrap_or_default();
         let pack_permitted = |name: &str| policy.pack_allowed(name);
 
         let disallowed_packs: BTreeSet<_> = fleet
@@ -746,7 +766,6 @@ impl FleetConfig {
         }
         let mut merged = merger.merge()?;
         merged.config.settings = fleet_settings;
-        merged.config.settings.compatibility_mode = compatibility_mode;
         merged.config.organization = base_organization_policy;
         fleet.config = merged.config;
         fleet.effective_settings_sources = effective_settings_sources;
@@ -1451,6 +1470,80 @@ replacement = "third"
             merged.config.settings.compatibility_mode,
             crate::CompatibilityMode::TrackedFocus
         );
+    }
+
+    #[test]
+    fn compatibility_mode_uses_explicit_precedence_for_all_layer_combinations() {
+        #[derive(Debug, Clone, Copy)]
+        enum State {
+            Unspecified,
+            Disabled,
+            Enabled,
+        }
+
+        let states = [State::Unspecified, State::Disabled, State::Enabled];
+        // Fleet settings are collected organization, user, then packs; the
+        // primary config candidate is appended last and wins equal-rank ties.
+        let layers = ["organization", "user", "pack:approved", "base"];
+        let mode_for = |state| match state {
+            State::Unspecified | State::Disabled => crate::CompatibilityMode::Off,
+            State::Enabled => crate::CompatibilityMode::TrackedFocus,
+        };
+        for base in states {
+            for user in states {
+                for organization in states {
+                    for pack in states {
+                        let values = [organization, user, pack, base];
+                        let candidates = layers
+                            .iter()
+                            .zip(values)
+                            .map(|(layer, state)| SettingCandidate {
+                                settings: crate::Settings {
+                                    compatibility_mode: mode_for(state),
+                                    ..crate::Settings::default()
+                                },
+                                provenance: Provenance {
+                                    file: "settings.toml".to_owned(),
+                                    layer: (*layer).to_owned(),
+                                },
+                                fields: if matches!(state, State::Unspecified) {
+                                    BTreeSet::new()
+                                } else {
+                                    BTreeSet::from(["compatibility_mode".to_owned()])
+                                },
+                            })
+                            .collect::<Vec<_>>();
+                        let expected = [base, user, organization]
+                            .into_iter()
+                            .find(|state| !matches!(state, State::Unspecified))
+                            .map(mode_for)
+                            .unwrap_or(crate::CompatibilityMode::Off);
+                        let (settings, sources) =
+                            resolve_setting_candidates(&candidates, &OrganizationPolicy::default());
+                        assert_eq!(
+                            settings.compatibility_mode,
+                            expected,
+                            "base/user/organization/pack = {base:?}/{user:?}/{organization:?}/{pack:?}",
+                        );
+                        let expected_source = if !matches!(base, State::Unspecified) {
+                            Some("base")
+                        } else if !matches!(user, State::Unspecified) {
+                            Some("user")
+                        } else if !matches!(organization, State::Unspecified) {
+                            Some("organization")
+                        } else {
+                            Some("default")
+                        };
+                        assert_eq!(
+                            sources
+                                .get("compatibility_mode")
+                                .map(|source| source.layer.as_str()),
+                            expected_source,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
