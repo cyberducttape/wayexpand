@@ -552,7 +552,7 @@ impl GuiApp {
     /// Retry a transient failure to start the GUI's diagnostics and setup
     /// workers without asking the user to close and relaunch the application.
     pub(crate) fn retry_background_runtime(&mut self) {
-        self.runtime_start_failed = false;
+        self.runtime_unavailable = false;
         self.daemon_reachable = None;
         self.diagnostics_checked_at = None;
         self.route_plan = None;
@@ -560,9 +560,9 @@ impl GuiApp {
             Ok(()) => self.status = Status::info(self.strings.first_run_checking()),
             Err(error) => {
                 eprintln!("WayExpand background runtime could not start: {error:#}");
-                self.runtime_start_failed = true;
+                self.runtime_unavailable = true;
                 self.daemon_reachable = Some(false);
-                self.status = Status::error(self.strings.background_runtime_start_failed());
+                self.status = Status::error(self.strings.background_runtime_unavailable());
             }
         }
     }
@@ -677,7 +677,7 @@ impl GuiApp {
         let ibus_only = self.ibus_route_active() && (!daemon_running || control_only);
         let terminal_scoped_active_route =
             terminal_only_daemon && !ibus_only && !gnome_ibus && !kde_ibus;
-        let checking = !self.runtime_start_failed
+        let checking = !self.runtime_unavailable
             && self.daemon_reachable.is_none()
             && !ibus_only
             && !gnome_ibus
@@ -779,7 +779,7 @@ impl GuiApp {
                     )
                 })
             });
-        let no_automatic_route = self.runtime_start_failed
+        let no_automatic_route = self.runtime_unavailable
             || (!route_ready
                 && !setup_check_pending
                 && self.diagnostics_checked_at.is_some()
@@ -979,8 +979,8 @@ impl GuiApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(if self.runtime_start_failed {
-                                self.strings.background_runtime_start_failed()
+                            RichText::new(if self.runtime_unavailable {
+                                self.strings.background_runtime_unavailable()
                             } else if setup_check_pending {
                                 self.strings.first_run_checking()
                             } else if no_automatic_route
@@ -1085,7 +1085,7 @@ impl GuiApp {
                                 problem == super::Problem::InstallationIncomplete
                             }))
                         {
-                            if self.runtime_start_failed {
+                            if self.runtime_unavailable {
                                 ui.label(
                                     RichText::new(self.strings.onboarding_runtime_unavailable())
                                         .color(palette.muted),

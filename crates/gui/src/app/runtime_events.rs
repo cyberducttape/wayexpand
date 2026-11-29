@@ -6,6 +6,7 @@ impl GuiApp {
     pub(crate) fn start_runtime(&mut self) -> Result<()> {
         let (control_sender, diagnostics_sender, receiver) =
             runtime::start().context("starting GUI background runtime")?;
+        self.runtime_unavailable = false;
         self.runtime_sender = Some(control_sender);
         self.diagnostics_sender = Some(diagnostics_sender);
         self.runtime_receiver = Some(receiver);
@@ -31,6 +32,7 @@ impl GuiApp {
             }
         }
         if disconnected {
+            self.runtime_unavailable = true;
             self.retain_unsaved_after_runtime_disconnect();
             self.runtime_receiver = None;
             self.runtime_sender = None;

@@ -3082,9 +3082,9 @@ fn first_run_keeps_copy_only_option_when_background_runtime_fails() {
     // synchronous path and remains available to the copy-only picker.
     app.ensure_onboarding_test_snippet();
     assert_eq!(app.config.expansion.len(), 1);
-    app.runtime_start_failed = true;
+    app.runtime_unavailable = true;
     app.daemon_reachable = Some(false);
-    app.status = Status::error(app.strings.background_runtime_start_failed());
+    app.status = Status::error(app.strings.background_runtime_unavailable());
 
     let ctx = egui::Context::default();
     ctx.enable_accesskit();

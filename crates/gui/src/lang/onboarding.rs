@@ -3,19 +3,19 @@
 use super::{Language, Strings};
 
 impl Strings {
-    pub(crate) fn background_runtime_start_failed(&self) -> &'static str {
+    pub(crate) fn background_runtime_unavailable(&self) -> &'static str {
         match self.lang {
-            Language::English => "Desktop checks could not start. Quick Picker remains available for copy and paste; restart WayExpand to retry setup.",
-            Language::German => "Die Desktop-Prüfungen konnten nicht gestartet werden. Der Schnellwähler kann weiterhin zum Kopieren und Einfügen verwendet werden. Starten Sie WayExpand neu, um die Einrichtung erneut zu versuchen.",
-            Language::Indonesian => "Pemeriksaan desktop tidak dapat dimulai. Quick Picker tetap tersedia untuk menyalin dan menempel; mulai ulang WayExpand untuk mencoba penyiapan lagi.",
+            Language::English => "Desktop checks are unavailable. Quick Picker remains available for copy and paste; use Retry desktop checks below to restore setup.",
+            Language::German => "Die Desktop-Prüfungen sind nicht verfügbar. Der Schnellwähler kann weiterhin zum Kopieren und Einfügen verwendet werden. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“, um die Einrichtung fortzusetzen.",
+            Language::Indonesian => "Pemeriksaan desktop tidak tersedia. Quick Picker tetap tersedia untuk menyalin dan menempel; pilih Coba lagi pemeriksaan desktop di bawah untuk melanjutkan penyiapan.",
         }
     }
 
     pub(crate) fn onboarding_runtime_unavailable(&self) -> &'static str {
         match self.lang {
-            Language::English => "WayExpand could not start its background checks, so automatic typing cannot be assessed in this session. Use Quick Picker to copy and paste snippets, or choose Retry desktop checks below.",
-            Language::German => "WayExpand konnte die Hintergrundprüfungen nicht starten. Deshalb kann die automatische Eingabe in dieser Sitzung nicht beurteilt werden. Verwenden Sie den Schnellwähler zum Kopieren und Einfügen oder wählen Sie unten „Desktop-Prüfungen erneut versuchen“.",
-            Language::Indonesian => "WayExpand tidak dapat memulai pemeriksaan latar belakang, sehingga pengetikan otomatis tidak dapat dinilai pada sesi ini. Gunakan Quick Picker untuk menyalin dan menempel cuplikan, atau pilih Coba lagi pemeriksaan desktop di bawah.",
+            Language::English => "WayExpand's background checks are unavailable, so automatic typing cannot be assessed in this session. Use Quick Picker to copy and paste snippets, or choose Retry desktop checks below.",
+            Language::German => "Die Hintergrundprüfungen von WayExpand sind nicht verfügbar. Deshalb kann die automatische Eingabe in dieser Sitzung nicht beurteilt werden. Verwenden Sie den Schnellwähler zum Kopieren und Einfügen oder wählen Sie unten „Desktop-Prüfungen erneut versuchen“.",
+            Language::Indonesian => "Pemeriksaan latar belakang WayExpand tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai pada sesi ini. Gunakan Quick Picker untuk menyalin dan menempel cuplikan, atau pilih Coba lagi pemeriksaan desktop di bawah.",
         }
     }
 
