@@ -323,27 +323,35 @@ fn copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) {
             }
         }
 
-        match receiver.recv_timeout(Duration::from_millis(20)) {
-            Ok(text) => {
-                if let Some((cancel, _)) = active.as_ref() {
-                    let _ = cancel.try_send(());
-                }
-                // Requests represent the clipboard's current desired value;
-                // retain only the newest request while a prior worker exits.
-                retain_latest_copy_request(&mut pending, text);
+        let request = if active.is_some() {
+            // While a session is active, periodically check whether it has
+            // exited so the latest pending request can start promptly.
+            match receiver.recv_timeout(Duration::from_millis(20)) {
+                Ok(text) => Some(text),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some((cancel, worker)) = active.take() {
-                    let _ = cancel.try_send(());
-                    while !worker.is_finished() {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    let _ = worker.join();
+        } else {
+            // With no worker to monitor, only a new request or shutdown needs
+            // to wake the supervisor.
+            receiver.recv().ok()
+        };
+        let Some(text) = request else {
+            if let Some((cancel, worker)) = active.take() {
+                let _ = cancel.try_send(());
+                while !worker.is_finished() {
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                return;
+                let _ = worker.join();
             }
+            return;
+        };
+        if let Some((cancel, _)) = active.as_ref() {
+            let _ = cancel.try_send(());
         }
+        // Requests represent the clipboard's current desired value; retain
+        // only the newest request while a prior worker exits.
+        retain_latest_copy_request(&mut pending, text);
     }
 }
 
