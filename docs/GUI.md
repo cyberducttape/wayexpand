@@ -608,11 +608,11 @@ scale.
 
 ## Release visual verification
 
-The archived screenshot below is historical and is not evidence of the current
-layout. Each release should attach a current screenshot captured from the
-release build and run the headless GUI rendering tests in English and German
-at standard, narrow, and 200% scale. Add the resulting image to the release
-artifacts so visual review is tied to the shipped version.
+The first-run screenshot below is a current development-build capture; it
+documents the guide's layout but is not release visual verification. The
+editor screenshot remains archived. Each release should capture the release
+build and run the headless GUI rendering tests in English and German at
+standard, narrow, and 200% scale, then attach the results to the release.
 
 ## Future Enhancements
 
