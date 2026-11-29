@@ -151,41 +151,44 @@ fn settings_rank(provenance: &Provenance) -> u8 {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompatibilityPreference {
-    Unspecified,
-    Disabled,
-    ExplicitlyEnabled(crate::CompatibilityMode),
+#[derive(Debug, Clone)]
+struct EffectiveSetting<T> {
+    value: T,
+    source: Provenance,
+    explicitly_configured: bool,
 }
 
-fn compatibility_preference(
+fn resolve_effective_setting<T: Clone>(
     candidates: &[SettingCandidate],
-) -> (CompatibilityPreference, Option<Provenance>) {
+    policy: &OrganizationPolicy,
+    field: &str,
+    default: T,
+    eligible: impl Fn(&SettingCandidate) -> bool,
+    value: impl Fn(&crate::Settings) -> T,
+) -> EffectiveSetting<T> {
     let selected = candidates
         .iter()
         .enumerate()
         .filter(|(_, candidate)| {
-            candidate.fields.contains("compatibility_mode")
-                && matches!(
-                    candidate.provenance.layer.as_str(),
-                    "base" | "user" | "organization"
-                )
+            candidate.fields.contains(field)
+                && settings_source_allowed(&candidate.provenance, policy)
+                && eligible(candidate)
         })
         .max_by_key(|(index, candidate)| (settings_rank(&candidate.provenance), *index));
     match selected {
-        Some((_, candidate))
-            if candidate.settings.compatibility_mode == crate::CompatibilityMode::Off =>
-        {
-            (
-                CompatibilityPreference::Disabled,
-                Some(candidate.provenance.clone()),
-            )
-        }
-        Some((_, candidate)) => (
-            CompatibilityPreference::ExplicitlyEnabled(candidate.settings.compatibility_mode),
-            Some(candidate.provenance.clone()),
-        ),
-        None => (CompatibilityPreference::Unspecified, None),
+        Some((_, candidate)) => EffectiveSetting {
+            value: value(&candidate.settings),
+            source: candidate.provenance.clone(),
+            explicitly_configured: true,
+        },
+        None => EffectiveSetting {
+            value: default,
+            source: Provenance {
+                file: "built-in defaults".into(),
+                layer: "default".into(),
+            },
+            explicitly_configured: false,
+        },
     }
 }
 
@@ -193,66 +196,51 @@ fn resolve_setting_candidates(
     candidates: &[SettingCandidate],
     policy: &OrganizationPolicy,
 ) -> (crate::Settings, BTreeMap<String, Provenance>) {
-    let mut ordered: Vec<_> = candidates
-        .iter()
-        .filter(|candidate| settings_source_allowed(&candidate.provenance, policy))
-        .collect();
-    ordered.sort_by_key(|candidate| settings_rank(&candidate.provenance));
-
     let mut settings = crate::Settings::default();
     let mut sources = BTreeMap::new();
-    for candidate in ordered {
-        for field in &candidate.fields {
-            // Compatibility consent has a stricter user/admin-only rule and
-            // is resolved separately in apply_base_and_policy.
-            if field == "compatibility_mode" {
-                continue;
-            }
-            // A signed content pack cannot opt a machine into globally
-            // observed raw-keyboard matching or redirect applications to it.
-            if matches!(
-                field.as_str(),
-                "raw_capture_apps" | "raw_capture_fallback_enabled" | "terminal_paste"
-            ) && candidate.provenance.layer.starts_with("pack:")
-            {
-                continue;
-            }
-            macro_rules! copy_field { ($($name:ident),+ $(,)?) => { match field.as_str() {
-                $(stringify!($name) => settings.$name = candidate.settings.$name.clone(),)+
-                _ => continue,
-            }}; }
-            copy_field!(
-                max_buffer_chars,
-                undo_chord,
-                font_scale,
-                libei_token_persistence,
-                fcitx5_direct_commit,
-                template_env,
-                allow_clipboard,
-                clipboard_mode,
-                usage_stats,
-                keystroke_max_chars,
-                terminal_apps,
-                raw_capture_apps,
-                raw_capture_fallback_enabled,
-                terminal_paste,
-                refusal_notifications,
+    macro_rules! resolve_field {
+        ($field:ident, $eligible:expr) => {{
+            let effective = resolve_effective_setting(
+                candidates,
+                policy,
+                stringify!($field),
+                settings.$field.clone(),
+                $eligible,
+                |candidate: &crate::Settings| candidate.$field.clone(),
             );
-            sources.insert(field.clone(), candidate.provenance.clone());
-        }
+            settings.$field = effective.value;
+            if effective.explicitly_configured {
+                sources.insert(stringify!($field).to_owned(), effective.source);
+            }
+        }};
     }
-    let (preference, source) = compatibility_preference(candidates);
-    match preference {
-        CompatibilityPreference::Unspecified | CompatibilityPreference::Disabled => {
-            settings.compatibility_mode = crate::CompatibilityMode::Off;
-        }
-        CompatibilityPreference::ExplicitlyEnabled(mode) => {
-            settings.compatibility_mode = mode;
-        }
-    }
-    if let Some(source) = source {
-        sources.insert("compatibility_mode".into(), source);
-    }
+    let all_sources = |_: &SettingCandidate| true;
+    resolve_field!(max_buffer_chars, all_sources);
+    resolve_field!(undo_chord, all_sources);
+    resolve_field!(font_scale, all_sources);
+    resolve_field!(libei_token_persistence, all_sources);
+    resolve_field!(fcitx5_direct_commit, all_sources);
+    resolve_field!(template_env, all_sources);
+    resolve_field!(allow_clipboard, all_sources);
+    resolve_field!(clipboard_mode, all_sources);
+    resolve_field!(usage_stats, all_sources);
+    resolve_field!(compatibility_mode, |candidate: &SettingCandidate| {
+        matches!(
+            candidate.provenance.layer.as_str(),
+            "base" | "user" | "organization"
+        )
+    });
+    resolve_field!(keystroke_max_chars, all_sources);
+    resolve_field!(terminal_apps, all_sources);
+    // A signed content pack cannot opt a machine into globally observed
+    // raw-keyboard matching or redirect applications to it.
+    let non_pack_sources =
+        |candidate: &SettingCandidate| !candidate.provenance.layer.starts_with("pack:");
+    resolve_field!(raw_capture_apps, non_pack_sources);
+    resolve_field!(raw_capture_fallback_enabled, non_pack_sources);
+    resolve_field!(terminal_paste, non_pack_sources);
+    resolve_field!(refusal_notifications, all_sources);
+
     for field in [
         "max_buffer_chars",
         "undo_chord",
