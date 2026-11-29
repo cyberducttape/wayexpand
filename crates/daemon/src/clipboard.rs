@@ -73,11 +73,21 @@ pub(crate) fn paste_text<E>(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(pending) = previous.take() {
-        if !wait_for_restore(&pending, Instant::now() + PASTE_RESTORE_WAIT) {
-            *previous = Some(pending);
-            return Ok(PasteOutcome::Unavailable(
-                "the previous paste has not restored the clipboard yet",
-            ));
+        match settle_previous_session(pending, &mut previous, Instant::now() + PASTE_RESTORE_WAIT) {
+            RestoreOutcome::Restored | RestoreOutcome::OwnershipChanged => {}
+            RestoreOutcome::StillPending => {
+                return Ok(PasteOutcome::Unavailable(
+                    "the previous paste has not restored the clipboard yet",
+                ));
+            }
+            RestoreOutcome::PermanentlyFailed | RestoreOutcome::Disconnected => {
+                // Do not retain an unrecoverable receiver and do not start a
+                // new mutation in the same request. A later request will
+                // perform a fresh clipboard read before replacing anything.
+                return Ok(PasteOutcome::ClipboardUncertain(
+                    "the previous paste session ended without confirming clipboard restoration; inspect the clipboard and try again",
+                ));
+            }
         }
     }
     let (events_sender, events) = mpsc::channel();
@@ -219,22 +229,45 @@ const PASTE_RESTORE_WAIT: Duration = Duration::from_secs(1);
 /// clipboard yet.
 static PASTE_SESSION: Mutex<Option<mpsc::Receiver<data_control::PasteEvent>>> = Mutex::new(None);
 
-fn wait_for_restore(events: &mpsc::Receiver<data_control::PasteEvent>, deadline: Instant) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreOutcome {
+    Restored,
+    OwnershipChanged,
+    StillPending,
+    PermanentlyFailed,
+    Disconnected,
+}
+
+fn settle_previous_session(
+    pending: mpsc::Receiver<data_control::PasteEvent>,
+    slot: &mut Option<mpsc::Receiver<data_control::PasteEvent>>,
+    deadline: Instant,
+) -> RestoreOutcome {
+    let outcome = wait_for_restore(&pending, deadline);
+    if outcome == RestoreOutcome::StillPending {
+        *slot = Some(pending);
+    }
+    outcome
+}
+
+fn wait_for_restore(
+    events: &mpsc::Receiver<data_control::PasteEvent>,
+    deadline: Instant,
+) -> RestoreOutcome {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match events.recv_timeout(remaining) {
-            Ok(data_control::PasteEvent::Restored | data_control::PasteEvent::OwnershipChanged) => {
-                return true
+            Ok(data_control::PasteEvent::Restored) => return RestoreOutcome::Restored,
+            Ok(data_control::PasteEvent::OwnershipChanged) => {
+                return RestoreOutcome::OwnershipChanged;
             }
             Ok(
                 data_control::PasteEvent::RestoreFailed
                 | data_control::PasteEvent::ClipboardUncertain(_),
-            ) => return false,
+            ) => return RestoreOutcome::PermanentlyFailed,
             Ok(_) => {}
-            // A dead session cannot confirm whether its last clipboard
-            // selection was restored; fail closed for the next paste.
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-            Err(mpsc::RecvTimeoutError::Timeout) => return false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return RestoreOutcome::Disconnected,
+            Err(mpsc::RecvTimeoutError::Timeout) => return RestoreOutcome::StillPending,
         }
     }
 }
@@ -652,13 +685,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disconnected_paste_session_does_not_confirm_clipboard_restoration() {
+    fn disconnected_paste_session_is_retired_instead_of_poisoning_future_pastes() {
         let (sender, receiver) = mpsc::channel();
         drop(sender);
-        assert!(!wait_for_restore(
-            &receiver,
-            Instant::now() + Duration::from_millis(20)
-        ));
+        let mut slot = None;
+        assert_eq!(
+            settle_previous_session(
+                receiver,
+                &mut slot,
+                Instant::now() + Duration::from_millis(20)
+            ),
+            RestoreOutcome::Disconnected
+        );
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn only_a_live_paste_session_that_has_not_finished_is_retained() {
+        let (_sender, receiver) = mpsc::channel();
+        let mut slot = None;
+        assert_eq!(
+            settle_previous_session(receiver, &mut slot, Instant::now()),
+            RestoreOutcome::StillPending
+        );
+        assert!(slot.is_some());
+    }
+
+    #[test]
+    fn failed_restore_is_retired_and_reported_as_permanent() {
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(data_control::PasteEvent::RestoreFailed)
+            .unwrap();
+        let mut slot = None;
+        assert_eq!(
+            settle_previous_session(
+                receiver,
+                &mut slot,
+                Instant::now() + Duration::from_millis(20)
+            ),
+            RestoreOutcome::PermanentlyFailed
+        );
+        assert!(slot.is_none());
     }
 
     #[test]
