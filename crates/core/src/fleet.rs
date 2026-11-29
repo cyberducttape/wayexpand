@@ -1040,7 +1040,7 @@ fn best_effort_pack_trust_paths_at(root: &Path) -> Vec<PathBuf> {
 
     let mut paths = Vec::new();
     let mut pack_dirs = BTreeSet::new();
-    if fs::symlink_metadata(&root)
+    if fs::symlink_metadata(root)
         .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
     {
         pack_dirs.insert(root.to_path_buf());
