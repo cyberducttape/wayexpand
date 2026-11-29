@@ -17,7 +17,7 @@
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
@@ -180,37 +180,127 @@ fn preparation_timeout_outcome(mutation_started: bool) -> PasteOutcome {
 /// offering it on a background thread until another client takes the
 /// clipboard. Never logs the text.
 pub(crate) fn copy_text(text: zeroize::Zeroizing<String>) {
-    if let Some(sender) = copy_service_sender() {
-        if let Err(error) = sender.try_send(text) {
-            tracing::warn!(
-                ?error,
-                "clipboard copy service is busy; copy request was dropped"
-            );
-        }
+    let mut service = COPY_SERVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Err((request, reason)) =
+        enqueue_copy_at(&mut service, text, Instant::now(), spawn_copy_supervisor)
+    {
+        drop(request);
+        tracing::warn!(reason, "clipboard copy request was dropped");
     }
 }
 
 type CopyRequest = zeroize::Zeroizing<String>;
-static COPY_SERVICE: OnceLock<Option<SyncSender<CopyRequest>>> = OnceLock::new();
+static COPY_SERVICE: Mutex<SupervisorState> = Mutex::new(SupervisorState::NotStarted);
 
-fn copy_service_sender() -> Option<&'static SyncSender<CopyRequest>> {
-    COPY_SERVICE
-        .get_or_init(|| {
-            let (sender, receiver) = mpsc::sync_channel(1);
-            std::thread::Builder::new()
-                .name("wayexpand-copy-supervisor".into())
-                .spawn(move || copy_supervisor(receiver))
-                .map(|_| sender)
-                .map_err(|error| {
-                    tracing::warn!(%error, "could not start the clipboard copy supervisor");
-                })
-                .ok()
-        })
-        .as_ref()
+enum SupervisorState {
+    NotStarted,
+    Running(SyncSender<CopyRequest>),
+    RetryPending { retry_at: Instant, failures: u8 },
+    Failed { failures: u8 },
+}
+
+const COPY_RETRY_BASE: Duration = Duration::from_millis(250);
+const COPY_RETRY_MAX: Duration = Duration::from_secs(30);
+
+fn copy_retry_delay(failures: u8) -> Duration {
+    let shift = failures.saturating_sub(1).min(7);
+    COPY_RETRY_BASE
+        .saturating_mul(1_u32 << shift)
+        .min(COPY_RETRY_MAX)
+}
+
+fn spawn_copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("wayexpand-copy-supervisor".into())
+        .spawn(move || copy_supervisor(receiver))
+        .map(drop)
+}
+
+fn enqueue_copy_at(
+    state: &mut SupervisorState,
+    request: CopyRequest,
+    now: Instant,
+    spawn: impl FnOnce(mpsc::Receiver<CopyRequest>) -> std::io::Result<()>,
+) -> Result<(), (CopyRequest, &'static str)> {
+    let failures = match state {
+        SupervisorState::NotStarted => 0,
+        SupervisorState::Running(sender) => match sender.try_send(request) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::TrySendError::Full(request)) => {
+                return Err((request, "clipboard copy service is busy"));
+            }
+            Err(mpsc::TrySendError::Disconnected(request)) => {
+                *state = SupervisorState::Failed { failures: 0 };
+                return Err((
+                    request,
+                    "clipboard copy service stopped; recovery scheduled",
+                ));
+            }
+        },
+        SupervisorState::RetryPending { retry_at, .. } if now < *retry_at => {
+            return Err((
+                request,
+                "clipboard copy service is waiting to retry startup",
+            ));
+        }
+        SupervisorState::RetryPending { failures, .. } => *failures,
+        SupervisorState::Failed { failures } => {
+            let failures = failures.saturating_add(1);
+            *state = SupervisorState::RetryPending {
+                retry_at: now + copy_retry_delay(failures),
+                failures,
+            };
+            return Err((
+                request,
+                "clipboard copy service stopped; recovery scheduled",
+            ));
+        }
+    };
+
+    let (sender, receiver) = mpsc::sync_channel(1);
+    match spawn(receiver) {
+        Ok(()) => {
+            *state = SupervisorState::Running(sender.clone());
+            match sender.try_send(request) {
+                Ok(()) => Ok(()),
+                Err(mpsc::TrySendError::Full(request)) => {
+                    Err((request, "clipboard copy service is busy"))
+                }
+                Err(mpsc::TrySendError::Disconnected(request)) => {
+                    *state = SupervisorState::Failed {
+                        failures: failures.saturating_add(1),
+                    };
+                    Err((request, "clipboard copy service stopped during startup"))
+                }
+            }
+        }
+        Err(_) => {
+            let failures = failures.saturating_add(1);
+            *state = SupervisorState::RetryPending {
+                retry_at: now + copy_retry_delay(failures),
+                failures,
+            };
+            Err((
+                request,
+                "could not start clipboard copy service; recovery scheduled",
+            ))
+        }
+    }
+}
+
+struct CopySupervisorHealth;
+
+impl Drop for CopySupervisorHealth {
+    fn drop(&mut self) {
+        COPY_SUPERVISOR_RUNNING.store(0, Ordering::Relaxed);
+    }
 }
 
 fn copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) {
     COPY_SUPERVISOR_RUNNING.store(1, Ordering::Relaxed);
+    let _health = CopySupervisorHealth;
     let mut active: Option<(SyncSender<()>, std::thread::JoinHandle<()>)> = None;
     while let Ok(text) = receiver.recv() {
         if let Some((cancel, worker)) = active.take() {
@@ -726,6 +816,94 @@ mod tests {
                 PasteOutcome::ClipboardUncertain(reason) if reason.contains("inspect the clipboard")
             ));
         }
+    }
+
+    #[test]
+    fn copy_supervisor_start_failure_is_retryable_after_backoff() {
+        let now = Instant::now();
+        let mut state = SupervisorState::NotStarted;
+        let (request, reason) = enqueue_copy_at(
+            &mut state,
+            CopyRequest::new("first request".to_owned()),
+            now,
+            |_| Err(std::io::Error::other("simulated thread limit")),
+        )
+        .unwrap_err();
+        drop(request);
+        assert!(reason.contains("recovery scheduled"));
+
+        let retry_at = match state {
+            SupervisorState::RetryPending {
+                retry_at,
+                failures: 1,
+            } => retry_at,
+            _ => panic!("startup failure must schedule a bounded retry"),
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_before_deadline = Arc::clone(&attempts);
+        let (request, _) = enqueue_copy_at(
+            &mut state,
+            CopyRequest::new("too early".to_owned()),
+            retry_at - Duration::from_millis(1),
+            move |_| {
+                attempts_before_deadline.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        drop(request);
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+
+        let receiver = Arc::new(Mutex::new(None));
+        let receiver_slot = Arc::clone(&receiver);
+        enqueue_copy_at(
+            &mut state,
+            CopyRequest::new("retry request".to_owned()),
+            retry_at,
+            move |new_receiver| {
+                *receiver_slot.lock().unwrap() = Some(new_receiver);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(state, SupervisorState::Running(_)));
+        drop(receiver.lock().unwrap().take());
+
+        let (request, reason) = enqueue_copy_at(
+            &mut state,
+            CopyRequest::new("after supervisor exit".to_owned()),
+            retry_at,
+            |_| panic!("a disconnected sender should schedule recovery first"),
+        )
+        .unwrap_err();
+        drop(request);
+        assert!(reason.contains("recovery scheduled"));
+        assert!(matches!(state, SupervisorState::Failed { .. }));
+
+        let (request, _) = enqueue_copy_at(
+            &mut state,
+            CopyRequest::new("schedule restart".to_owned()),
+            retry_at,
+            |_| panic!("the failed state must enter bounded backoff"),
+        )
+        .unwrap_err();
+        drop(request);
+        let restart_at = match state {
+            SupervisorState::RetryPending { retry_at, .. } => retry_at,
+            _ => panic!("disconnection must schedule a retry"),
+        };
+        let restart_receiver = Arc::clone(&receiver);
+        enqueue_copy_at(
+            &mut state,
+            CopyRequest::new("restarted request".to_owned()),
+            restart_at,
+            move |new_receiver| {
+                *restart_receiver.lock().unwrap() = Some(new_receiver);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(matches!(state, SupervisorState::Running(_)));
     }
 
     #[test]
