@@ -533,7 +533,6 @@ status_setup_running = "Turning on WayExpand… (you may be asked for your passw
 status_setup_cancelling = "Cancelling setup…"
 status_setup_done = "Setup configured the input route. Desktop insertion is not yet verified; test it in a normal text field."
 onboarding_turn_on_help = "Enables the safest input path WayExpand detects on this desktop. Your desktop may ask for permission."
-onboarding_no_automatic_route_help = "No safe automatic typing route is available in this session. Use Quick Picker above, or check the desktop compatibility details below."
 onboarding_snippet_help = "Start with a test snippet, write your own, or bring your Espanso library."
 picker_form_title = "Fill in template"
 picker_form_preview = "Preview · this is what will be copied"

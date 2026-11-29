@@ -27,6 +27,24 @@ impl Strings {
         }
     }
 
+    pub(crate) fn onboarding_no_automatic_route_help(
+        &self,
+        quick_picker_available: bool,
+        clipboard_allowed: bool,
+    ) -> &'static str {
+        match (self.lang, quick_picker_available, clipboard_allowed) {
+            (Language::English, true, _) => "No safe automatic typing route is available in this session. Use Quick Picker above, or check the desktop compatibility details below.",
+            (Language::German, true, _) => "In dieser Sitzung ist kein sicherer automatischer Eingabeweg verfügbar. Verwenden Sie oben den Schnellwähler oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
+            (Language::Indonesian, true, _) => "Tidak ada jalur pengetikan otomatis yang aman di sesi ini. Gunakan Quick Picker di atas atau periksa detail kompatibilitas desktop di bawah.",
+            (Language::English, false, true) => "No safe automatic typing route is available yet. Add or import a snippet, or review the desktop compatibility details below.",
+            (Language::German, false, true) => "Noch ist kein sicherer automatischer Eingabeweg verfügbar. Fügen Sie ein Snippet hinzu oder importieren Sie eines, oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
+            (Language::Indonesian, false, true) => "Belum ada jalur pengetikan otomatis yang aman. Tambahkan atau impor cuplikan, atau periksa detail kompatibilitas desktop di bawah.",
+            (Language::English, false, false) => "No safe automatic typing route is available, and organization policy prevents copy-only use. Set up an approved route or ask your administrator; your snippet library remains available.",
+            (Language::German, false, false) => "Es ist kein sicherer automatischer Eingabeweg verfügbar, und die Organisationsrichtlinie verhindert die Nur-Kopieren-Nutzung. Richten Sie einen genehmigten Weg ein oder wenden Sie sich an die Administration; Ihre Snippet-Bibliothek bleibt verfügbar.",
+            (Language::Indonesian, false, false) => "Tidak ada jalur pengetikan otomatis yang aman, dan kebijakan organisasi melarang penggunaan salin-saja. Siapkan rute yang disetujui atau hubungi administrator; pustaka cuplikan Anda tetap tersedia.",
+        }
+    }
+
     pub(crate) fn status_picker_focus_unconfirmed(&self) -> &'static str {
         match self.lang {
             Language::English => "Quick Picker may be open in another window, but WayExpand could not confirm it came to the front. Switch to it before finishing copy-only setup.",

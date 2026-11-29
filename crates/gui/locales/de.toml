@@ -529,7 +529,6 @@ status_setup_running = "WayExpand wird eingeschaltet… (möglicherweise wird Ih
 status_setup_cancelling = "Einrichtung wird abgebrochen…"
 status_setup_done = "Der Eingabeweg ist konfiguriert. Die Desktop-Einfügung ist noch nicht verifiziert; testen Sie ein normales Textfeld."
 onboarding_turn_on_help = "Aktiviert den sichersten Eingabeweg, den WayExpand auf diesem Desktop erkennt. Der Desktop fragt eventuell nach Erlaubnis."
-onboarding_no_automatic_route_help = "In dieser Sitzung ist kein sicherer automatischer Eingabeweg verfügbar. Verwenden Sie oben den Schnellwähler oder prüfen Sie unten die Desktop-Kompatibilitätsdetails."
 onboarding_snippet_help = "Beginnen Sie mit einem Test-Snippet, schreiben Sie ein eigenes oder übernehmen Sie Ihre Espanso-Bibliothek."
 picker_form_title = "Vorlage ausfüllen"
 picker_form_preview = "Vorschau · dieser Text wird kopiert"

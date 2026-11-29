@@ -1099,9 +1099,10 @@ impl GuiApp {
                                 // no safe route exists.
                             } else if no_automatic_route {
                                 ui.label(
-                                    RichText::new(
-                                        self.strings.onboarding_no_automatic_route_help(),
-                                    )
+                                    RichText::new(self.strings.onboarding_no_automatic_route_help(
+                                        quick_picker_available,
+                                        picker_copy_allowed,
+                                    ))
                                     .color(palette.muted),
                                 );
                                 if theme::secondary_button(
@@ -1748,6 +1749,22 @@ mod guided_setup_tests {
             first_run_outcome_label(&strings, FirstRunOutcome::SetupIncomplete),
             "Automatic expansion needs attention"
         );
+    }
+
+    #[test]
+    fn no_route_help_only_recommends_quick_picker_when_it_is_available() {
+        let strings = crate::lang::Strings::new(crate::lang::Language::English);
+        let copy_fallback = strings.onboarding_no_automatic_route_help(true, true);
+        assert!(copy_fallback.contains("Use Quick Picker above"));
+
+        let no_snippets = strings.onboarding_no_automatic_route_help(false, true);
+        assert!(no_snippets.contains("Add or import a snippet"));
+        assert!(!no_snippets.contains("Use Quick Picker"));
+
+        let policy_blocked = strings.onboarding_no_automatic_route_help(false, false);
+        assert!(policy_blocked.contains("ask your administrator"));
+        assert!(policy_blocked.contains("library remains available"));
+        assert!(!policy_blocked.contains("Use Quick Picker"));
     }
 
     #[test]
