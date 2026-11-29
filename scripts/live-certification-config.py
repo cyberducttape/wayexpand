@@ -120,7 +120,10 @@ else:
             newline = current.find(b"\n", end)
             end = newline + 1 if newline >= 0 else len(current)
             mode = stat.S_IMODE(metadata.st_mode)
-            atomic_write(current[:start].rstrip(b"\n") + b"\n" + current[end:], mode)
+            # Preserve every byte outside the marked block. In particular,
+            # do not normalize trailing newlines in a user's concurrent
+            # edits when removing our temporary snippets.
+            atomic_write(current[:start] + current[end:], mode)
             print("the configuration changed during the session; removed only the test snippets")
         else:
             sys.exit("the test snippet block was edited or removed; preserve and inspect " + original_copy)

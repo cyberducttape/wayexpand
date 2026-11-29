@@ -127,9 +127,24 @@ out="$test_dir/run2"
 mkdir -m 0700 "$out"
 python3 "$editor" add "$config" "$out" "$block"
 printf '%s\n' '[[expansion]]' 'trigger = ":during"' 'replacement = "edited meanwhile"' >>"$config"
+python3 - "$config" "$test_dir/expected-restored" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+start = data.index(b"# BEGIN wayexpand-live-certification")
+marker = b"# END wayexpand-live-certification"
+end = data.index(marker) + len(marker)
+newline = data.find(b"\n", end)
+end = newline + 1 if newline >= 0 else len(data)
+with open(sys.argv[2], "wb") as handle:
+    handle.write(data[:start] + data[end:])
+PY
 python3 "$editor" restore "$config" "$out" "$block" >/dev/null
 if grep -F ';wxa' "$config" >/dev/null; then echo 'error: test block left behind' >&2; exit 1; fi
 grep -F ':during' "$config" >/dev/null || { echo 'error: concurrent edit lost' >&2; exit 1; }
 grep -F ':mine' "$config" >/dev/null || { echo 'error: user snippet lost' >&2; exit 1; }
+cmp "$config" "$test_dir/expected-restored" || {
+    echo 'error: concurrent restore changed bytes outside the marked block' >&2
+    exit 1
+}
 
 printf '%s\n' 'live certification driver test passed'
