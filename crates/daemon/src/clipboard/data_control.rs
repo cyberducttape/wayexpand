@@ -50,7 +50,7 @@ struct State {
     next_sync_generation: u64,
     waiting_sync_generation: Option<u64>,
     completed_sync_generation: Option<u64>,
-    offers: Vec<(ExtDataControlOfferV1, Vec<String>)>,
+    offers: Vec<(ExtDataControlOfferV1, ClipboardOfferMetadata)>,
     /// `Some(None)` is an empty clipboard; `None` means not reported yet.
     selection: Option<Option<ExtDataControlOfferV1>>,
     /// Incremented whenever the compositor reports a new selection or a
@@ -59,6 +59,20 @@ struct State {
     finished: bool,
     /// Requests for data this client offers, tagged by source.
     source_events: Vec<(SourceTag, SourceEvent)>,
+}
+
+#[derive(Default)]
+struct ClipboardOfferMetadata {
+    mime_types: Vec<String>,
+    truncated: bool,
+}
+
+fn record_mime_type(metadata: &mut ClipboardOfferMetadata, mime_type: String) {
+    if metadata.mime_types.len() < MAX_TYPES_PER_OFFER {
+        metadata.mime_types.push(mime_type);
+    } else {
+        metadata.truncated = true;
+    }
 }
 
 /// Which of this client's selection sources an event belongs to.
@@ -164,7 +178,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
                     }
                 }
                 if state.offers.len() < MAX_OFFERS {
-                    state.offers.push((id, Vec::new()));
+                    state.offers.push((id, ClipboardOfferMetadata::default()));
                 } else {
                     id.destroy();
                 }
@@ -190,9 +204,9 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
 /// every selection it has observed until its fixed registry cap is reached.
 fn prune_offers_to_selection(state: &mut State, selected: Option<&ExtDataControlOfferV1>) {
     let mut retained = Vec::with_capacity(usize::from(selected.is_some()));
-    for (offer, mime_types) in state.offers.drain(..) {
+    for (offer, metadata) in state.offers.drain(..) {
         if Some(&offer) == selected {
-            retained.push((offer, mime_types));
+            retained.push((offer, metadata));
         } else {
             offer.destroy();
         }
@@ -210,10 +224,8 @@ impl Dispatch<ExtDataControlOfferV1, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
-            if let Some((_, types)) = state.offers.iter_mut().find(|(known, _)| known == offer) {
-                if types.len() < MAX_TYPES_PER_OFFER {
-                    types.push(mime_type);
-                }
+            if let Some((_, metadata)) = state.offers.iter_mut().find(|(known, _)| known == offer) {
+                record_mime_type(metadata, mime_type);
             }
         }
     }
@@ -554,6 +566,11 @@ pub(super) fn paste_session(
     if state.finished {
         return unavailable("the current clipboard selection changed while being inspected");
     }
+    if selected_offer_metadata_is_incomplete(&state) {
+        return unavailable(
+            "the clipboard advertises too many MIME types to verify that it can be safely restored",
+        );
+    }
     if selected_offer_has_sensitive_metadata(&state) {
         return unavailable(
             "the clipboard contains sensitive data whose privacy metadata cannot be preserved",
@@ -801,7 +818,7 @@ fn selection_complete(state: &State) -> bool {
         Some(Some(selected)) => state
             .offers
             .iter()
-            .any(|(offer, mime_types)| offer == selected && !mime_types.is_empty()),
+            .any(|(offer, metadata)| offer == selected && !metadata.mime_types.is_empty()),
         None => false,
     }
 }
@@ -931,7 +948,24 @@ fn selected_offer_has_sensitive_metadata(state: &State) -> bool {
         .offers
         .iter()
         .find(|(offer, _)| offer == selected)
-        .is_some_and(|(_, mime_types)| has_sensitive_privacy_metadata(mime_types))
+        .is_some_and(|(_, metadata)| has_sensitive_privacy_metadata(&metadata.mime_types))
+}
+
+fn selected_offer_metadata_is_incomplete(state: &State) -> bool {
+    let Some(Some(selected)) = state.selection.as_ref() else {
+        return false;
+    };
+    offer_metadata_is_incomplete(
+        state
+            .offers
+            .iter()
+            .find(|(offer, _)| offer == selected)
+            .map(|(_, metadata)| metadata),
+    )
+}
+
+fn offer_metadata_is_incomplete(metadata: Option<&ClipboardOfferMetadata>) -> bool {
+    metadata.is_none_or(|metadata| metadata.truncated)
 }
 
 fn has_sensitive_privacy_metadata(mime_types: &[String]) -> bool {
@@ -948,7 +982,7 @@ fn selected_offer_has_unsupported_representation(state: &State) -> bool {
         .offers
         .iter()
         .find(|(offer, _)| offer == selected)
-        .is_some_and(|(_, mime_types)| has_unsupported_representation(mime_types))
+        .is_some_and(|(_, metadata)| has_unsupported_representation(&metadata.mime_types))
 }
 
 fn has_unsupported_representation(mime_types: &[String]) -> bool {
@@ -1147,7 +1181,12 @@ fn receive_text(
     max_bytes: usize,
 ) -> Option<String> {
     let offer = state.selection.as_ref()?.as_ref()?;
-    let types = &state.offers.iter().find(|(known, _)| known == offer)?.1;
+    let types = &state
+        .offers
+        .iter()
+        .find(|(known, _)| known == offer)?
+        .1
+        .mime_types;
     let mime_type = TEXT_TYPES
         .iter()
         .find(|wanted| types.iter().any(|offered| offered == *wanted))?;
@@ -1370,5 +1409,19 @@ mod tests {
 
         acknowledge_sync(&mut state, 2);
         assert_eq!(state.completed_sync_generation, Some(2));
+    }
+
+    #[test]
+    fn truncated_mime_type_lists_are_marked_incomplete() {
+        let mut metadata = ClipboardOfferMetadata::default();
+        for index in 0..MAX_TYPES_PER_OFFER {
+            record_mime_type(&mut metadata, format!("text/type-{index}"));
+        }
+        assert!(!offer_metadata_is_incomplete(Some(&metadata)));
+
+        record_mime_type(&mut metadata, SECRET_HINT_TYPE.to_owned());
+        assert!(metadata.truncated);
+        assert!(offer_metadata_is_incomplete(Some(&metadata)));
+        assert!(offer_metadata_is_incomplete(None));
     }
 }
