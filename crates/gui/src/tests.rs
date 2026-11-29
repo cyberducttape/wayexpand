@@ -4848,6 +4848,68 @@ fn first_run_keeps_copy_only_fallback_visible_at_minimum_window_size() {
 }
 
 #[test]
+fn first_run_does_not_offer_copy_only_picker_when_policy_forbids_copying() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-copy-policy-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_completed = false;
+    app.onboarding_visible = true;
+    app.daemon_reachable = Some(false);
+    app.route_plan = Some(wayexpand_backend_selection::RoutePlan { routes: vec![] });
+    app.diagnostics_checked_at = Some(Instant::now());
+    app.config.organization.require_verified_insert_target = true;
+    app.administrator_policy = None;
+    app.config
+        .expansion
+        .push(import_expansion(":safe", "Safe text"));
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 1200.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_editor(ui, &palette);
+        },
+    );
+    let semantics = format!(
+        "{:?}",
+        frame
+            .platform_output
+            .accesskit_update
+            .expect("first-run guide should expose accessible controls")
+            .nodes
+    );
+    assert!(
+        semantics.contains(
+            "Your snippet library is ready. Your organization requires a verified insertion target"
+        ),
+        "the welcome should explain why copy-and-paste is unavailable: {semantics}"
+    );
+    assert!(
+        semantics.contains("your organization's policy does not allow copying"),
+        "first-run should explain why the picker cannot copy: {semantics}"
+    );
+    assert!(
+        !semantics.contains("Use Quick Picker (copy & paste)"),
+        "policy must suppress the copy-only action: {semantics}"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn toolbar_leaves_room_for_the_editor_and_never_overlaps_its_brand() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-toolbar-fit-{}.toml",
