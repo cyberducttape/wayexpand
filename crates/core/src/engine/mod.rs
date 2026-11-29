@@ -1276,11 +1276,17 @@ impl ExpansionEngine {
         // The rendered template moves out of the plan -- `commit_expansion`
         // never reads it back, so copying it here allocated a second full
         // replacement string on every plain-text expansion.
-        let insert = if expansion.command.is_some() {
+        let clipboard_class = plan.replacement_text.clipboard_content_class();
+        let mut insert = if expansion.command.is_some() {
             self.render_expansion(config_index).ok()?
         } else {
             std::mem::take(&mut plan.replacement_text)
         };
+        insert.set_clipboard_content_class(clipboard_class);
+        // `commit_expansion` reads this metadata from the plan after the
+        // rendered allocation has moved into `insert`.
+        plan.replacement_text
+            .set_clipboard_content_class(clipboard_class);
         self.consume_matched_text();
         Some(self.commit_expansion(plan, insert))
     }

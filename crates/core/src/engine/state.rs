@@ -7,11 +7,22 @@ use zeroize::{Zeroize, Zeroizing};
 /// Owned transient text that is overwritten when its last owner is dropped.
 /// Clones receive their own protected allocation, and Debug never exposes
 /// plaintext payloads.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct SensitiveText {
     text: Zeroizing<String>,
     clipboard_class: ClipboardContentClass,
 }
+
+// Equality is about the payload. Privacy classification is separate metadata
+// queried explicitly by clipboard policy and must not make equivalent text
+// compare unequal in backend actions or expansion-result parity checks.
+impl PartialEq for SensitiveText {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SensitiveText {}
 
 impl SensitiveText {
     pub fn new(value: impl Into<String>) -> Self {
