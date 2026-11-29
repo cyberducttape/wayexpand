@@ -4906,7 +4906,7 @@ fn first_run_does_not_offer_copy_only_picker_when_policy_forbids_copying() {
     app.route_plan = Some(wayexpand_backend_selection::RoutePlan { routes: vec![] });
     app.diagnostics_checked_at = Some(Instant::now());
     app.config.organization.require_verified_insert_target = true;
-    app.administrator_policy = None;
+    app.administrator_policy = Some(wayexpand_core::OrganizationPolicy::default());
     app.config
         .expansion
         .push(import_expansion(":safe", "Safe text"));
@@ -4939,12 +4939,12 @@ fn first_run_does_not_offer_copy_only_picker_when_policy_forbids_copying() {
     );
     assert!(
         semantics.contains(
-            "Your snippet library is ready. Your organization requires a verified insertion target"
+            "Your snippet library is ready. Copy and paste is unavailable under the current policy"
         ),
         "the welcome should explain why copy-and-paste is unavailable: {semantics}"
     );
     assert!(
-        semantics.contains("your organization's policy does not allow copying"),
+        semantics.contains("copying is unavailable under the current policy"),
         "first-run should explain why the picker cannot copy: {semantics}"
     );
     assert!(
@@ -4966,7 +4966,7 @@ fn first_run_does_not_offer_copy_only_picker_when_policy_forbids_copying() {
             .nodes
     );
     assert!(
-        runtime_failure_semantics.contains("Your organization also blocks copying"),
+        runtime_failure_semantics.contains("Copy and paste is unavailable under the current policy"),
         "runtime failure should preserve the copy restriction in its guidance: {runtime_failure_semantics}"
     );
     assert!(

@@ -15,9 +15,9 @@ impl Strings {
             (Language::English, true, false) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Copying is allowed; add an eligible snippet or retry desktop checks below.",
             (Language::German, true, false) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Das Kopieren ist erlaubt; fügen Sie ein geeignetes Snippet hinzu oder wiederholen Sie unten die Desktop-Prüfungen.",
             (Language::Indonesian, true, false) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Penyalinan diizinkan; tambahkan cuplikan yang memenuhi syarat atau coba lagi pemeriksaan desktop di bawah.",
-            (Language::English, false, _) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Your organization also blocks copying; use Retry desktop checks below or ask your administrator.",
-            (Language::German, false, _) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Ihre Organisation verhindert außerdem das Kopieren. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“ oder wenden Sie sich an die Administration.",
-            (Language::Indonesian, false, _) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Organisasi Anda juga melarang penyalinan; pilih Coba lagi pemeriksaan desktop di bawah atau hubungi administrator.",
+            (Language::English, false, _) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Copy and paste is unavailable under the current policy; use Retry desktop checks below or ask your administrator.",
+            (Language::German, false, _) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Kopieren und Einfügen ist nach den aktuellen Richtlinien nicht verfügbar. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“ oder wenden Sie sich an die Administration.",
+            (Language::Indonesian, false, _) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Menyalin dan menempel tidak tersedia menurut kebijakan saat ini; pilih Coba lagi pemeriksaan desktop di bawah atau hubungi administrator.",
         }
     }
 
@@ -41,9 +41,9 @@ impl Strings {
             (Language::English, false, true) => "No safe automatic typing route is available yet. Add or import a snippet, or review the desktop compatibility details below.",
             (Language::German, false, true) => "Noch ist kein sicherer automatischer Eingabeweg verfügbar. Fügen Sie ein Snippet hinzu oder importieren Sie eines, oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
             (Language::Indonesian, false, true) => "Belum ada jalur pengetikan otomatis yang aman. Tambahkan atau impor cuplikan, atau periksa detail kompatibilitas desktop di bawah.",
-            (Language::English, false, false) => "No safe automatic typing route is available, and organization policy prevents copy-only use. Set up an approved route or ask your administrator; your snippet library remains available.",
-            (Language::German, false, false) => "Es ist kein sicherer automatischer Eingabeweg verfügbar, und die Organisationsrichtlinie verhindert die Nur-Kopieren-Nutzung. Richten Sie einen genehmigten Weg ein oder wenden Sie sich an die Administration; Ihre Snippet-Bibliothek bleibt verfügbar.",
-            (Language::Indonesian, false, false) => "Tidak ada jalur pengetikan otomatis yang aman, dan kebijakan organisasi melarang penggunaan salin-saja. Siapkan rute yang disetujui atau hubungi administrator; pustaka cuplikan Anda tetap tersedia.",
+            (Language::English, false, false) => "No safe automatic typing route is available, and copy and paste is unavailable under the current policy. Set up an approved route or ask your administrator; your snippet library remains available.",
+            (Language::German, false, false) => "Es ist kein sicherer automatischer Eingabeweg verfügbar, und Kopieren und Einfügen ist nach den aktuellen Richtlinien nicht verfügbar. Richten Sie einen genehmigten Weg ein oder wenden Sie sich an die Administration; Ihre Snippet-Bibliothek bleibt verfügbar.",
+            (Language::Indonesian, false, false) => "Tidak ada jalur pengetikan otomatis yang aman, dan menyalin serta menempel tidak tersedia menurut kebijakan saat ini. Siapkan jalur yang disetujui atau hubungi administrator; pustaka cuplikan Anda tetap tersedia.",
         }
     }
 
