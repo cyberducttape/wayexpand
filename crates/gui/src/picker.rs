@@ -628,6 +628,10 @@ fn picker_availability_with_policy(
 ) -> Availability {
     if !expansion.enabled {
         Availability::Hidden
+    } else if !safe_direct_insert && !expansion.app_filter.is_empty() {
+        // Copy-only mode cannot prove which application will receive a
+        // manual paste. Keep scoped entries hidden, including commands.
+        Availability::AppRestricted
     } else if expansion.command.is_some() {
         Availability::RunsCommand
     } else {
@@ -688,15 +692,18 @@ pub(crate) fn copy_only_picker_available(config: &Config, clipboard_allowed: boo
             if !expansion.enabled {
                 return false;
             }
+            // Copy-only mode cannot verify which application will receive
+            // the pasted text, so scoped entries are unavailable even when
+            // their output comes from a command.
+            if !expansion.app_filter.is_empty() {
+                return false;
+            }
             // These common cases do not need template parsing. Apart from
             // avoiding work for every frame of the first-run guide, this
             // keeps large all-disabled or app-scoped libraries cheap to
             // check when no candidate is selectable.
             if expansion.command.is_some() {
                 return true;
-            }
-            if !expansion.app_filter.is_empty() {
-                return false;
             }
             if !expansion.replacement.contains("{{") && !expansion.replacement.contains("}}") {
                 return true;
