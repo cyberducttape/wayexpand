@@ -3190,6 +3190,36 @@ fn first_run_keeps_copy_only_option_when_background_runtime_fails() {
 }
 
 #[test]
+fn unconfirmed_existing_picker_does_not_complete_copy_only_onboarding() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-picker-focus-unconfirmed-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_completed = false;
+    app.onboarding_visible = true;
+    app.picker_start_finishes_onboarding = true;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    sender
+        .send(Ok(Some(picker::ExistingPickerFocus::Unconfirmed)))
+        .unwrap();
+    drop(sender);
+    app.picker_start_receiver = Some(receiver);
+
+    app.poll_picker_start(&egui::Context::default());
+
+    assert!(!app.onboarding_completed);
+    assert!(app.onboarding_visible);
+    assert_eq!(app.status.tone_for_test(), StatusTone::Warning);
+    assert_eq!(
+        app.status.text(),
+        app.strings.status_picker_focus_unconfirmed()
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn first_run_cannot_be_recorded_complete_without_desktop_verification() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-first-run-gate-{}.toml",

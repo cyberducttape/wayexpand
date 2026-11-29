@@ -70,6 +70,12 @@ const PICKER_NOT_READY: u8 = 0x19;
 /// second launch must exit instead of reporting an error or starting another.
 const PICKER_FOCUS_UNCONFIRMED: u8 = 0x16;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExistingPickerFocus {
+    Confirmed,
+    Unconfirmed,
+}
+
 /// Owns the one picker instance for this login session. Its lifetime also
 /// anchors Wayland clipboard ownership; closing the picker releases both.
 struct PickerInstance {
@@ -434,6 +440,13 @@ fn remove_stale_picker_socket(path: &Path) -> anyhow::Result<()> {
 }
 
 fn request_existing_picker(socket_path: &Path, copy_only: bool) -> anyhow::Result<bool> {
+    Ok(request_existing_picker_focus(socket_path, copy_only)?.is_some())
+}
+
+fn request_existing_picker_focus(
+    socket_path: &Path,
+    copy_only: bool,
+) -> anyhow::Result<Option<ExistingPickerFocus>> {
     match UnixStream::connect(socket_path) {
         Ok(mut stream) => {
             stream.set_write_timeout(Some(PICKER_SOCKET_READ_TIMEOUT))?;
@@ -442,7 +455,8 @@ fn request_existing_picker(socket_path: &Path, copy_only: bool) -> anyhow::Resul
             let mut response = [0u8; 1];
             stream.read_exact(&mut response)?;
             match response[0] {
-                PICKER_FOCUS_ACK | PICKER_FOCUS_UNCONFIRMED => Ok(true),
+                PICKER_FOCUS_ACK => Ok(Some(ExistingPickerFocus::Confirmed)),
+                PICKER_FOCUS_UNCONFIRMED => Ok(Some(ExistingPickerFocus::Unconfirmed)),
                 PICKER_FOCUS_REJECTED => {
                     anyhow::bail!("the existing picker is shutting down and could not accept the focus request; try opening it again")
                 }
@@ -465,18 +479,18 @@ fn request_existing_picker(socket_path: &Path, copy_only: bool) -> anyhow::Resul
             ) =>
         {
             remove_stale_picker_socket(socket_path)?;
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error.into()),
     }
 }
 
 /// Ask a live picker to permanently disable direct insertion for this session.
-pub(crate) fn focus_existing_picker_copy_only() -> anyhow::Result<bool> {
+pub(crate) fn focus_existing_picker_copy_only() -> anyhow::Result<Option<ExistingPickerFocus>> {
     let runtime_dir = picker_runtime_dir()?;
     let socket_path = runtime_dir.join(PICKER_SOCKET_NAME);
     validate_private_runtime_dir(&runtime_dir)?;
-    request_existing_picker(&socket_path, true)
+    request_existing_picker_focus(&socket_path, true)
 }
 
 /// Return whether the singleton picker has completed GUI and configuration
@@ -3154,7 +3168,10 @@ mod tests {
                     .unwrap();
             })
         };
-        assert!(super::request_existing_picker(&socket, false).unwrap());
+        assert_eq!(
+            super::request_existing_picker_focus(&socket, false).unwrap(),
+            Some(super::ExistingPickerFocus::Unconfirmed)
+        );
         worker.join().unwrap();
 
         fs::remove_file(&socket).unwrap();

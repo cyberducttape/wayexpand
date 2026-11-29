@@ -431,10 +431,11 @@ impl GuiApp {
             .name("wayexpand-picker-startup".into())
             .spawn(move || {
                 let result = (|| {
-                    if crate::picker::focus_existing_picker_copy_only()? {
-                        return Ok(());
+                    if let Some(focus) = crate::picker::focus_existing_picker_copy_only()? {
+                        return Ok(Some(focus));
                     }
-                    crate::picker::launch_copy_only_picker(&executable, &config_path)
+                    crate::picker::launch_copy_only_picker(&executable, &config_path)?;
+                    Ok(None)
                 })()
                 .map_err(|error: anyhow::Error| error.to_string());
                 let _ = sender.send(result);
@@ -480,7 +481,11 @@ impl GuiApp {
                 let finish_onboarding =
                     std::mem::replace(&mut self.picker_start_finishes_onboarding, false);
                 match result {
-                    Ok(()) => {
+                    Ok(Some(crate::picker::ExistingPickerFocus::Unconfirmed)) => {
+                        self.status =
+                            Status::warning(self.strings.status_picker_focus_unconfirmed());
+                    }
+                    Ok(Some(crate::picker::ExistingPickerFocus::Confirmed)) | Ok(None) => {
                         self.status = Status::info(self.strings.status_picker_copy_only());
                         if finish_onboarding {
                             if self.save_in_flight() || self.failed_save.is_some() {

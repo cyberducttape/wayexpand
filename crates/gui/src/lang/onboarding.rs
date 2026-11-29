@@ -27,6 +27,14 @@ impl Strings {
         }
     }
 
+    pub(crate) fn status_picker_focus_unconfirmed(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Quick Picker may be open in another window, but WayExpand could not confirm it came to the front. Switch to it before finishing copy-only setup.",
+            Language::German => "Der Schnellwähler ist möglicherweise in einem anderen Fenster geöffnet, aber WayExpand konnte nicht bestätigen, dass er in den Vordergrund kam. Wechseln Sie zu ihm, bevor Sie die Nur-Kopieren-Einrichtung abschließen.",
+            Language::Indonesian => "Quick Picker mungkin terbuka di jendela lain, tetapi WayExpand tidak dapat memastikan jendela tersebut tampil di depan. Beralihlah ke sana sebelum menyelesaikan penyiapan salin-saja.",
+        }
+    }
+
     pub(crate) fn setup_outcome_not_saved(&self) -> &'static str {
         match self.lang {
             Language::English => "The setup outcome could not be saved and may be asked again after restart.",

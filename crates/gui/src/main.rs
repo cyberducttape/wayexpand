@@ -443,7 +443,8 @@ struct GuiApp {
     library_revision: u64,
     /// The Quick Picker's global shortcut, from the last diagnostics run.
     picker_shortcut: Option<runtime::PickerShortcut>,
-    picker_start_receiver: Option<mpsc::Receiver<Result<(), String>>>,
+    picker_start_receiver:
+        Option<mpsc::Receiver<Result<Option<picker::ExistingPickerFocus>, String>>>,
     picker_start_waiting_for_save: bool,
     picker_start_finishes_onboarding: bool,
     runtime_unavailable: bool,
