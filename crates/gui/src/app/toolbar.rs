@@ -765,7 +765,15 @@ impl GuiApp {
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &detail));
             if response.on_hover_text(&detail).clicked() {
-                open_diagnostics = true;
+                if matches!(picker, crate::picker::PickerReadiness::Copies(_)) {
+                    if self.onboarding_visible {
+                        self.use_quick_picker_for_first_run();
+                    } else {
+                        self.open_copy_only_picker();
+                    }
+                } else {
+                    open_diagnostics = true;
+                }
             }
         }
         if let Some((record, stale)) = self.verification_status() {
