@@ -765,7 +765,9 @@ impl GuiApp {
             response
                 .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &detail));
             if response.on_hover_text(&detail).clicked() {
-                if matches!(picker, crate::picker::PickerReadiness::Copies(_)) {
+                if matches!(picker, crate::picker::PickerReadiness::Copies(_))
+                    && self.copy_only_picker_available()
+                {
                     if self.onboarding_visible {
                         self.use_quick_picker_for_first_run();
                     } else {
