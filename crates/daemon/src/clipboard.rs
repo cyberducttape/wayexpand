@@ -125,17 +125,21 @@ pub(crate) fn paste_text<E>(
                 return Ok(PasteOutcome::ClipboardUncertain(reason));
             }
             Ok(data_control::PasteEvent::RestoreFailed) => {
-                *previous = Some(events);
                 return Ok(PasteOutcome::ClipboardUncertain(
                     "the previous clipboard selection could not be restored",
                 ));
             }
+            Ok(data_control::PasteEvent::Restored) => {
+                // Restoration can complete before the temporary offer ever
+                // reaches Ready (for example after uncertain ownership).
+                // This is terminal for this receiver; retaining it would make
+                // the next paste wait for an acknowledgment already consumed.
+                return Ok(PasteOutcome::Unavailable(
+                    "the original clipboard was restored before the snippet was offered",
+                ));
+            }
             Ok(data_control::PasteEvent::Unavailable(_))
-            | Ok(
-                data_control::PasteEvent::Served
-                | data_control::PasteEvent::TransferFailed(_)
-                | data_control::PasteEvent::Restored,
-            )
+            | Ok(data_control::PasteEvent::Served | data_control::PasteEvent::TransferFailed(_))
             | Err(_) => {
                 let _ = abort.send(());
                 *previous = Some(events);
@@ -148,6 +152,7 @@ pub(crate) fn paste_text<E>(
         *previous = Some(events);
         return Err(error);
     }
+    let mut restoration_terminal = false;
     let outcome = match events.recv_timeout(PASTE_REQUEST_TIMEOUT) {
         Ok(data_control::PasteEvent::Served) => PasteOutcome::Pasted,
         Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
@@ -159,12 +164,18 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::RestoreFailed) => PasteOutcome::ClipboardUncertain(
             "the previous clipboard selection could not be restored",
         ),
+        Ok(data_control::PasteEvent::Restored) => {
+            restoration_terminal = true;
+            PasteOutcome::NotRequested
+        }
         _ => {
             let _ = abort.send(());
             PasteOutcome::NotRequested
         }
     };
-    *previous = Some(events);
+    if !restoration_terminal {
+        *previous = Some(events);
+    }
     Ok(outcome)
 }
 
@@ -403,19 +414,28 @@ fn wait_for_restore(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match events.recv_timeout(remaining) {
-            Ok(data_control::PasteEvent::Restored) => return RestoreOutcome::Restored,
-            Ok(data_control::PasteEvent::OwnershipChanged) => {
-                return RestoreOutcome::OwnershipChanged;
+            Ok(event) if restoration_event_is_terminal(&event) => {
+                return match event {
+                    data_control::PasteEvent::Restored => RestoreOutcome::Restored,
+                    data_control::PasteEvent::OwnershipChanged => RestoreOutcome::OwnershipChanged,
+                    _ => RestoreOutcome::PermanentlyFailed,
+                };
             }
-            Ok(
-                data_control::PasteEvent::RestoreFailed
-                | data_control::PasteEvent::ClipboardUncertain(_),
-            ) => return RestoreOutcome::PermanentlyFailed,
             Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return RestoreOutcome::Disconnected,
             Err(mpsc::RecvTimeoutError::Timeout) => return RestoreOutcome::StillPending,
         }
     }
+}
+
+fn restoration_event_is_terminal(event: &data_control::PasteEvent) -> bool {
+    matches!(
+        event,
+        data_control::PasteEvent::Restored
+            | data_control::PasteEvent::OwnershipChanged
+            | data_control::PasteEvent::RestoreFailed
+            | data_control::PasteEvent::ClipboardUncertain(_)
+    )
 }
 
 /// How long a prefetched value may wait for its render before it is erased.
@@ -977,6 +997,24 @@ mod tests {
                 Instant::now() + Duration::from_millis(20)
             ),
             RestoreOutcome::PermanentlyFailed
+        );
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn restored_ack_is_terminal_and_never_reinserted_as_pending() {
+        let (sender, receiver) = mpsc::channel();
+        let event = data_control::PasteEvent::Restored;
+        assert!(restoration_event_is_terminal(&event));
+        sender.send(event).unwrap();
+        let mut slot = None;
+        assert_eq!(
+            settle_previous_session(
+                receiver,
+                &mut slot,
+                Instant::now() + Duration::from_millis(20)
+            ),
+            RestoreOutcome::Restored
         );
         assert!(slot.is_none());
     }
