@@ -25,12 +25,24 @@ pub(crate) struct GuiPrefs {
     /// Whether the user verified automatic expansion, chose copy-only use,
     /// or skipped the guide for the default configuration (legacy field).
     pub(crate) onboarding_completed: bool,
-    /// Configurations for which the user completed or explicitly skipped the
-    /// guide. The legacy boolean is migrated to the default configuration.
-    pub(crate) onboarding_completed_for: Vec<String>,
-    /// Config path where the guide already offered or generated its harmless
-    /// test snippet. Different config files each get their own onboarding.
+    /// Legacy marker for the config where an older build created its sample.
     pub(crate) onboarding_test_snippet_created_for: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OnboardingState {
+    pub(crate) completed_for: Vec<String>,
+    pub(crate) tutorial_created_for: Vec<String>,
+    pub(crate) has_persisted_state: bool,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StoredOnboardingState {
+    #[serde(default)]
+    completed_for: Vec<String>,
+    #[serde(default)]
+    tutorial_created_for: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -45,13 +57,15 @@ struct StoredGuiPrefs {
     #[serde(default)]
     onboarding_completed: bool,
     #[serde(default)]
-    onboarding_completed_for: Vec<String>,
-    #[serde(default)]
     onboarding_test_snippet_created_for: Option<String>,
 }
 
 fn gui_prefs_path() -> PathBuf {
     gui_state_dir().join("gui-prefs.toml")
+}
+
+fn onboarding_state_path() -> PathBuf {
+    gui_state_dir().join("gui-onboarding.toml")
 }
 
 /// Where the GUI keeps its own state files: beside the configuration.
@@ -78,7 +92,6 @@ pub(crate) fn load_gui_prefs() -> GuiPrefs {
         font_scale: FontScale::Normal,
         dark_mode: None,
         onboarding_completed: false,
-        onboarding_completed_for: Vec::new(),
         onboarding_test_snippet_created_for: None,
     };
     let Ok(contents) = fs::read_to_string(gui_prefs_path()) else {
@@ -99,9 +112,45 @@ pub(crate) fn load_gui_prefs() -> GuiPrefs {
         font_scale: stored.font_scale,
         dark_mode: stored.dark_mode,
         onboarding_completed: stored.onboarding_completed,
-        onboarding_completed_for: stored.onboarding_completed_for,
         onboarding_test_snippet_created_for: stored.onboarding_test_snippet_created_for,
     }
+}
+
+pub(crate) fn load_onboarding_state() -> OnboardingState {
+    load_onboarding_state_from(&onboarding_state_path())
+}
+
+fn load_onboarding_state_from(path: &std::path::Path) -> OnboardingState {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return OnboardingState::default();
+    };
+    let Ok(stored) = toml_edit::de::from_str::<StoredOnboardingState>(&contents) else {
+        return OnboardingState::default();
+    };
+    OnboardingState {
+        completed_for: stored.completed_for,
+        tutorial_created_for: stored.tutorial_created_for,
+        has_persisted_state: true,
+    }
+}
+
+pub(crate) fn save_onboarding_state(state: &OnboardingState) -> Result<(), String> {
+    save_onboarding_state_at(&onboarding_state_path(), state)
+}
+
+fn save_onboarding_state_at(path: &std::path::Path, state: &OnboardingState) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "onboarding state path has no parent directory".to_owned())?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("could not create onboarding state directory: {error}"))?;
+    let stored = StoredOnboardingState {
+        completed_for: state.completed_for.clone(),
+        tutorial_created_for: state.tutorial_created_for.clone(),
+    };
+    let contents = toml_edit::ser::to_string_pretty(&stored)
+        .map_err(|error| format!("could not serialize onboarding state: {error}"))?;
+    write_gui_state_atomic(path, &contents, |parent| fs::File::open(parent)?.sync_all())
 }
 
 pub(crate) fn config_identity(path: &std::path::Path) -> String {
@@ -132,6 +181,29 @@ pub(crate) fn migrate_onboarding_completion(
         .any(|identity| identity == &config_identity)
 }
 
+pub(crate) fn onboarding_completion_for_config(
+    config_path: &std::path::Path,
+    prefs: &GuiPrefs,
+    state: &mut OnboardingState,
+) -> bool {
+    if !state.has_persisted_state {
+        // Older builds stored one global completion bit and one tutorial
+        // marker in gui-prefs.toml. Import them once; a valid sidecar is the
+        // source of truth even when its completion list is empty.
+        migrate_onboarding_completion(
+            config_path,
+            prefs.onboarding_completed,
+            &mut state.completed_for,
+        );
+        if let Some(marker) = prefs.onboarding_test_snippet_created_for.as_ref() {
+            if !state.tutorial_created_for.contains(marker) {
+                state.tutorial_created_for.push(marker.clone());
+            }
+        }
+    }
+    migrate_onboarding_completion(config_path, false, &mut state.completed_for)
+}
+
 /// Saves display preferences atomically. A failure is returned to the caller
 /// so the GUI can keep the new appearance while explaining that it will not
 /// survive the next launch.
@@ -141,7 +213,6 @@ pub(crate) fn save_gui_prefs(
     font_scale: FontScale,
     dark_mode: bool,
     onboarding_completed: bool,
-    onboarding_completed_for: Vec<String>,
     onboarding_test_snippet_created_for: Option<String>,
 ) -> Result<(), String> {
     let path = gui_prefs_path();
@@ -156,17 +227,16 @@ pub(crate) fn save_gui_prefs(
         font_scale,
         dark_mode: Some(dark_mode),
         onboarding_completed,
-        onboarding_completed_for,
         onboarding_test_snippet_created_for,
     };
     let contents = toml_edit::ser::to_string_pretty(&stored)
         .map_err(|error| format!("could not serialize preferences: {error}"))?;
-    write_gui_prefs_atomic(&path, &contents, |parent| {
+    write_gui_state_atomic(&path, &contents, |parent| {
         fs::File::open(parent)?.sync_all()
     })
 }
 
-pub(crate) fn write_gui_prefs_atomic(
+pub(crate) fn write_gui_state_atomic(
     path: &std::path::Path,
     contents: &str,
     sync_directory: impl FnOnce(&std::path::Path) -> io::Result<()>,
@@ -207,37 +277,35 @@ pub(crate) fn write_gui_prefs_atomic(
                 last_error = Some(error);
             }
             Err(error) => {
-                return Err(format!(
-                    "could not create temporary preferences file: {error}"
-                ));
+                return Err(format!("could not create temporary state file: {error}"));
             }
         }
     }
     let temporary = temporary.ok_or_else(|| {
         format!(
-            "could not allocate a unique temporary preferences file: {}",
+            "could not allocate a unique temporary state file: {}",
             last_error
                 .map(|error| error.to_string())
                 .unwrap_or_else(|| "temporary path collision".into())
         )
     })?;
-    let mut file = file.expect("temporary preferences path and file are allocated together");
+    let mut file = file.expect("temporary state path and file are allocated together");
     let prepared = file
         .write_all(contents.as_bytes())
         .and_then(|()| file.sync_all());
     if let Err(error) = prepared {
         drop(file);
         let _ = fs::remove_file(&temporary);
-        return Err(format!("could not write preferences: {error}"));
+        return Err(format!("could not write state file: {error}"));
     }
     drop(file);
     if let Err(error) = fs::rename(&temporary, path) {
         let _ = fs::remove_file(&temporary);
-        return Err(format!("could not replace preferences: {error}"));
+        return Err(format!("could not replace state file: {error}"));
     }
     sync_directory(parent).map_err(|error| {
         format!(
-            "preferences were replaced, but syncing their parent directory failed; durability is uncertain and the saved settings should be reloaded before retrying: {error}"
+            "state file was replaced, but syncing its parent directory failed; durability is uncertain: {error}"
         )
     })
 }
@@ -283,22 +351,37 @@ mod tests {
     }
 
     #[test]
-    fn completed_config_paths_survive_preference_serialization() {
+    fn onboarding_state_persists_and_reloads_completed_config_paths() {
+        let directory = test_directory();
+        let path = directory.join("gui-onboarding.toml");
+        let state = OnboardingState {
+            completed_for: vec!["/profiles/infra.toml".into()],
+            tutorial_created_for: vec!["/profiles/infra.toml".into()],
+            has_persisted_state: true,
+        };
+        save_onboarding_state_at(&path, &state).unwrap();
+
+        let loaded = load_onboarding_state_from(&path);
+        assert!(loaded.has_persisted_state);
+        assert_eq!(loaded.completed_for, state.completed_for);
+        assert_eq!(loaded.tutorial_created_for, state.tutorial_created_for);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn gui_preferences_keep_the_legacy_strict_schema() {
         let stored = StoredGuiPrefs {
             language: "en".into(),
             colorpack: "default".into(),
             font_scale: FontScale::Normal,
             dark_mode: Some(true),
-            onboarding_completed: false,
-            onboarding_completed_for: vec!["/profiles/infra.toml".into()],
-            onboarding_test_snippet_created_for: None,
+            onboarding_completed: true,
+            onboarding_test_snippet_created_for: Some("/profiles/infra.toml".into()),
         };
         let encoded = toml_edit::ser::to_string_pretty(&stored).unwrap();
-        let decoded: StoredGuiPrefs = toml_edit::de::from_str(&encoded).unwrap();
-        assert_eq!(
-            decoded.onboarding_completed_for,
-            vec!["/profiles/infra.toml"]
-        );
+        assert!(!encoded.contains("onboarding_completed_for ="));
+        assert!(!encoded.contains("tutorial_created_for ="));
+        assert!(toml_edit::de::from_str::<StoredGuiPrefs>(&encoded).is_ok());
     }
 
     #[test]
@@ -328,13 +411,36 @@ mod tests {
     }
 
     #[test]
+    fn persisted_onboarding_state_overrides_legacy_completion() {
+        let prefs = GuiPrefs {
+            language: Language::English,
+            colorpack: ColorPack::Default,
+            font_scale: FontScale::Normal,
+            dark_mode: Some(true),
+            onboarding_completed: true,
+            onboarding_test_snippet_created_for: None,
+        };
+        let mut state = OnboardingState {
+            has_persisted_state: true,
+            ..OnboardingState::default()
+        };
+
+        assert!(!onboarding_completion_for_config(
+            &wayexpand_core::default_config_path(),
+            &prefs,
+            &mut state
+        ));
+        assert!(state.completed_for.is_empty());
+    }
+
+    #[test]
     fn stale_process_id_temp_file_does_not_block_preferences_save() {
         let directory = test_directory();
         let path = directory.join("gui-prefs.toml");
         let stale = directory.join(format!(".gui-prefs.toml.tmp-{}", std::process::id()));
         fs::write(&stale, "stale temp").unwrap();
 
-        write_gui_prefs_atomic(&path, "language = \"en\"\n", |parent| {
+        write_gui_state_atomic(&path, "language = \"en\"\n", |parent| {
             fs::File::open(parent)?.sync_all()
         })
         .unwrap();
@@ -345,16 +451,16 @@ mod tests {
     }
 
     #[test]
-    fn directory_sync_failure_reports_that_preferences_were_replaced() {
+    fn directory_sync_failure_reports_that_state_was_replaced() {
         let directory = test_directory();
         let path = directory.join("gui-prefs.toml");
 
-        let error = write_gui_prefs_atomic(&path, "language = \"en\"\n", |_| {
+        let error = write_gui_state_atomic(&path, "language = \"en\"\n", |_| {
             Err(io::Error::other("injected directory sync failure"))
         })
         .unwrap_err();
 
-        assert!(error.contains("preferences were replaced"));
+        assert!(error.contains("state file was replaced"));
         assert!(error.contains("durability is uncertain"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "language = \"en\"\n");
         fs::remove_dir_all(directory).unwrap();

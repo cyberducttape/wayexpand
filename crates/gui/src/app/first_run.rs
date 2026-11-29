@@ -172,10 +172,8 @@ impl GuiApp {
         if !self.onboarding_visible
             || self
                 .onboarding_test_snippet_created_for
-                .as_deref()
-                .is_some_and(|identity| {
-                    crate::settings::matches_config_identity(identity, &self.path)
-                })
+                .iter()
+                .any(|identity| crate::settings::matches_config_identity(identity, &self.path))
             || self.onboarding_test_snippet_exists_or_queued()
         {
             return;
@@ -234,20 +232,16 @@ impl GuiApp {
     /// writing it before an asynchronous config save succeeds could strand a
     /// first-run library with no example at all.
     pub(crate) fn record_onboarding_test_snippet_saved(&mut self) -> Result<(), String> {
-        let config_identity = crate::settings::config_identity(&self.path);
         if !self.onboarding_visible
             || self
                 .onboarding_test_snippet_created_for
-                .as_deref()
-                .is_some_and(|identity| {
-                    crate::settings::matches_config_identity(identity, &self.path)
-                })
+                .iter()
+                .any(|identity| crate::settings::matches_config_identity(identity, &self.path))
             || onboarding_test_snippet(&self.config).is_none()
         {
             return Ok(());
         }
-        self.onboarding_test_snippet_created_for = Some(config_identity);
-        self.persist_gui_preferences(self.onboarding_completed)
+        self.persist_onboarding_state(None, true)
     }
 
     /// Persist the pending-test state so a previously completed guide reopens
@@ -259,7 +253,7 @@ impl GuiApp {
         self.desktop_test_verified = false;
         self.desktop_test_verified_application = None;
         self.ensure_onboarding_test_snippet();
-        self.persist_gui_preferences(false).err()
+        self.persist_onboarding_state(Some(false), false).err()
     }
 
     pub(super) fn start_onboarding_desktop_test(&mut self) {
@@ -510,7 +504,7 @@ impl GuiApp {
     }
 
     fn persist_onboarding(&mut self, message: &str) {
-        let result = self.persist_gui_preferences(true);
+        let result = self.persist_onboarding_state(Some(true), false);
         self.finish_onboarding_persistence(message, result);
     }
 

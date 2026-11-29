@@ -28,7 +28,7 @@ use dialogs::{AppDetection, PendingAction};
 use editor::{broker_action_ids, broker_action_parameters, Draft};
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
 use lang::{Language, Strings};
-use settings::{load_gui_prefs, migrate_onboarding_completion};
+use settings::{load_gui_prefs, load_onboarding_state, onboarding_completion_for_config};
 use status::Status;
 use std::{
     env,
@@ -589,7 +589,9 @@ struct GuiApp {
     onboarding_visible: bool,
     onboarding_completed_for: Vec<String>,
     onboarding_completed: bool,
-    onboarding_test_snippet_created_for: Option<String>,
+    onboarding_test_snippet_created_for: Vec<String>,
+    legacy_onboarding_completed: bool,
+    legacy_onboarding_test_snippet_created_for: Option<String>,
     /// The post-setup desktop test must be completed before onboarding can
     /// persist a successful first-run state.
     desktop_test_dialog_required: bool,
@@ -905,16 +907,9 @@ impl GuiApp {
         let settings_terminal_paste = config.settings.terminal_paste;
         let settings_refusal_notifications = config.settings.refusal_notifications;
         let prefs = load_gui_prefs();
-        let mut onboarding_completed_for = prefs.onboarding_completed_for;
-        // Older builds stored one global completion bit. Migrate that bit to
-        // the default config so a different config path receives its own
-        // first-run guide.
-        let onboarding_completed = migrate_onboarding_completion(
-            &path,
-            prefs.onboarding_completed,
-            &mut onboarding_completed_for,
-        );
-        let onboarding_test_snippet_created_for = prefs.onboarding_test_snippet_created_for;
+        let mut onboarding_state = load_onboarding_state();
+        let onboarding_completed =
+            onboarding_completion_for_config(&path, &prefs, &mut onboarding_state);
         // Show the guide until setup is completed or explicitly skipped. It
         // used to depend on the library being empty, so a migrated library
         // (Espanso import, another machine) never saw it.
@@ -1067,9 +1062,11 @@ impl GuiApp {
             settings_error: None,
             dark_mode: prefs.dark_mode.unwrap_or(true),
             onboarding_visible,
-            onboarding_completed_for,
+            onboarding_completed_for: onboarding_state.completed_for,
             onboarding_completed,
-            onboarding_test_snippet_created_for,
+            onboarding_test_snippet_created_for: onboarding_state.tutorial_created_for,
+            legacy_onboarding_completed: prefs.onboarding_completed,
+            legacy_onboarding_test_snippet_created_for: prefs.onboarding_test_snippet_created_for,
             desktop_test_dialog_required: false,
             gnome_setup_resume_pending,
             onboarding_show_troubleshooting: false,

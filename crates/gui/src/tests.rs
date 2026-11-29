@@ -2595,7 +2595,7 @@ fn the_guide_adds_its_example_without_offering_it_as_an_undo() {
     let mut app = GuiApp::load(path.clone()).unwrap();
     app.onboarding_completed = false;
     app.onboarding_visible = true;
-    app.onboarding_test_snippet_created_for = None;
+    app.onboarding_test_snippet_created_for = Vec::new();
     app.ensure_onboarding_test_snippet();
     assert_eq!(app.config.expansion.len(), 1, "{}", app.status.text());
     assert!(
