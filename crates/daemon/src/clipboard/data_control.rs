@@ -461,8 +461,14 @@ pub(super) fn paste_session(
             "the clipboard contains sensitive data whose privacy metadata cannot be preserved",
         );
     }
-    // Save what to restore. Never replace a selection that cannot be put
-    // back (an image, files, or unreadable text): typing loses nothing.
+    if selected_offer_has_unsupported_representation(&state) {
+        return unavailable(
+            "the clipboard contains rich or non-text data that temporary paste cannot preserve",
+        );
+    }
+    // Only selections represented entirely by the text MIME types we offer
+    // during restoration can be saved and reconstructed without dropping
+    // formatting, file-transfer semantics, or application-specific data.
     let previous = match state.selection.as_ref() {
         Some(None) => None,
         Some(Some(_)) => {
@@ -728,6 +734,23 @@ fn has_sensitive_privacy_metadata(mime_types: &[String]) -> bool {
     mime_types
         .iter()
         .any(|mime_type| mime_type == SECRET_HINT_TYPE)
+}
+
+fn selected_offer_has_unsupported_representation(state: &State) -> bool {
+    let Some(Some(selected)) = state.selection.as_ref() else {
+        return false;
+    };
+    state
+        .offers
+        .iter()
+        .find(|(offer, _)| offer == selected)
+        .is_some_and(|(_, mime_types)| has_unsupported_representation(mime_types))
+}
+
+fn has_unsupported_representation(mime_types: &[String]) -> bool {
+    mime_types
+        .iter()
+        .any(|mime_type| !TEXT_TYPES.contains(&mime_type.as_str()))
 }
 
 /// Put the saved clipboard text back (or clear the selection if it was
@@ -1032,6 +1055,28 @@ mod tests {
         assert!(!has_sensitive_privacy_metadata(&[
             "text/plain;charset=utf-8".to_owned(),
             "image/png".to_owned(),
+        ]));
+    }
+
+    #[test]
+    fn rich_and_non_text_clipboard_representations_block_temporary_replacement() {
+        for types in [
+            vec!["text/plain".to_owned(), "text/html".to_owned()],
+            vec![
+                "text/plain;charset=utf-8".to_owned(),
+                "text/uri-list".to_owned(),
+            ],
+            vec!["image/png".to_owned()],
+            vec![
+                "text/plain".to_owned(),
+                "application/x-office-selection".to_owned(),
+            ],
+        ] {
+            assert!(has_unsupported_representation(&types), "{types:?}");
+        }
+        assert!(!has_unsupported_representation(&[
+            "text/plain;charset=utf-8".to_owned(),
+            "UTF8_STRING".to_owned(),
         ]));
     }
 
