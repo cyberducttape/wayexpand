@@ -287,7 +287,7 @@ most routes expand triggers while the picker can only copy.
 | `Working` | An exact insertion was observed by the controlled test field or confirmed by the user in a real application in this login session, with this build, typing route and route instance. A result that could not be saved shows `Working (this session only)`. |
 | `Needs verification` | Connected with nothing wrong, but no insertion has been observed or confirmed for what is running now. |
 | `Needs permission` | An operating-system, device, or desktop-portal permission is explicitly required. |
-| `Needs setup` | A setup step remains, such as IBus registration/source selection, a service restart, or explicit replacement consent. This does not imply an administrator permission is missing. |
+| `Set up typing` | A setup step remains, such as IBus registration/source selection, a service restart, or explicit replacement consent. This does not imply an administrator permission is missing. |
 | `Limited` | Some protection is unavailable, or the last app's field refused replacement. |
 | `Copy-only` | The desktop cannot replace typed text; use the Quick Picker. |
 | `Disconnected` | A route that was available failed. |

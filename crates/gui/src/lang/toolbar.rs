@@ -61,7 +61,7 @@ impl Strings {
             (Language::English, S::CopyOnly) => "Copy-only",
             (Language::English, S::Stopped) => "Stopped",
             (Language::English, S::Disconnected) => "Disconnected",
-            (Language::English, S::NeedsSetup) => "Needs setup",
+            (Language::English, S::NeedsSetup) => "Set up typing",
             (Language::German, S::Working) => "Funktioniert",
             (Language::German, S::WorkingUnsaved) => "Funktioniert (nur diese Sitzung)",
             (Language::German, S::NeedsVerification) => "Prüfung nötig",
@@ -76,7 +76,7 @@ impl Strings {
             (Language::German, S::CopyOnly) => "Nur Kopieren",
             (Language::German, S::Stopped) => "Gestoppt",
             (Language::German, S::Disconnected) => "Getrennt",
-            (Language::German, S::NeedsSetup) => "Einrichtung nötig",
+            (Language::German, S::NeedsSetup) => "Eingabe einrichten",
             (Language::Indonesian, S::Working) => "Berfungsi",
             (Language::Indonesian, S::WorkingUnsaved) => "Berfungsi (sesi ini saja)",
             (Language::Indonesian, S::NeedsVerification) => "Perlu verifikasi",
@@ -91,7 +91,7 @@ impl Strings {
             (Language::Indonesian, S::CopyOnly) => "Salin saja",
             (Language::Indonesian, S::Stopped) => "Berhenti",
             (Language::Indonesian, S::Disconnected) => "Terputus",
-            (Language::Indonesian, S::NeedsSetup) => "Perlu penyiapan",
+            (Language::Indonesian, S::NeedsSetup) => "Siapkan pengetikan",
         }
     }
 
