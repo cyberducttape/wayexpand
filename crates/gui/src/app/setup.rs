@@ -851,7 +851,13 @@ impl GuiApp {
             .lines()
             .any(|line| line.trim() == "Summary: Setup was cancelled.")
         {
-            (Status::warning(strings.status_setup_cancelled()), false)
+            let rollback_confirmed = output.lines().any(|line| {
+                line.trim() == "Rollback: Succeeded, or no persistent changes required rollback."
+            });
+            (
+                Status::warning(strings.status_setup_cancelled()),
+                !rollback_confirmed,
+            )
         } else if output.contains("WX-GNOME-SESSION-RESTART-001")
             || output
                 .to_ascii_lowercase()
@@ -2070,7 +2076,25 @@ mod tests {
             status.text(),
             "Setup was cancelled. Check the report for changes that may need attention."
         );
-        assert!(!open_diagnostics);
+        assert!(
+            open_diagnostics,
+            "incomplete rollback needs diagnostics open"
+        );
+
+        let clean_report = setup_failure_report(
+            b"No persistent setup changes needed rollback.\n",
+            b"",
+            "Setup cancelled",
+        );
+        let (_, open_diagnostics) = GuiApp::setup_completion_status(
+            &crate::lang::Strings::new(crate::lang::Language::English),
+            &clean_report,
+            "generic failure".into(),
+        );
+        assert!(
+            !open_diagnostics,
+            "clean rollback should return to the guide"
+        );
     }
 
     #[test]
