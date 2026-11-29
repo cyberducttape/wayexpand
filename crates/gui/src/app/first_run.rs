@@ -385,11 +385,29 @@ impl GuiApp {
             .setup_record
             .as_ref()
             .is_some_and(|record| record.outcome == crate::setup_record::SetupOutcome::Verified);
-        if !already_verified {
+        let already_copy_only = self
+            .setup_record
+            .as_ref()
+            .is_some_and(|record| record.outcome == crate::setup_record::SetupOutcome::CopyOnly);
+        if already_verified || already_copy_only {
+            // Keep the existing report, but do not treat an in-memory record
+            // as durable merely because copy-only setup was selected.
+            if !self.setup_record_saved {
+                let Some(record) = self.setup_record.as_ref() else {
+                    self.status = Status::warning(self.strings.onboarding_copy_only_not_saved());
+                    return;
+                };
+                if crate::setup_record::save(record).is_err() {
+                    self.status = Status::warning(self.strings.onboarding_copy_only_not_saved());
+                    return;
+                }
+            }
+        } else {
             let mut record = crate::setup_record::SetupRecord::copy_only();
             record.inherit_application_checks(self.setup_record.as_ref());
             if crate::setup_record::save(&record).is_err() {
                 self.setup_record_saved = false;
+                self.setup_record = Some(record);
                 self.status = Status::warning(self.strings.onboarding_copy_only_not_saved());
                 return;
             }
@@ -1430,7 +1448,21 @@ impl GuiApp {
                         ),
                     );
                     ui.indent("first_run_test", |ui| {
-                        if matches!(
+                        let copy_only_selected = self.onboarding_visible
+                            && self.setup_record.as_ref().is_some_and(|record| {
+                                record.outcome == crate::setup_record::SetupOutcome::CopyOnly
+                            });
+                        if copy_only_selected {
+                            ui.label(
+                                RichText::new(self.strings.onboarding_copy_only_note())
+                                    .color(palette.muted),
+                            );
+                            if theme::primary_button(ui, palette, self.strings.onboarding_finish())
+                                .clicked()
+                            {
+                                self.finish_onboarding_with_copy_only();
+                            }
+                        } else if matches!(
                             outcome,
                             FirstRunOutcome::WorkingInTestedApplication
                                 | FirstRunOutcome::UserConfirmedInTestedApplication
