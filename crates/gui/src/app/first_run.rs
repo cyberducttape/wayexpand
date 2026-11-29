@@ -1489,7 +1489,14 @@ impl GuiApp {
                         RichText::new(self.strings.step_shortcut_title()).color(palette.muted),
                     )
                     .id_salt("first_run_optional_picker_shortcut")
-                    .default_open(false)
+                    // When policy forbids clipboard use, a verified direct
+                    // picker is still available through a desktop shortcut.
+                    // Surface that path immediately instead of hiding the
+                    // only permitted picker workflow under an optional step.
+                    .default_open(
+                        !picker_copy_allowed
+                            && picker_readiness == crate::picker::PickerReadiness::TypesDirectly,
+                    )
                     .show(ui, |ui| {
                         match (&self.picker_shortcut, &shortcut_keys) {
                             (_, Some(keys)) => {
