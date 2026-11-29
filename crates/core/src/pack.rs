@@ -66,8 +66,8 @@ pub struct PackManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<PackVerification>,
     /// Capabilities the pack's snippets use: any of `commands`,
-    /// `broker_actions`, `clipboard`, `env`, and `forms`. When present, the
-    /// pack may use nothing it does not declare.
+    /// `broker_actions`, `clipboard`, `env`, `forms`, and `session_context`.
+    /// When present, the pack may use nothing it does not declare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
     /// Action Broker actions the pack may call (with `broker_actions`).
@@ -999,16 +999,23 @@ fn required_capabilities(configs: &[(PathBuf, Config)]) -> std::collections::BTr
             });
         }
         for expansion in &config.expansion {
-            for name in crate::template_variables(&expansion.replacement) {
-                if name == "clipboard" {
-                    required.insert("clipboard".to_owned());
-                } else if name.starts_with("env:") {
-                    required.insert("env".to_owned());
-                } else if ["field:", "prompt:", "choice:", "shellq:"]
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-                {
-                    required.insert("forms".to_owned());
+            for variable in crate::template::parsed_template_variables(&expansion.replacement) {
+                match variable {
+                    crate::template::ParsedTemplateVariable::Clipboard => {
+                        required.insert("clipboard".to_owned());
+                    }
+                    crate::template::ParsedTemplateVariable::Environment => {
+                        required.insert("env".to_owned());
+                    }
+                    crate::template::ParsedTemplateVariable::FormField => {
+                        required.insert("forms".to_owned());
+                    }
+                    crate::template::ParsedTemplateVariable::SessionContext => {
+                        required.insert("session_context".to_owned());
+                    }
+                    crate::template::ParsedTemplateVariable::Snippet(_)
+                    | crate::template::ParsedTemplateVariable::Other
+                    | crate::template::ParsedTemplateVariable::Invalid => {}
                 }
             }
         }
@@ -1819,6 +1826,36 @@ mod tests {
             Err(PackError::UndeclaredCapability(capability)) if capability == "forms"
         ));
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn parsed_template_variables_require_their_matching_pack_capabilities() {
+        for (template, declared, expected) in [
+            ("{{shellq:env:TARGET}}", "[\"forms\"]", "env"),
+            ("{{datefield:date}}", "[]", "forms"),
+            (
+                "{{shellq:context:remote_host}}",
+                "[\"forms\"]",
+                "session_context",
+            ),
+        ] {
+            let path = test_pack_path();
+            write_review_pack(&path, template);
+            let manifest = fs::read_to_string(path.join(MANIFEST_FILE)).unwrap();
+            fs::write(
+                path.join(MANIFEST_FILE),
+                format!("{manifest}capabilities = {declared}\n"),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    inspect_pack(&path),
+                    Err(PackError::UndeclaredCapability(capability)) if capability == expected
+                ),
+                "template {template:?} should require {expected}"
+            );
+            fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]

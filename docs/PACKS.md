@@ -383,8 +383,10 @@ allowed_actions = ["ticket-lookup"]
 ```
 
 `capabilities` lists any of `commands`, `broker_actions`, `clipboard`, `env`,
-and `forms`. When present, a pack that uses anything it does not declare is
-rejected, as is a broker action missing from `allowed_actions`. A pack whose
+`forms`, and `session_context`. The `session_context` capability covers both
+`{{context:...}}` and `{{shellq:context:...}}` variables. When present, a pack
+that uses anything it does not declare is rejected, as is a broker action
+missing from `allowed_actions`. A pack whose
 `min_wayexpand_version` is newer than the running WayExpand is rejected.
 `wayexpand pack inspect` shows the capabilities a pack actually uses.
 

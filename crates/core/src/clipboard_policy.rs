@@ -89,17 +89,21 @@ fn classify_template(
         class.mark_unclassified();
         return;
     }
-    for variable in crate::template::clipboard_template_variables(template) {
+    for variable in crate::template::parsed_template_variables(template) {
         match variable {
-            crate::template::ClipboardVariable::Clipboard => class.clipboard_dependent = true,
-            crate::template::ClipboardVariable::Environment => class.secret_dependent = true,
-            crate::template::ClipboardVariable::SessionContext => {
+            crate::template::ParsedTemplateVariable::Clipboard => {
+                class.clipboard_dependent = true;
+            }
+            crate::template::ParsedTemplateVariable::Environment => {
+                class.secret_dependent = true;
+            }
+            crate::template::ParsedTemplateVariable::SessionContext => {
                 // Host/session context has no explicit sensitivity
                 // declaration in the template schema. Keep it out of manual
                 // clipboard export until it can be classified.
                 class.mark_unclassified();
             }
-            crate::template::ClipboardVariable::Snippet(trigger) => {
+            crate::template::ParsedTemplateVariable::Snippet(trigger) => {
                 if !visiting.insert(trigger.to_owned()) {
                     class.mark_unclassified();
                     continue;
@@ -111,8 +115,9 @@ fn classify_template(
                 }
                 visiting.remove(&trigger);
             }
-            crate::template::ClipboardVariable::Other => {}
-            crate::template::ClipboardVariable::Invalid => class.mark_unclassified(),
+            crate::template::ParsedTemplateVariable::FormField
+            | crate::template::ParsedTemplateVariable::Other => {}
+            crate::template::ParsedTemplateVariable::Invalid => class.mark_unclassified(),
         }
     }
 }

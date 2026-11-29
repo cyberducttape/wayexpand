@@ -7,7 +7,7 @@ license = "MIT"
 attribution = "WayExpand contributors; see repository history"
 maintainer = "WayExpand Incident Response Maintainers"
 description = "Read-only first-response diagnostics and standardized incident documentation."
-capabilities = ["forms"]
+capabilities = ["forms", "session_context"]
 
 [compatibility]
 shells = ["bash", "zsh", "fish"]
