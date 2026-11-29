@@ -324,14 +324,34 @@ impl GuiApp {
             .setup_record
             .as_ref()
             .is_some_and(|record| record.outcome == crate::setup_record::SetupOutcome::Verified);
-        if !verified {
+        let record_save_error = if !verified {
             let mut record = crate::setup_record::SetupRecord::skipped();
             record.inherit_application_checks(self.setup_record.as_ref());
-            if crate::setup_record::save(&record).is_ok() {
-                self.setup_record = Some(record);
+            match crate::setup_record::save(&record) {
+                Ok(()) => {
+                    self.setup_record = Some(record);
+                    self.setup_record_saved = true;
+                    None
+                }
+                Err(error) => {
+                    self.setup_record_saved = false;
+                    Some(error)
+                }
             }
+        } else {
+            None
+        };
+        let skipped_note = self.strings.onboarding_skipped_note();
+        self.persist_onboarding(skipped_note);
+        // The explicit skip still dismisses the guide when only the optional
+        // setup report could not be saved. Make that durability loss visible
+        // instead of silently claiming the report is on disk.
+        if record_save_error.is_some() && self.onboarding_completed {
+            self.status = Status::warning(format!(
+                "{skipped_note} {}",
+                self.strings.setup_outcome_not_saved()
+            ));
         }
-        self.persist_onboarding(self.strings.onboarding_skipped_note());
     }
 
     /// Finish first run by choosing the safe copy-and-paste workflow. This

@@ -27,6 +27,14 @@ impl Strings {
         }
     }
 
+    pub(crate) fn setup_outcome_not_saved(&self) -> &'static str {
+        match self.lang {
+            Language::English => "The setup outcome could not be saved and may be asked again after restart.",
+            Language::German => "Das Einrichtungsergebnis konnte nicht gespeichert werden und wird nach einem Neustart möglicherweise erneut abgefragt.",
+            Language::Indonesian => "Hasil penyiapan tidak dapat disimpan dan mungkin akan ditanyakan lagi setelah dimulai ulang.",
+        }
+    }
+
     pub(crate) fn onboarding_snippet_capacity_reached(&self) -> &'static str {
         match self.lang {
             Language::English => {
