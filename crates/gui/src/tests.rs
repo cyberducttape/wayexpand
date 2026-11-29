@@ -2891,6 +2891,14 @@ fn first_run_does_not_queue_a_duplicate_example_while_startup_save_is_pending() 
         "{semantics}"
     );
     assert!(
+        semantics.contains(app.strings.welcome_intro_preparing_example()),
+        "the welcome text should match the pending example save: {semantics}"
+    );
+    assert!(
+        !semantics.contains(app.strings.welcome_intro_needs_example()),
+        "the guide should not ask for an example that is already being saved: {semantics}"
+    );
+    assert!(
         !semantics.contains(app.strings.create_test_snippet()),
         "the creation action should stay hidden until the queued example commits"
     );

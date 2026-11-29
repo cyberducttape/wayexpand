@@ -922,6 +922,8 @@ impl GuiApp {
                             self.strings.welcome_intro_insert_only()
                         } else if test_snippet.is_some() {
                             self.strings.welcome_intro()
+                        } else if test_snippet_save_pending {
+                            self.strings.welcome_intro_preparing_example()
                         } else {
                             self.strings.welcome_intro_needs_example()
                         })
