@@ -350,18 +350,14 @@ impl GuiApp {
     /// Run setup off the UI thread. The additional IBus flags are included
     /// only after the user explicitly accepts replacement and, when needed,
     /// system-wide manifest registration.
-    pub(crate) fn start_setup(&mut self) {
-        self.desktop_test_verified = false;
-        self.desktop_test_verified_application = None;
-        self.start_setup_with_replacement_consent(false, false, None);
-    }
-
     fn start_setup_with_replacement_consent(
         &mut self,
         replacement_consent: bool,
         system_integration_consent: bool,
         backend: Option<&str>,
     ) {
+        self.desktop_test_verified = false;
+        self.desktop_test_verified_application = None;
         let mut arguments = vec!["setup".into(), "--yes".into()];
         if let Some(backend) = backend {
             arguments.push("--backend".into());
@@ -427,7 +423,17 @@ impl GuiApp {
             self.status = Status::info(self.strings.setup_waiting_for_routes());
         } else {
             self.guided_setup_waiting_for_route = false;
-            self.start_setup();
+            // Pass the route chosen by the GUI's current assessment. The CLI
+            // has additional installation probes for IBus, so its generic
+            // recommendation can differ from the route the user just saw.
+            // IBus recommendations were handled by the preflight above.
+            if let Some(route) = self.recommended_route {
+                self.start_setup_with_replacement_consent(
+                    false,
+                    false,
+                    Some(route.setup_backend()),
+                );
+            }
         }
     }
 

@@ -61,23 +61,14 @@ impl GuiApp {
                     self.next_status_poll = Instant::now() + Duration::from_secs(2);
                     if self.guided_setup_waiting_for_route {
                         self.guided_setup_waiting_for_route = false;
-                        if let Some(route) = self.recommended_route {
-                            if route.setup_backend() == "ibus" {
-                                self.start_guided_setup();
-                            } else {
-                                self.start_setup();
-                            }
-                        } else if super::setup::consent_guided_setup_backend(
-                            self.route_plan.as_ref(),
-                        )
-                        .is_some()
+                        if self.recommended_route.is_some()
+                            || super::setup::consent_guided_setup_backend(self.route_plan.as_ref())
+                                .is_some()
                         {
-                            // A fresh probe can discover a consent-required
-                            // route without making it the automatic
-                            // recommendation. Continue through the same
-                            // consent-aware flow as the initial Turn on
-                            // action instead of reporting that no route
-                            // exists.
+                            // Re-enter the same route-specific flow as the
+                            // initial Turn on action. This preserves IBus
+                            // preflight and passes other selected backends
+                            // explicitly to CLI setup.
                             self.start_guided_setup();
                         } else {
                             self.status = Status::warning(self.strings.setup_no_route_available());
