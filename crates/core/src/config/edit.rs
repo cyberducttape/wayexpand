@@ -2,7 +2,7 @@
 
 use super::*;
 use serde::Serialize;
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item, Table, Value};
 
 pub(super) fn save_preserving_source(
     updated: &Config,
@@ -42,13 +42,7 @@ pub(super) fn save_preserving_source(
         ($($field:ident),+ $(,)?) => {$({
             if original.$field != settings.$field {
                 let item = serialize_item(&settings.$field)?;
-                let settings_item = document
-                    .entry("settings")
-                    .or_insert_with(|| Item::Table(Table::new()));
-                let Some(table) = settings_item.as_table_mut() else {
-                    return Err(ConfigError::FormatPreservingEdit);
-                };
-                table.insert(stringify!($field), item);
+                settings_table_mut(&mut document)?.insert(stringify!($field), item);
             }
         })+}; }
     patch_settings!(
@@ -71,6 +65,20 @@ pub(super) fn save_preserving_source(
     );
 
     Config::save_text_if_revision_matches(path, &document.to_string(), expected)
+}
+
+fn settings_table_mut(document: &mut DocumentMut) -> Result<&mut Table, ConfigError> {
+    let item = document
+        .entry("settings")
+        .or_insert_with(|| Item::Table(Table::new()));
+    if matches!(item, Item::Value(Value::InlineTable(_))) {
+        let inline = std::mem::replace(item, Item::None);
+        let Item::Value(Value::InlineTable(inline)) = inline else {
+            unreachable!("inline settings table changed during normalization")
+        };
+        *item = Item::Table(inline.into_table());
+    }
+    item.as_table_mut().ok_or(ConfigError::FormatPreservingEdit)
 }
 
 fn replace_if_changed(
