@@ -749,8 +749,12 @@ impl GuiApp {
                         | super::Problem::RouteStatusUnknown
                 )
             );
-        let quick_picker_available =
-            crate::picker::copy_only_picker_available(&self.config, picker_copy_allowed);
+        // The dedicated first-run sample is known to be a selectable static
+        // entry, so the usual case avoids another scan of the library every
+        // frame. Inspect other entries only when no sample is available.
+        let quick_picker_available = picker_copy_allowed
+            && (test_snippet.is_some()
+                || crate::picker::copy_only_picker_available(&self.config, picker_copy_allowed));
         // A route that needs explicit consent is still configurable from the
         // guided setup flow. Only show the copy-only fallback as the sole
         // path after diagnostics confirm that every route is unavailable or
