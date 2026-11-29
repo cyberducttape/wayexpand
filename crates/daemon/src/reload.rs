@@ -31,6 +31,8 @@ use wayexpand_core::{
 const MAX_CONSISTENCY_ATTEMPTS: usize = 3;
 const INTEGRITY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
+const RELOAD_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const RELOAD_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
 /// How often command workers that could not start are tried again.
 const WORKER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -108,6 +110,7 @@ pub struct ReloadableConfig {
     path: PathBuf,
     stamp: Option<FileStamp>,
     observed: Option<FileStamp>,
+    retry_state: ReloadRetryState,
     last_integrity_check: Instant,
     watch_dirty: Arc<AtomicBool>,
     watch_check_after: Option<Instant>,
@@ -152,6 +155,37 @@ struct InFlightReload {
     current: Option<FileStamp>,
     /// Metadata signature of fleet layers when this request was queued.
     fleet_signature: u64,
+}
+
+/// Backoff for transient failures reading or building one unchanged source
+/// revision. A changed stamp bypasses the delay and starts a fresh attempt.
+#[derive(Default)]
+struct ReloadRetryState {
+    stamp: Option<FileStamp>,
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl ReloadRetryState {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn schedule(&mut self, stamp: Option<FileStamp>, now: Instant) {
+        if self.stamp == stamp {
+            self.failures = self.failures.saturating_add(1);
+        } else {
+            self.stamp = stamp;
+            self.failures = 1;
+        }
+        let shift = self.failures.saturating_sub(1).min(6);
+        let multiplier = 1u32 << shift;
+        let delay = RELOAD_RETRY_INITIAL_DELAY
+            .checked_mul(multiplier)
+            .unwrap_or(RELOAD_RETRY_MAX_DELAY)
+            .min(RELOAD_RETRY_MAX_DELAY);
+        self.retry_at = Some(now + delay);
+    }
 }
 
 struct BuiltConfig {
@@ -366,6 +400,7 @@ impl ReloadableConfig {
             path,
             stamp,
             observed: stamp,
+            retry_state: ReloadRetryState::default(),
             last_integrity_check: Instant::now(),
             watch_dirty,
             watch_check_after: None,
@@ -483,7 +518,12 @@ impl ReloadableConfig {
             .is_some_and(|deadline| now >= deadline);
         let integrity_due =
             now.duration_since(self.last_integrity_check) >= INTEGRITY_CHECK_INTERVAL;
-        if !watch_due && !integrity_due {
+        let retry_due = self.retry_state.stamp == self.observed
+            && self
+                .retry_state
+                .retry_at
+                .is_some_and(|deadline| now >= deadline);
+        if !watch_due && !integrity_due && !retry_due {
             return;
         }
         if watch_due {
@@ -497,12 +537,16 @@ impl ReloadableConfig {
         let fleet_signature = self.fleet.then(|| standard_fleet_signature(&self.policy));
         let fleet_changed =
             fleet_signature.is_some_and(|signature| signature != self.fleet_signature);
+        let source_changed = current != self.observed;
+        if source_changed {
+            self.retry_state.clear();
+        }
         // A watcher event is itself evidence that configuration contents may
         // have changed. Some filesystems expose coarse timestamps and can
         // leave the metadata signature unchanged for a same-size in-place
         // write. Reload on the debounced event; parsing and validation happen
         // on the background worker, not on the input reactor.
-        if current == self.observed && !fleet_changed && !watch_due {
+        if current == self.observed && !fleet_changed && !watch_due && !retry_due {
             return;
         }
         self.observed = current;
@@ -524,6 +568,7 @@ impl ReloadableConfig {
             self.watch_check_after = None;
             self.watch_dirty.store(false, Ordering::Release);
             self.observed = current;
+            self.retry_state.clear();
             return;
         }
         self.collect_reload();
@@ -532,6 +577,7 @@ impl ReloadableConfig {
         self.watch_check_after = None;
         self.watch_dirty.store(false, Ordering::Release);
         self.observed = current;
+        self.retry_state.clear();
         self.reload_current(current);
     }
 
@@ -555,6 +601,7 @@ impl ReloadableConfig {
         self.healthy = false;
         self.stamp = None;
         self.observed = file_stamp(&self.path);
+        self.retry_state.clear();
         self.watch_dirty.store(false, Ordering::Release);
         self.watch_check_after = None;
         self.last_integrity_check = Instant::now();
@@ -739,6 +786,7 @@ impl ReloadableConfig {
                 }
                 self.stamp = stable_stamp;
                 self.observed = stable_stamp;
+                self.retry_state.clear();
                 self.last_integrity_check = Instant::now();
                 self.fleet_signature = fleet_signature;
                 self.healthy = true;
@@ -752,6 +800,7 @@ impl ReloadableConfig {
             }
             Err(BuildFailure::Engine(error)) => {
                 self.healthy = false;
+                self.retry_state.clear();
                 record_reload_failure(&error);
                 error!(
                     reason = %safe_reload_error(&error),
@@ -761,10 +810,23 @@ impl ReloadableConfig {
             Err(BuildFailure::Load(error)) => {
                 self.healthy = false;
                 record_reload_failure(&error);
-                // Keep the pre-read stamp as the observed value. If the file
-                // changed while it was being read, the next polling cycle
-                // must retry instead of considering the unstable read settled.
-                self.observed = current;
+                let observed = file_stamp(&self.path);
+                self.observed = observed;
+                if transient_reload_failure(&error) {
+                    self.retry_state.schedule(observed, Instant::now());
+                    info!(
+                        retry_after_seconds = self
+                            .retry_state
+                            .retry_at
+                            .map(|deadline| deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_secs())
+                            .unwrap_or(0),
+                        "transient configuration load failure; retry scheduled"
+                    );
+                } else {
+                    self.retry_state.clear();
+                }
                 error!(
                     reason = %safe_reload_error(&error),
                     "configuration reload rejected; keeping previous configuration"
@@ -798,6 +860,30 @@ impl ReloadableConfig {
             "reload-rejected"
         }
     }
+}
+
+fn transient_reload_failure(error: &anyhow::Error) -> bool {
+    if let Some(error) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ConfigError>())
+    {
+        return match error {
+            ConfigError::Busy { .. } => true,
+            ConfigError::Read { source, .. } => !matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
+            ),
+            _ => false,
+        };
+    }
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<FleetError>().is_some())
+    {
+        return false;
+    }
+    let message = error.to_string();
+    message.contains("changed while being read") || message.contains("changed while being built")
 }
 
 fn safe_reload_error(error: &anyhow::Error) -> String {
