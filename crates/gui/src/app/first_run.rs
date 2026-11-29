@@ -169,9 +169,13 @@ impl GuiApp {
     /// always reused, and the preference prevents an intentionally removed
     /// tutorial from reappearing on every launch.
     pub(crate) fn ensure_onboarding_test_snippet(&mut self) {
-        let config_identity = crate::settings::config_identity(&self.path);
         if !self.onboarding_visible
-            || self.onboarding_test_snippet_created_for.as_deref() == Some(config_identity.as_str())
+            || self
+                .onboarding_test_snippet_created_for
+                .as_deref()
+                .is_some_and(|identity| {
+                    crate::settings::matches_config_identity(identity, &self.path)
+                })
             || self.onboarding_test_snippet_exists_or_queued()
         {
             return;
@@ -232,7 +236,12 @@ impl GuiApp {
     pub(crate) fn record_onboarding_test_snippet_saved(&mut self) -> Result<(), String> {
         let config_identity = crate::settings::config_identity(&self.path);
         if !self.onboarding_visible
-            || self.onboarding_test_snippet_created_for.as_deref() == Some(config_identity.as_str())
+            || self
+                .onboarding_test_snippet_created_for
+                .as_deref()
+                .is_some_and(|identity| {
+                    crate::settings::matches_config_identity(identity, &self.path)
+                })
             || onboarding_test_snippet(&self.config).is_none()
         {
             return Ok(());
