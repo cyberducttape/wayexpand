@@ -3272,6 +3272,8 @@ fn raw_input_setup_command_is_hidden_until_explicit_acknowledgement() {
     ));
     let _ = fs::remove_file(&path);
     let mut app = GuiApp::load(path.clone()).unwrap();
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
     app.evdev_setup_open = true;
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
@@ -3293,7 +3295,10 @@ fn raw_input_setup_command_is_hidden_until_explicit_acknowledgement() {
     };
 
     let before_acknowledgement = render(&mut app);
-    assert!(before_acknowledgement.contains("password-field"));
+    assert!(
+        before_acknowledgement.contains("password-field"),
+        "the raw keyboard warning must be visible before acknowledgement: {before_acknowledgement}"
+    );
     assert!(!before_acknowledgement.contains("wayexpand setup --mode maximum"));
 
     app.evdev_setup_acknowledged = true;
