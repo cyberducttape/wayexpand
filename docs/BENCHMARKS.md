@@ -947,3 +947,23 @@ buffer is 128 characters. The other adversarial grapheme cases stayed below
 benefit to justify changing grapheme-boundary handling; retain the current
 exact fallback and compare these paths with physical-key-to-visible-text
 measurements before considering incremental normalized suffix state.
+
+## Current-source Quick Picker scorer remeasurement: 2026-11-29
+
+I reran the Quick Picker scoring benchmark on the same host with 10 samples, a
+1 s warmup, and a 2 s measurement. The fixture and scorer-only scope are the
+same as the 2026-11-28 run above. Estimates were:
+
+| Entries | Full scan | Extended query candidates |
+| ---: | ---: | ---: |
+| 100 | 16.93 µs | 17.16 µs |
+| 1,000 | 174.68 µs | 41.68 µs |
+| 5,000 | 959.44 µs | 272.12 µs |
+| 10,000 | 1.941 ms | 583.27 µs |
+
+These short samples include several high outliers, so treat them as a
+directional repeat rather than a replacement for the longer run above. The
+10,000-entry scorer remains around 2 ms for a full changed query and below
+0.6 ms after query extension. This does not measure GUI event-to-render p95;
+it gives no reason to add a debounce or search database without slower
+reference-desktop measurements.
