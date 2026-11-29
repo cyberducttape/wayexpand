@@ -1095,7 +1095,11 @@ impl GuiApp {
                             } else if no_automatic_route
                                 && outcome == FirstRunOutcome::SetupIncomplete
                             {
-                                first_run_outcome_label(&self.strings, outcome)
+                                if quick_picker_available {
+                                    self.strings.outcome_picker_ready()
+                                } else {
+                                    first_run_outcome_label(&self.strings, outcome)
+                                }
                             } else if not_turned_on && outcome == FirstRunOutcome::SetupIncomplete {
                                 self.strings.outcome_not_turned_on()
                             } else {

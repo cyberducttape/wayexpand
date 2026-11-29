@@ -588,6 +588,7 @@ outcome_safe_fallback = "Penggantian otomatis perlu ditinjau · salin dan tempel
 outcome_review_setup = "Tinjau penyiapan sebelum menguji"
 compatibility_replacement_active = "Jalur ini menghapus pemicu lalu mengetik pengganti secara terpisah. Pemeriksaan fokus dapat menghentikan keluaran berikutnya, tetapi perpindahan fokus di antara pemeriksaan dan penekanan tombol dapat mengirim teks ke aplikasi lain. Teks yang sudah terkirim tidak dapat dibatalkan, dan interupsi dapat meninggalkan teks sebagian. Uji setiap aplikasi secara terpisah."
 outcome_setup_incomplete = "Ekspansi otomatis perlu perhatian"
+outcome_picker_ready = "Quick Picker siap · ekspansi otomatis perlu perhatian"
 outcome_not_turned_on = "Ekspansi otomatis belum diaktifkan"
 status_create_test_expansion_first = "Buat atau aktifkan ekspansi uji WayExpand yang aman sebelum menguji penyisipan."
 status_first_run_not_complete = "Penggunaan pertama belum selesai: verifikasi dulu penyisipan yang tepat di aplikasi nyata."
