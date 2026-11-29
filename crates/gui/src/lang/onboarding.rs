@@ -3,6 +3,20 @@
 use super::{Language, Strings};
 
 impl Strings {
+    pub(crate) fn onboarding_snippet_capacity_reached(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "Your library has reached the 10,000 snippet limit. Remove one snippet to create the test example."
+            }
+            Language::German => {
+                "Ihre Bibliothek hat das Limit von 10.000 Snippets erreicht. Entfernen Sie ein Snippet, um das Testbeispiel zu erstellen."
+            }
+            Language::Indonesian => {
+                "Pustaka Anda telah mencapai batas 10.000 cuplikan. Hapus satu cuplikan untuk membuat contoh uji."
+            }
+        }
+    }
+
     /// Describe the actual persisted consent mode. In particular, do not
     /// label `untracked-focus` as `tracked-focus`: users need to know which
     /// non-atomic replacement policy is already active before continuing.

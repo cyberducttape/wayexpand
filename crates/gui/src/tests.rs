@@ -2843,6 +2843,38 @@ fn first_run_does_not_queue_a_duplicate_example_while_startup_save_is_pending() 
 }
 
 #[test]
+fn first_run_does_not_attempt_to_add_an_example_to_a_full_library() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-full-onboarding-library-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let mut sample = import_expansion(":sample-0", "sample");
+    for index in 1..wayexpand_core::limits::MAX_EXPANSIONS {
+        let mut expansion = sample.clone();
+        expansion.id = wayexpand_core::ExpansionConfig::new_id();
+        expansion.trigger = format!(":sample-{index}");
+        app.config.expansion.push(expansion);
+    }
+    sample.trigger = ":sample-0".into();
+    app.config.expansion.insert(0, sample);
+    app.onboarding_visible = true;
+
+    app.ensure_onboarding_test_snippet();
+
+    assert_eq!(
+        app.config.expansion.len(),
+        wayexpand_core::limits::MAX_EXPANSIONS
+    );
+    assert!(!app.save_in_flight());
+    assert!(app.failed_save.is_none());
+    assert_eq!(app.status.tone_for_test(), StatusTone::Warning);
+    assert!(app.status.text().contains("10,000 snippet limit"));
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn first_run_screen_renders_and_creates_a_real_test_expansion() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-first-run-{}.toml",

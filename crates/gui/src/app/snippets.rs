@@ -122,6 +122,11 @@ impl GuiApp {
         if show_onboarding && self.onboarding_test_snippet_exists_or_queued() {
             return false;
         }
+        if show_onboarding && self.config.expansion.len() >= wayexpand_core::limits::MAX_EXPANSIONS
+        {
+            self.status = Status::warning(self.strings.onboarding_snippet_capacity_reached());
+            return false;
+        }
         let base_trigger = ";hello";
         let mut trigger = base_trigger.to_owned();
         let mut suffix = 2;

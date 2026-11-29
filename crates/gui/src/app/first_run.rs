@@ -610,6 +610,8 @@ impl GuiApp {
             test_snippet.is_none() && self.onboarding_test_snippet_save_pending();
         let test_snippet_save_failed =
             test_snippet.is_none() && self.onboarding_test_snippet_save_failed();
+        let onboarding_library_full =
+            self.config.expansion.len() >= wayexpand_core::limits::MAX_EXPANSIONS;
         let picker_policy = crate::picker::PickerPolicy::merge(
             &self.config.organization,
             self.administrator_policy.as_ref(),
@@ -1194,6 +1196,11 @@ impl GuiApp {
                             });
                         } else if test_snippet_save_failed {
                             ui.colored_label(palette.warning, self.status.text());
+                        } else if onboarding_library_full {
+                            ui.colored_label(
+                                palette.warning,
+                                self.strings.onboarding_snippet_capacity_reached(),
+                            );
                         } else {
                             ui.label(
                                 RichText::new(self.strings.onboarding_snippet_help())
