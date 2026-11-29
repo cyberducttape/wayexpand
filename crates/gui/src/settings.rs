@@ -283,6 +283,25 @@ mod tests {
     }
 
     #[test]
+    fn completed_config_paths_survive_preference_serialization() {
+        let stored = StoredGuiPrefs {
+            language: "en".into(),
+            colorpack: "default".into(),
+            font_scale: FontScale::Normal,
+            dark_mode: Some(true),
+            onboarding_completed: false,
+            onboarding_completed_for: vec!["/profiles/infra.toml".into()],
+            onboarding_test_snippet_created_for: None,
+        };
+        let encoded = toml_edit::ser::to_string_pretty(&stored).unwrap();
+        let decoded: StoredGuiPrefs = toml_edit::de::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.onboarding_completed_for,
+            vec!["/profiles/infra.toml"]
+        );
+    }
+
+    #[test]
     fn onboarding_completion_is_per_config_and_migrates_the_legacy_default() {
         let default_path = wayexpand_core::default_config_path();
         let other_path = std::env::temp_dir().join("wayexpand-other-config.toml");
