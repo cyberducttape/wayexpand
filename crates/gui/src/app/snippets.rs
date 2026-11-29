@@ -2,6 +2,22 @@
 
 use crate::*;
 
+fn unique_trigger(config: &wayexpand_core::Config, base: &str) -> String {
+    let used = config
+        .expansion
+        .iter()
+        .filter(|expansion| expansion.is_keyboard_matchable())
+        .flat_map(ExpansionConfig::effective_triggers)
+        .collect::<std::collections::HashSet<_>>();
+    let mut trigger = base.to_owned();
+    let mut suffix = 2;
+    while used.contains(&trigger) {
+        trigger = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    trigger
+}
+
 impl GuiApp {
     pub(crate) fn save_selected(&mut self) {
         let Some(draft) = self.draft.as_ref().cloned() else {
@@ -60,17 +76,7 @@ impl GuiApp {
     }
 
     pub(crate) fn create_new_snippet(&mut self) {
-        let mut trigger = ":new".to_owned();
-        let mut suffix = 2;
-        while self
-            .config
-            .expansion
-            .iter()
-            .any(|item| item.answers_to(&trigger))
-        {
-            trigger = format!(":new-{suffix}");
-            suffix += 1;
-        }
+        let trigger = unique_trigger(&self.config, ":new");
         let draft_expansion = ExpansionConfig {
             id: ExpansionConfig::new_id(),
             trigger,
@@ -126,18 +132,7 @@ impl GuiApp {
             self.status = Status::warning(self.strings.onboarding_snippet_capacity_reached());
             return false;
         }
-        let base_trigger = ";hello";
-        let mut trigger = base_trigger.to_owned();
-        let mut suffix = 2;
-        while self
-            .config
-            .expansion
-            .iter()
-            .any(|expansion| expansion.answers_to(&trigger))
-        {
-            trigger = format!("{base_trigger}-{suffix}");
-            suffix += 1;
-        }
+        let trigger = unique_trigger(&self.config, ";hello");
         let mut candidate = self.config.clone();
         candidate.expansion.push(ExpansionConfig {
             id: ExpansionConfig::new_id(),
@@ -166,18 +161,7 @@ impl GuiApp {
         };
         let mut duplicate = self.config.expansion[index].clone();
         let base = format!("{}-copy", duplicate.trigger);
-        let mut trigger = base.clone();
-        let mut suffix = 2;
-        while self
-            .config
-            .expansion
-            .iter()
-            .any(|item| item.answers_to(&trigger))
-        {
-            trigger = format!("{base}-{suffix}");
-            suffix += 1;
-        }
-        duplicate.trigger = trigger;
+        duplicate.trigger = unique_trigger(&self.config, &base);
         // The original keeps its aliases; a copy answering to the same ones
         // would be rejected as a duplicate trigger, so it starts without any.
         duplicate.aliases.clear();
