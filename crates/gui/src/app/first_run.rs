@@ -1104,7 +1104,12 @@ impl GuiApp {
                                 problem == super::Problem::InstallationIncomplete
                             }))
                         {
-                            if no_automatic_route {
+                            if self.runtime_unavailable {
+                                // The card above already explains that route
+                                // checks are unavailable and offers retry. Do
+                                // not turn missing evidence into a claim that
+                                // no safe route exists.
+                            } else if no_automatic_route {
                                 ui.label(
                                     RichText::new(
                                         self.strings.onboarding_no_automatic_route_help(),
