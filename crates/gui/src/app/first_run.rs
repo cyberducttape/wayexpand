@@ -181,6 +181,17 @@ impl GuiApp {
         crate::picker::copy_only_picker_available(&self.config, self.clipboard_fallback_allowed())
     }
 
+    pub(crate) fn onboarding_ibus_field_limitation(&self) -> &'static str {
+        if !self.clipboard_fallback_allowed() {
+            self.strings.onboarding_ibus_field_limitation_no_copy()
+        } else if self.copy_only_picker_available() {
+            self.strings.onboarding_ibus_field_limitation()
+        } else {
+            self.strings
+                .onboarding_ibus_field_limitation_no_eligible_snippet()
+        }
+    }
+
     /// Add one harmless, globally applicable tutorial snippet the first time
     /// onboarding needs a real insertion test. Reuse only the shipped
     /// greeting or a dedicated tutorial; never choose arbitrary user text as
@@ -1370,12 +1381,11 @@ impl GuiApp {
                                 .is_some_and(|route| route.setup_backend() == "ibus")
                             && current_backend.is_some_and(|backend| backend != "ibus")
                         {
-                            let field_limitation = if self.copy_only_picker_available() {
-                                self.strings.onboarding_ibus_field_limitation()
-                            } else {
-                                self.strings.onboarding_ibus_field_limitation_no_copy()
-                            };
-                            ui.label(RichText::new(field_limitation).small().color(palette.muted));
+                            ui.label(
+                                RichText::new(self.onboarding_ibus_field_limitation())
+                                    .small()
+                                    .color(palette.muted),
+                            );
                             if theme::secondary_button(
                                 ui,
                                 palette,
