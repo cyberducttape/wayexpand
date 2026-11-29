@@ -302,31 +302,69 @@ fn copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) {
     COPY_SUPERVISOR_RUNNING.store(1, Ordering::Relaxed);
     let _health = CopySupervisorHealth;
     let mut active: Option<(SyncSender<()>, std::thread::JoinHandle<()>)> = None;
-    while let Ok(text) = receiver.recv() {
-        if let Some((cancel, worker)) = active.take() {
-            let _ = cancel.try_send(());
-            let _ = worker.join();
+    let mut pending = None;
+    loop {
+        if active
+            .as_ref()
+            .is_some_and(|(_, worker)| worker.is_finished())
+        {
+            if let Some((_, worker)) = active.take() {
+                let _ = worker.join();
+            }
         }
-        let (cancel_sender, cancel_receiver) = mpsc::sync_channel(1);
-        match std::thread::Builder::new()
-            .name("wayexpand-copy-session".into())
-            .spawn(move || {
-                COPY_SESSION_ACTIVE.store(1, Ordering::Relaxed);
-                if let Err(reason) = data_control::copy_session(text, cancel_receiver) {
-                    tracing::warn!(
-                        reason,
-                        "could not copy the refused snippet to the clipboard"
-                    );
+        if active.is_none() {
+            if let Some(text) = pending.take() {
+                active = spawn_copy_session(text);
+            }
+        }
+
+        match receiver.recv_timeout(Duration::from_millis(20)) {
+            Ok(text) => {
+                if let Some((cancel, _)) = active.as_ref() {
+                    let _ = cancel.try_send(());
                 }
-                COPY_SESSION_ACTIVE.store(0, Ordering::Relaxed);
-            }) {
-            Ok(worker) => active = Some((cancel_sender, worker)),
-            Err(error) => tracing::warn!(%error, "could not start the clipboard copy session"),
+                // Requests represent the clipboard's current desired value;
+                // retain only the newest request while a prior worker exits.
+                retain_latest_copy_request(&mut pending, text);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some((cancel, worker)) = active.take() {
+                    let _ = cancel.try_send(());
+                    while !worker.is_finished() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let _ = worker.join();
+                }
+                return;
+            }
         }
     }
-    if let Some((cancel, worker)) = active {
-        let _ = cancel.try_send(());
-        let _ = worker.join();
+}
+
+fn retain_latest_copy_request(pending: &mut Option<CopyRequest>, request: CopyRequest) {
+    *pending = Some(request);
+}
+
+fn spawn_copy_session(text: CopyRequest) -> Option<(SyncSender<()>, std::thread::JoinHandle<()>)> {
+    let (cancel_sender, cancel_receiver) = mpsc::sync_channel(1);
+    match std::thread::Builder::new()
+        .name("wayexpand-copy-session".into())
+        .spawn(move || {
+            COPY_SESSION_ACTIVE.store(1, Ordering::Relaxed);
+            if let Err(reason) = data_control::copy_session(text, cancel_receiver) {
+                tracing::warn!(
+                    reason,
+                    "could not copy the refused snippet to the clipboard"
+                );
+            }
+            COPY_SESSION_ACTIVE.store(0, Ordering::Relaxed);
+        }) {
+        Ok(worker) => Some((cancel_sender, worker)),
+        Err(error) => {
+            tracing::warn!(%error, "could not start the clipboard copy session");
+            None
+        }
     }
 }
 
@@ -904,6 +942,14 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(state, SupervisorState::Running(_)));
+    }
+
+    #[test]
+    fn copy_supervisor_coalesces_queued_requests_to_the_latest_value() {
+        let mut pending = None;
+        retain_latest_copy_request(&mut pending, CopyRequest::new("first".to_owned()));
+        retain_latest_copy_request(&mut pending, CopyRequest::new("latest".to_owned()));
+        assert_eq!(pending.as_deref().map(String::as_str), Some("latest"));
     }
 
     #[test]

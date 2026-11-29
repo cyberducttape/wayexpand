@@ -1583,6 +1583,9 @@ impl PickerApp {
             self.last_preview_context_refresh = Instant::now();
         }
         let expansion = &self.config.expansion[index];
+        if expansion.command.is_some() {
+            return self.strings.picker_review_no_execution().to_owned();
+        }
         if !clipboard_action_allowed(
             &self.config.organization,
             self.search_index[index].clipboard_class,
@@ -1591,9 +1594,6 @@ impl PickerApp {
             return self
                 .strings
                 .picker_message(&PickerMessage::CopyNotAllowedForSnippet);
-        }
-        if expansion.command.is_some() {
-            return self.strings.picker_review_no_execution().to_owned();
         }
         let dependencies = self.preview_dependencies[index];
         if !dependencies.uncached {
@@ -4407,6 +4407,16 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
                 true,
                 None,
             )
+        }
+
+        #[test]
+        fn command_preview_uses_the_command_review_message_before_clipboard_policy() {
+            let mut app = picker(
+                "[[expansion]]\ntrigger = ':diagnose'\nreplacement = ''\ncommand = { program = '/usr/bin/true' }\n",
+                false,
+            );
+            app.config.organization.require_verified_insert_target = true;
+            assert_eq!(app.preview_at(0), app.strings.picker_review_no_execution());
         }
 
         const LIBRARY: &str =

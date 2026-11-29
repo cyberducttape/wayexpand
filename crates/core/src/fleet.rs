@@ -597,11 +597,37 @@ impl FleetConfig {
                 hasher.finish()
             }
             Err(error) => {
-                let mut hasher = DefaultHasher::new();
-                error.to_string().hash(&mut hasher);
-                hasher.finish()
+                // Discovery can fail before it returns the file list (for
+                // example, when a directory temporarily becomes unreadable).
+                // Keep polling meaningful in that state: include the known
+                // layer roots and signer file so creation, removal, or
+                // replacement of those trust boundaries invalidates the
+                // failed generation instead of pinning an error-only hash.
+                let mut fallback_paths: Vec<_> = [Layer::Organization, Layer::User, Layer::Pack]
+                    .into_iter()
+                    .filter_map(Layer::default_dir)
+                    .collect();
+                if policy.require_signed_packs {
+                    fallback_paths.push(PathBuf::from(&policy.pack_signers_file));
+                }
+                let fallback_paths = best_effort_failure_paths(fallback_paths);
+                Self::failed_discovery_signature(&error.to_string(), policy, fallback_paths)
             }
         }
+    }
+
+    fn failed_discovery_signature(
+        error: &str,
+        policy: &OrganizationPolicy,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        error.hash(&mut hasher);
+        toml::to_string(policy)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        Self::source_metadata_signature(paths).hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Metadata-only signature of `paths`, independent of their order.
@@ -921,6 +947,50 @@ impl FleetConfig {
     pub fn trigger_source(&self, trigger: &str) -> Option<&Provenance> {
         self.expansions_source.get(trigger)
     }
+}
+
+/// Collect a bounded metadata snapshot when normal discovery fails partway
+/// through. This is intentionally best-effort: its purpose is to notice
+/// changes that can repair or alter the failed generation, not admit content.
+fn best_effort_failure_paths(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    use crate::limits::{MAX_FLEET_DIRECTORY_DEPTH, MAX_FLEET_FILES};
+
+    let mut paths = Vec::new();
+    let mut pending: Vec<_> = roots.into_iter().map(|path| (path, 0usize)).collect();
+    let mut visited = 0usize;
+    while let Some((directory, depth)) = pending.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&directory) else {
+            paths.push(directory);
+            continue;
+        };
+        paths.push(directory.clone());
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        if depth >= MAX_FLEET_DIRECTORY_DEPTH {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries {
+            if visited >= MAX_FLEET_FILES {
+                return paths;
+            }
+            visited += 1;
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                paths.push(path);
+                continue;
+            };
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                pending.push((path.clone(), depth + 1));
+            }
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 /// Merges configuration from multiple layers with duplicate detection.
@@ -2070,6 +2140,43 @@ disable_commands = true
         fs::write(&signers, "alice ssh-ed25519 BBBB\n").unwrap();
         let revoked = FleetConfig::standard_source_signature_for_policy(&policy);
         assert_ne!(present, revoked);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_discovery_signature_tracks_known_trust_metadata() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-fleet-failed-signature-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let signers = root.join("allowed_signers");
+        let pack = root.join("packs/team");
+        fs::create_dir_all(&pack).unwrap();
+        let signature = pack.join("wayexpand-pack.sig");
+        fs::write(&signature, "signature one").unwrap();
+        let policy = OrganizationPolicy {
+            require_signed_packs: true,
+            pack_signers_file: signers.display().to_string(),
+            ..OrganizationPolicy::default()
+        };
+        let stable_error = "fleet discovery failed";
+        let before = FleetConfig::failed_discovery_signature(
+            stable_error,
+            &policy,
+            best_effort_failure_paths([root.join("packs"), signers.clone()]),
+        );
+        fs::write(&signature, "signature two with changed length").unwrap();
+        let after = FleetConfig::failed_discovery_signature(
+            stable_error,
+            &policy,
+            best_effort_failure_paths([root.join("packs"), signers]),
+        );
+        assert_ne!(before, after);
         fs::remove_dir_all(root).unwrap();
     }
 

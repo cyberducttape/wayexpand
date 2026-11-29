@@ -860,8 +860,11 @@ fn acknowledge_sync(state: &mut State, generation: u64) {
 /// Drain every Wayland event currently available without blocking. This is
 /// called immediately before a restoration request so queued selection and
 /// cancellation events invalidate a stale generation before we act on it.
-fn dispatch_available(queue: &mut EventQueue<State>, state: &mut State) -> bool {
+fn dispatch_available(queue: &mut EventQueue<State>, state: &mut State, deadline: Instant) -> bool {
     loop {
+        if !dispatch_is_live(Instant::now(), deadline, state.finished) {
+            return false;
+        }
         if queue.dispatch_pending(state).is_err() {
             return false;
         }
@@ -888,6 +891,14 @@ fn dispatch_available(queue: &mut EventQueue<State>, state: &mut State) -> bool 
             }
         }
     }
+}
+
+fn dispatch_is_live(now: Instant, deadline: Instant, finished: bool) -> bool {
+    !finished && now < deadline
+}
+
+fn restore_wait_should_wake(state: &State) -> bool {
+    state.finished || !state.source_events.is_empty()
 }
 
 /// Confirm the temporary source remains the current selection. A completed
@@ -1009,7 +1020,9 @@ fn restore(
 ) -> ClipboardSelectionState {
     let handle = queue.handle();
     if let Some((expected_generation, _)) = expected_owner {
-        if !dispatch_available(queue, state) || state.finished {
+        if !dispatch_available(queue, state, Instant::now() + OWNERSHIP_CHECK_TIMEOUT)
+            || state.finished
+        {
             let _ = events.send(PasteEvent::ClipboardUncertain(
                 "clipboard ownership could not be checked immediately before restoration",
             ));
@@ -1061,9 +1074,7 @@ fn restore(
     loop {
         // Wake up periodically only to notice a dead connection.
         let tick = Instant::now() + std::time::Duration::from_secs(60);
-        let alive = dispatch_until(connection, queue, state, tick, |state| {
-            !state.source_events.is_empty()
-        });
+        let alive = dispatch_until(connection, queue, state, tick, restore_wait_should_wake);
         for (tag, event) in std::mem::take(&mut state.source_events) {
             match (tag, event) {
                 (SourceTag::Restore, SourceEvent::Send { fd, .. }) => {
@@ -1086,6 +1097,12 @@ fn restore(
                 }
                 _ => {}
             }
+        }
+        if state.finished {
+            source.destroy();
+            let _ = connection.flush();
+            let _ = events.send(PasteEvent::RestoreFailed);
+            return ClipboardSelectionState::RestoreFailed;
         }
         if !alive && connection.flush().is_err() {
             return ClipboardSelectionState::RestoreFailed;
@@ -1125,8 +1142,10 @@ fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> 
             }
             Ok(count) => {
                 bytes = &bytes[count..];
-                if Instant::now() >= deadline {
-                    return ClipboardTransfer::TimedOut;
+                if let Some(outcome) =
+                    write_progress_outcome(bytes.len(), total_bytes, Instant::now() >= deadline)
+                {
+                    return outcome;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1171,6 +1190,22 @@ fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> 
     }
     ClipboardTransfer::Complete {
         bytes_written: total_bytes,
+    }
+}
+
+fn write_progress_outcome(
+    bytes_remaining: usize,
+    total_bytes: usize,
+    deadline_expired: bool,
+) -> Option<ClipboardTransfer> {
+    if bytes_remaining == 0 {
+        Some(ClipboardTransfer::Complete {
+            bytes_written: total_bytes,
+        })
+    } else if deadline_expired {
+        Some(ClipboardTransfer::TimedOut)
+    } else {
+        None
     }
 }
 
@@ -1286,6 +1321,14 @@ mod tests {
 
     #[test]
     fn clipboard_pipe_writer_reports_complete_failed_and_timed_out_transfers() {
+        assert_eq!(
+            write_progress_outcome(0, 12, true),
+            Some(ClipboardTransfer::Complete { bytes_written: 12 })
+        );
+        assert_eq!(
+            write_progress_outcome(1, 12, true),
+            Some(ClipboardTransfer::TimedOut)
+        );
         let (reader, writer) = std::io::pipe().unwrap();
         assert_eq!(
             write_all_with_deadline(
@@ -1322,6 +1365,23 @@ mod tests {
             ),
             ClipboardTransfer::TimedOut
         );
+    }
+
+    #[test]
+    fn bounded_dispatch_stops_at_deadline_or_finished_device() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(dispatch_is_live(Instant::now(), deadline, false));
+        assert!(!dispatch_is_live(deadline, deadline, false));
+        assert!(!dispatch_is_live(Instant::now(), deadline, true));
+    }
+
+    #[test]
+    fn finished_data_device_wakes_the_restoration_service_loop() {
+        let state = State {
+            finished: true,
+            ..State::default()
+        };
+        assert!(restore_wait_should_wake(&state));
     }
 
     #[test]
