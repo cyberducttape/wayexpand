@@ -1137,11 +1137,6 @@ impl GuiApp {
                     );
                     ui.indent("first_run_connect", |ui| {
                         ui.label(
-                            RichText::new(self.strings.onboarding_desktop(&desktop, is_wayland))
-                                .small()
-                                .color(palette.muted),
-                        );
-                        ui.label(
                             RichText::new(if self.runtime_unavailable {
                                 self.strings.onboarding_integration_unavailable()
                             } else {
