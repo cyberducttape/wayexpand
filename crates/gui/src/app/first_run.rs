@@ -345,10 +345,11 @@ impl GuiApp {
         self.picker_start_finishes_onboarding = false;
         // Skipping records that nothing was verified, without erasing an
         // earlier confirmed test.
-        let verified = self
-            .setup_record
-            .as_ref()
-            .is_some_and(|record| record.outcome == crate::setup_record::SetupOutcome::Verified);
+        let verified = self.setup_record_saved
+            && (!self.desktop_test_dialog_required || self.desktop_test_verified)
+            && self.setup_record.as_ref().is_some_and(|record| {
+                record.outcome == crate::setup_record::SetupOutcome::Verified
+            });
         let record_save_error = if !verified {
             let mut record = crate::setup_record::SetupRecord::skipped();
             record.inherit_application_checks(self.setup_record.as_ref());
@@ -388,10 +389,10 @@ impl GuiApp {
             self.status = Status::warning(self.strings.onboarding_copy_only_unavailable());
             return;
         }
-        let already_verified = self
-            .setup_record
-            .as_ref()
-            .is_some_and(|record| record.outcome == crate::setup_record::SetupOutcome::Verified);
+        let already_verified = (!self.desktop_test_dialog_required || self.desktop_test_verified)
+            && self.setup_record.as_ref().is_some_and(|record| {
+                record.outcome == crate::setup_record::SetupOutcome::Verified
+            });
         let already_copy_only = self
             .setup_record
             .as_ref()
