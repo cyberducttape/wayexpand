@@ -67,8 +67,8 @@ pub(super) fn current_guided_setup_backend(
     route_is_available.then_some(backend)
 }
 
-/// The safest route that can be started only after the user clicks the
-/// guided setup action. Raw keyboard capture stays in its separate, explicit
+/// A route that can continue through its consent-aware guided setup after the
+/// user clicks Turn on. Raw keyboard capture stays in its separate, explicit
 /// compatibility flow and is never treated as a one-click route.
 pub(super) fn consent_guided_setup_backend(
     route_plan: Option<&wayexpand_backend_selection::RoutePlan>,

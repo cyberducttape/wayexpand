@@ -859,7 +859,7 @@ impl GuiApp {
         let quick_picker_available = picker_copy_allowed
             && (test_snippet.is_some()
                 || crate::picker::copy_only_picker_available(&self.config, picker_copy_allowed));
-        // Consent-based atomic routes can start from guided setup after the
+        // Consent-based routes can continue through guided setup after the
         // user clicks Turn on. Raw evdev is a separate advanced choice and
         // must not suppress the working copy-only path.
         let route_setup_available = self.recommended_route.is_some()
