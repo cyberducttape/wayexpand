@@ -2460,8 +2460,7 @@ pub(crate) fn set_enabled_command(mut args: Args) -> Result<()> {
         usage_bail!("usage: wayexpand set-enabled <trigger> <on|off> [config]");
     }
     let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
-    let expected_revision = loaded.revision;
-    let mut config = loaded.config;
+    let mut config = loaded.config.clone();
     let Some(expansion) = config
         .expansion
         .iter_mut()
@@ -2477,7 +2476,7 @@ pub(crate) fn set_enabled_command(mut args: Args) -> Result<()> {
         ))
     })?;
     config
-        .save_atomic_if_revision_matches(&path, &expected_revision)
+        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
         .map_err(|error| {
             config_error(format!(
                 "could not save configuration: {}",
@@ -2513,8 +2512,7 @@ pub(crate) fn set_mode_command(mut args: Args) -> Result<()> {
         usage_bail!("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]");
     }
     let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
-    let expected_revision = loaded.revision;
-    let mut config = loaded.config;
+    let mut config = loaded.config.clone();
     let Some(expansion) = config
         .expansion
         .iter_mut()
@@ -2530,7 +2528,7 @@ pub(crate) fn set_mode_command(mut args: Args) -> Result<()> {
         ))
     })?;
     config
-        .save_atomic_if_revision_matches(&path, &expected_revision)
+        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
         .map_err(|error| {
             config_error(format!(
                 "could not save configuration: {}",

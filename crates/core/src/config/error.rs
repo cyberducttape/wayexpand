@@ -19,6 +19,8 @@ pub enum ConfigError {
     RootOwnedWriteRequiresAdmin { path: String },
     #[error("configuration changed since it was loaded; reload before saving")]
     RevisionConflict,
+    #[error("could not prepare a format-preserving configuration update")]
+    FormatPreservingEdit,
     #[error(
         "configuration {path} was replaced, but its directory could not be synced; durability is uncertain: {source}"
     )]
@@ -162,6 +164,9 @@ impl ConfigError {
             }
             Self::RevisionConflict => {
                 "configuration changed externally; reload before saving".into()
+            }
+            Self::FormatPreservingEdit => {
+                "could not prepare a format-preserving configuration update".into()
             }
             Self::CommitDurabilityUncertain { .. } => {
                 "configuration was replaced, but its durability could not be confirmed; reload and verify it before retrying".into()

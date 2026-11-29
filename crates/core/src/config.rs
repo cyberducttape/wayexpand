@@ -15,6 +15,8 @@ use std::{
 };
 use thiserror::Error;
 
+mod edit;
+
 use crate::limits::COMMAND_LIMITS;
 use crate::limits::{
     MAX_ALIASES, MAX_APP_FILTERS, MAX_APP_FILTER_CHARS, MAX_CATEGORY_CHARS, MAX_DESCRIPTION_CHARS,
@@ -125,6 +127,9 @@ impl ConfigRevision {
 pub struct LoadedConfig {
     pub config: Config,
     pub revision: ConfigRevision,
+    /// Validated source text, including explicit assignments whose values are
+    /// equal to serde defaults. Format-preserving mutations must retain this
+    /// presence information for fleet precedence decisions.
     pub(crate) source: Arc<str>,
 }
 
@@ -1300,6 +1305,20 @@ impl Config {
         self.validate()?;
         let serialized = toml::to_string_pretty(self)?;
         Self::save_text_if_revision_matches(path, &serialized, expected)
+    }
+
+    /// Save a typed configuration mutation over the validated source snapshot
+    /// while retaining unchanged TOML fields, including explicitly assigned
+    /// values equal to serde defaults. Fleet precedence depends on whether a
+    /// setting was present, so ordinary edits must not serialize that fact
+    /// away.
+    pub fn save_preserving_source_if_revision_matches(
+        &self,
+        path: impl AsRef<Path>,
+        expected: &ConfigRevision,
+    ) -> Result<ConfigRevision, ConfigError> {
+        self.validate()?;
+        edit::save_preserving_source(self, path, expected)
     }
 
     /// Format-preserving counterpart to `save_atomic_if_revision_matches`.

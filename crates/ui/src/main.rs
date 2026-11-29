@@ -171,8 +171,8 @@ impl App {
     }
 
     fn save_candidate(&mut self, candidate: &Config) -> Result<(), wayexpand_core::ConfigError> {
-        let revision =
-            candidate.save_atomic_if_revision_matches(&self.path, &self.config_revision)?;
+        let revision = candidate
+            .save_preserving_source_if_revision_matches(&self.path, &self.config_revision)?;
         self.config_revision = revision;
         Ok(())
     }

@@ -43,6 +43,60 @@ fn root_managed_configuration_requires_root_owned_parents() {
 }
 
 #[test]
+fn unrelated_config_edit_preserves_explicit_default_settings_for_fleet_merge() {
+    use crate::{CompatibilityMode, FleetConfig, OrganizationPolicy};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-config-preserve-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("config.toml");
+    let source = r#"
+[settings]
+compatibility_mode = "off"
+allow_clipboard = false
+
+[[expansion]]
+id = "c7a21bf3-4860-4985-b4e2-841b245d4a12"
+trigger = ";hello"
+replacement = "Hello"
+enabled = true
+"#;
+    Config::save_atomic_text(&path, source).unwrap();
+    let loaded = Config::load_versioned(&path).unwrap();
+    let mut updated = loaded.config.clone();
+    updated.expansion[0].enabled = false;
+
+    updated
+        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
+        .unwrap();
+
+    let reloaded = Config::load_versioned(&path).unwrap();
+    assert!(reloaded.source().contains("compatibility_mode = \"off\""));
+    assert!(reloaded.source().contains("allow_clipboard = false"));
+    let fleet = FleetConfig::load_standard_with_base_source_and_policy(
+        reloaded.config.clone(),
+        reloaded.source(),
+        &OrganizationPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        fleet.config.settings.compatibility_mode,
+        CompatibilityMode::Off
+    );
+    assert!(!fleet.config.settings.allow_clipboard);
+    assert!(!fleet.config.expansion[0].enabled);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn generic_config_save_requires_admin_for_root_owned_target() {
     assert!(root_owned_target_requires_admin(0, 1000));
     assert!(!root_owned_target_requires_admin(0, 0));
