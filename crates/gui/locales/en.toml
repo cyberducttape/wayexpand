@@ -615,6 +615,7 @@ onboarding_saved_insert_only = "Saved. Automatic expansion needs setup; Quick Pi
 gnome_register_help = "Continue guided setup to check what is missing and explain any administrator approval it needs."
 gnome_select_help = "Choose WayExpand in your desktop’s typing options. Your existing keyboard layouts remain available."
 authorize_or_use_picker = "WayExpand needs permission to remove a typed trigger and replace it with your snippet. If typing or focus changes during that operation, the text can be left incomplete. Allow replacement for this desktop, or keep using Quick Picker to copy and paste."
+authorize_when_picker_unavailable = "WayExpand needs permission to remove a typed trigger and replace it with your snippet. If typing or focus changes during that operation, the text can be left incomplete. Copy and paste is unavailable under the current policy; review setup or ask your administrator which route is allowed."
 the_tested_application = "the tested application"
 non_atomic_setup_warning = "Text replacement is not atomic: WayExpand checks and removes the trigger, then inserts the snippet separately. If you keep typing, your keys can interleave with the snippet and leave partial or corrupted text. Focus changes or backend failures can also leave text that cannot be rolled back. WayExpand will not retry an uncertain result. Headless tests do not certify physical-session target integrity; there is no accepted physical-session certification for this route."
 setup_title = "Set up WayExpand"

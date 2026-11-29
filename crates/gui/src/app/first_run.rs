@@ -1569,10 +1569,12 @@ impl GuiApp {
                                 .color(palette.muted),
                             );
                         } else if !replacement_test_admitted {
-                            ui.colored_label(
-                                palette.warning,
-                                self.strings.authorize_or_use_picker(),
-                            );
+                            let consent_help = if quick_picker_available {
+                                self.strings.authorize_or_use_picker()
+                            } else {
+                                self.strings.authorize_when_picker_unavailable()
+                            };
+                            ui.colored_label(palette.warning, consent_help);
                             if theme::primary_button(
                                 ui,
                                 palette,
