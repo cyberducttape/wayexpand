@@ -490,14 +490,14 @@ impl Strings {
         }
     }
 
-    pub fn onboarding_no_automatic_route_state(&self) -> &'static str {
+    pub fn onboarding_automatic_expansion_unavailable(&self) -> &'static str {
         match self.lang {
-            Language::English => "No automatic typing route can be set up in this session",
+            Language::English => "No safe automatic expansion is available in this session",
             Language::German => {
-                "In dieser Sitzung kann kein automatischer Eingabeweg eingerichtet werden"
+                "In dieser Sitzung ist keine sichere automatische Textersetzung verfügbar"
             }
             Language::Indonesian => {
-                "Tidak ada jalur pengetikan otomatis yang dapat disiapkan di sesi ini"
+                "Penggantian teks otomatis yang aman tidak tersedia di sesi ini"
             }
         }
     }
@@ -827,18 +827,18 @@ mod route_trust_tests {
     }
 
     #[test]
-    fn unavailable_first_run_route_is_not_described_as_ready_to_enable() {
+    fn unavailable_first_run_expansion_is_not_described_as_ready_to_enable() {
         assert_eq!(
-            Strings::new(Language::English).onboarding_no_automatic_route_state(),
-            "No automatic typing route can be set up in this session"
+            Strings::new(Language::English).onboarding_automatic_expansion_unavailable(),
+            "No safe automatic expansion is available in this session"
         );
         assert_eq!(
-            Strings::new(Language::German).onboarding_no_automatic_route_state(),
-            "In dieser Sitzung kann kein automatischer Eingabeweg eingerichtet werden"
+            Strings::new(Language::German).onboarding_automatic_expansion_unavailable(),
+            "In dieser Sitzung ist keine sichere automatische Textersetzung verfügbar"
         );
         assert_eq!(
-            Strings::new(Language::Indonesian).onboarding_no_automatic_route_state(),
-            "Tidak ada jalur pengetikan otomatis yang dapat disiapkan di sesi ini"
+            Strings::new(Language::Indonesian).onboarding_automatic_expansion_unavailable(),
+            "Penggantian teks otomatis yang aman tidak tersedia di sesi ini"
         );
     }
 

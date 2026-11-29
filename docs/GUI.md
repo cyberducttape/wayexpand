@@ -656,7 +656,7 @@ WAYEXPAND_GUI_SCREENSHOT_DAEMON=1 WAYEXPAND_GUI_SCREENSHOT_PICKER=1 \
 scripts/make-social-preview.sh
 ```
 
-![WayExpand's first-run guide: Quick Picker is ready for copy and paste, no automatic typing route can be set up in this session, and the example snippet is ready](images/wayexpand-first-run.png)
+![WayExpand's first-run guide: Quick Picker is ready for copy and paste, safe automatic expansion is unavailable in this session, and the example snippet is ready](images/wayexpand-first-run.png)
 
 ![WayExpand's editor with the Matcher preview expanding a support reply](images/wayexpand-editor-try-it-live.png)
 

@@ -192,7 +192,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ## Your first minute
 
-![WayExpand's first-run guide: Quick Picker is ready for copy and paste, no automatic typing route can be set up in this session, and the example snippet is ready](docs/images/wayexpand-first-run.png)
+![WayExpand's first-run guide: Quick Picker is ready for copy and paste, safe automatic expansion is unavailable in this session, and the example snippet is ready](docs/images/wayexpand-first-run.png)
 
 Quick Picker opens across supported sessions. It inserts directly only when
 the route can verify the destination and supports atomic insertion. When direct

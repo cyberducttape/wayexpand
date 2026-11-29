@@ -35,15 +35,15 @@ impl Strings {
         clipboard_allowed: bool,
     ) -> &'static str {
         match (self.lang, quick_picker_available, clipboard_allowed) {
-            (Language::English, true, _) => "No safe automatic typing route is available to turn on from this guide. Your snippet library and the rest of WayExpand remain available; use Quick Picker above for copy and paste, or review desktop compatibility details below.",
-            (Language::German, true, _) => "Über diese Anleitung lässt sich kein sicherer automatischer Eingabeweg einschalten. Ihre Snippet-Bibliothek und die übrigen WayExpand-Funktionen bleiben verfügbar. Verwenden Sie oben den Schnellwähler zum Kopieren und Einfügen oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
-            (Language::Indonesian, true, _) => "Tidak ada jalur pengetikan otomatis yang aman untuk diaktifkan dari panduan ini. Pustaka cuplikan dan fitur WayExpand lainnya tetap tersedia; gunakan Quick Picker di atas untuk menyalin dan menempel, atau periksa detail kompatibilitas desktop di bawah.",
-            (Language::English, false, true) => "No safe automatic typing route is available to turn on from this guide yet. Add or import a snippet, or review the desktop compatibility details below.",
-            (Language::German, false, true) => "Über diese Anleitung lässt sich noch kein sicherer automatischer Eingabeweg einschalten. Fügen Sie ein Snippet hinzu oder importieren Sie eines, oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
-            (Language::Indonesian, false, true) => "Belum ada jalur pengetikan otomatis yang aman untuk diaktifkan dari panduan ini. Tambahkan atau impor cuplikan, atau periksa detail kompatibilitas desktop di bawah.",
-            (Language::English, false, false) => "No safe automatic typing route is available to turn on from this guide, and copy and paste is unavailable under the current policy. Set up an approved route or ask your administrator; your snippet library remains available.",
-            (Language::German, false, false) => "Über diese Anleitung lässt sich kein sicherer automatischer Eingabeweg einschalten, und Kopieren und Einfügen ist nach den aktuellen Richtlinien nicht verfügbar. Richten Sie einen genehmigten Weg ein oder wenden Sie sich an die Administration; Ihre Snippet-Bibliothek bleibt verfügbar.",
-            (Language::Indonesian, false, false) => "Tidak ada jalur pengetikan otomatis yang aman untuk diaktifkan dari panduan ini, dan menyalin serta menempel tidak tersedia menurut kebijakan saat ini. Siapkan jalur yang disetujui atau hubungi administrator; pustaka cuplikan Anda tetap tersedia.",
+            (Language::English, true, _) => "Your snippet library and the rest of WayExpand remain available. Use Quick Picker above to copy and paste, or review desktop compatibility details below.",
+            (Language::German, true, _) => "Ihre Snippet-Bibliothek und die übrigen WayExpand-Funktionen bleiben verfügbar. Verwenden Sie oben den Schnellwähler zum Kopieren und Einfügen oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
+            (Language::Indonesian, true, _) => "Pustaka cuplikan dan fitur WayExpand lainnya tetap tersedia. Gunakan Quick Picker di atas untuk menyalin dan menempel, atau periksa detail kompatibilitas desktop di bawah.",
+            (Language::English, false, true) => "Add or import a snippet, or review the desktop compatibility details below.",
+            (Language::German, false, true) => "Fügen Sie ein Snippet hinzu oder importieren Sie eines, oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
+            (Language::Indonesian, false, true) => "Tambahkan atau impor cuplikan, atau periksa detail kompatibilitas desktop di bawah.",
+            (Language::English, false, false) => "Current policy blocks copying. Ask your administrator to enable an approved option; your snippet library remains available.",
+            (Language::German, false, false) => "Die aktuelle Richtlinie verhindert das Kopieren. Bitten Sie die Administration um eine genehmigte Option; Ihre Snippet-Bibliothek bleibt verfügbar.",
+            (Language::Indonesian, false, false) => "Kebijakan saat ini memblokir penyalinan. Minta administrator mengaktifkan opsi yang disetujui; pustaka cuplikan Anda tetap tersedia.",
         }
     }
 
