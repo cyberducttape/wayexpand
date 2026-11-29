@@ -3086,6 +3086,10 @@ fn first_run_screen_renders_and_creates_a_real_test_expansion() {
         .any(|state| guide_semantics.contains(*state)),
         "first-run must expose an operational state: {guide_semantics}"
     );
+    assert!(
+        guide_semantics.contains("Your snippet library and Quick Picker are ready"),
+        "welcome should confirm the usable library and picker: {guide_semantics}"
+    );
     let non_atomic_consent =
         "WayExpand needs permission to remove a typed trigger and replace it with your snippet.";
     if runtime::daemon_build_state(&app.daemon_status) == runtime::DaemonBuildState::Current {
@@ -5026,6 +5030,10 @@ fn first_run_offers_turn_on_only_after_the_service_is_known_to_be_off() {
     app.daemon_reachable = None;
     let checking = render(&mut app);
     assert!(checking.contains("Checking this desktop"), "{checking}");
+    assert!(
+        checking.contains("Your snippet library is ready"),
+        "the library should be presented as ready while route checks run: {checking}"
+    );
     assert!(!checking.contains("Turn on WayExpand"), "{checking}");
 
     app.daemon_reachable = Some(false);
