@@ -176,11 +176,11 @@ out and back in before resuming.
 
 ### After installing
 
-Open **WayExpand** from your application menu. Your snippet library and
-copy-and-paste Quick Picker are ready immediately. The guide also offers
-automatic expansion setup and a real-application check. The copy-only choice
-does not claim automatic typing is verified, and the guide never turns on raw
-keyboard access by itself.
+Open **WayExpand** from your application menu. Your snippet library is ready,
+and the Quick Picker can copy snippets for manual paste when organization
+policy allows it. The guide also offers automatic expansion setup and a
+real-application check. The copy-only choice does not claim automatic typing is
+verified, and the guide never turns on raw keyboard access by itself.
 
 Installed for your user and `wayexpand` is not found in a terminal? Add
 `~/.local/bin` to PATH (put the same line in `~/.bashrc` or `~/.zshrc` to keep
@@ -194,13 +194,15 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ![WayExpand's first-run guide on a fresh install: one Turn on WayExpand button, the ready example snippet, and the copy-only Quick Picker option](docs/images/wayexpand-first-run.png)
 
-Quick Picker opens across supported sessions, but it inserts directly only
-when the route can verify the destination and supports atomic insertion.
-Otherwise it copies the snippet for you to paste.
+Quick Picker opens across supported sessions. It inserts directly only when
+the route can verify the destination and supports atomic insertion. When direct
+insertion is unavailable, it copies the snippet for you to paste if
+organization policy allows copying.
 
 1. **Use the example now** — every new library has one harmless example: the
    starter `;;hello` greeting, or a `;hello` snippet the guide adds when the
-   library has none. Open Quick Picker to copy it and paste it into any app.
+   library has none. If policy allows copying, open Quick Picker to copy it
+   and paste it into an app.
 2. **Set up automatic expansion** — choose *Turn on WayExpand* in the GUI, or
    run `wayexpand setup` in a terminal. Setup checks the supported input route
    without enabling raw keyboard capture by itself.
@@ -208,10 +210,13 @@ Otherwise it copies the snippet for you to paste.
    press *Test in a real application*, switch to that field and type the
    trigger once within 30 seconds. WayExpand asks whether the text appeared
    correctly and records setup as working only when you confirm it. Until then,
-   Quick Picker copies snippets for you to paste.
+   Quick Picker copies snippets for you to paste when policy allows it. If
+   your organization requires verified insertion, follow the direct-route
+   guidance in the first-run guide or ask your administrator.
    If automatic expansion is unavailable or you prefer copy and paste, choose
-   *Use Quick Picker (copy & paste)*. The guide closes and records the copy-only
-   choice without marking automatic expansion as verified.
+   *Use Quick Picker (copy & paste)* when organization policy allows copying.
+   The guide closes and records the copy-only choice without marking automatic
+   expansion as verified.
 4. **Open snippets from any app** (optional) — the guide's collapsed
    *Open snippets from any app* section gives the Quick Picker a shortcut, <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd> unless
    that is taken. From a terminal: `wayexpand shortcut set [KEYS]`. On desktops

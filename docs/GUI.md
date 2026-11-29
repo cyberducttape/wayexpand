@@ -253,9 +253,12 @@ Until it is finished, skipped, or completed with the copy-only workflow, the
 editor shows three steps: *Prepare your desktop*, an example-snippet step, and
 *Test it*. Step two says *Your example snippet is ready* when the harmless
 example is available, and offers *Add an example snippet* if it was removed.
-The first-run header gives immediate access to Quick Picker; it is the
-highlighted action only when the desktop has no automatic route to set up, so
-it never competes with *Turn on WayExpand*. Its optional shortcut sits in a
+When policy allows copying and a snippet can be selected, the first-run header
+gives immediate access to Quick Picker; it is the highlighted action only
+when the desktop has no automatic route to set up, so it never competes with
+*Turn on WayExpand*. If policy requires verified insertion, the guide instead
+explains whether a direct picker route is available and what setup action is
+needed. The optional shortcut sits in a
 collapsed section below the three steps. On a starter library the guide uses
 the `;;hello` greeting for its checks instead of adding a second example. Route, permission and certification notes sit in a
 collapsed *Troubleshooting details* section.
