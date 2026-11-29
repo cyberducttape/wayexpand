@@ -3108,7 +3108,7 @@ fn first_run_screen_renders_and_creates_a_real_test_expansion() {
     }
     // The local matcher check above is reported, but never as a desktop
     // verification.
-    assert!(guide_semantics.contains("Matcher preview: this rule matches locally."));
+    assert!(guide_semantics.contains("Example check: this rule matches inside WayExpand."));
     assert!(!guide_semantics.contains("Working in tested application"));
     assert!(!guide_semantics.contains("Verified working: yes"));
     // The copy-and-paste fallback is always offered until a real test passes.
