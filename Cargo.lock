@@ -137,6 +137,7 @@ dependencies = [
  "wayexpand-broker-protocol",
  "wayexpand-build-info",
  "wayexpand-process-supervisor",
+ "zeroize",
 ]
 
 [[package]]
@@ -4567,6 +4568,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "wayexpand-broker-protocol",
+ "zeroize",
 ]
 
 [[package]]
