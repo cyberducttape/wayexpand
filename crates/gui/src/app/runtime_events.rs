@@ -36,6 +36,7 @@ impl GuiApp {
                 runtime::Completion::Diagnostics(snapshot) => {
                     let snapshot = *snapshot;
                     self.backend_status = snapshot.backend_status;
+                    self.administrator_policy = snapshot.administrator_policy;
                     self.recommended_route = snapshot.recommended_route;
                     self.route_plan = Some(snapshot.route_plan);
                     self.selection_capabilities = Some(snapshot.selection_capabilities);

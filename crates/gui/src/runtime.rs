@@ -86,6 +86,9 @@ pub(crate) struct ReloadSnapshot {
 
 pub(crate) struct DiagnosticsSnapshot {
     pub installation_audit: InstallationAudit,
+    /// Fresh administrator policy used to compute this snapshot's route plan.
+    /// `None` means the policy was unreadable; consumers must fail closed.
+    pub administrator_policy: Option<wayexpand_core::OrganizationPolicy>,
     pub backend_status: Vec<wayexpand_core::BackendStatus>,
     pub recommended_route: Option<RecommendedRoute>,
     pub route_plan: RoutePlan,
@@ -946,6 +949,7 @@ fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot 
                     .map_err(|_| std::io::Error::other("audit worker panicked"))
             })
             .unwrap_or_default(),
+        administrator_policy: policy,
         backend_status,
         recommended_route,
         route_plan,
