@@ -3112,7 +3112,7 @@ fn first_run_keeps_copy_only_option_when_background_runtime_fails() {
     };
     let semantics = render(&mut app);
     assert!(
-        semantics.contains("Desktop checks could not start"),
+        semantics.contains("Desktop checks are unavailable"),
         "{semantics}"
     );
     assert!(
@@ -3122,6 +3122,10 @@ fn first_run_keeps_copy_only_option_when_background_runtime_fails() {
     assert!(
         semantics.contains("Use Quick Picker (copy & paste)"),
         "{semantics}"
+    );
+    assert!(
+        semantics.contains("Retry desktop checks"),
+        "the unavailable runtime must offer an in-app recovery action: {semantics}"
     );
     assert!(
         !semantics.contains("No safe automatic typing route is available"),
