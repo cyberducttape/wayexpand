@@ -649,6 +649,10 @@ impl GuiApp {
     }
 
     pub(crate) fn render_first_run(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        // Initial launch reaches this renderer directly. Ensure libraries
+        // without the shipped greeting get the same harmless test example as
+        // users who reopen Getting started from the menu.
+        self.ensure_onboarding_test_snippet();
         let gnome_resume_marker_present =
             wayexpand_core::gnome_ibus_setup_resume_marker_present(&self.path);
         let desktop = env::var("XDG_CURRENT_DESKTOP")
