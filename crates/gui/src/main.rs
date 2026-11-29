@@ -1369,7 +1369,7 @@ fn main() -> Result<()> {
     if let Err(error) = app.start_runtime() {
         eprintln!("WayExpand background runtime could not start: {error:#}");
         app.runtime_unavailable = true;
-        app.daemon_reachable = Some(false);
+        app.daemon_reachable = None;
     }
     app.ensure_onboarding_test_snippet();
     if app.runtime_unavailable {

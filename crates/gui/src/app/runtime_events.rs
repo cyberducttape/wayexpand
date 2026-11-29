@@ -31,19 +31,6 @@ impl GuiApp {
                 }
             }
         }
-        if disconnected {
-            self.runtime_unavailable = true;
-            self.retain_unsaved_after_runtime_disconnect();
-            self.runtime_receiver = None;
-            self.runtime_sender = None;
-            self.diagnostics_sender = None;
-            self.diagnostics_running = false;
-            self.pending_control = 0;
-            self.pending_reload_revision = None;
-            self.daemon_reachable = Some(false);
-            self.route_state = None;
-            self.status = Status::error(self.strings.background_runtime_stopped());
-        }
         for completion in completions {
             match completion {
                 runtime::Completion::Diagnostics(snapshot) => {
@@ -199,6 +186,26 @@ impl GuiApp {
                     self.finish_save(request_id, result);
                 }
             }
+        }
+        if disconnected {
+            // Apply every message drained above before deciding which pending
+            // operations were lost. In particular, a successful ConfigSaved
+            // completion queued immediately before channel closure is proof
+            // of persistence and must not be demoted to an uncertain save.
+            self.runtime_unavailable = true;
+            self.runtime_receiver = None;
+            self.runtime_sender = None;
+            self.diagnostics_sender = None;
+            self.diagnostics_running = false;
+            self.pending_control = 0;
+            self.pending_reload_revision = None;
+            // A dead GUI worker cannot establish whether the separate daemon
+            // is reachable. Keep that state unknown instead of reporting it
+            // as stopped.
+            self.daemon_reachable = None;
+            self.route_state = None;
+            self.retain_unsaved_after_runtime_disconnect();
+            self.status = Status::error(self.strings.background_runtime_stopped());
         }
         let now = Instant::now();
         self.retry_busy_save(now);

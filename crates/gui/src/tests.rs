@@ -2765,6 +2765,61 @@ fn runtime_disconnect_retains_unacknowledged_and_queued_saves() {
 }
 
 #[test]
+fn runtime_disconnect_applies_queued_save_completion_before_retaining_pending_edits() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-disconnect-confirmed-save-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let config = Config {
+        expansion: vec![import_expansion(":worker", "before")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let (request_sender, _request_receiver) = std::sync::mpsc::sync_channel(2);
+    app.runtime_sender = Some(request_sender);
+    let (completion_sender, completion_receiver) = std::sync::mpsc::channel();
+    app.runtime_receiver = Some(completion_receiver);
+
+    let mut candidate = app.config.clone();
+    candidate.expansion[0].replacement = "confirmed on disk".into();
+    assert!(app.queue_save_config(
+        candidate.clone(),
+        SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        }
+    ));
+    let request_id = app.pending_save.as_ref().unwrap().request_id;
+    let result = runtime::save_config(
+        path.clone(),
+        candidate,
+        app.config_document.clone(),
+        app.config_revision.clone(),
+    );
+    completion_sender
+        .send(runtime::Completion::ConfigSaved { request_id, result })
+        .unwrap();
+    drop(completion_sender);
+
+    app.poll_runtime(&egui::Context::default());
+
+    assert!(
+        app.failed_save.is_none(),
+        "a confirmed save must not be moved into the failed-save state"
+    );
+    assert_eq!(app.config.expansion[0].replacement, "confirmed on disk");
+    assert_eq!(
+        Config::load(&path).unwrap().expansion[0].replacement,
+        "confirmed on disk"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn first_run_does_not_queue_a_duplicate_example_while_startup_save_is_pending() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-first-run-pending-example-{}.toml",

@@ -561,7 +561,7 @@ impl GuiApp {
             Err(error) => {
                 eprintln!("WayExpand background runtime could not start: {error:#}");
                 self.runtime_unavailable = true;
-                self.daemon_reachable = Some(false);
+                self.daemon_reachable = None;
                 self.status = Status::error(self.strings.background_runtime_unavailable());
             }
         }
