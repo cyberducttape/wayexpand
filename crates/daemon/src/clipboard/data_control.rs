@@ -416,6 +416,19 @@ pub(super) fn paste_session(
     if !announced || state.finished {
         return unavailable("the current clipboard selection was not announced");
     }
+    // Wait for all offer metadata already queued by the compositor before
+    // deciding whether this selection's privacy classification is restorable.
+    if !sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline) {
+        return unavailable("the clipboard offer metadata could not be read safely");
+    }
+    if state.finished {
+        return unavailable("the current clipboard selection changed while being inspected");
+    }
+    if selected_offer_has_sensitive_metadata(&state) {
+        return unavailable(
+            "the clipboard contains sensitive data whose privacy metadata cannot be preserved",
+        );
+    }
     // Save what to restore. Never replace a selection that cannot be put
     // back (an image, files, or unreadable text): typing loses nothing.
     let previous = match state.selection.as_ref() {
@@ -534,6 +547,35 @@ fn selection_complete(state: &State) -> bool {
             .any(|(offer, mime_types)| offer == selected && !mime_types.is_empty()),
         None => false,
     }
+}
+
+fn sync_offer_events(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+) -> bool {
+    state.synced = false;
+    connection.display().sync(&queue.handle(), ());
+    connection.flush().is_ok()
+        && dispatch_until(connection, queue, state, deadline, |state| state.synced)
+}
+
+fn selected_offer_has_sensitive_metadata(state: &State) -> bool {
+    let Some(Some(selected)) = state.selection.as_ref() else {
+        return false;
+    };
+    state
+        .offers
+        .iter()
+        .find(|(offer, _)| offer == selected)
+        .is_some_and(|(_, mime_types)| has_sensitive_privacy_metadata(mime_types))
+}
+
+fn has_sensitive_privacy_metadata(mime_types: &[String]) -> bool {
+    mime_types
+        .iter()
+        .any(|mime_type| mime_type == SECRET_HINT_TYPE)
 }
 
 /// Put the saved clipboard text back (or clear the selection if it was
@@ -725,5 +767,17 @@ mod tests {
         drop(writer);
         let deadline = Instant::now() + Duration::from_millis(150);
         assert_eq!(read_until_eof(reader.into(), deadline, 64), None);
+    }
+
+    #[test]
+    fn sensitive_clipboard_metadata_blocks_temporary_replacement() {
+        assert!(has_sensitive_privacy_metadata(&[
+            "text/plain;charset=utf-8".to_owned(),
+            SECRET_HINT_TYPE.to_owned(),
+        ]));
+        assert!(!has_sensitive_privacy_metadata(&[
+            "text/plain;charset=utf-8".to_owned(),
+            "image/png".to_owned(),
+        ]));
     }
 }
