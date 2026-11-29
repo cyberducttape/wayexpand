@@ -1806,7 +1806,10 @@ mod guided_setup_tests {
             .outcome_review_setup()
             .to_owned();
         assert_eq!(english, "Review setup before testing");
-        for language in [crate::lang::Language::German, crate::lang::Language::Indonesian] {
+        for language in [
+            crate::lang::Language::German,
+            crate::lang::Language::Indonesian,
+        ] {
             assert_ne!(
                 crate::lang::Strings::new(language).outcome_review_setup(),
                 english,
