@@ -10,7 +10,7 @@
 
 use std::io::Read;
 use std::os::fd::OwnedFd;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use wayland_client::{
     event_created_child,
@@ -64,6 +64,7 @@ struct State {
 enum SourceTag {
     Paste,
     Restore,
+    Copy,
 }
 
 enum SourceEvent {
@@ -339,6 +340,10 @@ const MAX_RESTORE_BYTES: usize = 4 * 1024 * 1024;
 /// How long to keep answering requests after the first one, for terminals
 /// that ask more than once (for example for several MIME types).
 const PASTE_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+/// Absolute budget from `Ready` through the final paste request and grace
+/// period. Individual MIME requests share this deadline rather than each
+/// starting a fresh transaction timeout.
+const PASTE_TRANSACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const OWNERSHIP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Progress of a paste session, sent to the output worker.
@@ -435,7 +440,10 @@ impl DataDevice {
 /// Make `text` the clipboard selection at the user's explicit request and
 /// keep serving it on this thread until another client takes the clipboard.
 /// Unlike a paste, nothing is restored afterwards: the user asked to copy.
-pub(super) fn copy_session(text: zeroize::Zeroizing<String>) -> Result<(), &'static str> {
+pub(super) fn copy_session(
+    text: zeroize::Zeroizing<String>,
+    abort: std::sync::mpsc::Receiver<()>,
+) -> Result<(), &'static str> {
     let DataDevice {
         connection,
         mut queue,
@@ -443,17 +451,65 @@ pub(super) fn copy_session(text: zeroize::Zeroizing<String>) -> Result<(), &'sta
         manager,
         device,
     } = DataDevice::open(Instant::now() + std::time::Duration::from_secs(1))?;
-    let (sender, _events) = std::sync::mpsc::channel();
-    restore(
+    if abort.try_recv().is_ok() {
+        return Ok(());
+    }
+    let source = manager.create_data_source(&queue.handle(), SourceTag::Copy);
+    for mime_type in TEXT_TYPES {
+        source.offer(mime_type.to_owned());
+    }
+    device.set_selection(Some(&source));
+    if !sync_offer_events(
         &connection,
         &mut queue,
         &mut state,
-        &manager,
-        &device,
-        Some(text),
-        &sender,
-        None,
-    );
+        Instant::now() + OWNERSHIP_CHECK_TIMEOUT,
+    ) {
+        return Err("the compositor did not accept the clipboard selection");
+    }
+    if abort.try_recv().is_ok() {
+        source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return Ok(());
+    }
+    loop {
+        if abort.try_recv().is_ok() {
+            break;
+        }
+        let alive = dispatch_until(
+            &connection,
+            &mut queue,
+            &mut state,
+            Instant::now() + Duration::from_millis(20),
+            |state| !state.source_events.is_empty(),
+        );
+        let mut cancelled = false;
+        for (tag, event) in std::mem::take(&mut state.source_events) {
+            match (tag, event) {
+                (SourceTag::Copy, SourceEvent::Send { fd, .. }) => {
+                    let _ = write_all_with_deadline(
+                        fd,
+                        text.as_bytes(),
+                        Instant::now() + PASTE_WRITE_TIMEOUT,
+                    );
+                }
+                (SourceTag::Copy, SourceEvent::Cancelled) => cancelled = true,
+                _ => {}
+            }
+        }
+        if cancelled || state.finished {
+            break;
+        }
+        if !alive && connection.flush().is_err() {
+            return Err("the clipboard connection closed");
+        }
+    }
+    source.destroy();
+    device.destroy();
+    manager.destroy();
+    let _ = connection.flush();
     Ok(())
 }
 
@@ -594,6 +650,7 @@ pub(super) fn paste_session(
         ClipboardSelectionState::Owned => {}
         _ => unreachable!("clipboard mutation did not reach an ownership state"),
     }
+    let transaction_deadline = Instant::now() + PASTE_TRANSACTION_TIMEOUT;
     if events.send(PasteEvent::Ready).is_err() {
         let _ = restore(
             &connection,
@@ -612,13 +669,16 @@ pub(super) fn paste_session(
     // clipboard, or the grace period after the first request ends.
     let mut served_at: Option<Instant> = None;
     loop {
-        if abort.try_recv().is_ok() {
+        if abort.try_recv().is_ok() || Instant::now() >= transaction_deadline {
             break;
         }
-        if served_at.is_some_and(|at| at.elapsed() >= PASTE_GRACE) {
+        if served_at
+            .is_some_and(|at| at.elapsed() >= PASTE_GRACE || Instant::now() >= transaction_deadline)
+        {
             break;
         }
-        let tick = Instant::now() + std::time::Duration::from_millis(20);
+        let tick =
+            (Instant::now() + std::time::Duration::from_millis(20)).min(transaction_deadline);
         let alive = dispatch_until(&connection, &mut queue, &mut state, tick, |state| {
             !state.source_events.is_empty()
         });
@@ -627,13 +687,20 @@ pub(super) fn paste_session(
         for (tag, event) in std::mem::take(&mut state.source_events) {
             match (tag, event) {
                 (SourceTag::Paste, SourceEvent::Send { mime_type, fd }) => {
+                    if Instant::now() >= transaction_deadline {
+                        let _ =
+                            events.send(PasteEvent::TransferFailed(ClipboardTransfer::TimedOut));
+                        transfer_failed = true;
+                        break;
+                    }
                     let payload: &[u8] = if mime_type == SECRET_HINT_TYPE {
                         b"secret"
                     } else {
                         text.as_bytes()
                     };
-                    let transfer =
-                        write_all_with_deadline(fd, payload, Instant::now() + PASTE_WRITE_TIMEOUT);
+                    let request_deadline =
+                        (Instant::now() + PASTE_WRITE_TIMEOUT).min(transaction_deadline);
+                    let transfer = write_all_with_deadline(fd, payload, request_deadline);
                     if mime_type != SECRET_HINT_TYPE && served_at.is_none() {
                         match transfer {
                             ClipboardTransfer::Complete { .. } => {
@@ -981,7 +1048,12 @@ fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> 
                     ClipboardTransfer::Failed
                 };
             }
-            Ok(count) => bytes = &bytes[count..],
+            Ok(count) => {
+                bytes = &bytes[count..];
+                if Instant::now() >= deadline {
+                    return ClipboardTransfer::TimedOut;
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1052,11 +1124,17 @@ fn read_until_eof(fd: OwnedFd, deadline: Instant, max_bytes: usize) -> Option<St
     let mut bytes = Vec::new();
     let mut buffer = [0_u8; 8192];
     loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
         match file.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
                 bytes.extend_from_slice(&buffer[..count]);
                 if bytes.len() > max_bytes {
+                    return None;
+                }
+                if Instant::now() >= deadline {
                     return None;
                 }
             }

@@ -8,7 +8,7 @@ use std::{
     env,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -785,9 +785,14 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     std::thread::Builder::new()
         .name("wayexpand-ibus-config".into())
         .spawn(move || {
-            let (watch_sender, watch_receiver) = mpsc::channel();
-            let mut watcher = notify::recommended_watcher(move |event| {
-                let _ = watch_sender.send(event);
+            // Filesystem notifications are hints to rescan, not work items.
+            // Keep one wake token and coalesce all changes behind the flag.
+            let watch_dirty = Arc::new(AtomicBool::new(false));
+            let callback_dirty = Arc::clone(&watch_dirty);
+            let (watch_sender, watch_receiver) = mpsc::sync_channel(1);
+            let mut watcher = notify::recommended_watcher(move |_event| {
+                callback_dirty.store(true, Ordering::Release);
+                let _ = watch_sender.try_send(());
             })
             .ok();
             if let Some(active_watcher) = watcher.as_mut() {
@@ -816,7 +821,31 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                     watch_new_layer_dirs(active_watcher, &mut watched_layer_dirs);
                 }
                 if watcher.is_some() {
-                    let _ = watch_receiver.recv_timeout(Duration::from_secs(30));
+                    if watch_receiver
+                        .recv_timeout(Duration::from_secs(30))
+                        .is_ok()
+                    {
+                        // Debounce bursts, with a ceiling so a continuously
+                        // active directory cannot postpone a reload forever.
+                        let maximum = Instant::now() + Duration::from_millis(500);
+                        watch_dirty.swap(false, Ordering::AcqRel);
+                        loop {
+                            let now = Instant::now();
+                            if now >= maximum {
+                                break;
+                            }
+                            let quiet_until = (now + Duration::from_millis(100)).min(maximum);
+                            match watch_receiver
+                                .recv_timeout(quiet_until.saturating_duration_since(now))
+                            {
+                                Ok(()) => {
+                                    watch_dirty.swap(false, Ordering::AcqRel);
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    }
                 } else {
                     std::thread::sleep(Duration::from_millis(250));
                 }

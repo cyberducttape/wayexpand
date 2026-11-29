@@ -32,7 +32,7 @@
 use crate::{Config, ConfigError, OrganizationPolicy};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet, HashMap},
+    collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     hash::{Hash, Hasher},
     os::unix::fs::MetadataExt,
@@ -41,9 +41,16 @@ use std::{
 use thiserror::Error;
 
 mod discovery;
+use crate::limits::{
+    MAX_FLEET_EXPANSION_CANDIDATES, MAX_FLEET_FILES, MAX_FLEET_HOTKEY_CANDIDATES, MAX_FLEET_PACKS,
+    MAX_FLEET_SOURCE_BYTES,
+};
 #[cfg(test)]
 use discovery::{discover_layer_dirs, discover_pack_dirs};
-use discovery::{discover_layer_files, pack_name, settings_source_allowed, standard_layer_dirs};
+use discovery::{
+    discover_layer_files, discover_pack_source_files, pack_name, settings_source_allowed,
+    standard_layer_dirs,
+};
 
 /// Errors that can occur during fleet configuration merging.
 #[derive(Debug, Error)]
@@ -68,6 +75,11 @@ pub enum FleetError {
     OrganizationPathNotRootOwned { path: String, uid: u32 },
     #[error("organization fleet directory {path} must be a real, non-writable directory")]
     InvalidOrganizationDirectory { path: String },
+    #[error("fleet {resource} limit exceeded (maximum {maximum})")]
+    LimitExceeded {
+        resource: &'static str,
+        maximum: usize,
+    },
 }
 
 impl FleetError {
@@ -88,9 +100,73 @@ impl FleetError {
             } => format!("duplicate hotkey {chord} (first defined in {existing_file})"),
             Self::OrganizationPolicyInLayer { .. }
             | Self::OrganizationPathNotRootOwned { .. }
-            | Self::InvalidOrganizationDirectory { .. } => self.to_string(),
+            | Self::InvalidOrganizationDirectory { .. }
+            | Self::LimitExceeded { .. } => self.to_string(),
         }
     }
+}
+
+/// Bound discovery before any fleet source is parsed. This includes signed
+/// pack metadata and review fixtures because they participate in trust
+/// decisions and are read during pack verification.
+fn preflight_sources(
+    sources: &[(PathBuf, String)],
+    policy: &OrganizationPolicy,
+    base_source_bytes: Option<u64>,
+) -> Result<(), FleetError> {
+    let mut files = usize::from(base_source_bytes.is_some());
+    let mut bytes = base_source_bytes.unwrap_or_default();
+    let mut packs = BTreeSet::new();
+    let mut seen_paths = HashSet::new();
+
+    for (directory, layer) in sources {
+        let is_pack = layer.starts_with("pack:");
+        if is_pack {
+            let name = layer.strip_prefix("pack:").unwrap_or_default();
+            if policy.safe_mode && !policy.pack_allowed(name) {
+                continue;
+            }
+            packs.insert(name.to_owned());
+            if packs.len() > MAX_FLEET_PACKS {
+                return Err(FleetError::LimitExceeded {
+                    resource: "pack count",
+                    maximum: MAX_FLEET_PACKS,
+                });
+            }
+        }
+
+        let paths = if is_pack {
+            discover_pack_source_files(directory)?
+        } else {
+            discover_layer_files(directory, layer == "organization")?
+        };
+        for path in paths {
+            if !seen_paths.insert(path.clone()) {
+                continue;
+            }
+            files = files.saturating_add(1);
+            if files > MAX_FLEET_FILES {
+                return Err(FleetError::LimitExceeded {
+                    resource: "source file count",
+                    maximum: MAX_FLEET_FILES,
+                });
+            }
+            let metadata = fs::metadata(&path).map_err(|source| {
+                FleetError::Config(ConfigError::Read {
+                    path: path.display().to_string(),
+                    source,
+                })
+            })?;
+            bytes = bytes.saturating_add(metadata.len());
+            if bytes > MAX_FLEET_SOURCE_BYTES {
+                return Err(FleetError::LimitExceeded {
+                    resource: "aggregate source bytes",
+                    maximum: usize::try_from(MAX_FLEET_SOURCE_BYTES).unwrap_or(usize::MAX),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reject_embedded_policy(config: &Config, path: &Path) -> Result<(), FleetError> {
@@ -392,13 +468,15 @@ impl FleetConfig {
     }
 
     fn load_standard_with_policy(policy: &OrganizationPolicy) -> Result<Self, FleetError> {
-        Self::load_sources_with_policy(standard_layer_dirs()?, policy)
+        Self::load_sources_with_policy(standard_layer_dirs()?, policy, None)
     }
 
     fn load_sources_with_policy(
         sources: Vec<(PathBuf, String)>,
         policy: &OrganizationPolicy,
+        base_source_bytes: Option<u64>,
     ) -> Result<Self, FleetError> {
+        preflight_sources(&sources, policy, base_source_bytes)?;
         let mut merger = ConfigMerger::new();
         let mut pack_directories = BTreeMap::new();
         let mut policy_violations = Vec::new();
@@ -562,7 +640,7 @@ impl FleetConfig {
         policy: &OrganizationPolicy,
     ) -> Result<Self, FleetError> {
         let fields = setting_fields_from_non_defaults(&base.settings);
-        Self::load_standard_with_base_fields_and_policy(base, fields, policy)
+        Self::load_standard_with_base_fields_and_policy(base, fields, policy, Some(0))
     }
 
     /// Load fleet layers using the exact primary-config setting keys. This
@@ -574,15 +652,22 @@ impl FleetConfig {
         policy: &OrganizationPolicy,
     ) -> Result<Self, FleetError> {
         let fields = setting_fields_from_source(base_source);
-        Self::load_standard_with_base_fields_and_policy(base, fields, policy)
+        Self::load_standard_with_base_fields_and_policy(
+            base,
+            fields,
+            policy,
+            Some(base_source.len() as u64),
+        )
     }
 
     fn load_standard_with_base_fields_and_policy(
         base: Config,
         base_fields: BTreeSet<String>,
         policy: &OrganizationPolicy,
+        base_source_bytes: Option<u64>,
     ) -> Result<Self, FleetError> {
-        let fleet = Self::load_standard_with_policy(policy)?;
+        let fleet =
+            Self::load_sources_with_policy(standard_layer_dirs()?, policy, base_source_bytes)?;
         let mut merged = Self::apply_base_and_policy_with_fields(fleet, base, base_fields, policy)?;
         merged
             .config
@@ -596,6 +681,8 @@ impl FleetConfig {
     /// organization layers and installed packs, while using the same merge
     /// rules as the daemon's fleet loader.
     pub fn validate_library(base: Config, directory: impl AsRef<Path>) -> Result<(), FleetError> {
+        let sources = vec![(directory.as_ref().join("snippets.d"), "user".to_owned())];
+        preflight_sources(&sources, &OrganizationPolicy::default(), Some(0))?;
         let mut merger = ConfigMerger::new();
         merger.read_only = true;
         merger.add_config(
@@ -774,6 +861,21 @@ impl FleetConfig {
 
     /// Load and merge from custom layer directories.
     pub fn load_layers(layers: Vec<(Layer, PathBuf)>) -> Result<Self, FleetError> {
+        let sources = layers
+            .iter()
+            .map(|(layer, path)| {
+                (
+                    path.clone(),
+                    match layer {
+                        Layer::Organization => "organization",
+                        Layer::User => "user",
+                        Layer::Pack => "pack:root",
+                    }
+                    .to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        preflight_sources(&sources, &OrganizationPolicy::default(), None)?;
         let mut merger = ConfigMerger::new();
         for (layer, path) in layers {
             merger.load_layer(path, layer)?;
@@ -812,6 +914,8 @@ struct ConfigMerger {
     expansion_ids: HashMap<String, String>,
     hotkeys: BTreeMap<String, (crate::HotkeyConfig, Provenance)>,
     settings: Vec<SettingCandidate>,
+    expansion_candidates: usize,
+    hotkey_candidates: usize,
     stats: MergeStats,
     /// Validation only: load layers without persisting legacy-ID migration.
     read_only: bool,
@@ -824,6 +928,8 @@ impl ConfigMerger {
             expansion_ids: HashMap::new(),
             hotkeys: BTreeMap::new(),
             settings: Vec::new(),
+            expansion_candidates: 0,
+            hotkey_candidates: 0,
             stats: MergeStats::default(),
             read_only: false,
         }
@@ -834,6 +940,13 @@ impl ConfigMerger {
         expansion: crate::ExpansionConfig,
         provenance: Provenance,
     ) -> Result<(), FleetError> {
+        self.expansion_candidates = self.expansion_candidates.saturating_add(1);
+        if self.expansion_candidates > MAX_FLEET_EXPANSION_CANDIDATES {
+            return Err(FleetError::LimitExceeded {
+                resource: "expansion candidate count",
+                maximum: MAX_FLEET_EXPANSION_CANDIDATES,
+            });
+        }
         let previous_trigger = self.expansion_ids.get(&expansion.id).cloned();
         if let Some((_, existing_provenance)) = self.expansions.get(&expansion.trigger) {
             let same_identity = previous_trigger.as_deref() == Some(&expansion.trigger);
@@ -877,6 +990,13 @@ impl ConfigMerger {
             self.add_expansion(expansion, provenance.clone())?;
         }
         for hotkey in config.hotkey {
+            self.hotkey_candidates = self.hotkey_candidates.saturating_add(1);
+            if self.hotkey_candidates > MAX_FLEET_HOTKEY_CANDIDATES {
+                return Err(FleetError::LimitExceeded {
+                    resource: "hotkey candidate count",
+                    maximum: MAX_FLEET_HOTKEY_CANDIDATES,
+                });
+            }
             if self.hotkeys.contains_key(&hotkey.chord) {
                 let existing = &self.hotkeys[&hotkey.chord].1;
                 return Err(FleetError::DuplicateHotkey {
@@ -1832,9 +1952,12 @@ disable_commands = true
             "[settings]\nallow_clipboard = true\n[[expansion]]\ntrigger = \";;team\"\nreplacement = \"from the team pack\"\n",
         )
         .unwrap();
-        let fleet =
-            FleetConfig::load_sources_with_policy(vec![(pack, "pack:team".to_owned())], &policy)
-                .unwrap();
+        let fleet = FleetConfig::load_sources_with_policy(
+            vec![(pack, "pack:team".to_owned())],
+            &policy,
+            None,
+        )
+        .unwrap();
         let fleet =
             FleetConfig::apply_base_and_policy(fleet, Config::parse("").unwrap(), &policy).unwrap();
         assert!(!fleet
@@ -1859,9 +1982,12 @@ disable_commands = true
             "[settings]\nallow_clipboard = true\n[[expansion]]\ntrigger = \";;team\"\nreplacement = \"from the team pack\"\n",
         )
         .unwrap();
-        let fleet =
-            FleetConfig::load_sources_with_policy(vec![(pack, "pack:team".to_owned())], &audit)
-                .unwrap();
+        let fleet = FleetConfig::load_sources_with_policy(
+            vec![(pack, "pack:team".to_owned())],
+            &audit,
+            None,
+        )
+        .unwrap();
         let fleet =
             FleetConfig::apply_base_and_policy(fleet, Config::parse("").unwrap(), &audit).unwrap();
         assert!(fleet

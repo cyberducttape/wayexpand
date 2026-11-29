@@ -16,7 +16,8 @@
 //! the very next render, and then dropped; nothing monitors the clipboard.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::mpsc::SyncSender;
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
@@ -151,18 +152,63 @@ pub(crate) fn paste_text<E>(
 /// offering it on a background thread until another client takes the
 /// clipboard. Never logs the text.
 pub(crate) fn copy_text(text: zeroize::Zeroizing<String>) {
-    let spawned = std::thread::Builder::new()
-        .name("wayexpand-copy".into())
-        .spawn(move || {
-            if let Err(reason) = data_control::copy_session(text) {
-                tracing::warn!(
-                    reason,
-                    "could not copy the refused snippet to the clipboard"
-                );
-            }
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "could not start the clipboard copy thread");
+    if let Some(sender) = copy_service_sender() {
+        if let Err(error) = sender.try_send(text) {
+            tracing::warn!(
+                ?error,
+                "clipboard copy service is busy; copy request was dropped"
+            );
+        }
+    }
+}
+
+type CopyRequest = zeroize::Zeroizing<String>;
+static COPY_SERVICE: OnceLock<Option<SyncSender<CopyRequest>>> = OnceLock::new();
+
+fn copy_service_sender() -> Option<&'static SyncSender<CopyRequest>> {
+    COPY_SERVICE
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .name("wayexpand-copy-supervisor".into())
+                .spawn(move || copy_supervisor(receiver))
+                .map(|_| sender)
+                .map_err(|error| {
+                    tracing::warn!(%error, "could not start the clipboard copy supervisor");
+                })
+                .ok()
+        })
+        .as_ref()
+}
+
+fn copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) {
+    COPY_SUPERVISOR_RUNNING.store(1, Ordering::Relaxed);
+    let mut active: Option<(SyncSender<()>, std::thread::JoinHandle<()>)> = None;
+    while let Ok(text) = receiver.recv() {
+        if let Some((cancel, worker)) = active.take() {
+            let _ = cancel.try_send(());
+            let _ = worker.join();
+        }
+        let (cancel_sender, cancel_receiver) = mpsc::sync_channel(1);
+        match std::thread::Builder::new()
+            .name("wayexpand-copy-session".into())
+            .spawn(move || {
+                COPY_SESSION_ACTIVE.store(1, Ordering::Relaxed);
+                if let Err(reason) = data_control::copy_session(text, cancel_receiver) {
+                    tracing::warn!(
+                        reason,
+                        "could not copy the refused snippet to the clipboard"
+                    );
+                }
+                COPY_SESSION_ACTIVE.store(0, Ordering::Relaxed);
+            }) {
+            Ok(worker) => active = Some((cancel_sender, worker)),
+            Err(error) => tracing::warn!(%error, "could not start the clipboard copy session"),
+        }
+    }
+    if let Some((cancel, worker)) = active {
+        let _ = cancel.try_send(());
+        let _ = worker.join();
     }
 }
 
@@ -204,6 +250,8 @@ const PREFETCH_MAX_AGE: Duration = Duration::from_secs(2);
 const CLIPBOARD_TIMEOUT_MS: u64 = 150;
 
 static WORKER_THREADS: AtomicUsize = AtomicUsize::new(0);
+static COPY_SUPERVISOR_RUNNING: AtomicUsize = AtomicUsize::new(0);
+static COPY_SESSION_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static READS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static READS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static READ_FAILURES_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -222,7 +270,9 @@ pub(crate) struct MetricsSnapshot {
 
 pub(crate) fn metrics_snapshot() -> MetricsSnapshot {
     MetricsSnapshot {
-        worker_threads: WORKER_THREADS.load(Ordering::Relaxed),
+        worker_threads: WORKER_THREADS.load(Ordering::Relaxed)
+            + COPY_SUPERVISOR_RUNNING.load(Ordering::Relaxed)
+            + COPY_SESSION_ACTIVE.load(Ordering::Relaxed),
         reads_in_flight: READS_IN_FLIGHT.load(Ordering::Relaxed),
         reads_total: READS_TOTAL.load(Ordering::Relaxed),
         read_failures_total: READ_FAILURES_TOTAL.load(Ordering::Relaxed),

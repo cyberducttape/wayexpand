@@ -166,6 +166,7 @@ struct Copyable {
 }
 
 static COPYABLE: Mutex<Option<Copyable>> = Mutex::new(None);
+static ACTION_LISTENER: OnceLock<bool> = OnceLock::new();
 
 fn copyable() -> std::sync::MutexGuard<'static, Option<Copyable>> {
     COPYABLE
@@ -226,6 +227,7 @@ fn notifier(receiver: Receiver<Notice>) {
     let language = Language::from_env();
     let mut connection: Option<Connection> = None;
     let mut last_id = 0u32;
+    start_listener();
     loop {
         let notice = match receiver.recv_timeout(COPY_WINDOW) {
             Ok(notice) => notice,
@@ -239,7 +241,6 @@ fn notifier(receiver: Receiver<Notice>) {
         if connection.is_none() {
             match session() {
                 Ok(opened) => {
-                    start_listener(opened.clone());
                     connection = Some(opened);
                 }
                 Err(error) => {
@@ -328,45 +329,71 @@ fn take_for_action(id: u32, now: Instant) -> Option<ExportableText> {
     }
 }
 
-fn start_listener(connection: Connection) {
-    let spawned = std::thread::Builder::new()
-        .name("wayexpand-notify-actions".into())
-        .spawn(move || {
-            let signals = Proxy::new(&connection, DESTINATION, PATH, INTERFACE)
-                .and_then(|proxy| proxy.receive_signal("ActionInvoked"));
-            let signals = match signals {
-                Ok(signals) => signals,
-                Err(error) => {
-                    debug!(%error, "cannot watch notification actions");
-                    return;
-                }
+fn start_listener() {
+    let started = ACTION_LISTENER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("wayexpand-notify-actions".into())
+            .spawn(notification_action_listener)
+            .map(|_| true)
+            .unwrap_or_else(|error| {
+                warn!(%error, "could not start the notification action listener");
+                false
+            })
+    });
+    if !started {
+        debug!("notification actions remain unavailable because their listener did not start");
+    }
+}
+
+/// One supervised listener reconnects its D-Bus connection instead of
+/// leaving a new listener thread behind after each notification-service
+/// restart.
+fn notification_action_listener() {
+    loop {
+        let connection = match session() {
+            Ok(connection) => connection,
+            Err(error) => {
+                debug!(%error, "no session bus for notification actions; retrying");
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+        };
+        let signals = Proxy::new(&connection, DESTINATION, PATH, INTERFACE)
+            .and_then(|proxy| proxy.receive_signal("ActionInvoked"));
+        let signals = match signals {
+            Ok(signals) => signals,
+            Err(error) => {
+                debug!(%error, "cannot watch notification actions; reconnecting");
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
+        for message in signals {
+            let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
+                continue;
             };
-            for message in signals {
-                let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
+            if action != COPY_ACTION {
+                continue;
+            }
+            if let Some(content) = take_for_action(id, Instant::now()) {
+                let Ok(policy) = wayexpand_core::load_organization_policy() else {
+                    debug!(
+                        "clipboard copy action refused because organization policy is unavailable"
+                    );
                     continue;
                 };
-                if action != COPY_ACTION {
-                    continue;
-                }
-                if let Some(content) = take_for_action(id, Instant::now()) {
-                    let Ok(policy) = wayexpand_core::load_organization_policy() else {
-                        debug!("clipboard copy action refused because organization policy is unavailable");
-                        continue;
-                    };
-                    if clipboard_action_allowed(
-                        &policy,
-                        content.class,
-                        ClipboardAction::ManualSnippetExport {
-                            verified_target: false,
-                        },
-                    ) {
-                        crate::clipboard::copy_text(content.text);
-                    }
+                if clipboard_action_allowed(
+                    &policy,
+                    content.class,
+                    ClipboardAction::ManualSnippetExport {
+                        verified_target: false,
+                    },
+                ) {
+                    crate::clipboard::copy_text(content.text);
                 }
             }
-        });
-    if let Err(error) = spawned {
-        warn!(%error, "could not start the notification action listener");
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 

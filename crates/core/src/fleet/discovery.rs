@@ -1,6 +1,7 @@
 //! Fleet layer and pack discovery.
 
 use super::{require_root_owned, ConfigError, FleetError, Layer, OrganizationPolicy, Provenance};
+use crate::limits::{MAX_FLEET_DIRECTORY_DEPTH, MAX_FLEET_FILES, MAX_FLEET_PACKS};
 use std::{
     fs,
     os::unix::fs::MetadataExt,
@@ -64,6 +65,7 @@ pub(super) fn discover_layer_files(
         require_root_owned(dir, &metadata)?;
     }
     let mut files = Vec::new();
+    let mut entries_seen = 0usize;
     for entry in fs::read_dir(dir).map_err(|source| {
         FleetError::Config(ConfigError::Read {
             path: dir.display().to_string(),
@@ -76,12 +78,25 @@ pub(super) fn discover_layer_files(
                 source,
             })
         })?;
+        entries_seen = entries_seen.saturating_add(1);
+        if entries_seen > MAX_FLEET_FILES {
+            return Err(FleetError::LimitExceeded {
+                resource: "directory entry count",
+                maximum: MAX_FLEET_FILES,
+            });
+        }
         // Only regular files (directly or through a symlink, as the loader
         // follows them) are snippet layers; a FIFO or device named `*.toml`
         // must never reach a reader.
         if entry.file_name().to_string_lossy().ends_with(".toml")
             && fs::metadata(entry.path()).is_ok_and(|metadata| metadata.file_type().is_file())
         {
+            if files.len() >= MAX_FLEET_FILES {
+                return Err(FleetError::LimitExceeded {
+                    resource: "source file count",
+                    maximum: MAX_FLEET_FILES,
+                });
+            }
             files.push(entry.path());
         }
     }
@@ -103,10 +118,11 @@ pub(super) fn discover_pack_source_files(dir: &Path) -> Result<Vec<PathBuf>, Fle
             files.push(path);
         }
     }
+    let mut entries_seen = 0;
     for directory in ["examples", "tests"] {
         let path = dir.join(directory);
         if path.is_dir() {
-            collect_regular_files(&path, &mut files)?;
+            collect_regular_files(&path, &mut files, 0, &mut entries_seen)?;
         }
     }
     files.sort();
@@ -114,7 +130,18 @@ pub(super) fn discover_pack_source_files(dir: &Path) -> Result<Vec<PathBuf>, Fle
     Ok(files)
 }
 
-fn collect_regular_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), FleetError> {
+fn collect_regular_files(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    depth: usize,
+    entries_seen: &mut usize,
+) -> Result<(), FleetError> {
+    if depth > MAX_FLEET_DIRECTORY_DEPTH {
+        return Err(FleetError::LimitExceeded {
+            resource: "directory traversal depth",
+            maximum: MAX_FLEET_DIRECTORY_DEPTH,
+        });
+    }
     for entry in fs::read_dir(dir).map_err(|source| {
         FleetError::Config(ConfigError::Read {
             path: dir.display().to_string(),
@@ -127,6 +154,13 @@ fn collect_regular_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), Fle
                 source,
             })
         })?;
+        *entries_seen = entries_seen.saturating_add(1);
+        if *entries_seen > MAX_FLEET_FILES {
+            return Err(FleetError::LimitExceeded {
+                resource: "pack source directory entry count",
+                maximum: MAX_FLEET_FILES,
+            });
+        }
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path).map_err(|source| {
             FleetError::Config(ConfigError::Read {
@@ -135,8 +169,14 @@ fn collect_regular_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), Fle
             })
         })?;
         if metadata.file_type().is_dir() {
-            collect_regular_files(&path, files)?;
+            collect_regular_files(&path, files, depth.saturating_add(1), entries_seen)?;
         } else if metadata.file_type().is_file() {
+            if files.len() >= MAX_FLEET_FILES {
+                return Err(FleetError::LimitExceeded {
+                    resource: "source file count",
+                    maximum: MAX_FLEET_FILES,
+                });
+            }
             files.push(path);
         }
     }
@@ -145,6 +185,7 @@ fn collect_regular_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), Fle
 
 pub(super) fn discover_pack_dirs(dir: &Path) -> Result<Vec<(PathBuf, String)>, FleetError> {
     let mut pack_dirs = Vec::new();
+    let mut entries_seen = 0usize;
     for entry in fs::read_dir(dir).map_err(|source| {
         FleetError::Config(ConfigError::Read {
             path: dir.display().to_string(),
@@ -157,6 +198,13 @@ pub(super) fn discover_pack_dirs(dir: &Path) -> Result<Vec<(PathBuf, String)>, F
                 source,
             })
         })?;
+        entries_seen = entries_seen.saturating_add(1);
+        if entries_seen > MAX_FLEET_PACKS.saturating_mul(4) {
+            return Err(FleetError::LimitExceeded {
+                resource: "pack directory entry count",
+                maximum: MAX_FLEET_PACKS.saturating_mul(4),
+            });
+        }
         if entry
             .file_type()
             .map_err(|source| {
@@ -167,6 +215,12 @@ pub(super) fn discover_pack_dirs(dir: &Path) -> Result<Vec<(PathBuf, String)>, F
             })?
             .is_dir()
         {
+            if pack_dirs.len() >= MAX_FLEET_PACKS {
+                return Err(FleetError::LimitExceeded {
+                    resource: "pack count",
+                    maximum: MAX_FLEET_PACKS,
+                });
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             pack_dirs.push((entry.path(), name));
         }
