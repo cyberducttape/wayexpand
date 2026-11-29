@@ -15,7 +15,7 @@
 //! trigger. That value is held for at most [`PREFETCH_MAX_AGE`], handed to
 //! the very next render, and then dropped; nothing monitors the clipboard.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -36,9 +36,9 @@ const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Outcome of delivering text through the clipboard.
 #[derive(Debug)]
 pub(crate) enum PasteOutcome {
-    /// The full text payload was written to a clipboard reader. This does
-    /// not prove that the intended application inserted it.
-    Pasted,
+    /// A clipboard reader received the full payload after paste dispatch.
+    /// Wayland does not identify that reader as the intended application.
+    TransferObserved,
     /// Paste mode could not start before the paste key. No clipboard
     /// mutation remains active, so the text may be typed instead.
     Unavailable(&'static str),
@@ -76,9 +76,7 @@ pub(crate) fn paste_text<E>(
         match settle_previous_session(pending, &mut previous, Instant::now() + PASTE_RESTORE_WAIT) {
             RestoreOutcome::Restored | RestoreOutcome::OwnershipChanged => {}
             RestoreOutcome::StillPending => {
-                return Ok(PasteOutcome::Unavailable(
-                    "the previous paste has not restored the clipboard yet",
-                ));
+                return Ok(pending_restore_paste_outcome());
             }
             RestoreOutcome::PermanentlyFailed | RestoreOutcome::Disconnected => {
                 // Do not retain an unrecoverable receiver and do not start a
@@ -91,7 +89,9 @@ pub(crate) fn paste_text<E>(
         }
     }
     let (events_sender, events) = mpsc::channel();
-    let (abort, abort_receiver) = mpsc::channel();
+    let (commands, command_receiver) = mpsc::channel();
+    let paste_dispatched = Arc::new(AtomicBool::new(false));
+    let worker_paste_dispatched = Arc::clone(&paste_dispatched);
     let owned = zeroize::Zeroizing::new(text.to_owned());
     let prepare_deadline = Instant::now() + PASTE_PREPARE_TIMEOUT;
     let prepare_event_deadline =
@@ -99,7 +99,13 @@ pub(crate) fn paste_text<E>(
     let spawned = std::thread::Builder::new()
         .name("wayexpand-paste".into())
         .spawn(move || {
-            data_control::paste_session(owned, events_sender, abort_receiver, prepare_deadline)
+            data_control::paste_session(
+                owned,
+                events_sender,
+                command_receiver,
+                worker_paste_dispatched,
+                prepare_deadline,
+            )
         });
     if spawned.is_err() {
         return Ok(PasteOutcome::Unavailable(
@@ -125,31 +131,44 @@ pub(crate) fn paste_text<E>(
                 return Ok(PasteOutcome::ClipboardUncertain(reason));
             }
             Ok(data_control::PasteEvent::RestoreFailed) => {
-                *previous = Some(events);
                 return Ok(PasteOutcome::ClipboardUncertain(
                     "the previous clipboard selection could not be restored",
                 ));
             }
+            Ok(data_control::PasteEvent::Restored) => {
+                // Restoration can complete before the temporary offer ever
+                // reaches Ready (for example after uncertain ownership).
+                // This is terminal for this receiver; retaining it would make
+                // the next paste wait for an acknowledgment already consumed.
+                return Ok(PasteOutcome::Unavailable(
+                    "the original clipboard was restored before the snippet was offered",
+                ));
+            }
             Ok(data_control::PasteEvent::Unavailable(_))
-            | Ok(
-                data_control::PasteEvent::Served
-                | data_control::PasteEvent::TransferFailed(_)
-                | data_control::PasteEvent::Restored,
-            )
+            | Ok(data_control::PasteEvent::Served | data_control::PasteEvent::TransferFailed(_))
             | Err(_) => {
-                let _ = abort.send(());
+                let _ = commands.send(data_control::PasteCommand::Abort);
                 *previous = Some(events);
                 return Ok(preparation_timeout_outcome(mutation_started));
             }
         }
     }
     if let Err(error) = press_paste() {
-        let _ = abort.send(());
+        let _ = commands.send(data_control::PasteCommand::Abort);
         *previous = Some(events);
         return Err(error);
     }
+    paste_dispatched.store(true, Ordering::Release);
+    if commands
+        .send(data_control::PasteCommand::PasteDispatched)
+        .is_err()
+    {
+        *previous = Some(events);
+        return Ok(PasteOutcome::NotRequested);
+    }
+    let mut restoration_terminal = false;
     let outcome = match events.recv_timeout(PASTE_REQUEST_TIMEOUT) {
-        Ok(data_control::PasteEvent::Served) => PasteOutcome::Pasted,
+        Ok(data_control::PasteEvent::Served) => PasteOutcome::TransferObserved,
         Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
             PasteOutcome::TransferUncertain(transfer)
         }
@@ -159,13 +178,25 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::RestoreFailed) => PasteOutcome::ClipboardUncertain(
             "the previous clipboard selection could not be restored",
         ),
+        Ok(data_control::PasteEvent::Restored) => {
+            restoration_terminal = true;
+            PasteOutcome::NotRequested
+        }
         _ => {
-            let _ = abort.send(());
+            let _ = commands.send(data_control::PasteCommand::Abort);
             PasteOutcome::NotRequested
         }
     };
-    *previous = Some(events);
+    if !restoration_terminal {
+        *previous = Some(events);
+    }
     Ok(outcome)
+}
+
+fn pending_restore_paste_outcome() -> PasteOutcome {
+    PasteOutcome::ClipboardUncertain(
+        "a previous clipboard transaction is still active; inspect the clipboard before retrying",
+    )
 }
 
 fn preparation_timeout_outcome(mutation_started: bool) -> PasteOutcome {
@@ -197,18 +228,8 @@ static COPY_SERVICE: Mutex<SupervisorState> = Mutex::new(SupervisorState::NotSta
 enum SupervisorState {
     NotStarted,
     Running(SyncSender<CopyRequest>),
-    RetryPending { retry_at: Instant, failures: u8 },
-    Failed { failures: u8 },
-}
-
-const COPY_RETRY_BASE: Duration = Duration::from_millis(250);
-const COPY_RETRY_MAX: Duration = Duration::from_secs(30);
-
-fn copy_retry_delay(failures: u8) -> Duration {
-    let shift = failures.saturating_sub(1).min(7);
-    COPY_RETRY_BASE
-        .saturating_mul(1_u32 << shift)
-        .min(COPY_RETRY_MAX)
+    RetryPending { failures: u8 },
+    Failed,
 }
 
 fn spawn_copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) -> std::io::Result<()> {
@@ -221,7 +242,7 @@ fn spawn_copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) -> std::io::Resu
 fn enqueue_copy_at(
     state: &mut SupervisorState,
     request: CopyRequest,
-    now: Instant,
+    _now: Instant,
     spawn: impl FnOnce(mpsc::Receiver<CopyRequest>) -> std::io::Result<()>,
 ) -> Result<(), (CopyRequest, &'static str)> {
     let failures = match state {
@@ -232,30 +253,19 @@ fn enqueue_copy_at(
                 return Err((request, "clipboard copy service is busy"));
             }
             Err(mpsc::TrySendError::Disconnected(request)) => {
-                *state = SupervisorState::Failed { failures: 0 };
-                return Err((
-                    request,
-                    "clipboard copy service stopped; recovery scheduled",
-                ));
+                // This is a new, explicit user request. Use it to start a
+                // replacement supervisor immediately; never retain or replay
+                // the request that belonged to the dead service.
+                *state = SupervisorState::NotStarted;
+                return enqueue_copy_at(state, request, _now, spawn);
             }
         },
-        SupervisorState::RetryPending { retry_at, .. } if now < *retry_at => {
-            return Err((
-                request,
-                "clipboard copy service is waiting to retry startup",
-            ));
-        }
         SupervisorState::RetryPending { failures, .. } => *failures,
-        SupervisorState::Failed { failures } => {
-            let failures = failures.saturating_add(1);
-            *state = SupervisorState::RetryPending {
-                retry_at: now + copy_retry_delay(failures),
-                failures,
-            };
-            return Err((
-                request,
-                "clipboard copy service stopped; recovery scheduled",
-            ));
+        SupervisorState::Failed => {
+            // A later deliberate Copy action is itself the recovery trigger.
+            // Start now and enqueue only that fresh request.
+            *state = SupervisorState::NotStarted;
+            return enqueue_copy_at(state, request, _now, spawn);
         }
     };
 
@@ -269,22 +279,17 @@ fn enqueue_copy_at(
                     Err((request, "clipboard copy service is busy"))
                 }
                 Err(mpsc::TrySendError::Disconnected(request)) => {
-                    *state = SupervisorState::Failed {
-                        failures: failures.saturating_add(1),
-                    };
+                    *state = SupervisorState::Failed;
                     Err((request, "clipboard copy service stopped during startup"))
                 }
             }
         }
         Err(_) => {
             let failures = failures.saturating_add(1);
-            *state = SupervisorState::RetryPending {
-                retry_at: now + copy_retry_delay(failures),
-                failures,
-            };
+            *state = SupervisorState::RetryPending { failures };
             Err((
                 request,
-                "could not start clipboard copy service; recovery scheduled",
+                "could not start clipboard copy service; select Copy again to retry",
             ))
         }
     }
@@ -318,27 +323,35 @@ fn copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) {
             }
         }
 
-        match receiver.recv_timeout(Duration::from_millis(20)) {
-            Ok(text) => {
-                if let Some((cancel, _)) = active.as_ref() {
-                    let _ = cancel.try_send(());
-                }
-                // Requests represent the clipboard's current desired value;
-                // retain only the newest request while a prior worker exits.
-                retain_latest_copy_request(&mut pending, text);
+        let request = if active.is_some() {
+            // While a session is active, periodically check whether it has
+            // exited so the latest pending request can start promptly.
+            match receiver.recv_timeout(Duration::from_millis(20)) {
+                Ok(text) => Some(text),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some((cancel, worker)) = active.take() {
-                    let _ = cancel.try_send(());
-                    while !worker.is_finished() {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    let _ = worker.join();
+        } else {
+            // With no worker to monitor, only a new request or shutdown needs
+            // to wake the supervisor.
+            receiver.recv().ok()
+        };
+        let Some(text) = request else {
+            if let Some((cancel, worker)) = active.take() {
+                let _ = cancel.try_send(());
+                while !worker.is_finished() {
+                    std::thread::sleep(Duration::from_millis(20));
                 }
-                return;
+                let _ = worker.join();
             }
+            return;
+        };
+        if let Some((cancel, _)) = active.as_ref() {
+            let _ = cancel.try_send(());
         }
+        // Requests represent the clipboard's current desired value; retain
+        // only the newest request while a prior worker exits.
+        retain_latest_copy_request(&mut pending, text);
     }
 }
 
@@ -403,19 +416,28 @@ fn wait_for_restore(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match events.recv_timeout(remaining) {
-            Ok(data_control::PasteEvent::Restored) => return RestoreOutcome::Restored,
-            Ok(data_control::PasteEvent::OwnershipChanged) => {
-                return RestoreOutcome::OwnershipChanged;
+            Ok(event) if restoration_event_is_terminal(&event) => {
+                return match event {
+                    data_control::PasteEvent::Restored => RestoreOutcome::Restored,
+                    data_control::PasteEvent::OwnershipChanged => RestoreOutcome::OwnershipChanged,
+                    _ => RestoreOutcome::PermanentlyFailed,
+                };
             }
-            Ok(
-                data_control::PasteEvent::RestoreFailed
-                | data_control::PasteEvent::ClipboardUncertain(_),
-            ) => return RestoreOutcome::PermanentlyFailed,
             Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return RestoreOutcome::Disconnected,
             Err(mpsc::RecvTimeoutError::Timeout) => return RestoreOutcome::StillPending,
         }
     }
+}
+
+fn restoration_event_is_terminal(event: &data_control::PasteEvent) -> bool {
+    matches!(
+        event,
+        data_control::PasteEvent::Restored
+            | data_control::PasteEvent::OwnershipChanged
+            | data_control::PasteEvent::RestoreFailed
+            | data_control::PasteEvent::ClipboardUncertain(_)
+    )
 }
 
 /// How long a prefetched value may wait for its render before it is erased.
@@ -857,7 +879,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_supervisor_start_failure_is_retryable_after_backoff() {
+    fn copy_supervisor_retries_only_on_a_fresh_action_and_uses_that_request() {
         let now = Instant::now();
         let mut state = SupervisorState::NotStarted;
         let (request, reason) = enqueue_copy_at(
@@ -868,80 +890,55 @@ mod tests {
         )
         .unwrap_err();
         drop(request);
-        assert!(reason.contains("recovery scheduled"));
-
-        let retry_at = match state {
-            SupervisorState::RetryPending {
-                retry_at,
-                failures: 1,
-            } => retry_at,
-            _ => panic!("startup failure must schedule a bounded retry"),
-        };
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_before_deadline = Arc::clone(&attempts);
-        let (request, _) = enqueue_copy_at(
-            &mut state,
-            CopyRequest::new("too early".to_owned()),
-            retry_at - Duration::from_millis(1),
-            move |_| {
-                attempts_before_deadline.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        drop(request);
-        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        assert!(reason.contains("select Copy again"));
+        assert!(matches!(
+            state,
+            SupervisorState::RetryPending { failures: 1 }
+        ));
 
         let receiver = Arc::new(Mutex::new(None));
         let receiver_slot = Arc::clone(&receiver);
         enqueue_copy_at(
             &mut state,
-            CopyRequest::new("retry request".to_owned()),
-            retry_at,
+            CopyRequest::new("second deliberate request".to_owned()),
+            now,
             move |new_receiver| {
                 *receiver_slot.lock().unwrap() = Some(new_receiver);
                 Ok(())
             },
         )
         .unwrap();
-        assert!(matches!(state, SupervisorState::Running(_)));
-        drop(receiver.lock().unwrap().take());
+        let first_retry_receiver = receiver.lock().unwrap().take().unwrap();
+        assert_eq!(
+            first_retry_receiver.try_recv().unwrap().as_str(),
+            "second deliberate request"
+        );
 
-        let (request, reason) = enqueue_copy_at(
-            &mut state,
-            CopyRequest::new("after supervisor exit".to_owned()),
-            retry_at,
-            |_| panic!("a disconnected sender should schedule recovery first"),
-        )
-        .unwrap_err();
-        drop(request);
-        assert!(reason.contains("recovery scheduled"));
-        assert!(matches!(state, SupervisorState::Failed { .. }));
-
-        let (request, _) = enqueue_copy_at(
-            &mut state,
-            CopyRequest::new("schedule restart".to_owned()),
-            retry_at,
-            |_| panic!("the failed state must enter bounded backoff"),
-        )
-        .unwrap_err();
-        drop(request);
-        let restart_at = match state {
-            SupervisorState::RetryPending { retry_at, .. } => retry_at,
-            _ => panic!("disconnection must schedule a retry"),
-        };
-        let restart_receiver = Arc::clone(&receiver);
+        drop(first_retry_receiver);
+        let replacement_receiver = Arc::new(Mutex::new(None));
+        let replacement_slot = Arc::clone(&replacement_receiver);
         enqueue_copy_at(
             &mut state,
-            CopyRequest::new("restarted request".to_owned()),
-            restart_at,
+            CopyRequest::new("after supervisor exit".to_owned()),
+            now,
             move |new_receiver| {
-                *restart_receiver.lock().unwrap() = Some(new_receiver);
+                *replacement_slot.lock().unwrap() = Some(new_receiver);
                 Ok(())
             },
         )
         .unwrap();
         assert!(matches!(state, SupervisorState::Running(_)));
+        assert_eq!(
+            replacement_receiver
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .try_recv()
+                .unwrap()
+                .as_str(),
+            "after supervisor exit"
+        );
     }
 
     #[test]
@@ -964,6 +961,15 @@ mod tests {
     }
 
     #[test]
+    fn pending_previous_mutation_is_uncertain_and_cannot_allow_typing_fallback() {
+        assert!(matches!(
+            pending_restore_paste_outcome(),
+            PasteOutcome::ClipboardUncertain(reason)
+                if reason.contains("previous clipboard transaction is still active")
+        ));
+    }
+
+    #[test]
     fn failed_restore_is_retired_and_reported_as_permanent() {
         let (sender, receiver) = mpsc::channel();
         sender
@@ -977,6 +983,24 @@ mod tests {
                 Instant::now() + Duration::from_millis(20)
             ),
             RestoreOutcome::PermanentlyFailed
+        );
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn restored_ack_is_terminal_and_never_reinserted_as_pending() {
+        let (sender, receiver) = mpsc::channel();
+        let event = data_control::PasteEvent::Restored;
+        assert!(restoration_event_is_terminal(&event));
+        sender.send(event).unwrap();
+        let mut slot = None;
+        assert_eq!(
+            settle_previous_session(
+                receiver,
+                &mut slot,
+                Instant::now() + Duration::from_millis(20)
+            ),
+            RestoreOutcome::Restored
         );
         assert!(slot.is_none());
     }

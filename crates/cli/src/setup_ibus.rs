@@ -1373,9 +1373,10 @@ fn remove_legacy_plasma_ibus_environment() -> Result<bool> {
     Ok(true)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ConfigMutationJournal {
     path: PathBuf,
+    original_revision: wayexpand_core::ConfigRevision,
     original_mode: wayexpand_core::CompatibilityMode,
     original_terminal_apps: Vec<String>,
     original_raw_capture_apps: Vec<String>,
@@ -1387,11 +1388,15 @@ struct ConfigMutationJournal {
 
 impl ConfigMutationJournal {
     fn capture() -> Result<Self> {
-        let path = default_config_path();
+        Self::capture_at(default_config_path())
+    }
+
+    fn capture_at(path: PathBuf) -> Result<Self> {
         let loaded =
             Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
         Ok(Self {
             path,
+            original_revision: loaded.revision,
             original_mode: loaded.config.settings.compatibility_mode,
             original_terminal_apps: loaded.config.settings.terminal_apps,
             original_raw_capture_apps: loaded.config.settings.raw_capture_apps,
@@ -1415,15 +1420,15 @@ impl ConfigMutationJournal {
         }
         let loaded = Config::load_versioned(&self.path)
             .map_err(|error| config_load_error(&self.path, error))?;
+        if loaded.revision == self.original_revision {
+            return Ok(Vec::new());
+        }
         let mode_changed = loaded.config.settings.compatibility_mode != self.original_mode;
         let terminals_changed = loaded.config.settings.terminal_apps != self.original_terminal_apps;
         let raw_apps_changed =
             loaded.config.settings.raw_capture_apps != self.original_raw_capture_apps;
         let raw_capture_changed = loaded.config.settings.raw_capture_fallback_enabled
             != self.original_raw_capture_fallback_enabled;
-        if !mode_changed && !terminals_changed && !raw_apps_changed && !raw_capture_changed {
-            return Ok(Vec::new());
-        }
         if self
             .last_written_revision
             .as_ref()
@@ -1456,33 +1461,22 @@ impl ConfigMutationJournal {
                     "settings.raw_capture_apps remains changed because {reason}"
                 ));
             }
+            if remaining.is_empty() {
+                remaining.push(format!("configuration was not restored because {reason}"));
+            }
             bail!("{}", remaining.join("; "));
         }
-        let mut config = loaded.config.clone();
-        config.settings.compatibility_mode = self.original_mode;
-        config
-            .settings
-            .terminal_apps
-            .clone_from(&self.original_terminal_apps);
-        config
-            .settings
-            .raw_capture_apps
-            .clone_from(&self.original_raw_capture_apps);
-        config.settings.raw_capture_fallback_enabled = self.original_raw_capture_fallback_enabled;
-        config.validate().map_err(|error| {
+        Config::restore_source_if_revision_matches(
+            &self.path,
+            &self.original_revision,
+            &loaded.revision,
+        )
+        .map_err(|error| {
             config_error(format!(
-                "configuration invalid during setup rollback: {}",
+                "could not restore setup configuration changes: {}",
                 error.safe_summary()
             ))
         })?;
-        config
-            .save_preserving_source_if_revision_matches(&self.path, &loaded.revision)
-            .map_err(|error| {
-                config_error(format!(
-                    "could not restore setup configuration changes: {}",
-                    error.safe_summary()
-                ))
-            })?;
         let mut restored = Vec::new();
         if mode_changed {
             restored.push(if self.replacement_authorization_granted {
@@ -1499,6 +1493,9 @@ impl ConfigMutationJournal {
         }
         if raw_apps_changed {
             restored.push("settings.raw_capture_apps was restored".into());
+        }
+        if restored.is_empty() {
+            restored.push("the original configuration source snapshot was restored".into());
         }
         Ok(restored)
     }
@@ -3508,6 +3505,75 @@ mod tests {
             .map(|app| (*app).to_owned())
             .collect();
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn failed_setup_rollback_restores_source_presence_and_fleet_settings() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-setup-config-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("expansions.toml");
+        fs::write(&path, "[settings]\nallow_clipboard = false\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
+        let original = Config::load_versioned(&path).unwrap();
+        let before_effective =
+            wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
+                original.config.clone(),
+                original.source(),
+                &wayexpand_core::OrganizationPolicy::default(),
+            )
+            .unwrap()
+            .config
+            .settings
+            .compatibility_mode;
+        assert!(!original.source().contains("compatibility_mode"));
+        let original_source = original.source().to_owned();
+
+        let mut setup_config = original.config;
+        setup_config.settings.compatibility_mode = wayexpand_core::CompatibilityMode::TrackedFocus;
+        let written_revision = setup_config
+            .save_preserving_source_if_revision_matches(&path, &original.revision)
+            .unwrap();
+        journal.write_attempted = true;
+        journal.note_write(written_revision);
+
+        assert_eq!(
+            Config::load_versioned(&path)
+                .unwrap()
+                .config
+                .settings
+                .compatibility_mode,
+            wayexpand_core::CompatibilityMode::TrackedFocus
+        );
+        let restored = journal.rollback().unwrap();
+        assert!(!restored.is_empty());
+
+        let after = Config::load_versioned(&path).unwrap();
+        assert_eq!(after.source(), original_source);
+        assert!(!after.source().contains("compatibility_mode"));
+        let after_effective =
+            wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
+                after.config.clone(),
+                after.source(),
+                &wayexpand_core::OrganizationPolicy::default(),
+            )
+            .unwrap()
+            .config
+            .settings
+            .compatibility_mode;
+        assert_eq!(after_effective, before_effective);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

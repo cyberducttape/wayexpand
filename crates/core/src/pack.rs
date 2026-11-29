@@ -17,7 +17,7 @@ use std::{
 use thiserror::Error;
 use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
 
-const MANIFEST_FILE: &str = "wayexpand-pack.toml";
+pub(crate) const MANIFEST_FILE: &str = "wayexpand-pack.toml";
 /// OpenSSH signature over [`pack_digest`], made with `wayexpand pack sign`.
 pub const SIGNATURE_FILE: &str = "wayexpand-pack.sig";
 /// `ssh-keygen -Y` namespace for pack signatures.
@@ -167,12 +167,15 @@ fn review_command(command: &CommandConfig) -> PackCommandReview {
     }
 }
 
+type PackConfigSource = (PathBuf, String, Config);
+type ParsedPackSnapshot = (PackManifest, Vec<PackConfigSource>);
+
 fn review_content(
-    configs: &[(PathBuf, Config)],
+    configs: &[PackConfigSource],
 ) -> (Vec<PackExpansionReview>, Vec<PackHotkeyReview>) {
     let mut expansions = Vec::new();
     let mut hotkeys = Vec::new();
-    for (file, config) in configs {
+    for (file, _, config) in configs {
         let file = file.to_string_lossy().into_owned();
         for expansion in &config.expansion {
             expansions.push(PackExpansionReview {
@@ -526,7 +529,7 @@ fn version_is_newer(required: &str, current: &str) -> bool {
     required > current
 }
 
-fn read_snippet_configs(path: &Path) -> Result<(Vec<(PathBuf, Config)>, usize), PackError> {
+fn read_snippet_configs(path: &Path) -> Result<(Vec<PackConfigSource>, usize), PackError> {
     let snippets_path = path.join(SNIPPETS_DIR);
     let snippets_metadata = fs::symlink_metadata(&snippets_path).map_err(|source| {
         if source.kind() == io::ErrorKind::NotFound {
@@ -591,12 +594,12 @@ fn read_snippet_configs(path: &Path) -> Result<(Vec<(PathBuf, Config)>, usize), 
             path: file.clone(),
             source,
         })?;
-        configs.push((file, config));
+        configs.push((file, source, config));
     }
     Ok((configs, aggregate_bytes))
 }
 
-fn load_pack(path: &Path) -> Result<(PackManifest, Vec<(PathBuf, Config)>), PackError> {
+fn load_pack(path: &Path) -> Result<(PackManifest, Vec<PackConfigSource>), PackError> {
     let metadata = fs::symlink_metadata(path).map_err(|source| PackError::Read {
         path: path.to_owned(),
         source,
@@ -619,17 +622,37 @@ fn load_pack(path: &Path) -> Result<(PackManifest, Vec<(PathBuf, Config)>), Pack
     Ok((manifest, configs))
 }
 
+/// Merge pack settings using fleet's same-layer rule: source files are sorted,
+/// and each later file replaces only settings it explicitly sets.
+fn merged_pack_settings(configs: &[PackConfigSource]) -> Result<crate::Settings, PackError> {
+    let mut settings = toml::map::Map::new();
+    for (_, source, _) in configs {
+        let source_value: toml::Value = toml::from_str(source).map_err(|error| {
+            PackError::InvalidConfig(format!("could not inspect pack settings: {error}"))
+        })?;
+        if let Some(source_settings) = source_value.get("settings").and_then(toml::Value::as_table)
+        {
+            for (key, value) in source_settings {
+                settings.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    toml::Value::Table(settings)
+        .try_into()
+        .map_err(|error: toml::de::Error| PackError::InvalidConfig(error.to_string()))
+}
+
 /// Validate the complete merged configuration without executing its actions.
 /// Per-file TOML parsing alone cannot detect trigger collisions or invalid
 /// command shapes split across a pack's snippet files.
-fn validate_pack_config(configs: &[(PathBuf, Config)]) -> Result<(), PackError> {
+fn validate_pack_config(configs: &[PackConfigSource]) -> Result<(), PackError> {
     let mut merged = Config {
         expansion: Vec::new(),
         hotkey: Vec::new(),
-        settings: Default::default(),
+        settings: merged_pack_settings(configs)?,
         organization: Default::default(),
     };
-    for (_, config) in configs {
+    for (_, _, config) in configs {
         merged.expansion.extend(config.expansion.iter().cloned());
         merged.hotkey.extend(config.hotkey.iter().cloned());
     }
@@ -640,7 +663,7 @@ fn validate_pack_config(configs: &[(PathBuf, Config)]) -> Result<(), PackError> 
 
 struct StablePack {
     manifest: PackManifest,
-    configs: Vec<(PathBuf, Config)>,
+    configs: Vec<PackConfigSource>,
     fingerprint: String,
 }
 
@@ -905,9 +928,6 @@ fn append_pack_digest_bytes(digest: &mut String, bytes: &[u8], label: &str) {
     digest.push_str(&format!("{hex}  {label}\n"));
 }
 
-type PackConfigSource = (PathBuf, String, Config);
-type ParsedPackSnapshot = (PackManifest, Vec<PackConfigSource>);
-
 fn parse_pack_snapshot(
     path: &Path,
     snapshot: &PackSnapshot,
@@ -942,12 +962,8 @@ fn parse_pack_snapshot(
             maximum: MAX_PACK_BYTES,
         });
     }
-    let configs_for_validation = configs
-        .iter()
-        .map(|(file, _, config)| (file.clone(), config.clone()))
-        .collect::<Vec<_>>();
-    check_declared_capabilities(&manifest, &configs_for_validation)?;
-    validate_pack_config(&configs_for_validation)?;
+    check_declared_capabilities(&manifest, &configs)?;
+    validate_pack_config(&configs)?;
     Ok((manifest, configs))
 }
 
@@ -983,9 +999,54 @@ fn load_pack_stable(path: &Path) -> Result<StablePack, PackError> {
 }
 
 /// The capabilities a set of snippet files uses.
-fn required_capabilities(configs: &[(PathBuf, Config)]) -> std::collections::BTreeSet<String> {
+fn required_capabilities(configs: &[PackConfigSource]) -> std::collections::BTreeSet<String> {
     let mut required = std::collections::BTreeSet::new();
-    for (_, config) in configs {
+    let mut merged = Config {
+        expansion: Vec::new(),
+        hotkey: Vec::new(),
+        settings: Default::default(),
+        organization: Default::default(),
+    };
+    for (_, _, config) in configs {
+        merged.expansion.extend(config.expansion.iter().cloned());
+        merged.hotkey.extend(config.hotkey.iter().cloned());
+    }
+    let snippets = merged.includable_snippets();
+    fn inspect_template(
+        template: &str,
+        snippets: &crate::SnippetLibrary,
+        stack: &mut Vec<String>,
+        required: &mut std::collections::BTreeSet<String>,
+    ) {
+        for variable in crate::template::parsed_template_variables(template) {
+            match variable {
+                crate::template::ParsedTemplateVariable::Clipboard => {
+                    required.insert("clipboard".to_owned());
+                }
+                crate::template::ParsedTemplateVariable::Environment => {
+                    required.insert("env".to_owned());
+                }
+                crate::template::ParsedTemplateVariable::FormField => {
+                    required.insert("forms".to_owned());
+                }
+                crate::template::ParsedTemplateVariable::SessionContext => {
+                    required.insert("session_context".to_owned());
+                }
+                crate::template::ParsedTemplateVariable::Snippet(trigger) => {
+                    if stack.len() < 8 && !stack.contains(&trigger) {
+                        if let Some(included) = snippets.get(&trigger) {
+                            stack.push(trigger);
+                            inspect_template(included, snippets, stack, required);
+                            stack.pop();
+                        }
+                    }
+                }
+                crate::template::ParsedTemplateVariable::Other
+                | crate::template::ParsedTemplateVariable::Invalid => {}
+            }
+        }
+    }
+    for (_, _, config) in configs {
         let commands = config
             .expansion
             .iter()
@@ -999,25 +1060,12 @@ fn required_capabilities(configs: &[(PathBuf, Config)]) -> std::collections::BTr
             });
         }
         for expansion in &config.expansion {
-            for variable in crate::template::parsed_template_variables(&expansion.replacement) {
-                match variable {
-                    crate::template::ParsedTemplateVariable::Clipboard => {
-                        required.insert("clipboard".to_owned());
-                    }
-                    crate::template::ParsedTemplateVariable::Environment => {
-                        required.insert("env".to_owned());
-                    }
-                    crate::template::ParsedTemplateVariable::FormField => {
-                        required.insert("forms".to_owned());
-                    }
-                    crate::template::ParsedTemplateVariable::SessionContext => {
-                        required.insert("session_context".to_owned());
-                    }
-                    crate::template::ParsedTemplateVariable::Snippet(_)
-                    | crate::template::ParsedTemplateVariable::Other
-                    | crate::template::ParsedTemplateVariable::Invalid => {}
-                }
-            }
+            inspect_template(
+                &expansion.replacement,
+                &snippets,
+                &mut Vec::new(),
+                &mut required,
+            );
         }
     }
     required
@@ -1025,7 +1073,7 @@ fn required_capabilities(configs: &[(PathBuf, Config)]) -> std::collections::BTr
 
 fn check_declared_capabilities(
     manifest: &PackManifest,
-    configs: &[(PathBuf, Config)],
+    configs: &[PackConfigSource],
 ) -> Result<(), PackError> {
     let Some(declared) = &manifest.capabilities else {
         return Ok(());
@@ -1035,7 +1083,7 @@ fn check_declared_capabilities(
             return Err(PackError::UndeclaredCapability(capability));
         }
     }
-    for (_, config) in configs {
+    for (_, _, config) in configs {
         let actions = config
             .expansion
             .iter()
@@ -1608,12 +1656,15 @@ pub fn inspect_pack(path: impl AsRef<Path>) -> Result<PackInspection, PackError>
     } = load_pack_stable(path)?;
     let expansion_count = configs
         .iter()
-        .map(|(_, config)| config.expansion.len())
+        .map(|(_, _, config)| config.expansion.len())
         .sum();
-    let hotkey_count = configs.iter().map(|(_, config)| config.hotkey.len()).sum();
+    let hotkey_count = configs
+        .iter()
+        .map(|(_, _, config)| config.hotkey.len())
+        .sum();
     let command_count = configs
         .iter()
-        .map(|(_, config)| {
+        .map(|(_, _, config)| {
             config
                 .expansion
                 .iter()
@@ -1655,12 +1706,15 @@ pub fn import_pack(path: impl AsRef<Path>) -> Result<(PackInspection, Config, us
         snippet_files: configs.len(),
         expansion_count: configs
             .iter()
-            .map(|(_, config)| config.expansion.len())
+            .map(|(_, _, config)| config.expansion.len())
             .sum(),
-        hotkey_count: configs.iter().map(|(_, config)| config.hotkey.len()).sum(),
+        hotkey_count: configs
+            .iter()
+            .map(|(_, _, config)| config.hotkey.len())
+            .sum(),
         command_count: configs
             .iter()
-            .map(|(_, config)| {
+            .map(|(_, _, config)| {
                 config
                     .expansion
                     .iter()
@@ -1676,11 +1730,11 @@ pub fn import_pack(path: impl AsRef<Path>) -> Result<(PackInspection, Config, us
     let mut merged = Config {
         expansion: Vec::new(),
         hotkey: Vec::new(),
-        settings: Default::default(),
+        settings: merged_pack_settings(&configs)?,
         organization: Default::default(),
     };
     let mut disabled_commands = 0;
-    for (_, mut config) in configs {
+    for (_, _, mut config) in configs {
         for expansion in &mut config.expansion {
             if expansion.command.take().is_some() {
                 disabled_commands += 1;
@@ -1742,6 +1796,80 @@ mod tests {
         let error = inspect_pack(&path).unwrap_err();
         assert!(matches!(error, PackError::InvalidConfig(_)));
         let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn pack_settings_are_used_to_validate_templates_and_preserved_on_import() {
+        for (settings, template, capability) in [
+            ("template_env = [\"TARGET\"]", "{{env:TARGET}}", "env"),
+            ("allow_clipboard = true", "{{clipboard}}", "clipboard"),
+        ] {
+            let path = test_pack_path();
+            write_review_pack(&path, template);
+            let manifest = fs::read_to_string(path.join(MANIFEST_FILE)).unwrap();
+            fs::write(
+                path.join(MANIFEST_FILE),
+                format!("{manifest}capabilities = [\"{capability}\"]\n"),
+            )
+            .unwrap();
+            fs::write(
+                path.join(SNIPPETS_DIR).join("main.toml"),
+                format!("[settings]\n{settings}\n\n[[expansion]]\ntrigger=\";review\"\nreplacement={template:?}\n"),
+            )
+            .unwrap();
+
+            let (_, imported, _) = import_pack(&path).unwrap();
+            assert_eq!(imported.settings.allow_clipboard, capability == "clipboard");
+            assert_eq!(
+                imported.settings.template_env,
+                if capability == "env" {
+                    vec!["TARGET".to_owned()]
+                } else {
+                    vec![]
+                }
+            );
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn included_snippet_capabilities_follow_the_effective_replacement() {
+        let path = test_pack_path();
+        fs::create_dir_all(path.join(SNIPPETS_DIR)).unwrap();
+        fs::write(
+            path.join(MANIFEST_FILE),
+            "format_version=1\nid=\"review.test\"\nversion=\"1.0.0\"\nname=\"Review test\"\npublisher=\"Tests\"\ncapabilities = [\"env\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            path.join(SNIPPETS_DIR).join("main.toml"),
+            "[[expansion]]\ntrigger=\";review\"\nreplacement=\"{{snippet:;helper}}\"\n",
+        )
+        .unwrap();
+        let helper_path = path.join(SNIPPETS_DIR).join("helper.toml");
+        fs::write(
+            &helper_path,
+            "[[expansion]]\ntrigger=\";helper\"\nreplacement=\"static\"\n",
+        )
+        .unwrap();
+        assert!(!inspect_pack(&path)
+            .unwrap()
+            .required_capabilities
+            .contains(&"env".to_owned()));
+
+        // Model an allowed override changing the included snippet's rendered
+        // content: the effective definition now brings its env requirement
+        // into capability review, even though the including template is same.
+        fs::write(
+            &helper_path,
+            "[settings]\ntemplate_env = [\"TARGET\"]\n\n[[expansion]]\ntrigger=\";helper\"\nreplacement=\"{{env:TARGET}}\"\n",
+        )
+        .unwrap();
+        assert!(inspect_pack(&path)
+            .unwrap()
+            .required_capabilities
+            .contains(&"env".to_owned()));
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

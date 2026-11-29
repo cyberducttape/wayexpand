@@ -97,6 +97,107 @@ enabled = true
 }
 
 #[test]
+fn format_preserving_edit_normalizes_inline_settings_when_mutated() {
+    use crate::CompatibilityMode;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-config-inline-settings-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("config.toml");
+    let source = r#"settings = { compatibility_mode = "off", allow_clipboard = false }
+
+[[expansion]]
+id = "c7a21bf3-4860-4985-b4e2-841b245d4a12"
+trigger = ";hello"
+replacement = "Hello"
+"#;
+    Config::save_atomic_text(&path, source).unwrap();
+    let loaded = Config::load_versioned(&path).unwrap();
+    let mut updated = loaded.config.clone();
+    updated.settings.compatibility_mode = CompatibilityMode::TrackedFocus;
+
+    updated
+        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
+        .unwrap();
+
+    let reloaded = Config::load_versioned(&path).unwrap();
+    assert_eq!(
+        reloaded.config.settings.compatibility_mode,
+        CompatibilityMode::TrackedFocus
+    );
+    assert!(!reloaded.config.settings.allow_clipboard);
+    assert!(reloaded.source().contains("allow_clipboard = false"));
+    assert!(reloaded
+        .source()
+        .contains("compatibility_mode = \"tracked-focus\""));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn format_preserving_expansion_edit_keeps_snippet_comments_and_decor() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-config-expansion-comments-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("config.toml");
+    let source = r#"# Customer production procedures: review before editing.
+[[expansion]]
+id = "c7a21bf3-4860-4985-b4e2-841b245d4a12"
+# Keep this trigger documented for the support team.
+trigger = ";hello"
+replacement = "Hello"
+enabled = true # Disable only during the maintenance window.
+
+# This second snippet has environment-specific operational notes.
+[[expansion]]
+id = "bcdb2ea8-90a2-4706-a66f-8c3b8183a7e4"
+trigger = ";restartdb"
+replacement = "systemctl restart customer-db"
+enabled = true
+"#;
+    Config::save_atomic_text(&path, source).unwrap();
+    let loaded = Config::load_versioned(&path).unwrap();
+    let mut updated = loaded.config.clone();
+    updated.expansion[0].enabled = false;
+
+    updated
+        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
+        .unwrap();
+
+    let reloaded = Config::load_versioned(&path).unwrap();
+    assert!(!reloaded.config.expansion[0].enabled);
+    assert_eq!(reloaded.config.expansion[1].trigger, ";restartdb");
+    for comment in [
+        "Customer production procedures: review before editing.",
+        "Keep this trigger documented for the support team.",
+        "Disable only during the maintenance window.",
+        "second snippet has environment-specific operational notes.",
+    ] {
+        assert!(
+            reloaded.source().contains(comment),
+            "missing comment: {comment}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn generic_config_save_requires_admin_for_root_owned_target() {
     assert!(root_owned_target_requires_admin(0, 1000));
     assert!(!root_owned_target_requires_admin(0, 0));
