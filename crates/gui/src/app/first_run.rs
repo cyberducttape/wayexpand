@@ -1025,6 +1025,16 @@ impl GuiApp {
                                 self.use_quick_picker_for_first_run();
                             }
                         }
+                        if self.runtime_unavailable
+                            && theme::secondary_button(
+                                ui,
+                                palette,
+                                self.strings.first_run_retry_background(),
+                            )
+                            .clicked()
+                        {
+                            self.retry_background_runtime();
+                        }
                         if ui.small_button(self.strings.onboarding_defer()).clicked() {
                             self.defer_onboarding();
                         }
@@ -1036,6 +1046,12 @@ impl GuiApp {
                             self.skip_onboarding();
                         }
                     });
+                    if self.runtime_unavailable {
+                        ui.label(
+                            RichText::new(self.strings.onboarding_runtime_unavailable())
+                                .color(palette.muted),
+                        );
+                    }
                     if turn_on_in_summary {
                         self.turn_on_button(ui, palette, !quick_picker_is_primary);
                     }
@@ -1085,21 +1101,7 @@ impl GuiApp {
                                 problem == super::Problem::InstallationIncomplete
                             }))
                         {
-                            if self.runtime_unavailable {
-                                ui.label(
-                                    RichText::new(self.strings.onboarding_runtime_unavailable())
-                                        .color(palette.muted),
-                                );
-                                if theme::secondary_button(
-                                    ui,
-                                    palette,
-                                    self.strings.first_run_retry_background(),
-                                )
-                                .clicked()
-                                {
-                                    self.retry_background_runtime();
-                                }
-                            } else if no_automatic_route {
+                            if no_automatic_route {
                                 ui.label(
                                     RichText::new(
                                         self.strings.onboarding_no_automatic_route_help(),
