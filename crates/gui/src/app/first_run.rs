@@ -313,6 +313,25 @@ impl GuiApp {
             self.status = Status::warning(self.strings.status_first_run_not_complete());
             return;
         }
+        // The verified result lives in memory even if its first disk write
+        // failed. Never mark onboarding complete while that report is still
+        // unsaved; the visible Finish setup action retries this write.
+        if !self.setup_record_saved {
+            let Some(record) = self.setup_record.as_ref() else {
+                self.onboarding_visible = true;
+                self.status = Status::warning(self.strings.verification_not_saved());
+                return;
+            };
+            if let Err(error) = crate::setup_record::save(record) {
+                self.onboarding_visible = true;
+                self.status = Status::warning(format!(
+                    "{} ({error})",
+                    self.strings.verification_not_saved()
+                ));
+                return;
+            }
+            self.setup_record_saved = true;
+        }
         self.persist_onboarding(self.strings.onboarding_complete_note());
     }
 
