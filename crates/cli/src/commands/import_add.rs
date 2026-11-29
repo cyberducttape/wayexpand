@@ -61,7 +61,7 @@ pub(crate) fn add_to_library(path: &Path, imported: &Config) -> Result<ImportAdd
     crate::backup::create_backup(path, &backup)
         .with_context(|| format!("could not back up destination library {}", path.display()))?;
     merged
-        .save_atomic_if_revision_matches(path, &current.revision)
+        .save_preserving_source_if_revision_matches(path, &current.revision)
         .with_context(|| {
             format!(
                 "destination library changed during import; the previous file is backed up at {}",

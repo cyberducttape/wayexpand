@@ -89,33 +89,35 @@ fn classify_template(
         class.mark_unclassified();
         return;
     }
-    for variable in crate::template_variables(template) {
+    for variable in crate::template::parsed_template_variables(template) {
         match variable {
-            "clipboard" => class.clipboard_dependent = true,
-            "secret" => class.secret_dependent = true,
-            value if value.starts_with("env:") || value.starts_with("shellq:env:") => {
+            crate::template::ParsedTemplateVariable::Clipboard => {
+                class.clipboard_dependent = true;
+            }
+            crate::template::ParsedTemplateVariable::Environment => {
                 class.secret_dependent = true;
             }
-            value if value.starts_with("context:") => {
+            crate::template::ParsedTemplateVariable::SessionContext => {
                 // Host/session context has no explicit sensitivity
                 // declaration in the template schema. Keep it out of manual
                 // clipboard export until it can be classified.
                 class.mark_unclassified();
             }
-            value if value.starts_with("snippet:") => {
-                let trigger = value["snippet:".len()..].trim();
+            crate::template::ParsedTemplateVariable::Snippet(trigger) => {
                 if !visiting.insert(trigger.to_owned()) {
                     class.mark_unclassified();
                     continue;
                 }
-                if let Some(included) = snippets.get(trigger) {
+                if let Some(included) = snippets.get(&trigger) {
                     classify_template(included, snippets, visiting, depth + 1, class);
                 } else {
                     class.mark_unclassified();
                 }
-                visiting.remove(trigger);
+                visiting.remove(&trigger);
             }
-            _ => {}
+            crate::template::ParsedTemplateVariable::FormField
+            | crate::template::ParsedTemplateVariable::Other => {}
+            crate::template::ParsedTemplateVariable::Invalid => class.mark_unclassified(),
         }
     }
 }
@@ -171,6 +173,21 @@ mod tests {
             !classify_clipboard_content("{{secret}}", &snippets, false).is_safe_for_manual_export()
         );
         assert!(!classify_clipboard_content("static", &snippets, true).is_safe_for_manual_export());
+    }
+
+    #[test]
+    fn shell_quoting_preserves_context_and_environment_classification() {
+        let snippets = SnippetLibrary::default();
+        for template in ["{{context:remote_host}}", "{{shellq:context:remote_host}}"] {
+            let class = classify_clipboard_content(template, &snippets, false);
+            assert!(!class.is_classified(), "{template}");
+            assert!(!class.is_safe_for_manual_export(), "{template}");
+        }
+        for template in ["{{env:TARGET}}", "{{shellq:env:TARGET}}"] {
+            let class = classify_clipboard_content(template, &snippets, false);
+            assert!(class.uses_secret(), "{template}");
+            assert!(!class.is_safe_for_manual_export(), "{template}");
+        }
     }
 
     #[test]

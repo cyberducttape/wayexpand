@@ -1458,7 +1458,7 @@ impl ConfigMutationJournal {
             }
             bail!("{}", remaining.join("; "));
         }
-        let mut config = loaded.config;
+        let mut config = loaded.config.clone();
         config.settings.compatibility_mode = self.original_mode;
         config
             .settings
@@ -1476,7 +1476,7 @@ impl ConfigMutationJournal {
             ))
         })?;
         config
-            .save_atomic_if_revision_matches(&self.path, &loaded.revision)
+            .save_preserving_source_if_revision_matches(&self.path, &loaded.revision)
             .map_err(|error| {
                 config_error(format!(
                     "could not restore setup configuration changes: {}",
@@ -1508,7 +1508,7 @@ impl ConfigMutationJournal {
 fn ensure_terminal_apps(journal: &mut ConfigMutationJournal) -> Result<(Vec<String>, bool)> {
     let path = default_config_path();
     let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
-    let mut config = loaded.config;
+    let mut config = loaded.config.clone();
     let changed = enable_terminal_evdev_handoff(&mut config);
     if !changed {
         return Ok((config.settings.terminal_apps, false));
@@ -1521,7 +1521,7 @@ fn ensure_terminal_apps(journal: &mut ConfigMutationJournal) -> Result<(Vec<Stri
     })?;
     journal.write_attempted = true;
     let revision = config
-        .save_atomic_if_revision_matches(&path, &loaded.revision)
+        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
         .map_err(|error| {
             config_error(format!(
                 "could not save configuration: {}",
@@ -1587,7 +1587,7 @@ fn ensure_replacement_consent(
         );
         return Ok(true);
     }
-    let mut config = loaded.config;
+    let mut config = loaded.config.clone();
     config.settings.compatibility_mode = wayexpand_core::CompatibilityMode::TrackedFocus;
     config.validate().map_err(|error| {
         config_error(format!(
@@ -1597,7 +1597,7 @@ fn ensure_replacement_consent(
     })?;
     journal.write_attempted = true;
     let revision = config
-        .save_atomic_if_revision_matches(&path, &loaded.revision)
+        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
         .map_err(|error| {
             config_error(format!(
                 "could not save configuration: {}",
@@ -2479,7 +2479,7 @@ fn prepare_evdev_apps(
 ) -> Result<bool> {
     let path = default_config_path();
     let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
-    let mut config = loaded.config;
+    let mut config = loaded.config.clone();
     let (config_changed, defaults_seeded) = apply_evdev_browser_defaults(&mut config);
     if defaults_seeded {
         step("Selected known Firefox, Chromium, Chrome, Brave, Edge, Vivaldi, and Opera app IDs; verify your browser's ID if it is not matched");
@@ -2493,7 +2493,7 @@ fn prepare_evdev_apps(
         })?;
         config_journal.write_attempted = true;
         let revision = config
-            .save_atomic_if_revision_matches(&path, &loaded.revision)
+            .save_preserving_source_if_revision_matches(&path, &loaded.revision)
             .map_err(|error| {
                 config_error(format!(
                     "could not enable the scoped evdev fallback: {}",

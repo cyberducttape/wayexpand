@@ -47,8 +47,10 @@ pub(super) enum NativeRead {
 struct State {
     seat: Option<(u32, u32)>,
     manager: Option<(u32, u32)>,
-    synced: bool,
-    offers: Vec<(ExtDataControlOfferV1, Vec<String>)>,
+    next_sync_generation: u64,
+    waiting_sync_generation: Option<u64>,
+    completed_sync_generation: Option<u64>,
+    offers: Vec<(ExtDataControlOfferV1, ClipboardOfferMetadata)>,
     /// `Some(None)` is an empty clipboard; `None` means not reported yet.
     selection: Option<Option<ExtDataControlOfferV1>>,
     /// Incremented whenever the compositor reports a new selection or a
@@ -57,6 +59,20 @@ struct State {
     finished: bool,
     /// Requests for data this client offers, tagged by source.
     source_events: Vec<(SourceTag, SourceEvent)>,
+}
+
+#[derive(Default)]
+struct ClipboardOfferMetadata {
+    mime_types: Vec<String>,
+    truncated: bool,
+}
+
+fn record_mime_type(metadata: &mut ClipboardOfferMetadata, mime_type: String) {
+    if metadata.mime_types.len() < MAX_TYPES_PER_OFFER {
+        metadata.mime_types.push(mime_type);
+    } else {
+        metadata.truncated = true;
+    }
 }
 
 /// Which of this client's selection sources an event belongs to.
@@ -96,17 +112,17 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
     }
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for State {
+impl Dispatch<wl_callback::WlCallback, u64> for State {
     fn event(
         state: &mut Self,
         _: &wl_callback::WlCallback,
         event: wl_callback::Event,
-        _: &(),
+        generation: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            state.synced = true;
+            acknowledge_sync(state, *generation);
         }
     }
 }
@@ -162,7 +178,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
                     }
                 }
                 if state.offers.len() < MAX_OFFERS {
-                    state.offers.push((id, Vec::new()));
+                    state.offers.push((id, ClipboardOfferMetadata::default()));
                 } else {
                     id.destroy();
                 }
@@ -188,9 +204,9 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
 /// every selection it has observed until its fixed registry cap is reached.
 fn prune_offers_to_selection(state: &mut State, selected: Option<&ExtDataControlOfferV1>) {
     let mut retained = Vec::with_capacity(usize::from(selected.is_some()));
-    for (offer, mime_types) in state.offers.drain(..) {
+    for (offer, metadata) in state.offers.drain(..) {
         if Some(&offer) == selected {
-            retained.push((offer, mime_types));
+            retained.push((offer, metadata));
         } else {
             offer.destroy();
         }
@@ -208,10 +224,8 @@ impl Dispatch<ExtDataControlOfferV1, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
-            if let Some((_, types)) = state.offers.iter_mut().find(|(known, _)| known == offer) {
-                if types.len() < MAX_TYPES_PER_OFFER {
-                    types.push(mime_type);
-                }
+            if let Some((_, metadata)) = state.offers.iter_mut().find(|(known, _)| known == offer) {
+                record_mime_type(metadata, mime_type);
             }
         }
     }
@@ -296,13 +310,9 @@ pub(super) fn read(deadline: Instant, max_bytes: usize) -> NativeRead {
     };
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
-    let display = connection.display();
-    let registry = display.get_registry(&handle, ());
-    display.sync(&handle, ());
+    let registry = connection.display().get_registry(&handle, ());
     let mut state = State::default();
-    if !dispatch_until(&connection, &mut queue, &mut state, deadline, |state| {
-        state.synced
-    }) {
+    if !sync_offer_events(&connection, &mut queue, &mut state, deadline) {
         return NativeRead::Unsupported;
     }
     let (Some((seat_name, seat_version)), Some((manager_name, _))) = (state.seat, state.manager)
@@ -348,6 +358,10 @@ const OWNERSHIP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_m
 
 /// Progress of a paste session, sent to the output worker.
 pub(super) enum PasteEvent {
+    /// The worker is about to call `set_selection` with the temporary offer.
+    /// This event is sent before the request so the caller can distinguish a
+    /// confirmed pre-mutation failure from a preparation timeout.
+    MutationStarted,
     /// The snippet is now the clipboard selection; press the paste key.
     Ready,
     /// Paste mode cannot be used; nothing on the clipboard was changed.
@@ -410,13 +424,9 @@ impl DataDevice {
         };
         let mut queue = connection.new_event_queue();
         let handle = queue.handle();
-        let display = connection.display();
-        let registry = display.get_registry(&handle, ());
-        display.sync(&handle, ());
+        let registry = connection.display().get_registry(&handle, ());
         let mut state = State::default();
-        if !dispatch_until(&connection, &mut queue, &mut state, deadline, |state| {
-            state.synced
-        }) {
+        if !sync_offer_events(&connection, &mut queue, &mut state, deadline) {
             return Err("the compositor did not answer");
         }
         let (Some((seat_name, seat_version)), Some((manager_name, _))) =
@@ -556,6 +566,11 @@ pub(super) fn paste_session(
     if state.finished {
         return unavailable("the current clipboard selection changed while being inspected");
     }
+    if selected_offer_metadata_is_incomplete(&state) {
+        return unavailable(
+            "the clipboard advertises too many MIME types to verify that it can be safely restored",
+        );
+    }
     if selected_offer_has_sensitive_metadata(&state) {
         return unavailable(
             "the clipboard contains sensitive data whose privacy metadata cannot be preserved",
@@ -566,6 +581,10 @@ pub(super) fn paste_session(
             "the clipboard contains rich or non-text data that temporary paste cannot preserve",
         );
     }
+    // The pipe read below does not dispatch Wayland events. Save the observed
+    // generation so that ownership changes queued while the owner serves the
+    // bytes are rejected before we publish our temporary selection.
+    let snapshot_generation = state.selection_generation;
     // Only selections represented entirely by the text MIME types we offer
     // during restoration can be saved and reconstructed without dropping
     // formatting, file-transfer semantics, or application-specific data.
@@ -579,6 +598,17 @@ pub(super) fn paste_session(
         }
         None => return unavailable("the current clipboard selection was not announced"),
     };
+    // Drain events and wait for a compositor sync callback after snapshot
+    // acquisition. This closes the avoidable interval where a newer selection
+    // is already announced but has not yet been processed. The protocol has
+    // no compare-and-set operation, so a final race with a later copy remains.
+    if !sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline)
+        || !snapshot_is_current(&state, snapshot_generation)
+    {
+        return unavailable(
+            "the clipboard selection changed or could not be revalidated after it was read",
+        );
+    }
     for (offer, _) in state.offers.drain(..) {
         offer.destroy();
     }
@@ -594,8 +624,13 @@ pub(super) fn paste_session(
         state => state,
     };
     debug_assert_eq!(selection_state, ClipboardSelectionState::MutationPending);
-    let generation_before_request = state.selection_generation;
+    let generation_before_request = snapshot_generation;
     let owned_generation = generation_before_request.saturating_add(1);
+    // Publish the transaction boundary before asking the compositor to mutate
+    // the selection. If the caller has already gone away, don't mutate at all.
+    if events.send(PasteEvent::MutationStarted).is_err() {
+        return;
+    }
     device.set_selection(Some(&paste_source));
     let sync_acknowledged =
         sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline);
@@ -783,9 +818,13 @@ fn selection_complete(state: &State) -> bool {
         Some(Some(selected)) => state
             .offers
             .iter()
-            .any(|(offer, mime_types)| offer == selected && !mime_types.is_empty()),
+            .any(|(offer, metadata)| offer == selected && !metadata.mime_types.is_empty()),
         None => false,
     }
+}
+
+fn snapshot_is_current(state: &State, snapshot_generation: u64) -> bool {
+    !state.finished && state.selection_generation == snapshot_generation
 }
 
 fn sync_offer_events(
@@ -794,17 +833,38 @@ fn sync_offer_events(
     state: &mut State,
     deadline: Instant,
 ) -> bool {
-    state.synced = false;
-    connection.display().sync(&queue.handle(), ());
-    connection.flush().is_ok()
-        && dispatch_until(connection, queue, state, deadline, |state| state.synced)
+    let generation = state.next_sync_generation.wrapping_add(1);
+    state.next_sync_generation = generation;
+    state.waiting_sync_generation = Some(generation);
+    state.completed_sync_generation = None;
+    connection.display().sync(&queue.handle(), generation);
+    let completed = connection.flush().is_ok()
+        && dispatch_until(connection, queue, state, deadline, |state| {
+            state.completed_sync_generation == Some(generation)
+        });
+    if state.waiting_sync_generation == Some(generation) {
+        state.waiting_sync_generation = None;
+    }
+    if state.completed_sync_generation == Some(generation) {
+        state.completed_sync_generation = None;
+    }
+    completed
+}
+
+fn acknowledge_sync(state: &mut State, generation: u64) {
+    if state.waiting_sync_generation == Some(generation) {
+        state.completed_sync_generation = Some(generation);
+    }
 }
 
 /// Drain every Wayland event currently available without blocking. This is
 /// called immediately before a restoration request so queued selection and
 /// cancellation events invalidate a stale generation before we act on it.
-fn dispatch_available(queue: &mut EventQueue<State>, state: &mut State) -> bool {
+fn dispatch_available(queue: &mut EventQueue<State>, state: &mut State, deadline: Instant) -> bool {
     loop {
+        if !dispatch_is_live(Instant::now(), deadline, state.finished) {
+            return false;
+        }
         if queue.dispatch_pending(state).is_err() {
             return false;
         }
@@ -831,6 +891,14 @@ fn dispatch_available(queue: &mut EventQueue<State>, state: &mut State) -> bool 
             }
         }
     }
+}
+
+fn dispatch_is_live(now: Instant, deadline: Instant, finished: bool) -> bool {
+    !finished && now < deadline
+}
+
+fn restore_wait_should_wake(state: &State) -> bool {
+    state.finished || !state.source_events.is_empty()
 }
 
 /// Confirm the temporary source remains the current selection. A completed
@@ -891,7 +959,24 @@ fn selected_offer_has_sensitive_metadata(state: &State) -> bool {
         .offers
         .iter()
         .find(|(offer, _)| offer == selected)
-        .is_some_and(|(_, mime_types)| has_sensitive_privacy_metadata(mime_types))
+        .is_some_and(|(_, metadata)| has_sensitive_privacy_metadata(&metadata.mime_types))
+}
+
+fn selected_offer_metadata_is_incomplete(state: &State) -> bool {
+    let Some(Some(selected)) = state.selection.as_ref() else {
+        return false;
+    };
+    offer_metadata_is_incomplete(
+        state
+            .offers
+            .iter()
+            .find(|(offer, _)| offer == selected)
+            .map(|(_, metadata)| metadata),
+    )
+}
+
+fn offer_metadata_is_incomplete(metadata: Option<&ClipboardOfferMetadata>) -> bool {
+    metadata.is_none_or(|metadata| metadata.truncated)
 }
 
 fn has_sensitive_privacy_metadata(mime_types: &[String]) -> bool {
@@ -908,7 +993,7 @@ fn selected_offer_has_unsupported_representation(state: &State) -> bool {
         .offers
         .iter()
         .find(|(offer, _)| offer == selected)
-        .is_some_and(|(_, mime_types)| has_unsupported_representation(mime_types))
+        .is_some_and(|(_, metadata)| has_unsupported_representation(&metadata.mime_types))
 }
 
 fn has_unsupported_representation(mime_types: &[String]) -> bool {
@@ -935,7 +1020,9 @@ fn restore(
 ) -> ClipboardSelectionState {
     let handle = queue.handle();
     if let Some((expected_generation, _)) = expected_owner {
-        if !dispatch_available(queue, state) || state.finished {
+        if !dispatch_available(queue, state, Instant::now() + OWNERSHIP_CHECK_TIMEOUT)
+            || state.finished
+        {
             let _ = events.send(PasteEvent::ClipboardUncertain(
                 "clipboard ownership could not be checked immediately before restoration",
             ));
@@ -987,9 +1074,7 @@ fn restore(
     loop {
         // Wake up periodically only to notice a dead connection.
         let tick = Instant::now() + std::time::Duration::from_secs(60);
-        let alive = dispatch_until(connection, queue, state, tick, |state| {
-            !state.source_events.is_empty()
-        });
+        let alive = dispatch_until(connection, queue, state, tick, restore_wait_should_wake);
         for (tag, event) in std::mem::take(&mut state.source_events) {
             match (tag, event) {
                 (SourceTag::Restore, SourceEvent::Send { fd, .. }) => {
@@ -1012,6 +1097,12 @@ fn restore(
                 }
                 _ => {}
             }
+        }
+        if state.finished {
+            source.destroy();
+            let _ = connection.flush();
+            let _ = events.send(PasteEvent::RestoreFailed);
+            return ClipboardSelectionState::RestoreFailed;
         }
         if !alive && connection.flush().is_err() {
             return ClipboardSelectionState::RestoreFailed;
@@ -1051,8 +1142,10 @@ fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> 
             }
             Ok(count) => {
                 bytes = &bytes[count..];
-                if Instant::now() >= deadline {
-                    return ClipboardTransfer::TimedOut;
+                if let Some(outcome) =
+                    write_progress_outcome(bytes.len(), total_bytes, Instant::now() >= deadline)
+                {
+                    return outcome;
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
@@ -1100,6 +1193,22 @@ fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> 
     }
 }
 
+fn write_progress_outcome(
+    bytes_remaining: usize,
+    total_bytes: usize,
+    deadline_expired: bool,
+) -> Option<ClipboardTransfer> {
+    if bytes_remaining == 0 {
+        Some(ClipboardTransfer::Complete {
+            bytes_written: total_bytes,
+        })
+    } else if deadline_expired {
+        Some(ClipboardTransfer::TimedOut)
+    } else {
+        None
+    }
+}
+
 fn receive_text(
     connection: &Connection,
     state: &State,
@@ -1107,7 +1216,12 @@ fn receive_text(
     max_bytes: usize,
 ) -> Option<String> {
     let offer = state.selection.as_ref()?.as_ref()?;
-    let types = &state.offers.iter().find(|(known, _)| known == offer)?.1;
+    let types = &state
+        .offers
+        .iter()
+        .find(|(known, _)| known == offer)?
+        .1
+        .mime_types;
     let mime_type = TEXT_TYPES
         .iter()
         .find(|wanted| types.iter().any(|offered| offered == *wanted))?;
@@ -1207,6 +1321,14 @@ mod tests {
 
     #[test]
     fn clipboard_pipe_writer_reports_complete_failed_and_timed_out_transfers() {
+        assert_eq!(
+            write_progress_outcome(0, 12, true),
+            Some(ClipboardTransfer::Complete { bytes_written: 12 })
+        );
+        assert_eq!(
+            write_progress_outcome(1, 12, true),
+            Some(ClipboardTransfer::TimedOut)
+        );
         let (reader, writer) = std::io::pipe().unwrap();
         assert_eq!(
             write_all_with_deadline(
@@ -1243,6 +1365,23 @@ mod tests {
             ),
             ClipboardTransfer::TimedOut
         );
+    }
+
+    #[test]
+    fn bounded_dispatch_stops_at_deadline_or_finished_device() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(dispatch_is_live(Instant::now(), deadline, false));
+        assert!(!dispatch_is_live(deadline, deadline, false));
+        assert!(!dispatch_is_live(Instant::now(), deadline, true));
+    }
+
+    #[test]
+    fn finished_data_device_wakes_the_restoration_service_loop() {
+        let state = State {
+            finished: true,
+            ..State::default()
+        };
+        assert!(restore_wait_should_wake(&state));
     }
 
     #[test]
@@ -1301,5 +1440,48 @@ mod tests {
             selection_state_after_sync(true, false, 8, 8),
             ClipboardSelectionState::OwnershipUncertain
         );
+    }
+
+    #[test]
+    fn snapshot_is_rejected_when_selection_generation_changes_during_read() {
+        let mut state = State {
+            selection_generation: 12,
+            ..State::default()
+        };
+        assert!(snapshot_is_current(&state, 12));
+        state.selection_generation += 1;
+        assert!(!snapshot_is_current(&state, 12));
+        state.finished = true;
+        assert!(!snapshot_is_current(&state, 13));
+    }
+
+    #[test]
+    fn delayed_sync_callback_cannot_acknowledge_a_newer_request() {
+        let mut state = State {
+            next_sync_generation: 2,
+            waiting_sync_generation: Some(2),
+            ..State::default()
+        };
+
+        // Generation 1 timed out; its callback arrives after request 2 began.
+        acknowledge_sync(&mut state, 1);
+        assert_eq!(state.completed_sync_generation, None);
+
+        acknowledge_sync(&mut state, 2);
+        assert_eq!(state.completed_sync_generation, Some(2));
+    }
+
+    #[test]
+    fn truncated_mime_type_lists_are_marked_incomplete() {
+        let mut metadata = ClipboardOfferMetadata::default();
+        for index in 0..MAX_TYPES_PER_OFFER {
+            record_mime_type(&mut metadata, format!("text/type-{index}"));
+        }
+        assert!(!offer_metadata_is_incomplete(Some(&metadata)));
+
+        record_mime_type(&mut metadata, SECRET_HINT_TYPE.to_owned());
+        assert!(metadata.truncated);
+        assert!(offer_metadata_is_incomplete(Some(&metadata)));
+        assert!(offer_metadata_is_incomplete(None));
     }
 }

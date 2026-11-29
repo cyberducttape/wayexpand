@@ -245,6 +245,15 @@ impl PasteInjector {
                 Ok(true)
             }
             PasteOutcome::Unavailable(reason) => {
+                if !allows_typing_fallback(text) {
+                    return Err(InjectorError {
+                        backend: name,
+                        message: format!(
+                            "terminal clipboard paste was unavailable ({reason}); multiline text was left untyped to avoid converting newlines into Enter key presses"
+                        ),
+                        retryable: false,
+                    });
+                }
                 FALLBACKS.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     reason,
@@ -279,6 +288,10 @@ impl PasteInjector {
             }),
         }
     }
+}
+
+fn allows_typing_fallback(text: &str) -> bool {
+    !text.contains(['\n', '\r'])
 }
 
 impl TextInjector for PasteInjector {
@@ -455,5 +468,12 @@ mod tests {
             ..InjectorCapabilities::default()
         });
         assert_eq!(unchanged.max_text_chars, 8);
+    }
+
+    #[test]
+    fn multiline_text_never_falls_back_to_individual_keystrokes() {
+        assert!(!allows_typing_fallback("first\nsecond"));
+        assert!(!allows_typing_fallback("first\rsecond"));
+        assert!(allows_typing_fallback("single line"));
     }
 }

@@ -4603,6 +4603,7 @@ dependencies = [
  "sha2",
  "thiserror 2.0.21",
  "toml",
+ "toml_edit",
  "unicode-general-category",
  "unicode-normalization",
  "unicode-segmentation",

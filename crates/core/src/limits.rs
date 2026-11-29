@@ -11,8 +11,8 @@ pub const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_EXPANSIONS: usize = 10_000;
 /// Hotkeys per configuration.
 pub const MAX_HOTKEYS: usize = 1_024;
-/// Aggregate source files considered by one fleet load, including pack review
-/// metadata and fixtures.
+/// Aggregate source files and directory entries considered by one fleet load,
+/// including pack review metadata and fixtures.
 pub const MAX_FLEET_FILES: usize = 4_096;
 /// Aggregate bytes statted before a fleet load begins parsing sources.
 pub const MAX_FLEET_SOURCE_BYTES: u64 = 64 * 1024 * 1024;

@@ -1138,6 +1138,40 @@ pub fn template_variables(template: &str) -> Vec<&str> {
     names
 }
 
+/// Semantic identities derived from the renderer's variable parser. Keeping
+/// this mapping beside [`parse_variable`] makes wrappers such as `shellq:`
+/// retain their privacy and pack-capability requirements.
+pub(crate) enum ParsedTemplateVariable {
+    Clipboard,
+    Environment,
+    SessionContext,
+    FormField,
+    Snippet(String),
+    Other,
+    Invalid,
+}
+
+pub(crate) fn parsed_template_variables(template: &str) -> Vec<ParsedTemplateVariable> {
+    template_variables(template)
+        .into_iter()
+        .map(|name| match parse_variable(name) {
+            Ok(Variable::Clipboard) => ParsedTemplateVariable::Clipboard,
+            Ok(Variable::Env(_) | Variable::ShellQuotedEnv(_)) => {
+                ParsedTemplateVariable::Environment
+            }
+            Ok(Variable::SessionContext(_) | Variable::ShellQuotedSessionContext(_)) => {
+                ParsedTemplateVariable::SessionContext
+            }
+            Ok(Variable::Field(_) | Variable::ShellQuotedField(_)) => {
+                ParsedTemplateVariable::FormField
+            }
+            Ok(Variable::Snippet(trigger)) => ParsedTemplateVariable::Snippet(trigger),
+            Ok(_) => ParsedTemplateVariable::Other,
+            Err(_) => ParsedTemplateVariable::Invalid,
+        })
+        .collect()
+}
+
 /// A doubled `{{{{` renders as a literal `{{`, and a doubled `}}}}` outside a
 /// marker as a literal `}}`, so Jinja, Go and Helm templates (Ansible
 /// playbooks, Compose files, charts) can be written as snippets.
