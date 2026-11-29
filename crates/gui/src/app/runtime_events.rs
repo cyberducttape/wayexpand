@@ -67,6 +67,18 @@ impl GuiApp {
                             } else {
                                 self.start_setup();
                             }
+                        } else if super::setup::consent_guided_setup_backend(
+                            self.route_plan.as_ref(),
+                        )
+                        .is_some()
+                        {
+                            // A fresh probe can discover a consent-required
+                            // route without making it the automatic
+                            // recommendation. Continue through the same
+                            // consent-aware flow as the initial Turn on
+                            // action instead of reporting that no route
+                            // exists.
+                            self.start_guided_setup();
                         } else {
                             self.status = Status::warning(self.strings.setup_no_route_available());
                             self.diagnostics_open = true;
