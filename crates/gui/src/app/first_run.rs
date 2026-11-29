@@ -1433,6 +1433,16 @@ impl GuiApp {
                                     self.strings.confirmed_in_application(application)
                                 },
                             );
+                            if self.onboarding_visible
+                                && theme::primary_button(
+                                    ui,
+                                    palette,
+                                    self.strings.onboarding_finish(),
+                                )
+                                .clicked()
+                            {
+                                self.finish_onboarding();
+                            }
                         } else if test_snippet.is_none() {
                             ui.label(
                                 RichText::new(self.strings.first_run_test_needs_snippet())
