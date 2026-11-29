@@ -4,6 +4,7 @@ use crate::*;
 use std::{
     io::Read,
     os::fd::AsRawFd,
+    os::unix::ffi::OsStringExt,
     process::{ChildStderr, ChildStdout},
 };
 use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
@@ -348,12 +349,14 @@ fn run_user_systemctl(
 
 fn run_portal_token_reset(
     config_path: &std::path::Path,
+    portal_token_path: &std::path::Path,
     timeout: Duration,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let cli = runtime::cli_executable();
     let mut command = std::process::Command::new(&cli);
     configure_cli_task_command(&mut command, config_path);
+    command.env("WAYEXPAND_PORTAL_TOKEN_PATH", portal_token_path);
     configure_process_group(&mut command);
     let child = command
         .args(["portal", "reset"])
@@ -408,6 +411,60 @@ fn run_portal_token_reset(
             }
         }
     }
+}
+
+fn active_service_portal_token_path(unit: &str) -> Result<std::path::PathBuf, String> {
+    let output = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "--no-pager",
+            "show",
+            "--property=MainPID",
+            "--value",
+            unit,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|error| format!("could not inspect {unit}: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("systemd could not inspect {unit}"));
+    }
+    let pid = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != 0)
+        .ok_or_else(|| format!("systemd did not report an active process for {unit}"))?;
+    let environment = std::fs::read(format!("/proc/{pid}/environ"))
+        .map_err(|error| format!("could not read {unit}'s runtime environment: {error}"))?;
+    let value = |name: &str| {
+        let mut prefix = name.as_bytes().to_vec();
+        prefix.push(b'=');
+        environment
+            .split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(prefix.as_slice()))
+            .map(|value| std::ffi::OsString::from_vec(value.to_vec()))
+    };
+    if let Some(path) = value("WAYEXPAND_PORTAL_TOKEN_PATH") {
+        let path = std::path::PathBuf::from(path);
+        return path
+            .is_absolute()
+            .then_some(path)
+            .ok_or_else(|| format!("{unit} has a non-absolute portal token path"));
+    }
+    if let Some(config_home) = value("XDG_CONFIG_HOME")
+        .filter(|path| path.to_str().is_some())
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(config_home.join("wayexpand").join("libei-portal-token"));
+    }
+    value("HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".config/wayexpand/libei-portal-token"))
+        .ok_or_else(|| format!("{unit} has no usable portal token path environment"))
 }
 
 impl GuiApp {
@@ -1577,6 +1634,8 @@ impl GuiApp {
                             "{worker_unit} is not active; refusing to start a different route implicitly"
                         ));
                     }
+                    let portal_token_path =
+                        active_service_portal_token_path(&worker_unit)?;
                     let stopped = run_user_systemctl(
                         &["--user", "stop", worker_unit.as_str()],
                         Duration::from_secs(60),
@@ -1604,6 +1663,7 @@ impl GuiApp {
                     }
                     if let Err(error) = run_portal_token_reset(
                         &config_path,
+                        &portal_token_path,
                         Duration::from_secs(15),
                         &worker_cancel,
                     ) {
