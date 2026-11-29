@@ -20,6 +20,7 @@ impl GuiApp {
         &mut self,
         completion: Option<bool>,
         tutorial_created: bool,
+        test_required: Option<bool>,
     ) -> Result<(), String> {
         let config_identity = crate::settings::config_identity(&self.path);
         let mut completed_for = self.onboarding_completed_for.clone();
@@ -38,15 +39,32 @@ impl GuiApp {
                 .iter()
                 .any(|identity| crate::settings::matches_config_identity(identity, &self.path))
         {
-            tutorial_created_for.push(config_identity);
+            tutorial_created_for.push(config_identity.clone());
+        }
+        let mut test_required_for = self.onboarding_test_required_for.clone();
+        if let Some(required) = test_required {
+            if required {
+                if !test_required_for
+                    .iter()
+                    .any(|identity| crate::settings::matches_config_identity(identity, &self.path))
+                {
+                    test_required_for.push(config_identity);
+                }
+            } else {
+                test_required_for.retain(|identity| {
+                    !crate::settings::matches_config_identity(identity, &self.path)
+                });
+            }
         }
         crate::settings::save_onboarding_state(&crate::settings::OnboardingState {
             completed_for: completed_for.clone(),
             tutorial_created_for: tutorial_created_for.clone(),
+            test_required_for: test_required_for.clone(),
             has_persisted_state: true,
         })?;
         self.onboarding_completed_for = completed_for;
         self.onboarding_test_snippet_created_for = tutorial_created_for;
+        self.onboarding_test_required_for = test_required_for;
         if let Some(completion) = completion {
             self.onboarding_completed = completion;
         }

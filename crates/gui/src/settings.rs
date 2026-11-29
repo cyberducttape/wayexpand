@@ -33,6 +33,7 @@ pub(crate) struct GuiPrefs {
 pub(crate) struct OnboardingState {
     pub(crate) completed_for: Vec<String>,
     pub(crate) tutorial_created_for: Vec<String>,
+    pub(crate) test_required_for: Vec<String>,
     pub(crate) has_persisted_state: bool,
 }
 
@@ -43,6 +44,8 @@ struct StoredOnboardingState {
     completed_for: Vec<String>,
     #[serde(default)]
     tutorial_created_for: Vec<String>,
+    #[serde(default)]
+    test_required_for: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -145,6 +148,7 @@ fn load_onboarding_state_from(path: &std::path::Path) -> OnboardingState {
     OnboardingState {
         completed_for: stored.completed_for,
         tutorial_created_for: stored.tutorial_created_for,
+        test_required_for: stored.test_required_for,
         has_persisted_state: true,
     }
 }
@@ -162,6 +166,7 @@ fn save_onboarding_state_at(path: &std::path::Path, state: &OnboardingState) -> 
     let stored = StoredOnboardingState {
         completed_for: state.completed_for.clone(),
         tutorial_created_for: state.tutorial_created_for.clone(),
+        test_required_for: state.test_required_for.clone(),
     };
     let contents = toml_edit::ser::to_string_pretty(&stored)
         .map_err(|error| format!("could not serialize onboarding state: {error}"))?;
@@ -220,6 +225,16 @@ pub(crate) fn onboarding_completion_for_config(
         }
     }
     migrate_onboarding_completion(config_path, false, &mut state.completed_for)
+}
+
+pub(crate) fn onboarding_test_required_for_config(
+    config_path: &std::path::Path,
+    state: &OnboardingState,
+) -> bool {
+    state
+        .test_required_for
+        .iter()
+        .any(|identity| matches_config_identity(identity, config_path))
 }
 
 /// Saves display preferences atomically. A failure is returned to the caller
@@ -375,6 +390,7 @@ mod tests {
         let state = OnboardingState {
             completed_for: vec!["/profiles/infra.toml".into()],
             tutorial_created_for: vec!["/profiles/infra.toml".into()],
+            test_required_for: vec!["/profiles/infra.toml".into()],
             has_persisted_state: true,
         };
         save_onboarding_state_at(&path, &state).unwrap();
@@ -383,6 +399,7 @@ mod tests {
         assert!(loaded.has_persisted_state);
         assert_eq!(loaded.completed_for, state.completed_for);
         assert_eq!(loaded.tutorial_created_for, state.tutorial_created_for);
+        assert_eq!(loaded.test_required_for, state.test_required_for);
         fs::remove_dir_all(directory).unwrap();
     }
 

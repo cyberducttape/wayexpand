@@ -258,7 +258,7 @@ impl GuiApp {
         {
             return Ok(());
         }
-        self.persist_onboarding_state(None, true)
+        self.persist_onboarding_state(None, true, None)
     }
 
     /// Persist the pending-test state so a previously completed guide reopens
@@ -270,7 +270,8 @@ impl GuiApp {
         self.desktop_test_verified = false;
         self.desktop_test_verified_application = None;
         self.ensure_onboarding_test_snippet();
-        self.persist_onboarding_state(Some(false), false).err()
+        self.persist_onboarding_state(Some(false), false, Some(true))
+            .err()
     }
 
     pub(super) fn start_onboarding_desktop_test(&mut self) {
@@ -564,7 +565,7 @@ impl GuiApp {
     }
 
     fn persist_onboarding(&mut self, message: &str) {
-        let result = self.persist_onboarding_state(Some(true), false);
+        let result = self.persist_onboarding_state(Some(true), false, Some(false));
         self.finish_onboarding_persistence(message, result);
     }
 

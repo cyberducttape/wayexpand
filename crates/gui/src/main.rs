@@ -590,6 +590,7 @@ struct GuiApp {
     onboarding_completed_for: Vec<String>,
     onboarding_completed: bool,
     onboarding_test_snippet_created_for: Vec<String>,
+    onboarding_test_required_for: Vec<String>,
     legacy_onboarding_completed: bool,
     legacy_onboarding_test_snippet_created_for: Option<String>,
     /// The post-setup desktop test must be completed before onboarding can
@@ -910,10 +911,14 @@ impl GuiApp {
         let mut onboarding_state = load_onboarding_state();
         let onboarding_completed =
             onboarding_completion_for_config(&path, &prefs, &mut onboarding_state);
+        let desktop_test_dialog_required =
+            settings::onboarding_test_required_for_config(&path, &onboarding_state);
+        let onboarding_completed = onboarding_completed && !desktop_test_dialog_required;
         // Show the guide until setup is completed or explicitly skipped. It
         // used to depend on the library being empty, so a migrated library
         // (Espanso import, another machine) never saw it.
-        let onboarding_visible = gnome_setup_resume_pending || !onboarding_completed;
+        let onboarding_visible =
+            gnome_setup_resume_pending || desktop_test_dialog_required || !onboarding_completed;
         let settings_font_scale = prefs.font_scale;
         let strings = Strings::new(prefs.language);
         Ok(Self {
@@ -1065,9 +1070,10 @@ impl GuiApp {
             onboarding_completed_for: onboarding_state.completed_for,
             onboarding_completed,
             onboarding_test_snippet_created_for: onboarding_state.tutorial_created_for,
+            onboarding_test_required_for: onboarding_state.test_required_for,
             legacy_onboarding_completed: prefs.onboarding_completed,
             legacy_onboarding_test_snippet_created_for: prefs.onboarding_test_snippet_created_for,
-            desktop_test_dialog_required: false,
+            desktop_test_dialog_required,
             gnome_setup_resume_pending,
             onboarding_show_troubleshooting: false,
             language: prefs.language,
