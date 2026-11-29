@@ -67,7 +67,17 @@ pub(super) fn save_preserving_source(
         refusal_notifications,
     );
 
-    Config::save_text_if_revision_matches(path, &document.to_string(), expected)
+    let rendered = document.to_string();
+    ensure_semantic_round_trip(&rendered, updated)?;
+    Config::save_text_if_revision_matches(path, &rendered, expected)
+}
+
+fn ensure_semantic_round_trip(rendered: &str, updated: &Config) -> Result<(), ConfigError> {
+    let reparsed = Config::parse(rendered)?;
+    if reparsed != *updated {
+        return Err(ConfigError::FormatPreservingEdit);
+    }
+    Ok(())
 }
 
 fn patch_expansions(
@@ -211,6 +221,23 @@ fn copy_item_decor(existing: &Item, replacement: &mut Item) {
             replacement.decor_mut().clone_from(existing.decor());
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semantic_round_trip_rejects_a_dropped_setting_update() {
+        let rendered = Config::parse("").unwrap();
+        let mut updated = rendered.clone();
+        updated.settings.allow_clipboard = true;
+
+        assert!(matches!(
+            ensure_semantic_round_trip(&toml::to_string(&rendered).unwrap(), &updated),
+            Err(ConfigError::FormatPreservingEdit)
+        ));
     }
 }
 
