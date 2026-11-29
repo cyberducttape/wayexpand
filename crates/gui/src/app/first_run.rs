@@ -1977,8 +1977,9 @@ mod guided_setup_tests {
     fn no_route_help_only_recommends_quick_picker_when_it_is_available() {
         let strings = crate::lang::Strings::new(crate::lang::Language::English);
         let copy_fallback = strings.onboarding_no_automatic_route_help(true, true);
-        assert!(copy_fallback.contains("use Quick Picker above"));
-        assert!(copy_fallback.contains("the rest of WayExpand remain available"));
+        assert!(copy_fallback.contains("Use Quick Picker above"));
+        assert!(copy_fallback
+            .contains("Your snippet library and the rest of WayExpand remain available"));
 
         let no_snippets = strings.onboarding_no_automatic_route_help(false, true);
         assert!(no_snippets.contains("Add or import a snippet"));
