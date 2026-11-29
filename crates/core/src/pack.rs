@@ -3,12 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -25,6 +25,9 @@ const SIGNATURE_NAMESPACE: &str = "wayexpand-pack";
 const SNIPPETS_DIR: &str = "snippets";
 const SIGNATURE_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SIGNATURE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_SIGNATURE_FILE_BYTES: usize = 64 * 1024;
+const MAX_TRUSTED_SIGNERS_BYTES: usize = 256 * 1024;
+static SIGNATURE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 use crate::limits::{
     MAX_PACK_BYTES, MAX_PACK_MANIFEST_BYTES as MAX_MANIFEST_BYTES,
     MAX_PACK_SNIPPET_FILES as MAX_SNIPPET_FILES,
@@ -259,7 +262,23 @@ pub enum PackError {
 }
 
 fn read_bounded_text(path: &Path, maximum: usize) -> Result<String, PackError> {
-    let metadata = fs::symlink_metadata(path).map_err(|source| PackError::Read {
+    let bytes = read_bounded_bytes(path, maximum)?;
+    String::from_utf8(bytes).map_err(|source| PackError::InvalidUtf8 {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+fn read_bounded_bytes(path: &Path, maximum: usize) -> Result<Vec<u8>, PackError> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = options.open(path).map_err(|source| PackError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let metadata = file.metadata().map_err(|source| PackError::Read {
         path: path.to_owned(),
         source,
     })?;
@@ -274,12 +293,6 @@ fn read_bounded_text(path: &Path, maximum: usize) -> Result<String, PackError> {
             maximum,
         });
     }
-    let mut options = OpenOptions::new();
-    options.read(true).custom_flags(libc::O_NOFOLLOW);
-    let file = options.open(path).map_err(|source| PackError::Read {
-        path: path.to_owned(),
-        source,
-    })?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take((maximum as u64).saturating_add(1))
         .read_to_end(&mut bytes)
@@ -293,15 +306,16 @@ fn read_bounded_text(path: &Path, maximum: usize) -> Result<String, PackError> {
             maximum,
         });
     }
-    String::from_utf8(bytes).map_err(|source| PackError::InvalidUtf8 {
-        path: path.to_owned(),
-        source,
-    })
+    Ok(bytes)
 }
 
 fn read_manifest(path: &Path) -> Result<PackManifest, PackError> {
     let manifest_path = path.join(MANIFEST_FILE);
     let source = read_bounded_text(&manifest_path, MAX_MANIFEST_BYTES)?;
+    parse_manifest_source(&source)
+}
+
+fn parse_manifest_source(source: &str) -> Result<PackManifest, PackError> {
     let manifest: PackManifest = toml::from_str(&source)?;
     if manifest.format_version != 1 {
         return Err(PackError::UnsupportedFormat(manifest.format_version));
@@ -573,7 +587,7 @@ fn read_snippet_configs(path: &Path) -> Result<(Vec<(PathBuf, Config)>, usize), 
             });
         }
         let source = read_bounded_text(&file, MAX_SNIPPET_FILE_BYTES)?;
-        let config = toml::from_str(&source).map_err(|source| PackError::Snippet {
+        let config: Config = toml::from_str(&source).map_err(|source| PackError::Snippet {
             path: file.clone(),
             source,
         })?;
@@ -628,6 +642,327 @@ struct StablePack {
     manifest: PackManifest,
     configs: Vec<(PathBuf, Config)>,
     fingerprint: String,
+}
+
+/// Immutable bytes from which both the pack digest and fleet configuration
+/// are derived. Configs are parsed only after the signature over these bytes
+/// has been accepted.
+struct PackSnapshot {
+    manifest: Vec<u8>,
+    snippets: Vec<(std::ffi::OsString, Vec<u8>)>,
+    review_files: Vec<(String, Vec<u8>)>,
+    signature: Option<Vec<u8>>,
+}
+
+fn read_pack_snapshot(path: &Path) -> Result<PackSnapshot, PackError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| PackError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    if !metadata.file_type().is_dir() {
+        return Err(PackError::NotDirectory(path.to_owned()));
+    }
+
+    let manifest_path = path.join(MANIFEST_FILE);
+    let manifest = read_bounded_bytes(&manifest_path, MAX_MANIFEST_BYTES)?;
+    let snippets_path = path.join(SNIPPETS_DIR);
+    let snippets_metadata = fs::symlink_metadata(&snippets_path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            PackError::MissingSnippets
+        } else {
+            PackError::Read {
+                path: snippets_path.clone(),
+                source,
+            }
+        }
+    })?;
+    if !snippets_metadata.file_type().is_dir() || snippets_metadata.file_type().is_symlink() {
+        return Err(PackError::MissingSnippets);
+    }
+
+    let mut entries = fs::read_dir(&snippets_path)
+        .map_err(|source| PackError::Read {
+            path: snippets_path.clone(),
+            source,
+        })?
+        .map(|entry| {
+            entry.map_err(|source| PackError::Read {
+                path: snippets_path.clone(),
+                source,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if entries.len() > MAX_SNIPPET_FILES {
+        return Err(PackError::TooManyFiles {
+            maximum: MAX_SNIPPET_FILES,
+        });
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+
+    let mut snippets = Vec::new();
+    let mut aggregate_bytes = manifest.len();
+    for entry in entries {
+        let filename = entry.file_name();
+        let file = entry.path();
+        let metadata = fs::symlink_metadata(&file).map_err(|source| PackError::Read {
+            path: file.clone(),
+            source,
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return Err(PackError::InvalidFile { path: file });
+        }
+        if Path::new(&filename)
+            .extension()
+            .is_some_and(|extension| extension == "toml")
+        {
+            let bytes = read_bounded_bytes(&file, MAX_SNIPPET_FILE_BYTES)?;
+            aggregate_bytes =
+                aggregate_bytes
+                    .checked_add(bytes.len())
+                    .ok_or(PackError::PackTooLarge {
+                        maximum: MAX_PACK_BYTES,
+                    })?;
+            if aggregate_bytes > MAX_PACK_BYTES {
+                return Err(PackError::PackTooLarge {
+                    maximum: MAX_PACK_BYTES,
+                });
+            }
+            snippets.push((filename, bytes));
+        }
+    }
+
+    let manifest_text = String::from_utf8(manifest.clone()).ok();
+    let has_verification = manifest_text
+        .as_deref()
+        .and_then(|source| toml::from_str::<PackManifest>(source).ok())
+        .is_some_and(|manifest| manifest.verification.is_some());
+    let mut review_files = Vec::new();
+    let mut review_bytes = 0usize;
+    if has_verification {
+        for directory in ["examples", "tests"] {
+            let review_dir = path.join(directory);
+            match fs::symlink_metadata(&review_dir) {
+                Ok(metadata) if metadata.file_type().is_dir() => {
+                    collect_snapshot_review_files(
+                        path,
+                        &review_dir,
+                        &mut review_files,
+                        &mut review_bytes,
+                    )?;
+                }
+                Ok(_) => return Err(PackError::InvalidFile { path: review_dir }),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(PackError::Read {
+                        path: review_dir,
+                        source,
+                    })
+                }
+            }
+        }
+    }
+    review_files.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let signature_path = path.join(SIGNATURE_FILE);
+    let signature = match fs::symlink_metadata(&signature_path) {
+        Ok(metadata) if metadata.file_type().is_file() && !metadata.file_type().is_symlink() => {
+            Some(read_bounded_bytes(
+                &signature_path,
+                MAX_SIGNATURE_FILE_BYTES,
+            )?)
+        }
+        Ok(_) => {
+            return Err(PackError::InvalidFile {
+                path: signature_path,
+            })
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(PackError::Read {
+                path: signature_path,
+                source,
+            })
+        }
+    };
+
+    Ok(PackSnapshot {
+        manifest,
+        snippets,
+        review_files,
+        signature,
+    })
+}
+
+fn collect_snapshot_review_files(
+    pack_root: &Path,
+    directory: &Path,
+    files: &mut Vec<(String, Vec<u8>)>,
+    total_bytes: &mut usize,
+) -> Result<(), PackError> {
+    let mut entries = fs::read_dir(directory)
+        .map_err(|source| PackError::Read {
+            path: directory.to_owned(),
+            source,
+        })?
+        .map(|entry| {
+            entry.map_err(|source| PackError::Read {
+                path: directory.to_owned(),
+                source,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let file = entry.path();
+        let metadata = fs::symlink_metadata(&file).map_err(|source| PackError::Read {
+            path: file.clone(),
+            source,
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(PackError::InvalidFile { path: file });
+        }
+        if metadata.file_type().is_dir() {
+            collect_snapshot_review_files(pack_root, &file, files, total_bytes)?;
+            continue;
+        }
+        if !metadata.file_type().is_file() {
+            return Err(PackError::InvalidFile { path: file });
+        }
+        if files.len() >= MAX_SNIPPET_FILES {
+            return Err(PackError::TooManyFiles {
+                maximum: MAX_SNIPPET_FILES,
+            });
+        }
+        let bytes = read_bounded_bytes(&file, MAX_SNIPPET_FILE_BYTES)?;
+        *total_bytes = total_bytes
+            .checked_add(bytes.len())
+            .ok_or(PackError::PackTooLarge {
+                maximum: MAX_PACK_BYTES,
+            })?;
+        if *total_bytes > MAX_PACK_BYTES {
+            return Err(PackError::PackTooLarge {
+                maximum: MAX_PACK_BYTES,
+            });
+        }
+        let relative = file
+            .strip_prefix(pack_root)
+            .expect("collected review file is under pack root");
+        let label = match relative.to_str() {
+            Some(name) => name.to_owned(),
+            None => format!(
+                "\0{}",
+                relative
+                    .as_os_str()
+                    .as_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            ),
+        };
+        files.push((label, bytes));
+    }
+    Ok(())
+}
+
+impl PackSnapshot {
+    fn digest(&self) -> String {
+        let has_verification = String::from_utf8(self.manifest.clone())
+            .ok()
+            .and_then(|source| toml::from_str::<PackManifest>(&source).ok())
+            .is_some_and(|manifest| manifest.verification.is_some());
+        let mut digest = String::from(if has_verification {
+            "wayexpand-pack-digest-v2\n"
+        } else {
+            "wayexpand-pack-digest-v1\n"
+        });
+        append_pack_digest_bytes(&mut digest, &self.manifest, MANIFEST_FILE);
+        for (filename, bytes) in &self.snippets {
+            let label = match filename.to_str() {
+                Some(name) => format!("{SNIPPETS_DIR}/{name}"),
+                None => format!(
+                    "{SNIPPETS_DIR}/\0{}",
+                    filename
+                        .as_bytes()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                ),
+            };
+            append_pack_digest_bytes(&mut digest, bytes, &label);
+        }
+        for (label, bytes) in &self.review_files {
+            append_pack_digest_bytes(&mut digest, bytes, label);
+        }
+        digest
+    }
+}
+
+fn append_pack_digest_bytes(digest: &mut String, bytes: &[u8], label: &str) {
+    use sha2::{Digest, Sha256};
+
+    let hash = Sha256::digest(bytes);
+    let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    digest.push_str(&format!("{hex}  {label}\n"));
+}
+
+fn parse_pack_snapshot(
+    path: &Path,
+    snapshot: &PackSnapshot,
+) -> Result<(PackManifest, Vec<(PathBuf, String, Config)>), PackError> {
+    let manifest_source =
+        String::from_utf8(snapshot.manifest.clone()).map_err(|source| PackError::InvalidUtf8 {
+            path: path.join(MANIFEST_FILE),
+            source,
+        })?;
+    let manifest = parse_manifest_source(&manifest_source)?;
+    let mut configs = Vec::with_capacity(snapshot.snippets.len());
+    let mut snippet_bytes = 0usize;
+    for (filename, bytes) in &snapshot.snippets {
+        let file = path.join(SNIPPETS_DIR).join(filename);
+        snippet_bytes = snippet_bytes
+            .checked_add(bytes.len())
+            .ok_or(PackError::PackTooLarge {
+                maximum: MAX_PACK_BYTES,
+            })?;
+        let source = String::from_utf8(bytes.clone()).map_err(|source| PackError::InvalidUtf8 {
+            path: file.clone(),
+            source,
+        })?;
+        let config: Config = toml::from_str(&source).map_err(|source| PackError::Snippet {
+            path: file.clone(),
+            source,
+        })?;
+        configs.push((file, source, config));
+    }
+    if snapshot.manifest.len().saturating_add(snippet_bytes) > MAX_PACK_BYTES {
+        return Err(PackError::PackTooLarge {
+            maximum: MAX_PACK_BYTES,
+        });
+    }
+    let configs_for_validation = configs
+        .iter()
+        .map(|(file, _, config)| (file.clone(), config.clone()))
+        .collect::<Vec<_>>();
+    check_declared_capabilities(&manifest, &configs_for_validation)?;
+    validate_pack_config(&configs_for_validation)?;
+    Ok((manifest, configs))
+}
+
+/// Verify a pack and return configuration parsed from the exact immutable
+/// snapshot covered by its signature. No contribution reaches the fleet
+/// merger until this function has authenticated the snapshot.
+pub(crate) fn load_signed_pack(
+    path: impl AsRef<Path>,
+    allowed_signers: &Path,
+) -> Result<Vec<(PathBuf, String, Config)>, PackError> {
+    let path = path.as_ref();
+    let snapshot = read_pack_snapshot(path)?;
+    let signature = snapshot.signature.as_deref().ok_or(PackError::Unsigned)?;
+    let signers = read_trusted_signers_snapshot(allowed_signers)?;
+    let digest = snapshot.digest();
+    verify_pack_signature_bytes(signature, &digest, &signers)?;
+    let (_, configs) = parse_pack_snapshot(path, &snapshot)?;
+    Ok(configs)
 }
 
 fn load_pack_stable(path: &Path) -> Result<StablePack, PackError> {
@@ -711,153 +1046,9 @@ fn check_declared_capabilities(
 /// declaration retain the original v1 digest format; fixture-bearing packs
 /// use v2 so their review artifacts are authenticated alongside snippets.
 pub fn pack_digest(path: impl AsRef<Path>) -> Result<String, PackError> {
-    let path = path.as_ref();
-    let files = [MANIFEST_FILE];
-    let snippets = path.join(SNIPPETS_DIR);
-    let mut snippet_files = Vec::new();
-    for entry in fs::read_dir(&snippets).map_err(|source| PackError::Read {
-        path: snippets.clone(),
-        source,
-    })? {
-        let entry = entry.map_err(|source| PackError::Read {
-            path: snippets.clone(),
-            source,
-        })?;
-        let name = entry.file_name();
-        if Path::new(&name)
-            .extension()
-            .is_some_and(|extension| extension == "toml")
-        {
-            snippet_files.push((name, entry.path()));
-        }
-    }
-    snippet_files.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut review_files = Vec::new();
-    let mut review_bytes = 0usize;
-    let manifest = read_bounded_text(&path.join(MANIFEST_FILE), MAX_MANIFEST_BYTES)?;
-    let has_verification = toml::from_str::<PackManifest>(&manifest)
-        .is_ok_and(|manifest| manifest.verification.is_some());
-    if has_verification {
-        for directory in ["examples", "tests"] {
-            let review_dir = path.join(directory);
-            match fs::symlink_metadata(&review_dir) {
-                Ok(metadata) if metadata.file_type().is_dir() => {
-                    collect_review_files(path, &review_dir, &mut review_files, &mut review_bytes)?;
-                }
-                Ok(_) => return Err(PackError::InvalidFile { path: review_dir }),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    return Err(PackError::Read {
-                        path: review_dir,
-                        source,
-                    })
-                }
-            }
-        }
-    }
-    review_files.sort_by(|left, right| left.0.cmp(&right.0));
-    let mut digest = String::from(if has_verification {
-        "wayexpand-pack-digest-v2\n"
-    } else {
-        "wayexpand-pack-digest-v1\n"
-    });
-    for file in files {
-        append_pack_digest_file(&mut digest, &path.join(file), file)?;
-    }
-    for (name, file_path) in snippet_files {
-        let name = match name.to_str() {
-            Some(name) => format!("{SNIPPETS_DIR}/{name}"),
-            // A NUL cannot occur in a filename, making this byte-exact label
-            // unambiguous with every valid UTF-8 filename. Avoid lossy
-            // conversion, which can map distinct names to the same label.
-            None => format!(
-                "{SNIPPETS_DIR}/\0{}",
-                name.as_bytes()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            ),
-        };
-        append_pack_digest_file(&mut digest, &file_path, &name)?;
-    }
-    for (name, file_path) in review_files {
-        append_pack_digest_file(&mut digest, &file_path, &name)?;
-    }
-    Ok(digest)
+    Ok(read_pack_snapshot(path.as_ref())?.digest())
 }
 
-fn collect_review_files(
-    pack_root: &Path,
-    directory: &Path,
-    files: &mut Vec<(String, PathBuf)>,
-    total_bytes: &mut usize,
-) -> Result<(), PackError> {
-    for entry in fs::read_dir(directory).map_err(|source| PackError::Read {
-        path: directory.to_owned(),
-        source,
-    })? {
-        let entry = entry.map_err(|source| PackError::Read {
-            path: directory.to_owned(),
-            source,
-        })?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path).map_err(|source| PackError::Read {
-            path: path.clone(),
-            source,
-        })?;
-        if metadata.file_type().is_symlink() {
-            return Err(PackError::InvalidFile { path });
-        }
-        if metadata.file_type().is_dir() {
-            collect_review_files(pack_root, &path, files, total_bytes)?;
-            continue;
-        }
-        if !metadata.file_type().is_file() {
-            return Err(PackError::InvalidFile { path });
-        }
-        if files.len() >= MAX_SNIPPET_FILES {
-            return Err(PackError::TooManyFiles {
-                maximum: MAX_SNIPPET_FILES,
-            });
-        }
-        if metadata.len() > MAX_SNIPPET_FILE_BYTES as u64 {
-            return Err(PackError::FileTooLarge {
-                path,
-                maximum: MAX_SNIPPET_FILE_BYTES,
-            });
-        }
-        *total_bytes =
-            total_bytes
-                .checked_add(metadata.len() as usize)
-                .ok_or(PackError::PackTooLarge {
-                    maximum: MAX_PACK_BYTES,
-                })?;
-        if *total_bytes > MAX_PACK_BYTES {
-            return Err(PackError::PackTooLarge {
-                maximum: MAX_PACK_BYTES,
-            });
-        }
-        let relative = path
-            .strip_prefix(pack_root)
-            .expect("collected review file is under pack root");
-        let label = match relative.to_str() {
-            Some(name) => name.to_owned(),
-            None => format!(
-                "\0{}",
-                relative
-                    .as_os_str()
-                    .as_bytes()
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            ),
-        };
-        files.push((label, path));
-    }
-    Ok(())
-}
-
-/// Compact stable fingerprint of every file covered by the pack signature.
 pub fn pack_fingerprint(path: impl AsRef<Path>) -> Result<String, PackError> {
     use sha2::{Digest, Sha256};
     let digest = pack_digest(path)?;
@@ -865,16 +1056,6 @@ pub fn pack_fingerprint(path: impl AsRef<Path>) -> Result<String, PackError> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())
-}
-
-fn append_pack_digest_file(digest: &mut String, path: &Path, label: &str) -> Result<(), PackError> {
-    use sha2::{Digest, Sha256};
-
-    let text = read_bounded_text(path, MAX_SNIPPET_FILE_BYTES)?;
-    let hash = Sha256::digest(text.as_bytes());
-    let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
-    digest.push_str(&format!("{hex}  {label}\n"));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1225,9 +1406,18 @@ pub fn sign_pack(path: impl AsRef<Path>, key: &Path) -> Result<(), PackError> {
 /// Check that an administrator signers file can be trusted: a regular file
 /// owned by root and not writable by group or others. Otherwise anyone able
 /// to edit it could make their own key trusted.
-pub fn trusted_signers_file(path: &Path) -> Result<(), PackError> {
+fn read_trusted_signers_snapshot(path: &Path) -> Result<Vec<u8>, PackError> {
     use std::os::unix::fs::MetadataExt;
-    let metadata = fs::symlink_metadata(path).map_err(|source| PackError::Read {
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = options.open(path).map_err(|source| PackError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let metadata = file.metadata().map_err(|source| PackError::Read {
         path: path.to_owned(),
         source,
     })?;
@@ -1237,25 +1427,123 @@ pub fn trusted_signers_file(path: &Path) -> Result<(), PackError> {
             path.display()
         )));
     }
-    Ok(())
+    read_bounded_file(file, path, MAX_TRUSTED_SIGNERS_BYTES)
 }
 
-/// Verify a pack's signature against an OpenSSH `allowed_signers` file.
-/// Returns the signer identity (principal).
-pub fn verify_pack_signature(
-    path: impl AsRef<Path>,
-    allowed_signers: &Path,
+fn read_bounded_file(file: fs::File, path: &Path, maximum: usize) -> Result<Vec<u8>, PackError> {
+    let metadata = file.metadata().map_err(|source| PackError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    if metadata.len() > maximum as u64 {
+        return Err(PackError::FileTooLarge {
+            path: path.to_owned(),
+            maximum,
+        });
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take((maximum as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| PackError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+    if bytes.len() > maximum {
+        return Err(PackError::FileTooLarge {
+            path: path.to_owned(),
+            maximum,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Check that an administrator signers file can be trusted: a regular file
+/// owned by root and not writable by group or others. The bytes checked here
+/// are read from the same descriptor later used for signature verification.
+pub fn trusted_signers_file(path: &Path) -> Result<(), PackError> {
+    read_trusted_signers_snapshot(path).map(|_| ())
+}
+
+struct SignatureVerificationFiles {
+    directory: PathBuf,
+}
+
+impl SignatureVerificationFiles {
+    fn create(signature: &[u8], signers: &[u8]) -> Result<(Self, PathBuf, PathBuf), PackError> {
+        let root = std::env::temp_dir();
+        for _ in 0..32 {
+            let sequence = SIGNATURE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let directory = root.join(format!(
+                "wayexpand-pack-verify-{}-{sequence}",
+                std::process::id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            match builder.create(&directory) {
+                Ok(()) => {
+                    let files = Self { directory };
+                    let signature_path = files.write_input("signature", signature)?;
+                    let signers_path = files.write_input("allowed_signers", signers)?;
+                    return Ok((files, signature_path, signers_path));
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(PackError::Read {
+                        path: directory,
+                        source,
+                    })
+                }
+            }
+        }
+        Err(PackError::SignatureTool(
+            "could not allocate a private signature verification directory".into(),
+        ))
+    }
+
+    fn write_input(&self, name: &str, contents: &[u8]) -> Result<PathBuf, PackError> {
+        let path = self.directory.join(name);
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let mut file = options.open(&path).map_err(|source| PackError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        file.write_all(contents).map_err(|source| PackError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        Ok(path)
+    }
+}
+
+impl Drop for SignatureVerificationFiles {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn verify_pack_signature_bytes(
+    signature_bytes: &[u8],
+    digest: &str,
+    signer_bytes: &[u8],
 ) -> Result<String, PackError> {
-    let path = path.as_ref();
-    let signature_path = path.join(SIGNATURE_FILE);
-    if !signature_path.is_file() {
+    if signature_bytes.is_empty() {
         return Err(PackError::Unsigned);
     }
-    let digest = pack_digest(path)?;
-    let signature = signature_path.to_string_lossy();
-    let signers = allowed_signers.to_string_lossy();
+    let (_files, signature_path, signers_path) =
+        SignatureVerificationFiles::create(signature_bytes, signer_bytes)?;
+    let signature = signature_path.to_str().ok_or_else(|| {
+        PackError::SignatureTool("temporary signature path is not valid UTF-8".into())
+    })?;
+    let signers = signers_path.to_str().ok_or_else(|| {
+        PackError::SignatureTool("temporary signers path is not valid UTF-8".into())
+    })?;
     let principals = run_ssh_keygen(
-        &["-Y", "find-principals", "-s", &signature, "-f", &signers],
+        &["-Y", "find-principals", "-s", signature, "-f", signers],
         "",
     )?;
     let principal = String::from_utf8_lossy(&principals.stdout)
@@ -1270,15 +1558,15 @@ pub fn verify_pack_signature(
             "-Y",
             "verify",
             "-f",
-            &signers,
+            signers,
             "-I",
             &principal,
             "-n",
             SIGNATURE_NAMESPACE,
             "-s",
-            &signature,
+            signature,
         ],
-        &digest,
+        digest,
     )?;
     if !output.status.success() {
         return Err(PackError::BadSignature(
@@ -1286,6 +1574,19 @@ pub fn verify_pack_signature(
         ));
     }
     Ok(principal)
+}
+
+/// Verify a pack's signature against an OpenSSH `allowed_signers` file.
+/// Returns the signer identity (principal). The digest, signature, and signer
+/// list are snapshotted before `ssh-keygen` runs.
+pub fn verify_pack_signature(
+    path: impl AsRef<Path>,
+    allowed_signers: &Path,
+) -> Result<String, PackError> {
+    let snapshot = read_pack_snapshot(path.as_ref())?;
+    let signature = snapshot.signature.as_deref().ok_or(PackError::Unsigned)?;
+    let signers = read_trusted_signers_snapshot(allowed_signers)?;
+    verify_pack_signature_bytes(signature, &snapshot.digest(), &signers)
 }
 
 pub fn inspect_pack(path: impl AsRef<Path>) -> Result<PackInspection, PackError> {
@@ -1698,6 +1999,25 @@ mod tests {
         assert_ne!(first, changed_example);
         fs::write(path.join("tests/cases.toml"), "changed fixture").unwrap();
         assert_ne!(changed_example, pack_digest(&path).unwrap());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn authenticated_snapshot_parser_does_not_reopen_changed_snippets() {
+        let path = test_pack_path();
+        write_review_pack(&path, "signed content");
+        let snapshot = read_pack_snapshot(&path).unwrap();
+        let authenticated_digest = snapshot.digest();
+
+        fs::write(
+            path.join(SNIPPETS_DIR).join("main.toml"),
+            "[[expansion]]\ntrigger=\";review\"\nreplacement=\"changed after snapshot\"\n",
+        )
+        .unwrap();
+
+        let (_, parsed) = parse_pack_snapshot(&path, &snapshot).unwrap();
+        assert_eq!(snapshot.digest(), authenticated_digest);
+        assert_eq!(parsed[0].2.expansion[0].replacement, "signed content");
         fs::remove_dir_all(path).unwrap();
     }
 

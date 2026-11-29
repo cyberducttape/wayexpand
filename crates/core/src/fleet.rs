@@ -363,16 +363,64 @@ impl FleetConfig {
     /// ~/.local/share/wayexpand/packs (curated packs).
     /// Falls back gracefully if layers don't exist.
     pub fn load_standard() -> Result<Self, FleetError> {
+        Self::load_standard_with_policy(&OrganizationPolicy::default())
+    }
+
+    fn load_standard_with_policy(policy: &OrganizationPolicy) -> Result<Self, FleetError> {
+        Self::load_sources_with_policy(standard_layer_dirs()?, policy)
+    }
+
+    fn load_sources_with_policy(
+        sources: Vec<(PathBuf, String)>,
+        policy: &OrganizationPolicy,
+    ) -> Result<Self, FleetError> {
         let mut merger = ConfigMerger::new();
         let mut pack_directories = BTreeMap::new();
-        for (dir, layer_name) in standard_layer_dirs()? {
-            if let Some(name) = layer_name.strip_prefix("pack:") {
-                pack_directories.insert(name.to_owned(), dir.clone());
+        let mut policy_violations = Vec::new();
+        for (dir, layer_name) in sources {
+            let Some(name) = layer_name.strip_prefix("pack:") else {
+                merger.load_layer_named(dir, layer_name)?;
+                continue;
+            };
+            let name = name.to_owned();
+            pack_directories.insert(name.clone(), dir.clone());
+            let allowed = policy.pack_allowed(&name);
+            if !allowed {
+                policy_violations.push(format!(
+                    "pack '{name}' is not in allowed_packs: {:?}",
+                    policy.allowed_packs
+                ));
+                if policy.safe_mode {
+                    continue;
+                }
             }
-            merger.load_layer_named(dir, layer_name)?;
+
+            if policy.safe_mode && policy.require_signed_packs && allowed {
+                match crate::pack::load_signed_pack(&dir, Path::new(&policy.pack_signers_file)) {
+                    Ok(configs) => merger.load_snapshot_pack(configs, &dir, &name)?,
+                    Err(error) => {
+                        policy_violations.push(format!(
+                            "pack '{name}' is not signed by a trusted signer: {error}"
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                merger.load_layer_named(dir.clone(), layer_name)?;
+                if policy.require_signed_packs {
+                    if let Err(error) =
+                        crate::verify_pack_signature(&dir, Path::new(&policy.pack_signers_file))
+                    {
+                        policy_violations.push(format!(
+                            "pack '{name}' is not signed by a trusted signer: {error}"
+                        ));
+                    }
+                }
+            }
         }
         let mut fleet = merger.merge()?;
         fleet.pack_directories = pack_directories;
+        fleet.policy_violations = policy_violations;
         Ok(fleet)
     }
 
@@ -381,10 +429,14 @@ impl FleetConfig {
     pub fn standard_source_files() -> Result<Vec<PathBuf>, FleetError> {
         let mut files = Vec::new();
         for (dir, layer_name) in standard_layer_dirs()? {
-            files.extend(discover_layer_files(
-                &dir,
-                layer_name == Layer::Organization.name(),
-            )?);
+            if layer_name.starts_with("pack:") {
+                files.extend(crate::fleet::discovery::discover_pack_source_files(&dir)?);
+            } else {
+                files.extend(discover_layer_files(
+                    &dir,
+                    layer_name == Layer::Organization.name(),
+                )?);
+            }
         }
         Ok(files)
     }
@@ -476,7 +528,7 @@ impl FleetConfig {
         base_fields: BTreeSet<String>,
         policy: &OrganizationPolicy,
     ) -> Result<Self, FleetError> {
-        let fleet = Self::load_standard()?;
+        let fleet = Self::load_standard_with_policy(policy)?;
         let mut merged = Self::apply_base_and_policy_with_fields(fleet, base, base_fields, policy)?;
         merged
             .config
@@ -528,6 +580,16 @@ impl FleetConfig {
         // by the caller after this base policy is restored.
         let base_organization_policy = base.organization.clone();
         let mut setting_candidates = fleet.setting_candidates.clone();
+        // In safe mode, pack settings are admitted only by the policy-aware
+        // loader, which authenticates a complete immutable pack snapshot
+        // before adding it. Also retain this allowlist filter for callers that
+        // construct a FleetConfig through the lower-level test/library APIs.
+        if policy.safe_mode {
+            setting_candidates.retain(|candidate| {
+                !candidate.provenance.layer.starts_with("pack:")
+                    || policy.pack_allowed(pack_name(&candidate.provenance))
+            });
+        }
         let base_provenance = Provenance {
             file: "expansions.toml".into(),
             layer: "base".into(),
@@ -558,33 +620,7 @@ impl FleetConfig {
             .rev()
             .find(|mode| *mode != crate::CompatibilityMode::Off)
             .unwrap_or_default();
-        // Packs that must be signed but do not verify against a trusted,
-        // root-owned signers file.
-        let unsigned_packs: BTreeMap<String, String> = if policy.require_signed_packs {
-            let signers = Path::new(&policy.pack_signers_file);
-            fleet
-                .expansions_source
-                .values()
-                .chain(fleet.hotkeys_source.values())
-                .filter(|provenance| provenance.layer.starts_with("pack:"))
-                .map(|provenance| pack_name(provenance).to_owned())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .filter_map(|name| {
-                    let Some(directory) = fleet.pack_directories.get(&name) else {
-                        return Some((name, "pack directory unknown".to_owned()));
-                    };
-                    crate::trusted_signers_file(signers)
-                        .and_then(|()| crate::verify_pack_signature(directory, signers))
-                        .err()
-                        .map(|error| (name, error.to_string()))
-                })
-                .collect()
-        } else {
-            BTreeMap::new()
-        };
-        let pack_permitted =
-            |name: &str| policy.pack_allowed(name) && !unsigned_packs.contains_key(name);
+        let pack_permitted = |name: &str| policy.pack_allowed(name);
 
         let disallowed_packs: BTreeSet<_> = fleet
             .expansions_source
@@ -600,21 +636,17 @@ impl FleetConfig {
             .map(pack_name)
             .filter(|name| !policy.pack_allowed(name))
             .collect();
-        fleet.policy_violations = disallowed_packs
-            .into_iter()
-            .map(|name| {
+        fleet
+            .policy_violations
+            .extend(disallowed_packs.into_iter().map(|name| {
                 format!(
                     "pack '{name}' is not in allowed_packs: {:?}",
                     policy.allowed_packs
                 )
-            })
-            .chain(unsigned_packs.iter().map(|(name, reason)| {
-                format!("pack '{name}' is not signed by a trusted signer: {reason}")
-            }))
-            .collect();
+            }));
 
         // Enforce the same audited decision only when safe mode is enabled.
-        if (!policy.allowed_packs.is_empty() || !unsigned_packs.is_empty()) && policy.safe_mode {
+        if !policy.allowed_packs.is_empty() && policy.safe_mode {
             fleet.config.expansion.retain(|expansion| {
                 if let Some(prov) = fleet.expansions_source.get(&expansion.trigger) {
                     // Keep organization and user layers, filter packs
@@ -893,6 +925,37 @@ impl ConfigMerger {
             .layers_applied
             .push(format!("{} ({})", layer_name, dir.display()));
 
+        Ok(())
+    }
+
+    /// Add TOML configs already parsed from an authenticated pack snapshot.
+    /// Source text is kept solely to preserve explicit setting assignments;
+    /// the path is provenance and is never reopened here.
+    fn load_snapshot_pack(
+        &mut self,
+        configs: Vec<(PathBuf, String, Config)>,
+        pack_dir: &Path,
+        name: &str,
+    ) -> Result<(), FleetError> {
+        let layer_name = format!("pack:{name}");
+        for (path, source, config) in configs {
+            let relative = path
+                .strip_prefix(pack_dir)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            let provenance = Provenance {
+                file: relative,
+                layer: layer_name.clone(),
+            };
+            let fields = setting_fields_from_source(&source);
+            reject_embedded_policy(&config, &path)?;
+            self.stats.total_files_loaded += 1;
+            self.add_config_with_settings_fields(config, provenance, fields)?;
+        }
+        self.stats
+            .layers_applied
+            .push(format!("{layer_name} ({})", pack_dir.display()));
         Ok(())
     }
 
@@ -1653,12 +1716,17 @@ disable_commands = true
             pack_signers_file: signers.display().to_string(),
             ..OrganizationPolicy::default()
         };
-        let fleet = FleetConfig::apply_base_and_policy(
-            fleet_with_pack(&root),
-            Config::parse("").unwrap(),
-            &policy,
+        let pack = manifest_pack(&root, "team");
+        fs::write(
+            pack.join("snippets/main.toml"),
+            "[settings]\nallow_clipboard = true\n[[expansion]]\ntrigger = \";;team\"\nreplacement = \"from the team pack\"\n",
         )
         .unwrap();
+        let fleet =
+            FleetConfig::load_sources_with_policy(vec![(pack, "pack:team".to_owned())], &policy)
+                .unwrap();
+        let fleet =
+            FleetConfig::apply_base_and_policy(fleet, Config::parse("").unwrap(), &policy).unwrap();
         assert!(!fleet
             .config
             .expansion
@@ -1668,23 +1736,30 @@ disable_commands = true
             .policy_violations
             .iter()
             .any(|violation| violation.contains("pack 'team' is not signed by a trusted signer")));
+        assert!(!fleet.config.settings.allow_clipboard);
 
         // Audit mode reports the same pack but keeps it.
         let audit = OrganizationPolicy {
             safe_mode: false,
             ..policy
         };
-        let fleet = FleetConfig::apply_base_and_policy(
-            fleet_with_pack(&root),
-            Config::parse("").unwrap(),
-            &audit,
+        let pack = manifest_pack(&root, "team");
+        fs::write(
+            pack.join("snippets/main.toml"),
+            "[settings]\nallow_clipboard = true\n[[expansion]]\ntrigger = \";;team\"\nreplacement = \"from the team pack\"\n",
         )
         .unwrap();
+        let fleet =
+            FleetConfig::load_sources_with_policy(vec![(pack, "pack:team".to_owned())], &audit)
+                .unwrap();
+        let fleet =
+            FleetConfig::apply_base_and_policy(fleet, Config::parse("").unwrap(), &audit).unwrap();
         assert!(fleet
             .config
             .expansion
             .iter()
             .any(|expansion| expansion.trigger == ";;team"));
+        assert!(fleet.config.settings.allow_clipboard);
         assert!(!fleet.policy_violations.is_empty());
         let _ = fs::remove_dir_all(root);
     }
