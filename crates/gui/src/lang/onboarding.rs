@@ -262,4 +262,28 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn resumable_setup_guidance_avoids_backend_names() {
+        for language in [Language::English, Language::German, Language::Indonesian] {
+            let strings = Strings::new(language);
+            let text = format!(
+                "{} {}",
+                strings.gnome_resume_body(),
+                strings.gnome_select_help()
+            );
+            for backend_term in ["IBus", "input-source", "Eingabequellen", "sumber input"] {
+                assert!(
+                    !text.contains(backend_term),
+                    "resumable setup copy leaked {backend_term} in {language:?}: {text}"
+                );
+            }
+            for internal_name in ["extension", "Erweiterung", "Ekstensi"] {
+                assert!(
+                    !text.contains(internal_name),
+                    "resumable setup copy leaked {internal_name} in {language:?}: {text}"
+                );
+            }
+        }
+    }
 }
