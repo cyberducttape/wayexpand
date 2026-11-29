@@ -11,10 +11,9 @@ pub(super) struct FileStamp {
     change_time_nsec: i64,
 }
 
-/// A metadata-only stamp for the primary config. This is sampled on the
-/// keyboard reactor, so it must never read the file's contents. The actual
-/// load and parse happen on the reload worker, which compares the stamp before
-/// and after reading to reject concurrent edits.
+/// A metadata-only stamp for the primary config. It is sampled by the
+/// configuration worker, which compares it around reads to reject concurrent
+/// edits without doing filesystem work on the keyboard reactor.
 pub(super) fn file_stamp(path: &Path) -> Option<FileStamp> {
     let metadata = fs::metadata(path).ok()?;
     if !metadata.file_type().is_file() || metadata.len() > MAX_CONFIG_BYTES as u64 {

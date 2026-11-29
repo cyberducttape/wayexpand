@@ -108,15 +108,16 @@ fn record_reload_failure(error: &anyhow::Error) {
 
 pub struct ReloadableConfig {
     path: PathBuf,
-    stamp: Option<FileStamp>,
-    observed: Option<FileStamp>,
+    /// Latest immutable revision observed by the configuration worker. The
+    /// reactor compares this token only; it never enumerates fleet paths.
+    source_revision: Option<SourceRevision>,
     retry_state: ReloadRetryState,
     last_integrity_check: Instant,
     watch_dirty: Arc<AtomicBool>,
     watch_check_after: Option<Instant>,
     _watcher: Option<RecommendedWatcher>,
+    watcher_update: Option<Receiver<(PathBuf, Option<RecommendedWatcher>)>>,
     fleet: bool,
-    fleet_signature: u64,
     policy: OrganizationPolicy,
     route_injector: InjectorCapabilities,
     route_source: InputSourceCapabilities,
@@ -149,19 +150,27 @@ pub struct ReloadableConfig {
 /// reactor. At the snippet limit that takes a few hundred milliseconds,
 /// during which typing would otherwise stall.
 struct InFlightReload {
-    result: Receiver<BuildResult>,
+    result: Receiver<ConfigWorkResult>,
     path: PathBuf,
-    /// The file stamp seen when the build started.
-    current: Option<FileStamp>,
-    /// Metadata signature of fleet layers when this request was queued.
-    fleet_signature: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourceRevision {
+    primary: Option<FileStamp>,
+    fleet: u64,
+}
+
+enum ConfigWorkResult {
+    Unchanged(SourceRevision),
+    Built(SourceRevision, BuildResult),
+    Stale,
 }
 
 /// Backoff for transient failures reading or building one unchanged source
 /// revision. A changed stamp bypasses the delay and starts a fresh attempt.
 #[derive(Default)]
 struct ReloadRetryState {
-    stamp: Option<FileStamp>,
+    revision: Option<SourceRevision>,
     failures: u32,
     retry_at: Option<Instant>,
 }
@@ -171,11 +180,11 @@ impl ReloadRetryState {
         *self = Self::default();
     }
 
-    fn schedule(&mut self, stamp: Option<FileStamp>, now: Instant) {
-        if self.stamp == stamp {
+    fn schedule(&mut self, revision: Option<SourceRevision>, now: Instant) {
+        if self.revision == revision {
             self.failures = self.failures.saturating_add(1);
         } else {
-            self.stamp = stamp;
+            self.revision = revision;
             self.failures = 1;
         }
         let shift = self.failures.saturating_sub(1).min(6);
@@ -194,19 +203,12 @@ struct BuiltConfig {
     enabled_expansions: usize,
     disabled_expansions: usize,
     generate_only_expansions: usize,
-    stamp: Option<FileStamp>,
-    /// Fleet metadata as it existed before this load began. If a layer is
-    /// edited while the build is running or before the reactor applies it,
-    /// the next integrity check must still observe the change.
-    fleet_signature: u64,
 }
 
-/// Whether a completed reload result still describes the active request and
-/// source state at the moment the reactor is about to publish it. Successful
-/// builds are checked against the snapshot they actually read; failed builds
-/// are relevant only if the original request's snapshot is still current.
-/// Keeping this decision in one predicate makes stale-result admission easy
-/// to exercise independently from filesystem timing.
+/// Admission rule retained as a pure regression model for stale worker
+/// results. Runtime admission now uses worker-produced source revisions and
+/// never performs this filesystem comparison on the reactor.
+#[cfg(test)]
 fn reload_snapshot_is_current<S: PartialEq>(
     request_targets_active_path: bool,
     requested_stamp: &S,
@@ -265,7 +267,7 @@ fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildR
             }
             continue;
         }
-        let (config, stamp) = loaded.map_err(BuildFailure::Load)?;
+        let (config, _) = loaded.map_err(BuildFailure::Load)?;
         let expansions = config.expansion.len();
         let enabled_expansions = config
             .expansion
@@ -295,11 +297,41 @@ fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildR
             enabled_expansions,
             disabled_expansions,
             generate_only_expansions,
-            stamp,
-            fleet_signature: fleet_after,
         });
     }
     unreachable!("fleet consistency loop returns or fails on every attempt")
+}
+
+fn source_revision(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> SourceRevision {
+    SourceRevision {
+        primary: file_stamp(path),
+        fleet: if fleet {
+            standard_fleet_signature(policy)
+        } else {
+            0
+        },
+    }
+}
+
+/// Filesystem discovery and engine construction share a configuration worker.
+/// The reactor receives only the immutable source revision and prepared build.
+fn config_work(
+    path: &Path,
+    fleet: bool,
+    policy: &OrganizationPolicy,
+    known_revision: Option<SourceRevision>,
+    force: bool,
+) -> ConfigWorkResult {
+    let before = source_revision(path, fleet, policy);
+    if !force && known_revision == Some(before) {
+        return ConfigWorkResult::Unchanged(before);
+    }
+    let built = build_config(path, fleet, policy);
+    let after = source_revision(path, fleet, policy);
+    if before != after {
+        return ConfigWorkResult::Stale;
+    }
+    ConfigWorkResult::Built(after, built)
 }
 
 /// Disable automatic expansion on `engine` while the active route cannot
@@ -348,12 +380,8 @@ impl ReloadableConfig {
         // changes during startup, the first integrity scan will see it rather
         // than accepting a post-load signature for an engine built from older
         // contents.
-        let fleet_signature = if fleet {
-            standard_fleet_signature(&policy)
-        } else {
-            0
-        };
-        let (config, stamp) = load_for_mode(&path, fleet, &policy)?;
+        let initial_revision = source_revision(&path, fleet, &policy);
+        let (config, _stamp) = load_for_mode(&path, fleet, &policy)?;
         let enabled_expansions = config
             .expansion
             .iter()
@@ -398,15 +426,18 @@ impl ReloadableConfig {
         let watcher = start_config_watcher(&path, fleet, Arc::clone(&watch_dirty));
         Ok(Self {
             path,
-            stamp,
-            observed: stamp,
+            source_revision: Some(initial_revision),
             retry_state: ReloadRetryState::default(),
-            last_integrity_check: Instant::now(),
+            // Recheck the pre-load revision as soon as the reactor starts.
+            // The potentially slow filesystem scan itself runs in a worker.
+            last_integrity_check: Instant::now()
+                .checked_sub(INTEGRITY_CHECK_INTERVAL)
+                .unwrap_or_else(Instant::now),
             watch_dirty,
             watch_check_after: None,
             _watcher: watcher,
+            watcher_update: None,
             fleet,
-            fleet_signature,
             policy,
             route_injector: InjectorCapabilities::default(),
             route_source: InputSourceCapabilities::default(),
@@ -507,18 +538,27 @@ impl ReloadableConfig {
     /// Parse first, then replace the live engine. Invalid edits leave the old
     /// configuration running and are reported to the operator.
     pub fn reload_if_changed(&mut self) {
-        self.collect_reload();
+        self.collect_watcher_update();
         self.retry_async_workers();
         let now = Instant::now();
-        if self.watch_dirty.swap(false, Ordering::AcqRel) && self.watch_check_after.is_none() {
-            self.watch_check_after = Some(now + WATCH_DEBOUNCE);
+        if self.watch_dirty.swap(false, Ordering::AcqRel) {
+            if self.in_flight.is_some() {
+                // The active worker's snapshot may now be stale. Drop its
+                // result and scan again after it completes instead of doing
+                // reactor-side metadata checks before promotion.
+                self.rebuild_after_in_flight = true;
+                self.watch_check_after = None;
+            } else if self.watch_check_after.is_none() {
+                self.watch_check_after = Some(now + WATCH_DEBOUNCE);
+            }
         }
+        self.collect_reload();
         let watch_due = self
             .watch_check_after
             .is_some_and(|deadline| now >= deadline);
         let integrity_due =
             now.duration_since(self.last_integrity_check) >= INTEGRITY_CHECK_INTERVAL;
-        let retry_due = self.retry_state.stamp == self.observed
+        let retry_due = self.retry_state.revision == self.source_revision
             && self
                 .retry_state
                 .retry_at
@@ -532,25 +572,13 @@ impl ReloadableConfig {
         if integrity_due {
             self.last_integrity_check = now;
         }
-
-        let current = file_stamp(&self.path);
-        let fleet_signature = self.fleet.then(|| standard_fleet_signature(&self.policy));
-        let fleet_changed =
-            fleet_signature.is_some_and(|signature| signature != self.fleet_signature);
-        let source_changed = current != self.observed;
-        if source_changed {
-            self.retry_state.clear();
+        if watch_due || integrity_due || retry_due {
+            // Watcher events force a rebuild because coarse filesystems can
+            // report a content change without changing metadata. Integrity
+            // polls only scan on a worker and build when its generation token
+            // differs from the last accepted one.
+            self.start_config_work(watch_due || retry_due);
         }
-        // A watcher event is itself evidence that configuration contents may
-        // have changed. Some filesystems expose coarse timestamps and can
-        // leave the metadata signature unchanged for a same-size in-place
-        // write. Reload on the debounced event; parsing and validation happen
-        // on the background worker, not on the input reactor.
-        if current == self.observed && !fleet_changed && !watch_due && !retry_due {
-            return;
-        }
-        self.observed = current;
-        self.reload_current(current);
     }
 
     pub fn reload_now(&mut self) {
@@ -563,22 +591,18 @@ impl ReloadableConfig {
         // applied.
         if self.in_flight.is_some() {
             self.rebuild_after_in_flight = true;
-            let current = file_stamp(&self.path);
             self.last_integrity_check = Instant::now();
             self.watch_check_after = None;
             self.watch_dirty.store(false, Ordering::Release);
-            self.observed = current;
             self.retry_state.clear();
             return;
         }
         self.collect_reload();
-        let current = file_stamp(&self.path);
         self.last_integrity_check = Instant::now();
         self.watch_check_after = None;
         self.watch_dirty.store(false, Ordering::Release);
-        self.observed = current;
         self.retry_state.clear();
-        self.reload_current(current);
+        self.start_config_work(true);
     }
 
     /// Select a different primary library. The old engine remains installed
@@ -599,25 +623,64 @@ impl ReloadableConfig {
         }
         self.path = path;
         self.healthy = false;
-        self.stamp = None;
-        self.observed = file_stamp(&self.path);
+        self.source_revision = None;
         self.retry_state.clear();
         self.watch_dirty.store(false, Ordering::Release);
         self.watch_check_after = None;
         self.last_integrity_check = Instant::now();
-        self._watcher = start_config_watcher(&self.path, self.fleet, Arc::clone(&self.watch_dirty));
+        self._watcher = None;
+        self.start_watcher_update();
         if self.in_flight.is_some() {
             self.rebuild_after_in_flight = true;
         } else {
-            self.reload_current(self.observed);
+            self.start_config_work(true);
         }
     }
 
-    /// Start building the configuration on disk off the reactor; its result
-    /// replaces the engine on a later turn (see [`Self::collect_reload`]).
-    fn reload_current(&mut self, current: Option<FileStamp>) {
+    /// Install the watcher for a switched config path off the keyboard
+    /// reactor. Watch setup canonicalizes paths and touches filesystem state.
+    fn start_watcher_update(&mut self) {
+        let path = self.path.clone();
+        let fleet = self.fleet;
+        let dirty = Arc::clone(&self.watch_dirty);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        match thread::Builder::new()
+            .name("wayexpand-config-watcher".into())
+            .spawn(move || {
+                let watcher = start_config_watcher(&path, fleet, dirty);
+                let _ = sender.send((path, watcher));
+            }) {
+            Ok(_) => self.watcher_update = Some(receiver),
+            Err(error) => {
+                warn!(%error, "could not start configuration watcher worker; integrity polling remains enabled")
+            }
+        }
+    }
+
+    fn collect_watcher_update(&mut self) {
+        let Some(receiver) = self.watcher_update.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok((path, watcher)) => {
+                self.watcher_update = None;
+                if path == self.path {
+                    self._watcher = watcher;
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.watcher_update = None;
+                warn!("configuration watcher worker ended without a result; integrity polling remains enabled");
+            }
+        }
+    }
+
+    /// Discover source metadata and build a changed generation off the
+    /// reactor. The result contains only an immutable revision and snapshot.
+    fn start_config_work(&mut self, force: bool) {
         if self.in_flight.is_some() {
-            self.rebuild_after_in_flight = true;
+            self.rebuild_after_in_flight |= force;
             return;
         }
         let (sender, result) = mpsc::sync_channel(1);
@@ -625,17 +688,14 @@ impl ReloadableConfig {
         let in_flight_path = path.clone();
         let fleet = self.fleet;
         let policy = self.policy.clone();
-        let fleet_signature = if fleet {
-            standard_fleet_signature(&policy)
-        } else {
-            0
-        };
+        let known_revision = self.source_revision;
         let waker = self.waker.clone();
         let spawned = thread::Builder::new()
-            .name("wayexpand-reload".into())
+            .name("wayexpand-config-worker".into())
             .spawn(move || {
                 // A dropped receiver (daemon stopping) just discards it.
-                let _ = sender.send(build_config(&path, fleet, &policy));
+                let work = config_work(&path, fleet, &policy, known_revision, force);
+                let _ = sender.send(work);
                 if let Some(waker) = waker {
                     waker.wake();
                 }
@@ -644,16 +704,13 @@ impl ReloadableConfig {
             Ok(_) => {
                 self.in_flight = Some(InFlightReload {
                     result,
-                    current,
                     path: in_flight_path,
-                    fleet_signature,
                 })
             }
             Err(error) => {
-                // Without a worker, reloading inline is slower but correct.
-                warn!(%error, "could not start configuration reload worker; reloading inline");
-                let built = build_config(&self.path, self.fleet, &self.policy);
-                self.apply_reload(built);
+                warn!(%error, "could not start configuration worker; retaining the active engine and scheduling a retry");
+                self.retry_state
+                    .schedule(self.source_revision, Instant::now());
             }
         }
     }
@@ -664,49 +721,41 @@ impl ReloadableConfig {
         let Some(in_flight) = self.in_flight.as_ref() else {
             return;
         };
-        let built = match in_flight.result.try_recv() {
-            Ok(built) => built,
+        let work = match in_flight.result.try_recv() {
+            Ok(work) => work,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err(BuildFailure::Load(anyhow::anyhow!(
-                "configuration reload worker ended without a result"
-            ))),
+            Err(TryRecvError::Disconnected) => {
+                warn!("configuration worker ended without a result; scheduling another scan");
+                self.in_flight = None;
+                self.rebuild_after_in_flight = false;
+                self.retry_state
+                    .schedule(self.source_revision, Instant::now());
+                return;
+            }
         };
-        let current = in_flight.current;
-        let requested_fleet_signature = in_flight.fleet_signature;
         let built_path = in_flight.path.clone();
         self.in_flight = None;
-        if built_path == self.path {
-            let current_stamp = file_stamp(&self.path);
-            let current_fleet_signature = if self.fleet {
-                standard_fleet_signature(&self.policy)
-            } else {
-                0
-            };
-            let built_snapshot = built
-                .as_ref()
-                .ok()
-                .map(|built| (&built.stamp, built.fleet_signature));
-            if reload_snapshot_is_current(
-                true,
-                &current,
-                &current_stamp,
-                requested_fleet_signature,
-                current_fleet_signature,
-                built_snapshot,
-            ) {
-                self.apply_reload(built);
-            } else {
-                // A validated build can still become stale before the reactor
-                // promotes it. Keep the active engine and build the current
-                // on-disk generation instead of briefly installing old text.
-                self.observed = current_stamp;
-                self.rebuild_after_in_flight = true;
+        let invalidated = std::mem::take(&mut self.rebuild_after_in_flight);
+        if built_path == self.path && !invalidated {
+            match work {
+                ConfigWorkResult::Unchanged(revision) => {
+                    self.source_revision = Some(revision);
+                }
+                ConfigWorkResult::Built(revision, built) => {
+                    self.source_revision = Some(revision);
+                    self.apply_reload(built, revision);
+                }
+                ConfigWorkResult::Stale => {
+                    // The worker saw a source change during discovery/build.
+                    // Immediately prepare the newer generation off-reactor.
+                    self.rebuild_after_in_flight = true;
+                }
             }
+        } else {
+            self.rebuild_after_in_flight = true;
         }
         if std::mem::take(&mut self.rebuild_after_in_flight) {
-            let current = file_stamp(&self.path);
-            self.observed = current;
-            self.reload_current(current);
+            self.start_config_work(true);
         }
     }
 
@@ -720,13 +769,16 @@ impl ReloadableConfig {
                 "configuration reload never finished"
             );
             self.collect_reload();
+            if std::mem::take(&mut self.rebuild_after_in_flight) {
+                self.start_config_work(true);
+            }
             thread::sleep(Duration::from_millis(1));
         }
     }
 
     /// Swap in a built engine, carrying the live runtime state over, or
     /// keep the running configuration and report why the new one was refused.
-    fn apply_reload(&mut self, built: BuildResult) {
+    fn apply_reload(&mut self, built: BuildResult, revision: SourceRevision) {
         match built {
             Ok(BuiltConfig {
                 mut engine,
@@ -734,8 +786,6 @@ impl ReloadableConfig {
                 enabled_expansions,
                 disabled_expansions,
                 generate_only_expansions,
-                stamp: stable_stamp,
-                fleet_signature,
             }) => {
                 // Pause, password-field, composition and window state,
                 // command restrictions and host hooks all carry over, as of
@@ -784,11 +834,9 @@ impl ReloadableConfig {
                         "command workers could not restart after configuration reload; command-backed actions are disabled until old workers exit or a retry succeeds"
                     );
                 }
-                self.stamp = stable_stamp;
-                self.observed = stable_stamp;
+                self.source_revision = Some(revision);
                 self.retry_state.clear();
                 self.last_integrity_check = Instant::now();
-                self.fleet_signature = fleet_signature;
                 self.healthy = true;
                 record_reload_success(
                     &self.path,
@@ -800,6 +848,7 @@ impl ReloadableConfig {
             }
             Err(BuildFailure::Engine(error)) => {
                 self.healthy = false;
+                self.source_revision = Some(revision);
                 self.retry_state.clear();
                 record_reload_failure(&error);
                 error!(
@@ -809,11 +858,10 @@ impl ReloadableConfig {
             }
             Err(BuildFailure::Load(error)) => {
                 self.healthy = false;
+                self.source_revision = Some(revision);
                 record_reload_failure(&error);
-                let observed = file_stamp(&self.path);
-                self.observed = observed;
                 if transient_reload_failure(&error) {
-                    self.retry_state.schedule(observed, Instant::now());
+                    self.retry_state.schedule(Some(revision), Instant::now());
                     info!(
                         retry_after_seconds = self
                             .retry_state
@@ -961,11 +1009,8 @@ fn standard_fleet_signature(policy: &OrganizationPolicy) -> u64 {
     FleetConfig::standard_source_signature_for_policy(policy)
 }
 
-// This probe runs on the keyboard reactor when a filesystem event arrives and
-// during periodic integrity checks, so it hashes metadata only: reading every
-// layer here could pull a large library through the input path. The
-// background loader still reads and validates the complete contents before it
-// can promote a new engine.
+// Test helper for computing a deterministic metadata signature over explicit
+// paths. Runtime source discovery uses `source_revision` on the worker.
 #[cfg(test)]
 fn fleet_signature_for(paths: impl IntoIterator<Item = PathBuf>) -> u64 {
     FleetConfig::source_metadata_signature(paths)
