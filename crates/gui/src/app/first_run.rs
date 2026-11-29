@@ -1387,7 +1387,10 @@ impl GuiApp {
                                 );
                             });
                         } else if test_snippet_save_failed {
-                            ui.colored_label(palette.warning, self.status.text());
+                            ui.colored_label(
+                                palette.warning,
+                                self.strings.onboarding_test_snippet_save_failed(),
+                            );
                             if ui
                                 .add_enabled(
                                     !self.save_in_flight(),

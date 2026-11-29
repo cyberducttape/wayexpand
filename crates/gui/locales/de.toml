@@ -891,6 +891,7 @@ select_snippet_prompt = "Wählen Sie ein Snippet aus Ihrer Bibliothek zum Bearbe
 onboarding_probe_caveat = "Backend-Prüfungen zeigen mögliche Verfügbarkeit, zertifizieren aber keine zuverlässige Ein- oder Ausgabe."
 onboarding_ibus_field_limitation = "Die empfohlene Desktop-Integration kann mehr Textfelder unterstützen als die aktuelle Einrichtung. Manche Browser- und Terminalfelder liefern trotzdem nicht genug Informationen für einen sicheren Austausch. Verwenden Sie dort den Schnellwähler zum Kopieren und Einfügen. Vor einer Zustimmung erklärt die Einrichtung den Kompromiss."
 create_test_snippet = "Testsnippet erstellen"
+onboarding_test_snippet_save_failed = "Das Beispiel-Snippet konnte nicht gespeichert werden. Wiederholen Sie den Speicherversuch unten."
 onboarding_sample_description = "Eine Textersetzung zum Ausprobieren"
 onboarding_sample_category = "Erste Schritte"
 evdev_setup_title = "Rohe Tastaturerfassung aktivieren — erweitert"
