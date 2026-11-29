@@ -1138,6 +1138,34 @@ pub fn template_variables(template: &str) -> Vec<&str> {
     names
 }
 
+/// Privacy-relevant identities derived from the renderer's variable parser.
+/// Keeping this mapping beside [`parse_variable`] makes wrappers such as
+/// `shellq:` retain the trust class of the value they wrap.
+pub(crate) enum ClipboardVariable {
+    Clipboard,
+    Environment,
+    SessionContext,
+    Snippet(String),
+    Other,
+    Invalid,
+}
+
+pub(crate) fn clipboard_template_variables(template: &str) -> Vec<ClipboardVariable> {
+    template_variables(template)
+        .into_iter()
+        .map(|name| match parse_variable(name) {
+            Ok(Variable::Clipboard) => ClipboardVariable::Clipboard,
+            Ok(Variable::Env(_) | Variable::ShellQuotedEnv(_)) => ClipboardVariable::Environment,
+            Ok(Variable::SessionContext(_) | Variable::ShellQuotedSessionContext(_)) => {
+                ClipboardVariable::SessionContext
+            }
+            Ok(Variable::Snippet(trigger)) => ClipboardVariable::Snippet(trigger),
+            Ok(_) => ClipboardVariable::Other,
+            Err(_) => ClipboardVariable::Invalid,
+        })
+        .collect()
+}
+
 /// A doubled `{{{{` renders as a literal `{{`, and a doubled `}}}}` outside a
 /// marker as a literal `}}`, so Jinja, Go and Helm templates (Ansible
 /// playbooks, Compose files, charts) can be written as snippets.
