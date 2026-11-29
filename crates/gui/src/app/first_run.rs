@@ -353,9 +353,10 @@ impl GuiApp {
         let record_save_error = if !verified {
             let mut record = crate::setup_record::SetupRecord::skipped();
             record.inherit_application_checks(self.setup_record.as_ref());
-            match crate::setup_record::save(&record) {
+            let result = crate::setup_record::save(&record);
+            self.setup_record = Some(record);
+            match result {
                 Ok(()) => {
-                    self.setup_record = Some(record);
                     self.setup_record_saved = true;
                     None
                 }
