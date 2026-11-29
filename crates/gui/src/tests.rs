@@ -4711,6 +4711,59 @@ fn first_run_hides_the_library_sidebar_on_compact_windows() {
 }
 
 #[test]
+fn first_run_keeps_turn_on_action_visible_at_minimum_window_size() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-minimum-window-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_completed = false;
+    app.onboarding_visible = true;
+    app.daemon_reachable = Some(false);
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 460.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_editor(ui, &palette);
+        },
+    );
+    let update = frame
+        .platform_output
+        .accesskit_update
+        .expect("first-run guide should expose accessible controls");
+    let turn_on = update
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| {
+            node.label()
+                .is_some_and(|label| label.contains("Turn on WayExpand"))
+        })
+        .expect("minimum-size first-run window should expose the primary setup action");
+    let bounds = turn_on
+        .bounds()
+        .expect("primary setup action should have screen bounds");
+    assert!(
+        bounds.y0 >= 0.0 && bounds.y1 <= 460.0,
+        "primary setup action must be visible without scrolling at minimum window size: {bounds:?}"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn toolbar_leaves_room_for_the_editor_and_never_overlaps_its_brand() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-toolbar-fit-{}.toml",
