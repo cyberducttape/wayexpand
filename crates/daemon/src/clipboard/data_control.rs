@@ -10,6 +10,8 @@
 
 use std::io::Read;
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wayland_client::{
@@ -57,6 +59,10 @@ struct State {
     /// temporary source reports cancellation. Used to reject stale restores.
     selection_generation: u64,
     finished: bool,
+    /// Shared ordering marker set by the output path immediately after it
+    /// injects the paste shortcut. A source request is tagged at dispatch
+    /// time so an earlier clipboard-manager read cannot later count as paste.
+    paste_dispatched: Option<Arc<AtomicBool>>,
     /// Requests for data this client offers, tagged by source.
     source_events: Vec<(SourceTag, SourceEvent)>,
 }
@@ -84,7 +90,11 @@ enum SourceTag {
 }
 
 enum SourceEvent {
-    Send { mime_type: String, fd: OwnedFd },
+    Send {
+        mime_type: String,
+        fd: OwnedFd,
+        after_paste_dispatch: bool,
+    },
     Cancelled,
 }
 
@@ -241,9 +251,14 @@ impl Dispatch<ExtDataControlSourceV1, SourceTag> for State {
         _: &QueueHandle<Self>,
     ) {
         let event = match event {
-            ext_data_control_source_v1::Event::Send { mime_type, fd } => {
-                SourceEvent::Send { mime_type, fd }
-            }
+            ext_data_control_source_v1::Event::Send { mime_type, fd } => SourceEvent::Send {
+                mime_type,
+                fd,
+                after_paste_dispatch: state
+                    .paste_dispatched
+                    .as_ref()
+                    .is_some_and(|dispatched| dispatched.load(Ordering::Acquire)),
+            },
             ext_data_control_source_v1::Event::Cancelled => SourceEvent::Cancelled,
             _ => return,
         };
@@ -366,8 +381,9 @@ pub(super) enum PasteEvent {
     Ready,
     /// Paste mode cannot be used; nothing on the clipboard was changed.
     Unavailable(&'static str),
-    /// The complete text payload was written to a clipboard reader's pipe.
-    /// This does not confirm that the intended application inserted it.
+    /// The complete text payload was written to a clipboard reader's pipe
+    /// after paste dispatch. Wayland does not identify that reader as the
+    /// intended application.
     Served,
     /// A clipboard reader requested the snippet, but transfer did not finish.
     /// The caller must report an uncertain output result and must not retry.
@@ -383,6 +399,45 @@ pub(super) enum PasteEvent {
     /// The saved selection was restored on a best-effort basis (or cleared);
     /// another paste session may start.
     Restored,
+}
+
+/// Coordination from the output path. The clipboard worker can be asked for
+/// text before the target receives its paste shortcut, so only this explicit
+/// acknowledgment starts delivery accounting and the restoration grace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PasteCommand {
+    PasteDispatched,
+    Abort,
+}
+
+#[derive(Default)]
+struct PasteDeliveryState {
+    dispatched: bool,
+    served_at: Option<Instant>,
+}
+
+impl PasteDeliveryState {
+    fn note_dispatch(&mut self) {
+        self.dispatched = true;
+    }
+
+    fn note_complete_text_transfer(&mut self, at: Instant, after_paste_dispatch: bool) -> bool {
+        if self.dispatched && after_paste_dispatch && self.served_at.is_none() {
+            self.served_at = Some(at);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn should_report_transfer_failure(&self, after_paste_dispatch: bool) -> bool {
+        self.dispatched && after_paste_dispatch
+    }
+
+    fn grace_elapsed(&self, now: Instant) -> bool {
+        self.served_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= PASTE_GRACE)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -531,7 +586,8 @@ pub(super) fn copy_session(
 pub(super) fn paste_session(
     text: zeroize::Zeroizing<String>,
     events: std::sync::mpsc::Sender<PasteEvent>,
-    abort: std::sync::mpsc::Receiver<()>,
+    commands: std::sync::mpsc::Receiver<PasteCommand>,
+    paste_dispatched: Arc<AtomicBool>,
     prepare_deadline: Instant,
 ) {
     let unavailable = |reason| {
@@ -547,6 +603,7 @@ pub(super) fn paste_session(
         Ok(opened) => opened,
         Err(reason) => return unavailable(reason),
     };
+    state.paste_dispatched = Some(paste_dispatched);
     let handle = queue.handle();
     let announced = dispatch_until(
         &connection,
@@ -702,14 +759,13 @@ pub(super) fn paste_session(
 
     // Serve the paste until the worker gives up, another client takes the
     // clipboard, or the grace period after the first request ends.
-    let mut served_at: Option<Instant> = None;
+    let mut delivery = PasteDeliveryState::default();
     loop {
-        if abort.try_recv().is_ok() || Instant::now() >= transaction_deadline {
+        if !drain_paste_commands(&commands, &mut delivery) || Instant::now() >= transaction_deadline
+        {
             break;
         }
-        if served_at
-            .is_some_and(|at| at.elapsed() >= PASTE_GRACE || Instant::now() >= transaction_deadline)
-        {
+        if delivery.grace_elapsed(Instant::now()) || Instant::now() >= transaction_deadline {
             break;
         }
         let tick =
@@ -721,11 +777,24 @@ pub(super) fn paste_session(
         let mut transfer_failed = false;
         for (tag, event) in std::mem::take(&mut state.source_events) {
             match (tag, event) {
-                (SourceTag::Paste, SourceEvent::Send { mime_type, fd }) => {
+                (
+                    SourceTag::Paste,
+                    SourceEvent::Send {
+                        mime_type,
+                        fd,
+                        after_paste_dispatch,
+                    },
+                ) => {
+                    if !drain_paste_commands(&commands, &mut delivery) {
+                        cancelled = true;
+                        break;
+                    }
                     if Instant::now() >= transaction_deadline {
-                        let _ =
-                            events.send(PasteEvent::TransferFailed(ClipboardTransfer::TimedOut));
-                        transfer_failed = true;
+                        if delivery.should_report_transfer_failure(after_paste_dispatch) {
+                            let _ = events
+                                .send(PasteEvent::TransferFailed(ClipboardTransfer::TimedOut));
+                            transfer_failed = true;
+                        }
                         break;
                     }
                     let payload: &[u8] = if mime_type == SECRET_HINT_TYPE {
@@ -736,19 +805,26 @@ pub(super) fn paste_session(
                     let request_deadline =
                         (Instant::now() + PASTE_WRITE_TIMEOUT).min(transaction_deadline);
                     let transfer = write_all_with_deadline(fd, payload, request_deadline);
-                    if mime_type != SECRET_HINT_TYPE && served_at.is_none() {
+                    if mime_type != SECRET_HINT_TYPE {
                         match transfer {
-                            ClipboardTransfer::Complete { .. } => {
-                                served_at = Some(Instant::now());
+                            ClipboardTransfer::Complete { .. }
+                                if delivery.note_complete_text_transfer(
+                                    Instant::now(),
+                                    after_paste_dispatch,
+                                ) =>
+                            {
                                 let _ = events.send(PasteEvent::Served);
                             }
+                            ClipboardTransfer::Complete { .. } => {}
                             incomplete => {
-                                let _ = events.send(PasteEvent::TransferFailed(incomplete));
-                                // The caller cannot safely replay after the
-                                // trigger may have been erased. Restore the
-                                // prior selection and finish this session.
-                                transfer_failed = true;
-                                break;
+                                if delivery.should_report_transfer_failure(after_paste_dispatch) {
+                                    let _ = events.send(PasteEvent::TransferFailed(incomplete));
+                                    // The caller cannot safely replay after the
+                                    // trigger may have been erased. Restore the
+                                    // prior selection and finish this session.
+                                    transfer_failed = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -806,6 +882,23 @@ pub(super) fn paste_session(
             ));
         }
         _ => unreachable!("clipboard ownership check returned an invalid state"),
+    }
+}
+
+fn drain_paste_commands(
+    commands: &std::sync::mpsc::Receiver<PasteCommand>,
+    delivery: &mut PasteDeliveryState,
+) -> bool {
+    loop {
+        match commands.try_recv() {
+            Ok(PasteCommand::PasteDispatched) => delivery.note_dispatch(),
+            Ok(PasteCommand::Abort) => return false,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            // A successful caller drops its sender after `paste_text`
+            // returns. Lack of further commands must not cancel the
+            // post-dispatch grace period.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return true,
+        }
     }
 }
 
@@ -1284,6 +1377,33 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::Duration;
+
+    #[test]
+    fn early_clipboard_manager_read_does_not_ack_or_start_grace() {
+        let start = Instant::now();
+        let mut delivery = PasteDeliveryState::default();
+
+        // A clipboard manager reads the offer while trigger removal and the
+        // paste key are still pending.
+        assert!(!delivery.note_complete_text_transfer(start, false));
+        assert!(!delivery.should_report_transfer_failure(false));
+        assert!(delivery.served_at.is_none());
+        assert!(!delivery.grace_elapsed(start + PASTE_GRACE * 2));
+
+        // After delayed paste injection is acknowledged, only a later target
+        // read may satisfy delivery and begin the grace period.
+        let dispatched_at = start + Duration::from_millis(400);
+        delivery.note_dispatch();
+        // Completion of the already-arrived clipboard-manager request is
+        // still ineligible even though handling it occurs after dispatch.
+        assert!(!delivery.note_complete_text_transfer(dispatched_at, false));
+        assert!(delivery.served_at.is_none());
+        let target_read_at = dispatched_at + Duration::from_millis(50);
+        assert!(delivery.note_complete_text_transfer(target_read_at, true));
+        assert_eq!(delivery.served_at, Some(target_read_at));
+        assert!(!delivery.grace_elapsed(target_read_at + PASTE_GRACE - Duration::from_millis(1)));
+        assert!(delivery.grace_elapsed(target_read_at + PASTE_GRACE));
+    }
 
     #[test]
     fn pipe_reads_stop_at_the_size_limit_and_deadline() {

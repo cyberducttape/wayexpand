@@ -15,7 +15,7 @@
 //! trigger. That value is held for at most [`PREFETCH_MAX_AGE`], handed to
 //! the very next render, and then dropped; nothing monitors the clipboard.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -36,9 +36,9 @@ const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Outcome of delivering text through the clipboard.
 #[derive(Debug)]
 pub(crate) enum PasteOutcome {
-    /// The full text payload was written to a clipboard reader. This does
-    /// not prove that the intended application inserted it.
-    Pasted,
+    /// A clipboard reader received the full payload after paste dispatch.
+    /// Wayland does not identify that reader as the intended application.
+    TransferObserved,
     /// Paste mode could not start before the paste key. No clipboard
     /// mutation remains active, so the text may be typed instead.
     Unavailable(&'static str),
@@ -89,7 +89,9 @@ pub(crate) fn paste_text<E>(
         }
     }
     let (events_sender, events) = mpsc::channel();
-    let (abort, abort_receiver) = mpsc::channel();
+    let (commands, command_receiver) = mpsc::channel();
+    let paste_dispatched = Arc::new(AtomicBool::new(false));
+    let worker_paste_dispatched = Arc::clone(&paste_dispatched);
     let owned = zeroize::Zeroizing::new(text.to_owned());
     let prepare_deadline = Instant::now() + PASTE_PREPARE_TIMEOUT;
     let prepare_event_deadline =
@@ -97,7 +99,13 @@ pub(crate) fn paste_text<E>(
     let spawned = std::thread::Builder::new()
         .name("wayexpand-paste".into())
         .spawn(move || {
-            data_control::paste_session(owned, events_sender, abort_receiver, prepare_deadline)
+            data_control::paste_session(
+                owned,
+                events_sender,
+                command_receiver,
+                worker_paste_dispatched,
+                prepare_deadline,
+            )
         });
     if spawned.is_err() {
         return Ok(PasteOutcome::Unavailable(
@@ -139,20 +147,28 @@ pub(crate) fn paste_text<E>(
             Ok(data_control::PasteEvent::Unavailable(_))
             | Ok(data_control::PasteEvent::Served | data_control::PasteEvent::TransferFailed(_))
             | Err(_) => {
-                let _ = abort.send(());
+                let _ = commands.send(data_control::PasteCommand::Abort);
                 *previous = Some(events);
                 return Ok(preparation_timeout_outcome(mutation_started));
             }
         }
     }
     if let Err(error) = press_paste() {
-        let _ = abort.send(());
+        let _ = commands.send(data_control::PasteCommand::Abort);
         *previous = Some(events);
         return Err(error);
     }
+    paste_dispatched.store(true, Ordering::Release);
+    if commands
+        .send(data_control::PasteCommand::PasteDispatched)
+        .is_err()
+    {
+        *previous = Some(events);
+        return Ok(PasteOutcome::NotRequested);
+    }
     let mut restoration_terminal = false;
     let outcome = match events.recv_timeout(PASTE_REQUEST_TIMEOUT) {
-        Ok(data_control::PasteEvent::Served) => PasteOutcome::Pasted,
+        Ok(data_control::PasteEvent::Served) => PasteOutcome::TransferObserved,
         Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
             PasteOutcome::TransferUncertain(transfer)
         }
@@ -167,7 +183,7 @@ pub(crate) fn paste_text<E>(
             PasteOutcome::NotRequested
         }
         _ => {
-            let _ = abort.send(());
+            let _ = commands.send(data_control::PasteCommand::Abort);
             PasteOutcome::NotRequested
         }
     };

@@ -75,7 +75,8 @@ static LAST_FAILURE: AtomicU8 = AtomicU8::new(0);
 
 /// Content-free paste counters for daemon status.
 pub(crate) struct PasteTotals {
-    /// Replacements the focused terminal read from the clipboard.
+    /// Complete clipboard reads observed after the paste shortcut. Wayland
+    /// does not establish that the reader was the focused terminal.
     pub(crate) pasted: u64,
     /// Pastes that could not start and were typed instead.
     pub(crate) fallbacks: u64,
@@ -106,6 +107,7 @@ pub(crate) fn totals() -> PasteTotals {
             13 => "output_cancelled",
             14 => "safety_checkpoint_failed",
             15 => "paste_key_failed",
+            16 => "clipboard_reader_target_unconfirmed",
             _ => "none",
         },
     }
@@ -240,9 +242,10 @@ impl PasteInjector {
             Ok(())
         })?;
         match outcome {
-            PasteOutcome::Pasted => {
+            PasteOutcome::TransferObserved => {
                 PASTED.fetch_add(1, Ordering::Relaxed);
-                Ok(true)
+                LAST_FAILURE.store(16, Ordering::Relaxed);
+                Err(transfer_observed_error(name))
             }
             PasteOutcome::Unavailable(reason) => {
                 if !allows_typing_fallback(text) {
@@ -292,6 +295,14 @@ impl PasteInjector {
 
 fn allows_typing_fallback(text: &str) -> bool {
     !text.contains(['\n', '\r'])
+}
+
+fn transfer_observed_error(backend: &'static str) -> InjectorError {
+    InjectorError {
+        backend,
+        message: "a clipboard reader received the replacement after the paste shortcut, but Wayland cannot confirm it was the focused application; inspect the target before retrying".into(),
+        retryable: false,
+    }
 }
 
 impl TextInjector for PasteInjector {
@@ -475,5 +486,15 @@ mod tests {
         assert!(!allows_typing_fallback("first\nsecond"));
         assert!(!allows_typing_fallback("first\rsecond"));
         assert!(allows_typing_fallback("single line"));
+    }
+
+    #[test]
+    fn observed_clipboard_transfer_is_reported_as_target_uncertain_without_retry() {
+        let error = transfer_observed_error("terminal-paste");
+        assert!(!error.retryable);
+        assert!(error
+            .message
+            .contains("cannot confirm it was the focused application"));
+        assert!(error.message.contains("inspect the target before retrying"));
     }
 }
