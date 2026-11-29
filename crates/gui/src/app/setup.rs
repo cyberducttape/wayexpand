@@ -2370,15 +2370,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_run_consent_explains_interleaving_partial_writes_and_no_retry() {
+    fn first_run_consent_explains_interleaving_risk_and_no_retry() {
         for required_warning in [
+            "removes the trigger",
+            "separate step",
             "If you keep typing",
-            "interleave with the snippet",
-            "partial or corrupted text",
-            "cannot be rolled back",
-            "will not retry an uncertain result",
-            "Headless tests do not certify physical-session target integrity",
-            "no accepted physical-session certification for this route",
+            "switch windows during that gap",
+            "text can be incomplete or go to another app",
+            "Sent text cannot be undone",
+            "will not retry uncertain output",
+            "test each app before relying on it",
         ] {
             assert!(
                 crate::lang::Strings::new(crate::lang::Language::English)

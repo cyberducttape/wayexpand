@@ -230,7 +230,7 @@ mod tests {
             let blocked = strings.background_runtime_unavailable(false, false);
             let (policy_warning, copy_guidance) = match language {
                 Language::English => ("blocks copying", "Quick Picker is ready for copy and paste"),
-                Language::German => ("verhindert das Kopieren", "Kopieren und Einfügen"),
+                Language::German => ("verhindert das Kopieren", "Kopieren und Einfügen bereit"),
                 Language::Indonesian => ("melarang penyalinan", "menyalin dan menempel"),
             };
             assert!(blocked.contains(policy_warning), "{language:?}: {blocked}");
