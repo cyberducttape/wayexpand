@@ -347,6 +347,111 @@ fn run_user_systemctl(
     }
 }
 
+fn run_user_systemctl_capture(
+    arguments: &[&str],
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    const MAX_OUTPUT_BYTES: usize = 4096;
+
+    let mut command = std::process::Command::new("systemctl");
+    configure_process_group(&mut command);
+    let mut child = command
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not start systemctl: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "systemctl stdout was not captured".to_owned())?;
+    let mut supervisor = ChildSupervisor::new(child);
+    if let Err(error) = set_nonblocking(&stdout) {
+        supervisor.kill_group();
+        let _ = supervisor.reap();
+        return Err(error);
+    }
+    let mut output = Vec::new();
+    let mut stdout_eof = false;
+    let mut status = None;
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if !stdout_eof {
+            stdout_eof = match drain_setup_output(&mut stdout, &mut output) {
+                Ok(eof) => eof,
+                Err(error) => {
+                    supervisor.kill_group();
+                    if status.is_none() {
+                        let _ = supervisor.reap();
+                    }
+                    return Err(error);
+                }
+            };
+            if output.len() > MAX_OUTPUT_BYTES {
+                supervisor.kill_group();
+                if status.is_none() {
+                    let _ = supervisor.reap();
+                }
+                return Err("systemctl output exceeded the safety limit".to_owned());
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            supervisor.kill_group();
+            if status.is_none() {
+                let _ = supervisor.reap();
+            }
+            return Err("systemctl lookup cancelled".into());
+        }
+        if Instant::now() >= deadline && (!stdout_eof || status.is_none()) {
+            supervisor.kill_group();
+            if status.is_none() {
+                let cleanup = supervisor.reap();
+                return Err(format!(
+                    "systemctl {} timed out; process cleanup {}",
+                    arguments.join(" "),
+                    if cleanup.is_ok() {
+                        "completed"
+                    } else {
+                        "failed"
+                    }
+                ));
+            }
+            return Err(format!(
+                "systemctl {} output did not close before the timeout",
+                arguments.join(" ")
+            ));
+        }
+        if status.is_none() {
+            match supervisor.has_exited() {
+                Ok(true) => status = Some(supervisor.reap().map_err(|error| error.to_string())?),
+                Ok(false) => {}
+                Err(error) => {
+                    supervisor.kill_group();
+                    let cleanup = supervisor.reap();
+                    return Err(format!(
+                        "could not monitor systemctl {} ({error}); process cleanup {}",
+                        arguments.join(" "),
+                        if cleanup.is_ok() {
+                            "completed"
+                        } else {
+                            "failed"
+                        }
+                    ));
+                }
+            }
+        }
+        if stdout_eof {
+            if let Some(status) = status {
+                return Ok((status, output));
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn run_portal_token_reset(
     config_path: &std::path::Path,
     portal_token_path: &std::path::Path,
@@ -413,24 +518,26 @@ fn run_portal_token_reset(
     }
 }
 
-fn active_service_portal_token_path(unit: &str) -> Result<std::path::PathBuf, String> {
-    let output = std::process::Command::new("systemctl")
-        .args([
+fn active_service_portal_token_path(
+    unit: &str,
+    cancelled: &AtomicBool,
+) -> Result<std::path::PathBuf, String> {
+    let (status, stdout) = run_user_systemctl_capture(
+        &[
             "--user",
             "--no-pager",
             "show",
             "--property=MainPID",
             "--value",
             unit,
-        ])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map_err(|error| format!("could not inspect {unit}: {error}"))?;
-    if !output.status.success() {
+        ],
+        Duration::from_secs(5),
+        cancelled,
+    )?;
+    if !status.success() {
         return Err(format!("systemd could not inspect {unit}"));
     }
-    let pid = String::from_utf8_lossy(&output.stdout)
+    let pid = String::from_utf8_lossy(&stdout)
         .trim()
         .parse::<u32>()
         .ok()
@@ -1635,7 +1742,7 @@ impl GuiApp {
                         ));
                     }
                     let portal_token_path =
-                        active_service_portal_token_path(&worker_unit)?;
+                        active_service_portal_token_path(&worker_unit, &worker_cancel)?;
                     let stopped = run_user_systemctl(
                         &["--user", "stop", worker_unit.as_str()],
                         Duration::from_secs(60),
