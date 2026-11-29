@@ -1917,7 +1917,7 @@ mod guided_setup_tests {
         );
         assert_eq!(
             first_run_outcome_label(&strings, FirstRunOutcome::SafeFallback),
-            "Automatic replacement unavailable · copy and paste"
+            "Automatic replacement needs review · copy and paste is available"
         );
         assert_eq!(
             first_run_outcome_label(&strings, FirstRunOutcome::SetupConsentRequired),
