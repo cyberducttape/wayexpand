@@ -488,8 +488,17 @@ impl GuiApp {
     pub(crate) fn set_saved_status(&mut self, status: Status) {
         self.invalidate_preview();
         self.clear_command_preview();
+        if self.runtime_unavailable {
+            self.retry_background_runtime();
+        }
         let Some(sender) = self.runtime_sender.as_ref() else {
-            self.status = status;
+            self.status = if self.runtime_unavailable {
+                status.with_caveat(self.strings.status_daemon_not_reloaded(
+                    self.strings.background_runtime_unavailable().to_owned(),
+                ))
+            } else {
+                status
+            };
             return;
         };
         match sender.try_send(runtime::Request::Control {
@@ -510,8 +519,15 @@ impl GuiApp {
         if self.pending_reload_revision.is_some() {
             return;
         }
+        if self.runtime_unavailable {
+            self.retry_background_runtime();
+        }
         let Some(sender) = self.runtime_sender.as_ref() else {
-            self.status = Status::error(self.strings.background_runtime_stopped());
+            self.status = Status::error(if self.runtime_unavailable {
+                self.strings.background_runtime_unavailable()
+            } else {
+                self.strings.background_runtime_stopped()
+            });
             return;
         };
         match sender.try_send(runtime::Request::ReloadConfig {

@@ -8,6 +8,9 @@ impl GuiApp {
         if self.pending_control > 0 {
             return;
         }
+        if self.runtime_unavailable {
+            self.retry_background_runtime();
+        }
         let paused = !self.paused;
         let daemon_operation = if paused {
             wayexpand_core::DaemonOperation::Pause
@@ -15,7 +18,11 @@ impl GuiApp {
             wayexpand_core::DaemonOperation::Resume
         };
         let Some(sender) = self.runtime_sender.as_ref() else {
-            self.status = Status::error(self.strings.background_runtime_stopped());
+            self.status = Status::error(if self.runtime_unavailable {
+                self.strings.background_runtime_unavailable()
+            } else {
+                self.strings.background_runtime_stopped()
+            });
             return;
         };
         match sender.try_send(runtime::Request::Control {
