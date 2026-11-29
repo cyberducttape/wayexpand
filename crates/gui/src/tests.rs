@@ -3123,7 +3123,7 @@ fn first_run_screen_renders_and_creates_a_real_test_expansion() {
     assert!(!guide_semantics.contains("Backend probes show"));
     assert!(!guide_semantics.contains("It expanded correctly"));
     assert!(guide_semantics.contains("Type this text"));
-    assert!(guide_semantics.contains("Copy trigger"));
+    assert!(guide_semantics.contains("Copy text to try"));
     assert!(guide_semantics.contains("Expected output: WayExpand is working!"));
 
     app.filter = "working".into();
