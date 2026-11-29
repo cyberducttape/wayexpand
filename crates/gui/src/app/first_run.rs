@@ -308,7 +308,9 @@ impl GuiApp {
     pub(crate) fn finish_onboarding(&mut self) {
         self.picker_start_waiting_for_save = false;
         self.picker_start_finishes_onboarding = false;
-        if !self.expansion_observed() {
+        if !self.expansion_observed()
+            || self.desktop_test_dialog_required && !self.desktop_test_verified
+        {
             self.onboarding_visible = true;
             self.status = Status::warning(self.strings.status_first_run_not_complete());
             return;
@@ -913,17 +915,20 @@ impl GuiApp {
                 )
             })
         };
+        let test_observed = self.expansion_observed()
+            && (!self.desktop_test_dialog_required || self.desktop_test_verified);
         let outcome = first_run_outcome(
             route_ready,
             replacement_test_admitted,
             quick_picker_available,
             test_snippet.is_some(),
-            self.expansion_observed(),
-            self.verification_status().is_some_and(|(record, stale)| {
-                stale.is_none()
-                    && record.verification_method
-                        == Some(crate::setup_record::VerificationMethod::MachineObserved)
-            }),
+            test_observed,
+            test_observed
+                && self.verification_status().is_some_and(|(record, stale)| {
+                    stale.is_none()
+                        && record.verification_method
+                            == Some(crate::setup_record::VerificationMethod::MachineObserved)
+                }),
         );
         let compatibility_replacement_active = compatibility_replacement_is_active(
             route_ready,
