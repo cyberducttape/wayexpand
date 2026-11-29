@@ -15,6 +15,20 @@ impl Strings {
         }
     }
 
+    pub fn portal_reconnect_unavailable(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "WayExpand could not identify the active typing service to reconnect. Open Diagnostics for route details."
+            }
+            Language::Indonesian => {
+                "WayExpand tidak dapat mengenali layanan pengetikan aktif untuk disambungkan kembali. Buka Diagnostik untuk detail rute."
+            }
+            Language::German => {
+                "WayExpand konnte den aktiven Texteingabedienst zum erneuten Verbinden nicht erkennen. Öffnen Sie die Diagnose für Routendetails."
+            }
+        }
+    }
+
     pub fn status_imported_with_report(
         &self,
         fully_migrated: usize,

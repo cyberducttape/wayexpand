@@ -1446,6 +1446,39 @@ impl GuiApp {
         }
     }
 
+    /// Ask before restarting the active typing service so a revoked desktop
+    /// portal session can be opened again and request permission afresh.
+    pub(crate) fn confirm_portal_reconnect(&mut self) {
+        if self.setup_task.is_some()
+            || self.daemon_reachable != Some(true)
+            || self.route_state != Some(runtime::RouteState::PortalRevoked)
+        {
+            self.diagnostics_open = true;
+            self.refresh_diagnostics(false);
+            self.status = Status::warning(self.strings.portal_reconnect_unavailable());
+            return;
+        }
+        let status = wayexpand_core::DaemonStatus::parse(&self.daemon_status);
+        if status.status_schema() != Some(wayexpand_core::CONTROL_STATUS_SCHEMA)
+            || !status.field_is_unique("source")
+        {
+            self.diagnostics_open = true;
+            self.status = Status::warning(self.strings.portal_reconnect_unavailable());
+            return;
+        }
+        let unit = match status.field("source") {
+            Some("evdev") => "wayexpand-evdev.service",
+            Some("input-method" | "input-method-v2") => "wayexpand-input-method.service",
+            _ => {
+                self.diagnostics_open = true;
+                self.status = Status::warning(self.strings.portal_reconnect_unavailable());
+                return;
+            }
+        };
+        self.service_restart_unit = Some(unit.to_owned());
+        self.service_restart_confirm_open = true;
+    }
+
     /// The "Turn on WayExpand" call to action, shown while no daemon runs.
     pub(crate) fn turn_on_button(&mut self, ui: &mut egui::Ui, palette: &Palette, primary: bool) {
         let running = self.setup_task.is_some();

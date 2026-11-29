@@ -71,6 +71,7 @@ pub(crate) enum Action {
     TurnOn,
     Resume,
     RunSetup,
+    ReconnectPortal,
     CheckUpgrade,
     SelectInputSource,
     ReviewConsent,
@@ -531,7 +532,7 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
             }
         }
         Some(R::PermissionRequired) => Some((Problem::PermissionNeeded, Action::RunSetup)),
-        Some(R::PortalRevoked) => Some((Problem::PermissionRevoked, Action::RunSetup)),
+        Some(R::PortalRevoked) => Some((Problem::PermissionRevoked, Action::ReconnectPortal)),
         Some(R::Starting | R::Reconnecting) => Some((Problem::Connecting, Action::CheckAgain)),
         Some(R::Failed | R::Stopped) => Some((Problem::RouteFailed, Action::RunSetup)),
         Some(R::Unsupported) => Some((Problem::Unsupported, Action::QuickPicker)),
@@ -833,6 +834,7 @@ impl GuiApp {
         match action {
             Action::RepairInstallation => self.check_installation_repairs(),
             Action::TurnOn | Action::RunSetup => self.start_guided_setup(),
+            Action::ReconnectPortal => self.confirm_portal_reconnect(),
             Action::ReviewConsent => self.review_replacement_consent(),
             Action::Resume => self.toggle_pause(),
             Action::CheckUpgrade => self.check_upgrade_runtime(),
@@ -1038,7 +1040,7 @@ mod tests {
             ),
             (
                 running(RouteState::PortalRevoked),
-                Some((Problem::PermissionRevoked, Action::RunSetup)),
+                Some((Problem::PermissionRevoked, Action::ReconnectPortal)),
             ),
             (
                 running(RouteState::Reconnecting),
