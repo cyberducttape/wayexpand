@@ -19,6 +19,14 @@ impl Strings {
         }
     }
 
+    pub(crate) fn first_run_retry_background(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Retry desktop checks",
+            Language::German => "Desktop-Prüfungen erneut versuchen",
+            Language::Indonesian => "Coba lagi pemeriksaan desktop",
+        }
+    }
+
     pub(crate) fn onboarding_snippet_capacity_reached(&self) -> &'static str {
         match self.lang {
             Language::English => {

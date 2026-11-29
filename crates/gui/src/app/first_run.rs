@@ -529,6 +529,24 @@ impl GuiApp {
         self.refresh_diagnostics(false);
     }
 
+    /// Retry a transient failure to start the GUI's diagnostics and setup
+    /// workers without asking the user to close and relaunch the application.
+    pub(crate) fn retry_background_runtime(&mut self) {
+        self.runtime_start_failed = false;
+        self.daemon_reachable = None;
+        self.diagnostics_checked_at = None;
+        self.route_plan = None;
+        match self.start_runtime() {
+            Ok(()) => self.status = Status::info(self.strings.first_run_checking()),
+            Err(error) => {
+                eprintln!("WayExpand background runtime could not start: {error:#}");
+                self.runtime_start_failed = true;
+                self.daemon_reachable = Some(false);
+                self.status = Status::error(self.strings.background_runtime_start_failed());
+            }
+        }
+    }
+
     fn cancel_gnome_setup_resume(&mut self) {
         self.start_cli_task(
             vec!["setup".into(), "--cancel-resume".into()],
@@ -1052,6 +1070,15 @@ impl GuiApp {
                                     RichText::new(self.strings.onboarding_runtime_unavailable())
                                         .color(palette.muted),
                                 );
+                                if theme::secondary_button(
+                                    ui,
+                                    palette,
+                                    self.strings.first_run_retry_background(),
+                                )
+                                .clicked()
+                                {
+                                    self.retry_background_runtime();
+                                }
                             } else if no_automatic_route {
                                 ui.label(
                                     RichText::new(
