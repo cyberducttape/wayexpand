@@ -4789,6 +4789,48 @@ fn first_run_keeps_turn_on_action_visible_at_minimum_window_size() {
             "primary setup action must be visible without scrolling at minimum window size ({language:?}, {font_scale:?}): {bounds:?}"
         );
     }
+
+    // If the setup worker fails before Quick Picker is available, retry is
+    // the only recovery action. Keep it visible as the primary first-run CTA.
+    app.runtime_unavailable = true;
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 460.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_editor(ui, &palette);
+        },
+    );
+    let update = frame
+        .platform_output
+        .accesskit_update
+        .expect("first-run recovery should expose accessible controls");
+    let retry = update
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| {
+            node.label()
+                .is_some_and(|label| label.contains("Retry desktop checks"))
+        })
+        .expect("minimum-size first-run should expose the retry action");
+    let bounds = retry
+        .bounds()
+        .expect("retry action should have screen bounds");
+    assert!(
+        bounds.y0 >= 0.0 && bounds.y1 <= 460.0,
+        "the recovery action must be visible without scrolling at minimum window size: {bounds:?}"
+    );
     let _ = fs::remove_file(path);
 }
 
