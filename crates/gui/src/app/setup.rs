@@ -1757,6 +1757,10 @@ impl GuiApp {
             }
             ui.add_space(8.0);
             ui.label(self.strings.non_atomic_setup_warning());
+            let copy_only_available = self.copy_only_picker_available();
+            if copy_only_available {
+                ui.label(self.strings.setup_copy_alternative());
+            }
             if self.config.settings.compatibility_mode == wayexpand_core::CompatibilityMode::Off {
                 ui.checkbox(
                     &mut self.setup_consent_acknowledged,
@@ -1788,6 +1792,16 @@ impl GuiApp {
                         self.setup_system_integration_required,
                         Some("ibus"),
                     );
+                }
+                if copy_only_available
+                    && ui
+                        .button(self.strings.first_run_use_quick_picker())
+                        .clicked()
+                {
+                    self.setup_consent_open = false;
+                    self.setup_consent_acknowledged = false;
+                    self.setup_system_integration_required = false;
+                    self.open_copy_only_picker();
                 }
                 if ui.button(self.strings.cancel()).clicked() {
                     self.setup_consent_open = false;

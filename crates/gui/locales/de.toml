@@ -615,6 +615,7 @@ authorize_or_use_picker = "WayExpand benötigt die Erlaubnis, ein getipptes Kür
 authorize_when_picker_unavailable = "WayExpand benötigt die Erlaubnis, ein getipptes Kürzel zu entfernen und durch Ihr Snippet zu ersetzen. Wenn währenddessen getippt wird oder sich der Fokus ändert, kann unvollständiger Text zurückbleiben. Kopieren und Einfügen ist nach den aktuellen Richtlinien nicht verfügbar; prüfen Sie die Einrichtung oder fragen Sie die Administration, welcher Weg erlaubt ist."
 the_tested_application = "der getesteten Anwendung"
 non_atomic_setup_warning = "Die Textersetzung ist nicht atomar: WayExpand prüft und entfernt das Kürzel und fügt das Snippet danach separat ein. Wenn Sie weitertippen, können sich Ihre Tasten mit dem Snippet vermischen und unvollständigen oder beschädigten Text hinterlassen. Fokuswechsel oder Backend-Fehler können ebenfalls Text hinterlassen, der sich nicht zurücknehmen lässt. WayExpand wiederholt kein unsicheres Ergebnis. Headless-Tests zertifizieren nicht die Integrität des Zieltexts in einer echten Sitzung; für diesen Weg gibt es keine anerkannte Zertifizierung in einer echten Sitzung."
+setup_copy_alternative = "Um dieses Ersetzungsrisiko zu vermeiden, kopieren Sie ein Snippet mit dem Schnellwähler und fügen Sie es selbst ein. Dadurch wird keine automatische Ersetzung aktiviert."
 setup_title = "WayExpand einrichten"
 setup_checks = "Technische Prüfungen anzeigen"
 setup_check_tools = "Benötigte Werkzeuge und Desktop-Abhängigkeiten"
