@@ -581,12 +581,15 @@ The warm amber (RGB 255, 191, 0) matches vintage monochrome displays:
   distro/desktop combination, including keyboard-only navigation, dialogs,
   error announcements, focus restoration, the picker, first-run setup, and
   200% scaling. Passing headless AccessKit tests alone is insufficient.
-- An empty configuration opens a guided first-run flow covering installation,
-  the active backend and replacement assurance, creating or importing a test
-  snippet, local matcher preview, and a manual insertion check in a real text
-  field. Backend probes and user-reported success are not certification. A
-  failure expands into recovery steps and links to diagnostics; the flow can be
-  reopened from **☰ menu → Getting started**.
+- A new library opens a guided first-run flow with three clear outcomes:
+  snippets are ready, Quick Picker can copy snippets for manual paste when
+  policy allows, and automatic expansion is either ready for a real-app test
+  or needs attention.
+  The guide covers installation, the active backend and replacement assurance,
+  a harmless test snippet, and checking insertion in a real text field. Backend
+  probes and user-reported success are not certification. A failure offers a
+  next repair step and links to diagnostics; the flow can be reopened from
+  **☰ menu → Getting started**.
 - The editor's matcher preview tests the local draft and library only. It does
   not exercise keyboard capture, focus tracking, or desktop insertion. Form
   snippets containing `{{field:...}}` require verified replacement and a
