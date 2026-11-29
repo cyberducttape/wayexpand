@@ -913,22 +913,31 @@ impl GuiApp {
                         RichText::new(self.strings.user_problem_text(problem))
                             .color(ui.visuals().strong_text_color()),
                     );
-                    ui.label(
-                        self.strings
-                            .user_next_step_instruction(problem, self.situation().gnome_ibus),
-                    );
-                    if ui
-                        .add_enabled(!busy, egui::Button::new(self.strings.action_label(action)))
-                        .clicked()
-                    {
-                        self.perform_next_step(action);
+                    let picker_available = self.copy_only_picker_available();
+                    if action == Action::QuickPicker && !picker_available {
+                        ui.label(self.strings.onboarding_copy_only_unavailable());
+                    } else {
+                        ui.label(
+                            self.strings
+                                .user_next_step_instruction(problem, self.situation().gnome_ibus),
+                        );
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(self.strings.action_label(action)),
+                            )
+                            .clicked()
+                        {
+                            self.perform_next_step(action);
+                        }
                     }
                     // Keep the diagnosed repair as the primary action, but
                     // make the safe fallback available without sending the
                     // user to a separate diagnostics screen. The picker uses
                     // copy-only delivery here; it does not claim that the
                     // target application received or applied the text.
-                    if action != Action::QuickPicker
+                    if picker_available
+                        && action != Action::QuickPicker
                         && (problem != Problem::NoEnabledExpansions
                             || self.config.expansion.iter().any(|entry| entry.enabled))
                         && ui

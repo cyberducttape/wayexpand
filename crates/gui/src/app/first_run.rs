@@ -1296,8 +1296,18 @@ impl GuiApp {
                                     if let Some(help) = help {
                                         ui.label(RichText::new(help).color(palette.muted));
                                     }
+                                    let picker_available = self.copy_only_picker_available();
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui
+                                        if action == super::NextAction::QuickPicker
+                                            && !picker_available
+                                        {
+                                            ui.label(
+                                                RichText::new(
+                                                    self.strings.onboarding_copy_only_unavailable(),
+                                                )
+                                                .color(palette.warning),
+                                            );
+                                        } else if ui
                                             .add_enabled_ui(!busy, |ui| {
                                                 theme::primary_button(
                                                     ui,
