@@ -876,6 +876,7 @@ fn collect_preview_dependencies(
             }
             "username" | "hostname" => dependencies.host_context = true,
             _ if name == "clipboard"
+                || name == "secret"
                 || name == "uuid"
                 || name.starts_with("uuid:")
                 || name.starts_with("random:")
@@ -4427,6 +4428,7 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
         #[test]
         fn generated_and_choice_previews_are_not_persistently_cached() {
             for template in [
+                "{{secret}}",
                 "{{uuid}}",
                 "{{uuid:incident}}",
                 "{{random:digits:6}}",
@@ -4448,6 +4450,30 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
                 )
                 .uncached,
                 "included generated values must not be persistently cached"
+            );
+            let included_secret = std::collections::HashMap::from([(
+                ":secret".to_owned(),
+                std::sync::Arc::<str>::from("{{secret}}"),
+            )]);
+            assert!(
+                super::super::preview_dependencies_with_snippets(
+                    "{{snippet::secret}}",
+                    &included_secret,
+                )
+                .uncached,
+                "included secret values must not be persistently cached"
+            );
+            let included_form = std::collections::HashMap::from([(
+                ":form".to_owned(),
+                std::sync::Arc::<str>::from("{{field:token}}"),
+            )]);
+            assert!(
+                super::super::preview_dependencies_with_snippets(
+                    "{{snippet::form}}",
+                    &included_form,
+                )
+                .uncached,
+                "included form values must not be persistently cached"
             );
             let deep_includes = (0..9)
                 .map(|index| {
@@ -4480,6 +4506,17 @@ command = { program = "/usr/bin/systemctl", args = ["status", "nginx.service"] }
             let second = app.preview_at(0);
             assert_ne!(first, second, "UUID preview should be rendered again");
             assert!(!app.preview_cache.contains_key(&id));
+
+            let mut form_app = picker(
+                "[[expansion]]\ntrigger = ':form'\nreplacement = '{{field:token}}'\n",
+                true,
+            );
+            let form_id = form_app.config.expansion[0].id.clone();
+            let _ = form_app.preview_at(0);
+            assert!(
+                !form_app.preview_cache.contains_key(&form_id),
+                "rendered form previews must not remain in the cache"
+            );
         }
 
         #[test]
