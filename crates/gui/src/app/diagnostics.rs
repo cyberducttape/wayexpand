@@ -1620,6 +1620,7 @@ impl GuiApp {
                         )
                         .clicked()
                     {
+                        self.service_restart_reset_portal_token = false;
                         self.service_restart_unit = Some(unit.to_owned());
                         self.service_restart_confirm_open = true;
                     }
@@ -2197,6 +2198,7 @@ impl GuiApp {
         }
         let mut open = self.service_restart_confirm_open;
         let mut close_clicked = false;
+        let mut restart_requested = false;
         egui::Window::new(self.strings.dg_restart_wayexpand_service())
             .id(egui::Id::new("diagnostics_restart_confirmation"))
             .order(egui::Order::Foreground)
@@ -2213,21 +2215,36 @@ impl GuiApp {
                     palette.warning,
                     self.strings.dg_the_input_route_may_be_interrupted(),
                 );
+                if self.service_restart_reset_portal_token {
+                    ui.label(self.strings.portal_reconnect_reset_notice());
+                }
                 ui.horizontal(|ui| {
                     if ui.button(self.strings.dg_restart_service()).clicked() {
+                        let reset_portal_token =
+                            std::mem::take(&mut self.service_restart_reset_portal_token);
                         if let Some(unit) = self.service_restart_unit.take() {
-                            self.start_service_restart(unit);
+                            if reset_portal_token {
+                                self.start_portal_reconnect(unit);
+                            } else {
+                                self.start_service_restart(unit);
+                            }
                         }
+                        restart_requested = true;
                         close_clicked = true;
                     }
                     if ui.button(self.strings.cancel()).clicked() {
                         self.service_restart_unit = None;
+                        self.service_restart_reset_portal_token = false;
                         close_clicked = true;
                     }
                 });
             });
         if close_clicked {
             open = false;
+        }
+        if !open && !restart_requested {
+            self.service_restart_unit = None;
+            self.service_restart_reset_portal_token = false;
         }
         self.service_restart_confirm_open = open;
     }

@@ -346,6 +346,70 @@ fn run_user_systemctl(
     }
 }
 
+fn run_portal_token_reset(
+    config_path: &std::path::Path,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let cli = runtime::cli_executable();
+    let mut command = std::process::Command::new(&cli);
+    configure_cli_task_command(&mut command, config_path);
+    configure_process_group(&mut command);
+    let child = command
+        .args(["portal", "reset"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not start the WayExpand CLI: {error}"))?;
+    let mut supervisor = ChildSupervisor::new(child);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            supervisor.kill_group();
+            let _ = supervisor.reap();
+            return Err("portal permission reset cancelled".into());
+        }
+        match supervisor.has_exited() {
+            Ok(true) => {
+                let status = supervisor.reap().map_err(|error| error.to_string())?;
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("`wayexpand portal reset` exited with {status}"))
+                };
+            }
+            Ok(false) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Ok(false) => {
+                supervisor.kill_group();
+                let cleanup = supervisor.reap();
+                return Err(format!(
+                    "portal permission reset timed out; process cleanup {}",
+                    if cleanup.is_ok() {
+                        "completed"
+                    } else {
+                        "failed"
+                    }
+                ));
+            }
+            Err(error) => {
+                supervisor.kill_group();
+                let cleanup = supervisor.reap();
+                return Err(format!(
+                    "could not monitor portal permission reset ({error}); process cleanup {}",
+                    if cleanup.is_ok() {
+                        "completed"
+                    } else {
+                        "failed"
+                    }
+                ));
+            }
+        }
+    }
+}
+
 impl GuiApp {
     /// Run setup off the UI thread. The additional IBus flags are included
     /// only after the user explicitly accepts replacement and, when needed,
@@ -617,6 +681,7 @@ impl GuiApp {
                     .and_then(serde_json::Value::as_str);
                 if let Some(unit) = unit {
                     self.service_restart_unit = Some(unit.to_owned());
+                    self.service_restart_reset_portal_token = false;
                     self.service_restart_confirm_open = true;
                     Status::warning(self.strings.upgrade_restart_available())
                 } else {
@@ -1330,6 +1395,9 @@ impl GuiApp {
                             self.installation_repair_dialog_open = false;
                             self.diagnostics_open = true;
                             Status::warning(self.strings.repair_result_unreadable())
+                        } else if task_kind.as_deref() == Some("portal-reconnect") {
+                            self.diagnostics_open = true;
+                            Status::error(self.strings.portal_reconnect_failed(&detail))
                         } else if task_kind.as_deref() == Some("gnome-source-repair") {
                             let report = setup_failure_report(
                                 &[],
@@ -1388,6 +1456,12 @@ impl GuiApp {
                     self.installation_repair_dialog_open = false;
                     self.diagnostics_open = true;
                     self.status = Status::warning(self.strings.repair_result_unreadable());
+                } else if task_kind.as_deref() == Some("portal-reconnect") {
+                    self.diagnostics_open = true;
+                    self.status = Status::error(
+                        self.strings
+                            .portal_reconnect_failed("the worker stopped unexpectedly"),
+                    );
                 } else {
                     self.status = Status::error(self.strings.status_setup_failed("worker stopped"));
                 }
@@ -1476,7 +1550,116 @@ impl GuiApp {
             }
         };
         self.service_restart_unit = Some(unit.to_owned());
+        self.service_restart_reset_portal_token = true;
         self.service_restart_confirm_open = true;
+    }
+
+    pub(crate) fn start_portal_reconnect(&mut self, unit: String) {
+        if self.setup_task.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_unit = unit.clone();
+        let config_path = self.path.clone();
+        let spawned = thread::Builder::new()
+            .name("wayexpand-portal-reconnect".into())
+            .spawn(move || {
+                let result = (|| {
+                    let active = run_user_systemctl(
+                        &["--user", "is-active", "--quiet", worker_unit.as_str()],
+                        Duration::from_secs(5),
+                        &worker_cancel,
+                    )?;
+                    if !active.success() {
+                        return Err(format!(
+                            "{worker_unit} is not active; refusing to start a different route implicitly"
+                        ));
+                    }
+                    let stopped = run_user_systemctl(
+                        &["--user", "stop", worker_unit.as_str()],
+                        Duration::from_secs(60),
+                        &worker_cancel,
+                    );
+                    if !matches!(stopped, Ok(status) if status.success()) {
+                        let never_cancel = AtomicBool::new(false);
+                        let restored = run_user_systemctl(
+                            &["--user", "start", worker_unit.as_str()],
+                            Duration::from_secs(60),
+                            &never_cancel,
+                        );
+                        let stop_detail = match stopped {
+                            Ok(status) => format!("systemctl stop exited with {status}"),
+                            Err(error) => error,
+                        };
+                        return Err(format!(
+                            "could not stop {worker_unit}: {stop_detail}; service restore {}",
+                            if matches!(restored, Ok(status) if status.success()) {
+                                "completed"
+                            } else {
+                                "failed"
+                            }
+                        ));
+                    }
+                    if let Err(error) = run_portal_token_reset(
+                        &config_path,
+                        Duration::from_secs(15),
+                        &worker_cancel,
+                    ) {
+                        let never_cancel = AtomicBool::new(false);
+                        let restored = run_user_systemctl(
+                            &["--user", "start", worker_unit.as_str()],
+                            Duration::from_secs(60),
+                            &never_cancel,
+                        );
+                        return Err(format!(
+                            "could not clear the saved portal permission: {error}; service restore {}",
+                            if matches!(restored, Ok(status) if status.success()) {
+                                "completed"
+                            } else {
+                                "failed"
+                            }
+                        ));
+                    }
+                    // Once stopped and the stale token is removed, finish the
+                    // start even if the user closes the progress UI. Leaving
+                    // the typing service down would be a worse recovery state.
+                    let never_cancel = AtomicBool::new(false);
+                    let started = run_user_systemctl(
+                        &["--user", "start", worker_unit.as_str()],
+                        Duration::from_secs(60),
+                        &never_cancel,
+                    )?;
+                    if started.success() {
+                        Ok(worker_unit)
+                    } else {
+                        Err(format!(
+                            "portal permission was cleared, but systemctl could not start {worker_unit} ({started})"
+                        ))
+                    }
+                })();
+                let _ = sender.send(result);
+            });
+        match spawned {
+            Ok(_) => {
+                self.cli_task_kind = Some("portal-reconnect".into());
+                self.setup_task = Some(SetupTask {
+                    receiver,
+                    cancel,
+                    success_message: self.strings.portal_reconnect_reset_done().into(),
+                    is_setup: false,
+                });
+                self.status = Status::info(self.strings.portal_reconnect_resetting());
+            }
+            Err(error) => {
+                self.service_restart_unit = None;
+                self.service_restart_reset_portal_token = false;
+                self.status = Status::error(self.strings.portal_reconnect_failed(&format!(
+                    "could not start reconnect worker: {error}"
+                )));
+            }
+        }
     }
 
     /// The "Turn on WayExpand" call to action, shown while no daemon runs.
