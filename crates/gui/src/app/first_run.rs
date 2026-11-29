@@ -1185,6 +1185,8 @@ impl GuiApp {
                         ui.label(
                             RichText::new(if self.runtime_unavailable {
                                 self.strings.onboarding_integration_unavailable()
+                            } else if no_automatic_route {
+                                self.strings.onboarding_no_automatic_route_state()
                             } else {
                                 self.strings.onboarding_integration_state(
                                     checking,
