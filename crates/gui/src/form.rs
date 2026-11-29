@@ -64,6 +64,16 @@ fn encode_form_values(values: &FormValues) -> serde_json::Result<wayexpand_core:
     serde_json::to_string(&**values).map(wayexpand_core::SensitiveText::from)
 }
 
+/// egui keeps editable text snapshots in the widget's undo history. Form
+/// fields may contain secrets, so discard that history immediately after
+/// each frame instead of retaining extra plaintext copies for Ctrl+Z.
+fn clear_sensitive_text_undoer(ctx: &egui::Context, id: egui::Id) {
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, id) {
+        state.clear_undoer();
+        state.store(ctx, id);
+    }
+}
+
 pub(crate) struct FormApp {
     spec: FormSpec,
     values: SensitiveFormFields,
@@ -235,6 +245,7 @@ impl FormApp {
                                             .margin(theme::FIELD_MARGIN)
                                             .desired_width(320.0),
                                     );
+                                    clear_sensitive_text_undoer(ui.ctx(), response.id);
                                     if index == 0 && !self.focused_once {
                                         response.request_focus();
                                         self.focused_once = true;
@@ -286,14 +297,15 @@ impl FormApp {
                         });
                     ui.add_space(8.0);
                     ui.label(RichText::new("Command preview · inserted as text only").strong());
-                    let mut preview = preview;
-                    ui.add(
-                        egui::TextEdit::multiline(&mut preview)
+                    let mut preview = zeroize::Zeroizing::new(preview);
+                    let response = ui.add(
+                        egui::TextEdit::multiline(&mut *preview)
                             .code_editor()
                             .desired_rows(3)
                             .desired_width(f32::INFINITY)
                             .interactive(false),
                     );
+                    clear_sensitive_text_undoer(ui.ctx(), response.id);
                 }
                 ui.add_space(12.0);
                 if let Some(error) = &self.error {
@@ -367,6 +379,32 @@ fn date_picker(ui: &mut egui::Ui, value: &mut String, month: &mut (i32, u32), in
     });
     if let Some(selected) = selection {
         *value = selected;
+    }
+}
+
+#[cfg(test)]
+mod sensitive_text_tests {
+    use super::clear_sensitive_text_undoer;
+
+    #[test]
+    fn sensitive_text_widget_history_is_removed_from_egui_state() {
+        let context = egui::Context::default();
+        let id = egui::Id::new("sensitive-form-field");
+        let mut state = egui::text_edit::TextEditState::default();
+        let mut undoer = state.undoer();
+        let cursor = egui::text::CCursorRange::one(egui::text::CCursor::new(0));
+        undoer.feed_state(0.0, &(cursor, "first secret".to_owned()));
+        undoer.feed_state(2.0, &(cursor, "second secret".to_owned()));
+        state.set_undoer(undoer);
+        state.store(&context, id);
+
+        clear_sensitive_text_undoer(&context, id);
+
+        let state = egui::text_edit::TextEditState::load(&context, id).unwrap();
+        assert_eq!(
+            format!("{:?}", state.undoer()),
+            "Undoer { undo count: 0, redo count: 0 }"
+        );
     }
 }
 
