@@ -685,27 +685,29 @@ impl GuiApp {
         // A running IBus engine is only a configured GNOME route when GNOME
         // has registered and actually selected the source. A connection by
         // itself must never look like a working desktop integration.
-        let route_ready = if self.installation_audit.ready == Some(false) {
-            false
-        } else if gnome_ibus {
-            self.gnome_ibus_route_ready()
-        } else if kde_ibus {
-            self.ibus_route_active()
-                && self.ibus_check_state("manifest-scope")
-                    == wayexpand_backend_ibus::chain::IbusCheckState::Pass
-                && !(self.ibus_route.as_ref().is_some_and(|report| {
-                    report.check("desktop").is_some_and(|check| {
-                        check.problem_id == Some("WX-KWIN-IBUS-001")
-                            && check.state == wayexpand_backend_ibus::chain::IbusCheckState::Fail
-                    })
-                }))
-                && !self.paused
-        } else {
-            ibus_only && !self.paused
-                || route_connected
-                    && !daemon_matching_unavailable
-                    && daemon_build == Some(runtime::DaemonBuildState::Current)
-        };
+        let route_ready = !self.runtime_unavailable
+            && (if self.installation_audit.ready == Some(false) {
+                false
+            } else if gnome_ibus {
+                self.gnome_ibus_route_ready()
+            } else if kde_ibus {
+                self.ibus_route_active()
+                    && self.ibus_check_state("manifest-scope")
+                        == wayexpand_backend_ibus::chain::IbusCheckState::Pass
+                    && !(self.ibus_route.as_ref().is_some_and(|report| {
+                        report.check("desktop").is_some_and(|check| {
+                            check.problem_id == Some("WX-KWIN-IBUS-001")
+                                && check.state
+                                    == wayexpand_backend_ibus::chain::IbusCheckState::Fail
+                        })
+                    }))
+                    && !self.paused
+            } else {
+                ibus_only && !self.paused
+                    || route_connected
+                        && !daemon_matching_unavailable
+                        && daemon_build == Some(runtime::DaemonBuildState::Current)
+            });
         let test_snippet = onboarding_test_snippet(&self.config)
             .map(|expansion| (expansion.trigger.clone(), expansion.replacement.clone()));
         let test_snippet_save_pending =
@@ -807,6 +809,7 @@ impl GuiApp {
         let restart_command = restart_command.as_deref();
         let detail = |key: &str| self.strings.onboarding_route_detail(key).to_owned();
         let route_state_detail = match self.route_state {
+            _ if self.runtime_unavailable => detail("waiting"),
             _ if self.paused => detail("paused"),
             // A companion's own route state says nothing about the IBus route.
             _ if route_ready && terminal_scoped_active_route => detail("terminal_only_ready"),
