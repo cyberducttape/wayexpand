@@ -39,11 +39,12 @@ If the application is already installed but has no launcher, run
 ### 2. Start with the example snippet
 
 Every new library has one harmless example: the starter library's `;;hello`
-greeting, or a `;hello` example the guide adds when the library has none. The
-guide shows its trigger and expected text, so you can use the example for the
-automatic expansion check. When policy allows copying, Quick Picker can also
-copy it for manual paste. Existing libraries are kept; the guide adds its
-example only when no harmless one is present.
+greeting, or a `;hello` example the guide adds when the library has no
+dedicated test example. The guide shows its trigger and expected text, so you
+can use the example for the automatic expansion check. When policy allows
+copying, Quick Picker can also copy it for manual paste. Existing snippets are
+kept, and the guide does not use their replacement text as test output; it
+reuses the starter greeting or a dedicated tutorial example when available.
 
 To make your own, select **+ New**, enter a trigger such as `;;thanks` and a
 replacement such as `Thanks for your help!`, then save. You can edit or remove
