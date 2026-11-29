@@ -219,3 +219,47 @@ impl Strings {
 // The three-step first-run guide: connect, create, test.
 
 // The optional Quick Picker shortcut step.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_recovery_messages_follow_clipboard_policy_in_every_language() {
+        for language in [Language::English, Language::German, Language::Indonesian] {
+            let strings = Strings::new(language);
+            let blocked = strings.background_runtime_unavailable(false, false);
+            let (policy_warning, copy_guidance) = match language {
+                Language::English => ("blocks copying", "Quick Picker is ready for copy and paste"),
+                Language::German => ("verhindert außerdem das Kopieren", "Kopieren und Einfügen"),
+                Language::Indonesian => ("melarang penyalinan", "menyalin dan menempel"),
+            };
+            assert!(blocked.contains(policy_warning), "{language:?}: {blocked}");
+            assert!(
+                !blocked.contains(copy_guidance),
+                "policy-blocked recovery must not offer copy guidance ({language:?}): {blocked}"
+            );
+
+            let available = strings.background_runtime_unavailable(true, true);
+            let allowed_copy_guidance = match language {
+                Language::English => "Quick Picker is ready for copy and paste",
+                Language::German => "Kopieren und Einfügen bereit",
+                Language::Indonesian => "Quick Picker siap untuk menyalin dan menempel",
+            };
+            assert!(
+                available.contains(allowed_copy_guidance),
+                "{language:?}: {available}"
+            );
+
+            let no_eligible_snippet = strings.background_runtime_unavailable(true, false);
+            let add_snippet_guidance = match language {
+                Language::English => "add an eligible snippet",
+                Language::German => "geeignetes Snippet",
+                Language::Indonesian => "cuplikan yang memenuhi syarat",
+            };
+            assert!(
+                no_eligible_snippet.contains(add_snippet_guidance),
+                "{language:?}: {no_eligible_snippet}"
+            );
+        }
+    }
+}
