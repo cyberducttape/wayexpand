@@ -47,7 +47,9 @@ pub(super) enum NativeRead {
 struct State {
     seat: Option<(u32, u32)>,
     manager: Option<(u32, u32)>,
-    synced: bool,
+    next_sync_generation: u64,
+    waiting_sync_generation: Option<u64>,
+    completed_sync_generation: Option<u64>,
     offers: Vec<(ExtDataControlOfferV1, Vec<String>)>,
     /// `Some(None)` is an empty clipboard; `None` means not reported yet.
     selection: Option<Option<ExtDataControlOfferV1>>,
@@ -96,17 +98,17 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
     }
 }
 
-impl Dispatch<wl_callback::WlCallback, ()> for State {
+impl Dispatch<wl_callback::WlCallback, u64> for State {
     fn event(
         state: &mut Self,
         _: &wl_callback::WlCallback,
         event: wl_callback::Event,
-        _: &(),
+        generation: &u64,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            state.synced = true;
+            acknowledge_sync(state, *generation);
         }
     }
 }
@@ -296,13 +298,9 @@ pub(super) fn read(deadline: Instant, max_bytes: usize) -> NativeRead {
     };
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
-    let display = connection.display();
-    let registry = display.get_registry(&handle, ());
-    display.sync(&handle, ());
+    let registry = connection.display().get_registry(&handle, ());
     let mut state = State::default();
-    if !dispatch_until(&connection, &mut queue, &mut state, deadline, |state| {
-        state.synced
-    }) {
+    if !sync_offer_events(&connection, &mut queue, &mut state, deadline) {
         return NativeRead::Unsupported;
     }
     let (Some((seat_name, seat_version)), Some((manager_name, _))) = (state.seat, state.manager)
@@ -414,13 +412,9 @@ impl DataDevice {
         };
         let mut queue = connection.new_event_queue();
         let handle = queue.handle();
-        let display = connection.display();
-        let registry = display.get_registry(&handle, ());
-        display.sync(&handle, ());
+        let registry = connection.display().get_registry(&handle, ());
         let mut state = State::default();
-        if !dispatch_until(&connection, &mut queue, &mut state, deadline, |state| {
-            state.synced
-        }) {
+        if !sync_offer_events(&connection, &mut queue, &mut state, deadline) {
             return Err("the compositor did not answer");
         }
         let (Some((seat_name, seat_version)), Some((manager_name, _))) =
@@ -822,10 +816,28 @@ fn sync_offer_events(
     state: &mut State,
     deadline: Instant,
 ) -> bool {
-    state.synced = false;
-    connection.display().sync(&queue.handle(), ());
-    connection.flush().is_ok()
-        && dispatch_until(connection, queue, state, deadline, |state| state.synced)
+    let generation = state.next_sync_generation.wrapping_add(1);
+    state.next_sync_generation = generation;
+    state.waiting_sync_generation = Some(generation);
+    state.completed_sync_generation = None;
+    connection.display().sync(&queue.handle(), generation);
+    let completed = connection.flush().is_ok()
+        && dispatch_until(connection, queue, state, deadline, |state| {
+            state.completed_sync_generation == Some(generation)
+        });
+    if state.waiting_sync_generation == Some(generation) {
+        state.waiting_sync_generation = None;
+    }
+    if state.completed_sync_generation == Some(generation) {
+        state.completed_sync_generation = None;
+    }
+    completed
+}
+
+fn acknowledge_sync(state: &mut State, generation: u64) {
+    if state.waiting_sync_generation == Some(generation) {
+        state.completed_sync_generation = Some(generation);
+    }
 }
 
 /// Drain every Wayland event currently available without blocking. This is
@@ -1342,5 +1354,21 @@ mod tests {
         assert!(!snapshot_is_current(&state, 12));
         state.finished = true;
         assert!(!snapshot_is_current(&state, 13));
+    }
+
+    #[test]
+    fn delayed_sync_callback_cannot_acknowledge_a_newer_request() {
+        let mut state = State {
+            next_sync_generation: 2,
+            waiting_sync_generation: Some(2),
+            ..State::default()
+        };
+
+        // Generation 1 timed out; its callback arrives after request 2 began.
+        acknowledge_sync(&mut state, 1);
+        assert_eq!(state.completed_sync_generation, None);
+
+        acknowledge_sync(&mut state, 2);
+        assert_eq!(state.completed_sync_generation, Some(2));
     }
 }
