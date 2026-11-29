@@ -459,20 +459,30 @@ impl GuiApp {
     }
 
     fn persist_onboarding(&mut self, message: &str) {
-        self.onboarding_completed = true;
-        self.onboarding_visible = false;
-        self.desktop_test_dialog_required = false;
-        self.onboarding_show_troubleshooting = false;
-        match save_gui_prefs(
+        let result = save_gui_prefs(
             self.language,
             self.colorpack,
             self.settings_font_scale,
             self.dark_mode,
-            self.onboarding_completed,
+            true,
             self.onboarding_test_snippet_created_for.clone(),
-        ) {
-            Ok(()) => self.status = Status::success(message),
+        );
+        self.finish_onboarding_persistence(message, result);
+    }
+
+    fn finish_onboarding_persistence(&mut self, message: &str, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.onboarding_completed = true;
+                self.onboarding_visible = false;
+                self.desktop_test_dialog_required = false;
+                self.onboarding_show_troubleshooting = false;
+                self.status = Status::success(message);
+            }
             Err(error) => {
+                // Keep the guide visible and incomplete until the user's
+                // choice is durable. Otherwise the UI would dismiss setup
+                // for this session even though the next launch repeats it.
                 self.status = Status::warning(format!("{message} ({error})"));
             }
         }
@@ -1806,7 +1816,31 @@ mod guided_setup_tests {
 #[cfg(test)]
 mod tests {
     use super::onboarding_test_snippet;
+    use crate::status::StatusTone;
     use wayexpand_core::{Config, ExpansionConfig};
+
+    #[test]
+    fn failed_onboarding_persistence_keeps_the_guide_open() {
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-gui-onboarding-prefs-failure-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut app = crate::GuiApp::load(path.clone()).unwrap();
+        app.onboarding_completed = false;
+        app.onboarding_visible = true;
+        app.desktop_test_dialog_required = true;
+        app.onboarding_show_troubleshooting = true;
+
+        app.finish_onboarding_persistence("done", Err("disk full".into()));
+
+        assert!(!app.onboarding_completed);
+        assert!(app.onboarding_visible);
+        assert!(app.desktop_test_dialog_required);
+        assert!(app.onboarding_show_troubleshooting);
+        assert_eq!(app.status.tone_for_test(), StatusTone::Warning);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn copy_only_picker_waits_until_pending_library_changes_are_saved() {
