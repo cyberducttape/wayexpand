@@ -14,12 +14,14 @@ enum FirstRunOutcome {
     UserConfirmedInTestedApplication,
     ConfiguredAwaitingTest,
     SafeFallback,
+    SetupConsentRequired,
     SetupIncomplete,
 }
 
 fn first_run_outcome(
     route_ready: bool,
     replacement_admitted: bool,
+    quick_picker_available: bool,
     test_snippet_available: bool,
     real_app_test_verified: bool,
     machine_observed: bool,
@@ -34,8 +36,10 @@ fn first_run_outcome(
         }
     } else if replacement_admitted {
         FirstRunOutcome::ConfiguredAwaitingTest
-    } else {
+    } else if quick_picker_available {
         FirstRunOutcome::SafeFallback
+    } else {
+        FirstRunOutcome::SetupConsentRequired
     }
 }
 
@@ -45,6 +49,7 @@ fn first_run_outcome_label(strings: &Strings, outcome: FirstRunOutcome) -> &'sta
         FirstRunOutcome::UserConfirmedInTestedApplication => strings.outcome_user_confirmed(),
         FirstRunOutcome::ConfiguredAwaitingTest => strings.outcome_configured_awaiting_test(),
         FirstRunOutcome::SafeFallback => strings.outcome_safe_fallback(),
+        FirstRunOutcome::SetupConsentRequired => strings.outcome_review_setup(),
         FirstRunOutcome::SetupIncomplete => strings.outcome_setup_incomplete(),
     }
 }
@@ -870,6 +875,7 @@ impl GuiApp {
         let outcome = first_run_outcome(
             route_ready,
             replacement_test_admitted,
+            quick_picker_available,
             test_snippet.is_some(),
             self.expansion_observed(),
             self.verification_status().is_some_and(|(record, stale)| {
@@ -1736,29 +1742,34 @@ mod guided_setup_tests {
     #[test]
     fn first_run_outcome_requires_a_ready_route_and_a_real_app_confirmation() {
         assert_eq!(
-            first_run_outcome(false, false, false, false, false),
+            first_run_outcome(false, false, false, false, false, false),
             FirstRunOutcome::SetupIncomplete
         );
         assert_eq!(
-            first_run_outcome(false, true, true, true, true),
+            first_run_outcome(false, true, true, true, true, true),
             FirstRunOutcome::SetupIncomplete,
             "a stale success cannot hide an unavailable route"
         );
         assert_eq!(
-            first_run_outcome(true, true, true, false, false),
+            first_run_outcome(true, true, true, true, false, false),
             FirstRunOutcome::ConfiguredAwaitingTest
         );
         assert_eq!(
-            first_run_outcome(true, true, true, true, true),
+            first_run_outcome(true, true, true, true, true, true),
             FirstRunOutcome::WorkingInTestedApplication
         );
         assert_eq!(
-            first_run_outcome(true, false, true, true, true),
+            first_run_outcome(true, false, true, true, true, true),
             FirstRunOutcome::SafeFallback,
             "a consent change invalidates the previous ready state"
         );
         assert_eq!(
-            first_run_outcome(true, true, false, true, true),
+            first_run_outcome(true, false, false, true, true, true),
+            FirstRunOutcome::SetupConsentRequired,
+            "do not recommend copy and paste when policy blocks the clipboard"
+        );
+        assert_eq!(
+            first_run_outcome(true, true, true, false, true, true),
             FirstRunOutcome::ConfiguredAwaitingTest,
             "removing the test snippet invalidates the previous ready state"
         );
@@ -1778,6 +1789,10 @@ mod guided_setup_tests {
         assert_eq!(
             first_run_outcome_label(&strings, FirstRunOutcome::SafeFallback),
             "Automatic replacement unavailable · copy and paste"
+        );
+        assert_eq!(
+            first_run_outcome_label(&strings, FirstRunOutcome::SetupConsentRequired),
+            "Review setup before testing"
         );
         assert_eq!(
             first_run_outcome_label(&strings, FirstRunOutcome::SetupIncomplete),
