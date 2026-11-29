@@ -623,6 +623,7 @@ fn picker_availability(expansion: &ExpansionConfig, safe_direct_insert: bool) ->
     picker_availability_with_policy(expansion, safe_direct_insert, true)
 }
 
+#[cfg(test)]
 fn picker_availability_with_policy(
     expansion: &ExpansionConfig,
     safe_direct_insert: bool,
@@ -792,18 +793,20 @@ fn picker_copy_form_allowed(config: &Config, form: &PickerForm, clipboard_allowe
     else {
         return false;
     };
+    let snippets = config.template_context(None).snippets;
+    let clipboard_class = classify_clipboard_content(
+        &expansion.replacement,
+        &snippets,
+        expansion.command.is_some(),
+    );
     clipboard_action_allowed(
         &config.organization,
-        classify_clipboard_content(
-            &expansion.replacement,
-            &config.template_context(None).snippets,
-            expansion.command.is_some(),
-        ),
+        clipboard_class,
         ClipboardAction::ManualSnippetExport {
             verified_target: false,
         },
     ) && clipboard_allowed
-        && picker_availability_with_policy(expansion, false, clipboard_allowed)
+        && picker_availability_with_class(expansion, false, clipboard_allowed, clipboard_class)
             == Availability::NeedsInput
         && render_picker_form(config, form).is_ok()
 }
@@ -3822,6 +3825,36 @@ replacement = "server_name {{field:host=example.com|required|validate=hostname}}
         assert!(render_picker_form(&config, &form).is_err());
         assert!(!picker_copy_form_allowed(&config, &form, true));
         assert!(!picker_copy_form_allowed(&config, &form, false));
+    }
+
+    #[test]
+    fn quick_picker_form_copy_allows_safe_snippet_includes() {
+        let config = Config::parse(
+            r#"
+[[expansion]]
+trigger = "header"
+replacement = "Server inventory"
+
+[[expansion]]
+trigger = ":form"
+replacement = "{{snippet:header}}\nServer: {{field:hostname}}"
+"#,
+        )
+        .unwrap();
+        let expansion = config
+            .expansion
+            .iter()
+            .find(|expansion| expansion.trigger == ":form")
+            .unwrap();
+        let form = picker_form(expansion).unwrap();
+
+        assert!(wayexpand_core::classify_clipboard_content(
+            &expansion.replacement,
+            &config.template_context(None).snippets,
+            false,
+        )
+        .is_safe_for_manual_export());
+        assert!(picker_copy_form_allowed(&config, &form, true));
     }
 
     #[test]
