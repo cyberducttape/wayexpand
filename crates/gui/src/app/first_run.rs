@@ -1078,11 +1078,15 @@ impl GuiApp {
                                 .color(palette.muted),
                         );
                         ui.label(
-                            RichText::new(self.strings.onboarding_integration_state(
-                                checking,
-                                route_ready,
-                                recommendation,
-                            ))
+                            RichText::new(if self.runtime_unavailable {
+                                self.strings.onboarding_integration_unavailable()
+                            } else {
+                                self.strings.onboarding_integration_state(
+                                    checking,
+                                    route_ready,
+                                    recommendation,
+                                )
+                            })
                             .strong()
                             .color(if route_ready {
                                 palette.success

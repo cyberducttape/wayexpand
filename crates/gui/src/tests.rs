@@ -3167,8 +3167,8 @@ fn first_run_keeps_copy_only_option_when_background_runtime_fails() {
     };
     let semantics = render(&mut app);
     assert!(
-        semantics.contains("Desktop checks are unavailable"),
-        "{semantics}"
+        semantics.matches("Desktop checks are unavailable").count() >= 2,
+        "unavailable background checks must be shown in the summary and route row: {semantics}"
     );
     assert!(
         semantics.contains("Quick Picker remains available for copy and paste"),
