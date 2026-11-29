@@ -1058,15 +1058,6 @@ impl GuiApp {
                             self.skip_onboarding();
                         }
                     });
-                    if self.runtime_unavailable {
-                        ui.label(
-                            RichText::new(self.strings.onboarding_runtime_unavailable(
-                                self.clipboard_fallback_allowed(),
-                                self.copy_only_picker_available(),
-                            ))
-                            .color(palette.muted),
-                        );
-                    }
                     if turn_on_in_summary {
                         self.turn_on_button(ui, palette, !quick_picker_is_primary);
                     }

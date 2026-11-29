@@ -484,9 +484,9 @@ impl Strings {
 
     pub fn onboarding_integration_unavailable(&self) -> &'static str {
         match self.lang {
-            Language::English => "Desktop checks are unavailable",
-            Language::German => "Desktop-Prüfungen sind nicht verfügbar",
-            Language::Indonesian => "Pemeriksaan desktop tidak tersedia",
+            Language::English => "Not checked",
+            Language::German => "Nicht geprüft",
+            Language::Indonesian => "Belum diperiksa",
         }
     }
 

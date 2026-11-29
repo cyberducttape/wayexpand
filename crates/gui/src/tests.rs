@@ -3182,11 +3182,11 @@ fn first_run_keeps_copy_only_option_when_background_runtime_fails() {
     };
     let semantics = render(&mut app);
     assert!(
-        semantics.matches("Desktop checks are unavailable").count() >= 2,
-        "unavailable background checks must be shown in the summary and route row: {semantics}"
+        semantics.contains("Not checked"),
+        "the integration row should stay brief because the summary explains why checks are unavailable: {semantics}"
     );
     assert!(
-        semantics.contains("Quick Picker remains available for copy and paste"),
+        semantics.contains("Quick Picker is ready for copy and paste"),
         "{semantics}"
     );
     assert!(
@@ -4924,7 +4924,7 @@ fn first_run_does_not_offer_copy_only_picker_when_policy_forbids_copying() {
             .nodes
     );
     assert!(
-        runtime_failure_semantics.contains("Organization policy blocks copying"),
+        runtime_failure_semantics.contains("Your organization also blocks copying"),
         "runtime failure should preserve the copy restriction in its guidance: {runtime_failure_semantics}"
     );
     assert!(

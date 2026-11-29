@@ -9,33 +9,15 @@ impl Strings {
         picker_available: bool,
     ) -> &'static str {
         match (self.lang, clipboard_allowed, picker_available) {
-            (Language::English, true, true) => "Desktop checks are unavailable. Quick Picker remains available for copy and paste; use Retry desktop checks below to restore setup.",
-            (Language::German, true, true) => "Die Desktop-Prüfungen sind nicht verfügbar. Der Schnellwähler kann weiterhin zum Kopieren und Einfügen verwendet werden. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“, um die Einrichtung fortzusetzen.",
-            (Language::Indonesian, true, true) => "Pemeriksaan desktop tidak tersedia. Quick Picker tetap tersedia untuk menyalin dan menempel; pilih Coba lagi pemeriksaan desktop di bawah untuk melanjutkan penyiapan.",
+            (Language::English, true, true) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Quick Picker is ready for copy and paste; use Retry desktop checks below to restore setup.",
+            (Language::German, true, true) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Der Schnellwähler ist zum Kopieren und Einfügen bereit. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“, um die Einrichtung fortzusetzen.",
+            (Language::Indonesian, true, true) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Quick Picker siap untuk menyalin dan menempel; pilih Coba lagi pemeriksaan desktop di bawah untuk memulihkan penyiapan.",
             (Language::English, true, false) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Copying is allowed; add an eligible snippet or retry desktop checks below.",
             (Language::German, true, false) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Das Kopieren ist erlaubt; fügen Sie ein geeignetes Snippet hinzu oder wiederholen Sie unten die Desktop-Prüfungen.",
             (Language::Indonesian, true, false) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Penyalinan diizinkan; tambahkan cuplikan yang memenuhi syarat atau coba lagi pemeriksaan desktop di bawah.",
             (Language::English, false, _) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Your organization also blocks copying; use Retry desktop checks below or ask your administrator.",
             (Language::German, false, _) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Ihre Organisation verhindert außerdem das Kopieren. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“ oder wenden Sie sich an die Administration.",
             (Language::Indonesian, false, _) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Organisasi Anda juga melarang penyalinan; pilih Coba lagi pemeriksaan desktop di bawah atau hubungi administrator.",
-        }
-    }
-
-    pub(crate) fn onboarding_runtime_unavailable(
-        &self,
-        clipboard_allowed: bool,
-        picker_available: bool,
-    ) -> &'static str {
-        match (self.lang, clipboard_allowed, picker_available) {
-            (Language::English, true, true) => "WayExpand's background checks are unavailable, so automatic typing cannot be assessed in this session. Use Quick Picker to copy and paste snippets, or choose Retry desktop checks below.",
-            (Language::German, true, true) => "Die Hintergrundprüfungen von WayExpand sind nicht verfügbar. Deshalb kann die automatische Eingabe in dieser Sitzung nicht beurteilt werden. Verwenden Sie den Schnellwähler zum Kopieren und Einfügen oder wählen Sie unten „Desktop-Prüfungen erneut versuchen“.",
-            (Language::Indonesian, true, true) => "Pemeriksaan latar belakang WayExpand tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai pada sesi ini. Gunakan Quick Picker untuk menyalin dan menempel cuplikan, atau pilih Coba lagi pemeriksaan desktop di bawah.",
-            (Language::English, true, false) => "WayExpand's background checks are unavailable, so automatic typing cannot be assessed in this session. Copying is allowed; add an eligible snippet or choose Retry desktop checks below.",
-            (Language::German, true, false) => "Die Hintergrundprüfungen von WayExpand sind nicht verfügbar. Deshalb kann die automatische Eingabe in dieser Sitzung nicht beurteilt werden. Das Kopieren ist erlaubt; fügen Sie ein geeignetes Snippet hinzu oder wählen Sie unten „Desktop-Prüfungen erneut versuchen“.",
-            (Language::Indonesian, true, false) => "Pemeriksaan latar belakang WayExpand tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai pada sesi ini. Penyalinan diizinkan; tambahkan cuplikan yang memenuhi syarat atau pilih Coba lagi pemeriksaan desktop di bawah.",
-            (Language::English, false, _) => "WayExpand's background checks are unavailable, so automatic typing cannot be assessed in this session. Organization policy blocks copying; choose Retry desktop checks below or ask your administrator.",
-            (Language::German, false, _) => "Die Hintergrundprüfungen von WayExpand sind nicht verfügbar. Deshalb kann die automatische Eingabe in dieser Sitzung nicht beurteilt werden. Die Organisationsrichtlinie verhindert das Kopieren. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“ oder wenden Sie sich an die Administration.",
-            (Language::Indonesian, false, _) => "Pemeriksaan latar belakang WayExpand tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai pada sesi ini. Kebijakan organisasi melarang penyalinan; pilih Coba lagi pemeriksaan desktop di bawah atau hubungi administrator.",
         }
     }
 
