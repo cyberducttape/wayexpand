@@ -887,6 +887,7 @@ onboarding_copy_only_note = "Quick Picker siap untuk menyalin dan menempel. Pili
 onboarding_copy_only_not_saved = "Pilihan salin dan tempel tidak dapat disimpan; panduan tetap terbuka."
 onboarding_copy_only_unavailable = "Salin dan tempel tidak lagi tersedia dengan pengaturan saat ini. Siapkan rute pengetikan yang disetujui atau hubungi administrator."
 onboarding_complete_note = "Terima kasih atas konfirmasinya. Ini mencatat tes manual Anda; WayExpand tidak mengamati atau mensertifikasi penyisipan di aplikasi lain."
+onboarding_complete_observed_note = "WayExpand mengamati teks pengganti yang tepat di kolom uji terkontrolnya. Pemeriksaan ini hanya berlaku untuk kolom dan sesi ini."
 select_snippet_prompt = "Pilih cuplikan dari pustaka Anda untuk menyuntingnya."
 onboarding_probe_caveat = "Pemeriksaan backend menunjukkan apa yang mungkin tersedia; pemeriksaan ini tidak menjamin masukan atau keluaran yang andal."
 onboarding_ibus_field_limitation = "Integrasi desktop yang disarankan dapat mendukung lebih banyak kolom daripada penyiapan saat ini. Beberapa kolom browser dan terminal tetap tidak memberikan cukup informasi untuk penggantian yang aman; gunakan Quick Picker untuk menyalin dan menempel di sana. Penyiapan menjelaskan risikonya sebelum meminta persetujuan."

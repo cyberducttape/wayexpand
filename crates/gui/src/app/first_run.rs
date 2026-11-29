@@ -336,7 +336,19 @@ impl GuiApp {
             }
             self.setup_record_saved = true;
         }
-        self.persist_onboarding(self.strings.onboarding_complete_note());
+        let completion_note = match self
+            .setup_record
+            .as_ref()
+            .and_then(|record| record.verification_method)
+        {
+            Some(crate::setup_record::VerificationMethod::MachineObserved) => {
+                self.strings.onboarding_complete_observed_note()
+            }
+            Some(crate::setup_record::VerificationMethod::UserConfirmed) | None => {
+                self.strings.onboarding_complete_note()
+            }
+        };
+        self.persist_onboarding(completion_note);
     }
 
     /// Dismiss the guide for good at the user's explicit request. Unlike

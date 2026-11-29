@@ -887,6 +887,7 @@ onboarding_copy_only_note = "Der Schnellwähler ist zum Kopieren und Einfügen b
 onboarding_copy_only_not_saved = "Die Auswahl zum Kopieren und Einfügen konnte nicht gespeichert werden; der Assistent bleibt geöffnet."
 onboarding_copy_only_unavailable = "Kopieren und Einfügen ist mit den aktuellen Einstellungen nicht mehr verfügbar. Richten Sie einen genehmigten Eingabeweg ein oder wenden Sie sich an die Administration."
 onboarding_complete_note = "Danke für die Bestätigung. Damit wird Ihr manueller Test gespeichert; WayExpand beobachtet oder zertifiziert das Einfügen in anderen Apps nicht."
+onboarding_complete_observed_note = "WayExpand hat den exakten Ersatztext im kontrollierten Testfeld beobachtet. Diese Prüfung gilt nur für dieses Feld und diese Sitzung."
 select_snippet_prompt = "Wählen Sie ein Snippet aus Ihrer Bibliothek zum Bearbeiten aus."
 onboarding_probe_caveat = "Backend-Prüfungen zeigen mögliche Verfügbarkeit, zertifizieren aber keine zuverlässige Ein- oder Ausgabe."
 onboarding_ibus_field_limitation = "Die empfohlene Desktop-Integration kann mehr Textfelder unterstützen als die aktuelle Einrichtung. Manche Browser- und Terminalfelder liefern trotzdem nicht genug Informationen für einen sicheren Austausch. Verwenden Sie dort den Schnellwähler zum Kopieren und Einfügen. Vor einer Zustimmung erklärt die Einrichtung den Kompromiss."

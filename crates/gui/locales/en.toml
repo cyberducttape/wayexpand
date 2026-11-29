@@ -895,6 +895,7 @@ onboarding_copy_only_note = "Quick Picker is ready for copy and paste. This choi
 onboarding_copy_only_not_saved = "Could not save the copy-and-paste setup choice; the guide remains open."
 onboarding_copy_only_unavailable = "Copy and paste is no longer available under current settings. Set up an approved typing route or ask your administrator."
 onboarding_complete_note = "Thanks for confirming. This records your manual test; WayExpand does not observe or certify insertion in another application."
+onboarding_complete_observed_note = "WayExpand observed the exact replacement in its controlled test field. This check applies only to that field and this session."
 select_snippet_prompt = "Select a snippet from your library to edit it."
 onboarding_probe_caveat = "Backend probes show what may be available; they do not certify reliable input or output."
 onboarding_ibus_field_limitation = "The recommended desktop integration can support more text fields than the current setup. Some browser and terminal fields still do not provide enough information for safe replacement; use Quick Picker to copy and paste there. Setup explains the replacement tradeoff before asking for consent."
