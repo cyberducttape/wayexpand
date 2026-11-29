@@ -17,7 +17,7 @@ use std::{
 use thiserror::Error;
 use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
 
-const MANIFEST_FILE: &str = "wayexpand-pack.toml";
+pub(crate) const MANIFEST_FILE: &str = "wayexpand-pack.toml";
 /// OpenSSH signature over [`pack_digest`], made with `wayexpand pack sign`.
 pub const SIGNATURE_FILE: &str = "wayexpand-pack.sig";
 /// `ssh-keygen -Y` namespace for pack signatures.

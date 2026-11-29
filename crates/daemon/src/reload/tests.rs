@@ -37,6 +37,28 @@ fn config_text(replacement: &str) -> String {
     format!("[[expansion]]\ntrigger = \":x\"\nreplacement = {replacement:?}\n")
 }
 
+#[test]
+fn fleet_limit_failures_retry_but_configuration_conflicts_do_not() {
+    let limited = anyhow::Error::new(FleetError::LimitExceeded {
+        resource: "source files",
+        maximum: 10,
+    });
+    assert!(transient_reload_failure(&limited));
+
+    let inaccessible = anyhow::Error::new(FleetError::Config(ConfigError::Read {
+        path: "/etc/wayexpand/snippets.d".into(),
+        source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+    }));
+    assert!(transient_reload_failure(&inaccessible));
+
+    let malformed = anyhow::Error::new(FleetError::DuplicateTrigger {
+        trigger: "private trigger".into(),
+        message: "duplicate".into(),
+        existing_file: "snippets.toml".into(),
+    });
+    assert!(!transient_reload_failure(&malformed));
+}
+
 fn command_config_text(replacement: &str) -> String {
     format!(
         "[[expansion]]\ntrigger = \":x\"\nreplacement = {replacement:?}\ncommand = {{ program = \"/bin/true\" }}\n"

@@ -166,8 +166,8 @@ enum ConfigWorkResult {
     Stale,
 }
 
-/// Backoff for transient failures reading or building one unchanged source
-/// revision. A changed stamp bypasses the delay and starts a fresh attempt.
+/// Backoff for retryable load failures and incomplete fleet discovery. A
+/// changed stamp bypasses the delay and starts a fresh attempt.
 #[derive(Default)]
 struct ReloadRetryState {
     revision: Option<SourceRevision>,
@@ -870,7 +870,7 @@ impl ReloadableConfig {
                                 .saturating_duration_since(Instant::now())
                                 .as_secs())
                             .unwrap_or(0),
-                        "transient configuration load failure; retry scheduled"
+                        "retryable configuration load or fleet discovery failure; retry scheduled"
                     );
                 } else {
                     self.retry_state.clear();
@@ -917,10 +917,7 @@ fn transient_reload_failure(error: &anyhow::Error) -> bool {
     {
         return match error {
             ConfigError::Busy { .. } => true,
-            ConfigError::Read { source, .. } => !matches!(
-                source.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::InvalidInput
-            ),
+            ConfigError::Read { source, .. } => source.kind() != std::io::ErrorKind::InvalidInput,
             _ => false,
         };
     }
@@ -928,7 +925,22 @@ fn transient_reload_failure(error: &anyhow::Error) -> bool {
         .chain()
         .any(|cause| cause.downcast_ref::<FleetError>().is_some())
     {
-        return false;
+        // A fleet over-limit result is not necessarily stable: deterministic
+        // fallback signatures sample only a bounded part of a large tree, so
+        // periodically rerun discovery even when that metadata revision looks
+        // unchanged. Syntax and merge conflicts remain rejected until edited.
+        return error.chain().any(|cause| {
+            cause
+                .downcast_ref::<FleetError>()
+                .is_some_and(|fleet_error| {
+                    matches!(
+                        fleet_error,
+                        FleetError::LimitExceeded { .. }
+                            | FleetError::OrganizationPathNotRootOwned { .. }
+                            | FleetError::InvalidOrganizationDirectory { .. }
+                    )
+                })
+        });
     }
     let message = error.to_string();
     message.contains("changed while being read") || message.contains("changed while being built")

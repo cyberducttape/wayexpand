@@ -603,14 +603,18 @@ impl FleetConfig {
                 // layer roots and signer file so creation, removal, or
                 // replacement of those trust boundaries invalidates the
                 // failed generation instead of pinning an error-only hash.
-                let mut fallback_paths: Vec<_> = [Layer::Organization, Layer::User, Layer::Pack]
+                let roots: Vec<_> = [Layer::Organization, Layer::User, Layer::Pack]
                     .into_iter()
                     .filter_map(Layer::default_dir)
                     .collect();
+                let mut fallback_paths = best_effort_failure_paths(roots);
+                // Trust material is never sampled under the general source
+                // budget: a large snippet tree cannot evict signer and pack
+                // authentication metadata from the fallback signature.
                 if policy.require_signed_packs {
                     fallback_paths.push(PathBuf::from(&policy.pack_signers_file));
                 }
-                let fallback_paths = best_effort_failure_paths(fallback_paths);
+                fallback_paths.extend(best_effort_pack_trust_paths());
                 Self::failed_discovery_signature(&error.to_string(), policy, fallback_paths)
             }
         }
@@ -953,12 +957,23 @@ impl FleetConfig {
 /// through. This is intentionally best-effort: its purpose is to notice
 /// changes that can repair or alter the failed generation, not admit content.
 fn best_effort_failure_paths(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    use crate::limits::{MAX_FLEET_DIRECTORY_DEPTH, MAX_FLEET_FILES};
+    use crate::limits::MAX_FLEET_FILES;
+    best_effort_failure_paths_with_limit(roots, MAX_FLEET_FILES)
+}
+
+fn best_effort_failure_paths_with_limit(
+    roots: impl IntoIterator<Item = PathBuf>,
+    maximum_entries: usize,
+) -> Vec<PathBuf> {
+    use crate::limits::MAX_FLEET_DIRECTORY_DEPTH;
+    use std::collections::{BTreeMap, VecDeque};
 
     let mut paths = Vec::new();
-    let mut pending: Vec<_> = roots.into_iter().map(|path| (path, 0usize)).collect();
+    let mut roots: Vec<_> = roots.into_iter().collect();
+    roots.sort();
+    let mut pending: VecDeque<_> = roots.into_iter().map(|path| (path, 0usize)).collect();
     let mut visited = 0usize;
-    while let Some((directory, depth)) = pending.pop() {
+    while let Some((directory, depth)) = pending.pop_front() {
         let Ok(metadata) = fs::symlink_metadata(&directory) else {
             paths.push(directory);
             continue;
@@ -970,25 +985,84 @@ fn best_effort_failure_paths(roots: impl IntoIterator<Item = PathBuf>) -> Vec<Pa
         if depth >= MAX_FLEET_DIRECTORY_DEPTH {
             continue;
         }
+        let remaining = maximum_entries.saturating_sub(visited);
+        if remaining == 0 {
+            return paths;
+        }
         let Ok(entries) = fs::read_dir(directory) else {
             continue;
         };
-        for entry in entries {
-            if visited >= MAX_FLEET_FILES {
-                return paths;
+        // Keep only the lexicographically earliest entries that fit the
+        // remaining budget. Directory iteration order is unspecified, so
+        // sorting a full directory would make the failure path unbounded.
+        let mut selected = BTreeMap::new();
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            if selected.len() < remaining {
+                selected.insert(name, entry);
+            } else if selected
+                .last_key_value()
+                .is_some_and(|(last, _)| name < *last)
+            {
+                selected.pop_last();
+                selected.insert(name, entry);
             }
+        }
+        for (_, entry) in selected {
             visited += 1;
-            let Ok(entry) = entry else { continue };
             let path = entry.path();
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 paths.push(path);
                 continue;
             };
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                pending.push((path.clone(), depth + 1));
+                pending.push_back((path.clone(), depth + 1));
             }
             paths.push(path);
         }
+    }
+    paths
+}
+
+/// Collect manifest and signature metadata separately from the general file
+/// traversal. The pack-directory bound is applied deterministically, while
+/// signer material itself is added directly by the caller.
+fn best_effort_pack_trust_paths() -> Vec<PathBuf> {
+    let Some(root) = Layer::Pack.default_dir() else {
+        return Vec::new();
+    };
+    best_effort_pack_trust_paths_at(&root)
+}
+
+fn best_effort_pack_trust_paths_at(root: &Path) -> Vec<PathBuf> {
+    use crate::limits::MAX_FLEET_PACKS;
+    use std::collections::BTreeSet;
+
+    let mut paths = Vec::new();
+    let mut pack_dirs = BTreeSet::new();
+    if fs::symlink_metadata(&root)
+        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+    {
+        pack_dirs.insert(root.to_path_buf());
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if fs::symlink_metadata(&path)
+                    .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
+                {
+                    pack_dirs.insert(path);
+                    while pack_dirs.len() > MAX_FLEET_PACKS {
+                        if let Some(last) = pack_dirs.iter().next_back().cloned() {
+                            pack_dirs.remove(&last);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for directory in pack_dirs {
+        paths.push(directory.join(crate::pack::MANIFEST_FILE));
+        paths.push(directory.join(crate::pack::SIGNATURE_FILE));
     }
     paths
 }
@@ -2177,6 +2251,70 @@ disable_commands = true
             best_effort_failure_paths([root.join("packs"), signers]),
         );
         assert_ne!(before, after);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failure_path_sampling_is_deterministic_and_signer_is_outside_its_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-fleet-bounded-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        for name in ["c.toml", "b.toml", "a.toml"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let first = best_effort_failure_paths_with_limit([root.clone()], 1);
+        let second = best_effort_failure_paths_with_limit([root.clone()], 1);
+        assert_eq!(first, second);
+        assert!(first.contains(&root.join("a.toml")));
+        assert!(!first.contains(&root.join("b.toml")));
+
+        // The general tree budget is exhausted, but the configured signer
+        // file remains an independent input to the failure signature.
+        let signers = root.join("trusted_signers");
+        fs::write(&signers, "alice key-one").unwrap();
+        let policy = OrganizationPolicy {
+            require_signed_packs: true,
+            pack_signers_file: signers.display().to_string(),
+            ..OrganizationPolicy::default()
+        };
+        let mut sampled = first;
+        sampled.push(signers.clone());
+        let before = FleetConfig::failed_discovery_signature("over limit", &policy, sampled);
+        fs::write(&signers, "alice key-two with a new revision").unwrap();
+        let mut sampled = best_effort_failure_paths_with_limit([root.clone()], 1);
+        sampled.push(signers);
+        let after = FleetConfig::failed_discovery_signature("over limit", &policy, sampled);
+        assert_ne!(before, after);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pack_trust_paths_do_not_consume_the_general_file_sample() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-fleet-trust-paths-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pack = root.join("team");
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(pack.join(crate::pack::MANIFEST_FILE), "manifest").unwrap();
+        fs::write(pack.join(crate::pack::SIGNATURE_FILE), "signature").unwrap();
+        fs::write(root.join("a.toml"), "snippet").unwrap();
+
+        let sampled = best_effort_failure_paths_with_limit([root.clone()], 1);
+        assert!(!sampled.contains(&pack.join(crate::pack::SIGNATURE_FILE)));
+        let trust = best_effort_pack_trust_paths_at(&root);
+        assert!(trust.contains(&pack.join(crate::pack::MANIFEST_FILE)));
+        assert!(trust.contains(&pack.join(crate::pack::SIGNATURE_FILE)));
         fs::remove_dir_all(root).unwrap();
     }
 
