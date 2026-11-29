@@ -13,9 +13,9 @@ impl Strings {
 
     pub(crate) fn onboarding_runtime_unavailable(&self) -> &'static str {
         match self.lang {
-            Language::English => "WayExpand could not start its background checks, so automatic typing cannot be assessed in this session. Use Quick Picker to copy and paste snippets, or restart WayExpand to retry desktop setup.",
-            Language::German => "WayExpand konnte die Hintergrundprüfungen nicht starten. Deshalb kann die automatische Eingabe in dieser Sitzung nicht beurteilt werden. Verwenden Sie den Schnellwähler zum Kopieren und Einfügen oder starten Sie WayExpand neu, um die Desktop-Einrichtung erneut zu versuchen.",
-            Language::Indonesian => "WayExpand tidak dapat memulai pemeriksaan latar belakang, sehingga pengetikan otomatis tidak dapat dinilai pada sesi ini. Gunakan Quick Picker untuk menyalin dan menempel cuplikan, atau mulai ulang WayExpand untuk mencoba penyiapan desktop lagi.",
+            Language::English => "WayExpand could not start its background checks, so automatic typing cannot be assessed in this session. Use Quick Picker to copy and paste snippets, or choose Retry desktop checks below.",
+            Language::German => "WayExpand konnte die Hintergrundprüfungen nicht starten. Deshalb kann die automatische Eingabe in dieser Sitzung nicht beurteilt werden. Verwenden Sie den Schnellwähler zum Kopieren und Einfügen oder wählen Sie unten „Desktop-Prüfungen erneut versuchen“.",
+            Language::Indonesian => "WayExpand tidak dapat memulai pemeriksaan latar belakang, sehingga pengetikan otomatis tidak dapat dinilai pada sesi ini. Gunakan Quick Picker untuk menyalin dan menempel cuplikan, atau pilih Coba lagi pemeriksaan desktop di bawah.",
         }
     }
 
