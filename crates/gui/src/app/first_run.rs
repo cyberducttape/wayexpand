@@ -797,22 +797,28 @@ impl GuiApp {
         let picker_copy_allowed = picker_policy.clipboard_allowed;
         let picker_readiness = self.picker_readiness();
         let picker_policy_notice = (!self.config.expansion.is_empty() && !picker_copy_allowed)
-            .then(|| match picker_readiness {
-                crate::picker::PickerReadiness::TypesDirectly => {
-                    if let Some(keys) = self
-                        .picker_shortcut
-                        .as_ref()
-                        .and_then(|shortcut| shortcut.keys.as_deref())
-                    {
-                        crate::lang::fill(
-                            self.strings.first_run_picker_direct_shortcut_with_keys(),
-                            &[&keys],
-                        )
-                    } else {
-                        self.strings.first_run_picker_direct_shortcut().to_owned()
+            .then(|| {
+                if self.administrator_policy.is_none() {
+                    self.strings.onboarding_policy_unreadable().to_owned()
+                } else {
+                    match picker_readiness {
+                        crate::picker::PickerReadiness::TypesDirectly => {
+                            if let Some(keys) = self
+                                .picker_shortcut
+                                .as_ref()
+                                .and_then(|shortcut| shortcut.keys.as_deref())
+                            {
+                                crate::lang::fill(
+                                    self.strings.first_run_picker_direct_shortcut_with_keys(),
+                                    &[&keys],
+                                )
+                            } else {
+                                self.strings.first_run_picker_direct_shortcut().to_owned()
+                            }
+                        }
+                        readiness => self.strings.picker_readiness_detail(readiness),
                     }
                 }
-                readiness => self.strings.picker_readiness_detail(readiness),
             });
         let sample_trigger = test_snippet
             .as_ref()
@@ -1014,7 +1020,11 @@ impl GuiApp {
                     );
                     ui.label(
                         RichText::new(if !picker_copy_allowed {
-                            self.strings.welcome_intro_insert_only()
+                            if self.administrator_policy.is_none() {
+                                self.strings.welcome_intro_policy_unreadable()
+                            } else {
+                                self.strings.welcome_intro_insert_only()
+                            }
                         } else if test_snippet.is_some() {
                             self.strings.welcome_intro()
                         } else if test_snippet_save_pending {
