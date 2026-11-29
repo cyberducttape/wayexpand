@@ -182,9 +182,10 @@ impl GuiApp {
     }
 
     /// Add one harmless, globally applicable tutorial snippet the first time
-    /// onboarding needs a real insertion test. Existing testable snippets are
-    /// always reused, and the preference prevents an intentionally removed
-    /// tutorial from reappearing on every launch.
+    /// onboarding needs a real insertion test. Reuse only the shipped
+    /// greeting or a dedicated tutorial; never choose arbitrary user text as
+    /// test output. The preference prevents an intentionally removed tutorial
+    /// from reappearing on every launch.
     pub(crate) fn ensure_onboarding_test_snippet(&mut self) {
         if !self.onboarding_visible
             || self
