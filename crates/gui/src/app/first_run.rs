@@ -1801,6 +1801,21 @@ mod guided_setup_tests {
     }
 
     #[test]
+    fn policy_blocked_setup_outcome_is_localized() {
+        let english = crate::lang::Strings::new(crate::lang::Language::English)
+            .outcome_review_setup()
+            .to_owned();
+        assert_eq!(english, "Review setup before testing");
+        for language in [crate::lang::Language::German, crate::lang::Language::Indonesian] {
+            assert_ne!(
+                crate::lang::Strings::new(language).outcome_review_setup(),
+                english,
+                "the setup outcome should be translated for {language:?}"
+            );
+        }
+    }
+
+    #[test]
     fn no_route_help_only_recommends_quick_picker_when_it_is_available() {
         let strings = crate::lang::Strings::new(crate::lang::Language::English);
         let copy_fallback = strings.onboarding_no_automatic_route_help(true, true);
