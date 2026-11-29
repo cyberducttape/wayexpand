@@ -162,7 +162,7 @@ struct SourceRevision {
 
 enum ConfigWorkResult {
     Unchanged(SourceRevision),
-    Built(SourceRevision, BuildResult),
+    Built(SourceRevision, Box<BuildResult>),
     Stale,
 }
 
@@ -331,7 +331,7 @@ fn config_work(
     if before != after {
         return ConfigWorkResult::Stale;
     }
-    ConfigWorkResult::Built(after, built)
+    ConfigWorkResult::Built(after, Box::new(built))
 }
 
 /// Disable automatic expansion on `engine` while the active route cannot
@@ -743,7 +743,7 @@ impl ReloadableConfig {
                 }
                 ConfigWorkResult::Built(revision, built) => {
                     self.source_revision = Some(revision);
-                    self.apply_reload(built, revision);
+                    self.apply_reload(*built, revision);
                 }
                 ConfigWorkResult::Stale => {
                     // The worker saw a source change during discovery/build.

@@ -316,7 +316,7 @@ fn read_manifest(path: &Path) -> Result<PackManifest, PackError> {
 }
 
 fn parse_manifest_source(source: &str) -> Result<PackManifest, PackError> {
-    let manifest: PackManifest = toml::from_str(&source)?;
+    let manifest: PackManifest = toml::from_str(source)?;
     if manifest.format_version != 1 {
         return Err(PackError::UnsupportedFormat(manifest.format_version));
     }
@@ -905,10 +905,13 @@ fn append_pack_digest_bytes(digest: &mut String, bytes: &[u8], label: &str) {
     digest.push_str(&format!("{hex}  {label}\n"));
 }
 
+type PackConfigSource = (PathBuf, String, Config);
+type ParsedPackSnapshot = (PackManifest, Vec<PackConfigSource>);
+
 fn parse_pack_snapshot(
     path: &Path,
     snapshot: &PackSnapshot,
-) -> Result<(PackManifest, Vec<(PathBuf, String, Config)>), PackError> {
+) -> Result<ParsedPackSnapshot, PackError> {
     let manifest_source =
         String::from_utf8(snapshot.manifest.clone()).map_err(|source| PackError::InvalidUtf8 {
             path: path.join(MANIFEST_FILE),

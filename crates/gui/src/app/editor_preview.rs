@@ -252,12 +252,11 @@ impl GuiApp {
                                     )
                                     .on_hover_text(self.strings.copy_tooltip())
                                     .clicked()
+                                    && self.preview_export_allowed(true)
                                 {
-                                    if self.preview_export_allowed(true) {
-                                        ui.ctx().copy_text(preview_text.clone());
-                                        self.status =
-                                            Status::success(self.strings.status_preview_copied());
-                                    }
+                                    ui.ctx().copy_text(preview_text.clone());
+                                    self.status =
+                                        Status::success(self.strings.status_preview_copied());
                                 }
                             });
                         });

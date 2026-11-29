@@ -922,6 +922,7 @@ fn has_unsupported_representation(mime_types: &[String]) -> bool {
 /// selection generation immediately before requesting the saved selection,
 /// then keep serving it until another client takes the clipboard. A new
 /// selection can still race the request after that check.
+#[allow(clippy::too_many_arguments)]
 fn restore(
     connection: &Connection,
     queue: &mut EventQueue<State>,

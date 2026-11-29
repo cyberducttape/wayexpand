@@ -18,10 +18,11 @@ printf 'support@example.com namespaces="wayexpand-pack" %s\n' "$(cat "$root/team
 # files. Keep the integration fixture subject to the same check in CI.
 if [ "$(id -u)" -eq 0 ]; then
     chown root:root "$root/allowed_signers"
+    chmod 644 "$root/allowed_signers"
 else
     sudo -n chown root:root "$root/allowed_signers"
+    sudo -n chmod 644 "$root/allowed_signers"
 fi
-chmod 644 "$root/allowed_signers"
 
 pack="$root/support-team"
 mkdir -p "$pack/snippets"
