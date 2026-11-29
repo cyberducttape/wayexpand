@@ -292,7 +292,7 @@ most routes expand triggers while the picker can only copy.
 | `Needs permission` | An operating-system, device, or desktop-portal permission is explicitly required. |
 | `Set up typing` | A setup step remains, such as IBus registration/source selection, a service restart, or explicit replacement consent. This does not imply an administrator permission is missing. |
 | `Limited` | Some protection is unavailable, or the last app's field refused replacement. |
-| `Copy-only` | The desktop cannot replace typed text; use the Quick Picker. |
+| `Copy-only` | The desktop cannot replace typed text. Quick Picker copies snippets when organization policy permits; otherwise, ask about an approved direct route. |
 | `Disconnected` | A route that was available failed. |
 | `Paused`, `Off`, `Not set up`, `Starting…`, `Reconnecting…`, `Stopped`, `Checking…` | As named. |
 
