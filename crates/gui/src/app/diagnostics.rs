@@ -2179,7 +2179,7 @@ impl GuiApp {
             self.status = Status::warning(self.strings.dg_desktop_test_result_remains_unverified());
             self.desktop_test_review = None;
         }
-        if let Some(error) = save_error {
+        if let Some(error) = save_error.filter(|_| !self.setup_record_saved) {
             // The confirmation still holds for this session.
             self.status = self.status.clone().with_caveat(error);
         }
