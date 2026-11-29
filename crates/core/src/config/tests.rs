@@ -1232,6 +1232,37 @@ fn first_run_setup_creates_every_missing_directory_privately() {
 }
 
 #[test]
+fn first_run_initializer_preserves_a_config_created_after_its_initial_read() {
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-ensure-config-race-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("expansions.toml");
+    let first_launch_config =
+        Config::parse("[[expansion]]\ntrigger = ':hello'\nreplacement = 'first launch edit'\n")
+            .unwrap();
+    first_launch_config.save_atomic(&path).unwrap();
+
+    // Model the second process reaching the under-lock recheck after it had
+    // already observed a missing file on its first read.
+    let resolved = resolve_config_target(&path).unwrap();
+    let _lock = ConfigWriteLock::acquire(&resolved).unwrap();
+    Config::create_user_config_if_missing_locked(&resolved).unwrap();
+    drop(_lock);
+
+    let loaded = Config::load(&path).unwrap();
+    assert_eq!(loaded.expansion.len(), 1);
+    assert_eq!(loaded.expansion[0].replacement, "first launch edit");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn output_file_must_stay_below_the_current_directory() {
     let config_with = |output_file: &str| {
         format!(
