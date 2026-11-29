@@ -3151,7 +3151,10 @@ fn first_run_keeps_copy_only_option_when_background_runtime_fails() {
     assert_eq!(app.config.expansion.len(), 1);
     app.runtime_unavailable = true;
     app.daemon_reachable = Some(false);
-    app.status = Status::error(app.strings.background_runtime_unavailable());
+    app.status = Status::error(app.strings.background_runtime_unavailable(
+        app.clipboard_fallback_allowed(),
+        app.copy_only_picker_available(),
+    ));
 
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
@@ -4905,6 +4908,29 @@ fn first_run_does_not_offer_copy_only_picker_when_policy_forbids_copying() {
     assert!(
         !semantics.contains("Use Quick Picker (copy & paste)"),
         "policy must suppress the copy-only action: {semantics}"
+    );
+
+    app.runtime_unavailable = true;
+    let frame = run_gui_test_frame(&ctx, egui::RawInput::default(), |ui| {
+        let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+        app.render_editor(ui, &palette);
+    });
+    let runtime_failure_semantics = format!(
+        "{:?}",
+        frame
+            .platform_output
+            .accesskit_update
+            .expect("first-run guide should expose runtime failure guidance")
+            .nodes
+    );
+    assert!(
+        runtime_failure_semantics.contains("Organization policy blocks copying"),
+        "runtime failure should preserve the copy restriction in its guidance: {runtime_failure_semantics}"
+    );
+    assert!(
+        !runtime_failure_semantics.contains("Quick Picker remains available for copy and paste")
+            && !runtime_failure_semantics.contains("Use Quick Picker to copy and paste"),
+        "runtime failure must not recommend policy-blocked copying: {runtime_failure_semantics}"
     );
     let _ = fs::remove_file(path);
 }

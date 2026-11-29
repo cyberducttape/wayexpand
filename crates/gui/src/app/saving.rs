@@ -493,9 +493,16 @@ impl GuiApp {
         }
         let Some(sender) = self.runtime_sender.as_ref() else {
             self.status = if self.runtime_unavailable {
-                status.with_caveat(self.strings.status_daemon_not_reloaded(
-                    self.strings.background_runtime_unavailable().to_owned(),
-                ))
+                status.with_caveat(
+                    self.strings.status_daemon_not_reloaded(
+                        self.strings
+                            .background_runtime_unavailable(
+                                self.clipboard_fallback_allowed(),
+                                self.copy_only_picker_available(),
+                            )
+                            .to_owned(),
+                    ),
+                )
             } else {
                 status
             };
@@ -524,7 +531,10 @@ impl GuiApp {
         }
         let Some(sender) = self.runtime_sender.as_ref() else {
             self.status = Status::error(if self.runtime_unavailable {
-                self.strings.background_runtime_unavailable()
+                self.strings.background_runtime_unavailable(
+                    self.clipboard_fallback_allowed(),
+                    self.copy_only_picker_available(),
+                )
             } else {
                 self.strings.background_runtime_stopped()
             });

@@ -1381,7 +1381,10 @@ fn main() -> Result<()> {
     }
     app.ensure_onboarding_test_snippet();
     if app.runtime_unavailable {
-        app.status = Status::error(app.strings.background_runtime_unavailable());
+        app.status = Status::error(app.strings.background_runtime_unavailable(
+            app.clipboard_fallback_allowed(),
+            app.copy_only_picker_available(),
+        ));
     }
     let saved_dark_mode = load_gui_prefs().dark_mode;
     let colorpack = app.colorpack;

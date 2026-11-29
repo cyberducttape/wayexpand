@@ -164,6 +164,18 @@ pub(super) fn onboarding_test_snippet(config: &Config) -> Option<&ExpansionConfi
 }
 
 impl GuiApp {
+    pub(crate) fn clipboard_fallback_allowed(&self) -> bool {
+        crate::picker::PickerPolicy::merge(
+            &self.config.organization,
+            self.administrator_policy.as_ref(),
+        )
+        .clipboard_allowed
+    }
+
+    pub(crate) fn copy_only_picker_available(&self) -> bool {
+        crate::picker::copy_only_picker_available(&self.config, self.clipboard_fallback_allowed())
+    }
+
     /// Add one harmless, globally applicable tutorial snippet the first time
     /// onboarding needs a real insertion test. Existing testable snippets are
     /// always reused, and the preference prevents an intentionally removed
@@ -546,7 +558,10 @@ impl GuiApp {
                 eprintln!("WayExpand background runtime could not start: {error:#}");
                 self.runtime_unavailable = true;
                 self.daemon_reachable = None;
-                self.status = Status::error(self.strings.background_runtime_unavailable());
+                self.status = Status::error(self.strings.background_runtime_unavailable(
+                    self.clipboard_fallback_allowed(),
+                    self.copy_only_picker_available(),
+                ));
             }
         }
     }
@@ -974,7 +989,10 @@ impl GuiApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(if self.runtime_unavailable {
-                                self.strings.background_runtime_unavailable()
+                                self.strings.background_runtime_unavailable(
+                                    self.clipboard_fallback_allowed(),
+                                    self.copy_only_picker_available(),
+                                )
                             } else if setup_check_pending {
                                 self.strings.first_run_checking()
                             } else if no_automatic_route
@@ -1042,8 +1060,11 @@ impl GuiApp {
                     });
                     if self.runtime_unavailable {
                         ui.label(
-                            RichText::new(self.strings.onboarding_runtime_unavailable())
-                                .color(palette.muted),
+                            RichText::new(self.strings.onboarding_runtime_unavailable(
+                                self.clipboard_fallback_allowed(),
+                                self.copy_only_picker_available(),
+                            ))
+                            .color(palette.muted),
                         );
                     }
                     if turn_on_in_summary {
