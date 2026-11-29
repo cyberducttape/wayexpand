@@ -462,7 +462,7 @@ impl GuiApp {
         self.persist_onboarding(self.strings.onboarding_copy_only_note());
     }
 
-    fn use_quick_picker_for_first_run(&mut self) {
+    pub(crate) fn use_quick_picker_for_first_run(&mut self) {
         self.start_copy_only_picker(true);
     }
 

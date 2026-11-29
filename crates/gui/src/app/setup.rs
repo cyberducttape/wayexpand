@@ -1801,7 +1801,11 @@ impl GuiApp {
                     self.setup_consent_open = false;
                     self.setup_consent_acknowledged = false;
                     self.setup_system_integration_required = false;
-                    self.open_copy_only_picker();
+                    if self.onboarding_visible {
+                        self.use_quick_picker_for_first_run();
+                    } else {
+                        self.open_copy_only_picker();
+                    }
                 }
                 if ui.button(self.strings.cancel()).clicked() {
                     self.setup_consent_open = false;
