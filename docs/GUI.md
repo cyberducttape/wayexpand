@@ -372,9 +372,10 @@ same reasoning as `wayexpand why`.
 
 If the active route is restricted to configured terminal applications, the
 Diagnostics window calls that out explicitly: browser, editor, and other
-desktop fields are not covered by that route. Use Quick Picker to copy and
-paste there, or configure an input-method route that supports the application;
-the GUI does not silently broaden keyboard capture.
+desktop fields are not covered by that route. When organization policy allows
+copying, use Quick Picker to copy and paste there; otherwise follow the approved
+input-method setup or ask your administrator. The GUI does not silently
+broaden keyboard capture.
 
 `Import Espanso` accepts a YAML match file or an Espanso root/match directory,
 validates it, and previews fully migrated snippets, semantic warnings, and

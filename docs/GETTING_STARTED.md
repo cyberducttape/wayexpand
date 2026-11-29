@@ -51,12 +51,12 @@ the example at any time.
 
 ### 3. Choose how to use it
 
-Quick Picker is ready to copy a snippet for manual paste. The first-run guide
-can also set its optional **Ctrl+Alt+Space** shortcut. For automatic expansion,
-follow the desktop route recommendation; the guide checks capabilities and
-explains permissions before applying changes, and does not enable raw keyboard
-capture automatically. The GUI distinguishes **Installed**, **Configured**,
-and **Verified working**.
+When organization policy allows copying, Quick Picker can copy a snippet for
+manual paste. The first-run guide can also set its optional **Ctrl+Alt+Space**
+shortcut. For automatic expansion, follow the desktop route recommendation;
+the guide checks capabilities and explains permissions before applying
+changes, and does not enable raw keyboard capture automatically. The GUI
+distinguishes **Installed**, **Configured**, and **Verified working**.
 
 ### 4. Verify automatic expansion in an application
 
@@ -109,7 +109,9 @@ is still non-atomic and not certified for every browser field. Configure it
 only after reviewing [the sensitive-field limits](BACKENDS_SENSITIVE_FIELDS.md):
 `wayexpand setup --backend ibus --evdev-apps` previews the browser allowlist
 and ownership handoff before applying it. If you do not accept raw capture,
-open **Quick Picker (copy and paste)** from Diagnostics. Browser and
+open **Quick Picker (copy and paste)** from Diagnostics when organization
+policy permits copying; otherwise follow the guide's direct-route instructions
+or ask your administrator. Browser and
 embedded-editor support must be verified per client; success in one GTK field
 does not establish it.
 

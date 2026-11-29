@@ -28,8 +28,9 @@ wayexpand why
 It reports one prioritized cause and what to do next. For example, if GNOME
 has not selected WayExpand, the next step is to select it in **Settings →
 Keyboard** or the input-source menu, then run a live typing test in the
-affected application. Quick Picker remains available to copy a snippet and
-paste it manually while automatic expansion is unavailable. `wayexpand why
+affected application. When organization policy allows copying, Quick Picker
+remains available to copy a snippet and paste it manually while automatic
+expansion is unavailable. `wayexpand why
 --json` provides the same diagnosis and next action for scripts.
 
 The report keeps the stages distinct: a local matcher preview can show that a
@@ -68,7 +69,8 @@ application ID. Keep the intended terminal focused and run
 `WX-EVDEV-FOCUS-006` means KWin returned its own process ID instead of the
 client application ID; do not allowlist `kwin_wayland` or use a window title
 as a substitute. Matching must remain blocked until client identity is
-available. Use Quick Picker copy-and-paste meanwhile.
+available. Use Quick Picker copy-and-paste meanwhile when organization policy
+allows copying; otherwise ask your administrator about an approved route.
 
 For a short live session, explicitly enable sanitized event counters and let
 the session expire automatically (60 seconds by default, at most 300 seconds):
@@ -119,7 +121,8 @@ matching is suppressed because focus identity is unknown, and
 WayExpand permission to verify its executable. In that case, adding an exact
 executable-path filter cannot help until the host provides a trustworthy
 identity. Do not weaken `/proc` permissions or use a title/wildcard; use an
-application-ID-capable route or the manual copy-and-paste picker. The finding
+application-ID-capable route or, when policy permits copying, the manual
+copy-and-paste picker. The finding
 contains no application ID, executable path, or window title.
 `WX-EVDEV-FOCUS-004` means the focused process is outside the allowlist and
 only a mutable process name is available. It explains the lower-assurance
@@ -234,8 +237,8 @@ observation and the absence of password-field detection, configure
 focus identifies one of those apps; both routes fail closed when focus is
 unknown. If no app list exists, the explicit setup seeds known browser app IDs;
 replace them if your browser uses a different ID. This remains uncertified and
-may use non-atomic replacement. Otherwise
-use the Quick Picker's reviewed copy-and-paste path.
+may use non-atomic replacement. Otherwise use the Quick Picker's reviewed
+copy-and-paste path when organization policy allows copying.
 
 ### WX-POLICY-001
 
