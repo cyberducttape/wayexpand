@@ -458,6 +458,7 @@ pub(crate) enum ClipboardTransfer {
     Partial { bytes_written: usize },
     Failed,
     TimedOut,
+    Cancelled,
 }
 
 /// A data-control device bound on its own Wayland connection.
@@ -516,7 +517,7 @@ pub(super) fn copy_session(
         manager,
         device,
     } = DataDevice::open(Instant::now() + std::time::Duration::from_secs(1))?;
-    if abort.try_recv().is_ok() {
+    if copy_cancelled(&abort) {
         return Ok(());
     }
     let source = manager.create_data_source(&queue.handle(), SourceTag::Copy);
@@ -532,7 +533,7 @@ pub(super) fn copy_session(
     ) {
         return Err("the compositor did not accept the clipboard selection");
     }
-    if abort.try_recv().is_ok() {
+    if copy_cancelled(&abort) {
         source.destroy();
         device.destroy();
         manager.destroy();
@@ -540,7 +541,7 @@ pub(super) fn copy_session(
         return Ok(());
     }
     loop {
-        if abort.try_recv().is_ok() {
+        if copy_cancelled(&abort) {
             break;
         }
         let alive = dispatch_until(
@@ -551,16 +552,32 @@ pub(super) fn copy_session(
             |state| !state.source_events.is_empty(),
         );
         let mut cancelled = false;
+        let batch_deadline = Instant::now() + COPY_EVENT_BATCH_TIMEOUT;
         for (tag, event) in std::mem::take(&mut state.source_events) {
+            let abort_requested = copy_cancelled(&abort);
+            if !copy_batch_live(Instant::now(), batch_deadline, abort_requested) {
+                cancelled = abort_requested;
+                break;
+            }
             match (tag, event) {
                 (SourceTag::Copy, SourceEvent::Send { fd, .. }) => {
-                    let _ = write_all_with_deadline(
+                    let request_deadline =
+                        bounded_copy_request_deadline(Instant::now(), batch_deadline);
+                    let transfer = write_all_with_deadline_cancelled(
                         fd,
                         text.as_bytes(),
-                        Instant::now() + PASTE_WRITE_TIMEOUT,
+                        request_deadline,
+                        || copy_cancelled(&abort),
                     );
+                    if transfer == ClipboardTransfer::Cancelled {
+                        cancelled = true;
+                        break;
+                    }
                 }
-                (SourceTag::Copy, SourceEvent::Cancelled) => cancelled = true,
+                (SourceTag::Copy, SourceEvent::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
                 _ => {}
             }
         }
@@ -576,6 +593,21 @@ pub(super) fn copy_session(
     manager.destroy();
     let _ = connection.flush();
     Ok(())
+}
+
+fn copy_cancelled(abort: &std::sync::mpsc::Receiver<()>) -> bool {
+    matches!(
+        abort.try_recv(),
+        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
+    )
+}
+
+fn copy_batch_live(now: Instant, deadline: Instant, cancelled: bool) -> bool {
+    !cancelled && now < deadline
+}
+
+fn bounded_copy_request_deadline(now: Instant, batch_deadline: Instant) -> Instant {
+    (now + PASTE_WRITE_TIMEOUT).min(batch_deadline)
 }
 
 /// Run one paste session on this thread: save the current clipboard text,
@@ -904,6 +936,9 @@ fn drain_paste_commands(
 
 /// How long one paste or restore request may take to write.
 const PASTE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Bound one dispatched batch even when many clipboard clients are waiting.
+const COPY_EVENT_BATCH_TIMEOUT: Duration = Duration::from_secs(2);
+const COPY_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 fn selection_complete(state: &State) -> bool {
     match state.selection.as_ref() {
@@ -1212,14 +1247,29 @@ fn restore_source_was_cancelled(state: &State) -> bool {
 
 /// Write `bytes` to a requesting client's pipe, giving up at `deadline` so
 /// a client that never reads cannot stall the session.
-fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> ClipboardTransfer {
+fn write_all_with_deadline(fd: OwnedFd, bytes: &[u8], deadline: Instant) -> ClipboardTransfer {
+    write_all_with_deadline_cancelled(fd, bytes, deadline, || false)
+}
+
+fn write_all_with_deadline_cancelled(
+    fd: OwnedFd,
+    mut bytes: &[u8],
+    deadline: Instant,
+    mut cancelled: impl FnMut() -> bool,
+) -> ClipboardTransfer {
     use std::io::Write;
+    if cancelled() {
+        return ClipboardTransfer::Cancelled;
+    }
     if rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK).is_err() {
         return ClipboardTransfer::Failed;
     }
     let mut file = std::fs::File::from(fd);
     let total_bytes = bytes.len();
     while !bytes.is_empty() {
+        if cancelled() {
+            return ClipboardTransfer::Cancelled;
+        }
         if Instant::now() >= deadline {
             return ClipboardTransfer::TimedOut;
         }
@@ -1247,9 +1297,10 @@ fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> 
                 if remaining.is_zero() {
                     return ClipboardTransfer::TimedOut;
                 }
+                let wait = remaining.min(COPY_CANCEL_POLL_INTERVAL);
                 let timeout = rustix::event::Timespec {
-                    tv_sec: remaining.as_secs().try_into().unwrap_or(i64::MAX),
-                    tv_nsec: remaining.subsec_nanos().into(),
+                    tv_sec: wait.as_secs().try_into().unwrap_or(i64::MAX),
+                    tv_nsec: wait.subsec_nanos().into(),
                 };
                 let mut fds = [rustix::event::PollFd::new(
                     &file,
@@ -1257,7 +1308,8 @@ fn write_all_with_deadline(fd: OwnedFd, mut bytes: &[u8], deadline: Instant) -> 
                 )];
                 match rustix::event::poll(&mut fds, Some(&timeout)) {
                     Err(rustix::io::Errno::INTR) => {}
-                    Ok(0) => return ClipboardTransfer::TimedOut,
+                    Ok(0) if Instant::now() >= deadline => return ClipboardTransfer::TimedOut,
+                    Ok(0) => {}
                     Err(_) => {
                         return if bytes.len() < total_bytes {
                             ClipboardTransfer::Partial {
@@ -1485,6 +1537,42 @@ mod tests {
             ),
             ClipboardTransfer::TimedOut
         );
+    }
+
+    #[test]
+    fn clipboard_copy_writer_observes_cancellation_while_pipe_is_blocked() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let checks = AtomicUsize::new(0);
+        let result = write_all_with_deadline_cancelled(
+            writer.into(),
+            &[b'x'; 1024 * 1024],
+            Instant::now() + Duration::from_secs(2),
+            || checks.fetch_add(1, Ordering::Relaxed) >= 4,
+        );
+        assert_eq!(result, ClipboardTransfer::Cancelled);
+    }
+
+    #[test]
+    fn clipboard_copy_requests_share_their_batch_deadline() {
+        let now = Instant::now();
+        let batch_deadline = now + Duration::from_millis(30);
+        assert_eq!(
+            bounded_copy_request_deadline(now, batch_deadline),
+            batch_deadline
+        );
+        assert!(copy_batch_live(now, batch_deadline, false));
+        assert!(!copy_batch_live(batch_deadline, batch_deadline, false));
+        assert!(!copy_batch_live(now, batch_deadline, true));
+
+        let (cancel, abort) = std::sync::mpsc::channel();
+        cancel.send(()).unwrap();
+        assert!(!copy_batch_live(
+            now,
+            batch_deadline,
+            copy_cancelled(&abort)
+        ));
     }
 
     #[test]
