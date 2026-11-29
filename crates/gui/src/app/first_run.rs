@@ -1346,6 +1346,15 @@ impl GuiApp {
                             });
                         } else if test_snippet_save_failed {
                             ui.colored_label(palette.warning, self.status.text());
+                            if ui
+                                .add_enabled(
+                                    !self.save_in_flight(),
+                                    egui::Button::new(self.strings.retry_save()),
+                                )
+                                .clicked()
+                            {
+                                self.retry_failed_save();
+                            }
                         } else if onboarding_library_full {
                             ui.colored_label(
                                 palette.warning,
