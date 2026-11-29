@@ -683,9 +683,9 @@ fn picker_availability_with_policy(
     }
 }
 
-/// Whether the copy-only picker has at least one entry the user can select.
-/// Keep launcher affordances consistent with the eligibility rules used to
-/// build the picker's search index; a non-empty library alone is not enough.
+/// Whether the copy-only picker can produce text for the user's clipboard.
+/// Keep launcher affordances consistent with the picker; command review alone
+/// is not a usable copy-and-paste fallback.
 pub(crate) fn copy_only_picker_available(config: &Config, clipboard_allowed: bool) -> bool {
     clipboard_allowed
         && config.expansion.iter().any(|expansion| {
@@ -698,13 +698,15 @@ pub(crate) fn copy_only_picker_available(config: &Config, clipboard_allowed: boo
             if !expansion.app_filter.is_empty() {
                 return false;
             }
+            // Command entries open a review screen; they do not copy text,
+            // so they cannot make the copy-and-paste fallback usable alone.
+            if expansion.command.is_some() {
+                return false;
+            }
             // These common cases do not need template parsing. Apart from
             // avoiding work for every frame of the first-run guide, this
             // keeps large all-disabled or app-scoped libraries cheap to
             // check when no candidate is selectable.
-            if expansion.command.is_some() {
-                return true;
-            }
             if !expansion.replacement.contains("{{") && !expansion.replacement.contains("}}") {
                 return true;
             }
