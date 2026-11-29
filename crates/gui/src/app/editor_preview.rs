@@ -6,6 +6,37 @@ pub(crate) fn estimated_key_event_latency_ms(chars: usize, chars_per_second: u32
 }
 
 impl GuiApp {
+    fn preview_export_class(&self) -> Option<wayexpand_core::ClipboardContentClass> {
+        let draft = self.draft.as_ref()?;
+        Some(wayexpand_core::classify_clipboard_content(
+            &draft.replacement,
+            &self.preview_library_snippets,
+            draft.command_enabled,
+        ))
+    }
+
+    fn preview_export_allowed(&self, refresh_policy: bool) -> bool {
+        let Some(class) = self.preview_export_class() else {
+            return false;
+        };
+        let mut config = self.config.clone();
+        if refresh_policy {
+            let Ok(policy) = wayexpand_core::load_organization_policy() else {
+                return false;
+            };
+            if config.apply_administrator_policy(&policy).is_err() {
+                return false;
+            }
+        }
+        wayexpand_core::clipboard_action_allowed(
+            &config.organization,
+            class,
+            wayexpand_core::ClipboardAction::ManualSnippetExport {
+                verified_target: false,
+            },
+        )
+    }
+
     pub(crate) fn refresh_form_fields_cache(&mut self) {
         let Some(replacement) = self.draft.as_ref().map(|draft| draft.replacement.as_str()) else {
             self.form_fields_cache = None;
@@ -215,13 +246,18 @@ impl GuiApp {
                             ui.label(RichText::new(&preview_text).monospace());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                                 if ui
-                                    .small_button(self.strings.copy())
+                                    .add_enabled(
+                                        self.preview_export_allowed(false),
+                                        egui::Button::new(self.strings.copy()),
+                                    )
                                     .on_hover_text(self.strings.copy_tooltip())
                                     .clicked()
                                 {
-                                    ui.ctx().copy_text(preview_text.clone());
-                                    self.status =
-                                        Status::success(self.strings.status_preview_copied());
+                                    if self.preview_export_allowed(true) {
+                                        ui.ctx().copy_text(preview_text.clone());
+                                        self.status =
+                                            Status::success(self.strings.status_preview_copied());
+                                    }
                                 }
                             });
                         });

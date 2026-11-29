@@ -663,6 +663,8 @@ impl ExpansionEngine {
                     continue;
                 }
                 let mut result = completion.result;
+                let mut output = output;
+                output.set_clipboard_content_class(result.insert.clipboard_content_class());
                 result.insert = output;
                 results.push(result);
                 continue;
@@ -726,6 +728,8 @@ impl ExpansionEngine {
 
             // Build final result
             let mut result = completion.result;
+            let mut final_output = final_output;
+            final_output.set_clipboard_content_class(result.insert.clipboard_content_class());
             result.insert = final_output;
             results.push(result);
         }
@@ -775,6 +779,7 @@ impl ExpansionEngine {
         }
 
         let command_backed = pending.command.is_some();
+        let clipboard_class = pending.template_text.clipboard_content_class();
         let output = if let Some(cached) = pending.cached_output {
             cached
         } else if let Some(command) = &pending.command {
@@ -796,11 +801,12 @@ impl ExpansionEngine {
             self.cache_command_output(pending.config_index, pending.cache_ms, output.clone());
         }
 
-        let insert = if pending.propagate_case {
+        let mut insert = if pending.propagate_case {
             matching::apply_case_style_sensitive(&pending.matched_text, output)
         } else {
             output
         };
+        insert.set_clipboard_content_class(clipboard_class);
         Ok(ExpansionResult {
             snippet_id: pending.snippet_id,
             trigger: pending.trigger,
@@ -870,11 +876,13 @@ impl ExpansionEngine {
             self.restore_deferred_match(&matched_text);
             return Err(CommandError::WorkerUnavailable);
         };
+        let mut placeholder = SensitiveText::default();
+        placeholder.set_clipboard_content_class(pending.template_text.clipboard_content_class());
         let result = ExpansionResult {
             snippet_id: pending.snippet_id.clone(),
             trigger: pending.trigger,
             matched_text: pending.matched_text,
-            insert: String::new().into(),
+            insert: placeholder,
             cursor_offset: pending.cursor_offset,
             reinsert_after: pending.reinsert_after,
             command_backed: true,
@@ -944,7 +952,13 @@ impl ExpansionEngine {
                 snippet_id: pending.snippet_id,
                 trigger: pending.trigger,
                 matched_text: pending.matched_text,
-                insert: String::new().into(),
+                insert: {
+                    let mut placeholder = SensitiveText::default();
+                    placeholder.set_clipboard_content_class(
+                        pending.template_text.clipboard_content_class(),
+                    );
+                    placeholder
+                },
                 cursor_offset: None,
                 reinsert_after: pending.reinsert_after,
                 command_backed,
@@ -1145,11 +1159,12 @@ impl ExpansionEngine {
     fn commit_expansion(&mut self, plan: MatchPlan, insert: SensitiveText) -> ExpansionResult {
         // Cow keeps this already-owned rendered String in place for the
         // common lower/mixed-case paths; transformed casing creates new text.
-        let final_insert = if plan.propagate_case {
+        let mut final_insert = if plan.propagate_case {
             matching::apply_case_style_sensitive(&plan.matched_text, insert)
         } else {
             insert
         };
+        final_insert.set_clipboard_content_class(plan.replacement_text.clipboard_content_class());
 
         let reinsert_after = plan.terminating_char.filter(|_| self.reinsert_terminators);
 

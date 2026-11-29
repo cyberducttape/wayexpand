@@ -18,7 +18,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
-use wayexpand_core::RouteLimit;
+use wayexpand_core::{
+    clipboard_action_allowed, ClipboardAction, ClipboardContentClass, OrganizationPolicy,
+    RouteLimit,
+};
 use zbus::blocking::{connection::Builder, Connection, Proxy};
 use zbus::zvariant::Value;
 use zeroize::Zeroizing;
@@ -147,13 +150,18 @@ fn texts(language: Language, reason: Reason) -> (&'static str, String, &'static 
 
 struct Notice {
     reason: Reason,
+    content: Option<ExportableText>,
+}
+
+struct ExportableText {
     text: Zeroizing<String>,
+    class: ClipboardContentClass,
 }
 
 /// The text the copy action may still put on the clipboard.
 struct Copyable {
     id: u32,
-    text: Zeroizing<String>,
+    content: ExportableText,
     until: Instant,
 }
 
@@ -182,7 +190,12 @@ fn sender() -> Option<&'static SyncSender<Notice>> {
 
 /// Announce a refused snippet. Never blocks: when a notice is still being
 /// sent, this one is dropped.
-pub(crate) fn announce(reason: Reason, text: &str) {
+pub(crate) fn announce(
+    reason: Reason,
+    text: &str,
+    class: ClipboardContentClass,
+    policy: &OrganizationPolicy,
+) {
     // Unit tests must not pop up notifications on the developer's desktop.
     if cfg!(test) {
         return;
@@ -190,7 +203,17 @@ pub(crate) fn announce(reason: Reason, text: &str) {
     if let Some(sender) = sender() {
         let _ = sender.try_send(Notice {
             reason,
-            text: Zeroizing::new(text.to_owned()),
+            content: clipboard_action_allowed(
+                policy,
+                class,
+                ClipboardAction::ManualSnippetExport {
+                    verified_target: false,
+                },
+            )
+            .then(|| ExportableText {
+                text: Zeroizing::new(text.to_owned()),
+                class,
+            }),
         });
     }
 }
@@ -228,13 +251,19 @@ fn notifier(receiver: Receiver<Notice>) {
         let Some(bus) = connection.as_ref() else {
             continue;
         };
-        let sent = show(bus, last_id, language, notice.reason);
+        let sent = show(
+            bus,
+            last_id,
+            language,
+            notice.reason,
+            notice.content.is_some(),
+        );
         match sent {
             Ok(id) => {
                 last_id = id;
-                *copyable() = Some(Copyable {
+                *copyable() = notice.content.map(|content| Copyable {
                     id,
-                    text: notice.text,
+                    content,
                     until: Instant::now() + COPY_WINDOW,
                 });
             }
@@ -248,7 +277,13 @@ fn notifier(receiver: Receiver<Notice>) {
 }
 
 /// Show (or replace `replaces`) the notice for `reason`; returns its ID.
-fn show(bus: &Connection, replaces: u32, language: Language, reason: Reason) -> zbus::Result<u32> {
+fn show(
+    bus: &Connection,
+    replaces: u32,
+    language: Language,
+    reason: Reason,
+    copy_allowed: bool,
+) -> zbus::Result<u32> {
     let (summary, body, copy_label) = texts(language, reason);
     let mut hints: HashMap<&str, Value> = HashMap::new();
     hints.insert("desktop-entry", Value::from("wayexpand"));
@@ -261,7 +296,11 @@ fn show(bus: &Connection, replaces: u32, language: Language, reason: Reason) -> 
             "wayexpand",
             summary,
             body.as_str(),
-            vec![COPY_ACTION, copy_label],
+            if copy_allowed {
+                vec![COPY_ACTION, copy_label]
+            } else {
+                Vec::new()
+            },
             hints,
             -1i32,
         ),
@@ -277,13 +316,13 @@ fn expire_copyable(now: Instant) {
 
 /// Take the text for a pressed copy action on notification `id`, if it is
 /// the current notice and has not expired.
-fn take_for_action(id: u32, now: Instant) -> Option<Zeroizing<String>> {
+fn take_for_action(id: u32, now: Instant) -> Option<ExportableText> {
     let mut slot = copyable();
     if slot
         .as_ref()
         .is_some_and(|entry| entry.id == id && now < entry.until)
     {
-        slot.take().map(|entry| entry.text)
+        slot.take().map(|entry| entry.content)
     } else {
         None
     }
@@ -309,8 +348,20 @@ fn start_listener(connection: Connection) {
                 if action != COPY_ACTION {
                     continue;
                 }
-                if let Some(text) = take_for_action(id, Instant::now()) {
-                    crate::clipboard::copy_text(text);
+                if let Some(content) = take_for_action(id, Instant::now()) {
+                    let Ok(policy) = wayexpand_core::load_organization_policy() else {
+                        debug!("clipboard copy action refused because organization policy is unavailable");
+                        continue;
+                    };
+                    if clipboard_action_allowed(
+                        &policy,
+                        content.class,
+                        ClipboardAction::ManualSnippetExport {
+                            verified_target: false,
+                        },
+                    ) {
+                        crate::clipboard::copy_text(content.text);
+                    }
                 }
             }
         });
@@ -367,9 +418,10 @@ mod tests {
     #[ignore = "shows a notification on the desktop"]
     fn live_refusal_notice_is_shown_replaced_and_closed() {
         let bus = session().expect("session bus");
-        let first = show(&bus, 0, Language::English, Reason::TooLong).expect("Notify");
+        let first = show(&bus, 0, Language::English, Reason::TooLong, false).expect("Notify");
         assert_ne!(first, 0);
-        let replaced = show(&bus, first, Language::German, Reason::Character).expect("Notify");
+        let replaced =
+            show(&bus, first, Language::German, Reason::Character, false).expect("Notify");
         assert_eq!(
             replaced, first,
             "a newer refusal replaces the visible notice"
@@ -386,19 +438,24 @@ mod tests {
         let now = Instant::now();
         *copyable() = Some(Copyable {
             id: 7,
-            text: Zeroizing::new("snippet".into()),
+            content: ExportableText {
+                text: Zeroizing::new("snippet".into()),
+                class: ClipboardContentClass::public_text(),
+            },
             until: now + COPY_WINDOW,
         });
         assert!(take_for_action(6, now).is_none(), "an older notification");
-        assert_eq!(
-            take_for_action(7, now).as_deref().map(String::as_str),
-            Some("snippet")
-        );
-        assert!(take_for_action(7, now).is_none(), "copied once");
+        let content = take_for_action(7, now).expect("current action");
+        assert_eq!(content.text.as_str(), "snippet");
+        assert_eq!(content.class, ClipboardContentClass::public_text());
+        assert!(take_for_action(7, now).is_none(), "action is consumed once");
 
         *copyable() = Some(Copyable {
             id: 8,
-            text: Zeroizing::new("snippet".into()),
+            content: ExportableText {
+                text: Zeroizing::new("snippet".into()),
+                class: ClipboardContentClass::public_text(),
+            },
             until: now,
         });
         assert!(take_for_action(8, now).is_none(), "expired");

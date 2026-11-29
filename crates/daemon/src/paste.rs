@@ -334,9 +334,46 @@ impl TextInjector for PasteInjector {
     }
 
     fn replace(&mut self, trigger: &str, text: &str) -> Result<(), InjectorError> {
+        self.replace_classified(
+            trigger,
+            text,
+            wayexpand_core::ClipboardContentClass::default(),
+        )
+    }
+
+    fn replace_classified(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
-        if self.pastes(text) && self.paste(text, |inner| inner.erase(trigger))? {
-            return Ok(());
+        if self.pastes(text) {
+            let policy =
+                wayexpand_core::load_organization_policy().map_err(|message| InjectorError {
+                    backend: self.inner.name(),
+                    message: format!("terminal clipboard delivery refused: {message}"),
+                    retryable: false,
+                })?;
+            if !wayexpand_core::clipboard_action_allowed(
+                &policy,
+                class,
+                wayexpand_core::ClipboardAction::TemporaryDelivery {
+                    // The output transaction's focus and cancellation
+                    // checkpoints run immediately before erasing the trigger
+                    // and again before the paste key.
+                    verified_target: true,
+                },
+            ) {
+                return Err(InjectorError {
+                    backend: self.inner.name(),
+                    message: "terminal clipboard delivery is blocked by organization policy".into(),
+                    retryable: false,
+                });
+            }
+            if self.paste(text, |inner| inner.erase(trigger))? {
+                return Ok(());
+            }
         }
         self.inner.preflight_text(text)?;
         self.inner.replace(trigger, text)

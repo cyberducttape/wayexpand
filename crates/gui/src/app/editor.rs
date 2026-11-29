@@ -117,6 +117,24 @@ impl GuiApp {
             };
             Some(&self.config.expansion[index])
         };
+        let draft = self
+            .draft
+            .as_ref()
+            .ok_or_else(|| "No snippet is selected".to_owned())?;
+        let class = wayexpand_core::classify_clipboard_content(
+            &draft.replacement,
+            &self.preview_library_snippets,
+            draft.command_enabled,
+        );
+        if !wayexpand_core::clipboard_action_allowed(
+            &self.config.organization,
+            class,
+            wayexpand_core::ClipboardAction::Preview,
+        ) {
+            return Err(
+                "Preview withheld because the template uses private or unclassified data".into(),
+            );
+        }
         if let Some((cached_revision, cached_input, cached_result)) = &self.preview_cache {
             if *cached_revision == self.preview_revision && cached_input == &self.preview_input {
                 return cached_result.clone();

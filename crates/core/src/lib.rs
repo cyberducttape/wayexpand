@@ -14,6 +14,7 @@ compile_error!("wayexpand-core currently requires a Unix target");
 mod autokey_import;
 mod backend;
 mod capabilities;
+mod clipboard_policy;
 mod config;
 mod daemon_client;
 mod daemon_status;
@@ -52,6 +53,9 @@ pub use backend::{
     WindowTrackerError, WindowUpdateReceiver, WindowUpdateSendError, WindowUpdateSender,
 };
 pub use capabilities::{all_capabilities, Capabilities, TextMethod};
+pub use clipboard_policy::{
+    classify_clipboard_content, clipboard_action_allowed, ClipboardAction, ClipboardContentClass,
+};
 pub use config::relative_output_path;
 pub use config::{
     is_reserved_process_app_id, validate_command_config, AppFilter, ClipboardMode, CommandConfig,
