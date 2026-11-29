@@ -121,11 +121,26 @@ pub(crate) fn load_onboarding_state() -> OnboardingState {
 }
 
 fn load_onboarding_state_from(path: &std::path::Path) -> OnboardingState {
-    let Ok(contents) = fs::read_to_string(path) else {
-        return OnboardingState::default();
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return OnboardingState::default();
+        }
+        // We cannot safely migrate the old global completion bit when the
+        // sidecar may exist but cannot be read. Treat this as persisted state
+        // with no confirmed completion, so setup remains visible.
+        Err(_) => {
+            return OnboardingState {
+                has_persisted_state: true,
+                ..OnboardingState::default()
+            };
+        }
     };
     let Ok(stored) = toml_edit::de::from_str::<StoredOnboardingState>(&contents) else {
-        return OnboardingState::default();
+        return OnboardingState {
+            has_persisted_state: true,
+            ..OnboardingState::default()
+        };
     };
     OnboardingState {
         completed_for: stored.completed_for,
@@ -449,6 +464,33 @@ mod tests {
             &mut state
         ));
         assert!(state.completed_for.is_empty());
+    }
+
+    #[test]
+    fn malformed_onboarding_sidecar_does_not_migrate_legacy_completion() {
+        let directory = test_directory();
+        let path = directory.join("gui-onboarding.toml");
+        fs::write(&path, "completed_for = [\"unfinished\"").unwrap();
+
+        let prefs = GuiPrefs {
+            language: Language::English,
+            colorpack: ColorPack::Default,
+            font_scale: FontScale::Normal,
+            dark_mode: Some(true),
+            onboarding_completed: true,
+            onboarding_test_snippet_created_for: None,
+        };
+        let mut state = load_onboarding_state_from(&path);
+
+        assert!(state.has_persisted_state);
+        assert!(!onboarding_completion_for_config(
+            &wayexpand_core::default_config_path(),
+            &prefs,
+            &mut state
+        ));
+        assert!(state.completed_for.is_empty());
+
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
