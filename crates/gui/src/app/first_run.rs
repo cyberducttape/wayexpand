@@ -343,8 +343,9 @@ impl GuiApp {
     pub(crate) fn skip_onboarding(&mut self) {
         self.picker_start_waiting_for_save = false;
         self.picker_start_finishes_onboarding = false;
-        // Skipping records that nothing was verified, without erasing an
-        // earlier confirmed test.
+        // Keep an earlier confirmed test only when no fresh test is pending.
+        // Once setup changes require retesting, skipping must not preserve
+        // the old result as current verification.
         let verified = self.setup_record_saved
             && (!self.desktop_test_dialog_required || self.desktop_test_verified)
             && self.setup_record.as_ref().is_some_and(|record| {
