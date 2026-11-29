@@ -1183,15 +1183,28 @@ impl GuiApp {
                                     ))
                                     .color(palette.muted),
                                 );
-                                if theme::secondary_button(
-                                    ui,
-                                    palette,
-                                    self.strings.first_run_check_again(),
-                                )
-                                .clicked()
-                                {
-                                    self.refresh_diagnostics(true);
-                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if theme::secondary_button(
+                                        ui,
+                                        palette,
+                                        self.strings.first_run_check_again(),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.refresh_diagnostics(true);
+                                    }
+                                    if not_turned_on
+                                        && theme::secondary_button(
+                                            ui,
+                                            palette,
+                                            self.strings.onboarding_open_diagnostics(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.diagnostics_open = true;
+                                        self.refresh_diagnostics(false);
+                                    }
+                                });
                             } else {
                                 ui.label(
                                     RichText::new(self.strings.onboarding_turn_on_help())
