@@ -109,6 +109,10 @@ pub(crate) fn config_identity(path: &std::path::Path) -> String {
     canonical.to_string_lossy().into_owned()
 }
 
+pub(crate) fn matches_config_identity(identity: &str, path: &std::path::Path) -> bool {
+    identity == config_identity(path) || identity == path.to_string_lossy()
+}
+
 /// Resolve the legacy global completion bit to the default configuration,
 /// then check completion for the config currently being opened.
 pub(crate) fn migrate_onboarding_completion(
