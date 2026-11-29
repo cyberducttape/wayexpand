@@ -4786,6 +4786,64 @@ fn first_run_keeps_turn_on_action_visible_at_minimum_window_size() {
 }
 
 #[test]
+fn first_run_keeps_copy_only_fallback_visible_at_minimum_window_size() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-fallback-minimum-window-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_completed = false;
+    app.onboarding_visible = true;
+    app.daemon_reachable = Some(false);
+    app.route_plan = Some(wayexpand_backend_selection::RoutePlan { routes: vec![] });
+    app.diagnostics_checked_at = Some(Instant::now());
+    app.config
+        .expansion
+        .push(import_expansion(":sample", "A sample snippet"));
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 460.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_editor(ui, &palette);
+        },
+    );
+    let update = frame
+        .platform_output
+        .accesskit_update
+        .expect("first-run guide should expose accessible controls");
+    let picker = update
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| {
+            node.label()
+                .is_some_and(|label| label.contains(app.strings.first_run_use_quick_picker()))
+        })
+        .expect("the confirmed no-route fallback should be available at minimum size");
+    let bounds = picker
+        .bounds()
+        .expect("copy-only fallback should have screen bounds");
+    assert!(
+        bounds.y0 >= 0.0 && bounds.y1 <= 460.0,
+        "copy-and-paste fallback must be visible without scrolling at minimum window size: {bounds:?}"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn toolbar_leaves_room_for_the_editor_and_never_overlaps_its_brand() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-toolbar-fit-{}.toml",
