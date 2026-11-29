@@ -1370,11 +1370,12 @@ impl GuiApp {
                                 .is_some_and(|route| route.setup_backend() == "ibus")
                             && current_backend.is_some_and(|backend| backend != "ibus")
                         {
-                            ui.label(
-                                RichText::new(self.strings.onboarding_ibus_field_limitation())
-                                    .small()
-                                    .color(palette.muted),
-                            );
+                            let field_limitation = if self.copy_only_picker_available() {
+                                self.strings.onboarding_ibus_field_limitation()
+                            } else {
+                                self.strings.onboarding_ibus_field_limitation_no_copy()
+                            };
+                            ui.label(RichText::new(field_limitation).small().color(palette.muted));
                             if theme::secondary_button(
                                 ui,
                                 palette,

@@ -893,6 +893,7 @@ onboarding_complete_observed_note = "WayExpand hat den exakten Ersatztext im kon
 select_snippet_prompt = "Wählen Sie ein Snippet aus Ihrer Bibliothek zum Bearbeiten aus."
 onboarding_probe_caveat = "Backend-Prüfungen zeigen mögliche Verfügbarkeit, zertifizieren aber keine zuverlässige Ein- oder Ausgabe."
 onboarding_ibus_field_limitation = "Die empfohlene Desktop-Integration kann mehr Textfelder unterstützen als die aktuelle Einrichtung. Manche Browser- und Terminalfelder liefern trotzdem nicht genug Informationen für einen sicheren Austausch. Verwenden Sie dort den Schnellwähler zum Kopieren und Einfügen. Vor einer Zustimmung erklärt die Einrichtung den Kompromiss."
+onboarding_ibus_field_limitation_no_copy = "Die empfohlene Desktop-Integration kann mehr Textfelder unterstützen als die aktuelle Einrichtung. Manche Browser- und Terminalfelder liefern trotzdem nicht genug Informationen für einen sicheren Austausch. Kopieren und Einfügen ist nach den aktuellen Richtlinien nicht verfügbar. Richten Sie die empfohlene Integration ein oder wenden Sie sich an die Administration. Vor einer Zustimmung erklärt die Einrichtung den Kompromiss."
 create_test_snippet = "Testsnippet erstellen"
 onboarding_test_snippet_save_failed = "Das Beispiel-Snippet konnte nicht gespeichert werden. Wiederholen Sie den Speicherversuch unten."
 onboarding_sample_description = "Eine Textersetzung zum Ausprobieren"
