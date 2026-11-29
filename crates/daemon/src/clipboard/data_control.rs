@@ -348,6 +348,10 @@ const OWNERSHIP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_m
 
 /// Progress of a paste session, sent to the output worker.
 pub(super) enum PasteEvent {
+    /// The worker is about to call `set_selection` with the temporary offer.
+    /// This event is sent before the request so the caller can distinguish a
+    /// confirmed pre-mutation failure from a preparation timeout.
+    MutationStarted,
     /// The snippet is now the clipboard selection; press the paste key.
     Ready,
     /// Paste mode cannot be used; nothing on the clipboard was changed.
@@ -596,6 +600,11 @@ pub(super) fn paste_session(
     debug_assert_eq!(selection_state, ClipboardSelectionState::MutationPending);
     let generation_before_request = state.selection_generation;
     let owned_generation = generation_before_request.saturating_add(1);
+    // Publish the transaction boundary before asking the compositor to mutate
+    // the selection. If the caller has already gone away, don't mutate at all.
+    if events.send(PasteEvent::MutationStarted).is_err() {
+        return;
+    }
     device.set_selection(Some(&paste_source));
     let sync_acknowledged =
         sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline);

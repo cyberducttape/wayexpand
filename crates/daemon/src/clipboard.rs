@@ -28,7 +28,7 @@ use wayexpand_core::{
 mod data_control;
 
 /// How long the clipboard may take to save the current selection and offer
-/// the snippet before paste mode gives up and the text is typed instead.
+/// the snippet before preparation is reported as uncertain.
 const PASTE_PREPARE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long we wait for a complete text transfer after pressing the paste key.
 const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -94,6 +94,8 @@ pub(crate) fn paste_text<E>(
     let (abort, abort_receiver) = mpsc::channel();
     let owned = zeroize::Zeroizing::new(text.to_owned());
     let prepare_deadline = Instant::now() + PASTE_PREPARE_TIMEOUT;
+    let prepare_event_deadline =
+        Instant::now() + PASTE_PREPARE_TIMEOUT + Duration::from_millis(250);
     let spawned = std::thread::Builder::new()
         .name("wayexpand-paste".into())
         .spawn(move || {
@@ -104,33 +106,41 @@ pub(crate) fn paste_text<E>(
             "cannot start the clipboard thread",
         ));
     }
-    match events.recv_timeout(PASTE_PREPARE_TIMEOUT + Duration::from_millis(250)) {
-        Ok(data_control::PasteEvent::Ready) => {}
-        Ok(data_control::PasteEvent::Unavailable(reason)) => {
-            return Ok(PasteOutcome::Unavailable(reason))
-        }
-        Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
-            *previous = Some(events);
-            return Ok(PasteOutcome::ClipboardUncertain(reason));
-        }
-        Ok(data_control::PasteEvent::RestoreFailed) => {
-            *previous = Some(events);
-            return Ok(PasteOutcome::ClipboardUncertain(
-                "the previous clipboard selection could not be restored",
-            ));
-        }
-        Ok(
-            data_control::PasteEvent::Served
-            | data_control::PasteEvent::TransferFailed(_)
-            | data_control::PasteEvent::Restored
-            | data_control::PasteEvent::OwnershipChanged,
-        )
-        | Err(_) => {
-            let _ = abort.send(());
-            *previous = Some(events);
-            return Ok(PasteOutcome::Unavailable(
-                "the clipboard did not become ready",
-            ));
+    let mut mutation_started = false;
+    loop {
+        match events.recv_timeout(prepare_event_deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(data_control::PasteEvent::MutationStarted) => mutation_started = true,
+            Ok(data_control::PasteEvent::Ready) => break,
+            Ok(data_control::PasteEvent::Unavailable(reason)) if !mutation_started => {
+                return Ok(PasteOutcome::Unavailable(reason));
+            }
+            Ok(data_control::PasteEvent::OwnershipChanged) => {
+                return Ok(PasteOutcome::Unavailable(
+                    "another client took the clipboard during preparation",
+                ));
+            }
+            Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
+                *previous = Some(events);
+                return Ok(PasteOutcome::ClipboardUncertain(reason));
+            }
+            Ok(data_control::PasteEvent::RestoreFailed) => {
+                *previous = Some(events);
+                return Ok(PasteOutcome::ClipboardUncertain(
+                    "the previous clipboard selection could not be restored",
+                ));
+            }
+            Ok(data_control::PasteEvent::Unavailable(_))
+            | Ok(
+                data_control::PasteEvent::Served
+                | data_control::PasteEvent::TransferFailed(_)
+                | data_control::PasteEvent::Restored,
+            )
+            | Err(_) => {
+                let _ = abort.send(());
+                *previous = Some(events);
+                return Ok(preparation_timeout_outcome(mutation_started));
+            }
         }
     }
     if let Err(error) = press_paste() {
@@ -156,6 +166,14 @@ pub(crate) fn paste_text<E>(
     };
     *previous = Some(events);
     Ok(outcome)
+}
+
+fn preparation_timeout_outcome(mutation_started: bool) -> PasteOutcome {
+    PasteOutcome::ClipboardUncertain(if mutation_started {
+        "clipboard preparation timed out after selection mutation began; inspect the clipboard before retrying"
+    } else {
+        "clipboard preparation timed out before the worker confirmed whether the selection changed; inspect the clipboard before retrying"
+    })
 }
 
 /// Put `text` on the clipboard because the user asked to copy it, and keep
@@ -698,6 +716,16 @@ mod tests {
             RestoreOutcome::Disconnected
         );
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn preparation_timeout_is_uncertain_even_without_a_mutation_event() {
+        for mutation_started in [false, true] {
+            assert!(matches!(
+                preparation_timeout_outcome(mutation_started),
+                PasteOutcome::ClipboardUncertain(reason) if reason.contains("inspect the clipboard")
+            ));
+        }
     }
 
     #[test]
