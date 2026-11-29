@@ -112,29 +112,33 @@ fn setup_failure_report(stdout: &[u8], stderr: &[u8], reason: &str) -> String {
     let stdout = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
     let combined = format!("{stdout}\n{stderr}\n{reason}");
-    let summary = stderr
-        .lines()
-        .rev()
-        .find(|line| {
-            let line = line.trim();
-            !line.is_empty()
-                && !line.starts_with("Next:")
-                && !line.starts_with("Fix:")
-                && !line.starts_with("Remedy:")
-        })
-        .map(str::trim)
-        .filter(|line| !line.starts_with("Usage:"))
-        .or_else(|| {
-            stdout.lines().rev().find(|line| {
+    let summary = if reason == "Setup cancelled" {
+        "Setup was cancelled."
+    } else {
+        stderr
+            .lines()
+            .rev()
+            .find(|line| {
                 let line = line.trim();
-                line.starts_with("Error:")
-                    || line.starts_with("FAIL:")
-                    || line.contains(" failed:")
-                    || line.starts_with("SETUP RESULT: ACTION REQUIRED")
+                !line.is_empty()
+                    && !line.starts_with("Next:")
+                    && !line.starts_with("Fix:")
+                    && !line.starts_with("Remedy:")
             })
-        })
-        .unwrap_or(reason)
-        .trim_start_matches("Error: ");
+            .map(str::trim)
+            .filter(|line| !line.starts_with("Usage:"))
+            .or_else(|| {
+                stdout.lines().rev().find(|line| {
+                    let line = line.trim();
+                    line.starts_with("Error:")
+                        || line.starts_with("FAIL:")
+                        || line.contains(" failed:")
+                        || line.starts_with("SETUP RESULT: ACTION REQUIRED")
+                })
+            })
+            .unwrap_or(reason)
+            .trim_start_matches("Error: ")
+    };
     let stage = stdout
         .lines()
         .rev()
@@ -843,7 +847,12 @@ impl GuiApp {
         output: &str,
         fallback: String,
     ) -> (Status, bool) {
-        if output.contains("WX-GNOME-SESSION-RESTART-001")
+        if output
+            .lines()
+            .any(|line| line.trim() == "Summary: Setup was cancelled.")
+        {
+            (Status::warning(strings.status_setup_cancelled()), false)
+        } else if output.contains("WX-GNOME-SESSION-RESTART-001")
             || output
                 .to_ascii_lowercase()
                 .contains("log out of gnome and log back in")
@@ -2041,6 +2050,27 @@ mod tests {
             setup_failure_summary(&report),
             "WX-GNOME-IBUS-RESTART: engine did not become available"
         );
+    }
+
+    #[test]
+    fn cancelled_setup_is_not_reported_as_an_ordinary_failure() {
+        let report = setup_failure_report(
+            b"Activating IBus\nRollback was incomplete.\n",
+            b"A previous setup warning\n",
+            "Setup cancelled",
+        );
+        assert!(report.contains("Summary: Setup was cancelled."));
+        assert!(report.contains("Rollback: Incomplete; review the remaining changes listed below."));
+        let (status, open_diagnostics) = GuiApp::setup_completion_status(
+            &crate::lang::Strings::new(crate::lang::Language::English),
+            &report,
+            "generic failure".into(),
+        );
+        assert_eq!(
+            status.text(),
+            "Setup was cancelled. Check the report for changes that may need attention."
+        );
+        assert!(!open_diagnostics);
     }
 
     #[test]
