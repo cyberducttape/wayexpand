@@ -1431,18 +1431,17 @@ impl GuiApp {
                                     palette.success,
                                     RichText::new(trigger).strong().monospace(),
                                 );
-                                if picker_copy_allowed {
-                                    if theme::secondary_button(
+                                if picker_copy_allowed
+                                    && theme::secondary_button(
                                         ui,
                                         palette,
                                         self.strings.first_run_copy_trigger(),
                                     )
                                     .clicked()
-                                    {
-                                        ui.ctx().copy_text(trigger.clone());
-                                        self.status =
-                                            Status::info(self.strings.first_run_trigger_copied());
-                                    }
+                                {
+                                    ui.ctx().copy_text(trigger.clone());
+                                    self.status =
+                                        Status::info(self.strings.first_run_trigger_copied());
                                 }
                             });
                             ui.label(crate::lang::fill(
