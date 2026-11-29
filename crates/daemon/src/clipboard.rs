@@ -228,18 +228,8 @@ static COPY_SERVICE: Mutex<SupervisorState> = Mutex::new(SupervisorState::NotSta
 enum SupervisorState {
     NotStarted,
     Running(SyncSender<CopyRequest>),
-    RetryPending { retry_at: Instant, failures: u8 },
-    Failed { failures: u8 },
-}
-
-const COPY_RETRY_BASE: Duration = Duration::from_millis(250);
-const COPY_RETRY_MAX: Duration = Duration::from_secs(30);
-
-fn copy_retry_delay(failures: u8) -> Duration {
-    let shift = failures.saturating_sub(1).min(7);
-    COPY_RETRY_BASE
-        .saturating_mul(1_u32 << shift)
-        .min(COPY_RETRY_MAX)
+    RetryPending { failures: u8 },
+    Failed,
 }
 
 fn spawn_copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) -> std::io::Result<()> {
@@ -252,7 +242,7 @@ fn spawn_copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) -> std::io::Resu
 fn enqueue_copy_at(
     state: &mut SupervisorState,
     request: CopyRequest,
-    now: Instant,
+    _now: Instant,
     spawn: impl FnOnce(mpsc::Receiver<CopyRequest>) -> std::io::Result<()>,
 ) -> Result<(), (CopyRequest, &'static str)> {
     let failures = match state {
@@ -263,30 +253,19 @@ fn enqueue_copy_at(
                 return Err((request, "clipboard copy service is busy"));
             }
             Err(mpsc::TrySendError::Disconnected(request)) => {
-                *state = SupervisorState::Failed { failures: 0 };
-                return Err((
-                    request,
-                    "clipboard copy service stopped; recovery scheduled",
-                ));
+                // This is a new, explicit user request. Use it to start a
+                // replacement supervisor immediately; never retain or replay
+                // the request that belonged to the dead service.
+                *state = SupervisorState::NotStarted;
+                return enqueue_copy_at(state, request, _now, spawn);
             }
         },
-        SupervisorState::RetryPending { retry_at, .. } if now < *retry_at => {
-            return Err((
-                request,
-                "clipboard copy service is waiting to retry startup",
-            ));
-        }
         SupervisorState::RetryPending { failures, .. } => *failures,
-        SupervisorState::Failed { failures } => {
-            let failures = failures.saturating_add(1);
-            *state = SupervisorState::RetryPending {
-                retry_at: now + copy_retry_delay(failures),
-                failures,
-            };
-            return Err((
-                request,
-                "clipboard copy service stopped; recovery scheduled",
-            ));
+        SupervisorState::Failed => {
+            // A later deliberate Copy action is itself the recovery trigger.
+            // Start now and enqueue only that fresh request.
+            *state = SupervisorState::NotStarted;
+            return enqueue_copy_at(state, request, _now, spawn);
         }
     };
 
@@ -300,22 +279,17 @@ fn enqueue_copy_at(
                     Err((request, "clipboard copy service is busy"))
                 }
                 Err(mpsc::TrySendError::Disconnected(request)) => {
-                    *state = SupervisorState::Failed {
-                        failures: failures.saturating_add(1),
-                    };
+                    *state = SupervisorState::Failed;
                     Err((request, "clipboard copy service stopped during startup"))
                 }
             }
         }
         Err(_) => {
             let failures = failures.saturating_add(1);
-            *state = SupervisorState::RetryPending {
-                retry_at: now + copy_retry_delay(failures),
-                failures,
-            };
+            *state = SupervisorState::RetryPending { failures };
             Err((
                 request,
-                "could not start clipboard copy service; recovery scheduled",
+                "could not start clipboard copy service; select Copy again to retry",
             ))
         }
     }
@@ -897,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_supervisor_start_failure_is_retryable_after_backoff() {
+    fn copy_supervisor_retries_only_on_a_fresh_action_and_uses_that_request() {
         let now = Instant::now();
         let mut state = SupervisorState::NotStarted;
         let (request, reason) = enqueue_copy_at(
@@ -908,80 +882,55 @@ mod tests {
         )
         .unwrap_err();
         drop(request);
-        assert!(reason.contains("recovery scheduled"));
-
-        let retry_at = match state {
-            SupervisorState::RetryPending {
-                retry_at,
-                failures: 1,
-            } => retry_at,
-            _ => panic!("startup failure must schedule a bounded retry"),
-        };
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempts_before_deadline = Arc::clone(&attempts);
-        let (request, _) = enqueue_copy_at(
-            &mut state,
-            CopyRequest::new("too early".to_owned()),
-            retry_at - Duration::from_millis(1),
-            move |_| {
-                attempts_before_deadline.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        drop(request);
-        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        assert!(reason.contains("select Copy again"));
+        assert!(matches!(
+            state,
+            SupervisorState::RetryPending { failures: 1 }
+        ));
 
         let receiver = Arc::new(Mutex::new(None));
         let receiver_slot = Arc::clone(&receiver);
         enqueue_copy_at(
             &mut state,
-            CopyRequest::new("retry request".to_owned()),
-            retry_at,
+            CopyRequest::new("second deliberate request".to_owned()),
+            now,
             move |new_receiver| {
                 *receiver_slot.lock().unwrap() = Some(new_receiver);
                 Ok(())
             },
         )
         .unwrap();
-        assert!(matches!(state, SupervisorState::Running(_)));
-        drop(receiver.lock().unwrap().take());
+        let first_retry_receiver = receiver.lock().unwrap().take().unwrap();
+        assert_eq!(
+            first_retry_receiver.try_recv().unwrap().as_str(),
+            "second deliberate request"
+        );
 
-        let (request, reason) = enqueue_copy_at(
-            &mut state,
-            CopyRequest::new("after supervisor exit".to_owned()),
-            retry_at,
-            |_| panic!("a disconnected sender should schedule recovery first"),
-        )
-        .unwrap_err();
-        drop(request);
-        assert!(reason.contains("recovery scheduled"));
-        assert!(matches!(state, SupervisorState::Failed { .. }));
-
-        let (request, _) = enqueue_copy_at(
-            &mut state,
-            CopyRequest::new("schedule restart".to_owned()),
-            retry_at,
-            |_| panic!("the failed state must enter bounded backoff"),
-        )
-        .unwrap_err();
-        drop(request);
-        let restart_at = match state {
-            SupervisorState::RetryPending { retry_at, .. } => retry_at,
-            _ => panic!("disconnection must schedule a retry"),
-        };
-        let restart_receiver = Arc::clone(&receiver);
+        drop(first_retry_receiver);
+        let replacement_receiver = Arc::new(Mutex::new(None));
+        let replacement_slot = Arc::clone(&replacement_receiver);
         enqueue_copy_at(
             &mut state,
-            CopyRequest::new("restarted request".to_owned()),
-            restart_at,
+            CopyRequest::new("after supervisor exit".to_owned()),
+            now,
             move |new_receiver| {
-                *restart_receiver.lock().unwrap() = Some(new_receiver);
+                *replacement_slot.lock().unwrap() = Some(new_receiver);
                 Ok(())
             },
         )
         .unwrap();
         assert!(matches!(state, SupervisorState::Running(_)));
+        assert_eq!(
+            replacement_receiver
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .try_recv()
+                .unwrap()
+                .as_str(),
+            "after supervisor exit"
+        );
     }
 
     #[test]
