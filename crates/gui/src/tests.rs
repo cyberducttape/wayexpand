@@ -2875,6 +2875,49 @@ fn first_run_does_not_attempt_to_add_an_example_to_a_full_library() {
 }
 
 #[test]
+fn first_run_capacity_check_includes_a_pending_library_expansion() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-pending-full-onboarding-library-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let mut sample = import_expansion(":sample-0", "sample");
+    for index in 1..(wayexpand_core::limits::MAX_EXPANSIONS - 1) {
+        let mut expansion = sample.clone();
+        expansion.id = wayexpand_core::ExpansionConfig::new_id();
+        expansion.trigger = format!(":sample-{index}");
+        app.config.expansion.push(expansion);
+    }
+    sample.trigger = ":sample-0".into();
+    app.config.expansion.insert(0, sample);
+    assert_eq!(
+        app.config.expansion.len(),
+        wayexpand_core::limits::MAX_EXPANSIONS - 1
+    );
+    let (sender, _receiver) = std::sync::mpsc::sync_channel(1);
+    app.runtime_sender = Some(sender);
+    let mut candidate = app.config.clone();
+    candidate
+        .expansion
+        .push(import_expansion(":pending", "pending"));
+    assert!(app.queue_save_config(candidate, SaveIntent::Settings));
+    app.onboarding_visible = true;
+
+    app.ensure_onboarding_test_snippet();
+
+    assert!(app.pending_save.is_some());
+    assert!(app.queued_save.is_none());
+    assert_eq!(
+        app.config.expansion.len(),
+        wayexpand_core::limits::MAX_EXPANSIONS - 1
+    );
+    assert!(app.onboarding_library_at_capacity());
+    assert!(app.status.text().contains("10,000 snippet limit"));
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn first_run_screen_renders_and_creates_a_real_test_expansion() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-first-run-{}.toml",

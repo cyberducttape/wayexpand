@@ -209,6 +209,22 @@ impl GuiApp {
             || self.onboarding_test_snippet_save_failed()
     }
 
+    /// Do not construct an onboarding save that would exceed the library
+    /// limit after an already accepted background edit completes.
+    pub(crate) fn onboarding_library_at_capacity(&self) -> bool {
+        let maximum = wayexpand_core::limits::MAX_EXPANSIONS;
+        self.config.expansion.len() >= maximum
+            || [
+                self.pending_save.as_ref(),
+                self.queued_save.as_ref(),
+                self.conflicted_save.as_ref(),
+                self.failed_save.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|pending| pending.candidate.expansion.len() >= maximum)
+    }
+
     /// Record the tutorial only after its config save has committed. The
     /// preference prevents a deliberately removed example from returning, so
     /// writing it before an asynchronous config save succeeds could strand a
@@ -610,8 +626,7 @@ impl GuiApp {
             test_snippet.is_none() && self.onboarding_test_snippet_save_pending();
         let test_snippet_save_failed =
             test_snippet.is_none() && self.onboarding_test_snippet_save_failed();
-        let onboarding_library_full =
-            self.config.expansion.len() >= wayexpand_core::limits::MAX_EXPANSIONS;
+        let onboarding_library_full = self.onboarding_library_at_capacity();
         let picker_policy = crate::picker::PickerPolicy::merge(
             &self.config.organization,
             self.administrator_policy.as_ref(),
