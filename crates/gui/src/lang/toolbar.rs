@@ -490,6 +490,18 @@ impl Strings {
         }
     }
 
+    pub fn onboarding_no_automatic_route_state(&self) -> &'static str {
+        match self.lang {
+            Language::English => "No automatic typing route can be set up in this session",
+            Language::German => {
+                "In dieser Sitzung kann kein automatischer Eingabeweg eingerichtet werden"
+            }
+            Language::Indonesian => {
+                "Tidak ada jalur pengetikan otomatis yang dapat disiapkan di sesi ini"
+            }
+        }
+    }
+
     pub fn onboarding_app_caveat(&self) -> &'static str {
         match self.lang {
             Language::English => {
@@ -811,6 +823,22 @@ mod route_trust_tests {
         assert_eq!(
             Strings::new(Language::Indonesian).snippets_count(1),
             "1 cuplikan"
+        );
+    }
+
+    #[test]
+    fn unavailable_first_run_route_is_not_described_as_ready_to_enable() {
+        assert_eq!(
+            Strings::new(Language::English).onboarding_no_automatic_route_state(),
+            "No automatic typing route can be set up in this session"
+        );
+        assert_eq!(
+            Strings::new(Language::German).onboarding_no_automatic_route_state(),
+            "In dieser Sitzung kann kein automatischer Eingabeweg eingerichtet werden"
+        );
+        assert_eq!(
+            Strings::new(Language::Indonesian).onboarding_no_automatic_route_state(),
+            "Tidak ada jalur pengetikan otomatis yang dapat disiapkan di sesi ini"
         );
     }
 
