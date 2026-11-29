@@ -338,10 +338,15 @@ impl UsageStats {
     }
 
     /// Clear the statistics file while excluding concurrent daemon flushes.
+    /// If syncing the parent directory fails, the file has already been
+    /// removed but the removal may not survive sudden power loss.
     pub fn clear(path: &Path) -> std::io::Result<bool> {
         let _lock = UsageLock::acquire(path)?;
         match fs::remove_file(path) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                fs::File::open(parent_directory(path))?.sync_all()?;
+                Ok(true)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
