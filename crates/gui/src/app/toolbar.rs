@@ -988,6 +988,12 @@ impl GuiApp {
         &crate::setup_record::SetupRecord,
         Option<crate::setup_record::Staleness>,
     )> {
+        // A persisted record may still match every environment field while a
+        // fresh first-run test is explicitly required. Do not present that
+        // older result as current until this session's required test passes.
+        if self.desktop_test_dialog_required && !self.desktop_test_verified {
+            return None;
+        }
         let record = self
             .setup_record
             .as_ref()
