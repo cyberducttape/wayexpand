@@ -3088,6 +3088,7 @@ fn first_run_cannot_be_recorded_complete_without_desktop_verification() {
     assert!(app.status.text().contains("verify an exact insertion"));
 
     app.picker_start_finishes_onboarding = true;
+    app.picker_start_waiting_for_save = true;
     app.defer_onboarding();
     assert!(
         !app.onboarding_completed,
@@ -3097,6 +3098,10 @@ fn first_run_cannot_be_recorded_complete_without_desktop_verification() {
     assert!(
         !app.picker_start_finishes_onboarding,
         "a late picker startup must not undo the user's defer action"
+    );
+    assert!(
+        !app.picker_start_waiting_for_save,
+        "deferring must cancel a picker launch queued behind a config save"
     );
     fs::remove_file(path).unwrap();
 }
@@ -3770,9 +3775,13 @@ fn a_failed_write_is_kept_until_it_is_discarded() {
     app.finish_save(5, Err(runtime::SaveFailure::Failed("disk full".into())));
     assert!(app.failed_save.is_some(), "the change was dropped");
     assert!(app.pending_save.is_none());
+    app.picker_start_waiting_for_save = true;
+    app.picker_start_finishes_onboarding = true;
 
     app.discard_failed_save();
     assert!(app.failed_save.is_none());
+    assert!(!app.picker_start_waiting_for_save);
+    assert!(!app.picker_start_finishes_onboarding);
     assert_eq!(
         Config::load(&path).unwrap().settings.max_buffer_chars,
         original.settings.max_buffer_chars

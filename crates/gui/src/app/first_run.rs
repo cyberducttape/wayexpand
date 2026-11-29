@@ -303,6 +303,7 @@ impl GuiApp {
     }
 
     pub(crate) fn finish_onboarding(&mut self) {
+        self.picker_start_waiting_for_save = false;
         self.picker_start_finishes_onboarding = false;
         if !self.expansion_observed() {
             self.onboarding_visible = true;
@@ -315,6 +316,7 @@ impl GuiApp {
     /// Dismiss the guide for good at the user's explicit request. Unlike
     /// finishing it, this records no real-application verification.
     pub(crate) fn skip_onboarding(&mut self) {
+        self.picker_start_waiting_for_save = false;
         self.picker_start_finishes_onboarding = false;
         // Skipping records that nothing was verified, without erasing an
         // earlier confirmed test.
@@ -335,6 +337,7 @@ impl GuiApp {
     /// Finish first run by choosing the safe copy-and-paste workflow. This
     /// closes the guide without claiming that automatic insertion works.
     pub(crate) fn finish_onboarding_with_copy_only(&mut self) {
+        self.picker_start_waiting_for_save = false;
         self.picker_start_finishes_onboarding = false;
         let already_verified = self
             .setup_record
@@ -359,6 +362,7 @@ impl GuiApp {
     }
 
     pub(crate) fn defer_onboarding(&mut self) {
+        self.picker_start_waiting_for_save = false;
         self.picker_start_finishes_onboarding = false;
         // Let users continue working for this session while preserving the
         // incomplete state. They can still finish with the copy-only workflow
@@ -374,13 +378,23 @@ impl GuiApp {
     /// Existing picker focus and new picker startup both run in the background
     /// so slow acknowledgments never freeze the onboarding window.
     fn start_copy_only_picker(&mut self, finish_onboarding: bool) {
+        if self.picker_start_receiver.is_some() {
+            self.picker_start_finishes_onboarding |= finish_onboarding;
+            return;
+        }
+        let finish_onboarding = self.picker_start_finishes_onboarding || finish_onboarding;
         if self.save_in_flight() || self.failed_save.is_some() {
+            self.picker_start_waiting_for_save = true;
+            self.picker_start_finishes_onboarding |= finish_onboarding;
             self.status = Status::warning(self.strings.status_picker_waiting_for_config_save());
             return;
         }
-        if self.picker_start_receiver.is_some() {
-            return;
-        }
+        self.picker_start_waiting_for_save = false;
+        self.launch_copy_only_picker(finish_onboarding);
+    }
+
+    fn launch_copy_only_picker(&mut self, finish_onboarding: bool) {
+        self.picker_start_finishes_onboarding = false;
         let executable = match env::current_exe() {
             Ok(executable) => executable,
             Err(error) => {
@@ -411,13 +425,32 @@ impl GuiApp {
                 self.status = Status::info(self.strings.status_picker_opening());
             }
             Err(error) => {
+                self.picker_start_finishes_onboarding = false;
                 self.status =
                     Status::error(self.strings.status_picker_open_failed(error.to_string()));
             }
         }
     }
 
+    fn take_ready_picker_start(&mut self) -> Option<bool> {
+        if !self.picker_start_waiting_for_save
+            || self.save_in_flight()
+            || self.failed_save.is_some()
+        {
+            return None;
+        }
+        self.picker_start_waiting_for_save = false;
+        Some(self.picker_start_finishes_onboarding)
+    }
+
     pub(crate) fn poll_picker_start(&mut self, ctx: &egui::Context) {
+        if self.picker_start_receiver.is_none() {
+            if let Some(finish_onboarding) = self.take_ready_picker_start() {
+                self.launch_copy_only_picker(finish_onboarding);
+            } else if self.picker_start_waiting_for_save && self.failed_save.is_none() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
         let Some(receiver) = self.picker_start_receiver.as_ref() else {
             return;
         };
@@ -449,6 +482,7 @@ impl GuiApp {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.picker_start_receiver = None;
+                self.picker_start_waiting_for_save = false;
                 self.picker_start_finishes_onboarding = false;
                 self.status = Status::error(
                     self.strings
@@ -1865,13 +1899,28 @@ mod tests {
         app.start_copy_only_picker(true);
 
         assert!(app.picker_start_receiver.is_none());
-        assert!(!app.picker_start_finishes_onboarding);
+        assert!(app.picker_start_waiting_for_save);
+        assert!(app.picker_start_finishes_onboarding);
         assert!(!app.onboarding_completed);
         assert_eq!(
             app.status.text(),
             crate::lang::Strings::new(crate::lang::Language::English)
                 .status_picker_waiting_for_config_save()
         );
+        assert_eq!(app.take_ready_picker_start(), None);
+        app.pending_save = None;
+        app.failed_save = Some(crate::PendingSave {
+            request_id: 0,
+            candidate: app.config.clone(),
+            base: app.config.clone(),
+            preview_revision: 0,
+            intent: crate::SaveIntent::Settings,
+            attempts: 0,
+        });
+        assert_eq!(app.take_ready_picker_start(), None);
+        app.failed_save = None;
+        assert_eq!(app.take_ready_picker_start(), Some(true));
+        assert!(!app.picker_start_waiting_for_save);
         drop(app);
         let _ = std::fs::remove_file(path);
     }

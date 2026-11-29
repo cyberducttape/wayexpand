@@ -444,6 +444,7 @@ struct GuiApp {
     /// The Quick Picker's global shortcut, from the last diagnostics run.
     picker_shortcut: Option<runtime::PickerShortcut>,
     picker_start_receiver: Option<mpsc::Receiver<Result<(), String>>>,
+    picker_start_waiting_for_save: bool,
     picker_start_finishes_onboarding: bool,
     /// What first-run setup established, from `gui-setup.toml`.
     setup_record: Option<setup_record::SetupRecord>,
@@ -925,6 +926,7 @@ impl GuiApp {
             library_revision: 0,
             picker_shortcut: None,
             picker_start_receiver: None,
+            picker_start_waiting_for_save: false,
             picker_start_finishes_onboarding: false,
             setup_record: setup_record::load(),
             setup_record_saved: true,

@@ -207,6 +207,10 @@ impl GuiApp {
 
     pub(crate) fn discard_failed_save(&mut self) {
         if self.failed_save.take().is_some() {
+            // A picker launch queued behind this save must not run against a
+            // library the user explicitly chose not to persist.
+            self.picker_start_waiting_for_save = false;
+            self.picker_start_finishes_onboarding = false;
             self.close_warned_failed_save = false;
             self.status = Status::info(self.strings.status_unsaved_change_discarded());
         }
