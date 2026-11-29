@@ -42,14 +42,14 @@ use thiserror::Error;
 
 mod discovery;
 use crate::limits::{
-    MAX_FLEET_EXPANSION_CANDIDATES, MAX_FLEET_FILES, MAX_FLEET_HOTKEY_CANDIDATES, MAX_FLEET_PACKS,
+    MAX_FLEET_EXPANSION_CANDIDATES, MAX_FLEET_HOTKEY_CANDIDATES, MAX_FLEET_PACKS,
     MAX_FLEET_SOURCE_BYTES,
 };
 #[cfg(test)]
 use discovery::{discover_layer_dirs, discover_pack_dirs};
 use discovery::{
     discover_layer_files, discover_pack_source_files, pack_name, settings_source_allowed,
-    standard_layer_dirs,
+    standard_layer_dirs_with_budget, DiscoveryBudget,
 };
 
 /// Errors that can occur during fleet configuration merging.
@@ -114,7 +114,20 @@ fn preflight_sources(
     policy: &OrganizationPolicy,
     base_source_bytes: Option<u64>,
 ) -> Result<(), FleetError> {
-    let mut files = usize::from(base_source_bytes.is_some());
+    let mut budget = if base_source_bytes.is_some() {
+        DiscoveryBudget::with_base_file()
+    } else {
+        DiscoveryBudget::default()
+    };
+    preflight_sources_with_budget(sources, policy, base_source_bytes, &mut budget)
+}
+
+fn preflight_sources_with_budget(
+    sources: &[(PathBuf, String)],
+    policy: &OrganizationPolicy,
+    base_source_bytes: Option<u64>,
+    budget: &mut DiscoveryBudget,
+) -> Result<(), FleetError> {
     let mut bytes = base_source_bytes.unwrap_or_default();
     let mut packs = BTreeSet::new();
     let mut seen_paths = HashSet::new();
@@ -136,20 +149,13 @@ fn preflight_sources(
         }
 
         let paths = if is_pack {
-            discover_pack_source_files(directory)?
+            discover_pack_source_files(directory, budget)?
         } else {
-            discover_layer_files(directory, layer == "organization")?
+            discover_layer_files(directory, layer == "organization", budget)?
         };
         for path in paths {
             if !seen_paths.insert(path.clone()) {
                 continue;
-            }
-            files = files.saturating_add(1);
-            if files > MAX_FLEET_FILES {
-                return Err(FleetError::LimitExceeded {
-                    resource: "source file count",
-                    maximum: MAX_FLEET_FILES,
-                });
             }
             let metadata = fs::metadata(&path).map_err(|source| {
                 FleetError::Config(ConfigError::Read {
@@ -468,21 +474,29 @@ impl FleetConfig {
     }
 
     fn load_standard_with_policy(policy: &OrganizationPolicy) -> Result<Self, FleetError> {
-        Self::load_sources_with_policy(standard_layer_dirs()?, policy, None)
+        let mut budget = DiscoveryBudget::default();
+        let sources = standard_layer_dirs_with_budget(&mut budget)?;
+        Self::load_sources_with_budget(sources, policy, None, budget)
     }
 
-    fn load_sources_with_policy(
+    fn load_sources_with_budget(
         sources: Vec<(PathBuf, String)>,
         policy: &OrganizationPolicy,
         base_source_bytes: Option<u64>,
+        mut discovery_budget: DiscoveryBudget,
     ) -> Result<Self, FleetError> {
-        preflight_sources(&sources, policy, base_source_bytes)?;
+        preflight_sources_with_budget(&sources, policy, base_source_bytes, &mut discovery_budget)?;
+        let mut load_budget = if base_source_bytes.is_some() {
+            DiscoveryBudget::with_base_file()
+        } else {
+            DiscoveryBudget::default()
+        };
         let mut merger = ConfigMerger::new();
         let mut pack_directories = BTreeMap::new();
         let mut policy_violations = Vec::new();
         for (dir, layer_name) in sources {
             let Some(name) = layer_name.strip_prefix("pack:") else {
-                merger.load_layer_named(dir, layer_name)?;
+                merger.load_layer_named(dir, layer_name, &mut load_budget)?;
                 continue;
             };
             let name = name.to_owned();
@@ -509,7 +523,7 @@ impl FleetConfig {
                     }
                 }
             } else {
-                merger.load_layer_named(dir.clone(), layer_name)?;
+                merger.load_layer_named(dir.clone(), layer_name, &mut load_budget)?;
                 if policy.require_signed_packs {
                     if let Err(error) =
                         crate::verify_pack_signature(&dir, Path::new(&policy.pack_signers_file))
@@ -540,18 +554,21 @@ impl FleetConfig {
     pub fn standard_source_files_for_policy(
         policy: &OrganizationPolicy,
     ) -> Result<Vec<PathBuf>, FleetError> {
+        let mut budget = DiscoveryBudget::default();
         let mut files = Vec::new();
-        for (dir, layer_name) in standard_layer_dirs()? {
+        for (dir, layer_name) in standard_layer_dirs_with_budget(&mut budget)? {
             if layer_name.starts_with("pack:") {
-                files.extend(crate::fleet::discovery::discover_pack_source_files(&dir)?);
+                files.extend(discover_pack_source_files(&dir, &mut budget)?);
             } else {
                 files.extend(discover_layer_files(
                     &dir,
                     layer_name == Layer::Organization.name(),
+                    &mut budget,
                 )?);
             }
         }
         if policy.require_signed_packs {
+            budget.record_file()?;
             files.push(PathBuf::from(&policy.pack_signers_file));
         }
         files.sort();
@@ -666,8 +683,13 @@ impl FleetConfig {
         policy: &OrganizationPolicy,
         base_source_bytes: Option<u64>,
     ) -> Result<Self, FleetError> {
-        let fleet =
-            Self::load_sources_with_policy(standard_layer_dirs()?, policy, base_source_bytes)?;
+        let mut budget = if base_source_bytes.is_some() {
+            DiscoveryBudget::with_base_file()
+        } else {
+            DiscoveryBudget::default()
+        };
+        let sources = standard_layer_dirs_with_budget(&mut budget)?;
+        let fleet = Self::load_sources_with_budget(sources, policy, base_source_bytes, budget)?;
         let mut merged = Self::apply_base_and_policy_with_fields(fleet, base, base_fields, policy)?;
         merged
             .config
@@ -684,6 +706,7 @@ impl FleetConfig {
         let sources = vec![(directory.as_ref().join("snippets.d"), "user".to_owned())];
         preflight_sources(&sources, &OrganizationPolicy::default(), Some(0))?;
         let mut merger = ConfigMerger::new();
+        let mut load_budget = DiscoveryBudget::with_base_file();
         merger.read_only = true;
         merger.add_config(
             base,
@@ -695,6 +718,7 @@ impl FleetConfig {
         merger.load_layer_named(
             directory.as_ref().join("snippets.d"),
             Layer::User.name().into(),
+            &mut load_budget,
         )?;
         merger.merge().map(|_| ())
     }
@@ -877,8 +901,9 @@ impl FleetConfig {
             .collect::<Vec<_>>();
         preflight_sources(&sources, &OrganizationPolicy::default(), None)?;
         let mut merger = ConfigMerger::new();
+        let mut load_budget = DiscoveryBudget::default();
         for (layer, path) in layers {
-            merger.load_layer(path, layer)?;
+            merger.load_layer(path, layer, &mut load_budget)?;
         }
         merger.merge()
     }
@@ -1022,14 +1047,20 @@ impl ConfigMerger {
         Ok(())
     }
 
-    fn load_layer(&mut self, dir: impl AsRef<Path>, layer: Layer) -> Result<(), FleetError> {
-        self.load_layer_named(dir, layer.name().to_string())
+    fn load_layer(
+        &mut self,
+        dir: impl AsRef<Path>,
+        layer: Layer,
+        budget: &mut DiscoveryBudget,
+    ) -> Result<(), FleetError> {
+        self.load_layer_named(dir, layer.name().to_string(), budget)
     }
 
     fn load_layer_named(
         &mut self,
         dir: impl AsRef<Path>,
         layer_name: String,
+        budget: &mut DiscoveryBudget,
     ) -> Result<(), FleetError> {
         let dir = dir.as_ref();
 
@@ -1039,7 +1070,7 @@ impl ConfigMerger {
 
         let is_organization = layer_name == Layer::Organization.name();
 
-        for path in discover_layer_files(dir, is_organization)? {
+        for path in discover_layer_files(dir, is_organization, budget)? {
             if is_organization {
                 let metadata = fs::symlink_metadata(&path).map_err(|source| {
                     FleetError::Config(ConfigError::Read {
@@ -1216,7 +1247,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("hang.toml"), root.join("link.toml")).unwrap();
         std::fs::create_dir(root.join("dir.toml")).unwrap();
 
-        let files = discover_layer_files(&root, false).unwrap();
+        let files = discover_layer_files(&root, false, &mut DiscoveryBudget::default()).unwrap();
 
         assert_eq!(files, vec![root.join("real.toml")]);
         std::fs::remove_dir_all(root).unwrap();
@@ -1371,7 +1402,7 @@ mod tests {
         std::fs::create_dir_all(root.join("linux-admin")).unwrap();
         std::fs::create_dir_all(root.join("kubernetes")).unwrap();
 
-        let packs = discover_pack_dirs(&root).unwrap();
+        let packs = discover_pack_dirs(&root, &mut DiscoveryBudget::default()).unwrap();
         let names: Vec<_> = packs.iter().map(|(_, name)| name.as_str()).collect();
         assert_eq!(names, ["kubernetes", "linux-admin"]);
 
@@ -1386,10 +1417,11 @@ mod tests {
         std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
         std::fs::write(&nested, "").unwrap();
 
-        let files: Vec<_> = discover_layer_dirs(&root, Layer::Pack)
+        let mut budget = DiscoveryBudget::default();
+        let files: Vec<_> = discover_layer_dirs(&root, Layer::Pack, &mut budget)
             .unwrap()
             .into_iter()
-            .flat_map(|(dir, _)| discover_layer_files(&dir, false).unwrap())
+            .flat_map(|(dir, _)| discover_layer_files(&dir, false, &mut budget).unwrap())
             .collect();
         assert_eq!(files.as_slice(), std::slice::from_ref(&nested));
 
@@ -1909,8 +1941,9 @@ disable_commands = true
     fn fleet_with_pack(root: &Path) -> FleetConfig {
         let pack = manifest_pack(root, "team");
         let mut merger = ConfigMerger::new();
+        let mut budget = DiscoveryBudget::default();
         merger
-            .load_layer_named(&pack, "pack:team".to_owned())
+            .load_layer_named(&pack, "pack:team".to_owned(), &mut budget)
             .unwrap();
         let mut fleet = merger.merge().unwrap();
         fleet.pack_directories.insert("team".into(), pack);
@@ -1952,10 +1985,11 @@ disable_commands = true
             "[settings]\nallow_clipboard = true\n[[expansion]]\ntrigger = \";;team\"\nreplacement = \"from the team pack\"\n",
         )
         .unwrap();
-        let fleet = FleetConfig::load_sources_with_policy(
+        let fleet = FleetConfig::load_sources_with_budget(
             vec![(pack, "pack:team".to_owned())],
             &policy,
             None,
+            DiscoveryBudget::default(),
         )
         .unwrap();
         let fleet =
@@ -1982,10 +2016,11 @@ disable_commands = true
             "[settings]\nallow_clipboard = true\n[[expansion]]\ntrigger = \";;team\"\nreplacement = \"from the team pack\"\n",
         )
         .unwrap();
-        let fleet = FleetConfig::load_sources_with_policy(
+        let fleet = FleetConfig::load_sources_with_budget(
             vec![(pack, "pack:team".to_owned())],
             &audit,
             None,
+            DiscoveryBudget::default(),
         )
         .unwrap();
         let fleet =
@@ -2055,7 +2090,7 @@ disable_commands = true
         fs::create_dir_all(pack.join("tests")).unwrap();
         fs::write(pack.join("tests/cases.toml"), "cases").unwrap();
 
-        let files = crate::fleet::discovery::discover_pack_source_files(&pack).unwrap();
+        let files = discover_pack_source_files(&pack, &mut DiscoveryBudget::default()).unwrap();
         for relative in [
             "wayexpand-pack.toml",
             "wayexpand-pack.sig",
