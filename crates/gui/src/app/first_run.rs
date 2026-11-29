@@ -381,6 +381,10 @@ impl GuiApp {
     pub(crate) fn finish_onboarding_with_copy_only(&mut self) {
         self.picker_start_waiting_for_save = false;
         self.picker_start_finishes_onboarding = false;
+        if !self.copy_only_picker_available() {
+            self.status = Status::warning(self.strings.onboarding_copy_only_unavailable());
+            return;
+        }
         let already_verified = self
             .setup_record
             .as_ref()
