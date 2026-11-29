@@ -76,9 +76,7 @@ pub(crate) fn paste_text<E>(
         match settle_previous_session(pending, &mut previous, Instant::now() + PASTE_RESTORE_WAIT) {
             RestoreOutcome::Restored | RestoreOutcome::OwnershipChanged => {}
             RestoreOutcome::StillPending => {
-                return Ok(PasteOutcome::Unavailable(
-                    "the previous paste has not restored the clipboard yet",
-                ));
+                return Ok(pending_restore_paste_outcome());
             }
             RestoreOutcome::PermanentlyFailed | RestoreOutcome::Disconnected => {
                 // Do not retain an unrecoverable receiver and do not start a
@@ -177,6 +175,12 @@ pub(crate) fn paste_text<E>(
         *previous = Some(events);
     }
     Ok(outcome)
+}
+
+fn pending_restore_paste_outcome() -> PasteOutcome {
+    PasteOutcome::ClipboardUncertain(
+        "a previous clipboard transaction is still active; inspect the clipboard before retrying",
+    )
 }
 
 fn preparation_timeout_outcome(mutation_started: bool) -> PasteOutcome {
@@ -981,6 +985,15 @@ mod tests {
             RestoreOutcome::StillPending
         );
         assert!(slot.is_some());
+    }
+
+    #[test]
+    fn pending_previous_mutation_is_uncertain_and_cannot_allow_typing_fallback() {
+        assert!(matches!(
+            pending_restore_paste_outcome(),
+            PasteOutcome::ClipboardUncertain(reason)
+                if reason.contains("previous clipboard transaction is still active")
+        ));
     }
 
     #[test]
