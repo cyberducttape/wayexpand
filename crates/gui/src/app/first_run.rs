@@ -169,7 +169,7 @@ impl GuiApp {
     /// always reused, and the preference prevents an intentionally removed
     /// tutorial from reappearing on every launch.
     pub(crate) fn ensure_onboarding_test_snippet(&mut self) {
-        let config_identity = self.path.to_string_lossy().into_owned();
+        let config_identity = crate::settings::config_identity(&self.path);
         if !self.onboarding_visible
             || self.onboarding_test_snippet_created_for.as_deref() == Some(config_identity.as_str())
             || self.onboarding_test_snippet_exists_or_queued()
@@ -230,7 +230,7 @@ impl GuiApp {
     /// writing it before an asynchronous config save succeeds could strand a
     /// first-run library with no example at all.
     pub(crate) fn record_onboarding_test_snippet_saved(&mut self) -> Result<(), String> {
-        let config_identity = self.path.to_string_lossy().into_owned();
+        let config_identity = crate::settings::config_identity(&self.path);
         if !self.onboarding_visible
             || self.onboarding_test_snippet_created_for.as_deref() == Some(config_identity.as_str())
             || onboarding_test_snippet(&self.config).is_none()
@@ -238,15 +238,7 @@ impl GuiApp {
             return Ok(());
         }
         self.onboarding_test_snippet_created_for = Some(config_identity);
-        save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        )
-        .map_err(|error| error.to_string())
+        self.persist_gui_preferences(self.onboarding_completed)
     }
 
     /// Persist the pending-test state so a previously completed guide reopens
@@ -258,16 +250,7 @@ impl GuiApp {
         self.desktop_test_verified = false;
         self.desktop_test_verified_application = None;
         self.ensure_onboarding_test_snippet();
-        save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            false,
-            self.onboarding_test_snippet_created_for.clone(),
-        )
-        .err()
-        .map(|error| error.to_string())
+        self.persist_gui_preferences(false).err()
     }
 
     pub(super) fn start_onboarding_desktop_test(&mut self) {
@@ -518,14 +501,7 @@ impl GuiApp {
     }
 
     fn persist_onboarding(&mut self, message: &str) {
-        let result = save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            true,
-            self.onboarding_test_snippet_created_for.clone(),
-        );
+        let result = self.persist_gui_preferences(true);
         self.finish_onboarding_persistence(message, result);
     }
 

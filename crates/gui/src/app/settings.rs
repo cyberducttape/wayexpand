@@ -1,8 +1,38 @@
 //! Settings dialog and appearance/language/engine preference changes.
 
+use crate::settings::save_gui_prefs;
 use crate::*;
 
 impl GuiApp {
+    pub(crate) fn persist_gui_preferences(
+        &mut self,
+        onboarding_completed: bool,
+    ) -> Result<(), String> {
+        let config_identity = crate::settings::config_identity(&self.path);
+        let mut completed_for = self.onboarding_completed_for.clone();
+        if onboarding_completed {
+            if !completed_for.contains(&config_identity) {
+                completed_for.push(config_identity);
+            }
+        } else {
+            completed_for.retain(|identity| identity != &config_identity);
+        }
+        let default_config_identity =
+            crate::settings::config_identity(&wayexpand_core::default_config_path());
+        let legacy_default_completed = completed_for.contains(&default_config_identity);
+        save_gui_prefs(
+            self.language,
+            self.colorpack,
+            self.settings_font_scale,
+            self.dark_mode,
+            legacy_default_completed,
+            completed_for.clone(),
+            self.onboarding_test_snippet_created_for.clone(),
+        )?;
+        self.onboarding_completed_for = completed_for;
+        Ok(())
+    }
+
     /// Opens the settings window with the editable fields reset to what is
     /// currently persisted, so a previously abandoned edit never reappears.
     pub(crate) fn open_settings(&mut self) {
@@ -28,14 +58,7 @@ impl GuiApp {
         } else {
             egui::ThemePreference::Light
         });
-        if let Err(error) = save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        ) {
+        if let Err(error) = self.persist_gui_preferences(self.onboarding_completed) {
             self.status = Status::warning(self.strings.status_appearance_save_failed(&error));
         }
     }
@@ -43,14 +66,7 @@ impl GuiApp {
     pub(crate) fn set_language(&mut self, language: Language) {
         self.language = language;
         self.strings.set_language(language);
-        if let Err(error) = save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        ) {
+        if let Err(error) = self.persist_gui_preferences(self.onboarding_completed) {
             self.status = Status::warning(self.strings.status_appearance_save_failed(&error));
         }
     }
@@ -58,14 +74,7 @@ impl GuiApp {
     pub(crate) fn set_colorpack(&mut self, ctx: &egui::Context, pack: ColorPack) {
         self.colorpack = pack;
         theme::install_pack(ctx, pack, self.settings_font_scale);
-        if let Err(error) = save_gui_prefs(
-            self.language,
-            self.colorpack,
-            self.settings_font_scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        ) {
+        if let Err(error) = self.persist_gui_preferences(self.onboarding_completed) {
             self.status = Status::warning(self.strings.status_appearance_save_failed(&error));
         }
     }
@@ -83,14 +92,7 @@ impl GuiApp {
         // reported rather than silently producing a scale that resets on
         // the next launch.
         theme::install_pack(ctx, self.colorpack, scale);
-        match save_gui_prefs(
-            self.language,
-            self.colorpack,
-            scale,
-            self.dark_mode,
-            self.onboarding_completed,
-            self.onboarding_test_snippet_created_for.clone(),
-        ) {
+        match self.persist_gui_preferences(self.onboarding_completed) {
             Ok(()) => self.status = Status::success(self.strings.status_font_size_saved()),
             Err(error) => {
                 self.status = Status::warning(self.strings.status_appearance_save_failed(&error))

@@ -23,8 +23,11 @@ pub(crate) struct GuiPrefs {
     /// desktop theme on first launch.
     pub(crate) dark_mode: Option<bool>,
     /// Whether the user verified automatic expansion, chose copy-only use,
-    /// or skipped the guide.
+    /// or skipped the guide for the default configuration (legacy field).
     pub(crate) onboarding_completed: bool,
+    /// Configurations for which the user completed or explicitly skipped the
+    /// guide. The legacy boolean is migrated to the default configuration.
+    pub(crate) onboarding_completed_for: Vec<String>,
     /// Config path where the guide already offered or generated its harmless
     /// test snippet. Different config files each get their own onboarding.
     pub(crate) onboarding_test_snippet_created_for: Option<String>,
@@ -41,6 +44,8 @@ struct StoredGuiPrefs {
     dark_mode: Option<bool>,
     #[serde(default)]
     onboarding_completed: bool,
+    #[serde(default)]
+    onboarding_completed_for: Vec<String>,
     #[serde(default)]
     onboarding_test_snippet_created_for: Option<String>,
 }
@@ -73,6 +78,7 @@ pub(crate) fn load_gui_prefs() -> GuiPrefs {
         font_scale: FontScale::Normal,
         dark_mode: None,
         onboarding_completed: false,
+        onboarding_completed_for: Vec::new(),
         onboarding_test_snippet_created_for: None,
     };
     let Ok(contents) = fs::read_to_string(gui_prefs_path()) else {
@@ -93,8 +99,33 @@ pub(crate) fn load_gui_prefs() -> GuiPrefs {
         font_scale: stored.font_scale,
         dark_mode: stored.dark_mode,
         onboarding_completed: stored.onboarding_completed,
+        onboarding_completed_for: stored.onboarding_completed_for,
         onboarding_test_snippet_created_for: stored.onboarding_test_snippet_created_for,
     }
+}
+
+pub(crate) fn config_identity(path: &std::path::Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    canonical.to_string_lossy().into_owned()
+}
+
+/// Resolve the legacy global completion bit to the default configuration,
+/// then check completion for the config currently being opened.
+pub(crate) fn migrate_onboarding_completion(
+    config_path: &std::path::Path,
+    legacy_default_completed: bool,
+    completed_for: &mut Vec<String>,
+) -> bool {
+    if legacy_default_completed {
+        let default_identity = config_identity(&wayexpand_core::default_config_path());
+        if !completed_for.contains(&default_identity) {
+            completed_for.push(default_identity);
+        }
+    }
+    let config_identity = config_identity(config_path);
+    completed_for
+        .iter()
+        .any(|identity| identity == &config_identity)
 }
 
 /// Saves display preferences atomically. A failure is returned to the caller
@@ -106,6 +137,7 @@ pub(crate) fn save_gui_prefs(
     font_scale: FontScale,
     dark_mode: bool,
     onboarding_completed: bool,
+    onboarding_completed_for: Vec<String>,
     onboarding_test_snippet_created_for: Option<String>,
 ) -> Result<(), String> {
     let path = gui_prefs_path();
@@ -120,6 +152,7 @@ pub(crate) fn save_gui_prefs(
         font_scale,
         dark_mode: Some(dark_mode),
         onboarding_completed,
+        onboarding_completed_for,
         onboarding_test_snippet_created_for,
     };
     let contents = toml_edit::ser::to_string_pretty(&stored)
@@ -243,6 +276,32 @@ mod tests {
         )
         .unwrap();
         assert!(completed.onboarding_completed);
+    }
+
+    #[test]
+    fn onboarding_completion_is_per_config_and_migrates_the_legacy_default() {
+        let default_path = wayexpand_core::default_config_path();
+        let other_path = std::env::temp_dir().join("wayexpand-other-config.toml");
+        let mut completed_for = Vec::new();
+
+        assert!(!migrate_onboarding_completion(
+            &other_path,
+            true,
+            &mut completed_for
+        ));
+        assert!(migrate_onboarding_completion(
+            &default_path,
+            true,
+            &mut completed_for
+        ));
+
+        let other_identity = other_path.to_string_lossy().into_owned();
+        completed_for.push(other_identity);
+        assert!(migrate_onboarding_completion(
+            &other_path,
+            false,
+            &mut completed_for
+        ));
     }
 
     #[test]
