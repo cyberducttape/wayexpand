@@ -558,13 +558,10 @@ impl GuiApp {
                     &self.config.organization,
                     self.administrator_policy.as_ref(),
                 );
-                if picker_policy.clipboard_allowed
-                    && self
-                        .config
-                        .expansion
-                        .iter()
-                        .any(|expansion| expansion.enabled)
-                    && ui.button(self.strings.open_quick_picker_copy()).clicked()
+                if crate::picker::copy_only_picker_available(
+                    &self.config,
+                    picker_policy.clipboard_allowed,
+                ) && ui.button(self.strings.open_quick_picker_copy()).clicked()
                 {
                     self.open_copy_only_picker();
                     ui.close();

@@ -679,6 +679,33 @@ fn picker_availability_with_policy(
     }
 }
 
+/// Whether the copy-only picker has at least one entry the user can select.
+/// Keep launcher affordances consistent with the eligibility rules used to
+/// build the picker's search index; a non-empty library alone is not enough.
+pub(crate) fn copy_only_picker_available(config: &Config, clipboard_allowed: bool) -> bool {
+    clipboard_allowed
+        && config.expansion.iter().any(|expansion| {
+            if !expansion.enabled {
+                return false;
+            }
+            // These common cases do not need template parsing. Apart from
+            // avoiding work for every frame of the first-run guide, this
+            // keeps large all-disabled or app-scoped libraries cheap to
+            // check when no candidate is selectable.
+            if expansion.command.is_some() {
+                return true;
+            }
+            if !expansion.app_filter.is_empty() {
+                return false;
+            }
+            if !expansion.replacement.contains("{{") && !expansion.replacement.contains("}}") {
+                return true;
+            }
+            SearchEntry::from_expansion_with_policy(expansion, false, clipboard_allowed)
+                .selectable()
+        })
+}
+
 fn picker_form(expansion: &ExpansionConfig) -> Result<PickerForm, String> {
     let fields = form_fields(&expansion.replacement)
         .map_err(|error| format!("Could not read template fields: {error}"))?;
@@ -2955,14 +2982,51 @@ fn top_ranked_into(ranked: &mut Vec<(i64, usize)>, limit: usize, result: &mut Ve
 mod tests {
     use super::PickerMessage;
     use super::{
-        clipboard_fallback_allowed_by_policy, copy_snippet, delivery_verdict,
-        focus_returned_to_target, focus_target_from_response, format_app_scope,
+        clipboard_fallback_allowed_by_policy, copy_only_picker_available, copy_snippet,
+        delivery_verdict, focus_returned_to_target, focus_target_from_response, format_app_scope,
         picker_availability_with_policy, picker_copy_form_allowed, picker_expansion_is_eligible,
         picker_focus_state, picker_form, picker_needs_daemon_focus, render_picker_form, score,
         top_ranked, top_ranked_into, Availability, FocusInfo, FocusTarget, SearchEntry,
         MAX_RESULTS,
     };
     use super::{PickerInstance, PickerRequest};
+
+    #[test]
+    fn copy_only_picker_launcher_requires_a_selectable_policy_allowed_entry() {
+        let mut config = Config::parse("").unwrap();
+        assert!(!copy_only_picker_available(&config, true));
+        assert!(!copy_only_picker_available(&config, false));
+
+        let mut expansion = ExpansionConfig {
+            id: ExpansionConfig::new_id(),
+            trigger: ":private".into(),
+            replacement: "{{secret}}".into(),
+            delivery: wayexpand_core::ExpansionDelivery::Insert,
+            description: String::new(),
+            tags: Vec::new(),
+            category: String::new(),
+            app_filter: Vec::new(),
+            match_mode: MatchMode::Immediate,
+            command: None,
+            enabled: true,
+            propagate_case: false,
+            aliases: Vec::new(),
+            output_file: None,
+        };
+        config.expansion.push(expansion.clone());
+        assert!(!copy_only_picker_available(&config, true));
+
+        expansion.replacement = "Safe text".into();
+        config.expansion.clear();
+        config.expansion.push(expansion.clone());
+        assert!(copy_only_picker_available(&config, true));
+        assert!(!copy_only_picker_available(&config, false));
+
+        expansion.app_filter.push("org.example.App".into());
+        config.expansion.clear();
+        config.expansion.push(expansion);
+        assert!(!copy_only_picker_available(&config, true));
+    }
 
     #[test]
     fn picker_readiness_requires_gui_initialization() {
