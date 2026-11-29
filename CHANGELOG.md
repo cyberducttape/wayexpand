@@ -4,6 +4,8 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GUI menu now opens Quick Picker in copy-only mode when clipboard use is
+  allowed, so users can reopen it without first configuring a desktop shortcut.
 - `scripts/wlroots-live-certification.sh` guides a reviewer through live
   certification of the input-method-v2 route on a real Sway or Hyprland
   desktop with a physical keyboard, as `scripts/kde-live-certification.sh`
