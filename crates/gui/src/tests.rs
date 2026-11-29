@@ -4932,6 +4932,10 @@ fn first_run_does_not_offer_copy_only_picker_when_policy_forbids_copying() {
             && !runtime_failure_semantics.contains("Use Quick Picker to copy and paste"),
         "runtime failure must not recommend policy-blocked copying: {runtime_failure_semantics}"
     );
+    assert!(
+        runtime_failure_semantics.contains("Retry desktop checks"),
+        "when copying is blocked, retrying desktop checks should remain an obvious recovery action: {runtime_failure_semantics}"
+    );
     let _ = fs::remove_file(path);
 }
 

@@ -1037,15 +1037,23 @@ impl GuiApp {
                                 self.use_quick_picker_for_first_run();
                             }
                         }
-                        if self.runtime_unavailable
-                            && theme::secondary_button(
-                                ui,
-                                palette,
-                                self.strings.first_run_retry_background(),
-                            )
-                            .clicked()
-                        {
-                            self.retry_background_runtime();
+                        if self.runtime_unavailable {
+                            let retry_button = if quick_picker_available {
+                                theme::secondary_button(
+                                    ui,
+                                    palette,
+                                    self.strings.first_run_retry_background(),
+                                )
+                            } else {
+                                theme::primary_button(
+                                    ui,
+                                    palette,
+                                    self.strings.first_run_retry_background(),
+                                )
+                            };
+                            if retry_button.clicked() {
+                                self.retry_background_runtime();
+                            }
                         }
                         if ui.small_button(self.strings.onboarding_defer()).clicked() {
                             self.defer_onboarding();
