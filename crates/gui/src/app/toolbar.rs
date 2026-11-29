@@ -554,6 +554,21 @@ impl GuiApp {
                     self.open_getting_started();
                     ui.close();
                 }
+                let picker_policy = crate::picker::PickerPolicy::merge(
+                    &self.config.organization,
+                    self.administrator_policy.as_ref(),
+                );
+                if picker_policy.clipboard_allowed
+                    && self
+                        .config
+                        .expansion
+                        .iter()
+                        .any(|expansion| expansion.enabled)
+                    && ui.button(self.strings.open_quick_picker_copy()).clicked()
+                {
+                    self.open_copy_only_picker();
+                    ui.close();
+                }
                 if ui.button(self.strings.set_picker_shortcut()).clicked() {
                     self.set_picker_shortcut();
                     ui.close();
