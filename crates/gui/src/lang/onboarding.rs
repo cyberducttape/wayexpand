@@ -33,9 +33,9 @@ impl Strings {
         clipboard_allowed: bool,
     ) -> &'static str {
         match (self.lang, quick_picker_available, clipboard_allowed) {
-            (Language::English, true, _) => "No safe automatic typing route is available in this session. Use Quick Picker above, or check the desktop compatibility details below.",
-            (Language::German, true, _) => "In dieser Sitzung ist kein sicherer automatischer Eingabeweg verfügbar. Verwenden Sie oben den Schnellwähler oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
-            (Language::Indonesian, true, _) => "Tidak ada jalur pengetikan otomatis yang aman di sesi ini. Gunakan Quick Picker di atas atau periksa detail kompatibilitas desktop di bawah.",
+            (Language::English, true, _) => "No safe automatic typing route is available in this session. Your snippet library and the rest of WayExpand remain available; use Quick Picker above for copy and paste, or review desktop compatibility details below.",
+            (Language::German, true, _) => "In dieser Sitzung ist kein sicherer automatischer Eingabeweg verfügbar. Ihre Snippet-Bibliothek und die übrigen WayExpand-Funktionen bleiben verfügbar. Verwenden Sie oben den Schnellwähler zum Kopieren und Einfügen oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
+            (Language::Indonesian, true, _) => "Tidak ada jalur pengetikan otomatis yang aman di sesi ini. Pustaka cuplikan dan fitur WayExpand lainnya tetap tersedia; gunakan Quick Picker di atas untuk menyalin dan menempel, atau periksa detail kompatibilitas desktop di bawah.",
             (Language::English, false, true) => "No safe automatic typing route is available yet. Add or import a snippet, or review the desktop compatibility details below.",
             (Language::German, false, true) => "Noch ist kein sicherer automatischer Eingabeweg verfügbar. Fügen Sie ein Snippet hinzu oder importieren Sie eines, oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
             (Language::Indonesian, false, true) => "Belum ada jalur pengetikan otomatis yang aman. Tambahkan atau impor cuplikan, atau periksa detail kompatibilitas desktop di bawah.",
