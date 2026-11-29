@@ -3078,7 +3078,7 @@ fn first_run_screen_renders_and_creates_a_real_test_expansion() {
         [
             "Working in tested application",
             "Configured, awaiting test",
-            "Automatic replacement unavailable · copy and paste",
+            "Automatic replacement needs review · copy and paste is available",
             "Automatic expansion needs attention",
             "Automatic expansion is not turned on yet",
         ]
@@ -4906,6 +4906,7 @@ fn first_run_does_not_offer_copy_only_picker_when_policy_forbids_copying() {
     app.route_plan = Some(wayexpand_backend_selection::RoutePlan { routes: vec![] });
     app.diagnostics_checked_at = Some(Instant::now());
     app.config.organization.require_verified_insert_target = true;
+    app.config.organization.safe_mode = true;
     app.administrator_policy = Some(wayexpand_core::OrganizationPolicy::default());
     app.config
         .expansion
@@ -4966,7 +4967,9 @@ fn first_run_does_not_offer_copy_only_picker_when_policy_forbids_copying() {
             .nodes
     );
     assert!(
-        runtime_failure_semantics.contains("Copy and paste is unavailable under the current policy"),
+        runtime_failure_semantics.contains(
+            "The current policy blocks copying and pasting, so Quick Picker is unavailable"
+        ),
         "runtime failure should preserve the copy restriction in its guidance: {runtime_failure_semantics}"
     );
     assert!(

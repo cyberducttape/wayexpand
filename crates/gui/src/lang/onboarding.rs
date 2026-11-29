@@ -15,9 +15,9 @@ impl Strings {
             (Language::English, true, false) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Copying is allowed; add an eligible snippet or retry desktop checks below.",
             (Language::German, true, false) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Das Kopieren ist erlaubt; fügen Sie ein geeignetes Snippet hinzu oder wiederholen Sie unten die Desktop-Prüfungen.",
             (Language::Indonesian, true, false) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Penyalinan diizinkan; tambahkan cuplikan yang memenuhi syarat atau coba lagi pemeriksaan desktop di bawah.",
-            (Language::English, false, _) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Copy and paste is unavailable under the current policy; use Retry desktop checks below or ask your administrator.",
-            (Language::German, false, _) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Kopieren und Einfügen ist nach den aktuellen Richtlinien nicht verfügbar. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“ oder wenden Sie sich an die Administration.",
-            (Language::Indonesian, false, _) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Menyalin dan menempel tidak tersedia menurut kebijakan saat ini; pilih Coba lagi pemeriksaan desktop di bawah atau hubungi administrator.",
+            (Language::English, false, _) => "The current policy blocks copying and pasting, so Quick Picker is unavailable. Retry desktop checks below or ask your administrator.",
+            (Language::German, false, _) => "Die aktuelle Richtlinie verhindert das Kopieren und Einfügen, daher ist der Schnellwähler nicht verfügbar. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“ oder wenden Sie sich an die Administration.",
+            (Language::Indonesian, false, _) => "Kebijakan saat ini melarang penyalinan dan penempelan, sehingga Quick Picker tidak tersedia. Pilih Coba lagi pemeriksaan desktop di bawah atau hubungi administrator.",
         }
     }
 
@@ -230,7 +230,7 @@ mod tests {
             let blocked = strings.background_runtime_unavailable(false, false);
             let (policy_warning, copy_guidance) = match language {
                 Language::English => ("blocks copying", "Quick Picker is ready for copy and paste"),
-                Language::German => ("verhindert außerdem das Kopieren", "Kopieren und Einfügen"),
+                Language::German => ("verhindert das Kopieren", "Kopieren und Einfügen"),
                 Language::Indonesian => ("melarang penyalinan", "menyalin dan menempel"),
             };
             assert!(blocked.contains(policy_warning), "{language:?}: {blocked}");
