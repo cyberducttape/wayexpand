@@ -386,7 +386,7 @@ impl GuiApp {
         if self.save_in_flight() || self.failed_save.is_some() {
             self.picker_start_waiting_for_save = true;
             self.picker_start_finishes_onboarding |= finish_onboarding;
-            self.status = Status::warning(self.strings.status_picker_waiting_for_config_save());
+            self.status = Status::info(self.strings.status_picker_waiting_for_config_save());
             return;
         }
         self.picker_start_waiting_for_save = false;
@@ -1907,6 +1907,7 @@ mod tests {
             crate::lang::Strings::new(crate::lang::Language::English)
                 .status_picker_waiting_for_config_save()
         );
+        assert_eq!(app.status.tone_for_test(), StatusTone::Info);
         assert_eq!(app.take_ready_picker_start(), None);
         app.pending_save = None;
         app.failed_save = Some(crate::PendingSave {
