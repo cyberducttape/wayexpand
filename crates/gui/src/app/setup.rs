@@ -67,6 +67,23 @@ pub(super) fn current_guided_setup_backend(
     route_is_available.then_some(backend)
 }
 
+/// The safest route that can be started only after the user clicks the
+/// guided setup action. Raw keyboard capture stays in its separate, explicit
+/// compatibility flow and is never treated as a one-click route.
+pub(super) fn consent_guided_setup_backend(
+    route_plan: Option<&wayexpand_backend_selection::RoutePlan>,
+) -> Option<String> {
+    route_plan?
+        .routes
+        .iter()
+        .find(|route| {
+            route.standing == wayexpand_backend_selection::RouteStanding::RequiresConsent
+                && route.assessment.policy_allowed
+                && route.contract.setup_backend != "evdev"
+        })
+        .map(|route| route.contract.setup_backend.clone())
+}
+
 fn set_nonblocking<R: AsRawFd>(stream: &R) -> Result<(), String> {
     let fd = stream.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -365,6 +382,7 @@ impl GuiApp {
 
     pub(crate) fn start_guided_setup(&mut self) {
         let situation = self.situation();
+        let consent_route_backend = consent_guided_setup_backend(self.route_plan.as_ref());
         // Desktop-managed IBus can cover browser/editor fields that a
         // terminal-restricted evdev route cannot. When IBus readiness is the
         // reported blocker, guided setup must preflight that route instead of
@@ -372,6 +390,7 @@ impl GuiApp {
         let ibus_route = self.gnome_setup_resume_pending
             || situation.gnome_ibus
             || situation.ibus_route_expected
+            || consent_route_backend.as_deref() == Some("ibus")
             || self
                 .recommended_route
                 .is_some_and(|route| route.setup_backend() == "ibus");
@@ -382,6 +401,11 @@ impl GuiApp {
         );
         if !ibus_route {
             if let Some(backend) = current_backend.filter(|backend| *backend != "ibus") {
+                self.guided_setup_waiting_for_route = false;
+                self.start_setup_with_replacement_consent(false, false, Some(backend));
+                return;
+            }
+            if let Some(backend) = consent_route_backend.as_deref() {
                 self.guided_setup_waiting_for_route = false;
                 self.start_setup_with_replacement_consent(false, false, Some(backend));
                 return;

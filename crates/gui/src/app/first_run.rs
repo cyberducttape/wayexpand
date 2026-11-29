@@ -859,10 +859,9 @@ impl GuiApp {
         let quick_picker_available = picker_copy_allowed
             && (test_snippet.is_some()
                 || crate::picker::copy_only_picker_available(&self.config, picker_copy_allowed));
-        // A route that needs explicit consent is still configurable from the
-        // guided setup flow. Only show the copy-only fallback as the sole
-        // path after diagnostics confirm that every route is unavailable or
-        // blocked by policy.
+        // Consent-based atomic routes can start from guided setup after the
+        // user clicks Turn on. Raw evdev is a separate advanced choice and
+        // must not suppress the working copy-only path.
         let route_setup_available = self.recommended_route.is_some()
             || self.route_plan.as_ref().is_some_and(|plan| {
                 plan.routes.iter().any(|route| {
@@ -870,9 +869,8 @@ impl GuiApp {
                         route.standing,
                         wayexpand_backend_selection::RouteStanding::Recommended
                             | wayexpand_backend_selection::RouteStanding::Available
-                            | wayexpand_backend_selection::RouteStanding::RequiresConsent
                     )
-                })
+                }) || super::setup::consent_guided_setup_backend(Some(plan)).is_some()
             });
         let no_automatic_route = self.runtime_unavailable
             || (!route_ready
