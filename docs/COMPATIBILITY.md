@@ -1232,10 +1232,14 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   the keyboard layout cannot type; `always` pastes every replacement. The
   trigger is still erased with backspaces, and only after the clipboard holds
   the replacement. The offer carries KDE's `x-kde-passwordManagerHint=secret`
-  so Klipper does not record it, and the previous clipboard text is restored
-  afterwards. Paste mode needs `ext-data-control-v1`; when it is unavailable,
-  or the clipboard holds non-text data that could not be restored, the
-  replacement is typed instead. A content pack cannot set it. Older readers
+  so Klipper does not record it. WayExpand attempts to restore the prior
+  selection on a best-effort basis: it checks ownership immediately before
+  restoring, but the protocol has no atomic conditional restore, so a user
+  copy racing that final check can still be overwritten. Paste mode needs
+  `ext-data-control-v1`; it refuses selections advertising rich or non-text
+  representations that cannot be preserved, and falls back to typing when
+  WayExpand's temporary selection is confirmed inactive. A content
+  pack cannot set it. Older readers
   that reject unknown fields will not load a config that sets it.
 - `ExpansionConfig::output_file` (relative path string or absent, omitted
   from saved TOML and JSON when absent) — the file `wayexpand new` writes the

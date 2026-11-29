@@ -57,8 +57,9 @@ pub(crate) enum PasteOutcome {
 /// Put `text` on the clipboard, call `press_paste` to send the paste key
 /// once it is offered, and wait for a complete text transfer to a clipboard
 /// reader. This cannot prove that the intended application inserted it.
-/// The previous clipboard text is restored afterwards on a background
-/// thread, which keeps serving it until another client takes the clipboard.
+/// The previous clipboard text is restored on a best-effort basis by a
+/// background thread, which keeps serving it until another client takes the
+/// clipboard. Wayland provides no atomic ownership-conditional restoration.
 /// Never logs or retains the text.
 pub(crate) fn paste_text<E>(
     text: &str,

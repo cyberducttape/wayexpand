@@ -217,9 +217,13 @@ The replacement is placed on the clipboard (with KDE's secret hint, so Klipper
 does not keep it in history), the trigger is erased, and Ctrl+Shift+V is
 pressed. A shell with bracketed paste then holds a multi-line replacement until
 you press Enter. Pasted text is not limited by `keystroke_max_chars` or the
-keyboard layout. Your previous clipboard text is restored afterwards. If the
-clipboard holds something that is not text, or the compositor lacks
-`ext-data-control-v1`, only replacements within the configured
+keyboard layout. WayExpand attempts to restore the previous clipboard
+selection on a best-effort basis. It checks clipboard ownership immediately
+before restoring, but Wayland has no atomic ownership-conditional restore, so
+a user copy racing that final check can still be overwritten. Temporary paste
+is refused when the current selection includes rich or non-text MIME data
+that WayExpand cannot preserve. If the compositor lacks `ext-data-control-v1`,
+only replacements within the configured
 `keystroke_max_chars` limit can fall back to typing; longer ones are refused
 before the trigger is erased. A
 terminal whose paste shortcut is not Ctrl+Shift+V reports an uncertain outcome

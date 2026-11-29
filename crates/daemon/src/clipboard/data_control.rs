@@ -50,6 +50,9 @@ struct State {
     offers: Vec<(ExtDataControlOfferV1, Vec<String>)>,
     /// `Some(None)` is an empty clipboard; `None` means not reported yet.
     selection: Option<Option<ExtDataControlOfferV1>>,
+    /// Incremented whenever the compositor reports a new selection or a
+    /// temporary source reports cancellation. Used to reject stale restores.
+    selection_generation: u64,
     finished: bool,
     /// Requests for data this client offers, tagged by source.
     source_events: Vec<(SourceTag, SourceEvent)>,
@@ -147,7 +150,10 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
                     id.destroy();
                 }
             }
-            ext_data_control_device_v1::Event::Selection { id } => state.selection = Some(id),
+            ext_data_control_device_v1::Event::Selection { id } => {
+                state.selection = Some(id);
+                state.selection_generation = state.selection_generation.saturating_add(1);
+            }
             ext_data_control_device_v1::Event::Finished => state.finished = true,
             _ => {}
         }
@@ -193,6 +199,9 @@ impl Dispatch<ExtDataControlSourceV1, SourceTag> for State {
             ext_data_control_source_v1::Event::Cancelled => SourceEvent::Cancelled,
             _ => return,
         };
+        if *tag == SourceTag::Paste && matches!(&event, SourceEvent::Cancelled) {
+            state.selection_generation = state.selection_generation.saturating_add(1);
+        }
         state.source_events.push((*tag, event));
     }
 }
@@ -319,8 +328,8 @@ pub(super) enum PasteEvent {
     ClipboardUncertain(&'static str),
     /// The saved clipboard selection could not be confirmed after restoration.
     RestoreFailed,
-    /// The previous clipboard contents are back (or the selection was
-    /// cleared); another paste session may start.
+    /// The saved selection was restored on a best-effort basis (or cleared);
+    /// another paste session may start.
     Restored,
 }
 
@@ -410,6 +419,7 @@ pub(super) fn copy_session(text: zeroize::Zeroizing<String>) -> Result<(), &'sta
         &device,
         Some(text),
         &sender,
+        None,
     );
     Ok(())
 }
@@ -417,7 +427,8 @@ pub(super) fn copy_session(text: zeroize::Zeroizing<String>) -> Result<(), &'sta
 /// Run one paste session on this thread: save the current clipboard text,
 /// offer `text`, serve the application's request, then restore the saved
 /// text and keep serving it until another client takes the clipboard.
-/// `abort` stops the session early; the clipboard is restored either way.
+/// `abort` stops the session early; restoration is best effort because the
+/// protocol has no atomic ownership-conditional selection request.
 pub(super) fn paste_session(
     text: zeroize::Zeroizing<String>,
     events: std::sync::mpsc::Sender<PasteEvent>,
@@ -494,11 +505,17 @@ pub(super) fn paste_session(
         state => state,
     };
     debug_assert_eq!(selection_state, ClipboardSelectionState::MutationPending);
+    let generation_before_request = state.selection_generation;
+    let owned_generation = generation_before_request.saturating_add(1);
     device.set_selection(Some(&paste_source));
     let sync_acknowledged =
         sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline);
-    let selection_state =
-        selection_state_after_sync(sync_acknowledged, paste_source_was_cancelled(&state));
+    let selection_state = selection_state_after_sync(
+        sync_acknowledged,
+        paste_source_was_cancelled(&state),
+        generation_before_request,
+        state.selection_generation,
+    );
     match selection_state {
         ClipboardSelectionState::OwnershipUncertain => {
             match confirm_paste_ownership(
@@ -506,9 +523,9 @@ pub(super) fn paste_session(
                 &mut queue,
                 &mut state,
                 Instant::now() + OWNERSHIP_CHECK_TIMEOUT,
+                owned_generation,
             ) {
                 ClipboardSelectionState::Owned => {
-                    paste_source.destroy();
                     let restored = restore(
                         &connection,
                         &mut queue,
@@ -517,6 +534,7 @@ pub(super) fn paste_session(
                         &device,
                         previous,
                         &events,
+                        Some((owned_generation, &paste_source)),
                     );
                     if restored == ClipboardSelectionState::RestoreFailed {
                         let _ = events.send(PasteEvent::ClipboardUncertain(
@@ -544,7 +562,6 @@ pub(super) fn paste_session(
         _ => unreachable!("clipboard mutation did not reach an ownership state"),
     }
     if events.send(PasteEvent::Ready).is_err() {
-        paste_source.destroy();
         let _ = restore(
             &connection,
             &mut queue,
@@ -553,6 +570,7 @@ pub(super) fn paste_session(
             &device,
             previous,
             &events,
+            Some((owned_generation, &paste_source)),
         );
         return;
     }
@@ -625,9 +643,9 @@ pub(super) fn paste_session(
         &mut queue,
         &mut state,
         Instant::now() + OWNERSHIP_CHECK_TIMEOUT,
+        owned_generation,
     ) {
         ClipboardSelectionState::Owned => {
-            paste_source.destroy();
             let restored = restore(
                 &connection,
                 &mut queue,
@@ -636,6 +654,7 @@ pub(super) fn paste_session(
                 &device,
                 previous,
                 &events,
+                Some((owned_generation, &paste_source)),
             );
             if restored == ClipboardSelectionState::RestoreFailed {
                 tracing::warn!("clipboard restoration could not be confirmed");
@@ -681,6 +700,39 @@ fn sync_offer_events(
         && dispatch_until(connection, queue, state, deadline, |state| state.synced)
 }
 
+/// Drain every Wayland event currently available without blocking. This is
+/// called immediately before a restoration request so queued selection and
+/// cancellation events invalidate a stale generation before we act on it.
+fn dispatch_available(queue: &mut EventQueue<State>, state: &mut State) -> bool {
+    loop {
+        if queue.dispatch_pending(state).is_err() {
+            return false;
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let fd = guard.connection_fd();
+        let timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            &fd,
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Ok(0) => return true,
+            Err(_) => return false,
+            Ok(_) => {
+                if guard.read().is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 /// Confirm the temporary source remains the current selection. A completed
 /// Wayland sync orders the selection request before source cancellation
 /// events we inspect here; a failed sync leaves ownership unknown.
@@ -689,13 +741,17 @@ fn confirm_paste_ownership(
     queue: &mut EventQueue<State>,
     state: &mut State,
     deadline: Instant,
+    expected_generation: u64,
 ) -> ClipboardSelectionState {
     if !sync_offer_events(connection, queue, state, deadline) || state.finished {
         ClipboardSelectionState::OwnershipUncertain
-    } else if paste_source_was_cancelled(state) {
+    } else if paste_source_was_cancelled(state) || state.selection_generation > expected_generation
+    {
         ClipboardSelectionState::OwnershipChanged
-    } else {
+    } else if state.selection_generation == expected_generation {
         ClipboardSelectionState::Owned
+    } else {
+        ClipboardSelectionState::OwnershipUncertain
     }
 }
 
@@ -709,13 +765,21 @@ fn paste_source_was_cancelled(state: &State) -> bool {
 fn selection_state_after_sync(
     sync_acknowledged: bool,
     source_cancelled: bool,
+    generation_before_request: u64,
+    generation_after_sync: u64,
 ) -> ClipboardSelectionState {
     if !sync_acknowledged {
         ClipboardSelectionState::OwnershipUncertain
     } else if source_cancelled {
         ClipboardSelectionState::OwnershipChanged
-    } else {
+    } else if generation_before_request < u64::MAX
+        && generation_after_sync == generation_before_request + 1
+    {
         ClipboardSelectionState::Owned
+    } else if generation_after_sync > generation_before_request.saturating_add(1) {
+        ClipboardSelectionState::OwnershipChanged
+    } else {
+        ClipboardSelectionState::OwnershipUncertain
     }
 }
 
@@ -753,8 +817,11 @@ fn has_unsupported_representation(mime_types: &[String]) -> bool {
         .any(|mime_type| !TEXT_TYPES.contains(&mime_type.as_str()))
 }
 
-/// Put the saved clipboard text back (or clear the selection if it was
-/// empty), then keep serving it until another client takes the clipboard.
+/// Best-effort restoration: Wayland data-control has no compare-and-set
+/// selection operation. Process queued ownership events and compare the
+/// selection generation immediately before requesting the saved selection,
+/// then keep serving it until another client takes the clipboard. A new
+/// selection can still race the request after that check.
 fn restore(
     connection: &Connection,
     queue: &mut EventQueue<State>,
@@ -763,16 +830,33 @@ fn restore(
     device: &ExtDataControlDeviceV1,
     previous: Option<zeroize::Zeroizing<String>>,
     events: &std::sync::mpsc::Sender<PasteEvent>,
+    expected_owner: Option<(u64, &ExtDataControlSourceV1)>,
 ) -> ClipboardSelectionState {
     let handle = queue.handle();
+    if let Some((expected_generation, _)) = expected_owner {
+        if !dispatch_available(queue, state) || state.finished {
+            let _ = events.send(PasteEvent::ClipboardUncertain(
+                "clipboard ownership could not be checked immediately before restoration",
+            ));
+            return ClipboardSelectionState::OwnershipUncertain;
+        }
+        if state.selection_generation != expected_generation || paste_source_was_cancelled(state) {
+            let _ = events.send(PasteEvent::OwnershipChanged);
+            return ClipboardSelectionState::OwnershipChanged;
+        }
+    }
     let Some(previous) = previous else {
         device.set_selection(None);
-        if sync_offer_events(
+        let restored = sync_offer_events(
             connection,
             queue,
             state,
             Instant::now() + OWNERSHIP_CHECK_TIMEOUT,
-        ) {
+        );
+        if let Some((_, source)) = expected_owner {
+            source.destroy();
+        }
+        if restored {
             let _ = events.send(PasteEvent::Restored);
             return ClipboardSelectionState::Restored;
         }
@@ -790,6 +874,9 @@ fn restore(
         state,
         Instant::now() + OWNERSHIP_CHECK_TIMEOUT,
     );
+    if let Some((_, expected_source)) = expected_owner {
+        expected_source.destroy();
+    }
     if !confirmed || state.finished || restore_source_was_cancelled(state) {
         source.destroy();
         let _ = events.send(PasteEvent::RestoreFailed);
@@ -1083,16 +1170,24 @@ mod tests {
     #[test]
     fn clipboard_selection_sync_transitions_fail_closed() {
         assert_eq!(
-            selection_state_after_sync(false, false),
+            selection_state_after_sync(false, false, 8, 8),
             ClipboardSelectionState::OwnershipUncertain
         );
         assert_eq!(
-            selection_state_after_sync(true, true),
+            selection_state_after_sync(true, true, 8, 9),
             ClipboardSelectionState::OwnershipChanged
         );
         assert_eq!(
-            selection_state_after_sync(true, false),
+            selection_state_after_sync(true, false, 8, 9),
             ClipboardSelectionState::Owned
+        );
+        assert_eq!(
+            selection_state_after_sync(true, false, 8, 10),
+            ClipboardSelectionState::OwnershipChanged
+        );
+        assert_eq!(
+            selection_state_after_sync(true, false, 8, 8),
+            ClipboardSelectionState::OwnershipUncertain
         );
     }
 }
