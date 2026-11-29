@@ -4721,45 +4721,59 @@ fn first_run_keeps_turn_on_action_visible_at_minimum_window_size() {
     app.onboarding_completed = false;
     app.onboarding_visible = true;
     app.daemon_reachable = Some(false);
-    app.language = Language::English;
-    app.strings.set_language(Language::English);
-
-    let ctx = egui::Context::default();
-    ctx.enable_accesskit();
-    let frame = run_gui_test_frame(
-        &ctx,
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(640.0, 460.0),
-            )),
-            ..Default::default()
-        },
-        |ui| {
-            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
-            app.render_editor(ui, &palette);
-        },
-    );
-    let update = frame
-        .platform_output
-        .accesskit_update
-        .expect("first-run guide should expose accessible controls");
-    let turn_on = update
-        .nodes
-        .iter()
-        .map(|(_, node)| node)
-        .find(|node| {
-            node.label()
-                .is_some_and(|label| label.contains("Turn on WayExpand"))
-        })
-        .expect("minimum-size first-run window should expose the primary setup action");
-    let bounds = turn_on
-        .bounds()
-        .expect("primary setup action should have screen bounds");
-    assert!(
-        bounds.y0 >= 0.0 && bounds.y1 <= 460.0,
-        "primary setup action must be visible without scrolling at minimum window size: {bounds:?}"
-    );
+    for (language, font_scale) in [
+        (Language::English, FontScale::Normal),
+        (Language::German, FontScale::Large),
+        (Language::Indonesian, FontScale::Normal),
+    ] {
+        app.language = language;
+        app.strings.set_language(language);
+        app.settings_font_scale = font_scale;
+        let ctx = egui::Context::default();
+        theme::install_pack(&ctx, app.colorpack, font_scale);
+        ctx.enable_accesskit();
+        let frame = run_gui_test_frame(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 460.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+                app.render_editor(ui, &palette);
+            },
+        );
+        let update = frame
+            .platform_output
+            .accesskit_update
+            .expect("first-run guide should expose accessible controls");
+        let action_label = match language {
+            Language::English => "Turn on WayExpand",
+            Language::German => "WayExpand einschalten",
+            Language::Indonesian => "Aktifkan WayExpand",
+        };
+        let turn_on = update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| {
+                node.label()
+                    .is_some_and(|label| label.contains(action_label))
+            })
+            .unwrap_or_else(|| {
+                panic!("minimum-size {language:?} first-run window should expose setup action")
+            });
+        let bounds = turn_on
+            .bounds()
+            .expect("primary setup action should have screen bounds");
+        assert!(
+            bounds.y0 >= 0.0 && bounds.y1 <= 460.0,
+            "primary setup action must be visible without scrolling at minimum window size ({language:?}, {font_scale:?}): {bounds:?}"
+        );
+    }
     let _ = fs::remove_file(path);
 }
 
