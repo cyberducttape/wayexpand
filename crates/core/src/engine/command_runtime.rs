@@ -351,7 +351,7 @@ fn broker_command_error(
 }
 
 fn broker_output_text(
-    output: wayexpand_broker_client::ActionOutput,
+    mut output: wayexpand_broker_client::ActionOutput,
 ) -> Result<String, CommandError> {
     // The broker deliberately keeps a successful protocol response when
     // output is bounded, but a text expansion must never inject an incomplete
@@ -360,7 +360,7 @@ fn broker_output_text(
     if output.stdout_truncated {
         return Err(CommandError::OutputTooLarge);
     }
-    Ok(output.stdout)
+    Ok(std::mem::take(&mut output.stdout))
 }
 
 #[cfg(unix)]
