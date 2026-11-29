@@ -1185,6 +1185,8 @@ impl GuiApp {
                         ui.label(
                             RichText::new(if self.runtime_unavailable {
                                 self.strings.onboarding_integration_unavailable()
+                            } else if no_automatic_route {
+                                self.strings.onboarding_automatic_expansion_unavailable()
                             } else {
                                 self.strings.onboarding_integration_state(
                                     checking,
@@ -1579,10 +1581,12 @@ impl GuiApp {
                                     .color(palette.muted),
                             );
                         } else if !route_ready && quick_picker_available {
-                            ui.label(
-                                RichText::new(self.strings.first_run_test_needs_connection())
-                                    .color(palette.muted),
-                            );
+                            let guidance = if no_automatic_route {
+                                self.strings.first_run_test_route_unavailable()
+                            } else {
+                                self.strings.first_run_test_needs_connection()
+                            };
+                            ui.label(RichText::new(guidance).color(palette.muted));
                         } else if !route_ready {
                             ui.label(
                                 RichText::new(
@@ -1973,15 +1977,16 @@ mod guided_setup_tests {
     fn no_route_help_only_recommends_quick_picker_when_it_is_available() {
         let strings = crate::lang::Strings::new(crate::lang::Language::English);
         let copy_fallback = strings.onboarding_no_automatic_route_help(true, true);
-        assert!(copy_fallback.contains("use Quick Picker above"));
-        assert!(copy_fallback.contains("the rest of WayExpand remain available"));
+        assert!(copy_fallback.contains("Use Quick Picker above"));
+        assert!(copy_fallback
+            .contains("Your snippet library and the rest of WayExpand remain available"));
 
         let no_snippets = strings.onboarding_no_automatic_route_help(false, true);
         assert!(no_snippets.contains("Add or import a snippet"));
         assert!(!no_snippets.contains("Use Quick Picker"));
 
         let policy_blocked = strings.onboarding_no_automatic_route_help(false, false);
-        assert!(policy_blocked.contains("ask your administrator"));
+        assert!(policy_blocked.contains("administrator"));
         assert!(policy_blocked.contains("library remains available"));
         assert!(!policy_blocked.contains("Use Quick Picker"));
     }
