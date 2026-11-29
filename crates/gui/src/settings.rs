@@ -159,7 +159,10 @@ pub(crate) fn config_identity(path: &std::path::Path) -> String {
 }
 
 pub(crate) fn matches_config_identity(identity: &str, path: &std::path::Path) -> bool {
-    identity == config_identity(path) || identity == path.to_string_lossy()
+    let canonical = config_identity(path);
+    identity == canonical
+        || identity == path.to_string_lossy()
+        || config_identity(std::path::Path::new(identity)) == canonical
 }
 
 /// Resolve the legacy global completion bit to the default configuration,
