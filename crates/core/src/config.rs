@@ -1321,6 +1321,19 @@ impl Config {
         edit::save_preserving_source(self, path, expected)
     }
 
+    /// Restore an exact previously loaded source snapshot, provided the
+    /// current file still matches `expected_current`. `source` is opaque and
+    /// can only be obtained from a validated load or save operation, so this
+    /// preserves field presence and formatting without reconstructing them
+    /// from typed defaults.
+    pub fn restore_source_if_revision_matches(
+        path: impl AsRef<Path>,
+        source: &ConfigRevision,
+        expected_current: &ConfigRevision,
+    ) -> Result<ConfigRevision, ConfigError> {
+        Self::save_text_if_revision_matches(path, &source.0, expected_current)
+    }
+
     /// Format-preserving counterpart to `save_atomic_if_revision_matches`.
     pub fn save_atomic_text_if_revision_matches(
         path: impl AsRef<Path>,
