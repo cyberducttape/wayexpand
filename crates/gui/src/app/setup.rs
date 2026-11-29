@@ -418,9 +418,18 @@ impl GuiApp {
                 self.cli_task_kind = Some("setup-preflight".into());
             }
         } else if self.recommended_route.is_none() {
+            let diagnostics_was_running = self.diagnostics_running;
             self.guided_setup_waiting_for_route = true;
             self.refresh_diagnostics(false);
-            self.status = Status::info(self.strings.setup_waiting_for_routes());
+            if !diagnostics_was_running && !self.diagnostics_running && !self.runtime_unavailable {
+                // The diagnostics queue can reject a request when it is full.
+                // Do not leave a guided setup request waiting for a completion
+                // that will never arrive; the visible action can be retried.
+                self.guided_setup_waiting_for_route = false;
+                self.status = Status::warning(self.strings.background_queue_full());
+            } else {
+                self.status = Status::info(self.strings.setup_waiting_for_routes());
+            }
         } else {
             self.guided_setup_waiting_for_route = false;
             // Pass the route chosen by the GUI's current assessment. The CLI
