@@ -272,7 +272,13 @@ mod tests {
                 strings.gnome_resume_body(),
                 strings.gnome_select_help()
             );
-            for backend_term in ["IBus", "input-source", "Eingabequellen", "sumber input"] {
+            for backend_term in [
+                "IBus",
+                "GNOME",
+                "input-source",
+                "Eingabequellen",
+                "sumber input",
+            ] {
                 assert!(
                     !text.contains(backend_term),
                     "resumable setup copy leaked {backend_term} in {language:?}: {text}"
