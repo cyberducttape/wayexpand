@@ -4323,7 +4323,9 @@ fn live_ibus_reading(
     pid: u32,
     started_unix: u64,
 ) -> wayexpand_backend_ibus::telemetry::IbusStatusReading {
-    use wayexpand_backend_ibus::telemetry::{IbusStatus, IbusStatusReading, IbusTotals};
+    use wayexpand_backend_ibus::telemetry::{
+        IbusStatus, IbusStatusReading, IbusTotals, ReloadOutcome,
+    };
     IbusStatusReading {
         status: IbusStatus {
             schema: wayexpand_backend_ibus::telemetry::IBUS_STATUS_SCHEMA,
@@ -4334,6 +4336,7 @@ fn live_ibus_reading(
             config_generation_diagnostics_available: false,
             config_generation: 0,
             config_generation_requested: 0,
+            config_reload_outcome: ReloadOutcome::Unchanged,
             config_generation_mismatches: 0,
             config_reload_failures: 0,
             config_reload_error: None,
@@ -4616,6 +4619,7 @@ fn gnome_route_readiness_follows_the_engine_not_the_companion_daemon() {
                 config_generation_diagnostics_available: false,
                 config_generation: 0,
                 config_generation_requested: 0,
+                config_reload_outcome: wayexpand_backend_ibus::telemetry::ReloadOutcome::Unchanged,
                 config_generation_mismatches: 0,
                 config_reload_failures: 0,
                 config_reload_error: None,

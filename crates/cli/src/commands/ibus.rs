@@ -224,6 +224,7 @@ pub(crate) fn report_json(report: &IbusChainReport, overlap: &RouteOverlap) -> s
             "config_generation_diagnostics_available": reading.status.config_generation_diagnostics_available,
             "config_generation": reading.status.config_generation,
             "config_generation_requested": reading.status.config_generation_requested,
+            "config_reload_outcome": reading.status.config_reload_outcome,
             "config_generation_mismatches": reading.status.config_generation_mismatches,
             "config_reload_failures": reading.status.config_reload_failures,
             "config_reload_error": reading.status.config_reload_error,

@@ -741,6 +741,7 @@ pub(crate) fn summarize_reports(
             "config_generation_diagnostics_available": copy(&ibus_route["activity"], "config_generation_diagnostics_available"),
             "config_generation": number(&ibus_route["activity"], "config_generation"),
             "config_generation_requested": number(&ibus_route["activity"], "config_generation_requested"),
+            "config_reload_outcome": safe_token(ibus_route["activity"].get("config_reload_outcome")),
             "config_generation_mismatches": number(&ibus_route["activity"], "config_generation_mismatches"),
             "config_reload_failures": number(&ibus_route["activity"], "config_reload_failures"),
             "config_reload_error": safe_token(ibus_route["activity"].get("config_reload_error")),

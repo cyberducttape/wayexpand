@@ -384,8 +384,11 @@ verified rather than merely free of hard failures.
   because snippets would expand twice.
 
 The engine publishes the `activity` data at
-`$XDG_RUNTIME_DIR/wayexpand-ibus-status.json` (mode 0600, schema 1); readers
-ignore files that are not private to the user.
+`$XDG_RUNTIME_DIR/wayexpand-ibus-status.json` (mode 0600, schema 2); reload
+diagnostics include an outcome (`unchanged`, `applied`, `rejected`, or
+`retry-pending`), requested and effective generations, and a content-free error
+identifier when the attempt fails. Readers ignore files that are not private
+to the user.
 
 **Stability:** 🧪 **Experimental** — check `id`s and `state` values are
 stable; details and fixes are human-facing text.

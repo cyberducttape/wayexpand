@@ -290,7 +290,9 @@ content-free activity (counts and states only, never text) to
 `$XDG_RUNTIME_DIR/wayexpand-ibus-status.json`; field verdicts distinguish
 `output-emitted-unverified`, `replacement-context-observed`, `sensitive` (password/PIN), `no-surrounding-text`
 (typical of terminals), `text-mismatch`, `refused-by-policy`, and
-`no-content-type`.
+`no-content-type`. Configuration reload diagnostics publish the requested
+and effective generations, an outcome (`unchanged`, `applied`, `rejected`, or
+`retry-pending`), and a content-free error identifier when applicable.
 
 ## Terminals
 

@@ -1118,7 +1118,8 @@ fn config_generation_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
         );
     }
     let detail = format!(
-        "published generation {}, requested generation {}, {} context(s) out of date, {} failed handoff(s){}",
+        "reload {:?}; effective generation {}, requested generation {}, {} context(s) out of date, {} failed attempt(s){}",
+        status.config_reload_outcome,
         status.config_generation,
         status.config_generation_requested,
         status.config_generation_mismatches,
