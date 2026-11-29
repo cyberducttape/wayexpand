@@ -129,7 +129,10 @@ mod tests {
             "synthetic-child-stderr-secret",
             "synthetic-error-stderr-secret",
         ] {
-            assert!(!debug.contains(secret), "debug leaked {secret}");
+            assert!(
+                !debug.contains(secret),
+                "action response debug output must redact child output"
+            );
         }
         assert!(debug.contains("stdout_bytes"));
         assert!(debug.contains("stderr_bytes"));

@@ -3105,7 +3105,10 @@ mod form_values_tests {
             "synthetic-snippet-secret",
             "synthetic-form-secret",
         ] {
-            assert!(!debug.contains(secret), "debug leaked {secret}");
+            assert!(
+                !debug.contains(secret),
+                "template context debug output must redact sensitive values"
+            );
         }
     }
 }
