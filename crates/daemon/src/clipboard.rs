@@ -29,8 +29,7 @@ mod data_control;
 /// How long the clipboard may take to save the current selection and offer
 /// the snippet before paste mode gives up and the text is typed instead.
 const PASTE_PREPARE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long the focused application may take to request the clipboard after
-/// the paste key is pressed.
+/// How long we wait for a complete text transfer after pressing the paste key.
 const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Outcome of delivering text through the clipboard.
@@ -39,8 +38,8 @@ pub(crate) enum PasteOutcome {
     /// The full text payload was written to a clipboard reader. This does
     /// not prove that the intended application inserted it.
     Pasted,
-    /// Paste mode could not start. Nothing was pressed and the clipboard
-    /// is unchanged, so the text may be typed instead.
+    /// Paste mode could not start before the paste key. No clipboard
+    /// mutation remains active, so the text may be typed instead.
     Unavailable(&'static str),
     /// No completed text transfer was observed after the paste key. The
     /// intended application may or may not have received the text.
@@ -49,10 +48,15 @@ pub(crate) enum PasteOutcome {
     /// complete. The trigger may already be erased, so this cannot fall back
     /// to typing or be retried automatically.
     TransferUncertain(data_control::ClipboardTransfer),
+    /// Clipboard mutation was attempted, but ownership or restoration could
+    /// not be confirmed. Do not fall back to a route that assumes the
+    /// clipboard remained unchanged.
+    ClipboardUncertain(&'static str),
 }
 
 /// Put `text` on the clipboard, call `press_paste` to send the paste key
-/// once it is offered, and wait for the focused application to read it.
+/// once it is offered, and wait for a complete text transfer to a clipboard
+/// reader. This cannot prove that the intended application inserted it.
 /// The previous clipboard text is restored afterwards on a background
 /// thread, which keeps serving it until another client takes the clipboard.
 /// Never logs or retains the text.
@@ -93,10 +97,21 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::Unavailable(reason)) => {
             return Ok(PasteOutcome::Unavailable(reason))
         }
+        Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
+            *previous = Some(events);
+            return Ok(PasteOutcome::ClipboardUncertain(reason));
+        }
+        Ok(data_control::PasteEvent::RestoreFailed) => {
+            *previous = Some(events);
+            return Ok(PasteOutcome::ClipboardUncertain(
+                "the previous clipboard selection could not be restored",
+            ));
+        }
         Ok(
             data_control::PasteEvent::Served
             | data_control::PasteEvent::TransferFailed(_)
-            | data_control::PasteEvent::Restored,
+            | data_control::PasteEvent::Restored
+            | data_control::PasteEvent::OwnershipChanged,
         )
         | Err(_) => {
             let _ = abort.send(());
@@ -116,6 +131,12 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
             PasteOutcome::TransferUncertain(transfer)
         }
+        Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
+            PasteOutcome::ClipboardUncertain(reason)
+        }
+        Ok(data_control::PasteEvent::RestoreFailed) => PasteOutcome::ClipboardUncertain(
+            "the previous clipboard selection could not be restored",
+        ),
         _ => {
             let _ = abort.send(());
             PasteOutcome::NotRequested
@@ -155,11 +176,17 @@ fn wait_for_restore(events: &mpsc::Receiver<data_control::PasteEvent>, deadline:
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match events.recv_timeout(remaining) {
-            Ok(data_control::PasteEvent::Restored) => return true,
+            Ok(data_control::PasteEvent::Restored | data_control::PasteEvent::OwnershipChanged) => {
+                return true
+            }
+            Ok(
+                data_control::PasteEvent::RestoreFailed
+                | data_control::PasteEvent::ClipboardUncertain(_),
+            ) => return false,
             Ok(_) => {}
-            // A session that ended without restoring (its thread exited) has
-            // nothing left on the clipboard to protect.
-            Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            // A dead session cannot confirm whether its last clipboard
+            // selection was restored; fail closed for the next paste.
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
             Err(mpsc::RecvTimeoutError::Timeout) => return false,
         }
     }
@@ -572,6 +599,16 @@ fn clipboard_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnected_paste_session_does_not_confirm_clipboard_restoration() {
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        assert!(!wait_for_restore(
+            &receiver,
+            Instant::now() + Duration::from_millis(20)
+        ));
+    }
 
     #[test]
     fn clearing_prefetched_clipboard_overwrites_the_retained_value() {

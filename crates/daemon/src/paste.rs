@@ -270,6 +270,13 @@ impl PasteInjector {
                     retryable: false,
                 })
             }
+            PasteOutcome::ClipboardUncertain(reason) => Err(InjectorError {
+                backend: name,
+                message: format!(
+                    "terminal paste may have changed the clipboard ({reason}); inspect the clipboard and target before retrying"
+                ),
+                retryable: false,
+            }),
         }
     }
 }
