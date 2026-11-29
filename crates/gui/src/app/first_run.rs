@@ -370,7 +370,18 @@ impl GuiApp {
             None
         };
         let skipped_note = self.strings.onboarding_skipped_note();
-        self.persist_onboarding(skipped_note);
+        // If a fresh test was required and the skipped outcome could not be
+        // written, keep that requirement on disk. Otherwise an older
+        // Verified report could survive the failed write and look current on
+        // the next launch.
+        let keep_test_required = record_save_error.is_some() && self.desktop_test_dialog_required;
+        let result = self.persist_onboarding_state(Some(true), false, Some(keep_test_required));
+        self.finish_onboarding_persistence(skipped_note, result);
+        if keep_test_required && self.onboarding_completed {
+            // The user's skip closes this session's guide, but the unresolved
+            // verification must be shown again after restart.
+            self.desktop_test_dialog_required = true;
+        }
         // The explicit skip still dismisses the guide when only the optional
         // setup report could not be saved. Make that durability loss visible
         // instead of silently claiming the report is on disk.
