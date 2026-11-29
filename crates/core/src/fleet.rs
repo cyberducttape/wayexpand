@@ -427,6 +427,16 @@ impl FleetConfig {
     /// Return the configuration files resolved by the standard fleet loader.
     /// Reload watchers use this list so nested pack sources are covered too.
     pub fn standard_source_files() -> Result<Vec<PathBuf>, FleetError> {
+        Self::standard_source_files_for_policy(&OrganizationPolicy::default())
+    }
+
+    /// Return standard fleet files plus trust material used by `policy`.
+    /// The policy is loaded at service startup; hashing its effective value
+    /// into the generation signature detects in-process policy revisions,
+    /// while the signer file itself remains live-reloadable.
+    pub fn standard_source_files_for_policy(
+        policy: &OrganizationPolicy,
+    ) -> Result<Vec<PathBuf>, FleetError> {
         let mut files = Vec::new();
         for (dir, layer_name) in standard_layer_dirs()? {
             if layer_name.starts_with("pack:") {
@@ -438,6 +448,11 @@ impl FleetConfig {
                 )?);
             }
         }
+        if policy.require_signed_packs {
+            files.push(PathBuf::from(&policy.pack_signers_file));
+        }
+        files.sort();
+        files.dedup();
         Ok(files)
     }
 
@@ -445,8 +460,22 @@ impl FleetConfig {
     /// It changes when a layer file is added, removed, replaced or edited, and
     /// never reads file contents, so it is cheap enough to poll.
     pub fn standard_source_signature() -> u64 {
-        match Self::standard_source_files() {
-            Ok(paths) => Self::source_metadata_signature(paths),
+        Self::standard_source_signature_for_policy(&OrganizationPolicy::default())
+    }
+
+    /// Metadata signature of fleet content, signer trust, and the effective
+    /// startup policy. Policy-file edits still require a service restart, but
+    /// signer-file edits invalidate active signed packs on the next reload.
+    pub fn standard_source_signature_for_policy(policy: &OrganizationPolicy) -> u64 {
+        match Self::standard_source_files_for_policy(policy) {
+            Ok(paths) => {
+                let mut hasher = DefaultHasher::new();
+                Self::source_metadata_signature(paths).hash(&mut hasher);
+                toml::to_string(policy)
+                    .unwrap_or_default()
+                    .hash(&mut hasher);
+                hasher.finish()
+            }
             Err(error) => {
                 let mut hasher = DefaultHasher::new();
                 error.to_string().hash(&mut hasher);
@@ -1762,5 +1791,73 @@ disable_commands = true
         assert!(fleet.config.settings.allow_clipboard);
         assert!(!fleet.policy_violations.is_empty());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn signer_file_is_part_of_the_policy_fleet_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-fleet-signers-revision-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let signers = root.join("allowed_signers");
+        let policy = OrganizationPolicy {
+            require_signed_packs: true,
+            pack_signers_file: signers.display().to_string(),
+            ..OrganizationPolicy::default()
+        };
+
+        let sources = FleetConfig::standard_source_files_for_policy(&policy).unwrap();
+        assert!(sources.contains(&signers));
+        let missing = FleetConfig::standard_source_signature_for_policy(&policy);
+        fs::write(&signers, "alice ssh-ed25519 AAAA\n").unwrap();
+        let present = FleetConfig::standard_source_signature_for_policy(&policy);
+        assert_ne!(missing, present);
+        let strict_policy = OrganizationPolicy {
+            safe_mode: true,
+            ..policy.clone()
+        };
+        assert_ne!(
+            present,
+            FleetConfig::standard_source_signature_for_policy(&strict_policy)
+        );
+        fs::write(&signers, "alice ssh-ed25519 BBBB\n").unwrap();
+        let revoked = FleetConfig::standard_source_signature_for_policy(&policy);
+        assert_ne!(present, revoked);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pack_trust_metadata_and_review_fixtures_are_reload_sources() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-fleet-watch-pack-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pack = manifest_pack(&root, "team");
+        fs::write(pack.join("wayexpand-pack.sig"), "signature").unwrap();
+        fs::create_dir_all(pack.join("examples/nested")).unwrap();
+        fs::write(pack.join("examples/nested/review.txt"), "review").unwrap();
+        fs::create_dir_all(pack.join("tests")).unwrap();
+        fs::write(pack.join("tests/cases.toml"), "cases").unwrap();
+
+        let files = crate::fleet::discovery::discover_pack_source_files(&pack).unwrap();
+        for relative in [
+            "wayexpand-pack.toml",
+            "wayexpand-pack.sig",
+            "snippets/main.toml",
+            "examples/nested/review.txt",
+            "tests/cases.toml",
+        ] {
+            assert!(files.contains(&pack.join(relative)), "missing {relative}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

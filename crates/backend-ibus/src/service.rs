@@ -374,7 +374,7 @@ fn build_effective_config(
             .map_err(|error| error.safe_summary());
     }
     for _ in 0..FLEET_CONSISTENCY_ATTEMPTS {
-        let before = FleetConfig::standard_source_signature();
+        let before = FleetConfig::standard_source_signature_for_policy(policy);
         let base = (*snapshot.config).clone();
         let merged = match snapshot.source.as_deref() {
             Some(source) => {
@@ -383,7 +383,7 @@ fn build_effective_config(
             None => FleetConfig::load_standard_with_base_and_policy(base, policy),
         }
         .map_err(|error| error.safe_summary())?;
-        let after = FleetConfig::standard_source_signature();
+        let after = FleetConfig::standard_source_signature_for_policy(policy);
         if before != after {
             continue;
         }
@@ -851,7 +851,9 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                     primary_changed = true;
                 }
                 let layers_changed =
-                    fleet && FleetConfig::standard_source_signature() != fleet_signature;
+                    fleet
+                        && FleetConfig::standard_source_signature_for_policy(&reload_policy)
+                            != fleet_signature;
                 if !primary_changed && !layers_changed {
                     continue;
                 }
@@ -867,7 +869,9 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
                             // Do not retry the same broken layers on every
                             // wakeup; the next edit changes the signature.
                             if fleet {
-                                fleet_signature = FleetConfig::standard_source_signature();
+                                fleet_signature = FleetConfig::standard_source_signature_for_policy(
+                                    &reload_policy,
+                                );
                             }
                             if reload_error.as_deref() != Some(summary.as_str()) {
                                 warn!(

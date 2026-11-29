@@ -212,9 +212,17 @@ struct RetiredEngine {
 
 fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildResult {
     for attempt in 0..MAX_CONSISTENCY_ATTEMPTS {
-        let fleet_before = if fleet { standard_fleet_signature() } else { 0 };
+        let fleet_before = if fleet {
+            standard_fleet_signature(policy)
+        } else {
+            0
+        };
         let loaded = load_for_mode(path, fleet, policy);
-        let fleet_after = if fleet { standard_fleet_signature() } else { 0 };
+        let fleet_after = if fleet {
+            standard_fleet_signature(policy)
+        } else {
+            0
+        };
         if fleet_before != fleet_after {
             if attempt + 1 == MAX_CONSISTENCY_ATTEMPTS {
                 return Err(BuildFailure::Load(anyhow::anyhow!(
@@ -306,7 +314,11 @@ impl ReloadableConfig {
         // changes during startup, the first integrity scan will see it rather
         // than accepting a post-load signature for an engine built from older
         // contents.
-        let fleet_signature = if fleet { standard_fleet_signature() } else { 0 };
+        let fleet_signature = if fleet {
+            standard_fleet_signature(&policy)
+        } else {
+            0
+        };
         let (config, stamp) = load_for_mode(&path, fleet, &policy)?;
         let enabled_expansions = config
             .expansion
@@ -482,7 +494,7 @@ impl ReloadableConfig {
         }
 
         let current = file_stamp(&self.path);
-        let fleet_signature = self.fleet.then(standard_fleet_signature);
+        let fleet_signature = self.fleet.then(|| standard_fleet_signature(&self.policy));
         let fleet_changed =
             fleet_signature.is_some_and(|signature| signature != self.fleet_signature);
         // A watcher event is itself evidence that configuration contents may
@@ -565,8 +577,12 @@ impl ReloadableConfig {
         let path = self.path.clone();
         let in_flight_path = path.clone();
         let fleet = self.fleet;
-        let fleet_signature = if fleet { standard_fleet_signature() } else { 0 };
         let policy = self.policy.clone();
+        let fleet_signature = if fleet {
+            standard_fleet_signature(&policy)
+        } else {
+            0
+        };
         let waker = self.waker.clone();
         let spawned = thread::Builder::new()
             .name("wayexpand-reload".into())
@@ -615,7 +631,7 @@ impl ReloadableConfig {
         if built_path == self.path {
             let current_stamp = file_stamp(&self.path);
             let current_fleet_signature = if self.fleet {
-                standard_fleet_signature()
+                standard_fleet_signature(&self.policy)
             } else {
                 0
             };
@@ -827,12 +843,12 @@ fn load_for_mode(
     for attempt in 0..MAX_CONSISTENCY_ATTEMPTS {
         let (mut base, stamp, base_source) = load_consistent(path)?;
         if fleet {
-            let before = standard_fleet_content_signature();
+            let before = standard_fleet_content_signature(policy);
             // Kept typed so `safe_reload_error` can report what went wrong.
             let merged =
                 FleetConfig::load_standard_with_base_source_and_policy(base, &base_source, policy)
                     .map_err(anyhow::Error::new)?;
-            let after = standard_fleet_content_signature();
+            let after = standard_fleet_content_signature(policy);
             if before != after {
                 if attempt + 1 == MAX_CONSISTENCY_ATTEMPTS {
                     anyhow::bail!(
@@ -855,8 +871,8 @@ fn load_for_mode(
     unreachable!("fleet consistency loop returns or fails on every attempt")
 }
 
-fn standard_fleet_signature() -> u64 {
-    FleetConfig::standard_source_signature()
+fn standard_fleet_signature(policy: &OrganizationPolicy) -> u64 {
+    FleetConfig::standard_source_signature_for_policy(policy)
 }
 
 // This probe runs on the keyboard reactor when a filesystem event arrives and
@@ -872,8 +888,8 @@ fn fleet_signature_for(paths: impl IntoIterator<Item = PathBuf>) -> u64 {
 /// Exact content signature for the background fleet load consistency check.
 /// Keep content I/O off the reactor; `fleet_signature_for` above is the fast
 /// metadata-only change probe used there.
-fn standard_fleet_content_signature() -> u64 {
-    match FleetConfig::standard_source_files() {
+fn standard_fleet_content_signature(policy: &OrganizationPolicy) -> u64 {
+    match FleetConfig::standard_source_files_for_policy(policy) {
         Ok(paths) => {
             let mut hasher = DefaultHasher::new();
             let mut paths: Vec<_> = paths.into_iter().collect();
