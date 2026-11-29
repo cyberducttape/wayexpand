@@ -45,7 +45,7 @@ pub type SnippetLibrary = HashMap<String, Arc<str>>;
 /// built-ins are always available, `{{env:NAME}}` only reads names the user
 /// allowlisted, `{{snippet:...}}` only includes other static snippets, and
 /// `{{clipboard}}` only works when the user enabled it and policy allows it.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct TemplateContext {
     pub username: String,
     pub hostname: String,
@@ -66,6 +66,23 @@ pub struct TemplateContext {
     /// desktop expansion leaves this absent and fails closed for context
     /// variables; `wayexpand context render` supplies a fresh report.
     pub session_context: Option<crate::SessionContextReport>,
+}
+
+impl std::fmt::Debug for TemplateContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TemplateContext")
+            .field("username", &"[redacted]")
+            .field("hostname", &"[redacted]")
+            .field("unix_timestamp", &self.unix_timestamp)
+            .field("env_variable_count", &self.env.len())
+            .field("snippet_count", &self.snippets.len())
+            .field("clipboard_available", &self.clipboard.is_some())
+            .field("validating", &self.validating)
+            .field("fields", &self.fields)
+            .field("session_context_available", &self.session_context.is_some())
+            .finish()
+    }
 }
 
 /// Values a user typed into a snippet form, keyed by field key. They are
@@ -2981,7 +2998,8 @@ mod tests {
 
 #[cfg(test)]
 mod form_values_tests {
-    use super::FormValues;
+    use super::{FormValues, TemplateContext};
+    use std::sync::Arc;
 
     #[test]
     fn form_values_redact_debug_and_report_replaced_keys() {
@@ -3013,5 +3031,33 @@ mod form_values_tests {
 
         assert!(values.is_empty());
         assert!(!format!("{values:?}").contains("synthetic-form-secret"));
+    }
+
+    #[test]
+    fn template_context_debug_redacts_value_bearing_fields() {
+        let mut context = TemplateContext {
+            username: "synthetic-context-username".into(),
+            hostname: "synthetic-context-hostname".into(),
+            ..TemplateContext::default()
+        };
+        Arc::make_mut(&mut context.env)
+            .insert("TOKEN".into(), "synthetic-environment-secret".into());
+        Arc::make_mut(&mut context.snippets)
+            .insert(";private".into(), Arc::from("synthetic-snippet-secret"));
+        Arc::make_mut(&mut context.fields)
+            .get_mut_or_default("field:token")
+            .push_str("synthetic-form-secret");
+
+        let debug = format!("{context:?}");
+
+        for secret in [
+            "synthetic-context-username",
+            "synthetic-context-hostname",
+            "synthetic-environment-secret",
+            "synthetic-snippet-secret",
+            "synthetic-form-secret",
+        ] {
+            assert!(!debug.contains(secret), "debug leaked {secret}");
+        }
     }
 }
