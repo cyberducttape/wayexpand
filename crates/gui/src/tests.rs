@@ -5361,11 +5361,12 @@ fn desktop_test_candidates_follow_library_changes_including_reloads() {
     let mut app = GuiApp::load(path.clone()).unwrap();
     assert_eq!(app.cached_desktop_tests(false).len(), 1);
 
-    // Saved through the GUI: the tutorial snippet is added and, on first
-    // run, offered first.
+    // Saved through the GUI: the tutorial snippet is added and is the only
+    // first-run test candidate; the existing personal snippet stays out of
+    // the test output.
     app.create_test_snippet();
     let first_run = app.cached_desktop_tests(true);
-    assert_eq!(first_run.len(), 2);
+    assert_eq!(first_run.len(), 1);
     assert_eq!(app.config.expansion[first_run[0]].trigger, ";hello");
 
     // Changed on disk and reloaded: the cache must not keep the old list.

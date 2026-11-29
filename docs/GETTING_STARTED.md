@@ -209,9 +209,10 @@ the trigger and render the replacement. It does not send input to your desktop
 or prove that an application will receive a replacement.
 
 For the desktop check, use the GUI's **Test Expansion** action. It opens a
-dedicated harmless test field when Python GTK 3 bindings are available. If
-your library has no dedicated onboarding snippet, the GUI adds one once for
-this check; it does not use arbitrary personal snippet text as test output.
+dedicated harmless test field when Python GTK 3 bindings are available. The
+guide adds a dedicated harmless example when needed, unless you previously
+removed it. If no example is available, create one from the guide; the test
+does not substitute personal snippet text as output.
 You can start the same controlled field from the CLI:
 
 ```sh

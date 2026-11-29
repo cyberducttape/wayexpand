@@ -7,24 +7,27 @@ use crate::*;
 /// trigger and replacement from the library and copies one only to start a
 /// test.
 pub(crate) fn desktop_test_indices(config: &Config, first_run: bool) -> Vec<usize> {
-    let mut indices: Vec<usize> = config
+    if first_run {
+        // First-run must not silently select a user's private or unexpectedly
+        // large replacement as test output. It uses only the dedicated
+        // harmless tutorial or the shipped starter greeting.
+        return super::first_run::onboarding_test_snippet(config)
+            .and_then(|default| {
+                config
+                    .expansion
+                    .iter()
+                    .position(|candidate| std::ptr::eq(candidate, default))
+            })
+            .into_iter()
+            .collect();
+    }
+    let indices: Vec<usize> = config
         .expansion
         .iter()
         .enumerate()
         .filter(|(_, expansion)| super::first_run::desktop_testable(expansion))
         .map(|(index, _)| index)
         .collect();
-    if first_run {
-        if let Some(default) = super::first_run::onboarding_test_snippet(config) {
-            if let Some(position) = indices
-                .iter()
-                .position(|index| std::ptr::eq(&config.expansion[*index], default))
-            {
-                let index = indices.remove(position);
-                indices.insert(0, index);
-            }
-        }
-    }
     indices
 }
 
@@ -1832,8 +1835,8 @@ impl GuiApp {
         let mut open = self.test_expansion_dialog_open;
         let mut close = false;
         let first_run_verification = self.desktop_test_dialog_required;
-        // First-run offers every testable snippet, with the tutorial snippet
-        // first when it exists; it is a default, not a requirement.
+        // First-run tests only the dedicated harmless example. Other saved
+        // snippets remain available as choices for non-first-run diagnostics.
         let desktop_tests = self.cached_desktop_tests(first_run_verification);
         let trigger_at = |index: usize| self.config.expansion[index].trigger.as_str();
         if !desktop_tests
