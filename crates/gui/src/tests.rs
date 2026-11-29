@@ -5137,6 +5137,7 @@ fn first_run_offers_turn_on_only_after_the_service_is_known_to_be_off() {
     app.ibus_active = false;
     app.language = Language::English;
     app.strings.set_language(Language::English);
+    app.ensure_onboarding_test_snippet();
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let render = |app: &mut GuiApp| {
@@ -5168,8 +5169,8 @@ fn first_run_offers_turn_on_only_after_the_service_is_known_to_be_off() {
     let checking = render(&mut app);
     assert!(checking.contains("Checking this desktop"), "{checking}");
     assert!(
-        checking.contains("Your snippet library is ready"),
-        "the library should be presented as ready while route checks run: {checking}"
+        checking.contains("Your example snippet is ready"),
+        "the example should be presented as ready while route checks run: {checking}"
     );
     assert!(!checking.contains("Turn on WayExpand"), "{checking}");
 
@@ -5182,11 +5183,11 @@ fn first_run_offers_turn_on_only_after_the_service_is_known_to_be_off() {
     app.diagnostics_checked_at = Some(std::time::Instant::now());
     let unsupported = render(&mut app);
     assert!(
-        unsupported.contains("Automatic expansion needs attention"),
+        unsupported.contains("automatic expansion needs attention"),
         "{unsupported}"
     );
     assert!(
-        unsupported.contains("No safe automatic typing route is available"),
+        unsupported.contains("No safe automatic expansion is available in this session"),
         "{unsupported}"
     );
     assert!(unsupported.contains("Check again"), "{unsupported}");
