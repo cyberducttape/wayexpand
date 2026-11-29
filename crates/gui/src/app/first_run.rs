@@ -1183,7 +1183,7 @@ impl GuiApp {
                                 Some((problem, action)) => {
                                     ui.colored_label(
                                         palette.warning,
-                                        self.strings.problem_text(problem),
+                                        self.strings.user_problem_text(problem),
                                     );
                                     let help = match problem {
                                         super::Problem::InputSourceNotSetUp => {

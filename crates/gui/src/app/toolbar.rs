@@ -695,7 +695,7 @@ impl GuiApp {
                 0,
                 format!(
                     "{} → {}",
-                    self.strings.problem_text(problem),
+                    self.strings.user_problem_text(problem),
                     self.strings.action_label(action)
                 ),
             );

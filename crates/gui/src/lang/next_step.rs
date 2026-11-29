@@ -622,6 +622,152 @@ impl Strings {
         }
     }
 
+    /// Short descriptions for the first-run guide and the main status banner.
+    /// Keep backend and protocol names in Diagnostics, where users can get
+    /// the exact repair details without making the primary screen harder to
+    /// understand.
+    pub(crate) fn user_problem_text(&self, problem: Problem) -> &'static str {
+        use Language::{English as En, German as De, Indonesian as Id};
+        match (problem, self.lang) {
+            (Problem::InputSourceNotSetUp, En) => {
+                "Add WayExpand to your desktop's typing options."
+            }
+            (Problem::InputSourceNotSetUp, De) => {
+                "Fügen Sie WayExpand zu den Eingabeoptionen Ihres Desktops hinzu."
+            }
+            (Problem::InputSourceNotSetUp, Id) => {
+                "Tambahkan WayExpand ke opsi pengetikan desktop Anda."
+            }
+            (Problem::GnomeSourceStatusUnavailable, En) => {
+                "WayExpand cannot check which typing option your desktop is using yet."
+            }
+            (Problem::GnomeSourceStatusUnavailable, De) => {
+                "WayExpand kann noch nicht prüfen, welche Eingabeoption Ihr Desktop verwendet."
+            }
+            (Problem::GnomeSourceStatusUnavailable, Id) => {
+                "WayExpand belum dapat memeriksa opsi pengetikan yang digunakan desktop Anda."
+            }
+            (Problem::IbusManifestScopeInvalid, En) => {
+                "The desktop typing component needs a protected installation before it can be used."
+            }
+            (Problem::IbusManifestScopeInvalid, De) => {
+                "Die Desktop-Texteingabe benötigt eine geschützte Installation, bevor sie verwendet werden kann."
+            }
+            (Problem::IbusManifestScopeInvalid, Id) => {
+                "Komponen pengetikan desktop perlu dipasang dengan perlindungan sebelum digunakan."
+            }
+            (Problem::IbusDesktopRouteUnavailable, En) => {
+                "This desktop is not sending keyboard input to WayExpand yet."
+            }
+            (Problem::IbusDesktopRouteUnavailable, De) => {
+                "Dieser Desktop leitet Tastatureingaben noch nicht an WayExpand weiter."
+            }
+            (Problem::IbusDesktopRouteUnavailable, Id) => {
+                "Desktop ini belum mengirim ketikan ke WayExpand."
+            }
+            (Problem::IbusDesktopRouteRecentlyCrashed, En) => {
+                "The desktop typing component stopped recently. Test it before relying on expansion."
+            }
+            (Problem::IbusDesktopRouteRecentlyCrashed, De) => {
+                "Die Desktop-Texteingabe wurde kürzlich unterbrochen. Testen Sie sie, bevor Sie sich auf Erweiterungen verlassen."
+            }
+            (Problem::IbusDesktopRouteRecentlyCrashed, Id) => {
+                "Komponen pengetikan desktop sempat berhenti. Uji lagi sebelum mengandalkan ekspansi."
+            }
+            (Problem::IbusEngineNotRegistered, En) => {
+                "Your desktop cannot find WayExpand's typing component yet."
+            }
+            (Problem::IbusEngineNotRegistered, De) => {
+                "Ihr Desktop findet WayExpands Texteingabe noch nicht."
+            }
+            (Problem::IbusEngineNotRegistered, Id) => {
+                "Desktop Anda belum menemukan komponen pengetikan WayExpand."
+            }
+            (Problem::InputSourceNotSelected, En) => {
+                "Choose WayExpand in your desktop's typing options to use automatic expansion."
+            }
+            (Problem::InputSourceNotSelected, De) => {
+                "Wählen Sie WayExpand in den Eingabeoptionen Ihres Desktops, um automatische Erweiterungen zu verwenden."
+            }
+            (Problem::InputSourceNotSelected, Id) => {
+                "Pilih WayExpand di opsi pengetikan desktop untuk menggunakan ekspansi otomatis."
+            }
+            (Problem::InputStatusPending, En) => {
+                "WayExpand is checking whether desktop typing is ready."
+            }
+            (Problem::InputStatusPending, De) => {
+                "WayExpand prüft, ob die Desktop-Texteingabe bereit ist."
+            }
+            (Problem::InputStatusPending, Id) => {
+                "WayExpand sedang memeriksa apakah pengetikan desktop siap."
+            }
+            (Problem::IbusEngineUnavailable, En) => {
+                "WayExpand's desktop typing component is not running."
+            }
+            (Problem::IbusEngineUnavailable, De) => {
+                "Die Desktop-Texteingabe von WayExpand läuft nicht."
+            }
+            (Problem::IbusEngineUnavailable, Id) => {
+                "Komponen pengetikan desktop WayExpand tidak berjalan."
+            }
+            (Problem::IbusInputNotObserved, En) => {
+                "WayExpand has not received typing from the current text field yet."
+            }
+            (Problem::IbusInputNotObserved, De) => {
+                "WayExpand hat noch keine Eingabe aus dem aktuellen Textfeld erhalten."
+            }
+            (Problem::IbusInputNotObserved, Id) => {
+                "WayExpand belum menerima ketikan dari kolom teks ini."
+            }
+            (Problem::InputStatusStale, En) => {
+                "The desktop typing check is out of date. Run it again."
+            }
+            (Problem::InputStatusStale, De) => {
+                "Die Prüfung der Desktop-Texteingabe ist veraltet. Führen Sie sie erneut aus."
+            }
+            (Problem::InputStatusStale, Id) => {
+                "Pemeriksaan pengetikan desktop sudah usang. Jalankan lagi."
+            }
+            (Problem::IbusFieldTypeUnknown, En) => {
+                "WayExpand cannot confirm this is a regular text field, so it left typing capture off."
+            }
+            (Problem::IbusFieldTypeUnknown, De) => {
+                "WayExpand kann dieses Feld nicht als normales Textfeld bestätigen und hat die Eingabeerfassung ausgeschaltet."
+            }
+            (Problem::IbusFieldTypeUnknown, Id) => {
+                "WayExpand tidak dapat memastikan kolom ini adalah kolom teks biasa, jadi penangkapan ketikan tetap mati."
+            }
+            (Problem::TerminalFocusUnknown, En) => {
+                "WayExpand cannot confirm which app is active, so automatic expansion is paused. Use Quick Picker to copy and paste."
+            }
+            (Problem::TerminalFocusUnknown, De) => {
+                "WayExpand kann die aktive App nicht bestätigen. Automatische Erweiterungen sind pausiert; verwenden Sie den Schnellwähler zum Kopieren und Einfügen."
+            }
+            (Problem::TerminalFocusUnknown, Id) => {
+                "WayExpand tidak dapat memastikan aplikasi yang aktif, jadi ekspansi otomatis dijeda. Gunakan Quick Picker untuk menyalin dan menempel."
+            }
+            (Problem::TerminalCompositorIdentity, En) => {
+                "WayExpand cannot confirm which app is active, so automatic expansion is paused in this window."
+            }
+            (Problem::TerminalCompositorIdentity, De) => {
+                "WayExpand kann die aktive App nicht bestätigen. Automatische Erweiterungen sind in diesem Fenster pausiert."
+            }
+            (Problem::TerminalCompositorIdentity, Id) => {
+                "WayExpand tidak dapat memastikan aplikasi yang aktif, jadi ekspansi otomatis dijeda di jendela ini."
+            }
+            (Problem::RouteStatusUnknown, En) => {
+                "WayExpand is running, but cannot identify the desktop typing option in use."
+            }
+            (Problem::RouteStatusUnknown, De) => {
+                "WayExpand läuft, kann aber die verwendete Desktop-Texteingabe nicht erkennen."
+            }
+            (Problem::RouteStatusUnknown, Id) => {
+                "WayExpand berjalan, tetapi tidak dapat mengenali opsi pengetikan desktop yang digunakan."
+            }
+            _ => self.problem_text(problem),
+        }
+    }
+
     /// The concrete follow-up for the one prioritized diagnosis. Keep this
     /// separate from the button label: some problems need a user action in
     /// the desktop before the button's live test can be meaningful.
@@ -1086,5 +1232,51 @@ impl Strings {
                 "Konfirmasi Anda tidak dapat disimpan, jadi hanya berlaku untuk sesi ini; WayExpand akan bertanya lagi setelah dimulai ulang."
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod user_problem_text_tests {
+    use super::{Language, Problem, Strings};
+
+    #[test]
+    fn primary_desktop_guidance_uses_capability_language() {
+        let technical_problems = [
+            Problem::InputSourceNotSetUp,
+            Problem::GnomeSourceStatusUnavailable,
+            Problem::IbusManifestScopeInvalid,
+            Problem::IbusDesktopRouteUnavailable,
+            Problem::IbusDesktopRouteRecentlyCrashed,
+            Problem::IbusEngineNotRegistered,
+            Problem::InputSourceNotSelected,
+            Problem::InputStatusPending,
+            Problem::IbusEngineUnavailable,
+            Problem::IbusInputNotObserved,
+            Problem::InputStatusStale,
+            Problem::IbusFieldTypeUnknown,
+            Problem::TerminalFocusUnknown,
+            Problem::TerminalCompositorIdentity,
+            Problem::RouteStatusUnknown,
+        ];
+        for language in [Language::English, Language::German, Language::Indonesian] {
+            let strings = Strings::new(language);
+            for problem in technical_problems {
+                let user_text = strings.user_problem_text(problem);
+                for technical_term in ["IBus", "GNOME", "KWin", "compositor"] {
+                    assert!(
+                        !user_text.contains(technical_term),
+                        "primary guidance leaked {technical_term} for {problem:?} in {language:?}: {user_text}"
+                    );
+                }
+            }
+        }
+
+        let english = Strings::new(Language::English);
+        assert!(english
+            .problem_text(Problem::IbusEngineNotRegistered)
+            .contains("IBus"));
+        assert!(!english
+            .user_problem_text(Problem::IbusEngineNotRegistered)
+            .contains("IBus"));
     }
 }

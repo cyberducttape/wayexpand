@@ -910,7 +910,7 @@ impl GuiApp {
             .show(root, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(self.strings.problem_text(problem))
+                        RichText::new(self.strings.user_problem_text(problem))
                             .color(ui.visuals().strong_text_color()),
                     );
                     ui.label(
