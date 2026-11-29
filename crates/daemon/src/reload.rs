@@ -653,7 +653,7 @@ impl ReloadableConfig {
                 // Without a worker, reloading inline is slower but correct.
                 warn!(%error, "could not start configuration reload worker; reloading inline");
                 let built = build_config(&self.path, self.fleet, &self.policy);
-                self.apply_reload(built, current);
+                self.apply_reload(built);
             }
         }
     }
@@ -694,7 +694,7 @@ impl ReloadableConfig {
                 current_fleet_signature,
                 built_snapshot,
             ) {
-                self.apply_reload(built, current);
+                self.apply_reload(built);
             } else {
                 // A validated build can still become stale before the reactor
                 // promotes it. Keep the active engine and build the current
@@ -726,7 +726,7 @@ impl ReloadableConfig {
 
     /// Swap in a built engine, carrying the live runtime state over, or
     /// keep the running configuration and report why the new one was refused.
-    fn apply_reload(&mut self, built: BuildResult, current: Option<FileStamp>) {
+    fn apply_reload(&mut self, built: BuildResult) {
         match built {
             Ok(BuiltConfig {
                 mut engine,

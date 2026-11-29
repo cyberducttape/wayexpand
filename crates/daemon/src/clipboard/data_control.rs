@@ -4,8 +4,9 @@
 //! offers only it (KWin 6), `wl-paste` falls back to mapping its own surface
 //! to obtain keyboard focus, which moves focus away from the window the
 //! expansion targets, and the output guard then refuses the expansion. Data
-//! control needs no focus. Each read opens its own short-lived connection,
-//! so nothing observes the clipboard between reads.
+//! control needs no focus. Reads use short-lived connections; temporary paste
+//! sessions keep a connection alive only while serving/restoring their
+//! selection and release superseded offers as ownership changes.
 
 use std::io::Read;
 use std::os::fd::OwnedFd;
@@ -144,6 +145,21 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
     ) {
         match event {
             ext_data_control_device_v1::Event::DataOffer { id } => {
+                if state.offers.len() >= MAX_OFFERS {
+                    // Keep the offer for the current selection. If the
+                    // compositor announces a burst before its Selection
+                    // event, evict the oldest non-current pending offer to
+                    // keep the live proxy count bounded.
+                    let selected = state.selection.as_ref().and_then(Option::as_ref);
+                    if let Some(index) = state
+                        .offers
+                        .iter()
+                        .position(|(offer, _)| Some(offer) != selected)
+                    {
+                        let (superseded, _) = state.offers.remove(index);
+                        superseded.destroy();
+                    }
+                }
                 if state.offers.len() < MAX_OFFERS {
                     state.offers.push((id, Vec::new()));
                 } else {
@@ -153,6 +169,8 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
             ext_data_control_device_v1::Event::Selection { id } => {
                 state.selection = Some(id);
                 state.selection_generation = state.selection_generation.saturating_add(1);
+                let selected = state.selection.clone().flatten();
+                prune_offers_to_selection(state, selected.as_ref());
             }
             ext_data_control_device_v1::Event::Finished => state.finished = true,
             _ => {}
@@ -162,6 +180,21 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
     event_created_child!(State, ExtDataControlDeviceV1, [
         ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
     ]);
+}
+
+/// Retain only the offer referenced by the latest clipboard selection. A
+/// long-lived restoration connection otherwise accumulates one proxy for
+/// every selection it has observed until its fixed registry cap is reached.
+fn prune_offers_to_selection(state: &mut State, selected: Option<&ExtDataControlOfferV1>) {
+    let mut retained = Vec::with_capacity(usize::from(selected.is_some()));
+    for (offer, mime_types) in state.offers.drain(..) {
+        if Some(&offer) == selected {
+            retained.push((offer, mime_types));
+        } else {
+            offer.destroy();
+        }
+    }
+    state.offers = retained;
 }
 
 impl Dispatch<ExtDataControlOfferV1, ()> for State {
