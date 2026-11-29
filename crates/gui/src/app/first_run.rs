@@ -639,7 +639,11 @@ impl GuiApp {
         let ibus_only = self.ibus_route_active() && (!daemon_running || control_only);
         let terminal_scoped_active_route =
             terminal_only_daemon && !ibus_only && !gnome_ibus && !kde_ibus;
-        let checking = self.daemon_reachable.is_none() && !ibus_only && !gnome_ibus && !kde_ibus;
+        let checking = !self.runtime_start_failed
+            && self.daemon_reachable.is_none()
+            && !ibus_only
+            && !gnome_ibus
+            && !kde_ibus;
         // A running IBus engine is only a configured GNOME route when GNOME
         // has registered and actually selected the source. A connection by
         // itself must never look like a working desktop integration.
@@ -737,14 +741,15 @@ impl GuiApp {
                     )
                 })
             });
-        let no_automatic_route = !route_ready
-            && !setup_check_pending
-            && self.diagnostics_checked_at.is_some()
-            // A timestamp only says some diagnostics finished; if the route
-            // planner did not return a plan (for example because the daemon
-            // is off), there is no evidence that setup is unavailable.
-            && self.route_plan.is_some()
-            && !route_setup_available;
+        let no_automatic_route = self.runtime_start_failed
+            || (!route_ready
+                && !setup_check_pending
+                && self.diagnostics_checked_at.is_some()
+                // A timestamp only says some diagnostics finished; if the
+                // route planner did not return a plan (for example because
+                // the daemon is off), setup is not known to be unavailable.
+                && self.route_plan.is_some()
+                && !route_setup_available);
         let quick_picker_is_primary = quick_picker_available && no_automatic_route;
         let status_value = |key: &str| {
             self.daemon_status
@@ -936,7 +941,9 @@ impl GuiApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(if setup_check_pending {
+                            RichText::new(if self.runtime_start_failed {
+                                self.strings.background_runtime_start_failed()
+                            } else if setup_check_pending {
                                 self.strings.first_run_checking()
                             } else if no_automatic_route
                                 && outcome == FirstRunOutcome::SetupIncomplete
@@ -1040,7 +1047,12 @@ impl GuiApp {
                                 problem == super::Problem::InstallationIncomplete
                             }))
                         {
-                            if no_automatic_route {
+                            if self.runtime_start_failed {
+                                ui.label(
+                                    RichText::new(self.strings.onboarding_runtime_unavailable())
+                                        .color(palette.muted),
+                                );
+                            } else if no_automatic_route {
                                 ui.label(
                                     RichText::new(
                                         self.strings.onboarding_no_automatic_route_help(),

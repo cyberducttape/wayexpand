@@ -3,6 +3,22 @@
 use super::{Language, Strings};
 
 impl Strings {
+    pub(crate) fn background_runtime_start_failed(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Desktop checks could not start. Quick Picker remains available for copy and paste; restart WayExpand to retry setup.",
+            Language::German => "Die Desktop-Prüfungen konnten nicht gestartet werden. Der Schnellwähler kann weiterhin zum Kopieren und Einfügen verwendet werden. Starten Sie WayExpand neu, um die Einrichtung erneut zu versuchen.",
+            Language::Indonesian => "Pemeriksaan desktop tidak dapat dimulai. Quick Picker tetap tersedia untuk menyalin dan menempel; mulai ulang WayExpand untuk mencoba penyiapan lagi.",
+        }
+    }
+
+    pub(crate) fn onboarding_runtime_unavailable(&self) -> &'static str {
+        match self.lang {
+            Language::English => "WayExpand could not start its background checks, so automatic typing cannot be assessed in this session. Use Quick Picker to copy and paste snippets, or restart WayExpand to retry desktop setup.",
+            Language::German => "WayExpand konnte die Hintergrundprüfungen nicht starten. Deshalb kann die automatische Eingabe in dieser Sitzung nicht beurteilt werden. Verwenden Sie den Schnellwähler zum Kopieren und Einfügen oder starten Sie WayExpand neu, um die Desktop-Einrichtung erneut zu versuchen.",
+            Language::Indonesian => "WayExpand tidak dapat memulai pemeriksaan latar belakang, sehingga pengetikan otomatis tidak dapat dinilai pada sesi ini. Gunakan Quick Picker untuk menyalin dan menempel cuplikan, atau mulai ulang WayExpand untuk mencoba penyiapan desktop lagi.",
+        }
+    }
+
     pub(crate) fn onboarding_snippet_capacity_reached(&self) -> &'static str {
         match self.lang {
             Language::English => {

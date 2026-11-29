@@ -3070,6 +3070,67 @@ fn first_run_screen_renders_and_creates_a_real_test_expansion() {
 }
 
 #[test]
+fn first_run_keeps_copy_only_option_when_background_runtime_fails() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-runtime-failure-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_visible = true;
+    // With no production runtime, the onboarding example save uses the
+    // synchronous path and remains available to the copy-only picker.
+    app.ensure_onboarding_test_snippet();
+    assert_eq!(app.config.expansion.len(), 1);
+    app.runtime_start_failed = true;
+    app.daemon_reachable = Some(false);
+    app.status = Status::error(app.strings.background_runtime_start_failed());
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let render = |app: &mut GuiApp| {
+        let mut draw = |ui: &mut egui::Ui| {
+            app.render_editor(ui, &Palette::for_pack(app.colorpack, app.dark_mode));
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        run_gui_test_frame(&ctx, input, &mut draw);
+        let output = run_gui_test_frame(&ctx, egui::RawInput::default(), &mut draw);
+        format!(
+            "{:?}",
+            output
+                .platform_output
+                .accesskit_update
+                .expect("degraded first-run guide should remain accessible")
+                .nodes
+        )
+    };
+    let semantics = render(&mut app);
+    assert!(
+        semantics.contains("Desktop checks could not start"),
+        "{semantics}"
+    );
+    assert!(
+        semantics.contains("Quick Picker remains available for copy and paste"),
+        "{semantics}"
+    );
+    assert!(
+        semantics.contains("Use Quick Picker (copy & paste)"),
+        "{semantics}"
+    );
+    assert!(
+        !semantics.contains("No safe automatic typing route is available"),
+        "runtime failure must not be presented as proof that no route exists: {semantics}"
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
 fn first_run_cannot_be_recorded_complete_without_desktop_verification() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-first-run-gate-{}.toml",

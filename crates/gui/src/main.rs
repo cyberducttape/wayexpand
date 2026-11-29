@@ -446,6 +446,7 @@ struct GuiApp {
     picker_start_receiver: Option<mpsc::Receiver<Result<(), String>>>,
     picker_start_waiting_for_save: bool,
     picker_start_finishes_onboarding: bool,
+    runtime_start_failed: bool,
     /// What first-run setup established, from `gui-setup.toml`.
     setup_record: Option<setup_record::SetupRecord>,
     /// Whether `setup_record` reached disk; a confirmation that could not
@@ -928,6 +929,7 @@ impl GuiApp {
             picker_start_receiver: None,
             picker_start_waiting_for_save: false,
             picker_start_finishes_onboarding: false,
+            runtime_start_failed: false,
             setup_record: setup_record::load(),
             setup_record_saved: true,
             ibus_instance: None,
@@ -1364,8 +1366,15 @@ fn main() -> Result<()> {
         Ok(app) => app,
         Err(error) => return run_recovery(path, error.to_string()),
     };
-    app.start_runtime()?;
+    if let Err(error) = app.start_runtime() {
+        eprintln!("WayExpand background runtime could not start: {error:#}");
+        app.runtime_start_failed = true;
+        app.daemon_reachable = Some(false);
+    }
     app.ensure_onboarding_test_snippet();
+    if app.runtime_start_failed {
+        app.status = Status::error(app.strings.background_runtime_start_failed());
+    }
     let saved_dark_mode = load_gui_prefs().dark_mode;
     let colorpack = app.colorpack;
     let icon = app_icon();
