@@ -1233,12 +1233,7 @@ fn changes_queued_behind_a_save_in_flight_are_all_kept() {
         },
     );
 
-    let result = runtime::save_config(
-        path.clone(),
-        first,
-        app.config_document.clone(),
-        app.config_revision.clone(),
-    );
+    let result = runtime::save_config(path.clone(), first, app.config_revision.clone());
     app.finish_save(9, result);
 
     let saved = Config::load(&path).unwrap();
@@ -1710,12 +1705,7 @@ fn a_save_that_finishes_after_newer_edits_still_updates_the_loaded_config() {
         "latest"
     );
     app.invalidate_preview();
-    let result = runtime::save_config(
-        path.clone(),
-        candidate,
-        app.config_document.clone(),
-        app.config_revision.clone(),
-    );
+    let result = runtime::save_config(path.clone(), candidate, app.config_revision.clone());
     app.finish_save(41, result);
 
     assert_eq!(app.config.expansion[0].replacement, "latest");
@@ -2794,12 +2784,7 @@ fn runtime_disconnect_applies_queued_save_completion_before_retaining_pending_ed
         }
     ));
     let request_id = app.pending_save.as_ref().unwrap().request_id;
-    let result = runtime::save_config(
-        path.clone(),
-        candidate,
-        app.config_document.clone(),
-        app.config_revision.clone(),
-    );
+    let result = runtime::save_config(path.clone(), candidate, app.config_revision.clone());
     completion_sender
         .send(runtime::Completion::ConfigSaved { request_id, result })
         .unwrap();

@@ -38,9 +38,8 @@ pub(crate) enum Request {
     SaveConfig {
         request_id: u64,
         path: PathBuf,
-        // Boxed: both are large and would otherwise size every request.
+        // Boxed: the candidate is large and would otherwise size every request.
         candidate: Box<Config>,
-        base_document: Box<DocumentMut>,
         expected_revision: wayexpand_core::ConfigRevision,
     },
 }
@@ -695,11 +694,10 @@ pub(crate) fn start() -> std::io::Result<(
                         request_id,
                         path,
                         candidate,
-                        base_document,
                         expected_revision,
                     } => Completion::ConfigSaved {
                         request_id,
-                        result: save_config(path, *candidate, *base_document, expected_revision),
+                        result: save_config(path, *candidate, expected_revision),
                     },
                     Request::Diagnostics { .. } | Request::SupportPreview => continue,
                 };
@@ -839,29 +837,20 @@ fn run_support_preview() -> Result<String, String> {
 pub(crate) fn save_config(
     path: PathBuf,
     candidate: Config,
-    base_document: DocumentMut,
     expected_revision: wayexpand_core::ConfigRevision,
 ) -> Result<(wayexpand_core::ConfigRevision, DocumentMut), SaveFailure> {
     // This is the final whole-library gate, intentionally on the save worker
     // rather than the UI thread. Nothing is serialized or committed unless
     // this complete validation succeeds.
-    candidate
-        .validate()
-        .map_err(|error| SaveFailure::Failed(error.safe_summary()))?;
-    let replacement = toml_edit::ser::to_document(&candidate).map_err(|error| {
-        SaveFailure::Failed(format!("could not serialize configuration: {error}"))
-    })?;
-    let document = crate::persistence::merge_config_document(base_document, replacement);
-    let revision = Config::save_atomic_text_if_revision_matches(
-        path,
-        &document.to_string(),
-        &expected_revision,
-    )
-    .map_err(|error| match error {
-        wayexpand_core::ConfigError::RevisionConflict => SaveFailure::Conflict,
-        wayexpand_core::ConfigError::Busy { .. } => SaveFailure::Busy,
-        error => SaveFailure::Failed(error.safe_summary()),
-    })?;
+    let (revision, source) = candidate
+        .save_preserving_source_and_text_if_revision_matches(&path, &expected_revision)
+        .map_err(|error| match error {
+            wayexpand_core::ConfigError::RevisionConflict => SaveFailure::Conflict,
+            wayexpand_core::ConfigError::Busy { .. } => SaveFailure::Busy,
+            error => SaveFailure::Failed(error.safe_summary()),
+        })?;
+    let document = crate::persistence::read_config_document(&source)
+        .map_err(|error| SaveFailure::Failed(error.to_string()))?;
     Ok((revision, document))
 }
 

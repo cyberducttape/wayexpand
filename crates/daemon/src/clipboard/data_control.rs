@@ -440,6 +440,20 @@ impl PasteDeliveryState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteTermination {
+    InternalAbort,
+    ExternalOwnershipChange,
+    TransferFailure,
+    DeadlineExpired,
+    Completed,
+    ConnectionFailure,
+}
+
+fn bypass_restore_for_termination(termination: PasteTermination) -> bool {
+    termination == PasteTermination::ExternalOwnershipChange
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardSelectionState {
     Unchanged,
@@ -792,21 +806,22 @@ pub(super) fn paste_session(
     // Serve the paste until the worker gives up, another client takes the
     // clipboard, or the grace period after the first request ends.
     let mut delivery = PasteDeliveryState::default();
-    loop {
-        if !drain_paste_commands(&commands, &mut delivery) || Instant::now() >= transaction_deadline
-        {
-            break;
+    let termination = loop {
+        if let Err(termination) = drain_paste_commands(&commands, &mut delivery) {
+            break termination;
         }
-        if delivery.grace_elapsed(Instant::now()) || Instant::now() >= transaction_deadline {
-            break;
+        if Instant::now() >= transaction_deadline {
+            break PasteTermination::DeadlineExpired;
+        }
+        if delivery.grace_elapsed(Instant::now()) {
+            break PasteTermination::Completed;
         }
         let tick =
             (Instant::now() + std::time::Duration::from_millis(20)).min(transaction_deadline);
         let alive = dispatch_until(&connection, &mut queue, &mut state, tick, |state| {
             !state.source_events.is_empty()
         });
-        let mut cancelled = false;
-        let mut transfer_failed = false;
+        let mut batch_termination = None;
         for (tag, event) in std::mem::take(&mut state.source_events) {
             match (tag, event) {
                 (
@@ -817,15 +832,15 @@ pub(super) fn paste_session(
                         after_paste_dispatch,
                     },
                 ) => {
-                    if !drain_paste_commands(&commands, &mut delivery) {
-                        cancelled = true;
+                    if let Err(termination) = drain_paste_commands(&commands, &mut delivery) {
+                        batch_termination = Some(termination);
                         break;
                     }
                     if Instant::now() >= transaction_deadline {
                         if delivery.should_report_transfer_failure(after_paste_dispatch) {
                             let _ = events
                                 .send(PasteEvent::TransferFailed(ClipboardTransfer::TimedOut));
-                            transfer_failed = true;
+                            batch_termination = Some(PasteTermination::TransferFailure);
                         }
                         break;
                     }
@@ -854,32 +869,35 @@ pub(super) fn paste_session(
                                     // The caller cannot safely replay after the
                                     // trigger may have been erased. Restore the
                                     // prior selection and finish this session.
-                                    transfer_failed = true;
+                                    batch_termination = Some(PasteTermination::TransferFailure);
                                     break;
                                 }
                             }
                         }
                     }
                 }
-                (SourceTag::Paste, SourceEvent::Cancelled) => cancelled = true,
+                (SourceTag::Paste, SourceEvent::Cancelled) => {
+                    batch_termination = Some(PasteTermination::ExternalOwnershipChange);
+                    break;
+                }
                 _ => {}
             }
         }
-        if cancelled {
-            // Another client owns the clipboard now; leave it alone.
-            paste_source.destroy();
-            device.destroy();
-            manager.destroy();
-            let _ = connection.flush();
-            let _ = events.send(PasteEvent::OwnershipChanged);
-            return;
-        }
-        if transfer_failed {
-            break;
+        if let Some(termination) = batch_termination {
+            break termination;
         }
         if !alive && connection.flush().is_err() {
-            break;
+            break PasteTermination::ConnectionFailure;
         }
+    };
+    if bypass_restore_for_termination(termination) {
+        // Another client owns the clipboard now; leave it alone.
+        paste_source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        let _ = events.send(PasteEvent::OwnershipChanged);
+        return;
     }
     match confirm_paste_ownership(
         &connection,
@@ -920,16 +938,16 @@ pub(super) fn paste_session(
 fn drain_paste_commands(
     commands: &std::sync::mpsc::Receiver<PasteCommand>,
     delivery: &mut PasteDeliveryState,
-) -> bool {
+) -> Result<(), PasteTermination> {
     loop {
         match commands.try_recv() {
             Ok(PasteCommand::PasteDispatched) => delivery.note_dispatch(),
-            Ok(PasteCommand::Abort) => return false,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Ok(PasteCommand::Abort) => return Err(PasteTermination::InternalAbort),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
             // A successful caller drops its sender after `paste_text`
             // returns. Lack of further commands must not cancel the
             // post-dispatch grace period.
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
         }
     }
 }

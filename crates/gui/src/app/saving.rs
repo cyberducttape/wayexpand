@@ -102,7 +102,6 @@ impl GuiApp {
             let result = runtime::save_config(
                 self.path.clone(),
                 pending.candidate.clone(),
-                self.config_document.clone(),
                 self.config_revision.clone(),
             );
             self.pending_save = Some(pending);
@@ -113,7 +112,6 @@ impl GuiApp {
             request_id,
             path: self.path.clone(),
             candidate: Box::new(pending.candidate.clone()),
-            base_document: Box::new(self.config_document.clone()),
             expected_revision: self.config_revision.clone(),
         };
         match sender.try_send(request) {

@@ -9,7 +9,7 @@ pub(super) fn save_preserving_source(
     updated: &Config,
     path: impl AsRef<Path>,
     expected: &ConfigRevision,
-) -> Result<ConfigRevision, ConfigError> {
+) -> Result<(ConfigRevision, String), ConfigError> {
     let original = Config::parse(&expected.0)?;
     let mut document = expected
         .0
@@ -69,7 +69,8 @@ pub(super) fn save_preserving_source(
 
     let rendered = document.to_string();
     ensure_semantic_round_trip(&rendered, updated)?;
-    Config::save_text_if_revision_matches(path, &rendered, expected)
+    let revision = Config::save_text_if_revision_matches(path, &rendered, expected)?;
+    Ok((revision, rendered))
 }
 
 fn ensure_semantic_round_trip(rendered: &str, updated: &Config) -> Result<(), ConfigError> {

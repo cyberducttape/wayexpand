@@ -8,8 +8,9 @@ pub(crate) fn read_config_document(text: &str) -> Result<toml_edit::DocumentMut>
         .map_err(|error| anyhow::anyhow!("could not parse configuration document: {error}"))
 }
 
-/// Merge a canonical configuration into the loaded document while preserving
-/// comments, whitespace, and quoting on values that remain present.
+/// Historical merge helper retained for isolated format-preservation tests.
+/// The GUI save path uses the shared core source mutation contract.
+#[cfg(test)]
 pub(crate) fn merge_config_document(
     mut original: toml_edit::DocumentMut,
     replacement: toml_edit::DocumentMut,
@@ -18,6 +19,7 @@ pub(crate) fn merge_config_document(
     original
 }
 
+#[cfg(test)]
 fn merge_toml_item(old: &mut toml_edit::Item, replacement: toml_edit::Item) {
     match replacement {
         toml_edit::Item::Table(new_table) => {
@@ -118,6 +120,7 @@ fn merge_toml_item(old: &mut toml_edit::Item, replacement: toml_edit::Item) {
     }
 }
 
+#[cfg(test)]
 fn take_unused(candidates: &mut std::collections::VecDeque<usize>, used: &[bool]) -> Option<usize> {
     while let Some(candidate) = candidates.pop_front() {
         if !used[candidate] {
@@ -127,6 +130,7 @@ fn take_unused(candidates: &mut std::collections::VecDeque<usize>, used: &[bool]
     None
 }
 
+#[cfg(test)]
 fn merge_toml_table(old: &mut toml_edit::Table, replacement: toml_edit::Table) {
     let replacement_keys: Vec<String> = replacement.iter().map(|(key, _)| key.to_owned()).collect();
     let replacement_key_set: std::collections::HashSet<&str> =

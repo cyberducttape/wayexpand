@@ -1317,6 +1317,17 @@ impl Config {
         path: impl AsRef<Path>,
         expected: &ConfigRevision,
     ) -> Result<ConfigRevision, ConfigError> {
+        self.save_preserving_source_and_text_if_revision_matches(path, expected)
+            .map(|(revision, _)| revision)
+    }
+
+    /// Save a mutation through the format-preserving editor and return the
+    /// exact source text that was committed alongside its revision.
+    pub fn save_preserving_source_and_text_if_revision_matches(
+        &self,
+        path: impl AsRef<Path>,
+        expected: &ConfigRevision,
+    ) -> Result<(ConfigRevision, String), ConfigError> {
         self.validate()?;
         edit::save_preserving_source(self, path, expected)
     }
