@@ -335,9 +335,9 @@ impl ExpansionEngine {
             validated.effective_triggers.iter().partition(|(index, _)| {
                 let expansion = &config.expansion[*index];
                 expansion.command.is_none()
-                    && validated.template_variables[*index]
-                        .iter()
-                        .any(|name| name == "clipboard")
+                    && validated
+                        .clipboard_content_class(*index)
+                        .is_some_and(crate::ClipboardContentClass::uses_clipboard)
             });
         let clipboard_triggers = ClipboardTriggers::new(
             clipboard

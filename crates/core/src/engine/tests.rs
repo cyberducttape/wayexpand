@@ -7277,6 +7277,28 @@ fn clipboard_prefetch_fires_once_when_only_a_clipboard_trigger_can_follow() {
 }
 
 #[test]
+fn clipboard_prefetch_includes_transitive_snippet_dependencies() {
+    let (mut engine, calls) = prefetch_engine(
+        r#"
+        [settings]
+        allow_clipboard = true
+        [[expansion]]
+        trigger = ";clip"
+        replacement = "{{clipboard}}"
+        [[expansion]]
+        trigger = ";quoted"
+        replacement = "\"{{snippet:;clip}}\""
+        "#,
+    );
+    type_text(&mut engine, ";qu");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a trigger whose included snippet reads the clipboard should prefetch"
+    );
+}
+
+#[test]
 fn clipboard_prefetch_needs_a_reader_and_policy_permission() {
     let enabled = "[settings]\nallow_clipboard = true\n\
                    [[expansion]]\ntrigger = \":clip\"\nreplacement = \"{{clipboard}}\"\n";
