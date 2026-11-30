@@ -12,6 +12,27 @@ impl GuiApp {
         let Some(entry) = UndoEntry::between(&previous, &self.config) else {
             return;
         };
+        self.push_undo_entry(entry);
+    }
+
+    fn remember_undo_with_setting_mutation(
+        &mut self,
+        previous: Config,
+        source_before: &toml_edit::DocumentMut,
+        mutation: Option<&wayexpand_core::ConfigMutation>,
+    ) {
+        let Some(entry) = UndoEntry::between_with_setting_mutation(
+            &previous,
+            &self.config,
+            source_before,
+            mutation,
+        ) else {
+            return;
+        };
+        self.push_undo_entry(entry);
+    }
+
+    fn push_undo_entry(&mut self, entry: UndoEntry) {
         if entry.estimated_bytes > MAX_UNDO_BYTES {
             self.undo.clear();
             self.undo_bytes = 0;
@@ -376,7 +397,11 @@ impl GuiApp {
         match pending.intent {
             SaveIntent::Settings => {
                 let previous = std::mem::replace(&mut self.config, candidate);
-                self.remember_undo(previous);
+                self.remember_undo_with_setting_mutation(
+                    previous,
+                    &pending.base_document,
+                    pending.setting_mutation.as_ref(),
+                );
                 self.settings_buffer = self.config.settings.max_buffer_chars.to_string();
                 self.settings_keystroke_limit =
                     self.config.settings.keystroke_max_chars.to_string();
@@ -708,7 +733,8 @@ impl GuiApp {
                 return;
             }
         };
-        self.queue_save_config(restored, SaveIntent::Undo);
+        let inverse_setting_mutation = entry.inverse_setting_mutation();
+        self.queue_save_config_with_mutation(restored, SaveIntent::Undo, inverse_setting_mutation);
     }
 }
 
@@ -819,6 +845,50 @@ fn source_setting_value(
     let wrapped = format!("value = {item}");
     let parsed = toml::from_str::<toml::Value>(&wrapped).map_err(|_| ())?;
     parsed.get("value").cloned().map(Some).ok_or(())
+}
+
+fn inverse_setting_mutations(
+    source_before: &toml_edit::DocumentMut,
+    mutation: Option<&wayexpand_core::ConfigMutation>,
+) -> Vec<wayexpand_core::ConfigMutation> {
+    fn visit(
+        source_before: &toml_edit::DocumentMut,
+        mutation: &wayexpand_core::ConfigMutation,
+        inverse: &mut Vec<wayexpand_core::ConfigMutation>,
+    ) {
+        use wayexpand_core::ConfigMutation;
+        match mutation {
+            ConfigMutation::Batch(mutations) => {
+                for mutation in mutations {
+                    visit(source_before, mutation, inverse);
+                }
+            }
+            ConfigMutation::SetSetting { key, .. } | ConfigMutation::InheritSetting { key } => {
+                let restored = match source_setting_value(source_before, *key) {
+                    Ok(Some(value)) => ConfigMutation::SetSetting { key: *key, value },
+                    Ok(None) | Err(()) => ConfigMutation::InheritSetting { key: *key },
+                };
+                // A setting can occur more than once in a batch. Keep only
+                // the original source state and emit one inverse operation.
+                if let Some(existing) = inverse.iter_mut().find(|existing| match existing {
+                    ConfigMutation::SetSetting { key: existing, .. }
+                    | ConfigMutation::InheritSetting { key: existing } => existing == key,
+                    _ => false,
+                }) {
+                    *existing = restored;
+                } else {
+                    inverse.push(restored);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut inverse = Vec::new();
+    if let Some(mutation) = mutation {
+        visit(source_before, mutation, &mut inverse);
+    }
+    inverse
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1021,11 +1091,21 @@ pub(crate) struct UndoEntry {
     prior_hotkeys: Option<Vec<wayexpand_core::HotkeyConfig>>,
     prior_settings: Option<Settings>,
     prior_organization: Option<OrganizationPolicy>,
+    inverse_setting_mutations: Vec<wayexpand_core::ConfigMutation>,
     estimated_bytes: usize,
 }
 
 impl UndoEntry {
     pub(crate) fn between(previous: &Config, current: &Config) -> Option<Self> {
+        Self::between_with_setting_mutation(previous, current, &toml_edit::DocumentMut::new(), None)
+    }
+
+    fn between_with_setting_mutation(
+        previous: &Config,
+        current: &Config,
+        source_before: &toml_edit::DocumentMut,
+        mutation: Option<&wayexpand_core::ConfigMutation>,
+    ) -> Option<Self> {
         let current_by_id: std::collections::HashMap<_, _> = current
             .expansion
             .iter()
@@ -1057,12 +1137,14 @@ impl UndoEntry {
             (previous.settings != current.settings).then(|| previous.settings.clone());
         let prior_organization =
             (previous.organization != current.organization).then(|| previous.organization.clone());
+        let inverse_setting_mutations = inverse_setting_mutations(source_before, mutation);
 
         if prior_expansions.is_empty()
             && prior_order.is_none()
             && prior_hotkeys.is_none()
             && prior_settings.is_none()
             && prior_organization.is_none()
+            && inverse_setting_mutations.is_empty()
         {
             return None;
         }
@@ -1073,10 +1155,19 @@ impl UndoEntry {
             prior_hotkeys,
             prior_settings,
             prior_organization,
+            inverse_setting_mutations,
             estimated_bytes: 0,
         };
         entry.estimated_bytes = entry.estimate_retained_bytes();
         Some(entry)
+    }
+
+    fn inverse_setting_mutation(&self) -> Option<wayexpand_core::ConfigMutation> {
+        match self.inverse_setting_mutations.as_slice() {
+            [] => None,
+            [mutation] => Some(mutation.clone()),
+            mutations => Some(wayexpand_core::ConfigMutation::Batch(mutations.to_vec())),
+        }
     }
 
     pub(crate) fn restore(&self, current: &Config) -> Result<Config, String> {
@@ -1200,6 +1291,19 @@ impl UndoEntry {
                     .as_ref()
                     .map_or(0, serialized_estimate),
             );
+        let inverse_bytes = self
+            .inverse_setting_mutations
+            .iter()
+            .map(|mutation| match mutation {
+                wayexpand_core::ConfigMutation::SetSetting { key, value } => key
+                    .as_toml_key()
+                    .len()
+                    .saturating_add(serialized_estimate(value)),
+                wayexpand_core::ConfigMutation::InheritSetting { key } => key.as_toml_key().len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        let payload = payload.saturating_add(inverse_bytes);
         structural.saturating_add(payload)
     }
 }
