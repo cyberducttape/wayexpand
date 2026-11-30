@@ -136,6 +136,7 @@ struct DependencyAnalysis {
     required_capabilities: u8,
     maximum_include_depth: usize,
     complete: bool,
+    depth_exceeded: bool,
 }
 
 impl DependencyAnalysis {
@@ -145,6 +146,7 @@ impl DependencyAnalysis {
             required_capabilities: 0,
             maximum_include_depth: 0,
             complete: true,
+            depth_exceeded: false,
         }
     }
 
@@ -153,6 +155,7 @@ impl DependencyAnalysis {
         self.required_capabilities |= other.required_capabilities;
         self.maximum_include_depth = self.maximum_include_depth.max(other.maximum_include_depth);
         self.complete &= other.complete;
+        self.depth_exceeded |= other.depth_exceeded;
     }
 
     fn into_metadata(self, command_backed: bool) -> TemplateDependencyMetadata {
@@ -200,13 +203,26 @@ impl<'a> TemplateDependencyIndex<'a> {
         template: &str,
         command_backed: bool,
     ) -> TemplateDependencyMetadata {
-        let analysis = self.analyze_template(template);
+        let analysis = self.analyze_template(template, crate::template::MAX_INCLUDE_DEPTH);
         analysis.into_metadata(command_backed)
     }
 
-    fn analyze_snippet(&mut self, trigger: &str) -> DependencyAnalysis {
+    fn analyze_snippet(&mut self, trigger: &str, remaining_depth: usize) -> DependencyAnalysis {
+        if remaining_depth == 0 {
+            let mut analysis = DependencyAnalysis::public_text();
+            analysis.complete = false;
+            analysis.depth_exceeded = true;
+            analysis.clipboard_class.mark_unclassified();
+            return analysis;
+        }
         if let Some(analysis) = self.memo.get(trigger) {
-            return analysis.clone();
+            let mut analysis = analysis.clone();
+            if analysis.maximum_include_depth > remaining_depth {
+                analysis.complete = false;
+                analysis.depth_exceeded = true;
+                analysis.clipboard_class.mark_unclassified();
+            }
+            return analysis;
         }
         if !self.visiting.insert(trigger.to_owned()) {
             let mut analysis = DependencyAnalysis::public_text();
@@ -215,7 +231,7 @@ impl<'a> TemplateDependencyIndex<'a> {
             return analysis;
         }
         let mut analysis = match self.snippets.get(trigger) {
-            Some(included) => self.analyze_template(included),
+            Some(included) => self.analyze_template(included, remaining_depth - 1),
             None => {
                 let mut unresolved = DependencyAnalysis::public_text();
                 unresolved.complete = false;
@@ -225,15 +241,20 @@ impl<'a> TemplateDependencyIndex<'a> {
         };
         self.visiting.remove(trigger);
         analysis.maximum_include_depth = analysis.maximum_include_depth.saturating_add(1);
-        if analysis.maximum_include_depth > crate::template::MAX_INCLUDE_DEPTH {
+        if analysis.maximum_include_depth > remaining_depth {
             analysis.complete = false;
+            analysis.depth_exceeded = true;
             analysis.clipboard_class.mark_unclassified();
         }
-        self.memo.insert(trigger.to_owned(), analysis.clone());
+        // A depth-truncated result depends on the caller's remaining depth;
+        // never memoize it as if it described the complete dependency graph.
+        if !analysis.depth_exceeded {
+            self.memo.insert(trigger.to_owned(), analysis.clone());
+        }
         analysis
     }
 
-    fn analyze_template(&mut self, template: &str) -> DependencyAnalysis {
+    fn analyze_template(&mut self, template: &str, remaining_depth: usize) -> DependencyAnalysis {
         let mut analysis = DependencyAnalysis::public_text();
         let mut completed = true;
         crate::template::visit_parsed_template_variables(template, |variable| {
@@ -260,7 +281,13 @@ impl<'a> TemplateDependencyIndex<'a> {
                     analysis.required_capabilities |= TemplateCapability::SessionContext.bit();
                 }
                 crate::template::ParsedTemplateVariable::Snippet(trigger) => {
-                    let nested = self.analyze_snippet(&trigger);
+                    if remaining_depth == 0 {
+                        analysis.complete = false;
+                        analysis.depth_exceeded = true;
+                        analysis.clipboard_class.mark_unclassified();
+                        return true;
+                    }
+                    let nested = self.analyze_snippet(&trigger, remaining_depth);
                     analysis.merge(nested);
                 }
                 crate::template::ParsedTemplateVariable::FormField => {
@@ -371,6 +398,51 @@ mod tests {
         let class = classify_clipboard_content("{{snippet:t0}}", &snippets, false);
         assert!(class.uses_secret());
         assert!(!class.is_safe_for_manual_export());
+    }
+
+    #[test]
+    fn analyzer_stops_deep_acyclic_inputs_before_unbounded_recursion() {
+        let mut snippets = SnippetLibrary::new();
+        for index in 0..10_000 {
+            snippets.insert(
+                format!("node{index}"),
+                format!("{{{{snippet:node{}}}}}", index + 1).into(),
+            );
+        }
+        snippets.insert("node10000".into(), "ordinary text".into());
+
+        let class = classify_clipboard_content("{{snippet:node0}}", &snippets, false);
+        assert!(!class.is_safe_for_manual_export());
+        assert!(!class.is_classified());
+    }
+
+    #[test]
+    fn memoized_analysis_respects_each_callers_remaining_depth() {
+        let mut snippets = SnippetLibrary::new();
+        snippets.insert("shared".into(), "{{snippet:a}}".into());
+        snippets.insert("a".into(), "{{snippet:b}}".into());
+        snippets.insert("b".into(), "ordinary text".into());
+        for index in 0..6 {
+            snippets.insert(
+                format!("deep{index}"),
+                format!("{{{{snippet:deep{}}}}}", index + 1).into(),
+            );
+        }
+        snippets.insert("deep6".into(), "{{snippet:shared}}".into());
+
+        let mut index = TemplateDependencyIndex::new(&snippets);
+        assert!(index
+            .analyze("{{snippet:shared}}", false)
+            .clipboard_class
+            .is_safe_for_manual_export());
+        assert!(!index
+            .analyze("{{snippet:deep0}}", false)
+            .clipboard_class
+            .is_safe_for_manual_export());
+        assert!(index
+            .analyze("{{snippet:shared}}", false)
+            .clipboard_class
+            .is_safe_for_manual_export());
     }
 
     #[test]
