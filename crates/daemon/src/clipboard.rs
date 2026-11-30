@@ -248,19 +248,45 @@ fn preparation_timeout_outcome(mutation_started: bool) -> PasteOutcome {
 /// Put `text` on the clipboard because the user asked to copy it, and keep
 /// offering it on a background thread until another client takes the
 /// clipboard. Never logs the text.
-pub(crate) fn copy_text(text: zeroize::Zeroizing<String>) {
+pub(crate) fn copy_text(text: zeroize::Zeroizing<String>) -> CopyResultReceiver {
+    let (result, receiver) = mpsc::sync_channel(1);
+    let request = CopyRequest { text, result };
     let mut service = COPY_SERVICE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Err((request, reason)) =
-        enqueue_copy_at(&mut service, text, Instant::now(), spawn_copy_supervisor)
+        enqueue_copy_at(&mut service, request, Instant::now(), spawn_copy_supervisor)
     {
-        drop(request);
+        request.report(if reason == "clipboard copy service is busy" {
+            CopyResult::Rejected(reason)
+        } else {
+            CopyResult::Failed(reason)
+        });
         tracing::warn!(reason, "clipboard copy request was dropped");
     }
+    receiver
 }
 
-type CopyRequest = zeroize::Zeroizing<String>;
+pub(crate) type CopyResultReceiver = mpsc::Receiver<CopyResult>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyResult {
+    Copied,
+    Superseded,
+    Rejected(&'static str),
+    Failed(&'static str),
+}
+
+struct CopyRequest {
+    text: zeroize::Zeroizing<String>,
+    result: SyncSender<CopyResult>,
+}
+
+impl CopyRequest {
+    fn report(&self, result: CopyResult) {
+        let _ = self.result.try_send(result);
+    }
+}
 #[derive(Clone)]
 pub(super) struct CopyCancellation {
     cancelled: Arc<AtomicBool>,
@@ -456,31 +482,53 @@ fn copy_supervisor(
 }
 
 fn retain_latest_copy_request(pending: &mut Option<CopyRequest>, request: CopyRequest) {
-    *pending = Some(request);
+    if let Some(previous) = pending.replace(request) {
+        previous.report(CopyResult::Superseded);
+    }
 }
 
 fn spawn_copy_session(
-    text: CopyRequest,
+    request: CopyRequest,
     id: u64,
     events: SyncSender<SupervisorMessage>,
 ) -> Option<(u64, CopyCancellation, std::thread::JoinHandle<()>)> {
-    let cancellation = CopyCancellation::new().ok()?;
+    let cancellation = match CopyCancellation::new() {
+        Ok(cancellation) => cancellation,
+        Err(_) => {
+            request.report(CopyResult::Failed(
+                "could not initialize clipboard cancellation",
+            ));
+            return None;
+        }
+    };
     let worker_cancellation = cancellation.clone();
+    let result = request.result.clone();
     match std::thread::Builder::new()
         .name("wayexpand-copy-session".into())
         .spawn(move || {
             let _completion = CopyWorkerCompletion { id, events };
             COPY_SESSION_ACTIVE.store(1, Ordering::Relaxed);
             let _health = CopySessionHealth;
-            if let Err(reason) = data_control::copy_session(text, worker_cancellation) {
+            if let Err(reason) = data_control::copy_session(
+                request.text,
+                worker_cancellation,
+                request.result.clone(),
+            ) {
+                let _ = request.result.try_send(CopyResult::Failed(reason));
                 tracing::warn!(
                     reason,
                     "could not copy the refused snippet to the clipboard"
                 );
+            } else {
+                // copy_session reports Copied immediately after compositor
+                // ownership is confirmed. An early clean exit means that a
+                // newer request cancelled it before it took effect.
+                let _ = request.result.try_send(CopyResult::Superseded);
             }
         }) {
         Ok(worker) => Some((id, cancellation, worker)),
         Err(error) => {
+            let _ = result.try_send(CopyResult::Failed("could not start clipboard worker"));
             tracing::warn!(%error, "could not start the clipboard copy session");
             None
         }
@@ -959,6 +1007,14 @@ fn clipboard_worker(
 mod tests {
     use super::*;
 
+    fn copy_request(text: &str) -> CopyRequest {
+        let (result, _receiver) = mpsc::sync_channel(1);
+        CopyRequest {
+            text: zeroize::Zeroizing::new(text.to_owned()),
+            result,
+        }
+    }
+
     #[test]
     fn disconnected_paste_session_is_retired_instead_of_poisoning_future_pastes() {
         let (sender, receiver) = mpsc::channel();
@@ -989,13 +1045,11 @@ mod tests {
     fn copy_supervisor_retries_only_on_a_fresh_action_and_uses_that_request() {
         let now = Instant::now();
         let mut state = SupervisorState::NotStarted;
-        let (request, reason) = enqueue_copy_at(
-            &mut state,
-            CopyRequest::new("first request".to_owned()),
-            now,
-            |_, _| Err(std::io::Error::other("simulated thread limit")),
-        )
-        .unwrap_err();
+        let (request, reason) =
+            enqueue_copy_at(&mut state, copy_request("first request"), now, |_, _| {
+                Err(std::io::Error::other("simulated thread limit"))
+            })
+            .unwrap_err();
         drop(request);
         assert!(reason.contains("select Copy again"));
         assert!(matches!(
@@ -1005,35 +1059,35 @@ mod tests {
 
         let receiver = Arc::new(Mutex::new(None));
         let receiver_slot = Arc::clone(&receiver);
-        enqueue_copy_at(
+        assert!(enqueue_copy_at(
             &mut state,
-            CopyRequest::new("second deliberate request".to_owned()),
+            copy_request("second deliberate request"),
             now,
             move |new_receiver, _| {
                 *receiver_slot.lock().unwrap() = Some(new_receiver);
                 Ok(())
             },
         )
-        .unwrap();
+        .is_ok());
         let first_retry_receiver = receiver.lock().unwrap().take().unwrap();
         assert!(matches!(
             first_retry_receiver.try_recv().unwrap(),
-            SupervisorMessage::Copy(value) if value.as_str() == "second deliberate request"
+            SupervisorMessage::Copy(value) if value.text.as_str() == "second deliberate request"
         ));
 
         drop(first_retry_receiver);
         let replacement_receiver = Arc::new(Mutex::new(None));
         let replacement_slot = Arc::clone(&replacement_receiver);
-        enqueue_copy_at(
+        assert!(enqueue_copy_at(
             &mut state,
-            CopyRequest::new("after supervisor exit".to_owned()),
+            copy_request("after supervisor exit"),
             now,
             move |new_receiver, _| {
                 *replacement_slot.lock().unwrap() = Some(new_receiver);
                 Ok(())
             },
         )
-        .unwrap();
+        .is_ok());
         assert!(matches!(state, SupervisorState::Running(_)));
         let replacement_request = replacement_receiver
             .lock()
@@ -1044,16 +1098,19 @@ mod tests {
             .unwrap();
         assert!(matches!(
             replacement_request,
-            SupervisorMessage::Copy(value) if value.as_str() == "after supervisor exit"
+            SupervisorMessage::Copy(value) if value.text.as_str() == "after supervisor exit"
         ));
     }
 
     #[test]
     fn copy_supervisor_coalesces_queued_requests_to_the_latest_value() {
         let mut pending = None;
-        retain_latest_copy_request(&mut pending, CopyRequest::new("first".to_owned()));
-        retain_latest_copy_request(&mut pending, CopyRequest::new("latest".to_owned()));
-        assert_eq!(pending.as_deref().map(String::as_str), Some("latest"));
+        retain_latest_copy_request(&mut pending, copy_request("first"));
+        retain_latest_copy_request(&mut pending, copy_request("latest"));
+        assert_eq!(
+            pending.as_ref().map(|request| request.text.as_str()),
+            Some("latest")
+        );
     }
 
     #[test]

@@ -68,17 +68,18 @@ fn new_expansion_id() -> String {
 /// the trigger is the stable per-entry key available before migration.
 /// Writable adoption still replaces these compatibility IDs with persisted
 /// random UUIDs through the normal migration path.
-fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
+fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) -> bool {
     use sha2::{Digest, Sha256};
     use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
 
     let Ok(document) = toml::from_str::<toml::Value>(source) else {
-        return;
+        return false;
     };
     let Some(entries) = document.get("expansion").and_then(toml::Value::as_array) else {
-        return;
+        return false;
     };
+    let mut modified = false;
     let mut trigger_counts = HashMap::<String, usize>::new();
     for expansion in &config.expansion {
         *trigger_counts.entry(expansion.trigger.clone()).or_default() += 1;
@@ -97,6 +98,7 @@ fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
         if has_id {
             continue;
         }
+        modified = true;
         let mut digest = Sha256::new();
         digest.update(b"WayExpand read-only legacy expansion ID v1\0");
         digest.update(path.as_os_str().as_bytes());
@@ -128,6 +130,7 @@ fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
         }
         expansion.id = id;
     }
+    modified
 }
 
 fn source_has_legacy_expansion_ids(source: &str) -> bool {
@@ -1321,8 +1324,9 @@ impl Config {
             source,
         })?;
         let mut loaded = Self::load_versioned_once(&canonical_path)?;
-        assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path);
-        loaded.config.validate()?;
+        if assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path) {
+            loaded.config.validate()?;
+        }
         Ok(loaded)
     }
 
@@ -1351,8 +1355,10 @@ impl Config {
                         source,
                     })?;
                 let mut loaded = loaded;
-                assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path);
-                loaded.config.validate()?;
+                if assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path)
+                {
+                    loaded.config.validate()?;
+                }
                 Ok(loaded)
             }
             result => result,

@@ -2473,7 +2473,12 @@ mod tests {
             .0;
             assert_eq!(
                 compiled
-                    .render(&context, false, MAX_RENDERED_BYTES)
+                    .render_with_budget(
+                        &context,
+                        false,
+                        MAX_RENDERED_BYTES,
+                        &mut RenderBudget::new(),
+                    )
                     .unwrap()
                     .0,
                 streamed,
