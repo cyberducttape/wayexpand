@@ -499,7 +499,7 @@ impl GuiApp {
                 self.rebuild_search_index();
                 self.remember_undo(previous);
                 let next_selection = (!self.config.expansion.is_empty())
-                    .then_some(index.min(self.config.expansion.len() - 1));
+                    .then(|| index.min(self.config.expansion.len() - 1));
                 self.set_selected_index(next_selection);
                 self.draft = self
                     .selected

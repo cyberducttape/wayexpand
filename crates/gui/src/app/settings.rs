@@ -201,12 +201,6 @@ impl GuiApp {
         candidate.settings.compatibility_mode = self.settings_compatibility_mode;
         candidate.settings.terminal_paste = self.settings_terminal_paste;
         candidate.settings.refusal_notifications = self.settings_refusal_notifications;
-        if let Err(error) = candidate.validate() {
-            let detail = error.safe_summary();
-            self.status = Status::error(self.strings.status_settings_rejected(&detail));
-            self.settings_error = Some(detail);
-            return;
-        }
         let setting_mutation = if self.settings_compatibility_inherit {
             wayexpand_core::ConfigMutation::InheritSetting {
                 key: wayexpand_core::SettingKey::CompatibilityMode,
