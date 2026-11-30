@@ -322,6 +322,68 @@ fn dispatch_until(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyDispatch {
+    Events,
+    Cancelled,
+    DeviceFinished,
+    ConnectionFailure,
+}
+
+/// Wait indefinitely for either a clipboard event or explicit cancellation.
+/// The cancellation eventfd is polled with the Wayland socket, so ownership
+/// can be retired promptly without a periodic wakeup interval.
+fn dispatch_copy_until(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    cancellation: &super::CopyCancellation,
+    done: impl Fn(&State) -> bool,
+) -> CopyDispatch {
+    let cancellation_fd = cancellation.fd();
+    loop {
+        if cancellation.is_cancelled() {
+            return CopyDispatch::Cancelled;
+        }
+        if state.finished {
+            return CopyDispatch::DeviceFinished;
+        }
+        if queue.dispatch_pending(state).is_err() {
+            return CopyDispatch::ConnectionFailure;
+        }
+        if state.finished {
+            return CopyDispatch::DeviceFinished;
+        }
+        if done(state) {
+            return CopyDispatch::Events;
+        }
+        if connection.flush().is_err() {
+            return CopyDispatch::ConnectionFailure;
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let fd = guard.connection_fd();
+        let mut fds = [
+            rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN),
+            rustix::event::PollFd::new(&*cancellation_fd, rustix::event::PollFlags::IN),
+        ];
+        match rustix::event::poll(&mut fds, None) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return CopyDispatch::ConnectionFailure,
+            Ok(_) if fds[1].revents().contains(rustix::event::PollFlags::IN) => {
+                return CopyDispatch::Cancelled;
+            }
+            Ok(_) if fds[0].revents().is_empty() => continue,
+            Ok(_) => {
+                if guard.read().is_err() {
+                    return CopyDispatch::ConnectionFailure;
+                }
+            }
+        }
+    }
+}
+
 /// Read the selection as text, or report that data control is unavailable.
 pub(super) fn read(deadline: Instant, max_bytes: usize) -> NativeRead {
     if std::env::var_os("WAYLAND_DISPLAY").is_none() {
@@ -582,7 +644,7 @@ impl DataDevice {
 /// Unlike a paste, nothing is restored afterwards: the user asked to copy.
 pub(super) fn copy_session(
     text: zeroize::Zeroizing<String>,
-    abort: std::sync::mpsc::Receiver<()>,
+    abort: super::CopyCancellation,
 ) -> Result<(), &'static str> {
     let DataDevice {
         connection,
@@ -591,7 +653,7 @@ pub(super) fn copy_session(
         manager,
         device,
     } = DataDevice::open(Instant::now() + std::time::Duration::from_secs(1))?;
-    if copy_cancelled(&abort) {
+    if abort.is_cancelled() {
         return Ok(());
     }
     let source = manager.create_data_source(&queue.handle(), SourceTag::Copy);
@@ -607,7 +669,7 @@ pub(super) fn copy_session(
     ) {
         return Err("the compositor did not accept the clipboard selection");
     }
-    if copy_cancelled(&abort) {
+    if abort.is_cancelled() {
         source.destroy();
         device.destroy();
         manager.destroy();
@@ -615,20 +677,21 @@ pub(super) fn copy_session(
         return Ok(());
     }
     loop {
-        if copy_cancelled(&abort) {
+        if abort.is_cancelled() {
             break;
         }
-        let alive = dispatch_until(
-            &connection,
-            &mut queue,
-            &mut state,
-            Instant::now() + Duration::from_millis(20),
-            |state| !state.source_events.is_empty(),
-        );
+        let dispatch = dispatch_copy_until(&connection, &mut queue, &mut state, &abort, |state| {
+            !state.source_events.is_empty()
+        });
+        match dispatch {
+            CopyDispatch::Events => {}
+            CopyDispatch::Cancelled | CopyDispatch::DeviceFinished => break,
+            CopyDispatch::ConnectionFailure => return Err("the clipboard connection closed"),
+        }
         let mut cancelled = false;
         let batch_deadline = Instant::now() + COPY_EVENT_BATCH_TIMEOUT;
         for (tag, event) in std::mem::take(&mut state.source_events) {
-            let abort_requested = copy_cancelled(&abort);
+            let abort_requested = abort.is_cancelled();
             if !copy_batch_live(Instant::now(), batch_deadline, abort_requested) {
                 cancelled = abort_requested;
                 break;
@@ -641,7 +704,8 @@ pub(super) fn copy_session(
                         fd,
                         text.as_bytes(),
                         request_deadline,
-                        || copy_cancelled(&abort),
+                        || abort.is_cancelled(),
+                        Some(&*abort.fd()),
                     );
                     if transfer == ClipboardTransfer::Cancelled {
                         cancelled = true;
@@ -658,22 +722,12 @@ pub(super) fn copy_session(
         if cancelled || state.finished {
             break;
         }
-        if !alive && connection.flush().is_err() {
-            return Err("the clipboard connection closed");
-        }
     }
     source.destroy();
     device.destroy();
     manager.destroy();
     let _ = connection.flush();
     Ok(())
-}
-
-fn copy_cancelled(abort: &std::sync::mpsc::Receiver<()>) -> bool {
-    matches!(
-        abort.try_recv(),
-        Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected)
-    )
 }
 
 fn copy_batch_live(now: Instant, deadline: Instant, cancelled: bool) -> bool {
@@ -1071,7 +1125,6 @@ fn drain_paste_commands(
 const PASTE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Bound one dispatched batch even when many clipboard clients are waiting.
 const COPY_EVENT_BATCH_TIMEOUT: Duration = Duration::from_secs(2);
-const COPY_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 fn selection_complete(state: &State) -> bool {
     match state.selection.as_ref() {
@@ -1381,7 +1434,7 @@ fn restore_source_was_cancelled(state: &State) -> bool {
 /// Write `bytes` to a requesting client's pipe, giving up at `deadline` so
 /// a client that never reads cannot stall the session.
 fn write_all_with_deadline(fd: OwnedFd, bytes: &[u8], deadline: Instant) -> ClipboardTransfer {
-    write_all_with_deadline_cancelled(fd, bytes, deadline, || false)
+    write_all_with_deadline_cancelled(fd, bytes, deadline, || false, None)
 }
 
 fn write_all_with_deadline_cancelled(
@@ -1389,6 +1442,7 @@ fn write_all_with_deadline_cancelled(
     mut bytes: &[u8],
     deadline: Instant,
     mut cancelled: impl FnMut() -> bool,
+    cancellation_fd: Option<&OwnedFd>,
 ) -> ClipboardTransfer {
     use std::io::Write;
     if cancelled() {
@@ -1430,15 +1484,21 @@ fn write_all_with_deadline_cancelled(
                 if remaining.is_zero() {
                     return ClipboardTransfer::TimedOut;
                 }
-                let wait = remaining.min(COPY_CANCEL_POLL_INTERVAL);
                 let timeout = rustix::event::Timespec {
-                    tv_sec: wait.as_secs().try_into().unwrap_or(i64::MAX),
-                    tv_nsec: wait.subsec_nanos().into(),
+                    tv_sec: remaining.as_secs().try_into().unwrap_or(i64::MAX),
+                    tv_nsec: remaining.subsec_nanos().into(),
                 };
-                let mut fds = [rustix::event::PollFd::new(
+                let mut fds = Vec::with_capacity(2);
+                fds.push(rustix::event::PollFd::new(
                     &file,
                     rustix::event::PollFlags::OUT,
-                )];
+                ));
+                if let Some(cancellation_fd) = cancellation_fd {
+                    fds.push(rustix::event::PollFd::new(
+                        cancellation_fd,
+                        rustix::event::PollFlags::IN,
+                    ));
+                }
                 match rustix::event::poll(&mut fds, Some(&timeout)) {
                     Err(rustix::io::Errno::INTR) => {}
                     Ok(0) if Instant::now() >= deadline => return ClipboardTransfer::TimedOut,
@@ -1451,6 +1511,12 @@ fn write_all_with_deadline_cancelled(
                         } else {
                             ClipboardTransfer::Failed
                         };
+                    }
+                    Ok(_)
+                        if fds.len() > 1
+                            && fds[1].revents().contains(rustix::event::PollFlags::IN) =>
+                    {
+                        return ClipboardTransfer::Cancelled;
                     }
                     Ok(_) => {}
                 }
@@ -1691,17 +1757,24 @@ mod tests {
 
     #[test]
     fn clipboard_copy_writer_observes_cancellation_while_pipe_is_blocked() {
-        use std::sync::atomic::AtomicUsize;
-
         let (_reader, writer) = std::io::pipe().unwrap();
-        let checks = AtomicUsize::new(0);
+        let cancellation = super::super::CopyCancellation::new().unwrap();
+        let worker_cancellation = cancellation.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            worker_cancellation.cancel();
+        });
+        let started = Instant::now();
         let result = write_all_with_deadline_cancelled(
             writer.into(),
             &[b'x'; 1024 * 1024],
             Instant::now() + Duration::from_secs(2),
-            || checks.fetch_add(1, Ordering::Relaxed) >= 4,
+            || cancellation.is_cancelled(),
+            Some(&*cancellation.fd()),
         );
+        cancel_thread.join().unwrap();
         assert_eq!(result, ClipboardTransfer::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -1716,13 +1789,7 @@ mod tests {
         assert!(!copy_batch_live(batch_deadline, batch_deadline, false));
         assert!(!copy_batch_live(now, batch_deadline, true));
 
-        let (cancel, abort) = std::sync::mpsc::channel();
-        cancel.send(()).unwrap();
-        assert!(!copy_batch_live(
-            now,
-            batch_deadline,
-            copy_cancelled(&abort)
-        ));
+        assert!(!copy_batch_live(now, batch_deadline, true));
     }
 
     #[test]
