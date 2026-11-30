@@ -869,6 +869,9 @@ pub struct ValidatedConfig {
     /// a template.
     pub(crate) compiled_templates: Vec<Option<Arc<crate::CompiledTemplate>>>,
     pub(crate) snippets: Arc<crate::SnippetLibrary>,
+    /// Privacy classification resolved once for every configured expansion
+    /// using this generation's immutable snippet library.
+    pub(crate) clipboard_content_classes: Vec<crate::ClipboardContentClass>,
     pub(crate) undo_chord: Option<KeyChord>,
     pub(crate) hotkeys: HashMap<KeyChord, usize>,
 }
@@ -888,6 +891,7 @@ pub(crate) struct ValidatedMetadata {
     pub(crate) template_variables: Vec<Vec<String>>,
     pub(crate) compiled_templates: Vec<Option<Arc<crate::CompiledTemplate>>>,
     pub(crate) snippets: Arc<crate::SnippetLibrary>,
+    pub(crate) clipboard_content_classes: Vec<crate::ClipboardContentClass>,
     pub(crate) undo_chord: Option<KeyChord>,
     pub(crate) hotkeys: HashMap<KeyChord, usize>,
 }

@@ -60,6 +60,7 @@ impl Config {
             template_variables: metadata.template_variables,
             compiled_templates: metadata.compiled_templates,
             snippets: metadata.snippets,
+            clipboard_content_classes: metadata.clipboard_content_classes,
             undo_chord: metadata.undo_chord,
             hotkeys: metadata.hotkeys,
         })
@@ -536,6 +537,16 @@ impl Config {
             ));
         }
 
+        let mut clipboard_classifier =
+            crate::clipboard_policy::ClipboardClassificationIndex::new(&snippets);
+        let clipboard_content_classes = self
+            .expansion
+            .iter()
+            .map(|expansion| {
+                clipboard_classifier.classify(&expansion.replacement, expansion.command.is_some())
+            })
+            .collect();
+
         Ok(ValidatedMetadata {
             effective_triggers: enabled,
             app_filters,
@@ -543,6 +554,7 @@ impl Config {
             template_variables,
             compiled_templates,
             snippets,
+            clipboard_content_classes,
             undo_chord,
             hotkeys: parsed_hotkeys,
         })
