@@ -1909,4 +1909,25 @@ mod tests {
         assert!(offer_metadata_is_incomplete(Some(&metadata)));
         assert!(offer_metadata_is_incomplete(None));
     }
+
+    #[test]
+    fn only_external_ownership_change_uses_the_no_restore_fast_path() {
+        for termination in [
+            PasteTermination::InternalAbort,
+            PasteTermination::TransferFailure,
+            PasteTermination::DispatchUncertain,
+            PasteTermination::DataDeviceFinished,
+            PasteTermination::DeadlineExpired,
+            PasteTermination::Completed,
+            PasteTermination::ConnectionFailure,
+        ] {
+            assert!(
+                !bypass_restore_for_termination(termination),
+                "{termination:?} must not be confused with external ownership change"
+            );
+        }
+        assert!(bypass_restore_for_termination(
+            PasteTermination::ExternalOwnershipChange
+        ));
+    }
 }
