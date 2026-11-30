@@ -115,9 +115,14 @@ pub(crate) fn paste_text<E>(
         ));
     }
     let mut mutation_started = false;
+    let mut restoration_terminal = false;
     loop {
-        match events.recv_timeout(prepare_event_deadline.saturating_duration_since(Instant::now()))
-        {
+        let received =
+            events.recv_timeout(prepare_event_deadline.saturating_duration_since(Instant::now()));
+        if let Ok(event) = &received {
+            restoration_terminal |= restoration_event_is_terminal(event);
+        }
+        match received {
             Ok(data_control::PasteEvent::MutationStarted) => mutation_started = true,
             Ok(data_control::PasteEvent::Ready) => break,
             Ok(data_control::PasteEvent::Unavailable(reason)) if !mutation_started => {
@@ -129,7 +134,9 @@ pub(crate) fn paste_text<E>(
                 ));
             }
             Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
-                *previous = Some(events);
+                if !restoration_terminal {
+                    *previous = Some(events);
+                }
                 return Ok(PasteOutcome::ClipboardUncertain(reason));
             }
             Ok(data_control::PasteEvent::DeviceFinished) => {
@@ -159,7 +166,9 @@ pub(crate) fn paste_text<E>(
             )
             | Err(_) => {
                 let _ = commands.send(data_control::PasteCommand::Abort);
-                *previous = Some(events);
+                if !restoration_terminal {
+                    *previous = Some(events);
+                }
                 return Ok(preparation_timeout_outcome(mutation_started));
             }
         }
@@ -186,8 +195,9 @@ pub(crate) fn paste_text<E>(
         *previous = Some(events);
         return Ok(PasteOutcome::NotRequested);
     }
-    let mut restoration_terminal = false;
-    let outcome = match events.recv_timeout(PASTE_REQUEST_TIMEOUT) {
+    let received = events.recv_timeout(PASTE_REQUEST_TIMEOUT);
+    let restoration_terminal = received.as_ref().is_ok_and(restoration_event_is_terminal);
+    let outcome = match received {
         Ok(data_control::PasteEvent::Served) => PasteOutcome::TransferObserved,
         Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
             PasteOutcome::TransferUncertain(transfer)
@@ -196,7 +206,6 @@ pub(crate) fn paste_text<E>(
             "clipboard data was requested during the paste-dispatch ordering window; inspect the target before retrying",
         ),
         Ok(data_control::PasteEvent::DeviceFinished) => {
-            restoration_terminal = true;
             PasteOutcome::ClipboardUncertain(
                 "the compositor finished the clipboard data device during paste; inspect the clipboard and target before retrying",
             )
@@ -207,10 +216,10 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::RestoreFailed) => PasteOutcome::ClipboardUncertain(
             "the previous clipboard selection could not be restored",
         ),
-        Ok(data_control::PasteEvent::Restored) => {
-            restoration_terminal = true;
-            PasteOutcome::NotRequested
-        }
+        Ok(data_control::PasteEvent::OwnershipChanged) => PasteOutcome::ClipboardUncertain(
+            "another client took clipboard ownership during paste; inspect the clipboard and target before retrying",
+        ),
+        Ok(data_control::PasteEvent::Restored) => PasteOutcome::NotRequested,
         _ => {
             let _ = commands.send(data_control::PasteCommand::Abort);
             PasteOutcome::NotRequested
@@ -1083,6 +1092,28 @@ mod tests {
             RestoreOutcome::PermanentlyFailed
         );
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn every_terminal_restoration_event_has_consistent_lifecycle_classification() {
+        for event in [
+            data_control::PasteEvent::Restored,
+            data_control::PasteEvent::OwnershipChanged,
+            data_control::PasteEvent::RestoreFailed,
+            data_control::PasteEvent::ClipboardUncertain("uncertain"),
+            data_control::PasteEvent::DeviceFinished,
+        ] {
+            assert!(restoration_event_is_terminal(&event));
+        }
+        for event in [
+            data_control::PasteEvent::MutationStarted,
+            data_control::PasteEvent::Ready,
+            data_control::PasteEvent::Unavailable("unavailable"),
+            data_control::PasteEvent::Served,
+            data_control::PasteEvent::DispatchUncertain,
+        ] {
+            assert!(!restoration_event_is_terminal(&event));
+        }
     }
 
     #[test]
