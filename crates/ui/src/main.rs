@@ -171,8 +171,11 @@ impl App {
     }
 
     fn save_candidate(&mut self, candidate: &Config) -> Result<(), wayexpand_core::ConfigError> {
-        let revision = candidate
-            .save_preserving_source_if_revision_matches(&self.path, &self.config_revision)?;
+        let revision = Config::apply_mutation_if_revision_matches(
+            &self.path,
+            &self.config_revision,
+            wayexpand_core::ConfigMutation::ReplaceConfig(candidate.clone()),
+        )?;
         self.config_revision = revision;
         Ok(())
     }

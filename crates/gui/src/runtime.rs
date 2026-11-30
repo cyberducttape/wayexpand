@@ -895,13 +895,16 @@ pub(crate) fn save_config(
     // This is the final whole-library gate, intentionally on the save worker
     // rather than the UI thread. Nothing is serialized or committed unless
     // this complete validation succeeds.
-    let (revision, source) = candidate
-        .save_preserving_source_and_text_if_revision_matches(&path, &expected_revision)
-        .map_err(|error| match error {
-            wayexpand_core::ConfigError::RevisionConflict => SaveFailure::Conflict,
-            wayexpand_core::ConfigError::Busy { .. } => SaveFailure::Busy,
-            error => SaveFailure::Failed(error.safe_summary()),
-        })?;
+    let (revision, source) = Config::apply_mutation_and_text_if_revision_matches(
+        &path,
+        &expected_revision,
+        wayexpand_core::ConfigMutation::ReplaceConfig(candidate),
+    )
+    .map_err(|error| match error {
+        wayexpand_core::ConfigError::RevisionConflict => SaveFailure::Conflict,
+        wayexpand_core::ConfigError::Busy { .. } => SaveFailure::Busy,
+        error => SaveFailure::Failed(error.safe_summary()),
+    })?;
     let document = crate::persistence::read_config_document(&source)
         .map_err(|error| SaveFailure::Failed(error.to_string()))?;
     Ok((revision, document))

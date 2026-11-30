@@ -1466,10 +1466,12 @@ impl ConfigMutationJournal {
             }
             bail!("{}", remaining.join("; "));
         }
-        Config::restore_source_if_revision_matches(
+        Config::apply_mutation_if_revision_matches(
             &self.path,
-            &self.original_revision,
             &loaded.revision,
+            wayexpand_core::ConfigMutation::RestoreSource {
+                source: self.original_revision.clone(),
+            },
         )
         .map_err(|error| {
             config_error(format!(
@@ -1517,14 +1519,17 @@ fn ensure_terminal_apps(journal: &mut ConfigMutationJournal) -> Result<(Vec<Stri
         ))
     })?;
     journal.write_attempted = true;
-    let revision = config
-        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
-        .map_err(|error| {
-            config_error(format!(
-                "could not save configuration: {}",
-                error.safe_summary()
-            ))
-        })?;
+    let revision = Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        wayexpand_core::ConfigMutation::ReplaceConfig(config.clone()),
+    )
+    .map_err(|error| {
+        config_error(format!(
+            "could not save configuration: {}",
+            error.safe_summary()
+        ))
+    })?;
     journal.note_write(revision);
     step(&format!(
         "Configured app-scoped evdev ownership for {} terminal app IDs",
@@ -1593,14 +1598,17 @@ fn ensure_replacement_consent(
         ))
     })?;
     journal.write_attempted = true;
-    let revision = config
-        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
-        .map_err(|error| {
-            config_error(format!(
-                "could not save configuration: {}",
-                error.safe_summary()
-            ))
-        })?;
+    let revision = Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        wayexpand_core::ConfigMutation::ReplaceConfig(config.clone()),
+    )
+    .map_err(|error| {
+        config_error(format!(
+            "could not save configuration: {}",
+            error.safe_summary()
+        ))
+    })?;
     journal.note_write(revision);
     journal.replacement_authorization_granted = true;
     step("Set compatibility_mode = \"tracked-focus\"");
@@ -2489,14 +2497,17 @@ fn prepare_evdev_apps(
             ))
         })?;
         config_journal.write_attempted = true;
-        let revision = config
-            .save_preserving_source_if_revision_matches(&path, &loaded.revision)
-            .map_err(|error| {
-                config_error(format!(
-                    "could not enable the scoped evdev fallback: {}",
-                    error.safe_summary()
-                ))
-            })?;
+        let revision = Config::apply_mutation_if_revision_matches(
+            &path,
+            &loaded.revision,
+            wayexpand_core::ConfigMutation::ReplaceConfig(config.clone()),
+        )
+        .map_err(|error| {
+            config_error(format!(
+                "could not enable the scoped evdev fallback: {}",
+                error.safe_summary()
+            ))
+        })?;
         config_journal.note_write(revision);
     }
     let raw_capture_app_count = config.settings.raw_capture_apps.len();

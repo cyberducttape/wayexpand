@@ -184,6 +184,65 @@ pub struct Config {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConfigRevision(Arc<str>);
 
+/// A known setting field. Keeping keys closed prevents mutations from
+/// silently creating misspelled TOML keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingKey {
+    MaxBufferChars,
+    UndoChord,
+    FontScale,
+    LibeiTokenPersistence,
+    Fcitx5DirectCommit,
+    TemplateEnv,
+    AllowClipboard,
+    ClipboardMode,
+    UsageStats,
+    CompatibilityMode,
+    KeystrokeMaxChars,
+    TerminalApps,
+    RawCaptureApps,
+    RawCaptureFallbackEnabled,
+    TerminalPaste,
+    RefusalNotifications,
+}
+
+impl SettingKey {
+    pub(crate) const fn as_toml_key(self) -> &'static str {
+        match self {
+            Self::MaxBufferChars => "max_buffer_chars",
+            Self::UndoChord => "undo_chord",
+            Self::FontScale => "font_scale",
+            Self::LibeiTokenPersistence => "libei_token_persistence",
+            Self::Fcitx5DirectCommit => "fcitx5_direct_commit",
+            Self::TemplateEnv => "template_env",
+            Self::AllowClipboard => "allow_clipboard",
+            Self::ClipboardMode => "clipboard_mode",
+            Self::UsageStats => "usage_stats",
+            Self::CompatibilityMode => "compatibility_mode",
+            Self::KeystrokeMaxChars => "keystroke_max_chars",
+            Self::TerminalApps => "terminal_apps",
+            Self::RawCaptureApps => "raw_capture_apps",
+            Self::RawCaptureFallbackEnabled => "raw_capture_fallback_enabled",
+            Self::TerminalPaste => "terminal_paste",
+            Self::RefusalNotifications => "refusal_notifications",
+        }
+    }
+}
+
+/// One source-aware configuration operation. `SetSetting` always records a
+/// local value, including a default; `InheritSetting` removes the local key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigMutation {
+    ReplaceConfig(Config),
+    SetSetting { key: SettingKey, value: toml::Value },
+    InheritSetting { key: SettingKey },
+    UpdateSnippet(ExpansionConfig),
+    AddSnippet(ExpansionConfig),
+    RemoveSnippet { id: String },
+    AssignMissingIds,
+    RestoreSource { source: ConfigRevision },
+}
+
 impl std::fmt::Debug for ConfigRevision {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1301,7 +1360,8 @@ impl Config {
         let current = Self::load_versioned_once(&resolved)?;
         if source_has_legacy_expansion_ids(&current.source) {
             current.config.validate()?;
-            let migrated = add_missing_expansion_ids(&current.source, &current.config)?;
+            let migrated =
+                edit::render_mutation(&current.source, ConfigMutation::AssignMissingIds)?;
             Self::parse(&migrated)?;
             Self::save_text_if_revision_matches_locked(&resolved, &migrated, &current.revision)?;
             Self::load_versioned_once(&resolved)
@@ -1485,8 +1545,34 @@ impl Config {
         path: impl AsRef<Path>,
         expected: &ConfigRevision,
     ) -> Result<(ConfigRevision, String), ConfigError> {
-        self.validate()?;
-        edit::save_preserving_source(self, path, expected)
+        Self::apply_mutation_and_text_if_revision_matches(
+            path,
+            expected,
+            ConfigMutation::ReplaceConfig(self.clone()),
+        )
+    }
+
+    /// Apply one source-aware operation and atomically save it only if the
+    /// configuration still has the supplied revision.
+    pub fn apply_mutation_if_revision_matches(
+        path: impl AsRef<Path>,
+        expected: &ConfigRevision,
+        mutation: ConfigMutation,
+    ) -> Result<ConfigRevision, ConfigError> {
+        Self::apply_mutation_and_text_if_revision_matches(path, expected, mutation)
+            .map(|(revision, _)| revision)
+    }
+
+    /// Apply one source-aware operation and return the committed source for
+    /// callers that also need to refresh their in-memory TOML document.
+    pub fn apply_mutation_and_text_if_revision_matches(
+        path: impl AsRef<Path>,
+        expected: &ConfigRevision,
+        mutation: ConfigMutation,
+    ) -> Result<(ConfigRevision, String), ConfigError> {
+        let rendered = edit::render_mutation(&expected.0, mutation)?;
+        let revision = Self::save_text_if_revision_matches(path, &rendered, expected)?;
+        Ok((revision, rendered))
     }
 
     /// Restore an exact previously loaded source snapshot, provided the
@@ -1499,7 +1585,13 @@ impl Config {
         source: &ConfigRevision,
         expected_current: &ConfigRevision,
     ) -> Result<ConfigRevision, ConfigError> {
-        Self::save_text_if_revision_matches(path, &source.0, expected_current)
+        Self::apply_mutation_if_revision_matches(
+            path,
+            expected_current,
+            ConfigMutation::RestoreSource {
+                source: source.clone(),
+            },
+        )
     }
 
     /// Format-preserving counterpart to `save_atomic_if_revision_matches`.

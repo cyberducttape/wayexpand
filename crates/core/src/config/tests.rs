@@ -97,6 +97,52 @@ enabled = true
 }
 
 #[test]
+fn shared_mutation_api_distinguishes_explicit_default_from_inheritance() {
+    use crate::{ConfigMutation, SettingKey};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-config-mutation-presence-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("config.toml");
+    Config::save_atomic_text(&path, "# source comment\n").unwrap();
+
+    let loaded = Config::load_versioned(&path).unwrap();
+    Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        ConfigMutation::SetSetting {
+            key: SettingKey::CompatibilityMode,
+            value: toml::Value::String("off".into()),
+        },
+    )
+    .unwrap();
+    let explicit = Config::load_versioned(&path).unwrap();
+    assert!(explicit.source().contains("compatibility_mode = \"off\""));
+    assert!(explicit.source().contains("# source comment"));
+
+    Config::apply_mutation_if_revision_matches(
+        &path,
+        &explicit.revision,
+        ConfigMutation::InheritSetting {
+            key: SettingKey::CompatibilityMode,
+        },
+    )
+    .unwrap();
+    let inherited = Config::load_versioned(&path).unwrap();
+    assert!(!inherited.source().contains("compatibility_mode"));
+    assert!(inherited.source().contains("# source comment"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn format_preserving_edit_normalizes_inline_settings_when_mutated() {
     use crate::CompatibilityMode;
     use std::time::{SystemTime, UNIX_EPOCH};
