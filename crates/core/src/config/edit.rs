@@ -89,7 +89,7 @@ fn patch_expansions(
 ) -> Result<(), ConfigError> {
     let mut source_tables = HashMap::new();
     if let Some(item) = document.get("expansion") {
-        for table in generated_expansion_tables(item)? {
+        for table in expansion_tables(item)? {
             let id = expansion_table_id(&table).ok_or(ConfigError::FormatPreservingEdit)?;
             source_tables.insert(id, table);
         }
@@ -101,7 +101,7 @@ fn patch_expansions(
         .collect();
     let mut generated_by_id = HashMap::new();
     if let Some(item) = generated {
-        for table in generated_expansion_tables(item)? {
+        for table in expansion_tables(item)? {
             let id = expansion_table_id(&table).ok_or(ConfigError::FormatPreservingEdit)?;
             generated_by_id.insert(id, table);
         }
@@ -141,7 +141,10 @@ fn patch_expansions(
     Ok(())
 }
 
-fn generated_expansion_tables(item: &Item) -> Result<Vec<Table>, ConfigError> {
+/// Normalize both `[[expansion]]` tables and `expansion = [{...}]` inline
+/// tables for ID-based edits. Existing values are patched before the editor
+/// emits the normalized collection in the requested order.
+fn expansion_tables(item: &Item) -> Result<Vec<Table>, ConfigError> {
     if let Some(tables) = item.as_array_of_tables() {
         return Ok(tables.iter().cloned().collect());
     }
@@ -226,6 +229,27 @@ fn copy_item_decor(existing: &Item, replacement: &mut Item) {
 mod tests {
     use super::*;
 
+    const FIRST_ID: &str = "00000000-0000-4000-8000-000000000001";
+    const SECOND_ID: &str = "00000000-0000-4000-8000-000000000002";
+
+    fn edit_expansions(source: &str, updated: &Config) -> Result<String, ConfigError> {
+        let original = Config::parse(source)?;
+        let mut document = source
+            .parse::<DocumentMut>()
+            .map_err(|_| ConfigError::FormatPreservingEdit)?;
+        let generated =
+            toml_edit::ser::to_document(updated).map_err(|_| ConfigError::FormatPreservingEdit)?;
+        patch_expansions(
+            &mut document,
+            &original.expansion,
+            &updated.expansion,
+            generated.get("expansion"),
+        )?;
+        let rendered = document.to_string();
+        ensure_semantic_round_trip(&rendered, updated)?;
+        Ok(rendered)
+    }
+
     #[test]
     fn semantic_round_trip_rejects_a_dropped_setting_update() {
         let rendered = Config::parse("").unwrap();
@@ -236,6 +260,48 @@ mod tests {
             ensure_semantic_round_trip(&toml::to_string(&rendered).unwrap(), &updated),
             Err(ConfigError::FormatPreservingEdit)
         ));
+    }
+
+    #[test]
+    fn deleting_the_last_inline_snippet_keeps_an_empty_valid_collection() {
+        let source = format!(
+            "expansion = [{{ id = \"{FIRST_ID}\", trigger = \";hi\", replacement = \"Hello\" }}]\n"
+        );
+        let mut updated = Config::parse(&source).unwrap();
+        updated.expansion.clear();
+
+        let rendered = edit_expansions(&source, &updated).unwrap();
+        assert!(Config::parse(&rendered).unwrap().expansion.is_empty());
+    }
+
+    #[test]
+    fn adding_the_first_snippet_to_an_empty_config_works() {
+        let source = "# no snippets yet\n";
+        let updated = Config::parse(&format!(
+            "expansion = [{{ id = \"{FIRST_ID}\", trigger = \";hi\", replacement = \"Hello\" }}]\n"
+        ))
+        .unwrap();
+
+        let rendered = edit_expansions(source, &updated).unwrap();
+        assert_eq!(
+            Config::parse(&rendered).unwrap().expansion,
+            updated.expansion
+        );
+    }
+
+    #[test]
+    fn reordering_inline_snippets_preserves_the_requested_order() {
+        let source = format!(
+            "expansion = [\n  {{ id = \"{FIRST_ID}\", trigger = \";hi\", replacement = \"Hello\" }},\n  {{ id = \"{SECOND_ID}\", trigger = \";bye\", replacement = \"Goodbye\" }}\n]\n"
+        );
+        let mut updated = Config::parse(&source).unwrap();
+        updated.expansion.reverse();
+
+        let rendered = edit_expansions(&source, &updated).unwrap();
+        assert_eq!(
+            Config::parse(&rendered).unwrap().expansion,
+            updated.expansion
+        );
     }
 }
 
