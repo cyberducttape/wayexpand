@@ -575,41 +575,58 @@ fn run_completion_pump(
     instances: Instances,
     connection: Arc<Mutex<Option<Connection>>>,
 ) {
+    let mut next_cache_maintenance = Instant::now() + Duration::from_millis(250);
     loop {
-        let path = match wakeups.recv_timeout(Duration::from_millis(250)) {
+        let wait = next_cache_maintenance.saturating_duration_since(Instant::now());
+        let path = match wakeups.recv_timeout(wait) {
             Ok(path) => Some(path),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        expire_instance_command_caches(&instances);
-        let Some(path) = path else { continue };
-        let adapter = match instances.lock() {
-            Ok(instances) => instances
-                .get(&path)
-                .map(|instance| Arc::clone(&instance.adapter)),
-            Err(_) => return,
-        };
-        // A destroyed engine's late completion has nowhere to go.
-        let Some(adapter) = adapter else { continue };
-        let connection = connection.lock().ok().and_then(|slot| slot.clone());
-        let Ok(mut adapter) = adapter.lock() else {
-            continue;
-        };
-        let Some(connection) = connection else {
-            // Without a bus nothing can be emitted; drop the results so the
-            // engine does not later apply them at a moved cursor.
-            let _ = adapter.drain_completed_commands_with(|_| {
-                Err(zbus::fdo::Error::Failed(
-                    "IBus connection unavailable".into(),
-                ))
-            });
-            continue;
-        };
-        if let Err(error) = adapter
-            .drain_completed_commands_with(|actions| emit_actions(&connection, &path, actions))
-        {
-            warn!(error = %error, "IBus could not emit an asynchronous expansion; engine reset");
+        if let Some(path) = path {
+            dispatch_completion(path, &instances, &connection);
         }
+        // Maintenance runs on its own cadence after any queued completion
+        // has been handled. It only takes opportunistic locks, so cache
+        // cleanup can never wait behind a busy input context.
+        if Instant::now() >= next_cache_maintenance {
+            expire_instance_command_caches(&instances);
+            next_cache_maintenance = Instant::now() + Duration::from_millis(250);
+        }
+    }
+}
+
+fn dispatch_completion(
+    path: OwnedObjectPath,
+    instances: &Instances,
+    connection: &Arc<Mutex<Option<Connection>>>,
+) {
+    let adapter = match instances.lock() {
+        Ok(instances) => instances
+            .get(&path)
+            .map(|instance| Arc::clone(&instance.adapter)),
+        Err(_) => return,
+    };
+    // A destroyed engine's late completion has nowhere to go.
+    let Some(adapter) = adapter else { return };
+    let connection = connection.lock().ok().and_then(|slot| slot.clone());
+    let Ok(mut adapter) = adapter.lock() else {
+        return;
+    };
+    let Some(connection) = connection else {
+        // Without a bus nothing can be emitted; drop the results so the
+        // engine does not later apply them at a moved cursor.
+        let _ = adapter.drain_completed_commands_with(|_| {
+            Err(zbus::fdo::Error::Failed(
+                "IBus connection unavailable".into(),
+            ))
+        });
+        return;
+    };
+    if let Err(error) =
+        adapter.drain_completed_commands_with(|actions| emit_actions(&connection, &path, actions))
+    {
+        warn!(error = %error, "IBus could not emit an asynchronous expansion; engine reset");
     }
 }
 
@@ -702,15 +719,15 @@ fn remove_disconnected_owner_instances(
 }
 
 fn expire_instance_command_caches(instances: &Instances) {
-    let adapters = match instances.lock() {
+    let adapters = match instances.try_lock() {
         Ok(instances) => instances
             .values()
             .map(|instance| Arc::clone(&instance.adapter))
             .collect::<Vec<_>>(),
-        Err(_) => return,
+        Err(std::sync::TryLockError::WouldBlock | std::sync::TryLockError::Poisoned(_)) => return,
     };
     for adapter in adapters {
-        if let Ok(mut adapter) = adapter.lock() {
+        if let Ok(mut adapter) = adapter.try_lock() {
             adapter.expire_cached_command_output();
         }
     }
@@ -1306,6 +1323,46 @@ fn ibus_text_value(text: &str) -> zbus::zvariant::Structure<'static> {
 mod tests {
     use super::*;
     use wayexpand_core::ExpansionEngine;
+
+    #[test]
+    fn cache_maintenance_skips_busy_contexts_and_does_not_gate_other_completions() {
+        let config: Config =
+            toml::from_str("[[expansion]]\ntrigger = \":x\"\nreplacement = \"x\"\n").unwrap();
+        let target = Arc::new(Mutex::new(IbusEngineAdapter::new(
+            ExpansionEngine::new(config.clone()).unwrap(),
+        )));
+        let unrelated = Arc::new(Mutex::new(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        )));
+        let target_path = engine_path(1);
+        let instances: Instances = Arc::new(Mutex::new(HashMap::from([
+            (
+                target_path.clone(),
+                EngineInstance {
+                    adapter: Arc::clone(&target),
+                    config_generation: AtomicU64::new(1),
+                    owner: None,
+                },
+            ),
+            (
+                engine_path(2),
+                EngineInstance {
+                    adapter: Arc::clone(&unrelated),
+                    config_generation: AtomicU64::new(1),
+                    owner: None,
+                },
+            ),
+        ])));
+        let connection = Arc::new(Mutex::new(None));
+        let unrelated_guard = unrelated.lock().unwrap();
+
+        let started = Instant::now();
+        expire_instance_command_caches(&instances);
+        dispatch_completion(target_path, &instances, &connection);
+        assert!(started.elapsed() < Duration::from_millis(100));
+
+        drop(unrelated_guard);
+    }
 
     #[test]
     fn bus_name_matches_the_ibus_component_name() {
