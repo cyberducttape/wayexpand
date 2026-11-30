@@ -44,6 +44,13 @@ fn ibus_command_cache_budget() -> Arc<CommandCacheBudget> {
     }))
 }
 
+fn configure_ibus_command_cache(engine: &mut ExpansionEngine) {
+    engine.set_command_cache_budget(
+        ibus_command_cache_budget(),
+        MAX_IBUS_CONTEXT_COMMAND_CACHE_BYTES,
+    );
+}
+
 #[cfg(test)]
 pub(crate) static FORM_HELPER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -218,10 +225,7 @@ impl IbusEngineAdapter {
         // Each IBus context retains at most 1 MiB, and all contexts share a
         // process-wide 16 MiB accounting budget. Cached output values remain
         // private to their owning engine.
-        engine.set_command_cache_budget(
-            ibus_command_cache_budget(),
-            MAX_IBUS_CONTEXT_COMMAND_CACHE_BYTES,
-        );
+        configure_ibus_command_cache(&mut engine);
         policy::apply_to_engine(&mut engine, &policy);
         // IBus checks the surrounding text before deleting a trigger. This
         // is verified (though not atomic) replacement, which is sufficient
@@ -473,6 +477,7 @@ impl IbusEngineAdapter {
 
     pub fn replace_config(&mut self, config: Config) -> Result<(), wayexpand_core::ConfigError> {
         let mut engine = ExpansionEngine::new(config)?;
+        configure_ibus_command_cache(&mut engine);
         engine.apply_administrator_policy(&self.policy)?;
         engine.inherit_runtime_state(&self.engine);
         if engine.requires_async_workers() && !engine.enable_async_commands() {
@@ -490,6 +495,7 @@ impl IbusEngineAdapter {
     /// for every input context during a reload.
     pub fn replace_validated_config(&mut self, validated: Arc<ValidatedConfig>) {
         let mut engine = ExpansionEngine::from_validated(validated);
+        configure_ibus_command_cache(&mut engine);
         policy::apply_to_engine(&mut engine, &self.policy);
         engine.inherit_runtime_state(&self.engine);
         engine.set_form_replacement_guarantee(ReplacementGuarantee::VerifiedSurroundingText);
@@ -967,6 +973,116 @@ mod tests {
         let first = ibus_command_cache_budget();
         let second = ibus_command_cache_budget();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_cache_budget_survives_both_config_replacement_paths() {
+        let budget = ibus_command_cache_budget();
+        let baseline = budget.used_bytes();
+        let policy = OrganizationPolicy {
+            safe_mode: false,
+            ..OrganizationPolicy::default()
+        };
+        let config = || {
+            Config::parse(
+                r#"[[expansion]]
+trigger = ":cache"
+replacement = ""
+[expansion.command]
+program = "/usr/bin/printf"
+args = ["cached"]
+timeout_ms = 1000
+cache_ms = 60000
+"#,
+            )
+            .unwrap()
+        };
+        fn populate_cache(
+            adapter: &mut IbusEngineAdapter,
+            budget: &CommandCacheBudget,
+            baseline: usize,
+        ) {
+            adapter.engine_mut().set_commands_disabled(false);
+            adapter.engine_mut().set_direct_commands_disabled(false);
+            adapter
+                .engine_mut()
+                .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
+            adapter.focus_in();
+            adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+            adapter.set_content_type(0, 0);
+            let mut client = Client::default();
+            client.type_text(adapter, ":cache");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while budget.used_bytes() == baseline && Instant::now() < deadline {
+                let _ = adapter.drain_completed_commands_for_test();
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                budget.used_bytes() > baseline,
+                "command output was not cached"
+            );
+        }
+
+        let mut adapter =
+            IbusEngineAdapter::with_policy(ExpansionEngine::new(config()).unwrap(), policy.clone())
+                .unwrap();
+        assert!(Arc::ptr_eq(&budget, &ibus_command_cache_budget()));
+        assert_eq!(
+            adapter.engine.command_cache_limit_bytes(),
+            MAX_IBUS_CONTEXT_COMMAND_CACHE_BYTES
+        );
+        populate_cache(&mut adapter, &budget, baseline);
+
+        adapter
+            .replace_config(
+                Config::parse("[[expansion]]\ntrigger=':one'\nreplacement='one'\n").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(budget.used_bytes(), baseline);
+        assert!(Arc::ptr_eq(&budget, &ibus_command_cache_budget()));
+        assert_eq!(
+            adapter.engine.command_cache_limit_bytes(),
+            MAX_IBUS_CONTEXT_COMMAND_CACHE_BYTES
+        );
+        assert!(Arc::ptr_eq(&budget, adapter.engine.command_cache_budget()));
+
+        drop(adapter);
+
+        let mut adapter = IbusEngineAdapter::with_validated_config(
+            Arc::new(config().validate_snapshot().unwrap()),
+            policy,
+        );
+        assert!(Arc::ptr_eq(&budget, &ibus_command_cache_budget()));
+        assert_eq!(
+            adapter.engine.command_cache_limit_bytes(),
+            MAX_IBUS_CONTEXT_COMMAND_CACHE_BYTES
+        );
+        assert!(Arc::ptr_eq(&budget, adapter.engine.command_cache_budget()));
+
+        populate_cache(&mut adapter, &budget, baseline);
+        adapter.replace_validated_config(Arc::new(
+            Config::parse("[[expansion]]\ntrigger=':two'\nreplacement='two'\n")
+                .unwrap()
+                .validate_snapshot()
+                .unwrap(),
+        ));
+        assert_eq!(budget.used_bytes(), baseline);
+        assert!(Arc::ptr_eq(&budget, adapter.engine.command_cache_budget()));
+
+        for _ in 0..3 {
+            adapter
+                .replace_config(
+                    Config::parse("[[expansion]]\ntrigger=':ok'\nreplacement='ok'\n").unwrap(),
+                )
+                .unwrap();
+            assert!(Arc::ptr_eq(&budget, adapter.engine.command_cache_budget()));
+            assert_eq!(
+                adapter.engine.command_cache_limit_bytes(),
+                MAX_IBUS_CONTEXT_COMMAND_CACHE_BYTES
+            );
+        }
     }
 
     /// Put an adapter in the state ibus-daemon leaves it in for an ordinary

@@ -1422,6 +1422,18 @@ impl ExpansionEngine {
         self.command_cache_limit_bytes = per_engine_limit.min(MAX_COMMAND_CACHE_BYTES);
     }
 
+    /// Shared accounting object used by this engine's command-output cache.
+    /// Hosts can use pointer identity to verify that related engines enforce
+    /// one aggregate cache budget.
+    pub fn command_cache_budget(&self) -> &Arc<CommandCacheBudget> {
+        &self.command_cache_budget
+    }
+
+    /// Maximum cached command-output bytes this engine may retain.
+    pub fn command_cache_limit_bytes(&self) -> usize {
+        self.command_cache_limit_bytes
+    }
+
     pub fn expire_command_cache(&mut self) {
         let now = Instant::now();
         while let Some(Reverse((expires_at, index, generation))) =
