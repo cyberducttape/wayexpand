@@ -988,7 +988,10 @@ fn best_effort_failure_paths_with_limit(
     let mut roots: Vec<_> = roots.into_iter().collect();
     roots.sort();
     let mut pending: VecDeque<_> = roots.into_iter().map(|path| (path, 0usize)).collect();
-    let mut visited = 0usize;
+    // Count every iterator item against the global effort budget, including
+    // failed directory-entry lookups. Counting only successful entries would
+    // let repeated entry errors reset the allowance for each directory.
+    let mut enumerated = 0usize;
     let mut truncated = false;
     while let Some((directory, depth)) = pending.pop_front() {
         let Ok(metadata) = fs::symlink_metadata(&directory) else {
@@ -1002,7 +1005,7 @@ fn best_effort_failure_paths_with_limit(
         if depth >= MAX_FLEET_DIRECTORY_DEPTH {
             continue;
         }
-        let remaining = maximum_entries.saturating_sub(visited);
+        let remaining = maximum_entries.saturating_sub(enumerated);
         if remaining == 0 {
             truncated = true;
             break;
@@ -1015,16 +1018,17 @@ fn best_effort_failure_paths_with_limit(
         // periodic generation checks will retry discovery later.
         let mut selected = Vec::with_capacity(remaining.min(256));
         for entry in entries.take(remaining.saturating_add(1)) {
-            let Ok(entry) = entry else { continue };
-            if selected.len() == remaining {
+            if enumerated == maximum_entries {
                 truncated = true;
                 break;
             }
-            selected.push(entry);
+            enumerated += 1;
+            if let Ok(entry) = entry {
+                selected.push(entry);
+            }
         }
         selected.sort_by_key(|entry| entry.file_name());
         for entry in selected {
-            visited += 1;
             let path = entry.path();
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 paths.push(path);
