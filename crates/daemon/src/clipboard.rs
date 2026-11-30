@@ -132,6 +132,11 @@ pub(crate) fn paste_text<E>(
                 *previous = Some(events);
                 return Ok(PasteOutcome::ClipboardUncertain(reason));
             }
+            Ok(data_control::PasteEvent::DeviceFinished) => {
+                return Ok(PasteOutcome::ClipboardUncertain(
+                    "the compositor finished the clipboard data device during preparation; inspect the clipboard before retrying",
+                ));
+            }
             Ok(data_control::PasteEvent::RestoreFailed) => {
                 return Ok(PasteOutcome::ClipboardUncertain(
                     "the previous clipboard selection could not be restored",
@@ -190,6 +195,12 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::DispatchUncertain) => PasteOutcome::ClipboardUncertain(
             "clipboard data was requested during the paste-dispatch ordering window; inspect the target before retrying",
         ),
+        Ok(data_control::PasteEvent::DeviceFinished) => {
+            restoration_terminal = true;
+            PasteOutcome::ClipboardUncertain(
+                "the compositor finished the clipboard data device during paste; inspect the clipboard and target before retrying",
+            )
+        }
         Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
             PasteOutcome::ClipboardUncertain(reason)
         }
@@ -455,6 +466,7 @@ fn restoration_event_is_terminal(event: &data_control::PasteEvent) -> bool {
             | data_control::PasteEvent::OwnershipChanged
             | data_control::PasteEvent::RestoreFailed
             | data_control::PasteEvent::ClipboardUncertain(_)
+            | data_control::PasteEvent::DeviceFinished
     )
 }
 
@@ -1019,6 +1031,24 @@ mod tests {
                 Instant::now() + Duration::from_millis(20)
             ),
             RestoreOutcome::Restored
+        );
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn finished_data_device_is_a_terminal_uncertain_session() {
+        let event = data_control::PasteEvent::DeviceFinished;
+        assert!(restoration_event_is_terminal(&event));
+        let (sender, receiver) = mpsc::channel();
+        sender.send(event).unwrap();
+        let mut slot = None;
+        assert_eq!(
+            settle_previous_session(
+                receiver,
+                &mut slot,
+                Instant::now() + Duration::from_millis(20)
+            ),
+            RestoreOutcome::PermanentlyFailed
         );
         assert!(slot.is_none());
     }

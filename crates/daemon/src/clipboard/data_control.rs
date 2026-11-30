@@ -269,8 +269,9 @@ impl Dispatch<ExtDataControlSourceV1, SourceTag> for State {
     }
 }
 
-/// Dispatch until `done` holds. Returns false on timeout or a broken
-/// connection; the caller treats both as "no clipboard text".
+/// Dispatch until `done` holds. Returns false on timeout, a broken connection
+/// or an explicitly finished data device; mutating callers must distinguish
+/// the latter because clipboard state may already have changed.
 fn dispatch_until(
     connection: &Connection,
     queue: &mut EventQueue<State>,
@@ -279,7 +280,13 @@ fn dispatch_until(
     done: impl Fn(&State) -> bool,
 ) -> bool {
     loop {
+        if state.finished {
+            return false;
+        }
         if queue.dispatch_pending(state).is_err() {
+            return false;
+        }
+        if state.finished {
             return false;
         }
         if done(state) {
@@ -392,6 +399,9 @@ pub(super) enum PasteEvent {
     /// A complete transfer occurred while its relation to paste dispatch was
     /// ambiguous; it cannot confirm that the intended application read it.
     DispatchUncertain,
+    /// The compositor ended this data-device session. The caller must treat
+    /// delivery and restoration as uncertain and retire this session.
+    DeviceFinished,
     /// Another clipboard owner replaced the temporary offer. WayExpand leaves
     /// that selection untouched; the original saved selection may not return.
     OwnershipChanged,
@@ -492,6 +502,9 @@ enum PasteTermination {
     ExternalOwnershipChange,
     TransferFailure,
     DispatchUncertain,
+    /// The compositor explicitly finished the data device while this paste
+    /// transaction was active, so ownership and restoration are uncertain.
+    DataDeviceFinished,
     DeadlineExpired,
     Completed,
     ConnectionFailure,
@@ -854,6 +867,9 @@ pub(super) fn paste_session(
     // clipboard, or the grace period after the first request ends.
     let mut delivery = PasteDeliveryState::default();
     let termination = loop {
+        if state.finished {
+            break PasteTermination::DataDeviceFinished;
+        }
         if let Err(termination) = drain_paste_commands(
             &commands,
             &mut delivery,
@@ -876,6 +892,9 @@ pub(super) fn paste_session(
         let alive = dispatch_until(&connection, &mut queue, &mut state, tick, |state| {
             !state.source_events.is_empty()
         });
+        if state.finished {
+            break PasteTermination::DataDeviceFinished;
+        }
         let mut batch_termination = None;
         for (tag, event) in std::mem::take(&mut state.source_events) {
             match (tag, event) {
@@ -958,6 +977,14 @@ pub(super) fn paste_session(
             break PasteTermination::ConnectionFailure;
         }
     };
+    if termination == PasteTermination::DataDeviceFinished {
+        let _ = events.send(PasteEvent::DeviceFinished);
+        paste_source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return;
+    }
     if termination == PasteTermination::DispatchUncertain
         || (delivery.ambiguous_transfer && delivery.served_at.is_none())
     {
