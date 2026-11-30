@@ -36,6 +36,10 @@ impl SensitiveText {
         self.text.as_str()
     }
 
+    pub(crate) fn byte_capacity(&self) -> usize {
+        self.text.capacity()
+    }
+
     /// Move the protected allocation into an ordinary string for a public API
     /// that explicitly returns rendered text to its caller.
     pub fn into_string(mut self) -> String {

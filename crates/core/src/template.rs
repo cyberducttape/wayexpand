@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     env,
     sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use unicode_segmentation::UnicodeSegmentation;
@@ -10,8 +11,46 @@ use unicode_segmentation::UnicodeSegmentation;
 /// How deeply `{{snippet:...}}` includes may nest.
 use crate::limits::MAX_RENDERED_BYTES;
 
-const MAX_INCLUDE_DEPTH: usize = 8;
+pub(crate) const MAX_INCLUDE_DEPTH: usize = 8;
+const MAX_RENDER_INCLUDE_VISITS: usize = 4_096;
+const MAX_RENDER_OPERATIONS: usize = 100_000;
+const MAX_RENDER_DURATION: Duration = Duration::from_millis(100);
 static SYSTEM_USERNAME: OnceLock<String> = OnceLock::new();
+
+struct RenderBudget {
+    remaining_include_visits: usize,
+    remaining_operations: usize,
+    deadline: Instant,
+    included_cursor_cache: HashMap<String, bool>,
+}
+
+impl RenderBudget {
+    fn new() -> Self {
+        Self {
+            remaining_include_visits: MAX_RENDER_INCLUDE_VISITS,
+            remaining_operations: MAX_RENDER_OPERATIONS,
+            deadline: Instant::now() + MAX_RENDER_DURATION,
+            included_cursor_cache: HashMap::new(),
+        }
+    }
+
+    fn operation(&mut self) -> Result<(), TemplateError> {
+        if self.remaining_operations == 0 || Instant::now() >= self.deadline {
+            return Err(TemplateError::RenderBudgetExceeded);
+        }
+        self.remaining_operations -= 1;
+        Ok(())
+    }
+
+    fn include_visit(&mut self) -> Result<(), TemplateError> {
+        self.operation()?;
+        if self.remaining_include_visits == 0 {
+            return Err(TemplateError::RenderBudgetExceeded);
+        }
+        self.remaining_include_visits -= 1;
+        Ok(())
+    }
+}
 
 /// Reads the clipboard for `{{clipboard}}`. Called only while rendering a
 /// snippet that uses the variable; `None` means it could not be read.
@@ -1023,6 +1062,8 @@ pub enum TemplateError {
     UnknownVariable { name: String },
     #[error("rendered template exceeds {maximum} bytes")]
     RenderedTooLarge { maximum: usize },
+    #[error("template rendering exceeded its resource budget")]
+    RenderBudgetExceeded,
     #[error("date arithmetic overflow for template variable {name:?}")]
     DateArithmeticOverflow { name: String },
     #[error("template has a second {{{{cursor}}}} marker at byte {offset}; only one is supported")]
@@ -1077,6 +1118,7 @@ impl TemplateError {
             Self::Unclosed { .. } => "unclosed template variable",
             Self::EmptyVariable { .. } => "empty template variable",
             Self::RenderedTooLarge { .. } => "rendered template exceeds the size limit",
+            Self::RenderBudgetExceeded => "template rendering exceeded its resource budget",
             Self::MultipleCursors { .. } => "template has more than one cursor marker",
             Self::UnknownSnippet => "included snippet does not exist",
             Self::IncludeTooDeep => "snippet includes are cyclic or too deeply nested",
@@ -1112,6 +1154,7 @@ pub fn render_template_preview(
         0,
         maximum_bytes,
         true,
+        &mut RenderBudget::new(),
         &mut HashMap::new(),
     )
     .map(|(rendered, _, _)| rendered.into_string())
@@ -1147,14 +1190,31 @@ pub(crate) enum ParsedTemplateVariable {
     SessionContext,
     FormField,
     Snippet(String),
+    Cursor,
     Other,
     Invalid,
 }
 
-pub(crate) fn parsed_template_variables(template: &str) -> Vec<ParsedTemplateVariable> {
-    template_variables(template)
-        .into_iter()
-        .map(|name| match parse_variable(name) {
+/// Visit parsed variables without first allocating a vector proportional to
+/// the number of markers. Returning false stops the scan immediately.
+pub(crate) fn visit_parsed_template_variables(
+    template: &str,
+    mut visit: impl FnMut(ParsedTemplateVariable) -> bool,
+) -> bool {
+    let mut cursor = 0;
+    while let Some(relative_start) = template[cursor..].find("{{") {
+        let start = cursor + relative_start;
+        if template[start..].starts_with(LITERAL_OPEN) {
+            cursor = start + LITERAL_OPEN.len();
+            continue;
+        }
+        let variable_start = start + 2;
+        let Some(relative_end) = template[variable_start..].find("}}") else {
+            break;
+        };
+        let end = variable_start + relative_end;
+        let name = template[variable_start..end].trim();
+        let parsed = match parse_variable(name) {
             Ok(Variable::Clipboard) => ParsedTemplateVariable::Clipboard,
             Ok(Variable::Env(_) | Variable::ShellQuotedEnv(_)) => {
                 ParsedTemplateVariable::Environment
@@ -1166,10 +1226,16 @@ pub(crate) fn parsed_template_variables(template: &str) -> Vec<ParsedTemplateVar
                 ParsedTemplateVariable::FormField
             }
             Ok(Variable::Snippet(trigger)) => ParsedTemplateVariable::Snippet(trigger),
+            Ok(Variable::Cursor) => ParsedTemplateVariable::Cursor,
             Ok(_) => ParsedTemplateVariable::Other,
             Err(_) => ParsedTemplateVariable::Invalid,
-        })
-        .collect()
+        };
+        if !visit(parsed) {
+            return false;
+        }
+        cursor = end + 2;
+    }
+    true
 }
 
 /// A doubled `{{{{` renders as a literal `{{`, and a doubled `}}}}` outside a
@@ -1205,11 +1271,13 @@ fn render(
         0,
         maximum_bytes,
         false,
+        &mut RenderBudget::new(),
         &mut HashMap::new(),
     )
     .map(|(rendered, cursor, _)| (rendered, cursor))
 }
 
+#[allow(clippy::too_many_arguments)] // Rendering carries independent output and execution budgets.
 fn render_nested(
     template: &str,
     context: &TemplateContext,
@@ -1217,6 +1285,7 @@ fn render_nested(
     depth: usize,
     maximum_bytes: usize,
     preview: bool,
+    budget: &mut RenderBudget,
     // `{{uuid:NAME}}` values, shared with included snippets so one name is
     // one value throughout a render.
     named: &mut HashMap<String, SensitiveText>,
@@ -1227,6 +1296,7 @@ fn render_nested(
     let mut cursor_position = None;
     let mut cursor = 0;
     while cursor < template.len() {
+        budget.operation()?;
         if preview && rendered.len() >= maximum_bytes {
             return Ok((rendered, cursor_position, true));
         }
@@ -1310,13 +1380,16 @@ fn render_nested(
         let mut included_stopped = false;
         let value = match parse_variable(name)? {
             Variable::Snippet(trigger) => {
-                let include_budget = if preview {
-                    maximum_bytes.saturating_sub(rendered.len())
-                } else {
-                    maximum_bytes
-                };
-                let (rendered, stopped) =
-                    render_include(&trigger, context, depth, include_budget, preview, named)?;
+                let include_budget = maximum_bytes.saturating_sub(rendered.len());
+                let (rendered, stopped) = render_include(
+                    &trigger,
+                    context,
+                    depth,
+                    include_budget,
+                    preview,
+                    budget,
+                    named,
+                )?;
                 included_stopped = stopped;
                 RenderValue::Owned(rendered)
             }
@@ -1339,8 +1412,10 @@ fn render_include(
     depth: usize,
     budget: usize,
     preview: bool,
+    render_budget: &mut RenderBudget,
     named: &mut HashMap<String, SensitiveText>,
 ) -> Result<(SensitiveText, bool), TemplateError> {
+    render_budget.include_visit()?;
     let included = context
         .snippets
         .get(trigger)
@@ -1348,11 +1423,46 @@ fn render_include(
     if depth >= MAX_INCLUDE_DEPTH {
         return Err(TemplateError::IncludeTooDeep);
     }
-    if !preview && template_variables(included).contains(&"cursor") {
-        return Err(TemplateError::CursorInInclude);
+    if !preview {
+        let contains_cursor = if let Some(cached) = render_budget.included_cursor_cache.get(trigger)
+        {
+            *cached
+        } else {
+            let mut contains_cursor = false;
+            let mut budget_exceeded = false;
+            visit_parsed_template_variables(included, |variable| {
+                if render_budget.operation().is_err() {
+                    budget_exceeded = true;
+                    return false;
+                }
+                if matches!(variable, ParsedTemplateVariable::Cursor) {
+                    contains_cursor = true;
+                    return false;
+                }
+                true
+            });
+            if budget_exceeded {
+                return Err(TemplateError::RenderBudgetExceeded);
+            }
+            render_budget
+                .included_cursor_cache
+                .insert(trigger.to_owned(), contains_cursor);
+            contains_cursor
+        };
+        if contains_cursor {
+            return Err(TemplateError::CursorInInclude);
+        }
     }
-    let (rendered, _, stopped) =
-        render_nested(included, context, false, depth + 1, budget, preview, named)?;
+    let (rendered, _, stopped) = render_nested(
+        included,
+        context,
+        false,
+        depth + 1,
+        budget,
+        preview,
+        render_budget,
+        named,
+    )?;
     Ok((rendered, stopped))
 }
 
@@ -1831,7 +1941,9 @@ impl CompiledTemplate {
             SensitiveText::new(String::with_capacity(self.literal_bytes.min(maximum_bytes)));
         let mut cursor_position = None;
         let mut named = HashMap::<String, SensitiveText>::new();
+        let mut budget = RenderBudget::new();
         for segment in &self.segments {
+            budget.operation()?;
             let value = match segment {
                 Segment::Literal(text) => RenderValue::Borrowed(text.as_str()),
                 Segment::Cursor { offset } if allow_cursor => {
@@ -1849,9 +1961,21 @@ impl CompiledTemplate {
                 Segment::Variable {
                     variable: Variable::Snippet(trigger),
                     ..
-                } => RenderValue::Owned(
-                    render_include(trigger, context, 0, maximum_bytes, false, &mut named)?.0,
-                ),
+                } => {
+                    let remaining = maximum_bytes.saturating_sub(rendered.len());
+                    RenderValue::Owned(
+                        render_include(
+                            trigger,
+                            context,
+                            0,
+                            remaining,
+                            false,
+                            &mut budget,
+                            &mut named,
+                        )?
+                        .0,
+                    )
+                }
                 Segment::Variable { name, variable } => {
                     evaluate(variable, name, context, &mut named)?
                 }
@@ -2097,6 +2221,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rendering_bounds_exponential_empty_include_graphs() {
+        let mut snippets = HashMap::new();
+        for level in 0..7 {
+            let replacement = format!("{{{{snippet:t{}}}}}", level + 1).repeat(10);
+            snippets.insert(format!("t{level}"), replacement.into());
+        }
+        snippets.insert("t7".into(), String::new().into());
+        let context = TemplateContext {
+            snippets: Arc::new(snippets),
+            ..TemplateContext::default()
+        };
+
+        assert!(matches!(
+            render_template("{{snippet:t0}}", &context),
+            Err(TemplateError::RenderBudgetExceeded)
+        ));
+    }
+
+    #[test]
     fn duration_validators_accept_only_the_syntax_their_tools_understand() {
         let duration = FormFieldValidation::parse("duration").unwrap();
         assert!(duration.accepts("15m"));
@@ -2296,6 +2439,7 @@ mod tests {
                 0,
                 MAX_RENDERED_BYTES,
                 false,
+                &mut RenderBudget::new(),
                 &mut HashMap::new(),
             )
             .unwrap()

@@ -106,6 +106,7 @@ impl GuiApp {
             self.preview_library_snippets = self.config.includable_snippets();
             self.preview_library_revision = self.config_revision.clone();
         }
+        let class = self.preview_export_class().unwrap_or_default();
         let source = if self.new_draft {
             if self.draft.is_none() {
                 return Ok(self.strings.no_selection().into());
@@ -117,15 +118,9 @@ impl GuiApp {
             };
             Some(&self.config.expansion[index])
         };
-        let draft = self
-            .draft
-            .as_ref()
-            .ok_or_else(|| "No snippet is selected".to_owned())?;
-        let class = wayexpand_core::classify_clipboard_content(
-            &draft.replacement,
-            &self.preview_library_snippets,
-            draft.command_enabled,
-        );
+        if self.draft.is_none() {
+            return Err("No snippet is selected".to_owned());
+        }
         if !wayexpand_core::clipboard_action_allowed(
             &self.config.organization,
             class,

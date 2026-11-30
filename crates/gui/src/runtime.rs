@@ -38,9 +38,8 @@ pub(crate) enum Request {
     SaveConfig {
         request_id: u64,
         path: PathBuf,
-        // Boxed: both are large and would otherwise size every request.
+        // Boxed: the candidate is large and would otherwise size every request.
         candidate: Box<Config>,
-        base_document: Box<DocumentMut>,
         expected_revision: wayexpand_core::ConfigRevision,
     },
 }
@@ -139,16 +138,69 @@ pub(crate) fn cli_executable() -> PathBuf {
 }
 
 fn read_picker_shortcut() -> Option<PickerShortcut> {
-    let output = std::process::Command::new(cli_executable())
-        .args(["shortcut", "--json"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    const OUTPUT_LIMIT: usize = 8 * 1024;
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    let mut command = std::process::Command::new(cli_executable());
+    command.args(["shortcut", "--json"]);
+    let (status, stdout) = run_bounded_command(command, TIMEOUT, OUTPUT_LIMIT)?;
+    if !status.success() {
         return None;
     }
-    parse_picker_shortcut(&output.stdout)
+    parse_picker_shortcut(&stdout)
+}
+
+/// Run a diagnostics subprocess with bounded output and a deadline for the
+/// process group. Killing the group also interrupts nested desktop tools such
+/// as `gsettings` and a blocked session-bus call in the CLI.
+fn run_bounded_command(
+    mut command: std::process::Command,
+    timeout: Duration,
+    output_limit: usize,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    wayexpand_process_supervisor::configure_process_group(&mut command);
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut supervisor = wayexpand_process_supervisor::ChildSupervisor::new(child);
+    let mut stdout = supervisor.take_stdout()?;
+    let output_reader = thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = stdout
+            .by_ref()
+            .take((output_limit + 1) as u64)
+            .read_to_end(&mut output);
+        (output, result)
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match supervisor.has_exited() {
+            Ok(true) => match supervisor.reap() {
+                Ok(status) => break status,
+                Err(_) => {
+                    supervisor.kill_group();
+                    let _ = supervisor.reap();
+                    let _ = output_reader.join();
+                    return None;
+                }
+            },
+            Ok(false) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(false) | Err(_) => {
+                supervisor.kill_group();
+                let _ = supervisor.reap();
+                let _ = output_reader.join();
+                return None;
+            }
+        }
+    };
+    let (output, read_result) = output_reader.join().ok()?;
+    if read_result.is_err() || output.len() > output_limit {
+        return None;
+    }
+    Some((status, output))
 }
 
 pub(crate) fn parse_picker_shortcut(json: &[u8]) -> Option<PickerShortcut> {
@@ -695,11 +747,10 @@ pub(crate) fn start() -> std::io::Result<(
                         request_id,
                         path,
                         candidate,
-                        base_document,
                         expected_revision,
                     } => Completion::ConfigSaved {
                         request_id,
-                        result: save_config(path, *candidate, *base_document, expected_revision),
+                        result: save_config(path, *candidate, expected_revision),
                     },
                     Request::Diagnostics { .. } | Request::SupportPreview => continue,
                 };
@@ -839,29 +890,23 @@ fn run_support_preview() -> Result<String, String> {
 pub(crate) fn save_config(
     path: PathBuf,
     candidate: Config,
-    base_document: DocumentMut,
     expected_revision: wayexpand_core::ConfigRevision,
 ) -> Result<(wayexpand_core::ConfigRevision, DocumentMut), SaveFailure> {
     // This is the final whole-library gate, intentionally on the save worker
     // rather than the UI thread. Nothing is serialized or committed unless
     // this complete validation succeeds.
-    candidate
-        .validate()
-        .map_err(|error| SaveFailure::Failed(error.safe_summary()))?;
-    let replacement = toml_edit::ser::to_document(&candidate).map_err(|error| {
-        SaveFailure::Failed(format!("could not serialize configuration: {error}"))
-    })?;
-    let document = crate::persistence::merge_config_document(base_document, replacement);
-    let revision = Config::save_atomic_text_if_revision_matches(
-        path,
-        &document.to_string(),
+    let (revision, source) = Config::apply_mutation_and_text_if_revision_matches(
+        &path,
         &expected_revision,
+        wayexpand_core::ConfigMutation::ReplaceConfig(candidate),
     )
     .map_err(|error| match error {
         wayexpand_core::ConfigError::RevisionConflict => SaveFailure::Conflict,
         wayexpand_core::ConfigError::Busy { .. } => SaveFailure::Busy,
         error => SaveFailure::Failed(error.safe_summary()),
     })?;
+    let document = crate::persistence::read_config_document(&source)
+        .map_err(|error| SaveFailure::Failed(error.to_string()))?;
     Ok((revision, document))
 }
 
@@ -1183,6 +1228,31 @@ pub(crate) fn insert_result(id: u64) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostics_subprocess_has_an_absolute_deadline() {
+        let command = std::process::Command::new("/bin/sh");
+        let mut command = command;
+        command.args(["-c", "while :; do printf x; sleep 0.02; done"]);
+        let started = std::time::Instant::now();
+        assert!(
+            super::run_bounded_command(command, std::time::Duration::from_millis(250), 1024)
+                .is_none()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn diagnostics_subprocess_rejects_oversized_output() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "printf '0123456789012345678901234567890123456789012345678901234567890123'",
+        ]);
+        assert!(
+            super::run_bounded_command(command, std::time::Duration::from_secs(1), 32).is_none()
+        );
+    }
+
     fn current_schema_fixture(fixture: &str) -> String {
         let (_, fields) = fixture
             .split_once('\n')

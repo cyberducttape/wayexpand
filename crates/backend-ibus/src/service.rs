@@ -34,6 +34,9 @@ use zbus::{
 pub(crate) const BUS_NAME: &str = "org.freedesktop.IBus.WayExpand";
 const FACTORY_PATH: &str = "/org/freedesktop/IBus/Factory";
 const ENGINE_PATH: &str = "/org/freedesktop/IBus/Engine/WayExpand";
+/// Input contexts are normally single digits per application. This generous
+/// ceiling bounds broken or hostile clients without constraining desktops.
+pub(crate) const MAX_IBUS_ENGINE_INSTANCES: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IbusServiceError {
@@ -140,6 +143,9 @@ type Instances = Arc<Mutex<HashMap<OwnedObjectPath, EngineInstance>>>;
 struct EngineInstance {
     adapter: Arc<Mutex<IbusEngineAdapter>>,
     config_generation: AtomicU64,
+    /// D-Bus unique name that created this context. `None` is possible only
+    /// for peer-to-peer test transports without D-Bus daemon ownership.
+    owner: Option<String>,
 }
 
 #[interface(name = "org.freedesktop.IBus.Factory")]
@@ -148,11 +154,44 @@ impl Factory {
     /// Packaged builds share zbus with crates that enable its tokio backend,
     /// where a blocking zbus call from inside a handler panics ("cannot start
     /// a runtime from within a runtime") and the engine is never created.
-    async fn create_engine(&self, name: &str) -> zbus::fdo::Result<OwnedObjectPath> {
+    async fn create_engine(
+        &self,
+        name: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
+        self.create_engine_with_owner(
+            name,
+            header.sender().map(|sender| sender.as_str().to_owned()),
+        )
+        .await
+    }
+}
+
+impl Factory {
+    async fn create_engine_with_owner(
+        &self,
+        name: &str,
+        owner: Option<String>,
+    ) -> zbus::fdo::Result<OwnedObjectPath> {
         if name != "wayexpand" && name != "WayExpand" {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "unsupported WayExpand engine name: {name}"
             )));
+        }
+        if self
+            .instances
+            .lock()
+            .map_err(|_| zbus::fdo::Error::Failed("IBus instance lock poisoned".into()))?
+            .len()
+            >= MAX_IBUS_ENGINE_INSTANCES
+        {
+            if let Some(telemetry) = &self.telemetry {
+                telemetry.context_admission_rejected();
+            }
+            return Err(zbus::fdo::Error::Failed(
+                "WayExpand IBus context limit reached; retry after an existing context is released"
+                    .into(),
+            ));
         }
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -205,6 +244,15 @@ impl Factory {
                 .instances
                 .lock()
                 .map_err(|_| zbus::fdo::Error::Failed("IBus instance lock poisoned".into()))?;
+            if instances.len() >= MAX_IBUS_ENGINE_INSTANCES {
+                if let Some(telemetry) = &self.telemetry {
+                    telemetry.context_admission_rejected();
+                }
+                return Err(zbus::fdo::Error::Failed(
+                    "WayExpand IBus context limit reached; retry after an existing context is released"
+                        .into(),
+                ));
+            }
             let current_generation = self.config_generation.load(Ordering::Acquire);
             if current_generation != generation {
                 let mut adapter = adapter
@@ -217,6 +265,7 @@ impl Factory {
                 EngineInstance {
                     adapter: Arc::clone(&adapter),
                     config_generation: AtomicU64::new(current_generation),
+                    owner,
                 },
             );
         }
@@ -284,6 +333,14 @@ fn refresh_context_diagnostics(
                 "IBus engine-instance registry lock poisoned while refreshing generation diagnostics"
             );
         }
+    }
+    if let Ok(instances) = instances.lock() {
+        let owners = instances
+            .values()
+            .filter_map(|instance| instance.owner.as_deref())
+            .collect::<HashSet<_>>()
+            .len();
+        telemetry.set_context_lifecycle(owners, MAX_IBUS_ENGINE_INSTANCES);
     }
 }
 
@@ -518,7 +575,14 @@ fn run_completion_pump(
     instances: Instances,
     connection: Arc<Mutex<Option<Connection>>>,
 ) {
-    for path in wakeups {
+    loop {
+        let path = match wakeups.recv_timeout(Duration::from_millis(250)) {
+            Ok(path) => Some(path),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        expire_instance_command_caches(&instances);
+        let Some(path) = path else { continue };
         let adapter = match instances.lock() {
             Ok(instances) => instances
                 .get(&path)
@@ -545,6 +609,109 @@ fn run_completion_pump(
             .drain_completed_commands_with(|actions| emit_actions(&connection, &path, actions))
         {
             warn!(error = %error, "IBus could not emit an asynchronous expansion; engine reset");
+        }
+    }
+}
+
+fn run_context_reaper(
+    instances: Instances,
+    connection: Arc<Mutex<Option<Connection>>>,
+    telemetry: Arc<IbusTelemetry>,
+) {
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let active_connection = connection.lock().ok().and_then(|slot| slot.clone());
+        let Some(active_connection) = active_connection else {
+            continue;
+        };
+        let reaped = reap_disconnected_context_owners(&active_connection, &instances);
+        if reaped > 0 {
+            telemetry.stale_contexts_reaped(reaped);
+            refresh_context_diagnostics(&instances, &telemetry);
+        }
+    }
+}
+
+/// Remove contexts whose D-Bus client has disconnected without sending IBus
+/// Destroy. Unique names are never reused, so a negative NameHasOwner result
+/// is safe to associate with these retained objects. Bus errors preserve the
+/// contexts and are retried on the next sweep.
+fn reap_disconnected_context_owners(connection: &Connection, instances: &Instances) -> usize {
+    let owners = match instances.lock() {
+        Ok(instances) => instances
+            .values()
+            .filter_map(|instance| instance.owner.clone())
+            .collect::<HashSet<_>>(),
+        Err(_) => return 0,
+    };
+    let mut disconnected = HashSet::new();
+    for owner in owners {
+        let still_owned = connection
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "NameHasOwner",
+                &(owner.as_str(),),
+            )
+            .ok()
+            .and_then(|reply| reply.body().deserialize::<bool>().ok());
+        if still_owned == Some(false) {
+            disconnected.insert(owner);
+        }
+    }
+    if disconnected.is_empty() {
+        return 0;
+    }
+    let removed = remove_disconnected_owner_instances(instances, &disconnected);
+    if !removed.is_empty() {
+        zbus::block_on(async {
+            for path in &removed {
+                let _ = connection
+                    .inner()
+                    .object_server()
+                    .remove::<EngineObject, _>(path.as_str())
+                    .await;
+            }
+        });
+    }
+    removed.len()
+}
+
+fn remove_disconnected_owner_instances(
+    instances: &Instances,
+    disconnected: &HashSet<String>,
+) -> Vec<OwnedObjectPath> {
+    let Ok(mut instances) = instances.lock() else {
+        return Vec::new();
+    };
+    let stale_paths = instances
+        .iter()
+        .filter(|(_, instance)| {
+            instance
+                .owner
+                .as_ref()
+                .is_some_and(|owner| disconnected.contains(owner))
+        })
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    for path in &stale_paths {
+        instances.remove(path);
+    }
+    stale_paths
+}
+
+fn expire_instance_command_caches(instances: &Instances) {
+    let adapters = match instances.lock() {
+        Ok(instances) => instances
+            .values()
+            .map(|instance| Arc::clone(&instance.adapter))
+            .collect::<Vec<_>>(),
+        Err(_) => return,
+    };
+    for adapter in adapters {
+        if let Ok(mut adapter) = adapter.lock() {
+            adapter.expire_cached_command_output();
         }
     }
 }
@@ -773,6 +940,13 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     std::thread::Builder::new()
         .name("wayexpand-ibus-completions".into())
         .spawn(move || run_completion_pump(completion_receiver, pump_instances, pump_connection))
+        .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
+    let reaper_instances = Arc::clone(&instances);
+    let reaper_connection = Arc::clone(&connection_slot);
+    let reaper_telemetry = Arc::clone(&telemetry);
+    std::thread::Builder::new()
+        .name("wayexpand-ibus-context-reaper".into())
+        .spawn(move || run_context_reaper(reaper_instances, reaper_connection, reaper_telemetry))
         .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
     let reload_receiver = store.subscribe();
     let reload_store = Arc::clone(&store);
@@ -1212,9 +1386,82 @@ mod tests {
             gnome_focus: Arc::new(Mutex::new(None)),
         };
         assert!(matches!(
-            zbus::block_on(factory.create_engine("not-wayexpand")),
+            zbus::block_on(factory.create_engine_with_owner("not-wayexpand", None)),
             Err(zbus::fdo::Error::InvalidArgs(_))
         ));
+    }
+
+    #[test]
+    fn factory_bounds_live_contexts_and_reports_rejections() {
+        let config: Config =
+            toml::from_str("[[expansion]]\ntrigger = \":x\"\nreplacement = \"x\"\n").unwrap();
+        let policy = Arc::new(OrganizationPolicy::default());
+        let telemetry = Arc::new(IbusTelemetry::new());
+        let instances: Instances = Arc::new(Mutex::new(HashMap::new()));
+        let adapter = Arc::new(Mutex::new(IbusEngineAdapter::new(
+            ExpansionEngine::new(config.clone()).unwrap(),
+        )));
+        for id in 0..MAX_IBUS_ENGINE_INSTANCES {
+            instances.lock().unwrap().insert(
+                engine_path(id as u64 + 1),
+                EngineInstance {
+                    adapter: Arc::clone(&adapter),
+                    config_generation: AtomicU64::new(1),
+                    owner: Some(":1.42".to_owned()),
+                },
+            );
+        }
+        let factory = Factory {
+            connection: Arc::new(Mutex::new(None)),
+            validated_config: Arc::new(Mutex::new(
+                validate_config_for_policy(&config, &policy).unwrap(),
+            )),
+            config_generation: Arc::new(AtomicU64::new(1)),
+            policy,
+            instances: Arc::clone(&instances),
+            next_id: AtomicU64::new(1),
+            completions: mpsc::channel().0,
+            telemetry: Some(Arc::clone(&telemetry)),
+            gnome_focus: Arc::new(Mutex::new(None)),
+        };
+
+        let error = zbus::block_on(factory.create_engine_with_owner("wayexpand", None))
+            .expect_err("full registry must reject additional contexts");
+        assert!(error.to_string().contains("context limit reached"));
+        assert_eq!(telemetry.snapshot().context_admission_rejections, 1);
+
+        instances.lock().unwrap().remove(&engine_path(1));
+        let error = zbus::block_on(factory.create_engine_with_owner("wayexpand", None))
+            .expect_err("connection is unavailable after capacity admission");
+        assert!(error.to_string().contains("connection unavailable"));
+    }
+
+    #[test]
+    fn disconnected_client_cleanup_reaps_only_owned_contexts() {
+        let config: Config =
+            toml::from_str("[[expansion]]\ntrigger = \":x\"\nreplacement = \"x\"\n").unwrap();
+        let adapter = Arc::new(Mutex::new(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        )));
+        let instances: Instances = Arc::new(Mutex::new(HashMap::new()));
+        for (id, owner) in [(1, Some(":1.dead")), (2, Some(":1.live")), (3, None)] {
+            instances.lock().unwrap().insert(
+                engine_path(id),
+                EngineInstance {
+                    adapter: Arc::clone(&adapter),
+                    config_generation: AtomicU64::new(1),
+                    owner: owner.map(str::to_owned),
+                },
+            );
+        }
+        let removed = remove_disconnected_owner_instances(
+            &instances,
+            &[":1.dead".to_owned()].into_iter().collect(),
+        );
+        assert_eq!(removed, vec![engine_path(1)]);
+        let remaining = instances.lock().unwrap();
+        assert!(remaining.contains_key(&engine_path(2)));
+        assert!(remaining.contains_key(&engine_path(3)));
     }
 
     #[test]
@@ -1230,6 +1477,7 @@ mod tests {
                     ExpansionEngine::new(config).unwrap(),
                 ))),
                 config_generation: AtomicU64::new(1),
+                owner: None,
             },
         );
         let engine = EngineObject {
@@ -1738,6 +1986,36 @@ replacement = "signature"
         );
         assert!(!xml.contains(r#"name="SetContentType""#));
         harness.set_content_type(0, 0);
+    }
+
+    #[test]
+    fn repeated_context_create_and_destroy_returns_registry_to_baseline() {
+        let harness = Harness::start(BROKER_CONFIG);
+        for _ in 0..12 {
+            let path: OwnedObjectPath = harness
+                .client
+                .call_method(
+                    None::<&str>,
+                    FACTORY_PATH,
+                    Some("org.freedesktop.IBus.Factory"),
+                    "CreateEngine",
+                    &("wayexpand",),
+                )
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap();
+            assert_eq!(harness.instances.lock().unwrap().len(), 2);
+            harness
+                .call_on(&path, "Destroy", &())
+                .body()
+                .deserialize::<()>()
+                .expect("Destroy reply");
+            assert_eq!(harness.instances.lock().unwrap().len(), 1);
+        }
+        let status = harness.telemetry.snapshot();
+        assert_eq!(status.engines, 1);
+        assert_eq!(status.context_limit, MAX_IBUS_ENGINE_INSTANCES as u64);
     }
 
     #[test]

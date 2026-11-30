@@ -60,14 +60,17 @@ pub(crate) fn add_to_library(path: &Path, imported: &Config) -> Result<ImportAdd
     let backup = crate::backup::default_backup_destination(path);
     crate::backup::create_backup(path, &backup)
         .with_context(|| format!("could not back up destination library {}", path.display()))?;
-    merged
-        .save_preserving_source_if_revision_matches(path, &current.revision)
-        .with_context(|| {
-            format!(
-                "destination library changed during import; the previous file is backed up at {}",
-                backup.display()
-            )
-        })?;
+    Config::apply_mutation_if_revision_matches(
+        path,
+        &current.revision,
+        wayexpand_core::ConfigMutation::ReplaceConfig(merged),
+    )
+    .with_context(|| {
+        format!(
+            "destination library changed during import; the previous file is backed up at {}",
+            backup.display()
+        )
+    })?;
     report.backup_path = Some(backup.display().to_string());
     if same_path(path, &wayexpand_core::default_config_path()) {
         report.daemon_reload_confirmed = Some(

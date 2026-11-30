@@ -2460,29 +2460,27 @@ pub(crate) fn set_enabled_command(mut args: Args) -> Result<()> {
         usage_bail!("usage: wayexpand set-enabled <trigger> <on|off> [config]");
     }
     let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
-    let mut config = loaded.config.clone();
-    let Some(expansion) = config
+    let Some(mut expansion) = loaded
+        .config
         .expansion
-        .iter_mut()
+        .iter()
         .find(|expansion| expansion.answers_to(&trigger))
+        .cloned()
     else {
         bail!("no expansion found for trigger {trigger:?}");
     };
     expansion.enabled = enabled;
-    config.validate().map_err(|error| {
+    Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        wayexpand_core::ConfigMutation::UpdateSnippet(expansion),
+    )
+    .map_err(|error| {
         config_error(format!(
-            "configuration invalid after edit: {}",
+            "could not save configuration: {}",
             error.safe_summary()
         ))
     })?;
-    config
-        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
-        .map_err(|error| {
-            config_error(format!(
-                "could not save configuration: {}",
-                error.safe_summary()
-            ))
-        })?;
     println!(
         "{} {}",
         if enabled { "enabled" } else { "disabled" },
@@ -2512,29 +2510,27 @@ pub(crate) fn set_mode_command(mut args: Args) -> Result<()> {
         usage_bail!("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]");
     }
     let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
-    let mut config = loaded.config.clone();
-    let Some(expansion) = config
+    let Some(mut expansion) = loaded
+        .config
         .expansion
-        .iter_mut()
+        .iter()
         .find(|expansion| expansion.answers_to(&trigger))
+        .cloned()
     else {
         bail!("no expansion found for trigger {trigger:?}");
     };
     expansion.match_mode = mode;
-    config.validate().map_err(|error| {
+    Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        wayexpand_core::ConfigMutation::UpdateSnippet(expansion),
+    )
+    .map_err(|error| {
         config_error(format!(
-            "configuration invalid after edit: {}",
+            "could not save configuration: {}",
             error.safe_summary()
         ))
     })?;
-    config
-        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
-        .map_err(|error| {
-            config_error(format!(
-                "could not save configuration: {}",
-                error.safe_summary()
-            ))
-        })?;
     println!("{} {}", value, trigger);
     Ok(())
 }

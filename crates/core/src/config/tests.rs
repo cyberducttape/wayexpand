@@ -97,6 +97,52 @@ enabled = true
 }
 
 #[test]
+fn shared_mutation_api_distinguishes_explicit_default_from_inheritance() {
+    use crate::{ConfigMutation, SettingKey};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-config-mutation-presence-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("config.toml");
+    Config::save_atomic_text(&path, "# source comment\n").unwrap();
+
+    let loaded = Config::load_versioned(&path).unwrap();
+    Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        ConfigMutation::SetSetting {
+            key: SettingKey::CompatibilityMode,
+            value: toml::Value::String("off".into()),
+        },
+    )
+    .unwrap();
+    let explicit = Config::load_versioned(&path).unwrap();
+    assert!(explicit.source().contains("compatibility_mode = \"off\""));
+    assert!(explicit.source().contains("# source comment"));
+
+    Config::apply_mutation_if_revision_matches(
+        &path,
+        &explicit.revision,
+        ConfigMutation::InheritSetting {
+            key: SettingKey::CompatibilityMode,
+        },
+    )
+    .unwrap();
+    let inherited = Config::load_versioned(&path).unwrap();
+    assert!(!inherited.source().contains("compatibility_mode"));
+    assert!(inherited.source().contains("# source comment"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn format_preserving_edit_normalizes_inline_settings_when_mutated() {
     use crate::CompatibilityMode;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -418,13 +464,49 @@ fn legacy_config_in_unwritable_directory_loads_with_in_memory_ids() {
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
 
     let loaded = Config::load_versioned(&path);
+    let reloaded = Config::load_versioned(&path);
 
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
     let loaded = loaded.unwrap();
+    let reloaded = reloaded.unwrap();
     assert_eq!(loaded.config.expansion[0].trigger, ":x");
     assert!(!loaded.config.expansion[0].id.is_empty());
+    assert_eq!(
+        loaded.config.expansion[0].id,
+        reloaded.config.expansion[0].id
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
     fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn legacy_id_migration_only_adds_ids_and_preserves_source_semantics() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-config-legacy-preserve-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    let original = "[settings]\ncompatibility_mode = \"off\"\nallow_clipboard = false\n\n# My production troubleshooting command\n[[expansion]]\ntrigger = \";health\"\nreplacement = \"systemctl --failed\"\n";
+    fs::write(&path, original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let loaded = Config::load_versioned(&path).unwrap();
+    let migrated = fs::read_to_string(&path).unwrap();
+
+    assert!(migrated.contains("compatibility_mode = \"off\""));
+    assert!(migrated.contains("allow_clipboard = false"));
+    assert!(migrated.contains("# My production troubleshooting command"));
+    assert!(migrated.contains("trigger = \";health\""));
+    assert!(migrated.contains("replacement = \"systemctl --failed\""));
+    assert!(migrated.contains(&format!("id = \"{}\"", loaded.config.expansion[0].id)));
+    assert!(!migrated.contains("max_buffer_chars"));
+    assert!(!migrated.contains("raw_capture_fallback_enabled"));
+    assert_eq!(loaded.source(), migrated);
+
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -1590,11 +1672,25 @@ fn read_only_loads_and_validation_never_rewrite_legacy_files() {
     let before = listing();
 
     let loaded = Config::load_read_only(&primary).unwrap();
+    let reloaded = Config::load_read_only(&primary).unwrap();
     assert_eq!(loaded.config.expansion.len(), 1);
     assert!(
         !loaded.config.expansion[0].id.is_empty(),
         "legacy snippets still get an in-memory ID"
     );
+    assert_eq!(
+        loaded.config.expansion[0].id, reloaded.config.expansion[0].id,
+        "read-only loads of the same source must retain the same compatibility identity"
+    );
+    let copied = directory.join("copied.toml");
+    fs::write(&copied, primary_text).unwrap();
+    fs::set_permissions(&copied, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_ne!(
+        loaded.config.expansion[0].id,
+        Config::load_read_only(&copied).unwrap().config.expansion[0].id,
+        "identical legacy text in a different source should have a separate identity"
+    );
+    fs::remove_file(copied).unwrap();
     Config::validate_library_files(&primary).unwrap();
     Config::validate_layer_files(&primary).unwrap();
 

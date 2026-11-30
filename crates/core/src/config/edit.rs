@@ -5,11 +5,91 @@ use serde::Serialize;
 use std::collections::HashMap;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
-pub(super) fn save_preserving_source(
+pub(super) fn render_mutation(
+    source: &str,
+    mutation: ConfigMutation,
+) -> Result<String, ConfigError> {
+    match mutation {
+        ConfigMutation::ReplaceConfig(updated) => {
+            render_preserving_source(&updated, &ConfigRevision(Arc::from(source)))
+        }
+        ConfigMutation::SetSetting { key, value } => {
+            let mut document = parse_document(source)?;
+            let item = serialize_item(&value)?;
+            settings_table_mut(&mut document)?.insert(key.as_toml_key(), item);
+            validate_mutated_document(document)
+        }
+        ConfigMutation::InheritSetting { key } => {
+            let mut document = parse_document(source)?;
+            if let Some(settings) = document.get_mut("settings") {
+                if let Some(table) = settings.as_table_mut() {
+                    table.remove(key.as_toml_key());
+                } else if let Some(table) =
+                    settings.as_value_mut().and_then(Value::as_inline_table_mut)
+                {
+                    table.remove(key.as_toml_key());
+                } else {
+                    return Err(ConfigError::FormatPreservingEdit);
+                }
+            }
+            validate_mutated_document(document)
+        }
+        ConfigMutation::UpdateSnippet(updated) => {
+            let mut config = Config::parse(source)?;
+            let snippet = config
+                .expansion
+                .iter_mut()
+                .find(|snippet| snippet.id == updated.id)
+                .ok_or(ConfigError::FormatPreservingEdit)?;
+            *snippet = updated;
+            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
+        }
+        ConfigMutation::AddSnippet(snippet) => {
+            let mut config = Config::parse(source)?;
+            config.expansion.push(snippet);
+            config.validate()?;
+            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
+        }
+        ConfigMutation::RemoveSnippet { id } => {
+            let mut config = Config::parse(source)?;
+            let previous_len = config.expansion.len();
+            config.expansion.retain(|snippet| snippet.id != id);
+            if config.expansion.len() == previous_len {
+                return Err(ConfigError::FormatPreservingEdit);
+            }
+            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
+        }
+        ConfigMutation::AssignMissingIds => {
+            let config = Config::parse(source)?;
+            let rendered = super::add_missing_expansion_ids(source, &config)?;
+            let parsed = Config::parse(&rendered)?;
+            parsed.validate()?;
+            Ok(rendered)
+        }
+        ConfigMutation::RestoreSource { source } => {
+            Config::parse(&source.0)?.validate()?;
+            Ok(source.0.to_string())
+        }
+    }
+}
+
+fn parse_document(source: &str) -> Result<DocumentMut, ConfigError> {
+    source
+        .parse::<DocumentMut>()
+        .map_err(|_| ConfigError::FormatPreservingEdit)
+}
+
+fn validate_mutated_document(document: DocumentMut) -> Result<String, ConfigError> {
+    let rendered = document.to_string();
+    Config::parse(&rendered)?.validate()?;
+    Ok(rendered)
+}
+
+fn render_preserving_source(
     updated: &Config,
-    path: impl AsRef<Path>,
     expected: &ConfigRevision,
-) -> Result<ConfigRevision, ConfigError> {
+) -> Result<String, ConfigError> {
+    updated.validate()?;
     let original = Config::parse(&expected.0)?;
     let mut document = expected
         .0
@@ -69,7 +149,7 @@ pub(super) fn save_preserving_source(
 
     let rendered = document.to_string();
     ensure_semantic_round_trip(&rendered, updated)?;
-    Config::save_text_if_revision_matches(path, &rendered, expected)
+    Ok(rendered)
 }
 
 fn ensure_semantic_round_trip(rendered: &str, updated: &Config) -> Result<(), ConfigError> {
@@ -88,12 +168,9 @@ fn patch_expansions(
 ) -> Result<(), ConfigError> {
     let mut source_tables = HashMap::new();
     if let Some(item) = document.get("expansion") {
-        let tables = item
-            .as_array_of_tables()
-            .ok_or(ConfigError::FormatPreservingEdit)?;
-        for table in tables.iter() {
-            let id = expansion_table_id(table).ok_or(ConfigError::FormatPreservingEdit)?;
-            source_tables.insert(id, table.clone());
+        for table in expansion_tables(item)? {
+            let id = expansion_table_id(&table).ok_or(ConfigError::FormatPreservingEdit)?;
+            source_tables.insert(id, table);
         }
     }
 
@@ -103,7 +180,7 @@ fn patch_expansions(
         .collect();
     let mut generated_by_id = HashMap::new();
     if let Some(item) = generated {
-        for table in generated_expansion_tables(item)? {
+        for table in expansion_tables(item)? {
             let id = expansion_table_id(&table).ok_or(ConfigError::FormatPreservingEdit)?;
             generated_by_id.insert(id, table);
         }
@@ -143,7 +220,10 @@ fn patch_expansions(
     Ok(())
 }
 
-fn generated_expansion_tables(item: &Item) -> Result<Vec<Table>, ConfigError> {
+/// Normalize both `[[expansion]]` tables and `expansion = [{...}]` inline
+/// tables for ID-based edits. Existing values are patched before the editor
+/// emits the normalized collection in the requested order.
+fn expansion_tables(item: &Item) -> Result<Vec<Table>, ConfigError> {
     if let Some(tables) = item.as_array_of_tables() {
         return Ok(tables.iter().cloned().collect());
     }
@@ -228,6 +308,27 @@ fn copy_item_decor(existing: &Item, replacement: &mut Item) {
 mod tests {
     use super::*;
 
+    const FIRST_ID: &str = "00000000-0000-4000-8000-000000000001";
+    const SECOND_ID: &str = "00000000-0000-4000-8000-000000000002";
+
+    fn edit_expansions(source: &str, updated: &Config) -> Result<String, ConfigError> {
+        let original = Config::parse(source)?;
+        let mut document = source
+            .parse::<DocumentMut>()
+            .map_err(|_| ConfigError::FormatPreservingEdit)?;
+        let generated =
+            toml_edit::ser::to_document(updated).map_err(|_| ConfigError::FormatPreservingEdit)?;
+        patch_expansions(
+            &mut document,
+            &original.expansion,
+            &updated.expansion,
+            generated.get("expansion"),
+        )?;
+        let rendered = document.to_string();
+        ensure_semantic_round_trip(&rendered, updated)?;
+        Ok(rendered)
+    }
+
     #[test]
     fn semantic_round_trip_rejects_a_dropped_setting_update() {
         let rendered = Config::parse("").unwrap();
@@ -238,6 +339,113 @@ mod tests {
             ensure_semantic_round_trip(&toml::to_string(&rendered).unwrap(), &updated),
             Err(ConfigError::FormatPreservingEdit)
         ));
+    }
+
+    #[test]
+    fn deleting_the_last_inline_snippet_keeps_an_empty_valid_collection() {
+        let source = format!(
+            "expansion = [{{ id = \"{FIRST_ID}\", trigger = \";hi\", replacement = \"Hello\" }}]\n"
+        );
+        let mut updated = Config::parse(&source).unwrap();
+        updated.expansion.clear();
+
+        let rendered = edit_expansions(&source, &updated).unwrap();
+        assert!(Config::parse(&rendered).unwrap().expansion.is_empty());
+    }
+
+    #[test]
+    fn adding_the_first_snippet_to_an_empty_config_works() {
+        let source = "# no snippets yet\n";
+        let updated = Config::parse(&format!(
+            "expansion = [{{ id = \"{FIRST_ID}\", trigger = \";hi\", replacement = \"Hello\" }}]\n"
+        ))
+        .unwrap();
+
+        let rendered = edit_expansions(source, &updated).unwrap();
+        assert_eq!(
+            Config::parse(&rendered).unwrap().expansion,
+            updated.expansion
+        );
+    }
+
+    #[test]
+    fn reordering_inline_snippets_preserves_the_requested_order() {
+        let source = format!(
+            "expansion = [\n  {{ id = \"{FIRST_ID}\", trigger = \";hi\", replacement = \"Hello\" }},\n  {{ id = \"{SECOND_ID}\", trigger = \";bye\", replacement = \"Goodbye\" }}\n]\n"
+        );
+        let mut updated = Config::parse(&source).unwrap();
+        updated.expansion.reverse();
+
+        let rendered = edit_expansions(&source, &updated).unwrap();
+        assert_eq!(
+            Config::parse(&rendered).unwrap().expansion,
+            updated.expansion
+        );
+    }
+
+    #[test]
+    fn set_default_and_inherit_remain_distinct_source_mutations() {
+        let source = "[settings]\nallow_clipboard = true\n";
+        let set_default = render_mutation(
+            source,
+            ConfigMutation::SetSetting {
+                key: SettingKey::CompatibilityMode,
+                value: toml::Value::String("off".into()),
+            },
+        )
+        .unwrap();
+        assert!(set_default.contains("compatibility_mode = \"off\""));
+        assert_eq!(
+            Config::parse(&set_default)
+                .unwrap()
+                .settings
+                .compatibility_mode,
+            CompatibilityMode::Off
+        );
+
+        let inherited = render_mutation(
+            &set_default,
+            ConfigMutation::InheritSetting {
+                key: SettingKey::CompatibilityMode,
+            },
+        )
+        .unwrap();
+        assert!(!inherited.contains("compatibility_mode"));
+        assert_eq!(
+            Config::parse(&inherited)
+                .unwrap()
+                .settings
+                .compatibility_mode,
+            CompatibilityMode::Off
+        );
+    }
+
+    #[test]
+    fn update_snippet_mutation_keeps_unrelated_source_comments() {
+        let source = format!(
+            "# operational note stays attached to the library\n[[expansion]]\nid = \"{FIRST_ID}\"\ntrigger = \";hi\"\nreplacement = \"Hello\"\n\n# second entry stays intact\n[[expansion]]\nid = \"{SECOND_ID}\"\ntrigger = \";bye\"\nreplacement = \"Goodbye\"\n"
+        );
+        let mut config = Config::parse(&source).unwrap();
+        let mut updated = config.expansion[0].clone();
+        updated.description = "Greeting".into();
+        config.expansion[0] = updated.clone();
+
+        let rendered = render_mutation(&source, ConfigMutation::UpdateSnippet(updated)).unwrap();
+        assert!(rendered.contains("# operational note stays attached to the library"));
+        assert!(rendered.contains("# second entry stays intact"));
+        assert_eq!(
+            Config::parse(&rendered).unwrap().expansion,
+            config.expansion
+        );
+    }
+
+    #[test]
+    fn id_assignment_mutation_only_inserts_ids_into_legacy_source() {
+        let source = "[settings]\ncompatibility_mode = \"off\"\n\n# keep this note\n[[expansion]]\ntrigger = \";hello\"\nreplacement = \"Hello\"\n";
+        let rendered = render_mutation(source, ConfigMutation::AssignMissingIds).unwrap();
+        assert!(rendered.contains("compatibility_mode = \"off\""));
+        assert!(rendered.contains("# keep this note"));
+        assert!(Config::parse(&rendered).unwrap().expansion[0].id.len() == 36);
     }
 }
 

@@ -6,16 +6,39 @@ pub(crate) fn estimated_key_event_latency_ms(chars: usize, chars_per_second: u32
 }
 
 impl GuiApp {
-    fn preview_export_class(&self) -> Option<wayexpand_core::ClipboardContentClass> {
+    pub(crate) fn preview_export_class(&mut self) -> Option<wayexpand_core::ClipboardContentClass> {
+        if self.preview_library_revision != self.config_revision {
+            self.preview_library_snippets = self.config.includable_snippets();
+            self.preview_library_revision = self.config_revision.clone();
+        }
         let draft = self.draft.as_ref()?;
-        Some(wayexpand_core::classify_clipboard_content(
+        if let Some((library_revision, revision, replacement, command_backed, class)) =
+            &self.preview_class_cache
+        {
+            if library_revision == &self.preview_library_revision
+                && *revision == self.preview_revision
+                && replacement == &draft.replacement
+                && *command_backed == draft.command_enabled
+            {
+                return Some(*class);
+            }
+        }
+        let class = wayexpand_core::classify_clipboard_content(
             &draft.replacement,
             &self.preview_library_snippets,
             draft.command_enabled,
-        ))
+        );
+        self.preview_class_cache = Some((
+            self.preview_library_revision.clone(),
+            self.preview_revision,
+            draft.replacement.clone(),
+            draft.command_enabled,
+            class,
+        ));
+        Some(class)
     }
 
-    fn preview_export_allowed(&self, refresh_policy: bool) -> bool {
+    fn preview_export_allowed(&mut self, refresh_policy: bool) -> bool {
         let Some(class) = self.preview_export_class() else {
             return false;
         };

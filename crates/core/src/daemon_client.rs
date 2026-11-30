@@ -5,7 +5,7 @@ use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 
@@ -347,8 +347,7 @@ impl DaemonClient {
             }
         })?;
         stream
-            .set_read_timeout(Some(self.io_timeout))
-            .and_then(|()| stream.set_write_timeout(Some(self.io_timeout)))
+            .set_write_timeout(Some(self.io_timeout))
             .map_err(|source| DaemonClientError::Configure { source })?;
         stream
             .write_all(command.as_bytes())
@@ -356,10 +355,7 @@ impl DaemonClient {
             .map_err(|source| DaemonClientError::Send { source })?;
 
         let mut response = Vec::with_capacity(CONTROL_MAX_RESPONSE_BYTES);
-        let read_result = stream
-            .take((CONTROL_MAX_RESPONSE_BYTES + 1) as u64)
-            .read_to_end(&mut response)
-            .map(|_| ());
+        let read_result = read_response_until(&mut stream, &mut response, self.io_timeout);
         decode_response(response, read_result)
     }
 
@@ -370,6 +366,46 @@ impl DaemonClient {
     pub fn execute(&self, operation: DaemonOperation) -> Result<String, DaemonClientError> {
         let command = encode_operation(&operation)?;
         self.request(&command)
+    }
+}
+
+fn read_response_until(
+    stream: &mut UnixStream,
+    response: &mut Vec<u8>,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "daemon response exceeded the total read deadline",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let remaining_bytes = CONTROL_MAX_RESPONSE_BYTES + 1 - response.len();
+        let read_len = chunk.len().min(remaining_bytes);
+        match stream.read(&mut chunk[..read_len]) {
+            Ok(0) => return Ok(()),
+            Ok(count) => {
+                response.extend_from_slice(&chunk[..count]);
+                if response.len() > CONTROL_MAX_RESPONSE_BYTES {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "daemon response exceeded the total read deadline",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -582,6 +618,44 @@ mod tests {
         server.join().expect("server thread");
         fs::remove_file(socket).expect("remove test socket");
         assert_eq!(response, "state=running\n");
+    }
+
+    #[test]
+    fn trickling_daemon_response_cannot_outlast_the_total_deadline() {
+        let socket =
+            std::env::temp_dir().join(format!("wayexpand-trickle-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).expect("bind test socket");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept test client");
+            let mut command = [0_u8; 7];
+            stream.read_exact(&mut command).expect("read command");
+            assert_eq!(&command, b"status\n");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if stream.write_all(b"x").is_err() {
+                    break;
+                }
+                // Each byte arrives well inside the client's total timeout.
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let client = DaemonClient {
+            socket_path: socket.clone(),
+            io_timeout: Duration::from_millis(300),
+        };
+        let started = Instant::now();
+        let error = client.status().unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(matches!(
+            error,
+            DaemonClientError::Read { source }
+                if matches!(source.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+        ));
+        assert!(elapsed < Duration::from_secs(1), "read took {elapsed:?}");
+        server.join().expect("server thread");
+        fs::remove_file(socket).expect("remove test socket");
     }
 
     #[test]

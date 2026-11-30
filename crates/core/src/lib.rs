@@ -55,14 +55,16 @@ pub use backend::{
 pub use capabilities::{all_capabilities, Capabilities, TextMethod};
 pub use clipboard_policy::{
     classify_clipboard_content, clipboard_action_allowed, ClipboardAction, ClipboardContentClass,
+    TemplateCapability, TemplateDependencyMetadata,
 };
 pub use config::relative_output_path;
 pub use config::{
     is_reserved_process_app_id, validate_command_config, AppFilter, ClipboardMode, CommandConfig,
-    CommandEnvironment, CompatibilityMode, Config, ConfigError, ConfigRevision, ExpansionConfig,
-    ExpansionDelivery, FontScale, HotkeyConfig, LoadedConfig, MatchMode, OrganizationPolicy,
-    Settings, TerminalPaste, ValidatedConfig, DEFAULT_KEYSTROKE_MAX_CHARS, MAX_KEYSTROKE_MAX_CHARS,
-    PROCESS_EXECUTABLE_APP_ID_PREFIX, PROCESS_NAME_APP_ID_PREFIX,
+    CommandEnvironment, CompatibilityMode, Config, ConfigError, ConfigMutation, ConfigRevision,
+    ExpansionConfig, ExpansionDelivery, FontScale, HotkeyConfig, LoadedConfig, MatchMode,
+    OrganizationPolicy, SettingKey, Settings, TerminalPaste, ValidatedConfig,
+    DEFAULT_KEYSTROKE_MAX_CHARS, MAX_KEYSTROKE_MAX_CHARS, PROCESS_EXECUTABLE_APP_ID_PREFIX,
+    PROCESS_NAME_APP_ID_PREFIX,
 };
 pub use daemon_client::{
     parse_insert_scheduled_id, DaemonClient, DaemonClientError, DaemonFocus, DaemonOperation,

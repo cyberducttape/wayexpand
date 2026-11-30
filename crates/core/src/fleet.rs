@@ -607,15 +607,24 @@ impl FleetConfig {
                     .into_iter()
                     .filter_map(Layer::default_dir)
                     .collect();
-                let mut fallback_paths = best_effort_failure_paths(roots);
+                let mut fallback = best_effort_failure_paths(roots);
                 // Trust material is never sampled under the general source
                 // budget: a large snippet tree cannot evict signer and pack
                 // authentication metadata from the fallback signature.
                 if policy.require_signed_packs {
-                    fallback_paths.push(PathBuf::from(&policy.pack_signers_file));
+                    fallback
+                        .paths
+                        .push(PathBuf::from(&policy.pack_signers_file));
                 }
-                fallback_paths.extend(best_effort_pack_trust_paths());
-                Self::failed_discovery_signature(&error.to_string(), policy, fallback_paths)
+                let trust = best_effort_pack_trust_paths();
+                fallback.paths.extend(trust.paths);
+                fallback.truncated |= trust.truncated;
+                Self::failed_discovery_signature(
+                    &error.to_string(),
+                    policy,
+                    fallback.paths,
+                    fallback.truncated,
+                )
             }
         }
     }
@@ -624,6 +633,7 @@ impl FleetConfig {
         error: &str,
         policy: &OrganizationPolicy,
         paths: impl IntoIterator<Item = PathBuf>,
+        truncated: bool,
     ) -> u64 {
         let mut hasher = DefaultHasher::new();
         error.hash(&mut hasher);
@@ -631,6 +641,7 @@ impl FleetConfig {
             .unwrap_or_default()
             .hash(&mut hasher);
         Self::source_metadata_signature(paths).hash(&mut hasher);
+        truncated.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -956,7 +967,12 @@ impl FleetConfig {
 /// Collect a bounded metadata snapshot when normal discovery fails partway
 /// through. This is intentionally best-effort: its purpose is to notice
 /// changes that can repair or alter the failed generation, not admit content.
-fn best_effort_failure_paths(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+struct FailurePathSnapshot {
+    paths: Vec<PathBuf>,
+    truncated: bool,
+}
+
+fn best_effort_failure_paths(roots: impl IntoIterator<Item = PathBuf>) -> FailurePathSnapshot {
     use crate::limits::MAX_FLEET_FILES;
     best_effort_failure_paths_with_limit(roots, MAX_FLEET_FILES)
 }
@@ -964,15 +980,16 @@ fn best_effort_failure_paths(roots: impl IntoIterator<Item = PathBuf>) -> Vec<Pa
 fn best_effort_failure_paths_with_limit(
     roots: impl IntoIterator<Item = PathBuf>,
     maximum_entries: usize,
-) -> Vec<PathBuf> {
+) -> FailurePathSnapshot {
     use crate::limits::MAX_FLEET_DIRECTORY_DEPTH;
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::VecDeque;
 
     let mut paths = Vec::new();
     let mut roots: Vec<_> = roots.into_iter().collect();
     roots.sort();
     let mut pending: VecDeque<_> = roots.into_iter().map(|path| (path, 0usize)).collect();
     let mut visited = 0usize;
+    let mut truncated = false;
     while let Some((directory, depth)) = pending.pop_front() {
         let Ok(metadata) = fs::symlink_metadata(&directory) else {
             paths.push(directory);
@@ -987,28 +1004,26 @@ fn best_effort_failure_paths_with_limit(
         }
         let remaining = maximum_entries.saturating_sub(visited);
         if remaining == 0 {
-            return paths;
+            truncated = true;
+            break;
         }
         let Ok(entries) = fs::read_dir(directory) else {
             continue;
         };
-        // Keep only the lexicographically earliest entries that fit the
-        // remaining budget. Directory iteration order is unspecified, so
-        // sorting a full directory would make the failure path unbounded.
-        let mut selected = BTreeMap::new();
-        for entry in entries.filter_map(Result::ok) {
-            let name = entry.file_name();
-            if selected.len() < remaining {
-                selected.insert(name, entry);
-            } else if selected
-                .last_key_value()
-                .is_some_and(|(last, _)| name < *last)
-            {
-                selected.pop_last();
-                selected.insert(name, entry);
+        // Limit iterator advancement itself, not only retained memory. If
+        // another entry exists beyond the budget, mark this snapshot partial;
+        // periodic generation checks will retry discovery later.
+        let mut selected = Vec::with_capacity(remaining.min(256));
+        for entry in entries.take(remaining.saturating_add(1)) {
+            let Ok(entry) = entry else { continue };
+            if selected.len() == remaining {
+                truncated = true;
+                break;
             }
+            selected.push(entry);
         }
-        for (_, entry) in selected {
+        selected.sort_by_key(|entry| entry.file_name());
+        for entry in selected {
             visited += 1;
             let path = entry.path();
             let Ok(metadata) = fs::symlink_metadata(&path) else {
@@ -1021,31 +1036,45 @@ fn best_effort_failure_paths_with_limit(
             paths.push(path);
         }
     }
-    paths
+    FailurePathSnapshot { paths, truncated }
 }
 
 /// Collect manifest and signature metadata separately from the general file
-/// traversal. The pack-directory bound is applied deterministically, while
-/// signer material itself is added directly by the caller.
-fn best_effort_pack_trust_paths() -> Vec<PathBuf> {
+/// traversal. Pack-root enumeration has an independent effort cap. If it is
+/// reached, the returned snapshot is marked partial so failed-generation retry
+/// logic can reconsider it; signer material itself is added directly by the
+/// caller and never consumes this budget.
+fn best_effort_pack_trust_paths() -> FailurePathSnapshot {
     let Some(root) = Layer::Pack.default_dir() else {
-        return Vec::new();
+        return FailurePathSnapshot {
+            paths: Vec::new(),
+            truncated: false,
+        };
     };
     best_effort_pack_trust_paths_at(&root)
 }
 
-fn best_effort_pack_trust_paths_at(root: &Path) -> Vec<PathBuf> {
+fn best_effort_pack_trust_paths_at(root: &Path) -> FailurePathSnapshot {
     use crate::limits::MAX_FLEET_PACKS;
     use std::collections::BTreeSet;
 
     let mut paths = Vec::new();
     let mut pack_dirs = BTreeSet::new();
+    let mut truncated = false;
     if fs::symlink_metadata(root)
         .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
     {
         pack_dirs.insert(root.to_path_buf());
+        // Always include the root pack's own trust metadata directly.
+        paths.push(root.join(crate::pack::MANIFEST_FILE));
+        paths.push(root.join(crate::pack::SIGNATURE_FILE));
         if let Ok(entries) = fs::read_dir(root) {
-            for entry in entries.filter_map(Result::ok) {
+            for (index, entry) in entries.take(MAX_FLEET_PACKS.saturating_add(1)).enumerate() {
+                if index >= MAX_FLEET_PACKS {
+                    truncated = true;
+                    break;
+                }
+                let Ok(entry) = entry else { continue };
                 let path = entry.path();
                 if fs::symlink_metadata(&path)
                     .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
@@ -1064,7 +1093,7 @@ fn best_effort_pack_trust_paths_at(root: &Path) -> Vec<PathBuf> {
         paths.push(directory.join(crate::pack::MANIFEST_FILE));
         paths.push(directory.join(crate::pack::SIGNATURE_FILE));
     }
-    paths
+    FailurePathSnapshot { paths, truncated }
 }
 
 /// Merges configuration from multiple layers with duplicate detection.
@@ -2242,13 +2271,15 @@ disable_commands = true
         let before = FleetConfig::failed_discovery_signature(
             stable_error,
             &policy,
-            best_effort_failure_paths([root.join("packs"), signers.clone()]),
+            best_effort_failure_paths([root.join("packs"), signers.clone()]).paths,
+            false,
         );
         fs::write(&signature, "signature two with changed length").unwrap();
         let after = FleetConfig::failed_discovery_signature(
             stable_error,
             &policy,
-            best_effort_failure_paths([root.join("packs"), signers]),
+            best_effort_failure_paths([root.join("packs"), signers]).paths,
+            false,
         );
         assert_ne!(before, after);
         fs::remove_dir_all(root).unwrap();
@@ -2270,9 +2301,9 @@ disable_commands = true
         }
         let first = best_effort_failure_paths_with_limit([root.clone()], 1);
         let second = best_effort_failure_paths_with_limit([root.clone()], 1);
-        assert_eq!(first, second);
-        assert!(first.contains(&root.join("a.toml")));
-        assert!(!first.contains(&root.join("b.toml")));
+        assert_eq!(first.paths, second.paths);
+        assert_eq!(first.paths.len(), 2); // root plus one retained entry
+        assert!(first.truncated);
 
         // The general tree budget is exhausted, but the configured signer
         // file remains an independent input to the failure signature.
@@ -2283,13 +2314,17 @@ disable_commands = true
             pack_signers_file: signers.display().to_string(),
             ..OrganizationPolicy::default()
         };
-        let mut sampled = first;
+        let mut sampled = first.paths;
         sampled.push(signers.clone());
-        let before = FleetConfig::failed_discovery_signature("over limit", &policy, sampled);
+        let before =
+            FleetConfig::failed_discovery_signature("over limit", &policy, sampled.clone(), true);
+        let complete =
+            FleetConfig::failed_discovery_signature("over limit", &policy, sampled, false);
+        assert_ne!(before, complete);
         fs::write(&signers, "alice key-two with a new revision").unwrap();
-        let mut sampled = best_effort_failure_paths_with_limit([root.clone()], 1);
+        let mut sampled = best_effort_failure_paths_with_limit([root.clone()], 1).paths;
         sampled.push(signers);
-        let after = FleetConfig::failed_discovery_signature("over limit", &policy, sampled);
+        let after = FleetConfig::failed_discovery_signature("over limit", &policy, sampled, true);
         assert_ne!(before, after);
         fs::remove_dir_all(root).unwrap();
     }
@@ -2311,10 +2346,41 @@ disable_commands = true
         fs::write(root.join("a.toml"), "snippet").unwrap();
 
         let sampled = best_effort_failure_paths_with_limit([root.clone()], 1);
-        assert!(!sampled.contains(&pack.join(crate::pack::SIGNATURE_FILE)));
+        assert!(!sampled
+            .paths
+            .contains(&pack.join(crate::pack::SIGNATURE_FILE)));
         let trust = best_effort_pack_trust_paths_at(&root);
-        assert!(trust.contains(&pack.join(crate::pack::MANIFEST_FILE)));
-        assert!(trust.contains(&pack.join(crate::pack::SIGNATURE_FILE)));
+        assert!(trust.paths.contains(&pack.join(crate::pack::MANIFEST_FILE)));
+        assert!(trust
+            .paths
+            .contains(&pack.join(crate::pack::SIGNATURE_FILE)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pack_trust_discovery_bounds_enumeration_and_marks_truncation() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-fleet-trust-budget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        for index in 0..crate::limits::MAX_FLEET_PACKS + 8 {
+            fs::create_dir(root.join(format!("pack-{index:04}"))).unwrap();
+        }
+
+        let snapshot = best_effort_pack_trust_paths_at(&root);
+        assert!(snapshot.truncated);
+        assert!(snapshot.paths.len() <= 2 + crate::limits::MAX_FLEET_PACKS * 2);
+        assert!(snapshot
+            .paths
+            .contains(&root.join(crate::pack::MANIFEST_FILE)));
+        assert!(snapshot
+            .paths
+            .contains(&root.join(crate::pack::SIGNATURE_FILE)));
         fs::remove_dir_all(root).unwrap();
     }
 

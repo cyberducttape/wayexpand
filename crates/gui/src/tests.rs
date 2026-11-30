@@ -1233,12 +1233,7 @@ fn changes_queued_behind_a_save_in_flight_are_all_kept() {
         },
     );
 
-    let result = runtime::save_config(
-        path.clone(),
-        first,
-        app.config_document.clone(),
-        app.config_revision.clone(),
-    );
+    let result = runtime::save_config(path.clone(), first, app.config_revision.clone());
     app.finish_save(9, result);
 
     let saved = Config::load(&path).unwrap();
@@ -1710,12 +1705,7 @@ fn a_save_that_finishes_after_newer_edits_still_updates_the_loaded_config() {
         "latest"
     );
     app.invalidate_preview();
-    let result = runtime::save_config(
-        path.clone(),
-        candidate,
-        app.config_document.clone(),
-        app.config_revision.clone(),
-    );
+    let result = runtime::save_config(path.clone(), candidate, app.config_revision.clone());
     app.finish_save(41, result);
 
     assert_eq!(app.config.expansion[0].replacement, "latest");
@@ -1832,9 +1822,42 @@ fn compatibility_consent_is_saved_and_withdrawn_from_the_settings_editor() {
         Config::load(&path).unwrap().settings.compatibility_mode,
         wayexpand_core::CompatibilityMode::Off
     );
-    assert!(!fs::read_to_string(&path)
+    assert!(fs::read_to_string(&path)
         .unwrap()
-        .contains("compatibility_mode"));
+        .contains("compatibility_mode = \"off\""));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn unrelated_gui_save_preserves_explicit_default_safety_settings() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-gui-explicit-default-settings-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    fs::write(
+        &path,
+        "[settings]\ncompatibility_mode = \"off\"\nallow_clipboard = false\nraw_capture_fallback_enabled = false\nterminal_paste = \"off\"\n\n[[expansion]]\nid = \"00000000-0000-4000-8000-000000000001\"\ntrigger = \";hello\"\nreplacement = \"Hello\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.draft.as_mut().unwrap().description = "Edited without changing safety policy".into();
+    app.save_selected();
+
+    let source = fs::read_to_string(&path).unwrap();
+    assert!(source.contains("compatibility_mode = \"off\""));
+    assert!(source.contains("allow_clipboard = false"));
+    assert!(source.contains("raw_capture_fallback_enabled = false"));
+    assert!(source.contains("terminal_paste = \"off\""));
+    assert_eq!(
+        Config::load(&path).unwrap().expansion[0].description,
+        "Edited without changing safety policy"
+    );
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1905,7 +1928,7 @@ fn a_non_numeric_buffer_limit_is_reported_without_touching_the_configuration() {
 }
 
 #[test]
-fn keystroke_limit_is_saved_validated_and_omitted_at_its_default() {
+fn keystroke_limit_is_saved_validated_and_preserved_at_its_default() {
     let directory =
         std::env::temp_dir().join(format!("wayexpand-gui-keystroke-{}", std::process::id()));
     let _ = fs::remove_dir_all(&directory);
@@ -1939,7 +1962,11 @@ fn keystroke_limit_is_saved_validated_and_omitted_at_its_default() {
 
     app.settings_keystroke_limit = "8".into();
     app.save_settings(&egui::Context::default());
-    assert!(!fs::read_to_string(&path)
+    assert_eq!(
+        Config::load(&path).unwrap().settings.keystroke_max_chars,
+        Settings::default().keystroke_max_chars
+    );
+    assert!(fs::read_to_string(&path)
         .unwrap()
         .contains("keystroke_max_chars"));
     fs::remove_dir_all(directory).unwrap();
@@ -2794,12 +2821,7 @@ fn runtime_disconnect_applies_queued_save_completion_before_retaining_pending_ed
         }
     ));
     let request_id = app.pending_save.as_ref().unwrap().request_id;
-    let result = runtime::save_config(
-        path.clone(),
-        candidate,
-        app.config_document.clone(),
-        app.config_revision.clone(),
-    );
+    let result = runtime::save_config(path.clone(), candidate, app.config_revision.clone());
     completion_sender
         .send(runtime::Completion::ConfigSaved { request_id, result })
         .unwrap();
@@ -4341,6 +4363,10 @@ fn live_ibus_reading(
             config_reload_failures: 0,
             config_reload_error: None,
             engines: 1,
+            context_owners: 1,
+            context_limit: 256,
+            context_admission_rejections: 0,
+            stale_contexts_reaped: 0,
             totals: IbusTotals::default(),
             recent_fields: Vec::new(),
             recent_outputs: Vec::new(),
@@ -4624,6 +4650,10 @@ fn gnome_route_readiness_follows_the_engine_not_the_companion_daemon() {
                 config_reload_failures: 0,
                 config_reload_error: None,
                 engines: 1,
+                context_owners: 1,
+                context_limit: 256,
+                context_admission_rejections: 0,
+                stale_contexts_reaped: 0,
                 totals: IbusTotals::default(),
                 recent_fields: Vec::new(),
                 recent_outputs: Vec::new(),

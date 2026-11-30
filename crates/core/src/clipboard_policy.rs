@@ -1,6 +1,9 @@
 //! Shared clipboard decisions for rendered snippet content.
 
 use crate::{OrganizationPolicy, SnippetLibrary};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+const MAX_CLIPBOARD_ANALYSIS_OPERATIONS: usize = 250_000;
 
 /// Privacy-relevant origins retained with rendered replacement text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +53,212 @@ impl ClipboardContentClass {
     pub(crate) fn mark_unclassified(&mut self) {
         self.unclassified = true;
     }
+
+    fn merge(&mut self, other: Self) {
+        self.clipboard_dependent |= other.clipboard_dependent;
+        self.secret_dependent |= other.secret_dependent;
+        self.unclassified |= other.unclassified;
+    }
+}
+
+/// Static capabilities referenced by a compiled template dependency graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TemplateCapability {
+    Clipboard,
+    Environment,
+    Forms,
+    SessionContext,
+}
+
+impl TemplateCapability {
+    pub const fn manifest_name(self) -> &'static str {
+        match self {
+            Self::Clipboard => "clipboard",
+            Self::Environment => "env",
+            Self::Forms => "forms",
+            Self::SessionContext => "session_context",
+        }
+    }
+}
+
+/// Generation-stable properties of one template and its static snippet
+/// includes. Dynamic values are deliberately not rendered or cached here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateDependencyMetadata {
+    pub clipboard_class: ClipboardContentClass,
+    pub required_capabilities: Vec<TemplateCapability>,
+    pub dependency_ids: Vec<String>,
+    pub maximum_include_depth: usize,
+    /// False when include resolution, cycle detection, parsing, or the
+    /// bounded analysis budget prevented a complete dependency result.
+    pub complete: bool,
+}
+
+#[derive(Clone)]
+struct DependencyAnalysis {
+    clipboard_class: ClipboardContentClass,
+    required_capabilities: BTreeSet<TemplateCapability>,
+    dependency_ids: BTreeSet<String>,
+    maximum_include_depth: usize,
+    complete: bool,
+}
+
+impl DependencyAnalysis {
+    fn public_text() -> Self {
+        Self {
+            clipboard_class: ClipboardContentClass::public_text(),
+            required_capabilities: BTreeSet::new(),
+            dependency_ids: BTreeSet::new(),
+            maximum_include_depth: 0,
+            complete: true,
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.clipboard_class.merge(other.clipboard_class);
+        self.required_capabilities
+            .extend(other.required_capabilities);
+        self.dependency_ids.extend(other.dependency_ids);
+        self.maximum_include_depth = self.maximum_include_depth.max(other.maximum_include_depth);
+        self.complete &= other.complete;
+    }
+
+    fn into_metadata(self, command_backed: bool) -> TemplateDependencyMetadata {
+        let mut clipboard_class = self.clipboard_class;
+        if command_backed || !self.complete {
+            clipboard_class.mark_unclassified();
+        }
+        TemplateDependencyMetadata {
+            clipboard_class,
+            required_capabilities: self.required_capabilities.into_iter().collect(),
+            dependency_ids: self.dependency_ids.into_iter().collect(),
+            maximum_include_depth: self.maximum_include_depth,
+            complete: self.complete,
+        }
+    }
+}
+
+/// Memoized static dependency analysis tied to one immutable snippet library.
+/// Validation runs it once per generation; engine, picker, and pack consumers
+/// reuse the resulting properties without recursively reparsing includes.
+pub(crate) struct TemplateDependencyIndex<'a> {
+    snippets: &'a SnippetLibrary,
+    snippet_ids: &'a HashMap<String, String>,
+    memo: HashMap<String, DependencyAnalysis>,
+    visiting: HashSet<String>,
+    remaining_operations: usize,
+}
+
+impl<'a> TemplateDependencyIndex<'a> {
+    pub(crate) fn new(
+        snippets: &'a SnippetLibrary,
+        snippet_ids: &'a HashMap<String, String>,
+    ) -> Self {
+        Self {
+            snippets,
+            snippet_ids,
+            memo: HashMap::new(),
+            visiting: HashSet::new(),
+            remaining_operations: MAX_CLIPBOARD_ANALYSIS_OPERATIONS,
+        }
+    }
+
+    pub(crate) fn analyze(
+        &mut self,
+        template: &str,
+        command_backed: bool,
+    ) -> TemplateDependencyMetadata {
+        let analysis = self.analyze_template(template);
+        analysis.into_metadata(command_backed)
+    }
+
+    fn analyze_snippet(&mut self, trigger: &str) -> DependencyAnalysis {
+        if let Some(analysis) = self.memo.get(trigger) {
+            return analysis.clone();
+        }
+        if !self.visiting.insert(trigger.to_owned()) {
+            let mut analysis = DependencyAnalysis::public_text();
+            analysis.complete = false;
+            analysis.clipboard_class.mark_unclassified();
+            return analysis;
+        }
+        let mut analysis = match self.snippets.get(trigger) {
+            Some(included) => self.analyze_template(included),
+            None => {
+                let mut unresolved = DependencyAnalysis::public_text();
+                unresolved.complete = false;
+                unresolved.clipboard_class.mark_unclassified();
+                unresolved
+            }
+        };
+        self.visiting.remove(trigger);
+        analysis.maximum_include_depth = analysis.maximum_include_depth.saturating_add(1);
+        if let Some(id) = self.snippet_ids.get(trigger) {
+            analysis.dependency_ids.insert(id.clone());
+        }
+        if analysis.maximum_include_depth > crate::template::MAX_INCLUDE_DEPTH {
+            analysis.complete = false;
+            analysis.clipboard_class.mark_unclassified();
+        }
+        self.memo.insert(trigger.to_owned(), analysis.clone());
+        analysis
+    }
+
+    fn analyze_template(&mut self, template: &str) -> DependencyAnalysis {
+        let mut analysis = DependencyAnalysis::public_text();
+        let mut completed = true;
+        crate::template::visit_parsed_template_variables(template, |variable| {
+            if self.remaining_operations == 0 {
+                completed = false;
+                return false;
+            }
+            self.remaining_operations -= 1;
+            match variable {
+                crate::template::ParsedTemplateVariable::Clipboard => {
+                    analysis.clipboard_class.clipboard_dependent = true;
+                    analysis
+                        .required_capabilities
+                        .insert(TemplateCapability::Clipboard);
+                }
+                crate::template::ParsedTemplateVariable::Environment => {
+                    analysis.clipboard_class.secret_dependent = true;
+                    analysis
+                        .required_capabilities
+                        .insert(TemplateCapability::Environment);
+                }
+                crate::template::ParsedTemplateVariable::SessionContext => {
+                    // Host/session context has no explicit sensitivity
+                    // declaration in the template schema. Keep it out of
+                    // manual clipboard export until classified.
+                    analysis.clipboard_class.mark_unclassified();
+                    analysis
+                        .required_capabilities
+                        .insert(TemplateCapability::SessionContext);
+                }
+                crate::template::ParsedTemplateVariable::Snippet(trigger) => {
+                    let nested = self.analyze_snippet(&trigger);
+                    analysis.merge(nested);
+                }
+                crate::template::ParsedTemplateVariable::FormField => {
+                    analysis
+                        .required_capabilities
+                        .insert(TemplateCapability::Forms);
+                }
+                crate::template::ParsedTemplateVariable::Cursor
+                | crate::template::ParsedTemplateVariable::Other => {}
+                crate::template::ParsedTemplateVariable::Invalid => {
+                    analysis.complete = false;
+                    analysis.clipboard_class.mark_unclassified();
+                }
+            }
+            true
+        });
+        if !completed {
+            analysis.complete = false;
+            analysis.clipboard_class.mark_unclassified();
+        }
+        analysis
+    }
 }
 
 /// Distinguishes a user-directed copy from previews and delivery through a
@@ -68,58 +277,10 @@ pub fn classify_clipboard_content(
     snippets: &SnippetLibrary,
     command_backed: bool,
 ) -> ClipboardContentClass {
-    let mut class = ClipboardContentClass::public_text();
-    if command_backed {
-        class.mark_unclassified();
-        return class;
-    }
-    let mut visiting = std::collections::HashSet::new();
-    classify_template(template, snippets, &mut visiting, 0, &mut class);
-    class
-}
-
-fn classify_template(
-    template: &str,
-    snippets: &SnippetLibrary,
-    visiting: &mut std::collections::HashSet<String>,
-    depth: usize,
-    class: &mut ClipboardContentClass,
-) {
-    if depth > 8 {
-        class.mark_unclassified();
-        return;
-    }
-    for variable in crate::template::parsed_template_variables(template) {
-        match variable {
-            crate::template::ParsedTemplateVariable::Clipboard => {
-                class.clipboard_dependent = true;
-            }
-            crate::template::ParsedTemplateVariable::Environment => {
-                class.secret_dependent = true;
-            }
-            crate::template::ParsedTemplateVariable::SessionContext => {
-                // Host/session context has no explicit sensitivity
-                // declaration in the template schema. Keep it out of manual
-                // clipboard export until it can be classified.
-                class.mark_unclassified();
-            }
-            crate::template::ParsedTemplateVariable::Snippet(trigger) => {
-                if !visiting.insert(trigger.to_owned()) {
-                    class.mark_unclassified();
-                    continue;
-                }
-                if let Some(included) = snippets.get(&trigger) {
-                    classify_template(included, snippets, visiting, depth + 1, class);
-                } else {
-                    class.mark_unclassified();
-                }
-                visiting.remove(&trigger);
-            }
-            crate::template::ParsedTemplateVariable::FormField
-            | crate::template::ParsedTemplateVariable::Other => {}
-            crate::template::ParsedTemplateVariable::Invalid => class.mark_unclassified(),
-        }
-    }
+    let ids = HashMap::new();
+    TemplateDependencyIndex::new(snippets, &ids)
+        .analyze(template, command_backed)
+        .clipboard_class
 }
 
 /// The shared authorization decision for clipboard-related snippet surfaces.
@@ -176,6 +337,22 @@ mod tests {
     }
 
     #[test]
+    fn classification_memoizes_branching_include_graphs() {
+        let mut snippets = SnippetLibrary::new();
+        for level in 0..7 {
+            snippets.insert(
+                format!("t{level}"),
+                format!("{{{{snippet:t{}}}}}", level + 1).repeat(10).into(),
+            );
+        }
+        snippets.insert("t7".into(), "{{env:TOKEN}}".into());
+
+        let class = classify_clipboard_content("{{snippet:t0}}", &snippets, false);
+        assert!(class.uses_secret());
+        assert!(!class.is_safe_for_manual_export());
+    }
+
+    #[test]
     fn shell_quoting_preserves_context_and_environment_classification() {
         let snippets = SnippetLibrary::default();
         for template in ["{{context:remote_host}}", "{{shellq:context:remote_host}}"] {
@@ -188,6 +365,42 @@ mod tests {
             assert!(class.uses_secret(), "{template}");
             assert!(!class.is_safe_for_manual_export(), "{template}");
         }
+    }
+
+    #[test]
+    fn dependency_metadata_resolves_capabilities_and_ids_once_per_graph() {
+        let snippets = SnippetLibrary::from([
+            ("header".into(), "{{snippet:details}}".into()),
+            ("details".into(), "{{shellq:env:TARGET}}".into()),
+        ]);
+        let ids = HashMap::from([
+            ("header".to_owned(), "id-header".to_owned()),
+            ("details".to_owned(), "id-details".to_owned()),
+        ]);
+        let mut index = TemplateDependencyIndex::new(&snippets, &ids);
+        let metadata = index.analyze(
+            "{{snippet:header}} {{field:name}} {{clipboard}} {{shellq:context:remote_host}}",
+            false,
+        );
+
+        assert!(metadata.complete);
+        assert_eq!(metadata.maximum_include_depth, 2);
+        assert_eq!(
+            metadata.dependency_ids,
+            vec!["id-details".to_owned(), "id-header".to_owned()]
+        );
+        assert_eq!(
+            metadata.required_capabilities,
+            vec![
+                TemplateCapability::Clipboard,
+                TemplateCapability::Environment,
+                TemplateCapability::Forms,
+                TemplateCapability::SessionContext,
+            ]
+        );
+        assert!(metadata.clipboard_class.uses_clipboard());
+        assert!(metadata.clipboard_class.uses_secret());
+        assert!(!metadata.clipboard_class.is_classified());
     }
 
     #[test]

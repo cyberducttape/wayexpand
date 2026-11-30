@@ -662,6 +662,7 @@ impl IbusEngineAdapter {
     /// Process an IBus key press. `keyval` is an XKB keysym, as specified by
     /// `org.freedesktop.IBus.Engine.ProcessKeyEvent`.
     pub fn process_key_event(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusKeyResult {
+        self.expire_cached_command_output();
         if state & IBUS_RELEASE_MASK == 0 {
             let captured = self.enabled
                 && self.capability_block.is_none()
@@ -682,6 +683,10 @@ impl IbusEngineAdapter {
             }
         }
         result
+    }
+
+    pub(crate) fn expire_cached_command_output(&mut self) {
+        self.engine.expire_command_cache();
     }
 
     fn process_key_event_inner(&mut self, keyval: u32, _keycode: u32, state: u32) -> IbusKeyResult {

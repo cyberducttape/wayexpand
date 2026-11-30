@@ -63,6 +63,51 @@ fn new_expansion_id() -> String {
     hex
 }
 
+/// Assign deterministic UUID-shaped IDs to legacy snippets loaded from a
+/// read-only source. The canonical source path separates independent files;
+/// the trigger is the stable per-entry key available before migration.
+/// Writable adoption still replaces these compatibility IDs with persisted
+/// random UUIDs through the normal migration path.
+fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(document) = toml::from_str::<toml::Value>(source) else {
+        return;
+    };
+    let Some(entries) = document.get("expansion").and_then(toml::Value::as_array) else {
+        return;
+    };
+    for (index, expansion) in config.expansion.iter_mut().enumerate() {
+        let has_id = entries
+            .get(index)
+            .and_then(toml::Value::as_table)
+            .is_some_and(|table| table.contains_key("id"));
+        if has_id {
+            continue;
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"WayExpand read-only legacy expansion ID v1\0");
+        digest.update(path.as_os_str().as_bytes());
+        digest.update([0]);
+        digest.update(expansion.trigger.as_bytes());
+        let digest = digest.finalize();
+        let mut bytes: [u8; 16] = digest[..16].try_into().expect("SHA-256 prefix length");
+        // Version 8 is the RFC-defined slot for custom deterministic hashes.
+        bytes[6] = (bytes[6] & 0x0f) | 0x80;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let mut id = String::with_capacity(36);
+        for (index, byte) in bytes.iter().enumerate() {
+            if matches!(index, 4 | 6 | 8 | 10) {
+                id.push('-');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(id, "{byte:02x}");
+        }
+        expansion.id = id;
+    }
+}
+
 fn source_has_legacy_expansion_ids(source: &str) -> bool {
     let Ok(document) = toml::from_str::<toml::Value>(source) else {
         return false;
@@ -77,6 +122,47 @@ fn source_has_legacy_expansion_ids(source: &str) -> bool {
                     .is_some_and(|table| !table.contains_key("id"))
             })
         })
+}
+
+/// Add generated IDs to a validated legacy source without reserializing any
+/// unrelated configuration fields or replacing snippet tables.
+fn add_missing_expansion_ids(source: &str, config: &Config) -> Result<String, ConfigError> {
+    let mut document = source
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| ConfigError::FormatPreservingEdit)?;
+    let expansions = document
+        .get_mut("expansion")
+        .ok_or(ConfigError::FormatPreservingEdit)?;
+
+    if let Some(tables) = expansions.as_array_of_tables_mut() {
+        if tables.len() != config.expansion.len() {
+            return Err(ConfigError::FormatPreservingEdit);
+        }
+        for (table, expansion) in tables.iter_mut().zip(&config.expansion) {
+            if table.get("id").is_none() {
+                table.insert("id", toml_edit::value(&expansion.id));
+            }
+        }
+    } else if let Some(values) = expansions
+        .as_value_mut()
+        .and_then(toml_edit::Value::as_array_mut)
+    {
+        if values.len() != config.expansion.len() {
+            return Err(ConfigError::FormatPreservingEdit);
+        }
+        for (value, expansion) in values.iter_mut().zip(&config.expansion) {
+            let toml_edit::Value::InlineTable(table) = value else {
+                return Err(ConfigError::FormatPreservingEdit);
+            };
+            if !table.contains_key("id") {
+                table.insert("id", expansion.id.clone().into());
+            }
+        }
+    } else {
+        return Err(ConfigError::FormatPreservingEdit);
+    }
+
+    Ok(document.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -97,6 +183,65 @@ pub struct Config {
 /// parse the same bytes without reopening the path.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ConfigRevision(Arc<str>);
+
+/// A known setting field. Keeping keys closed prevents mutations from
+/// silently creating misspelled TOML keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingKey {
+    MaxBufferChars,
+    UndoChord,
+    FontScale,
+    LibeiTokenPersistence,
+    Fcitx5DirectCommit,
+    TemplateEnv,
+    AllowClipboard,
+    ClipboardMode,
+    UsageStats,
+    CompatibilityMode,
+    KeystrokeMaxChars,
+    TerminalApps,
+    RawCaptureApps,
+    RawCaptureFallbackEnabled,
+    TerminalPaste,
+    RefusalNotifications,
+}
+
+impl SettingKey {
+    pub(crate) const fn as_toml_key(self) -> &'static str {
+        match self {
+            Self::MaxBufferChars => "max_buffer_chars",
+            Self::UndoChord => "undo_chord",
+            Self::FontScale => "font_scale",
+            Self::LibeiTokenPersistence => "libei_token_persistence",
+            Self::Fcitx5DirectCommit => "fcitx5_direct_commit",
+            Self::TemplateEnv => "template_env",
+            Self::AllowClipboard => "allow_clipboard",
+            Self::ClipboardMode => "clipboard_mode",
+            Self::UsageStats => "usage_stats",
+            Self::CompatibilityMode => "compatibility_mode",
+            Self::KeystrokeMaxChars => "keystroke_max_chars",
+            Self::TerminalApps => "terminal_apps",
+            Self::RawCaptureApps => "raw_capture_apps",
+            Self::RawCaptureFallbackEnabled => "raw_capture_fallback_enabled",
+            Self::TerminalPaste => "terminal_paste",
+            Self::RefusalNotifications => "refusal_notifications",
+        }
+    }
+}
+
+/// One source-aware configuration operation. `SetSetting` always records a
+/// local value, including a default; `InheritSetting` removes the local key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigMutation {
+    ReplaceConfig(Config),
+    SetSetting { key: SettingKey, value: toml::Value },
+    InheritSetting { key: SettingKey },
+    UpdateSnippet(ExpansionConfig),
+    AddSnippet(ExpansionConfig),
+    RemoveSnippet { id: String },
+    AssignMissingIds,
+    RestoreSource { source: ConfigRevision },
+}
 
 impl std::fmt::Debug for ConfigRevision {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -539,8 +684,9 @@ impl AppFilter {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExpansionConfig {
-    /// Stable identity independent of the editable trigger. Older configs are
-    /// migrated atomically on their first load and receive a persisted UUID.
+    /// Stable identity independent of the editable trigger. Older writable
+    /// configs are migrated atomically on first load; read-only loads derive a
+    /// deterministic compatibility UUID from source identity and trigger.
     #[serde(default = "new_expansion_id")]
     pub id: String,
     pub trigger: String,
@@ -838,6 +984,7 @@ pub(crate) struct CompiledExpansionMetadata {
     pub(crate) trigger: Arc<str>,
     pub(crate) replacement: Arc<str>,
     pub(crate) command: Option<Arc<CommandConfig>>,
+    pub(crate) template_dependencies: crate::TemplateDependencyMetadata,
 }
 
 pub(crate) struct ValidatedMetadata {
@@ -847,6 +994,7 @@ pub(crate) struct ValidatedMetadata {
     pub(crate) template_variables: Vec<Vec<String>>,
     pub(crate) compiled_templates: Vec<Option<Arc<crate::CompiledTemplate>>>,
     pub(crate) snippets: Arc<crate::SnippetLibrary>,
+    pub(crate) template_dependencies: Vec<crate::TemplateDependencyMetadata>,
     pub(crate) undo_chord: Option<KeyChord>,
     pub(crate) hotkeys: HashMap<KeyChord, usize>,
 }
@@ -865,6 +1013,27 @@ impl ValidatedConfig {
     /// Lowercase stable identifiers in expansion order.
     pub fn normalized_ids(&self) -> &[String] {
         &self.normalized_ids
+    }
+
+    /// Precomputed privacy classification for an expansion in this snapshot.
+    pub fn clipboard_content_class(
+        &self,
+        expansion_index: usize,
+    ) -> Option<crate::ClipboardContentClass> {
+        self.compiled_expansions
+            .get(expansion_index)
+            .map(|metadata| metadata.template_dependencies.clipboard_class)
+    }
+
+    /// Static capabilities and snippet dependencies resolved for one
+    /// expansion in this immutable configuration generation.
+    pub fn template_dependencies(
+        &self,
+        expansion_index: usize,
+    ) -> Option<&crate::TemplateDependencyMetadata> {
+        self.compiled_expansions
+            .get(expansion_index)
+            .map(|metadata| &metadata.template_dependencies)
     }
 }
 
@@ -944,6 +1113,34 @@ impl Config {
             }
         }
         std::sync::Arc::new(snippets)
+    }
+
+    pub(crate) fn includable_snippet_ids(&self) -> HashMap<String, String> {
+        let mut ids = HashMap::new();
+        for expansion in self.expansion.iter().filter(|expansion| {
+            expansion.is_keyboard_matchable()
+                && expansion.command.is_none()
+                && crate::form_fields(&expansion.replacement).is_ok_and(|fields| fields.is_empty())
+        }) {
+            for trigger in std::iter::once(&expansion.trigger).chain(&expansion.aliases) {
+                ids.insert(trigger.clone(), expansion.id.clone());
+            }
+        }
+        ids
+    }
+
+    /// Build generation-stable static template dependency metadata without
+    /// constructing a matcher. This is useful to secondary consumers such as
+    /// the picker that need the same analysis but do not run expansion.
+    pub fn template_dependency_metadata(&self) -> Vec<crate::TemplateDependencyMetadata> {
+        let snippets = self.includable_snippets();
+        let snippet_ids = self.includable_snippet_ids();
+        let mut index =
+            crate::clipboard_policy::TemplateDependencyIndex::new(&snippets, &snippet_ids);
+        self.expansion
+            .iter()
+            .map(|expansion| index.analyze(&expansion.replacement, expansion.command.is_some()))
+            .collect()
     }
 
     /// The context snippets render with: built-ins, allowlisted environment
@@ -1100,7 +1297,15 @@ impl Config {
     /// active library: backups, profiles, diff inputs, synced content under
     /// review, and every validation-only command.
     pub fn load_read_only(path: impl AsRef<Path>) -> Result<LoadedConfig, ConfigError> {
-        Self::load_versioned_once(path)
+        let path = path.as_ref();
+        let canonical_path = fs::canonicalize(path).map_err(|source| ConfigError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let mut loaded = Self::load_versioned_once(&canonical_path)?;
+        assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path);
+        loaded.config.validate()?;
+        Ok(loaded)
     }
 
     /// Load, validate, and retain the exact source document from one secure
@@ -1111,8 +1316,8 @@ impl Config {
     /// re-reading the file independently.
     ///
     /// A legacy file this process cannot write (for example a root-managed
-    /// configuration read by a service user) is still loaded: its IDs are
-    /// migrated in memory only and are regenerated on every load until an
+    /// configuration read by a service user) is still loaded with deterministic
+    /// in-memory IDs scoped to its canonical path and trigger until an
     /// administrator saves the file.
     pub fn load_versioned(path: impl AsRef<Path>) -> Result<LoadedConfig, ConfigError> {
         let path = path.as_ref();
@@ -1121,7 +1326,17 @@ impl Config {
             return Ok(loaded);
         }
         match Self::persist_legacy_id_migration(path) {
-            Err(error) if error.is_unwritable_target() => Ok(loaded),
+            Err(error) if error.is_unwritable_target() => {
+                let canonical_path =
+                    fs::canonicalize(path).map_err(|source| ConfigError::Read {
+                        path: path.display().to_string(),
+                        source,
+                    })?;
+                let mut loaded = loaded;
+                assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path);
+                loaded.config.validate()?;
+                Ok(loaded)
+            }
             result => result,
         }
     }
@@ -1145,8 +1360,10 @@ impl Config {
         let current = Self::load_versioned_once(&resolved)?;
         if source_has_legacy_expansion_ids(&current.source) {
             current.config.validate()?;
-            let serialized = toml::to_string_pretty(&current.config)?;
-            Self::save_atomic_serialized(&resolved, serialized.as_bytes())?;
+            let migrated =
+                edit::render_mutation(&current.source, ConfigMutation::AssignMissingIds)?;
+            Self::parse(&migrated)?;
+            Self::save_text_if_revision_matches_locked(&resolved, &migrated, &current.revision)?;
             Self::load_versioned_once(&resolved)
         } else {
             Ok(current)
@@ -1317,8 +1534,45 @@ impl Config {
         path: impl AsRef<Path>,
         expected: &ConfigRevision,
     ) -> Result<ConfigRevision, ConfigError> {
-        self.validate()?;
-        edit::save_preserving_source(self, path, expected)
+        self.save_preserving_source_and_text_if_revision_matches(path, expected)
+            .map(|(revision, _)| revision)
+    }
+
+    /// Save a mutation through the format-preserving editor and return the
+    /// exact source text that was committed alongside its revision.
+    pub fn save_preserving_source_and_text_if_revision_matches(
+        &self,
+        path: impl AsRef<Path>,
+        expected: &ConfigRevision,
+    ) -> Result<(ConfigRevision, String), ConfigError> {
+        Self::apply_mutation_and_text_if_revision_matches(
+            path,
+            expected,
+            ConfigMutation::ReplaceConfig(self.clone()),
+        )
+    }
+
+    /// Apply one source-aware operation and atomically save it only if the
+    /// configuration still has the supplied revision.
+    pub fn apply_mutation_if_revision_matches(
+        path: impl AsRef<Path>,
+        expected: &ConfigRevision,
+        mutation: ConfigMutation,
+    ) -> Result<ConfigRevision, ConfigError> {
+        Self::apply_mutation_and_text_if_revision_matches(path, expected, mutation)
+            .map(|(revision, _)| revision)
+    }
+
+    /// Apply one source-aware operation and return the committed source for
+    /// callers that also need to refresh their in-memory TOML document.
+    pub fn apply_mutation_and_text_if_revision_matches(
+        path: impl AsRef<Path>,
+        expected: &ConfigRevision,
+        mutation: ConfigMutation,
+    ) -> Result<(ConfigRevision, String), ConfigError> {
+        let rendered = edit::render_mutation(&expected.0, mutation)?;
+        let revision = Self::save_text_if_revision_matches(path, &rendered, expected)?;
+        Ok((revision, rendered))
     }
 
     /// Restore an exact previously loaded source snapshot, provided the
@@ -1331,7 +1585,13 @@ impl Config {
         source: &ConfigRevision,
         expected_current: &ConfigRevision,
     ) -> Result<ConfigRevision, ConfigError> {
-        Self::save_text_if_revision_matches(path, &source.0, expected_current)
+        Self::apply_mutation_if_revision_matches(
+            path,
+            expected_current,
+            ConfigMutation::RestoreSource {
+                source: source.clone(),
+            },
+        )
     }
 
     /// Format-preserving counterpart to `save_atomic_if_revision_matches`.
@@ -1352,11 +1612,22 @@ impl Config {
         let resolved = resolve_config_target(path.as_ref())?;
         validate_parent_directories(&resolved)?;
         let _lock = ConfigWriteLock::acquire(&resolved)?;
+        Self::save_text_if_revision_matches_locked(&resolved, text, expected)
+    }
+
+    /// Caller holds the per-configuration write lock. Keeping this part
+    /// separate lets migrations use the same content-revision and atomic
+    /// replacement checks without recursively acquiring that lock.
+    fn save_text_if_revision_matches_locked(
+        resolved: &Path,
+        text: &str,
+        expected: &ConfigRevision,
+    ) -> Result<ConfigRevision, ConfigError> {
         // Not `load_versioned`: its legacy-ID migration takes this same lock
         // again and would time out as Busy. Legacy content on disk cannot
         // match a revision handed out by `load_versioned`, so it is reported
         // as the conflict it is.
-        let current = Self::load_versioned_once(&resolved)?;
+        let current = Self::load_versioned_once(resolved)?;
         if current.revision != *expected {
             return Err(ConfigError::RevisionConflict);
         }
@@ -1367,14 +1638,14 @@ impl Config {
                 .and_then(|name| name.to_str())
                 .unwrap_or("expansions.toml");
             storage::save_atomic_serialized_relative_if_revision_matches(
-                &resolved,
+                resolved,
                 file_name,
                 text.as_bytes(),
                 expected,
             )?;
         }
         #[cfg(not(target_os = "linux"))]
-        Self::save_atomic_serialized(&resolved, text.as_bytes())?;
+        Self::save_atomic_serialized(resolved, text.as_bytes())?;
         Ok(ConfigRevision(Arc::from(text)))
     }
 

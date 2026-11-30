@@ -1400,11 +1400,48 @@ fn expired_command_output_is_removed_and_expiry_index_stays_bounded() {
     std::thread::sleep(Duration::from_millis(10));
     engine.expire_command_cache();
     assert!(engine.command_cache[0].is_none());
+    assert_eq!(engine.command_cache_bytes, 0);
 
     for index in 0..256 {
         engine.cache_command_output(0, 60_000, format!("replacement-{index}").into());
     }
     assert!(engine.command_cache_expirations.len() <= 64);
+}
+
+#[test]
+fn command_output_cache_enforces_a_byte_budget_with_lru_and_expiry_accounting() {
+    let config = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ":a"
+        replacement = "a"
+        [[expansion]]
+        trigger = ":b"
+        replacement = "b"
+        [[expansion]]
+        trigger = ":c"
+        replacement = "c"
+    "#,
+    )
+    .unwrap();
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    let item_bytes = 3 * 1024 * 1024;
+    engine.cache_command_output(0, 60_000, "a".repeat(item_bytes).into());
+    engine.cache_command_output(1, 60_000, "b".repeat(item_bytes).into());
+    assert_eq!(engine.command_cache_bytes, 6 * 1024 * 1024);
+
+    // A cache hit makes slot 0 newer, so inserting a third 3 MiB value evicts
+    // slot 1, the least recently used entry, to stay below the 8 MiB budget.
+    assert!(engine.cached_command_output(0).is_some());
+    engine.cache_command_output(2, 60_000, "c".repeat(item_bytes).into());
+    assert!(engine.command_cache[0].is_some());
+    assert!(engine.command_cache[1].is_none());
+    assert!(engine.command_cache[2].is_some());
+    assert_eq!(engine.command_cache_bytes, 6 * 1024 * 1024);
+
+    // Replacing a value and expiring another both subtract their old sizes.
+    engine.cache_command_output(2, 60_000, "d".repeat(2 * 1024 * 1024).into());
+    assert_eq!(engine.command_cache_bytes, 5 * 1024 * 1024);
 }
 
 #[test]

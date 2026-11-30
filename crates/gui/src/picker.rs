@@ -33,7 +33,7 @@ use wayexpand_core::{
     classify_clipboard_content, clipboard_action_allowed, form_fields, render_template_preview,
     render_template_with_cursor, template_variables, ClipboardAction, ClipboardContentClass,
     Config, ConfigRevision, ExpansionConfig, ExpansionDelivery, FormField, FormFieldKind,
-    FormValues, SnippetLibrary, TemplateContext,
+    FormValues, SnippetLibrary, TemplateContext, TemplateDependencyMetadata,
 };
 
 use crate::{
@@ -785,7 +785,12 @@ fn render_picker_form(config: &Config, form: &PickerForm) -> Result<String, Stri
         .map_err(|error| format!("Could not render this template: {error}"))
 }
 
-fn picker_copy_form_allowed(config: &Config, form: &PickerForm, clipboard_allowed: bool) -> bool {
+fn picker_copy_form_allowed(
+    config: &Config,
+    form: &PickerForm,
+    clipboard_allowed: bool,
+    clipboard_class: ClipboardContentClass,
+) -> bool {
     let Some(expansion) = config
         .expansion
         .iter()
@@ -793,12 +798,6 @@ fn picker_copy_form_allowed(config: &Config, form: &PickerForm, clipboard_allowe
     else {
         return false;
     };
-    let snippets = config.template_context(None).snippets;
-    let clipboard_class = classify_clipboard_content(
-        &expansion.replacement,
-        &snippets,
-        expansion.command.is_some(),
-    );
     clipboard_action_allowed(
         &config.organization,
         clipboard_class,
@@ -1028,6 +1027,8 @@ pub(crate) struct PickerApp {
     /// Built once per configuration: includes and allowlisted environment
     /// variables resolve the same way the daemon resolves them.
     template_context: TemplateContext,
+    /// Static template analysis for this immutable picker configuration.
+    template_dependencies: Vec<TemplateDependencyMetadata>,
     config_revision: ConfigRevision,
     search_index: Vec<SearchEntry>,
     cached_query: Option<String>,
@@ -1127,6 +1128,27 @@ enum ShownInsertState {
 }
 
 impl PickerApp {
+    fn clipboard_class_for_expansion(&self, expansion: &ExpansionConfig) -> ClipboardContentClass {
+        let index = self
+            .config
+            .expansion
+            .iter()
+            .position(|candidate| candidate.id == expansion.id);
+        index
+            .and_then(|index| {
+                self.template_dependencies
+                    .get(index)
+                    .map(|metadata| metadata.clipboard_class)
+            })
+            .unwrap_or_else(|| {
+                classify_clipboard_content(
+                    &expansion.replacement,
+                    &self.template_context.snippets,
+                    expansion.command.is_some(),
+                )
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         config: Config,
@@ -1139,26 +1161,36 @@ impl PickerApp {
         target_focus: Option<FocusTarget>,
     ) -> Self {
         let template_context = config.template_context(None);
+        let template_dependencies = config.template_dependency_metadata();
         let preview_dependencies =
             preview_dependencies_for_library(&config.expansion, &template_context.snippets);
-        Self {
-            search_index: config
-                .expansion
-                .iter()
-                .map(|expansion| {
-                    SearchEntry::from_expansion_with_class(
-                        expansion,
-                        safe_direct_insert,
-                        clipboard_fallback_allowed,
+        let search_index = config
+            .expansion
+            .iter()
+            .enumerate()
+            .map(|(index, expansion)| {
+                let clipboard_class = template_dependencies
+                    .get(index)
+                    .map(|metadata| metadata.clipboard_class)
+                    .unwrap_or_else(|| {
                         classify_clipboard_content(
                             &expansion.replacement,
                             &template_context.snippets,
                             expansion.command.is_some(),
-                        ),
-                    )
-                })
-                .collect(),
+                        )
+                    });
+                SearchEntry::from_expansion_with_class(
+                    expansion,
+                    safe_direct_insert,
+                    clipboard_fallback_allowed,
+                    clipboard_class,
+                )
+            })
+            .collect();
+        Self {
+            search_index,
             template_context,
+            template_dependencies,
             config,
             config_revision,
             cached_query: None,
@@ -1254,6 +1286,7 @@ impl PickerApp {
             clipboard_fallback_allowed_by_policy(&config.organization);
         self.config_revision = revision;
         self.template_context = config.template_context(None);
+        self.template_dependencies = config.template_dependency_metadata();
         self.preview_dependencies =
             preview_dependencies_for_library(&config.expansion, &self.template_context.snippets);
         self.config = config;
@@ -1271,16 +1304,22 @@ impl PickerApp {
             .config
             .expansion
             .iter()
-            .map(|expansion| {
+            .enumerate()
+            .map(|(index, expansion)| {
                 SearchEntry::from_expansion_with_class(
                     expansion,
                     self.safe_direct_insert,
                     self.clipboard_fallback_allowed,
-                    classify_clipboard_content(
-                        &expansion.replacement,
-                        &self.template_context.snippets,
-                        expansion.command.is_some(),
-                    ),
+                    self.template_dependencies
+                        .get(index)
+                        .map(|metadata| metadata.clipboard_class)
+                        .unwrap_or_else(|| {
+                            classify_clipboard_content(
+                                &expansion.replacement,
+                                &self.template_context.snippets,
+                                expansion.command.is_some(),
+                            )
+                        }),
                 )
             })
             .collect();
@@ -1413,11 +1452,7 @@ impl PickerApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             return;
         }
-        let class = classify_clipboard_content(
-            &expansion.replacement,
-            &self.template_context.snippets,
-            expansion.command.is_some(),
-        );
+        let class = self.clipboard_class_for_expansion(expansion);
         if !self.current_manual_export_allowed(class) {
             self.insert_state = InsertState::Failed {
                 trigger: expansion.trigger.clone(),
@@ -1450,11 +1485,7 @@ impl PickerApp {
     }
 
     fn activate_entry(&mut self, ctx: &egui::Context, expansion: &ExpansionConfig) {
-        let clipboard_class = classify_clipboard_content(
-            &expansion.replacement,
-            &self.template_context.snippets,
-            expansion.command.is_some(),
-        );
+        let clipboard_class = self.clipboard_class_for_expansion(expansion);
         match picker_availability_with_class(
             expansion,
             self.safe_direct_insert,
@@ -1528,11 +1559,7 @@ impl PickerApp {
         else {
             return false;
         };
-        self.current_manual_export_allowed(classify_clipboard_content(
-            &expansion.replacement,
-            &self.template_context.snippets,
-            expansion.command.is_some(),
-        ))
+        self.current_manual_export_allowed(self.clipboard_class_for_expansion(expansion))
     }
 
     fn current_manual_export_allowed(&self, class: ClipboardContentClass) -> bool {
@@ -1710,6 +1737,7 @@ impl PickerApp {
                 else {
                     return;
                 };
+                let form_class = self.clipboard_class_for_expansion(expansion);
                 let trigger = expansion.trigger.clone();
                 let title = if expansion.description.is_empty() {
                     expansion.trigger.clone()
@@ -1808,6 +1836,7 @@ impl PickerApp {
                                     &self.config,
                                     &form,
                                     self.clipboard_fallback_allowed,
+                                    form_class,
                                 );
                             if ui
                                 .add_enabled(
@@ -1828,23 +1857,12 @@ impl PickerApp {
                 } else {
                     if copy_requested && self.clipboard_fallback_allowed {
                         if let Some(text) = copy_text {
-                            let class = self
-                                .config
-                                .expansion
-                                .iter()
-                                .find(|expansion| expansion.id == form.expansion_id)
-                                .map(|expansion| {
-                                    classify_clipboard_content(
-                                        &expansion.replacement,
-                                        &self.template_context.snippets,
-                                        expansion.command.is_some(),
-                                    )
-                                });
-                            if class.is_some_and(|class| self.current_manual_export_allowed(class))
+                            if self.current_manual_export_allowed(form_class)
                                 && picker_copy_form_allowed(
                                     &self.config,
                                     &form,
                                     self.clipboard_fallback_allowed,
+                                    form_class,
                                 )
                             {
                                 self.copied = Some(copy_snippet(ctx, text, &trigger));
@@ -3804,11 +3822,16 @@ replacement = "server_name {{field:host=example.com|required|validate=hostname}}
         );
 
         let mut form = picker_form(expansion).unwrap();
+        let class = wayexpand_core::classify_clipboard_content(
+            &expansion.replacement,
+            &config.template_context(None).snippets,
+            expansion.command.is_some(),
+        );
         assert_eq!(
             render_picker_form(&config, &form).unwrap(),
             "server_name example.com;"
         );
-        assert!(picker_copy_form_allowed(&config, &form, true));
+        assert!(picker_copy_form_allowed(&config, &form, true, class));
 
         form.values
             .insert(form.fields[0].key.clone(), "api.example.org".into());
@@ -3816,15 +3839,15 @@ replacement = "server_name {{field:host=example.com|required|validate=hostname}}
             render_picker_form(&config, &form).unwrap(),
             "server_name api.example.org;"
         );
-        assert!(picker_copy_form_allowed(&config, &form, true));
+        assert!(picker_copy_form_allowed(&config, &form, true, class));
 
         form.values.insert(
             form.fields[0].key.clone(),
             "not a host; touch /tmp/x".into(),
         );
         assert!(render_picker_form(&config, &form).is_err());
-        assert!(!picker_copy_form_allowed(&config, &form, true));
-        assert!(!picker_copy_form_allowed(&config, &form, false));
+        assert!(!picker_copy_form_allowed(&config, &form, true, class));
+        assert!(!picker_copy_form_allowed(&config, &form, false, class));
     }
 
     #[test]
@@ -3847,6 +3870,11 @@ replacement = "{{snippet:header}}\nServer: {{field:hostname}}"
             .find(|expansion| expansion.trigger == ":form")
             .unwrap();
         let form = picker_form(expansion).unwrap();
+        let class = wayexpand_core::classify_clipboard_content(
+            &expansion.replacement,
+            &config.template_context(None).snippets,
+            false,
+        );
 
         assert!(wayexpand_core::classify_clipboard_content(
             &expansion.replacement,
@@ -3854,7 +3882,7 @@ replacement = "{{snippet:header}}\nServer: {{field:hostname}}"
             false,
         )
         .is_safe_for_manual_export());
-        assert!(picker_copy_form_allowed(&config, &form, true));
+        assert!(picker_copy_form_allowed(&config, &form, true, class));
     }
 
     #[test]

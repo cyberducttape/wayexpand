@@ -15,7 +15,7 @@
 //! trigger. That value is held for at most [`PREFETCH_MAX_AGE`], handed to
 //! the very next render, and then dropped; nothing monitors the clipboard.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -90,8 +90,10 @@ pub(crate) fn paste_text<E>(
     }
     let (events_sender, events) = mpsc::channel();
     let (commands, command_receiver) = mpsc::channel();
-    let paste_dispatched = Arc::new(AtomicBool::new(false));
-    let worker_paste_dispatched = Arc::clone(&paste_dispatched);
+    let paste_dispatch_phase = Arc::new(AtomicU8::new(
+        data_control::PasteDispatchPhase::BeforeDispatch as u8,
+    ));
+    let worker_paste_dispatch_phase = Arc::clone(&paste_dispatch_phase);
     let owned = zeroize::Zeroizing::new(text.to_owned());
     let prepare_deadline = Instant::now() + PASTE_PREPARE_TIMEOUT;
     let prepare_event_deadline =
@@ -103,7 +105,7 @@ pub(crate) fn paste_text<E>(
                 owned,
                 events_sender,
                 command_receiver,
-                worker_paste_dispatched,
+                worker_paste_dispatch_phase,
                 prepare_deadline,
             )
         });
@@ -130,6 +132,11 @@ pub(crate) fn paste_text<E>(
                 *previous = Some(events);
                 return Ok(PasteOutcome::ClipboardUncertain(reason));
             }
+            Ok(data_control::PasteEvent::DeviceFinished) => {
+                return Ok(PasteOutcome::ClipboardUncertain(
+                    "the compositor finished the clipboard data device during preparation; inspect the clipboard before retrying",
+                ));
+            }
             Ok(data_control::PasteEvent::RestoreFailed) => {
                 return Ok(PasteOutcome::ClipboardUncertain(
                     "the previous clipboard selection could not be restored",
@@ -145,7 +152,11 @@ pub(crate) fn paste_text<E>(
                 ));
             }
             Ok(data_control::PasteEvent::Unavailable(_))
-            | Ok(data_control::PasteEvent::Served | data_control::PasteEvent::TransferFailed(_))
+            | Ok(
+                data_control::PasteEvent::Served
+                | data_control::PasteEvent::TransferFailed(_)
+                | data_control::PasteEvent::DispatchUncertain,
+            )
             | Err(_) => {
                 let _ = commands.send(data_control::PasteCommand::Abort);
                 *previous = Some(events);
@@ -153,12 +164,21 @@ pub(crate) fn paste_text<E>(
             }
         }
     }
+    paste_dispatch_phase.store(
+        data_control::PasteDispatchPhase::Dispatching as u8,
+        Ordering::Release,
+    );
     if let Err(error) = press_paste() {
         let _ = commands.send(data_control::PasteCommand::Abort);
         *previous = Some(events);
         return Err(error);
     }
-    paste_dispatched.store(true, Ordering::Release);
+    // Requests occurring during injection, and requests delivered while the
+    // compositor ordering barrier is in flight, cannot be attributed safely.
+    paste_dispatch_phase.store(
+        data_control::PasteDispatchPhase::Settling as u8,
+        Ordering::Release,
+    );
     if commands
         .send(data_control::PasteCommand::PasteDispatched)
         .is_err()
@@ -171,6 +191,15 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::Served) => PasteOutcome::TransferObserved,
         Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
             PasteOutcome::TransferUncertain(transfer)
+        }
+        Ok(data_control::PasteEvent::DispatchUncertain) => PasteOutcome::ClipboardUncertain(
+            "clipboard data was requested during the paste-dispatch ordering window; inspect the target before retrying",
+        ),
+        Ok(data_control::PasteEvent::DeviceFinished) => {
+            restoration_terminal = true;
+            PasteOutcome::ClipboardUncertain(
+                "the compositor finished the clipboard data device during paste; inspect the clipboard and target before retrying",
+            )
         }
         Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
             PasteOutcome::ClipboardUncertain(reason)
@@ -223,19 +252,54 @@ pub(crate) fn copy_text(text: zeroize::Zeroizing<String>) {
 }
 
 type CopyRequest = zeroize::Zeroizing<String>;
+#[derive(Clone)]
+pub(super) struct CopyCancellation {
+    cancelled: Arc<AtomicBool>,
+    waker: crate::waker::Waker,
+}
+
+impl CopyCancellation {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            waker: crate::waker::Waker::new()?,
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.waker.wake();
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(super) fn fd(&self) -> Arc<std::os::fd::OwnedFd> {
+        self.waker.fd()
+    }
+}
+
+enum SupervisorMessage {
+    Copy(CopyRequest),
+    WorkerFinished(u64),
+}
 static COPY_SERVICE: Mutex<SupervisorState> = Mutex::new(SupervisorState::NotStarted);
 
 enum SupervisorState {
     NotStarted,
-    Running(SyncSender<CopyRequest>),
+    Running(SyncSender<SupervisorMessage>),
     RetryPending { failures: u8 },
     Failed,
 }
 
-fn spawn_copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) -> std::io::Result<()> {
+fn spawn_copy_supervisor(
+    receiver: mpsc::Receiver<SupervisorMessage>,
+    events: SyncSender<SupervisorMessage>,
+) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("wayexpand-copy-supervisor".into())
-        .spawn(move || copy_supervisor(receiver))
+        .spawn(move || copy_supervisor(receiver, events))
         .map(drop)
 }
 
@@ -243,21 +307,29 @@ fn enqueue_copy_at(
     state: &mut SupervisorState,
     request: CopyRequest,
     _now: Instant,
-    spawn: impl FnOnce(mpsc::Receiver<CopyRequest>) -> std::io::Result<()>,
+    spawn: impl FnOnce(
+        mpsc::Receiver<SupervisorMessage>,
+        SyncSender<SupervisorMessage>,
+    ) -> std::io::Result<()>,
 ) -> Result<(), (CopyRequest, &'static str)> {
     let failures = match state {
         SupervisorState::NotStarted => 0,
-        SupervisorState::Running(sender) => match sender.try_send(request) {
+        SupervisorState::Running(sender) => match sender.try_send(SupervisorMessage::Copy(request))
+        {
             Ok(()) => return Ok(()),
-            Err(mpsc::TrySendError::Full(request)) => {
+            Err(mpsc::TrySendError::Full(SupervisorMessage::Copy(request))) => {
                 return Err((request, "clipboard copy service is busy"));
             }
-            Err(mpsc::TrySendError::Disconnected(request)) => {
+            Err(mpsc::TrySendError::Disconnected(SupervisorMessage::Copy(request))) => {
                 // This is a new, explicit user request. Use it to start a
                 // replacement supervisor immediately; never retain or replay
                 // the request that belonged to the dead service.
                 *state = SupervisorState::NotStarted;
                 return enqueue_copy_at(state, request, _now, spawn);
+            }
+            Err(mpsc::TrySendError::Full(SupervisorMessage::WorkerFinished(_)))
+            | Err(mpsc::TrySendError::Disconnected(SupervisorMessage::WorkerFinished(_))) => {
+                unreachable!("copy requests cannot contain worker completion events")
             }
         },
         SupervisorState::RetryPending { failures, .. } => *failures,
@@ -270,17 +342,21 @@ fn enqueue_copy_at(
     };
 
     let (sender, receiver) = mpsc::sync_channel(1);
-    match spawn(receiver) {
+    match spawn(receiver, sender.clone()) {
         Ok(()) => {
             *state = SupervisorState::Running(sender.clone());
-            match sender.try_send(request) {
+            match sender.try_send(SupervisorMessage::Copy(request)) {
                 Ok(()) => Ok(()),
-                Err(mpsc::TrySendError::Full(request)) => {
+                Err(mpsc::TrySendError::Full(SupervisorMessage::Copy(request))) => {
                     Err((request, "clipboard copy service is busy"))
                 }
-                Err(mpsc::TrySendError::Disconnected(request)) => {
+                Err(mpsc::TrySendError::Disconnected(SupervisorMessage::Copy(request))) => {
                     *state = SupervisorState::Failed;
                     Err((request, "clipboard copy service stopped during startup"))
+                }
+                Err(mpsc::TrySendError::Full(SupervisorMessage::WorkerFinished(_)))
+                | Err(mpsc::TrySendError::Disconnected(SupervisorMessage::WorkerFinished(_))) => {
+                    unreachable!("fresh supervisor channel has no worker completion")
                 }
             }
         }
@@ -303,55 +379,70 @@ impl Drop for CopySupervisorHealth {
     }
 }
 
-fn copy_supervisor(receiver: mpsc::Receiver<CopyRequest>) {
+struct CopySessionHealth;
+
+impl Drop for CopySessionHealth {
+    fn drop(&mut self) {
+        COPY_SESSION_ACTIVE.store(0, Ordering::Relaxed);
+    }
+}
+
+struct CopyWorkerCompletion {
+    id: u64,
+    events: SyncSender<SupervisorMessage>,
+}
+
+impl Drop for CopyWorkerCompletion {
+    fn drop(&mut self) {
+        let _ = self.events.send(SupervisorMessage::WorkerFinished(self.id));
+    }
+}
+
+fn copy_supervisor(
+    receiver: mpsc::Receiver<SupervisorMessage>,
+    events: SyncSender<SupervisorMessage>,
+) {
     COPY_SUPERVISOR_RUNNING.store(1, Ordering::Relaxed);
     let _health = CopySupervisorHealth;
-    let mut active: Option<(SyncSender<()>, std::thread::JoinHandle<()>)> = None;
+    let mut active: Option<(u64, CopyCancellation, std::thread::JoinHandle<()>)> = None;
     let mut pending = None;
+    let mut next_session_id = 1_u64;
     loop {
-        if active
-            .as_ref()
-            .is_some_and(|(_, worker)| worker.is_finished())
-        {
-            if let Some((_, worker)) = active.take() {
-                let _ = worker.join();
-            }
-        }
         if active.is_none() {
             if let Some(text) = pending.take() {
-                active = spawn_copy_session(text);
+                let id = next_session_id;
+                next_session_id = next_session_id.wrapping_add(1);
+                active = spawn_copy_session(text, id, events.clone());
             }
         }
 
-        let request = if active.is_some() {
-            // While a session is active, periodically check whether it has
-            // exited so the latest pending request can start promptly.
-            match receiver.recv_timeout(Duration::from_millis(20)) {
-                Ok(text) => Some(text),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => None,
-            }
-        } else {
-            // With no worker to monitor, only a new request or shutdown needs
-            // to wake the supervisor.
-            receiver.recv().ok()
-        };
-        let Some(text) = request else {
-            if let Some((cancel, worker)) = active.take() {
-                let _ = cancel.try_send(());
-                while !worker.is_finished() {
-                    std::thread::sleep(Duration::from_millis(20));
+        match receiver.recv() {
+            Ok(SupervisorMessage::Copy(text)) => {
+                if let Some((_, cancel, _)) = active.as_ref() {
+                    cancel.cancel();
                 }
-                let _ = worker.join();
+                // Requests represent the clipboard's current desired value;
+                // retain only the newest while a prior worker exits.
+                retain_latest_copy_request(&mut pending, text);
             }
-            return;
-        };
-        if let Some((cancel, _)) = active.as_ref() {
-            let _ = cancel.try_send(());
+            Ok(SupervisorMessage::WorkerFinished(id)) => {
+                if active
+                    .as_ref()
+                    .is_some_and(|(active_id, _, _)| *active_id == id)
+                {
+                    if let Some((_, _, worker)) = active.take() {
+                        let _ = worker.join();
+                    }
+                }
+            }
+            Err(_) => {
+                if let Some((_, cancel, worker)) = active.take() {
+                    cancel.cancel();
+                    let _ = worker.join();
+                }
+                return;
+            }
         }
-        // Requests represent the clipboard's current desired value; retain
-        // only the newest request while a prior worker exits.
-        retain_latest_copy_request(&mut pending, text);
     }
 }
 
@@ -359,21 +450,27 @@ fn retain_latest_copy_request(pending: &mut Option<CopyRequest>, request: CopyRe
     *pending = Some(request);
 }
 
-fn spawn_copy_session(text: CopyRequest) -> Option<(SyncSender<()>, std::thread::JoinHandle<()>)> {
-    let (cancel_sender, cancel_receiver) = mpsc::sync_channel(1);
+fn spawn_copy_session(
+    text: CopyRequest,
+    id: u64,
+    events: SyncSender<SupervisorMessage>,
+) -> Option<(u64, CopyCancellation, std::thread::JoinHandle<()>)> {
+    let cancellation = CopyCancellation::new().ok()?;
+    let worker_cancellation = cancellation.clone();
     match std::thread::Builder::new()
         .name("wayexpand-copy-session".into())
         .spawn(move || {
+            let _completion = CopyWorkerCompletion { id, events };
             COPY_SESSION_ACTIVE.store(1, Ordering::Relaxed);
-            if let Err(reason) = data_control::copy_session(text, cancel_receiver) {
+            let _health = CopySessionHealth;
+            if let Err(reason) = data_control::copy_session(text, worker_cancellation) {
                 tracing::warn!(
                     reason,
                     "could not copy the refused snippet to the clipboard"
                 );
             }
-            COPY_SESSION_ACTIVE.store(0, Ordering::Relaxed);
         }) {
-        Ok(worker) => Some((cancel_sender, worker)),
+        Ok(worker) => Some((id, cancellation, worker)),
         Err(error) => {
             tracing::warn!(%error, "could not start the clipboard copy session");
             None
@@ -437,6 +534,7 @@ fn restoration_event_is_terminal(event: &data_control::PasteEvent) -> bool {
             | data_control::PasteEvent::OwnershipChanged
             | data_control::PasteEvent::RestoreFailed
             | data_control::PasteEvent::ClipboardUncertain(_)
+            | data_control::PasteEvent::DeviceFinished
     )
 }
 
@@ -886,7 +984,7 @@ mod tests {
             &mut state,
             CopyRequest::new("first request".to_owned()),
             now,
-            |_| Err(std::io::Error::other("simulated thread limit")),
+            |_, _| Err(std::io::Error::other("simulated thread limit")),
         )
         .unwrap_err();
         drop(request);
@@ -902,17 +1000,17 @@ mod tests {
             &mut state,
             CopyRequest::new("second deliberate request".to_owned()),
             now,
-            move |new_receiver| {
+            move |new_receiver, _| {
                 *receiver_slot.lock().unwrap() = Some(new_receiver);
                 Ok(())
             },
         )
         .unwrap();
         let first_retry_receiver = receiver.lock().unwrap().take().unwrap();
-        assert_eq!(
-            first_retry_receiver.try_recv().unwrap().as_str(),
-            "second deliberate request"
-        );
+        assert!(matches!(
+            first_retry_receiver.try_recv().unwrap(),
+            SupervisorMessage::Copy(value) if value.as_str() == "second deliberate request"
+        ));
 
         drop(first_retry_receiver);
         let replacement_receiver = Arc::new(Mutex::new(None));
@@ -921,24 +1019,24 @@ mod tests {
             &mut state,
             CopyRequest::new("after supervisor exit".to_owned()),
             now,
-            move |new_receiver| {
+            move |new_receiver, _| {
                 *replacement_slot.lock().unwrap() = Some(new_receiver);
                 Ok(())
             },
         )
         .unwrap();
         assert!(matches!(state, SupervisorState::Running(_)));
-        assert_eq!(
-            replacement_receiver
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap()
-                .try_recv()
-                .unwrap()
-                .as_str(),
-            "after supervisor exit"
-        );
+        let replacement_request = replacement_receiver
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .try_recv()
+            .unwrap();
+        assert!(matches!(
+            replacement_request,
+            SupervisorMessage::Copy(value) if value.as_str() == "after supervisor exit"
+        ));
     }
 
     #[test]
@@ -1001,6 +1099,24 @@ mod tests {
                 Instant::now() + Duration::from_millis(20)
             ),
             RestoreOutcome::Restored
+        );
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn finished_data_device_is_a_terminal_uncertain_session() {
+        let event = data_control::PasteEvent::DeviceFinished;
+        assert!(restoration_event_is_terminal(&event));
+        let (sender, receiver) = mpsc::channel();
+        sender.send(event).unwrap();
+        let mut slot = None;
+        assert_eq!(
+            settle_previous_session(
+                receiver,
+                &mut slot,
+                Instant::now() + Duration::from_millis(20)
+            ),
+            RestoreOutcome::PermanentlyFailed
         );
         assert!(slot.is_none());
     }

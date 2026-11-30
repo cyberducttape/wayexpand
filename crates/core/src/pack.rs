@@ -254,6 +254,8 @@ pub enum PackError {
     InvalidVerificationPath,
     #[error("pack uses the `{0}` capability without declaring it")]
     UndeclaredCapability(String),
+    #[error("pack template dependency analysis exceeded its resource limit")]
+    TemplateAnalysisExceeded,
     #[error("pack calls Action Broker action `{0}` that is not in allowed_actions")]
     UndeclaredAction(String),
     #[error("pack is not signed")]
@@ -999,7 +1001,9 @@ fn load_pack_stable(path: &Path) -> Result<StablePack, PackError> {
 }
 
 /// The capabilities a set of snippet files uses.
-fn required_capabilities(configs: &[PackConfigSource]) -> std::collections::BTreeSet<String> {
+fn required_capabilities(
+    configs: &[PackConfigSource],
+) -> Result<std::collections::BTreeSet<String>, PackError> {
     let mut required = std::collections::BTreeSet::new();
     let mut merged = Config {
         expansion: Vec::new(),
@@ -1012,40 +1016,9 @@ fn required_capabilities(configs: &[PackConfigSource]) -> std::collections::BTre
         merged.hotkey.extend(config.hotkey.iter().cloned());
     }
     let snippets = merged.includable_snippets();
-    fn inspect_template(
-        template: &str,
-        snippets: &crate::SnippetLibrary,
-        stack: &mut Vec<String>,
-        required: &mut std::collections::BTreeSet<String>,
-    ) {
-        for variable in crate::template::parsed_template_variables(template) {
-            match variable {
-                crate::template::ParsedTemplateVariable::Clipboard => {
-                    required.insert("clipboard".to_owned());
-                }
-                crate::template::ParsedTemplateVariable::Environment => {
-                    required.insert("env".to_owned());
-                }
-                crate::template::ParsedTemplateVariable::FormField => {
-                    required.insert("forms".to_owned());
-                }
-                crate::template::ParsedTemplateVariable::SessionContext => {
-                    required.insert("session_context".to_owned());
-                }
-                crate::template::ParsedTemplateVariable::Snippet(trigger) => {
-                    if stack.len() < 8 && !stack.contains(&trigger) {
-                        if let Some(included) = snippets.get(&trigger) {
-                            stack.push(trigger);
-                            inspect_template(included, snippets, stack, required);
-                            stack.pop();
-                        }
-                    }
-                }
-                crate::template::ParsedTemplateVariable::Other
-                | crate::template::ParsedTemplateVariable::Invalid => {}
-            }
-        }
-    }
+    let snippet_ids = merged.includable_snippet_ids();
+    let mut dependency_index =
+        crate::clipboard_policy::TemplateDependencyIndex::new(&snippets, &snippet_ids);
     for (_, _, config) in configs {
         let commands = config
             .expansion
@@ -1060,15 +1033,20 @@ fn required_capabilities(configs: &[PackConfigSource]) -> std::collections::BTre
             });
         }
         for expansion in &config.expansion {
-            inspect_template(
-                &expansion.replacement,
-                &snippets,
-                &mut Vec::new(),
-                &mut required,
+            let metadata =
+                dependency_index.analyze(&expansion.replacement, expansion.command.is_some());
+            if !metadata.complete {
+                return Err(PackError::TemplateAnalysisExceeded);
+            }
+            required.extend(
+                metadata
+                    .required_capabilities
+                    .into_iter()
+                    .map(|capability| capability.manifest_name().to_owned()),
             );
         }
     }
-    required
+    Ok(required)
 }
 
 fn check_declared_capabilities(
@@ -1078,7 +1056,7 @@ fn check_declared_capabilities(
     let Some(declared) = &manifest.capabilities else {
         return Ok(());
     };
-    for capability in required_capabilities(configs) {
+    for capability in required_capabilities(configs)? {
         if !declared.contains(&capability) {
             return Err(PackError::UndeclaredCapability(capability));
         }
@@ -1675,7 +1653,7 @@ pub fn inspect_pack(path: impl AsRef<Path>) -> Result<PackInspection, PackError>
         .sum();
     let (expansions, hotkeys) = review_content(&configs);
     Ok(PackInspection {
-        required_capabilities: required_capabilities(&configs).into_iter().collect(),
+        required_capabilities: required_capabilities(&configs)?.into_iter().collect(),
         signed: path.join(SIGNATURE_FILE).is_file(),
         manifest,
         snippet_files: configs.len(),
@@ -1700,7 +1678,7 @@ pub fn import_pack(path: impl AsRef<Path>) -> Result<(PackInspection, Config, us
     } = load_pack_stable(path)?;
     let (expansions, hotkeys) = review_content(&configs);
     let inspection = PackInspection {
-        required_capabilities: required_capabilities(&configs).into_iter().collect(),
+        required_capabilities: required_capabilities(&configs)?.into_iter().collect(),
         signed: path.join(SIGNATURE_FILE).is_file(),
         manifest,
         snippet_files: configs.len(),
@@ -1984,6 +1962,24 @@ mod tests {
             );
             fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    #[test]
+    fn capability_analysis_memoizes_branching_include_graphs() {
+        let mut source = String::from(
+            "[settings]\ntemplate_env = [\"TARGET\"]\n\n[[expansion]]\ntrigger=\";review\"\nreplacement=\"{{snippet:;tier0}}\"\n",
+        );
+        for level in 0..7 {
+            let replacement = format!("{{{{snippet:;tier{}}}}}", level + 1).repeat(10);
+            source.push_str(&format!(
+                "\n[[expansion]]\ntrigger=\";tier{level}\"\nreplacement={replacement:?}\n"
+            ));
+        }
+        source.push_str("\n[[expansion]]\ntrigger=\";tier7\"\nreplacement=\"{{env:TARGET}}\"\n");
+
+        let config: Config = toml::from_str(&source).unwrap();
+        let required = required_capabilities(&[(PathBuf::new(), source, config)]).unwrap();
+        assert!(required.contains("env"));
     }
 
     #[test]

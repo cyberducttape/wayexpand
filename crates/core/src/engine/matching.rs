@@ -447,11 +447,7 @@ impl ExpansionEngine {
             let (rendered, cursor_offset) = self.render_replacement(config_index).ok()?;
             (rendered, cursor_offset)
         };
-        let clipboard_class = crate::classify_clipboard_content(
-            &expansion.replacement,
-            &self.validated.snippets,
-            expansion.command.is_some(),
-        );
+        let clipboard_class = compiled.template_dependencies.clipboard_class;
         replacement_text.set_clipboard_content_class(clipboard_class);
         let start = self.buffer.len().saturating_sub(length);
         let matched_text: String = self.buffer.iter().skip(start).collect();

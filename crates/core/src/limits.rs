@@ -86,6 +86,8 @@ pub const COMMAND_LIMITS: CommandLimits = CommandLimits {
 
 /// Bytes of command stdout used as a replacement.
 pub const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Aggregate command stdout retained by one expansion engine's short-lived cache.
+pub const MAX_COMMAND_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 // ---- Forms ----------------------------------------------------------------
 
