@@ -245,7 +245,6 @@ impl Config {
         }
         // An externally supplied library replaces the config's own, so only
         // build the latter when it is actually used.
-        let external_snippets = snippets.is_some();
         let snippets = snippets.unwrap_or_else(|| self.includable_snippets());
         let template_context = self.validation_template_context(Arc::clone(&snippets));
         let mut total_trigger_chars = 0usize;
@@ -541,13 +540,7 @@ impl Config {
             ));
         }
 
-        let snippet_ids = if external_snippets {
-            HashMap::new()
-        } else {
-            self.includable_snippet_ids()
-        };
-        let mut dependency_index =
-            crate::clipboard_policy::TemplateDependencyIndex::new(&snippets, &snippet_ids);
+        let mut dependency_index = crate::clipboard_policy::TemplateDependencyIndex::new(&snippets);
         let template_dependencies = self
             .expansion
             .iter()

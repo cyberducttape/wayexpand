@@ -1115,28 +1115,12 @@ impl Config {
         std::sync::Arc::new(snippets)
     }
 
-    pub(crate) fn includable_snippet_ids(&self) -> HashMap<String, String> {
-        let mut ids = HashMap::new();
-        for expansion in self.expansion.iter().filter(|expansion| {
-            expansion.is_keyboard_matchable()
-                && expansion.command.is_none()
-                && crate::form_fields(&expansion.replacement).is_ok_and(|fields| fields.is_empty())
-        }) {
-            for trigger in std::iter::once(&expansion.trigger).chain(&expansion.aliases) {
-                ids.insert(trigger.clone(), expansion.id.clone());
-            }
-        }
-        ids
-    }
-
     /// Build generation-stable static template dependency metadata without
     /// constructing a matcher. This is useful to secondary consumers such as
     /// the picker that need the same analysis but do not run expansion.
     pub fn template_dependency_metadata(&self) -> Vec<crate::TemplateDependencyMetadata> {
         let snippets = self.includable_snippets();
-        let snippet_ids = self.includable_snippet_ids();
-        let mut index =
-            crate::clipboard_policy::TemplateDependencyIndex::new(&snippets, &snippet_ids);
+        let mut index = crate::clipboard_policy::TemplateDependencyIndex::new(&snippets);
         self.expansion
             .iter()
             .map(|expansion| index.analyze(&expansion.replacement, expansion.command.is_some()))
