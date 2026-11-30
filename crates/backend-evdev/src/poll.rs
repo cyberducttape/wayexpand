@@ -243,30 +243,17 @@ impl EvdevSource {
                 pressed.clear();
             }
         }
-        // XKB state is kept global for cross-device modifier/chord handling.
-        // Rebuild it after a disconnect because the release events for that
-        // device can no longer arrive; held-key ownership itself remains
-        // per-device above.
-        let context = Context::new(0).map_err(|error| EvdevError::Keymap(error.to_string()))?;
-        let keymap = Keymap::new_from_names(context, None, 0)
-            .map_err(|error| EvdevError::Keymap(error.to_string()))?;
-        self.state = State::new(keymap);
-        // Reconstruct the global XKB state from every key that is still held
-        // on a surviving device. Resetting without replaying these keys makes
-        // `pressed` report modifiers that XKB no longer knows about, so the
-        // next shortcut is interpreted with two different keyboard states.
-        let mut held_keys = self
-            .pressed
-            .iter()
-            .flat_map(|keys| keys.iter().copied())
-            .collect::<Vec<_>>();
-        held_keys.sort_unstable();
-        for keycode in held_keys {
-            if let Some(xkb_keycode) = keycode.checked_add(8) {
-                self.state.update_key(xkb_keycode, KeyDirection::Down);
-            }
+        // Force a rebuild from the authenticated compositor snapshot. The
+        // normal layout refresh preserves locked modifiers and replays only
+        // keys still held on surviving devices. Keeping the old XKB state
+        // until that refresh also preserves locked modifiers if the provider
+        // temporarily cannot supply a snapshot; matching remains disabled
+        // until a fresh snapshot is available.
+        self.layout_generation = None;
+        let _ = self.refresh_layout();
+        if !matches!(self.pending.back(), Some(InputEvent::Reset)) {
+            self.queue_event(InputEvent::Reset);
         }
-        self.queue_event(InputEvent::Reset);
         tracing::warn!(
             count = lost_devices.len(),
             "resetting evdev keyboard state after device disconnect"

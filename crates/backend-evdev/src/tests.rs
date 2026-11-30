@@ -179,6 +179,52 @@ fn layout_generation_change_resets_matcher_and_replays_held_modifiers() {
 }
 
 #[test]
+fn keyboard_disconnect_reloads_same_non_default_layout_before_matching() {
+    let snapshot = Arc::new(Mutex::new(Some(KeyboardLayoutSnapshot {
+        generation: 7,
+        group: 0,
+        rules: None,
+        model: None,
+        layout: Some("de".into()),
+        variant: None,
+        options: None,
+    })));
+    let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::clone(&snapshot))));
+    let (reader_a, _writer_a) = UnixStream::pair().unwrap();
+    let (reader_b, _writer_b) = UnixStream::pair().unwrap();
+    source.devices = vec![
+        Box::new(TestKeyboard {
+            path: PathBuf::from("/dev/input/test-a"),
+            reader: reader_a,
+            events: Arc::new(Mutex::new(Vec::new())),
+        }),
+        Box::new(TestKeyboard {
+            path: PathBuf::from("/dev/input/test-b"),
+            reader: reader_b,
+            events: Arc::new(Mutex::new(Vec::new())),
+        }),
+    ];
+    source.pressed = vec![HashSet::new(), HashSet::new()];
+
+    // Evdev keycode 21 is the physical Y key; German QWERTZ emits `z`.
+    source.translate_for_device(1, evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 1));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('z')));
+    source.translate_for_device(1, evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 0));
+    source.take_pending_events();
+
+    source.reset_keyboard_state_for_devices(&[0]).unwrap();
+    assert_eq!(source.layout_generation, Some(7));
+    assert!(source.layout_available);
+
+    source.translate_for_device(0, evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 1));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('z')));
+}
+
+#[test]
 fn layout_change_preserves_locked_caps_state() {
     let snapshot = Arc::new(Mutex::new(Some(KeyboardLayoutSnapshot {
         generation: 1,

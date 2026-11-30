@@ -79,6 +79,47 @@ fn source_has_legacy_expansion_ids(source: &str) -> bool {
         })
 }
 
+/// Add generated IDs to a validated legacy source without reserializing any
+/// unrelated configuration fields or replacing snippet tables.
+fn add_missing_expansion_ids(source: &str, config: &Config) -> Result<String, ConfigError> {
+    let mut document = source
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|_| ConfigError::FormatPreservingEdit)?;
+    let expansions = document
+        .get_mut("expansion")
+        .ok_or(ConfigError::FormatPreservingEdit)?;
+
+    if let Some(tables) = expansions.as_array_of_tables_mut() {
+        if tables.len() != config.expansion.len() {
+            return Err(ConfigError::FormatPreservingEdit);
+        }
+        for (table, expansion) in tables.iter_mut().zip(&config.expansion) {
+            if table.get("id").is_none() {
+                table.insert("id", toml_edit::value(&expansion.id));
+            }
+        }
+    } else if let Some(values) = expansions
+        .as_value_mut()
+        .and_then(toml_edit::Value::as_array_mut)
+    {
+        if values.len() != config.expansion.len() {
+            return Err(ConfigError::FormatPreservingEdit);
+        }
+        for (value, expansion) in values.iter_mut().zip(&config.expansion) {
+            let toml_edit::Value::InlineTable(table) = value else {
+                return Err(ConfigError::FormatPreservingEdit);
+            };
+            if !table.contains_key("id") {
+                table.insert("id", expansion.id.clone().into());
+            }
+        }
+    } else {
+        return Err(ConfigError::FormatPreservingEdit);
+    }
+
+    Ok(document.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -1145,8 +1186,9 @@ impl Config {
         let current = Self::load_versioned_once(&resolved)?;
         if source_has_legacy_expansion_ids(&current.source) {
             current.config.validate()?;
-            let serialized = toml::to_string_pretty(&current.config)?;
-            Self::save_atomic_serialized(&resolved, serialized.as_bytes())?;
+            let migrated = add_missing_expansion_ids(&current.source, &current.config)?;
+            Self::parse(&migrated)?;
+            Self::save_text_if_revision_matches_locked(&resolved, &migrated, &current.revision)?;
             Self::load_versioned_once(&resolved)
         } else {
             Ok(current)
@@ -1363,6 +1405,17 @@ impl Config {
         let resolved = resolve_config_target(path.as_ref())?;
         validate_parent_directories(&resolved)?;
         let _lock = ConfigWriteLock::acquire(&resolved)?;
+        Self::save_text_if_revision_matches_locked(&resolved, text, expected)
+    }
+
+    /// Caller holds the per-configuration write lock. Keeping this part
+    /// separate lets migrations use the same content-revision and atomic
+    /// replacement checks without recursively acquiring that lock.
+    fn save_text_if_revision_matches_locked(
+        resolved: &Path,
+        text: &str,
+        expected: &ConfigRevision,
+    ) -> Result<ConfigRevision, ConfigError> {
         // Not `load_versioned`: its legacy-ID migration takes this same lock
         // again and would time out as Busy. Legacy content on disk cannot
         // match a revision handed out by `load_versioned`, so it is reported

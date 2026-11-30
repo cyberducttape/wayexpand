@@ -428,6 +428,36 @@ fn legacy_config_in_unwritable_directory_loads_with_in_memory_ids() {
 }
 
 #[test]
+fn legacy_id_migration_only_adds_ids_and_preserves_source_semantics() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-config-legacy-preserve-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    let original = "[settings]\ncompatibility_mode = \"off\"\nallow_clipboard = false\n\n# My production troubleshooting command\n[[expansion]]\ntrigger = \";health\"\nreplacement = \"systemctl --failed\"\n";
+    fs::write(&path, original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let loaded = Config::load_versioned(&path).unwrap();
+    let migrated = fs::read_to_string(&path).unwrap();
+
+    assert!(migrated.contains("compatibility_mode = \"off\""));
+    assert!(migrated.contains("allow_clipboard = false"));
+    assert!(migrated.contains("# My production troubleshooting command"));
+    assert!(migrated.contains("trigger = \";health\""));
+    assert!(migrated.contains("replacement = \"systemctl --failed\""));
+    assert!(migrated.contains(&format!("id = \"{}\"", loaded.config.expansion[0].id)));
+    assert!(!migrated.contains("max_buffer_chars"));
+    assert!(!migrated.contains("raw_capture_fallback_enabled"));
+    assert_eq!(loaded.source(), migrated);
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn concurrent_legacy_loaders_converge_on_persisted_ids() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-config-concurrent-legacy-{}.toml",
