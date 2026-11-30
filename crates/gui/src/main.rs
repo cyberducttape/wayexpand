@@ -846,6 +846,10 @@ struct PendingSave {
     /// difference between the two is the change; it is replayed onto newer
     /// configurations rather than writing a stale whole-file snapshot.
     base: Config,
+    /// Source-level baseline needed to detect conflicts for field-presence
+    /// mutations whose typed values can be identical (for example absent vs
+    /// explicitly configured Off).
+    base_document: toml_edit::DocumentMut,
     preview_revision: u64,
     intent: SaveIntent,
     /// A source-presence mutation that cannot be represented by comparing

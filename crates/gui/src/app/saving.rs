@@ -55,6 +55,7 @@ impl GuiApp {
             request_id,
             candidate,
             base: self.config.clone(),
+            base_document: self.config_document.clone(),
             preview_revision: self.preview_revision,
             intent,
             setting_mutation,
@@ -195,7 +196,14 @@ impl GuiApp {
         let Some(failed) = self.failed_save.take() else {
             return;
         };
-        let candidate = if failed.base == self.config {
+        let mutation_conflicts = setting_mutation_conflicts(
+            &failed.base_document,
+            failed.setting_mutation.as_ref(),
+            &self.config_document,
+        );
+        let candidate = if !mutation_conflicts.is_empty() {
+            Err(mutation_conflicts)
+        } else if failed.base == self.config {
             Ok(failed.candidate.clone())
         } else {
             rebase_change(
@@ -586,6 +594,22 @@ impl GuiApp {
             &snapshot.config,
             Rebase::DetectConflicts,
         );
+        let source_conflicts = setting_mutation_conflicts(
+            &conflicted.base_document,
+            conflicted.setting_mutation.as_ref(),
+            &snapshot.document,
+        );
+        let merged = match (merged, source_conflicts.is_empty()) {
+            (Ok(candidate), true) => Ok(candidate),
+            (Ok(_), false) => Err(source_conflicts),
+            (Err(mut conflicts), false) => {
+                conflicts.extend(source_conflicts);
+                conflicts.sort();
+                conflicts.dedup();
+                Err(conflicts)
+            }
+            (Err(conflicts), true) => Err(conflicts),
+        };
         // Adopt the disk version as the base either way, so no later save
         // can overwrite the external edit without the user seeing it.
         self.config = snapshot.config;
@@ -602,6 +626,7 @@ impl GuiApp {
                 let mut merged = PendingSave {
                     candidate,
                     base,
+                    base_document: self.config_document.clone(),
                     ..conflicted
                 };
                 if let Some(queued) = self.queued_save.take() {
@@ -711,10 +736,89 @@ fn combine_changes(earlier: PendingSave, later: PendingSave) -> PendingSave {
     PendingSave {
         candidate,
         base: earlier.base,
+        base_document: earlier.base_document,
         setting_mutation,
         attempts: earlier.attempts.max(later.attempts),
         ..later
     }
+}
+
+/// Report conflicts for source-presence mutations, which typed `Config`
+/// comparisons cannot see when an absent setting and its default deserialize
+/// to the same value. An external edit is safe to merge only if it left the
+/// key as it was or independently made the same requested source-level edit.
+fn setting_mutation_conflicts(
+    base: &toml_edit::DocumentMut,
+    mutation: Option<&wayexpand_core::ConfigMutation>,
+    current: &toml_edit::DocumentMut,
+) -> Vec<String> {
+    fn visit(
+        base: &toml_edit::DocumentMut,
+        mutation: &wayexpand_core::ConfigMutation,
+        current: &toml_edit::DocumentMut,
+        conflicts: &mut Vec<String>,
+    ) {
+        use wayexpand_core::ConfigMutation;
+        match mutation {
+            ConfigMutation::Batch(mutations) => {
+                for mutation in mutations {
+                    visit(base, mutation, current, conflicts);
+                }
+            }
+            ConfigMutation::SetSetting { key, value } => {
+                check_setting_source_conflict(base, current, *key, Some(value), conflicts);
+            }
+            ConfigMutation::InheritSetting { key } => {
+                check_setting_source_conflict(base, current, *key, None, conflicts);
+            }
+            _ => {}
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    if let Some(mutation) = mutation {
+        visit(base, mutation, current, &mut conflicts);
+    }
+    conflicts.sort();
+    conflicts.dedup();
+    conflicts
+}
+
+fn check_setting_source_conflict(
+    base: &toml_edit::DocumentMut,
+    current: &toml_edit::DocumentMut,
+    key: wayexpand_core::SettingKey,
+    desired: Option<&toml::Value>,
+    conflicts: &mut Vec<String>,
+) {
+    let base_value = source_setting_value(base, key);
+    let current_value = source_setting_value(current, key);
+    let desired = desired.cloned();
+    if base_value.is_err()
+        || current_value.is_err()
+        || (current_value.as_ref().ok() != base_value.as_ref().ok()
+            && current_value.as_ref().ok() != Some(&desired))
+    {
+        conflicts.push(key.as_toml_key().to_owned());
+    }
+}
+
+/// `Ok(None)` means the key is absent; `Err(())` means malformed source that
+/// must be treated as a conflict rather than authorizing a setting replay.
+fn source_setting_value(
+    document: &toml_edit::DocumentMut,
+    key: wayexpand_core::SettingKey,
+) -> Result<Option<toml::Value>, ()> {
+    let Some(item) = document
+        .get("settings")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|settings| settings.get(key.as_toml_key()))
+    else {
+        return Ok(None);
+    };
+    let wrapped = format!("value = {item}");
+    let parsed = toml::from_str::<toml::Value>(&wrapped).map_err(|_| ())?;
+    parsed.get("value").cloned().map(Some).ok_or(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

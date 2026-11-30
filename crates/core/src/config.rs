@@ -232,7 +232,7 @@ pub enum SettingKey {
 }
 
 impl SettingKey {
-    pub(crate) const fn as_toml_key(self) -> &'static str {
+    pub const fn as_toml_key(self) -> &'static str {
         match self {
             Self::MaxBufferChars => "max_buffer_chars",
             Self::UndoChord => "undo_chord",
