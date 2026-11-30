@@ -1,7 +1,7 @@
 //! Shared clipboard decisions for rendered snippet content.
 
 use crate::{OrganizationPolicy, SnippetLibrary};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 const MAX_CLIPBOARD_ANALYSIS_OPERATIONS: usize = 250_000;
 
@@ -71,6 +71,22 @@ pub enum TemplateCapability {
 }
 
 impl TemplateCapability {
+    const ALL: [Self; 4] = [
+        Self::Clipboard,
+        Self::Environment,
+        Self::Forms,
+        Self::SessionContext,
+    ];
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Clipboard => 1 << 0,
+            Self::Environment => 1 << 1,
+            Self::Forms => 1 << 2,
+            Self::SessionContext => 1 << 3,
+        }
+    }
+
     pub const fn manifest_name(self) -> &'static str {
         match self {
             Self::Clipboard => "clipboard",
@@ -81,13 +97,33 @@ impl TemplateCapability {
     }
 }
 
+/// Compact set of static template capabilities. Its storage stays constant
+/// size regardless of how many snippets or expansions share a dependency.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapabilitySet(u8);
+
+impl CapabilitySet {
+    pub const fn contains(self, capability: TemplateCapability) -> bool {
+        self.0 & capability.bit() != 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = TemplateCapability> {
+        TemplateCapability::ALL
+            .into_iter()
+            .filter(move |capability| self.contains(*capability))
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// Generation-stable properties of one template and its static snippet
 /// includes. Dynamic values are deliberately not rendered or cached here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateDependencyMetadata {
     pub clipboard_class: ClipboardContentClass,
-    pub required_capabilities: Vec<TemplateCapability>,
-    pub dependency_ids: Vec<String>,
+    pub required_capabilities: CapabilitySet,
     pub maximum_include_depth: usize,
     /// False when include resolution, cycle detection, parsing, or the
     /// bounded analysis budget prevented a complete dependency result.
@@ -97,8 +133,7 @@ pub struct TemplateDependencyMetadata {
 #[derive(Clone)]
 struct DependencyAnalysis {
     clipboard_class: ClipboardContentClass,
-    required_capabilities: BTreeSet<TemplateCapability>,
-    dependency_ids: BTreeSet<String>,
+    required_capabilities: u8,
     maximum_include_depth: usize,
     complete: bool,
 }
@@ -107,8 +142,7 @@ impl DependencyAnalysis {
     fn public_text() -> Self {
         Self {
             clipboard_class: ClipboardContentClass::public_text(),
-            required_capabilities: BTreeSet::new(),
-            dependency_ids: BTreeSet::new(),
+            required_capabilities: 0,
             maximum_include_depth: 0,
             complete: true,
         }
@@ -116,9 +150,7 @@ impl DependencyAnalysis {
 
     fn merge(&mut self, other: Self) {
         self.clipboard_class.merge(other.clipboard_class);
-        self.required_capabilities
-            .extend(other.required_capabilities);
-        self.dependency_ids.extend(other.dependency_ids);
+        self.required_capabilities |= other.required_capabilities;
         self.maximum_include_depth = self.maximum_include_depth.max(other.maximum_include_depth);
         self.complete &= other.complete;
     }
@@ -130,8 +162,7 @@ impl DependencyAnalysis {
         }
         TemplateDependencyMetadata {
             clipboard_class,
-            required_capabilities: self.required_capabilities.into_iter().collect(),
-            dependency_ids: self.dependency_ids.into_iter().collect(),
+            required_capabilities: CapabilitySet(self.required_capabilities),
             maximum_include_depth: self.maximum_include_depth,
             complete: self.complete,
         }
@@ -143,20 +174,15 @@ impl DependencyAnalysis {
 /// reuse the resulting properties without recursively reparsing includes.
 pub(crate) struct TemplateDependencyIndex<'a> {
     snippets: &'a SnippetLibrary,
-    snippet_ids: &'a HashMap<String, String>,
     memo: HashMap<String, DependencyAnalysis>,
     visiting: HashSet<String>,
     remaining_operations: usize,
 }
 
 impl<'a> TemplateDependencyIndex<'a> {
-    pub(crate) fn new(
-        snippets: &'a SnippetLibrary,
-        snippet_ids: &'a HashMap<String, String>,
-    ) -> Self {
+    pub(crate) fn new(snippets: &'a SnippetLibrary) -> Self {
         Self {
             snippets,
-            snippet_ids,
             memo: HashMap::new(),
             visiting: HashSet::new(),
             remaining_operations: MAX_CLIPBOARD_ANALYSIS_OPERATIONS,
@@ -193,9 +219,6 @@ impl<'a> TemplateDependencyIndex<'a> {
         };
         self.visiting.remove(trigger);
         analysis.maximum_include_depth = analysis.maximum_include_depth.saturating_add(1);
-        if let Some(id) = self.snippet_ids.get(trigger) {
-            analysis.dependency_ids.insert(id.clone());
-        }
         if analysis.maximum_include_depth > crate::template::MAX_INCLUDE_DEPTH {
             analysis.complete = false;
             analysis.clipboard_class.mark_unclassified();
@@ -216,33 +239,25 @@ impl<'a> TemplateDependencyIndex<'a> {
             match variable {
                 crate::template::ParsedTemplateVariable::Clipboard => {
                     analysis.clipboard_class.clipboard_dependent = true;
-                    analysis
-                        .required_capabilities
-                        .insert(TemplateCapability::Clipboard);
+                    analysis.required_capabilities |= TemplateCapability::Clipboard.bit();
                 }
                 crate::template::ParsedTemplateVariable::Environment => {
                     analysis.clipboard_class.secret_dependent = true;
-                    analysis
-                        .required_capabilities
-                        .insert(TemplateCapability::Environment);
+                    analysis.required_capabilities |= TemplateCapability::Environment.bit();
                 }
                 crate::template::ParsedTemplateVariable::SessionContext => {
                     // Host/session context has no explicit sensitivity
                     // declaration in the template schema. Keep it out of
                     // manual clipboard export until classified.
                     analysis.clipboard_class.mark_unclassified();
-                    analysis
-                        .required_capabilities
-                        .insert(TemplateCapability::SessionContext);
+                    analysis.required_capabilities |= TemplateCapability::SessionContext.bit();
                 }
                 crate::template::ParsedTemplateVariable::Snippet(trigger) => {
                     let nested = self.analyze_snippet(&trigger);
                     analysis.merge(nested);
                 }
                 crate::template::ParsedTemplateVariable::FormField => {
-                    analysis
-                        .required_capabilities
-                        .insert(TemplateCapability::Forms);
+                    analysis.required_capabilities |= TemplateCapability::Forms.bit();
                 }
                 crate::template::ParsedTemplateVariable::Cursor
                 | crate::template::ParsedTemplateVariable::Other => {}
@@ -277,8 +292,7 @@ pub fn classify_clipboard_content(
     snippets: &SnippetLibrary,
     command_backed: bool,
 ) -> ClipboardContentClass {
-    let ids = HashMap::new();
-    TemplateDependencyIndex::new(snippets, &ids)
+    TemplateDependencyIndex::new(snippets)
         .analyze(template, command_backed)
         .clipboard_class
 }
@@ -368,16 +382,12 @@ mod tests {
     }
 
     #[test]
-    fn dependency_metadata_resolves_capabilities_and_ids_once_per_graph() {
+    fn dependency_metadata_resolves_bounded_properties_once_per_graph() {
         let snippets = SnippetLibrary::from([
             ("header".into(), "{{snippet:details}}".into()),
             ("details".into(), "{{shellq:env:TARGET}}".into()),
         ]);
-        let ids = HashMap::from([
-            ("header".to_owned(), "id-header".to_owned()),
-            ("details".to_owned(), "id-details".to_owned()),
-        ]);
-        let mut index = TemplateDependencyIndex::new(&snippets, &ids);
+        let mut index = TemplateDependencyIndex::new(&snippets);
         let metadata = index.analyze(
             "{{snippet:header}} {{field:name}} {{clipboard}} {{shellq:context:remote_host}}",
             false,
@@ -386,11 +396,7 @@ mod tests {
         assert!(metadata.complete);
         assert_eq!(metadata.maximum_include_depth, 2);
         assert_eq!(
-            metadata.dependency_ids,
-            vec!["id-details".to_owned(), "id-header".to_owned()]
-        );
-        assert_eq!(
-            metadata.required_capabilities,
+            metadata.required_capabilities.iter().collect::<Vec<_>>(),
             vec![
                 TemplateCapability::Clipboard,
                 TemplateCapability::Environment,
@@ -401,6 +407,34 @@ mod tests {
         assert!(metadata.clipboard_class.uses_clipboard());
         assert!(metadata.clipboard_class.uses_secret());
         assert!(!metadata.clipboard_class.is_classified());
+    }
+
+    #[test]
+    fn shared_include_metadata_stays_constant_size_per_expansion() {
+        let mut snippets = SnippetLibrary::new();
+        snippets.insert("shared".into(), "{{env:TOKEN}}".into());
+        let roots = 1_000;
+        for index in 0..roots {
+            snippets.insert(format!("root{index}"), "{{snippet:shared}}".into());
+        }
+
+        let mut index = TemplateDependencyIndex::new(&snippets);
+        let metadata: Vec<_> = (0..roots)
+            .map(|root| index.analyze(&format!("{{{{snippet:root{root}}}}}"), false))
+            .collect();
+
+        assert_eq!(metadata.len(), roots);
+        assert!(
+            metadata.iter().all(|item| {
+                item.complete
+                    && item.maximum_include_depth == 2
+                    && item.clipboard_class.uses_secret()
+            }),
+            "unexpected metadata: {:?}",
+            metadata.first()
+        );
+        assert_eq!(std::mem::size_of::<CapabilitySet>(), 1);
+        assert!(std::mem::size_of::<TemplateDependencyMetadata>() <= 32);
     }
 
     #[test]
