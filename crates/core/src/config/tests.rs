@@ -34,8 +34,7 @@ fn template_analysis_budget_rejects_generation_independent_of_expansion_order() 
         .expect("budget is exceeded");
     assert!(
         matches!(first_error, ConfigError::TemplateAnalysisLimit),
-        "unexpected validation error: {}",
-        first_error.safe_summary()
+        "expected the template-analysis resource limit"
     );
 
     config.expansion.reverse();
@@ -45,10 +44,12 @@ fn template_analysis_budget_rejects_generation_independent_of_expansion_order() 
         .expect("reordered budget is exceeded");
     assert!(
         matches!(reordered_error, ConfigError::TemplateAnalysisLimit),
-        "unexpected reordered validation error: {}",
-        reordered_error.safe_summary()
+        "reordering must reach the same template-analysis resource limit"
     );
-    assert_eq!(first_error.safe_summary(), reordered_error.safe_summary());
+    assert!(
+        first_error.safe_summary() == reordered_error.safe_summary(),
+        "the resource-limit diagnostic should be stable when entries are reordered"
+    );
 }
 
 #[test]

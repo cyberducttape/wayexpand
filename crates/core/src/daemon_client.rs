@@ -467,23 +467,19 @@ fn connect_until(path: &Path, deadline: Instant) -> std::io::Result<UnixStream> 
     let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
 
     let address_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-    loop {
-        remaining_until(deadline, "daemon connection exceeded its deadline")?;
-        let result = unsafe {
-            libc::connect(
-                raw_fd,
-                (&address as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
-                address_len,
-            )
-        };
-        if result == 0 {
-            break;
-        }
+    remaining_until(deadline, "daemon connection exceeded its deadline")?;
+    let result = unsafe {
+        libc::connect(
+            raw_fd,
+            (&address as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            address_len,
+        )
+    };
+    if result != 0 {
         let error = std::io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::EINPROGRESS | libc::EALREADY | libc::EINTR) => {
                 wait_for_connect(raw_fd, deadline)?;
-                break;
             }
             // A full AF_UNIX listen queue reports EAGAIN on Linux. Returning
             // that bounded failure is preferable to waiting for queue space.
