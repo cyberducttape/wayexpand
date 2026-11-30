@@ -20,22 +20,37 @@ static SYSTEM_USERNAME: OnceLock<String> = OnceLock::new();
 struct RenderBudget {
     remaining_include_visits: usize,
     remaining_operations: usize,
-    deadline: Instant,
+    deadline: Option<Instant>,
     included_cursor_cache: HashMap<String, bool>,
 }
 
 impl RenderBudget {
     fn new() -> Self {
+        Self::with_deadline(Some(Instant::now() + MAX_RENDER_DURATION))
+    }
+
+    fn for_validation() -> Self {
+        // Configuration validity must not depend on machine speed or load.
+        // Validation still uses the same deterministic operation and include
+        // limits as rendering, but only runtime/preview work has a deadline.
+        Self::with_deadline(None)
+    }
+
+    fn with_deadline(deadline: Option<Instant>) -> Self {
         Self {
             remaining_include_visits: MAX_RENDER_INCLUDE_VISITS,
             remaining_operations: MAX_RENDER_OPERATIONS,
-            deadline: Instant::now() + MAX_RENDER_DURATION,
+            deadline,
             included_cursor_cache: HashMap::new(),
         }
     }
 
     fn operation(&mut self) -> Result<(), TemplateError> {
-        if self.remaining_operations == 0 || Instant::now() >= self.deadline {
+        if self.remaining_operations == 0
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(TemplateError::RenderBudgetExceeded);
         }
         self.remaining_operations -= 1;
@@ -1926,22 +1941,42 @@ impl CompiledTemplate {
         &self,
         context: &TemplateContext,
     ) -> Result<(SensitiveText, Option<usize>), TemplateError> {
-        let (rendered, position) = self.render(context, true, MAX_RENDERED_BYTES)?;
+        self.render_sensitive_with_cursor_and_budget(context, RenderBudget::new())
+    }
+
+    /// Evaluate a compiled template during configuration validation. This
+    /// checks includes and runtime variable constraints with deterministic
+    /// work limits, without making validity depend on a wall-clock deadline.
+    pub(crate) fn validate_with_cursor(
+        &self,
+        context: &TemplateContext,
+    ) -> Result<(), TemplateError> {
+        self.render_sensitive_with_cursor_and_budget(context, RenderBudget::for_validation())
+            .map(|_| ())
+    }
+
+    fn render_sensitive_with_cursor_and_budget(
+        &self,
+        context: &TemplateContext,
+        mut budget: RenderBudget,
+    ) -> Result<(SensitiveText, Option<usize>), TemplateError> {
+        let (rendered, position) =
+            self.render_with_budget(context, true, MAX_RENDERED_BYTES, &mut budget)?;
         let cursor_offset = position.map(|position| rendered[position..].graphemes(true).count());
         Ok((rendered, cursor_offset))
     }
 
-    fn render(
+    fn render_with_budget(
         &self,
         context: &TemplateContext,
         allow_cursor: bool,
         maximum_bytes: usize,
+        budget: &mut RenderBudget,
     ) -> Result<(SensitiveText, Option<usize>), TemplateError> {
         let mut rendered =
             SensitiveText::new(String::with_capacity(self.literal_bytes.min(maximum_bytes)));
         let mut cursor_position = None;
         let mut named = HashMap::<String, SensitiveText>::new();
-        let mut budget = RenderBudget::new();
         for segment in &self.segments {
             budget.operation()?;
             let value = match segment {
@@ -1964,16 +1999,8 @@ impl CompiledTemplate {
                 } => {
                     let remaining = maximum_bytes.saturating_sub(rendered.len());
                     RenderValue::Owned(
-                        render_include(
-                            trigger,
-                            context,
-                            0,
-                            remaining,
-                            false,
-                            &mut budget,
-                            &mut named,
-                        )?
-                        .0,
+                        render_include(trigger, context, 0, remaining, false, budget, &mut named)?
+                            .0,
                     )
                 }
                 Segment::Variable { name, variable } => {
