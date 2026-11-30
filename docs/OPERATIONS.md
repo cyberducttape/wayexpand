@@ -320,6 +320,10 @@ Command stdout becomes the replacement after trailing newlines are removed.
 `cache_ms` is optional and defaults to `0` (no caching); when set, successful
 output is reused for that many milliseconds, which is useful for stable
 system facts such as the kernel release.
+The general expansion-engine cache is limited to 8 MiB per engine; this is not
+a process-wide limit. IBus applies stricter limits: 1 MiB per input context
+and 16 MiB shared across the IBus process. These are payload-accounting caps
+for cached command output, not total process-memory limits.
 Command processes receive a minimal environment by default (`HOME`, `USER`,
 `LANG`, and a fixed `PATH` of `/usr/local/bin:/usr/bin:/bin`). The daemon's
 ambient `PATH` is not inherited in this mode. Use `pass_env` for specific
@@ -820,6 +824,12 @@ insertion or lifecycle changes, set
 `[organization] disable_control_socket_mutations = true` in the root-managed
 policy. The setting disables socket mutations regardless of expansion audit
 mode; service-manager controls remain available to the logged-in user.
+
+Each control request uses one absolute two-second deadline for Unix-socket
+connection establishment, command write, and response read. This bounds the
+complete client operation; the response is also limited in size. A timeout
+does not establish whether a state-changing request reached the daemon, so
+check the resulting state before submitting it again.
 
 ### Prometheus metrics
 

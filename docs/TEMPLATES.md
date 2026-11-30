@@ -89,6 +89,22 @@ alias. Only enabled, static snippets can be included; command-backed snippets
 cannot. Includes may nest up to 8 levels; a cycle is a configuration error, as
 is an included snippet containing `{{cursor}}`.
 
+### Resource budgets
+
+Template dependency analysis and template rendering have separate budgets.
+During configuration validation, static dependency analysis is bounded to
+250,000 operations for the configuration generation. If that deterministic
+analysis budget is exhausted, the generation is rejected with a resource
+limit error; a snippet does not become unavailable merely because it appears
+later in the file. Dependency analysis has no wall-clock cutoff, so validation
+does not change with CPU load.
+
+Each render is limited to 1 MiB of output, 4,096 include visits, and 100,000
+template operations. Runtime rendering and previews also have a 100 ms deadline.
+Configuration validation uses the same deterministic operation/include
+limits but omits the wall-clock deadline. These are safety bounds, not latency
+or throughput guarantees.
+
 ```toml
 [[expansion]]
 trigger = ":sig"

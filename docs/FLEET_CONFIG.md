@@ -149,6 +149,19 @@ requirements still need runtime route verification.
 
 Run `wayexpand fleet status` to see the effective settings and their source. `wayexpand fleet status --json` reports the same mapping as `effective_settings`.
 
+**Local values and inheritance:** A setting has three meaningful states in a
+layer: absent (inherit the next applicable value), explicitly set to a value,
+or explicitly set to WayExpand's default value. For example,
+`compatibility_mode = "off"` is an explicit local refusal and overrides an
+organization setting that enables compatibility mode. Removing that key
+restores inheritance. Configuration mutations preserve this distinction; an
+unrelated save must not remove explicit defaults. For `compatibility_mode`,
+the GUI offers an Inherit choice plus explicit modes (including Off), and
+shows the effective fleet value and its source separately from the local
+choice. For other settings, use `wayexpand fleet status` to inspect the
+effective value and winning source. Security restrictions in root policy
+remain enforced regardless of the preference displayed by the GUI.
+
 **Duplicate/Conflict Behavior:**
 
 | Object | Duplicate behavior | Notes |
