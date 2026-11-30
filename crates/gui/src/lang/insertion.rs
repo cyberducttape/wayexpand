@@ -176,6 +176,59 @@ impl Strings {
         }
     }
 
+    pub fn compatibility_inherit_option(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Inherit",
+            Language::German => "Übernehmen",
+            Language::Indonesian => "Warisi",
+        }
+    }
+
+    pub fn compatibility_effective(&self, mode: CompatibilityMode, source: &str) -> String {
+        let value = self.compatibility_mode_option(mode);
+        match self.lang {
+            Language::English => format!("Effective: {value} · {source}"),
+            Language::German => format!("Wirksam: {value} · {source}"),
+            Language::Indonesian => format!("Efektif: {value} · {source}"),
+        }
+    }
+
+    pub fn compatibility_effective_unavailable(&self) -> String {
+        match self.lang {
+            Language::English => "Effective fleet setting and provenance unavailable.".into(),
+            Language::German => "Wirksame Fleet-Einstellung und Herkunft nicht verfügbar.".into(),
+            Language::Indonesian => "Pengaturan fleet dan sumber efektif tidak tersedia.".into(),
+        }
+    }
+
+    pub fn compatibility_inherit_help(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "Use the effective fleet setting. This local preference is inherited."
+            }
+            Language::German => {
+                "Die wirksame Fleet-Einstellung verwenden. Diese lokale Vorgabe wird übernommen."
+            }
+            Language::Indonesian => {
+                "Gunakan pengaturan fleet yang berlaku. Preferensi lokal ini diwarisi."
+            }
+        }
+    }
+
+    pub fn compatibility_local_help(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "Use this explicit local preference, including Off, over inherited recommendations."
+            }
+            Language::German => {
+                "Diese lokale Vorgabe verwenden, auch Aus, statt übernommener Empfehlungen."
+            }
+            Language::Indonesian => {
+                "Gunakan preferensi lokal ini, termasuk Nonaktif, alih-alih rekomendasi warisan."
+            }
+        }
+    }
+
     pub fn compatibility_mode_help(&self) -> &'static str {
         match self.lang {
             Language::English => {

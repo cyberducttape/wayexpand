@@ -3,6 +3,36 @@
 use crate::settings::save_gui_prefs;
 use crate::*;
 
+fn effective_compatibility_summary(
+    config: &Config,
+    source: &str,
+    strings: &Strings,
+) -> (String, wayexpand_core::CompatibilityMode) {
+    let Ok(policy) = wayexpand_core::load_organization_policy() else {
+        return (
+            strings.compatibility_effective_unavailable(),
+            wayexpand_core::CompatibilityMode::Off,
+        );
+    };
+    let Ok(fleet) = wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
+        config.clone(),
+        source,
+        &policy,
+    ) else {
+        return (
+            strings.compatibility_effective_unavailable(),
+            wayexpand_core::CompatibilityMode::Off,
+        );
+    };
+    let mode = fleet.config.settings.compatibility_mode;
+    let source = fleet
+        .effective_settings_sources
+        .get("compatibility_mode")
+        .map(|provenance| format!("{} ({})", provenance.file, provenance.layer))
+        .unwrap_or_else(|| "default".to_owned());
+    (strings.compatibility_effective(mode, &source), mode)
+}
+
 impl GuiApp {
     pub(crate) fn persist_gui_preferences(&mut self) -> Result<(), String> {
         save_gui_prefs(
@@ -77,6 +107,18 @@ impl GuiApp {
         self.settings_buffer = self.config.settings.max_buffer_chars.to_string();
         self.settings_undo_chord = self.config.settings.undo_chord.clone().unwrap_or_default();
         self.settings_compatibility_mode = self.config.settings.compatibility_mode;
+        self.settings_compatibility_inherit = self
+            .config_document
+            .get("settings")
+            .and_then(|settings| settings.get("compatibility_mode"))
+            .is_none();
+        let (summary, effective_mode) = effective_compatibility_summary(
+            &self.config,
+            &self.config_document.to_string(),
+            &self.strings,
+        );
+        self.settings_compatibility_effective = summary;
+        self.settings_compatibility_effective_mode = effective_mode;
         self.settings_keystroke_limit = self.config.settings.keystroke_max_chars.to_string();
         self.settings_terminal_paste = self.config.settings.terminal_paste;
         self.settings_refusal_notifications = self.config.settings.refusal_notifications;
@@ -176,7 +218,21 @@ impl GuiApp {
             self.settings_error = Some(detail);
             return;
         }
-        if self.queue_save_config(candidate, SaveIntent::Settings) {
+        let setting_mutation = if self.settings_compatibility_inherit {
+            wayexpand_core::ConfigMutation::InheritSetting {
+                key: wayexpand_core::SettingKey::CompatibilityMode,
+            }
+        } else {
+            wayexpand_core::ConfigMutation::SetSetting {
+                key: wayexpand_core::SettingKey::CompatibilityMode,
+                value: toml::Value::String(self.settings_compatibility_mode.as_str().to_owned()),
+            }
+        };
+        if self.queue_save_config_with_setting_mutation(
+            candidate,
+            SaveIntent::Settings,
+            setting_mutation,
+        ) {
             theme::install_pack(ctx, self.colorpack, self.settings_font_scale);
         }
     }
@@ -369,10 +425,20 @@ impl GuiApp {
             )
             .wrap(),
         );
-
         ui.add_space(10.0);
         ui.label(self.strings.compatibility_mode_label());
         ui.horizontal_wrapped(|ui| {
+            if theme::chip_scaled(
+                ui,
+                palette,
+                self.strings.compatibility_inherit_option(),
+                self.settings_compatibility_inherit,
+                self.settings_font_scale.multiplier(),
+            )
+            .clicked()
+            {
+                self.settings_compatibility_inherit = true;
+            }
             for mode in [
                 wayexpand_core::CompatibilityMode::Off,
                 wayexpand_core::CompatibilityMode::TrackedFocus,
@@ -382,15 +448,37 @@ impl GuiApp {
                     ui,
                     palette,
                     self.strings.compatibility_mode_option(mode),
-                    self.settings_compatibility_mode == mode,
+                    !self.settings_compatibility_inherit
+                        && self.settings_compatibility_mode == mode,
                     self.settings_font_scale.multiplier(),
                 )
                 .clicked()
                 {
                     self.settings_compatibility_mode = mode;
+                    self.settings_compatibility_inherit = false;
                 }
             }
         });
+        ui.add(
+            egui::Label::new(
+                RichText::new(&self.settings_compatibility_effective)
+                    .small()
+                    .color(palette.muted),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(if self.settings_compatibility_inherit {
+                    self.strings.compatibility_inherit_help()
+                } else {
+                    self.strings.compatibility_local_help()
+                })
+                .small()
+                .color(palette.muted),
+            )
+            .wrap(),
+        );
         ui.add(
             egui::Label::new(
                 RichText::new(self.strings.compatibility_mode_help())
@@ -399,7 +487,12 @@ impl GuiApp {
             )
             .wrap(),
         );
-        if self.settings_compatibility_mode != wayexpand_core::CompatibilityMode::Off {
+        let effective_compatibility_mode = if self.settings_compatibility_inherit {
+            self.settings_compatibility_effective_mode
+        } else {
+            self.settings_compatibility_mode
+        };
+        if effective_compatibility_mode != wayexpand_core::CompatibilityMode::Off {
             egui::Frame::new()
                 .fill(theme::tint(palette.danger, 24))
                 .stroke(egui::Stroke::new(1.0, palette.danger))

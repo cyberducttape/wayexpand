@@ -1211,6 +1211,7 @@ fn changes_queued_behind_a_save_in_flight_are_all_kept() {
             is_new: false,
             index: 0,
         },
+        setting_mutation: None,
         attempts: 0,
     });
     let mut second = app.config.clone();
@@ -1233,7 +1234,7 @@ fn changes_queued_behind_a_save_in_flight_are_all_kept() {
         },
     );
 
-    let result = runtime::save_config(path.clone(), first, app.config_revision.clone());
+    let result = runtime::save_config(path.clone(), first, app.config_revision.clone(), None);
     app.finish_save(9, result);
 
     let saved = Config::load(&path).unwrap();
@@ -1621,6 +1622,7 @@ fn undo_is_refused_while_a_save_is_in_flight() {
         base: app.config.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Undo,
+        setting_mutation: None,
         attempts: 0,
     });
     app.undo();
@@ -1677,6 +1679,7 @@ fn a_save_that_finishes_after_newer_edits_still_updates_the_loaded_config() {
             is_new: false,
             index: 0,
         },
+        setting_mutation: None,
         attempts: 0,
     });
 
@@ -1705,7 +1708,7 @@ fn a_save_that_finishes_after_newer_edits_still_updates_the_loaded_config() {
         "latest"
     );
     app.invalidate_preview();
-    let result = runtime::save_config(path.clone(), candidate, app.config_revision.clone());
+    let result = runtime::save_config(path.clone(), candidate, app.config_revision.clone(), None);
     app.finish_save(41, result);
 
     assert_eq!(app.config.expansion[0].replacement, "latest");
@@ -2821,7 +2824,7 @@ fn runtime_disconnect_applies_queued_save_completion_before_retaining_pending_ed
         }
     ));
     let request_id = app.pending_save.as_ref().unwrap().request_id;
-    let result = runtime::save_config(path.clone(), candidate, app.config_revision.clone());
+    let result = runtime::save_config(path.clone(), candidate, app.config_revision.clone(), None);
     completion_sender
         .send(runtime::Completion::ConfigSaved { request_id, result })
         .unwrap();
@@ -3895,6 +3898,7 @@ fn queued_edits_survive_an_overlapping_external_conflict() {
             is_new: false,
             index: 0,
         },
+        setting_mutation: None,
         attempts: 0,
     });
     app.queued_save = Some(PendingSave {
@@ -3906,6 +3910,7 @@ fn queued_edits_survive_an_overlapping_external_conflict() {
             is_new: false,
             index: 1,
         },
+        setting_mutation: None,
         attempts: 0,
     });
 
@@ -3962,6 +3967,7 @@ fn a_failed_write_is_kept_until_it_is_discarded() {
         base: app.config.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Settings,
+        setting_mutation: None,
         attempts: 0,
     });
     app.finish_save(5, Err(runtime::SaveFailure::Failed("disk full".into())));
@@ -3991,6 +3997,7 @@ fn a_change_that_outlasts_the_busy_retries_is_kept() {
         base: app.config.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Settings,
+        setting_mutation: None,
         attempts: u8::MAX - 1,
     });
     app.finish_save(6, Err(runtime::SaveFailure::Busy));
@@ -4020,6 +4027,7 @@ fn retrying_a_kept_change_reports_overlap_with_an_external_edit() {
             is_new: false,
             index: 0,
         },
+        setting_mutation: None,
         attempts: 0,
     });
     app.finish_save(7, Err(runtime::SaveFailure::Failed("disk full".into())));

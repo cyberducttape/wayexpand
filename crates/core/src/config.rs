@@ -233,14 +233,26 @@ impl SettingKey {
 /// local value, including a default; `InheritSetting` removes the local key.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigMutation {
+    /// Apply a sequence of source-aware edits to one in-memory document and
+    /// validate the final result before writing it.
+    Batch(Vec<ConfigMutation>),
     ReplaceConfig(Config),
-    SetSetting { key: SettingKey, value: toml::Value },
-    InheritSetting { key: SettingKey },
+    SetSetting {
+        key: SettingKey,
+        value: toml::Value,
+    },
+    InheritSetting {
+        key: SettingKey,
+    },
     UpdateSnippet(ExpansionConfig),
     AddSnippet(ExpansionConfig),
-    RemoveSnippet { id: String },
+    RemoveSnippet {
+        id: String,
+    },
     AssignMissingIds,
-    RestoreSource { source: ConfigRevision },
+    RestoreSource {
+        source: ConfigRevision,
+    },
 }
 
 impl std::fmt::Debug for ConfigRevision {

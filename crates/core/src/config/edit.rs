@@ -10,6 +10,13 @@ pub(super) fn render_mutation(
     mutation: ConfigMutation,
 ) -> Result<String, ConfigError> {
     match mutation {
+        ConfigMutation::Batch(mutations) => {
+            let mut rendered = source.to_owned();
+            for mutation in mutations {
+                rendered = render_mutation(&rendered, mutation)?;
+            }
+            Ok(rendered)
+        }
         ConfigMutation::ReplaceConfig(updated) => {
             render_preserving_source(&updated, &ConfigRevision(Arc::from(source)))
         }
