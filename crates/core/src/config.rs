@@ -915,9 +915,6 @@ pub struct ValidatedConfig {
     /// a template.
     pub(crate) compiled_templates: Vec<Option<Arc<crate::CompiledTemplate>>>,
     pub(crate) snippets: Arc<crate::SnippetLibrary>,
-    /// Privacy classification resolved once for every configured expansion
-    /// using this generation's immutable snippet library.
-    pub(crate) clipboard_content_classes: Vec<crate::ClipboardContentClass>,
     pub(crate) undo_chord: Option<KeyChord>,
     pub(crate) hotkeys: HashMap<KeyChord, usize>,
 }
@@ -928,6 +925,7 @@ pub(crate) struct CompiledExpansionMetadata {
     pub(crate) trigger: Arc<str>,
     pub(crate) replacement: Arc<str>,
     pub(crate) command: Option<Arc<CommandConfig>>,
+    pub(crate) template_dependencies: crate::TemplateDependencyMetadata,
 }
 
 pub(crate) struct ValidatedMetadata {
@@ -937,7 +935,7 @@ pub(crate) struct ValidatedMetadata {
     pub(crate) template_variables: Vec<Vec<String>>,
     pub(crate) compiled_templates: Vec<Option<Arc<crate::CompiledTemplate>>>,
     pub(crate) snippets: Arc<crate::SnippetLibrary>,
-    pub(crate) clipboard_content_classes: Vec<crate::ClipboardContentClass>,
+    pub(crate) template_dependencies: Vec<crate::TemplateDependencyMetadata>,
     pub(crate) undo_chord: Option<KeyChord>,
     pub(crate) hotkeys: HashMap<KeyChord, usize>,
 }
@@ -956,6 +954,27 @@ impl ValidatedConfig {
     /// Lowercase stable identifiers in expansion order.
     pub fn normalized_ids(&self) -> &[String] {
         &self.normalized_ids
+    }
+
+    /// Precomputed privacy classification for an expansion in this snapshot.
+    pub fn clipboard_content_class(
+        &self,
+        expansion_index: usize,
+    ) -> Option<crate::ClipboardContentClass> {
+        self.compiled_expansions
+            .get(expansion_index)
+            .map(|metadata| metadata.template_dependencies.clipboard_class)
+    }
+
+    /// Static capabilities and snippet dependencies resolved for one
+    /// expansion in this immutable configuration generation.
+    pub fn template_dependencies(
+        &self,
+        expansion_index: usize,
+    ) -> Option<&crate::TemplateDependencyMetadata> {
+        self.compiled_expansions
+            .get(expansion_index)
+            .map(|metadata| &metadata.template_dependencies)
     }
 }
 
@@ -1035,6 +1054,34 @@ impl Config {
             }
         }
         std::sync::Arc::new(snippets)
+    }
+
+    pub(crate) fn includable_snippet_ids(&self) -> HashMap<String, String> {
+        let mut ids = HashMap::new();
+        for expansion in self.expansion.iter().filter(|expansion| {
+            expansion.is_keyboard_matchable()
+                && expansion.command.is_none()
+                && crate::form_fields(&expansion.replacement).is_ok_and(|fields| fields.is_empty())
+        }) {
+            for trigger in std::iter::once(&expansion.trigger).chain(&expansion.aliases) {
+                ids.insert(trigger.clone(), expansion.id.clone());
+            }
+        }
+        ids
+    }
+
+    /// Build generation-stable static template dependency metadata without
+    /// constructing a matcher. This is useful to secondary consumers such as
+    /// the picker that need the same analysis but do not run expansion.
+    pub fn template_dependency_metadata(&self) -> Vec<crate::TemplateDependencyMetadata> {
+        let snippets = self.includable_snippets();
+        let snippet_ids = self.includable_snippet_ids();
+        let mut index =
+            crate::clipboard_policy::TemplateDependencyIndex::new(&snippets, &snippet_ids);
+        self.expansion
+            .iter()
+            .map(|expansion| index.analyze(&expansion.replacement, expansion.command.is_some()))
+            .collect()
     }
 
     /// The context snippets render with: built-ins, allowlisted environment

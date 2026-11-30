@@ -55,6 +55,7 @@ pub use backend::{
 pub use capabilities::{all_capabilities, Capabilities, TextMethod};
 pub use clipboard_policy::{
     classify_clipboard_content, clipboard_action_allowed, ClipboardAction, ClipboardContentClass,
+    TemplateCapability, TemplateDependencyMetadata,
 };
 pub use config::relative_output_path;
 pub use config::{

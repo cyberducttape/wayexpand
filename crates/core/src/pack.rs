@@ -27,7 +27,6 @@ const SIGNATURE_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SIGNATURE_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_SIGNATURE_FILE_BYTES: usize = 64 * 1024;
 const MAX_TRUSTED_SIGNERS_BYTES: usize = 256 * 1024;
-const MAX_PACK_TEMPLATE_ANALYSIS_OPERATIONS: usize = 250_000;
 static SIGNATURE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 use crate::limits::{
     MAX_PACK_BYTES, MAX_PACK_MANIFEST_BYTES as MAX_MANIFEST_BYTES,
@@ -1017,86 +1016,9 @@ fn required_capabilities(
         merged.hotkey.extend(config.hotkey.iter().cloned());
     }
     let snippets = merged.includable_snippets();
-    fn inspect_template(
-        template: &str,
-        snippets: &crate::SnippetLibrary,
-        depth: usize,
-        stack: &mut std::collections::HashSet<String>,
-        memo: &mut std::collections::HashMap<(String, usize), std::collections::BTreeSet<String>>,
-        remaining_operations: &mut usize,
-    ) -> Result<std::collections::BTreeSet<String>, PackError> {
-        if depth > crate::template::MAX_INCLUDE_DEPTH {
-            return Err(PackError::TemplateAnalysisExceeded);
-        }
-        let mut required = std::collections::BTreeSet::new();
-        let mut complete = true;
-        crate::template::visit_parsed_template_variables(template, |variable| {
-            if *remaining_operations == 0 {
-                complete = false;
-                return false;
-            }
-            *remaining_operations -= 1;
-            match variable {
-                crate::template::ParsedTemplateVariable::Clipboard => {
-                    required.insert("clipboard".to_owned());
-                }
-                crate::template::ParsedTemplateVariable::Environment => {
-                    required.insert("env".to_owned());
-                }
-                crate::template::ParsedTemplateVariable::FormField => {
-                    required.insert("forms".to_owned());
-                }
-                crate::template::ParsedTemplateVariable::SessionContext => {
-                    required.insert("session_context".to_owned());
-                }
-                crate::template::ParsedTemplateVariable::Snippet(trigger) => {
-                    let key = (trigger.clone(), depth + 1);
-                    if let Some(cached) = memo.get(&key) {
-                        required.extend(cached.iter().cloned());
-                    } else if depth >= crate::template::MAX_INCLUDE_DEPTH
-                        || !stack.insert(trigger.clone())
-                    {
-                        complete = false;
-                        return false;
-                    } else if let Some(included) = snippets.get(&trigger) {
-                        let nested = inspect_template(
-                            included,
-                            snippets,
-                            depth + 1,
-                            stack,
-                            memo,
-                            remaining_operations,
-                        );
-                        stack.remove(&trigger);
-                        match nested {
-                            Ok(nested) => {
-                                required.extend(nested.iter().cloned());
-                                memo.insert(key, nested);
-                            }
-                            Err(_) => {
-                                complete = false;
-                                return false;
-                            }
-                        }
-                    } else {
-                        stack.remove(&trigger);
-                        complete = false;
-                        return false;
-                    }
-                }
-                crate::template::ParsedTemplateVariable::Other
-                | crate::template::ParsedTemplateVariable::Cursor
-                | crate::template::ParsedTemplateVariable::Invalid => {}
-            }
-            true
-        });
-        if !complete {
-            return Err(PackError::TemplateAnalysisExceeded);
-        }
-        Ok(required)
-    }
-    let mut memo = std::collections::HashMap::new();
-    let mut remaining_operations = MAX_PACK_TEMPLATE_ANALYSIS_OPERATIONS;
+    let snippet_ids = merged.includable_snippet_ids();
+    let mut dependency_index =
+        crate::clipboard_policy::TemplateDependencyIndex::new(&snippets, &snippet_ids);
     for (_, _, config) in configs {
         let commands = config
             .expansion
@@ -1111,14 +1033,17 @@ fn required_capabilities(
             });
         }
         for expansion in &config.expansion {
-            required.extend(inspect_template(
-                &expansion.replacement,
-                &snippets,
-                0,
-                &mut std::collections::HashSet::new(),
-                &mut memo,
-                &mut remaining_operations,
-            )?);
+            let metadata =
+                dependency_index.analyze(&expansion.replacement, expansion.command.is_some());
+            if !metadata.complete {
+                return Err(PackError::TemplateAnalysisExceeded);
+            }
+            required.extend(
+                metadata
+                    .required_capabilities
+                    .into_iter()
+                    .map(|capability| capability.manifest_name().to_owned()),
+            );
         }
     }
     Ok(required)

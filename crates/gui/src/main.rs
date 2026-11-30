@@ -620,6 +620,16 @@ struct GuiApp {
     /// result) to avoid rebuilding the ExpansionEngine on every repaint. The
     /// revision is O(1), unlike hashing a potentially large draft.
     preview_cache: Option<(u64, String, Result<String, String>)>,
+    /// Static privacy/dependency classification for the current draft.
+    /// Keyed by editor revision and template source; does not cache rendered
+    /// dynamic values.
+    preview_class_cache: Option<(
+        wayexpand_core::ConfigRevision,
+        u64,
+        String,
+        bool,
+        wayexpand_core::ClipboardContentClass,
+    )>,
     /// Whether the daemon's current output route can type each saved
     /// snippet, keyed by the config revision and route it was computed for.
     route_fit_cache: Option<(
@@ -1087,6 +1097,7 @@ impl GuiApp {
             command_preview_cancel: None,
             theme_refresh_pending: false,
             preview_cache: None,
+            preview_class_cache: None,
             route_fit_cache: None,
             form_fields_cache: None,
             reusable_snippet_filter: String::new(),

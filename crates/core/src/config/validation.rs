@@ -37,12 +37,16 @@ impl Config {
         let compiled_expansions = config
             .expansion
             .iter()
-            .map(|expansion| super::CompiledExpansionMetadata {
-                id: Arc::from(expansion.id.as_str()),
-                trigger: Arc::from(expansion.trigger.as_str()),
-                replacement: Arc::from(expansion.replacement.as_str()),
-                command: expansion.command.clone().map(Arc::new),
-            })
+            .zip(metadata.template_dependencies.iter())
+            .map(
+                |(expansion, template_dependencies)| super::CompiledExpansionMetadata {
+                    id: Arc::from(expansion.id.as_str()),
+                    trigger: Arc::from(expansion.trigger.as_str()),
+                    replacement: Arc::from(expansion.replacement.as_str()),
+                    command: expansion.command.clone().map(Arc::new),
+                    template_dependencies: template_dependencies.clone(),
+                },
+            )
             .collect();
         Ok(crate::ValidatedConfig {
             config,
@@ -60,7 +64,6 @@ impl Config {
             template_variables: metadata.template_variables,
             compiled_templates: metadata.compiled_templates,
             snippets: metadata.snippets,
-            clipboard_content_classes: metadata.clipboard_content_classes,
             undo_chord: metadata.undo_chord,
             hotkeys: metadata.hotkeys,
         })
@@ -242,6 +245,7 @@ impl Config {
         }
         // An externally supplied library replaces the config's own, so only
         // build the latter when it is actually used.
+        let external_snippets = snippets.is_some();
         let snippets = snippets.unwrap_or_else(|| self.includable_snippets());
         let template_context = self.validation_template_context(Arc::clone(&snippets));
         let mut total_trigger_chars = 0usize;
@@ -537,13 +541,18 @@ impl Config {
             ));
         }
 
-        let mut clipboard_classifier =
-            crate::clipboard_policy::ClipboardClassificationIndex::new(&snippets);
-        let clipboard_content_classes = self
+        let snippet_ids = if external_snippets {
+            HashMap::new()
+        } else {
+            self.includable_snippet_ids()
+        };
+        let mut dependency_index =
+            crate::clipboard_policy::TemplateDependencyIndex::new(&snippets, &snippet_ids);
+        let template_dependencies = self
             .expansion
             .iter()
             .map(|expansion| {
-                clipboard_classifier.classify(&expansion.replacement, expansion.command.is_some())
+                dependency_index.analyze(&expansion.replacement, expansion.command.is_some())
             })
             .collect();
 
@@ -554,7 +563,7 @@ impl Config {
             template_variables,
             compiled_templates,
             snippets,
-            clipboard_content_classes,
+            template_dependencies,
             undo_chord,
             hotkeys: parsed_hotkeys,
         })
