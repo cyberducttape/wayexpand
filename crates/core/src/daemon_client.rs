@@ -3,7 +3,10 @@
 use crate::CONTROL_MAX_RESPONSE_BYTES;
 use std::{
     io::{Read, Write},
-    os::unix::net::UnixStream,
+    os::{
+        fd::{FromRawFd, IntoRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, net::UnixStream},
+    },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -340,22 +343,19 @@ impl DaemonClient {
                 reason: "command contains control characters",
             });
         }
-        let mut stream = UnixStream::connect(&self.socket_path).map_err(|source| {
+        let deadline = Instant::now() + self.io_timeout;
+        let mut stream = connect_until(&self.socket_path, deadline).map_err(|source| {
             DaemonClientError::Connect {
                 path: self.socket_path.clone(),
                 source,
             }
         })?;
-        stream
-            .set_write_timeout(Some(self.io_timeout))
-            .map_err(|source| DaemonClientError::Configure { source })?;
-        stream
-            .write_all(command.as_bytes())
-            .and_then(|()| stream.write_all(b"\n"))
+        write_all_until(&mut stream, command.as_bytes(), deadline)
+            .and_then(|()| write_all_until(&mut stream, b"\n", deadline))
             .map_err(|source| DaemonClientError::Send { source })?;
 
         let mut response = Vec::with_capacity(CONTROL_MAX_RESPONSE_BYTES);
-        let read_result = read_response_until(&mut stream, &mut response, self.io_timeout);
+        let read_result = read_response_until(&mut stream, &mut response, deadline);
         decode_response(response, read_result)
     }
 
@@ -372,18 +372,11 @@ impl DaemonClient {
 fn read_response_until(
     stream: &mut UnixStream,
     response: &mut Vec<u8>,
-    timeout: Duration,
+    deadline: Instant,
 ) -> std::io::Result<()> {
-    let deadline = Instant::now() + timeout;
     let mut chunk = [0_u8; 1024];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "daemon response exceeded the total read deadline",
-            ));
-        }
+        let remaining = remaining_until(deadline, "daemon request exceeded its total deadline")?;
         stream.set_read_timeout(Some(remaining))?;
         let remaining_bytes = CONTROL_MAX_RESPONSE_BYTES + 1 - response.len();
         let read_len = chunk.len().min(remaining_bytes);
@@ -397,15 +390,161 @@ fn read_response_until(
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "daemon response exceeded the total read deadline",
-                    ));
-                }
+                remaining_until(deadline, "daemon request exceeded its total deadline")?;
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+fn write_all_until(
+    stream: &mut UnixStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let remaining = remaining_until(deadline, "daemon request exceeded its total deadline")?;
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.write(bytes) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "daemon socket accepted no request bytes",
+                ));
+            }
+            Ok(count) => bytes = &bytes[count..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                remaining_until(deadline, "daemon request exceeded its total deadline")?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn remaining_until(deadline: Instant, description: &'static str) -> std::io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            description,
+        ));
+    }
+    Ok(remaining)
+}
+
+/// Establish the stream without allowing a saturated Unix listen backlog to
+/// block beyond the request's absolute deadline.
+fn connect_until(path: &Path, deadline: Instant) -> std::io::Result<UnixStream> {
+    let path_bytes = path.as_os_str().as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.is_empty()
+        || path_bytes.len() >= address.sun_path.len()
+        || path_bytes.contains(&0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "daemon socket path is empty, too long, or contains a NUL byte",
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (destination, source) in address.sun_path.iter_mut().zip(path_bytes) {
+        *destination = *source as libc::c_char;
+    }
+
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `socket` returned a fresh, owned descriptor.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let address_len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    loop {
+        remaining_until(deadline, "daemon connection exceeded its deadline")?;
+        let result = unsafe {
+            libc::connect(
+                raw_fd,
+                (&address as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                address_len,
+            )
+        };
+        if result == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINPROGRESS | libc::EALREADY | libc::EINTR) => {
+                wait_for_connect(raw_fd, deadline)?;
+                break;
+            }
+            // A full AF_UNIX listen queue reports EAGAIN on Linux. Returning
+            // that bounded failure is preferable to waiting for queue space.
+            _ => return Err(error),
+        }
+    }
+
+    // SAFETY: ownership of the connected descriptor moves into the stream.
+    let stream = unsafe { UnixStream::from_raw_fd(owned_fd.into_raw_fd()) };
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+fn wait_for_connect(fd: libc::c_int, deadline: Instant) -> std::io::Result<()> {
+    loop {
+        let remaining = remaining_until(deadline, "daemon connection exceeded its deadline")?;
+        let millis = remaining
+            .as_millis()
+            .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0))
+            .clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if result == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "daemon connection exceeded its deadline",
+            ));
+        }
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+
+        let mut socket_error: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&socket_error) as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut socket_error as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if socket_error == 0 {
+            return Ok(());
+        }
+        if socket_error == libc::EINPROGRESS || socket_error == libc::EALREADY {
+            continue;
+        }
+        return Err(std::io::Error::from_raw_os_error(socket_error));
     }
 }
 
@@ -618,6 +757,51 @@ mod tests {
         server.join().expect("server thread");
         fs::remove_file(socket).expect("remove test socket");
         assert_eq!(response, "state=running\n");
+    }
+
+    #[test]
+    fn saturated_unix_backlog_does_not_block_connection_establishment() {
+        let socket = std::env::temp_dir().join(format!("wx-backlog-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).expect("bind test socket");
+        // Keep the test deterministic and avoid depending on the system's
+        // default listen backlog size.
+        let listen_result = unsafe { libc::listen(std::os::fd::AsRawFd::as_raw_fd(&listener), 1) };
+        assert_eq!(listen_result, 0);
+        let mut queued = Vec::new();
+        let mut backlog_full = false;
+        for _ in 0..4096 {
+            match connect_until(&socket, Instant::now() + Duration::from_secs(1)) {
+                Ok(stream) => queued.push(stream),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == Some(libc::EAGAIN) =>
+                {
+                    backlog_full = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected connection error: {error}"),
+            }
+        }
+        assert!(backlog_full, "the unaccepted Unix backlog should fill");
+
+        let started = Instant::now();
+        let result = connect_until(&socket, started + Duration::from_millis(200));
+        let error = match result {
+            Ok(_) => panic!("a full Unix backlog unexpectedly accepted another client"),
+            Err(error) => error,
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "nonblocking connection exceeded its deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.kind() == std::io::ErrorKind::WouldBlock
+                || error.kind() == std::io::ErrorKind::TimedOut
+        );
+        drop(queued);
+        fs::remove_file(socket).expect("remove test socket");
     }
 
     #[test]
