@@ -518,7 +518,14 @@ fn run_completion_pump(
     instances: Instances,
     connection: Arc<Mutex<Option<Connection>>>,
 ) {
-    for path in wakeups {
+    loop {
+        let path = match wakeups.recv_timeout(Duration::from_millis(250)) {
+            Ok(path) => Some(path),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        expire_instance_command_caches(&instances);
+        let Some(path) = path else { continue };
         let adapter = match instances.lock() {
             Ok(instances) => instances
                 .get(&path)
@@ -545,6 +552,21 @@ fn run_completion_pump(
             .drain_completed_commands_with(|actions| emit_actions(&connection, &path, actions))
         {
             warn!(error = %error, "IBus could not emit an asynchronous expansion; engine reset");
+        }
+    }
+}
+
+fn expire_instance_command_caches(instances: &Instances) {
+    let adapters = match instances.lock() {
+        Ok(instances) => instances
+            .values()
+            .map(|instance| Arc::clone(&instance.adapter))
+            .collect::<Vec<_>>(),
+        Err(_) => return,
+    };
+    for adapter in adapters {
+        if let Ok(mut adapter) = adapter.lock() {
+            adapter.expire_cached_command_output();
         }
     }
 }

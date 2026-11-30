@@ -58,5 +58,7 @@ impl ClipboardTriggers {
 pub(super) struct CommandCacheEntry {
     pub(super) expires_at: Instant,
     pub(super) generation: u64,
+    pub(super) last_access: u64,
+    pub(super) bytes: usize,
     pub(super) value: SensitiveText,
 }

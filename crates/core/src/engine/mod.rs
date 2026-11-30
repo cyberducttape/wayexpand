@@ -57,7 +57,8 @@ use std::{
 use zeroize::Zeroize;
 
 pub(crate) use crate::limits::{
-    MAX_COMMAND_OUTPUT_BYTES, MAX_RESULTS_PER_EVENT, MAX_RESULT_BYTES_PER_EVENT,
+    MAX_COMMAND_CACHE_BYTES, MAX_COMMAND_OUTPUT_BYTES, MAX_RESULTS_PER_EVENT,
+    MAX_RESULT_BYTES_PER_EVENT,
 };
 const MINIMAL_COMMAND_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 const ASYNC_COMMAND_QUEUE_CAPACITY: usize = 16;
@@ -142,6 +143,8 @@ pub struct ExpansionEngine {
     command_cache: Vec<Option<CommandCacheEntry>>,
     command_cache_expirations: BinaryHeap<Reverse<(Instant, usize, u64)>>,
     next_command_cache_generation: u64,
+    command_cache_access_clock: u64,
+    command_cache_bytes: usize,
     current_window: Option<WindowContext>,
     normalized_window: Option<NormalizedWindowContext>,
     /// The most recent successful expansion, kept only until the very next
@@ -395,6 +398,8 @@ impl ExpansionEngine {
             command_cache,
             command_cache_expirations: BinaryHeap::new(),
             next_command_cache_generation: 0,
+            command_cache_access_clock: 0,
+            command_cache_bytes: 0,
             current_window: None,
             normalized_window: None,
             last_expansion: None,
@@ -1399,31 +1404,75 @@ impl ExpansionEngine {
                 .and_then(Option::as_ref)
                 .is_some_and(|entry| entry.generation == generation && entry.expires_at <= now);
             if expired_current_entry {
-                self.command_cache[index] = None;
+                if let Some(entry) = self.command_cache[index].take() {
+                    self.command_cache_bytes = self.command_cache_bytes.saturating_sub(entry.bytes);
+                    drop(entry);
+                }
             }
         }
     }
 
     fn cached_command_output(&mut self, index: usize) -> Option<SensitiveText> {
         self.expire_command_cache();
+        let access = self.next_command_cache_access();
         self.command_cache
-            .get(index)
-            .and_then(Option::as_ref)
-            .map(|entry| entry.value.clone())
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .map(|entry| {
+                entry.last_access = access;
+                entry.value.clone()
+            })
     }
 
     fn cache_command_output(&mut self, index: usize, ttl_ms: u64, value: SensitiveText) {
         if ttl_ms == 0 || index >= self.command_cache.len() {
             return;
         }
+        self.expire_command_cache();
+        // Count the owned allocation rather than just its initialized bytes.
+        let bytes = value.byte_capacity();
+        if bytes > MAX_COMMAND_CACHE_BYTES {
+            return;
+        }
+        if let Some(previous) = self.command_cache[index].take() {
+            self.command_cache_bytes = self.command_cache_bytes.saturating_sub(previous.bytes);
+            drop(previous);
+        }
+        while self.command_cache_bytes.saturating_add(bytes) > MAX_COMMAND_CACHE_BYTES {
+            let least_recently_used = self
+                .command_cache
+                .iter()
+                .enumerate()
+                .filter_map(|(candidate, entry)| {
+                    entry
+                        .as_ref()
+                        .map(|entry| ((entry.last_access, candidate), candidate))
+                })
+                .min_by_key(|(age, _)| *age)
+                .map(|(_, candidate)| candidate);
+            let Some(least_recently_used) = least_recently_used else {
+                break;
+            };
+            if let Some(entry) = self.command_cache[least_recently_used].take() {
+                self.command_cache_bytes = self.command_cache_bytes.saturating_sub(entry.bytes);
+                drop(entry);
+            }
+        }
+        if self.command_cache_bytes.saturating_add(bytes) > MAX_COMMAND_CACHE_BYTES {
+            return;
+        }
         let expires_at = Instant::now() + Duration::from_millis(ttl_ms);
         self.next_command_cache_generation = self.next_command_cache_generation.wrapping_add(1);
         let generation = self.next_command_cache_generation;
+        let last_access = self.next_command_cache_access();
         self.command_cache[index] = Some(CommandCacheEntry {
             expires_at,
             generation,
+            last_access,
+            bytes,
             value,
         });
+        self.command_cache_bytes += bytes;
         self.command_cache_expirations
             .push(Reverse((expires_at, index, generation)));
 
@@ -1443,6 +1492,11 @@ impl ExpansionEngine {
                 }
             }
         }
+    }
+
+    fn next_command_cache_access(&mut self) -> u64 {
+        self.command_cache_access_clock = self.command_cache_access_clock.wrapping_add(1);
+        self.command_cache_access_clock
     }
 
     /// Resets the matcher buffer to a known boundary. Always use this
@@ -1517,6 +1571,7 @@ impl ExpansionEngine {
         // CommandCacheEntry wipes its output when each cache slot is dropped.
         self.command_cache.clear();
         self.command_cache_expirations.clear();
+        self.command_cache_bytes = 0;
     }
 }
 
