@@ -11,6 +11,18 @@ pub(super) fn render_mutation(
 ) -> Result<String, ConfigError> {
     match mutation {
         ConfigMutation::Batch(mutations) => {
+            if mutations.iter().all(|mutation| {
+                matches!(
+                    mutation,
+                    ConfigMutation::SetSetting { .. } | ConfigMutation::InheritSetting { .. }
+                )
+            }) {
+                let mut document = parse_document(source)?;
+                for mutation in mutations {
+                    apply_setting_mutation(&mut document, mutation)?;
+                }
+                return validate_mutated_document(document);
+            }
             let mut rendered = source.to_owned();
             for mutation in mutations {
                 rendered = render_mutation(&rendered, mutation)?;
@@ -22,23 +34,12 @@ pub(super) fn render_mutation(
         }
         ConfigMutation::SetSetting { key, value } => {
             let mut document = parse_document(source)?;
-            let item = serialize_item(&value)?;
-            settings_table_mut(&mut document)?.insert(key.as_toml_key(), item);
+            apply_setting_mutation(&mut document, ConfigMutation::SetSetting { key, value })?;
             validate_mutated_document(document)
         }
         ConfigMutation::InheritSetting { key } => {
             let mut document = parse_document(source)?;
-            if let Some(settings) = document.get_mut("settings") {
-                if let Some(table) = settings.as_table_mut() {
-                    table.remove(key.as_toml_key());
-                } else if let Some(table) =
-                    settings.as_value_mut().and_then(Value::as_inline_table_mut)
-                {
-                    table.remove(key.as_toml_key());
-                } else {
-                    return Err(ConfigError::FormatPreservingEdit);
-                }
-            }
+            apply_setting_mutation(&mut document, ConfigMutation::InheritSetting { key })?;
             validate_mutated_document(document)
         }
         ConfigMutation::UpdateSnippet(updated) => {
@@ -78,6 +79,33 @@ pub(super) fn render_mutation(
             Ok(source.0.to_string())
         }
     }
+}
+
+fn apply_setting_mutation(
+    document: &mut DocumentMut,
+    mutation: ConfigMutation,
+) -> Result<(), ConfigError> {
+    match mutation {
+        ConfigMutation::SetSetting { key, value } => {
+            let item = serialize_item(&value)?;
+            settings_table_mut(document)?.insert(key.as_toml_key(), item);
+        }
+        ConfigMutation::InheritSetting { key } => {
+            if let Some(settings) = document.get_mut("settings") {
+                if let Some(table) = settings.as_table_mut() {
+                    table.remove(key.as_toml_key());
+                } else if let Some(table) =
+                    settings.as_value_mut().and_then(Value::as_inline_table_mut)
+                {
+                    table.remove(key.as_toml_key());
+                } else {
+                    return Err(ConfigError::FormatPreservingEdit);
+                }
+            }
+        }
+        _ => return Err(ConfigError::FormatPreservingEdit),
+    }
+    Ok(())
 }
 
 fn parse_document(source: &str) -> Result<DocumentMut, ConfigError> {
