@@ -3,30 +3,6 @@
 use crate::settings::save_gui_prefs;
 use crate::*;
 
-fn effective_compatibility_summary(
-    config: &Config,
-    source: &str,
-    strings: &Strings,
-) -> (String, Option<wayexpand_core::CompatibilityMode>) {
-    let Ok(policy) = wayexpand_core::load_organization_policy() else {
-        return (strings.compatibility_effective_unavailable(), None);
-    };
-    let Ok(fleet) = wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
-        config.clone(),
-        source,
-        &policy,
-    ) else {
-        return (strings.compatibility_effective_unavailable(), None);
-    };
-    let mode = fleet.config.settings.compatibility_mode;
-    let source = fleet
-        .effective_settings_sources
-        .get("compatibility_mode")
-        .map(|provenance| format!("{} ({})", provenance.file, provenance.layer))
-        .unwrap_or_else(|| "default".to_owned());
-    (strings.compatibility_effective(mode, &source), Some(mode))
-}
-
 impl GuiApp {
     pub(crate) fn persist_gui_preferences(&mut self) -> Result<(), String> {
         save_gui_prefs(
@@ -106,18 +82,37 @@ impl GuiApp {
             .get("settings")
             .and_then(|settings| settings.get("compatibility_mode"))
             .is_none();
-        let (summary, effective_mode) = effective_compatibility_summary(
-            &self.config,
-            &self.config_document.to_string(),
-            &self.strings,
-        );
-        self.settings_compatibility_effective = summary;
-        self.settings_compatibility_effective_mode = effective_mode;
+        if self.settings_compatibility_inherit {
+            self.request_inherited_compatibility_summary();
+        } else {
+            self.settings_compatibility_effective_mode = Some(self.settings_compatibility_mode);
+            self.settings_compatibility_effective = self
+                .strings
+                .compatibility_effective(self.settings_compatibility_mode, "primary configuration");
+        }
         self.settings_keystroke_limit = self.config.settings.keystroke_max_chars.to_string();
         self.settings_terminal_paste = self.config.settings.terminal_paste;
         self.settings_refusal_notifications = self.config.settings.refusal_notifications;
         self.settings_error = None;
         self.settings_open = true;
+    }
+
+    fn request_inherited_compatibility_summary(&mut self) {
+        self.settings_compatibility_generation = self
+            .settings_compatibility_generation
+            .wrapping_add(1)
+            .max(1);
+        self.settings_compatibility_effective_mode = None;
+        self.settings_compatibility_effective = self.strings.compatibility_effective_unavailable();
+        let Some(sender) = self.diagnostics_sender.as_ref() else {
+            return;
+        };
+        let request = runtime::Request::CompatibilitySummary {
+            generation: self.settings_compatibility_generation,
+            config: Box::new(self.config.clone()),
+            source: self.config_document.to_string(),
+        };
+        let _ = sender.try_send(request);
     }
 
     pub(crate) fn open_compatibility_settings(&mut self) {
@@ -432,12 +427,7 @@ impl GuiApp {
             .clicked()
             {
                 self.settings_compatibility_inherit = true;
-                // The committed effective value includes the current local
-                // override. Until the inherited result is resolved for this
-                // proposed state, don't reuse it as if it described the save.
-                self.settings_compatibility_effective_mode = None;
-                self.settings_compatibility_effective =
-                    self.strings.compatibility_effective_unavailable();
+                self.request_inherited_compatibility_summary();
             }
             for mode in [
                 wayexpand_core::CompatibilityMode::Off,

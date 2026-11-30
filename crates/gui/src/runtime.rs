@@ -28,6 +28,11 @@ pub(crate) enum Request {
         announce: bool,
     },
     SupportPreview,
+    CompatibilitySummary {
+        generation: u64,
+        config: Box<Config>,
+        source: String,
+    },
     Control {
         daemon_operation: wayexpand_core::DaemonOperation,
         operation: Operation,
@@ -54,6 +59,10 @@ pub(crate) enum Operation {
 pub(crate) enum Completion {
     Diagnostics(Box<DiagnosticsSnapshot>),
     SupportPreview(Result<String, String>),
+    CompatibilitySummary {
+        generation: u64,
+        result: Result<(CompatibilityMode, String), String>,
+    },
     Control {
         operation: Operation,
         result: anyhow::Result<String>,
@@ -767,7 +776,9 @@ pub(crate) fn start() -> std::io::Result<(
                             setting_mutation,
                         )),
                     },
-                    Request::Diagnostics { .. } | Request::SupportPreview => continue,
+                    Request::Diagnostics { .. }
+                    | Request::SupportPreview
+                    | Request::CompatibilitySummary { .. } => continue,
                 };
                 if control_completion_sender.send(completion).is_err() {
                     break;
@@ -785,6 +796,14 @@ pub(crate) fn start() -> std::io::Result<(
                         announce,
                     } => Completion::Diagnostics(Box::new(run_diagnostics(config_path, announce))),
                     Request::SupportPreview => Completion::SupportPreview(run_support_preview()),
+                    Request::CompatibilitySummary {
+                        generation,
+                        config,
+                        source,
+                    } => Completion::CompatibilitySummary {
+                        generation,
+                        result: resolve_compatibility_summary(*config, &source),
+                    },
                     _ => continue,
                 };
                 if completion_sender.send(completion).is_err() {
@@ -793,6 +812,37 @@ pub(crate) fn start() -> std::io::Result<(
             }
         })?;
     Ok((control_sender, diagnostics_sender, completion_receiver))
+}
+
+fn resolve_compatibility_summary(
+    mut config: Config,
+    source: &str,
+) -> Result<(CompatibilityMode, String), String> {
+    let policy = wayexpand_core::load_organization_policy().map_err(|error| error.to_string())?;
+    let mut document = source
+        .parse::<DocumentMut>()
+        .map_err(|error| format!("invalid primary configuration: {error}"))?;
+    if let Some(settings) = document.get_mut("settings") {
+        if let Some(table) = settings.as_table_mut() {
+            table.remove("compatibility_mode");
+        } else if let Some(table) = settings
+            .as_value_mut()
+            .and_then(toml_edit::Value::as_inline_table_mut)
+        {
+            table.remove("compatibility_mode");
+        }
+    }
+    config.settings.compatibility_mode = CompatibilityMode::Off;
+    let source = document.to_string();
+    let fleet = FleetConfig::load_standard_with_base_source_and_policy(config, &source, &policy)
+        .map_err(|error| error.to_string())?;
+    let mode = fleet.config.settings.compatibility_mode;
+    let source = fleet
+        .effective_settings_sources
+        .get("compatibility_mode")
+        .map(|provenance| format!("{} ({})", provenance.file, provenance.layer))
+        .unwrap_or_else(|| "default".to_owned());
+    Ok((mode, source))
 }
 
 fn run_support_preview() -> Result<String, String> {

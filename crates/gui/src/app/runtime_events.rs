@@ -89,6 +89,25 @@ impl GuiApp {
                         Err(error) => self.support_preview_error = Some(error),
                     }
                 }
+                runtime::Completion::CompatibilitySummary { generation, result } => {
+                    if self.settings_open
+                        && self.settings_compatibility_inherit
+                        && generation == self.settings_compatibility_generation
+                    {
+                        match result {
+                            Ok((mode, source)) => {
+                                self.settings_compatibility_effective_mode = Some(mode);
+                                self.settings_compatibility_effective =
+                                    self.strings.compatibility_effective(mode, &source);
+                            }
+                            Err(_error) => {
+                                self.settings_compatibility_effective_mode = None;
+                                self.settings_compatibility_effective =
+                                    self.strings.compatibility_effective_unavailable();
+                            }
+                        }
+                    }
+                }
                 runtime::Completion::Control { operation, result } => {
                     self.pending_control = self.pending_control.saturating_sub(1);
                     match operation {
