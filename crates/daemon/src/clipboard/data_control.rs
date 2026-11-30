@@ -677,6 +677,26 @@ pub(super) fn copy_session(
         let _ = connection.flush();
         return Ok(());
     }
+    // A sync callback only proves that the compositor processed our earlier
+    // requests. Drain events already queued at that barrier and reject a
+    // selection that was cancelled or whose device has already finished
+    // before reporting that the copy was established.
+    if !dispatch_available(
+        &mut queue,
+        &mut state,
+        Instant::now() + Duration::from_millis(100),
+    ) || state.finished
+        || state
+            .source_events
+            .iter()
+            .any(|(tag, event)| *tag == SourceTag::Copy && matches!(event, SourceEvent::Cancelled))
+    {
+        source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return Err("clipboard ownership was not retained");
+    }
     let _ = result.try_send(super::CopyResult::Copied);
     loop {
         if abort.is_cancelled() {
