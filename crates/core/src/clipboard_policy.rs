@@ -177,6 +177,7 @@ pub(crate) struct TemplateDependencyIndex<'a> {
     memo: HashMap<String, DependencyAnalysis>,
     visiting: HashSet<String>,
     remaining_operations: usize,
+    budget_exhausted: bool,
 }
 
 impl<'a> TemplateDependencyIndex<'a> {
@@ -186,7 +187,12 @@ impl<'a> TemplateDependencyIndex<'a> {
             memo: HashMap::new(),
             visiting: HashSet::new(),
             remaining_operations: MAX_CLIPBOARD_ANALYSIS_OPERATIONS,
+            budget_exhausted: false,
         }
+    }
+
+    pub(crate) const fn budget_exhausted(&self) -> bool {
+        self.budget_exhausted
     }
 
     pub(crate) fn analyze(
@@ -233,6 +239,7 @@ impl<'a> TemplateDependencyIndex<'a> {
         crate::template::visit_parsed_template_variables(template, |variable| {
             if self.remaining_operations == 0 {
                 completed = false;
+                self.budget_exhausted = true;
                 return false;
             }
             self.remaining_operations -= 1;

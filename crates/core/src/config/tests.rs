@@ -16,6 +16,42 @@ fn safe_summary_does_not_echo_trigger_contents() {
 }
 
 #[test]
+fn template_analysis_budget_rejects_generation_independent_of_expansion_order() {
+    const EXPANSIONS: usize = 251;
+    const VARIABLES_PER_EXPANSION: usize = 1_000;
+    let replacement = "{{env:TOKEN}}".repeat(VARIABLES_PER_EXPANSION);
+    let mut source = String::with_capacity(EXPANSIONS * (replacement.len() + 160));
+    source.push_str("[settings]\ntemplate_env = [\"TOKEN\"]\n\n");
+    for index in 0..EXPANSIONS {
+        source.push_str(&format!(
+            "[[expansion]]\nid = \"00000000-0000-4000-8000-{index:012x}\"\ntrigger = \";item{index}\"\nreplacement = {replacement:?}\nenabled = false\n\n"
+        ));
+    }
+    let mut config: Config = toml::from_str(&source).unwrap();
+    let first_error = config
+        .validate_snapshot()
+        .err()
+        .expect("budget is exceeded");
+    assert!(
+        matches!(first_error, ConfigError::TemplateAnalysisLimit),
+        "unexpected validation error: {}",
+        first_error.safe_summary()
+    );
+
+    config.expansion.reverse();
+    let reordered_error = config
+        .validate_snapshot()
+        .err()
+        .expect("reordered budget is exceeded");
+    assert!(
+        matches!(reordered_error, ConfigError::TemplateAnalysisLimit),
+        "unexpected reordered validation error: {}",
+        reordered_error.safe_summary()
+    );
+    assert_eq!(first_error.safe_summary(), reordered_error.safe_summary());
+}
+
+#[test]
 fn safe_summary_does_not_echo_untrusted_parent_path() {
     let error = ConfigError::InsecureParentOwner {
         path: "/home/user/private/secret-configs".into(),

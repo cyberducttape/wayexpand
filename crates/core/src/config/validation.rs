@@ -541,12 +541,25 @@ impl Config {
         }
 
         let mut dependency_index = crate::clipboard_policy::TemplateDependencyIndex::new(&snippets);
-        let template_dependencies = self
-            .expansion
-            .iter()
-            .map(|expansion| {
-                dependency_index.analyze(&expansion.replacement, expansion.command.is_some())
-            })
+        // Analyze roots in stable identity order. A generation-wide operation
+        // budget must produce the same accept/reject result if a user merely
+        // reorders snippets in the source file.
+        let mut analysis_order = (0..self.expansion.len()).collect::<Vec<_>>();
+        analysis_order.sort_unstable_by(|left, right| {
+            self.expansion[*left].id.cmp(&self.expansion[*right].id)
+        });
+        let mut template_dependencies = vec![None; self.expansion.len()];
+        for index in analysis_order {
+            let expansion = &self.expansion[index];
+            template_dependencies[index] =
+                Some(dependency_index.analyze(&expansion.replacement, expansion.command.is_some()));
+        }
+        if dependency_index.budget_exhausted() {
+            return Err(ConfigError::TemplateAnalysisLimit);
+        }
+        let template_dependencies = template_dependencies
+            .into_iter()
+            .map(|metadata| metadata.expect("every expansion is analyzed once"))
             .collect();
 
         Ok(ValidatedMetadata {
