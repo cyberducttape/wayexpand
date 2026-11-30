@@ -9,12 +9,19 @@
 #[cfg(test)]
 use std::{thread, time::Duration};
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
 use tracing::warn;
+use wayexpand_core::limits::{
+    MAX_IBUS_CONTEXT_COMMAND_CACHE_BYTES, MAX_IBUS_PROCESS_COMMAND_CACHE_BYTES,
+};
 use wayexpand_core::{
-    CompletionNotifier, Config, ExpansionEngine, ExpansionResult, InjectorCapabilities, InputEvent,
-    InputSourceCapabilities, OrganizationPolicy, PendingExpansionDispatch, ReplacementAdmission,
-    ReplacementGuarantee, ValidatedConfig, WindowContext, MAX_WINDOW_INSTANCE_ID_BYTES,
+    CommandCacheBudget, CompletionNotifier, Config, ExpansionEngine, ExpansionResult,
+    InjectorCapabilities, InputEvent, InputSourceCapabilities, OrganizationPolicy,
+    PendingExpansionDispatch, ReplacementAdmission, ReplacementGuarantee, ValidatedConfig,
+    WindowContext, MAX_WINDOW_INSTANCE_ID_BYTES,
 };
 
 // IBus' public C API defines IBUS_RELEASE_MASK as (1 << 30). The ibus-rs
@@ -27,6 +34,15 @@ const IBUS_RELEASE_MASK: u32 = 1 << 30;
 /// `ibus` explicitly to permit it.
 pub const IBUS_BACKEND_NAME: &str = "ibus";
 const IBUS_CONTEXT_ID_PREFIX: &str = "ibus-context:";
+static IBUS_COMMAND_CACHE_BUDGET: OnceLock<Arc<CommandCacheBudget>> = OnceLock::new();
+
+fn ibus_command_cache_budget() -> Arc<CommandCacheBudget> {
+    Arc::clone(IBUS_COMMAND_CACHE_BUDGET.get_or_init(|| {
+        Arc::new(CommandCacheBudget::new(
+            MAX_IBUS_PROCESS_COMMAND_CACHE_BYTES,
+        ))
+    }))
+}
 
 #[cfg(test)]
 pub(crate) static FORM_HELPER_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -199,6 +215,13 @@ impl IbusEngineAdapter {
     }
 
     fn build(mut engine: ExpansionEngine, policy: OrganizationPolicy) -> Self {
+        // Each IBus context retains at most 1 MiB, and all contexts share a
+        // process-wide 16 MiB accounting budget. Cached output values remain
+        // private to their owning engine.
+        engine.set_command_cache_budget(
+            ibus_command_cache_budget(),
+            MAX_IBUS_CONTEXT_COMMAND_CACHE_BYTES,
+        );
         policy::apply_to_engine(&mut engine, &policy);
         // IBus checks the surrounding text before deleting a trigger. This
         // is verified (though not atomic) replacement, which is sufficient

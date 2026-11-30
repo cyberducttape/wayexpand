@@ -1445,6 +1445,27 @@ fn command_output_cache_enforces_a_byte_budget_with_lru_and_expiry_accounting() 
 }
 
 #[test]
+fn command_cache_budget_is_shared_and_released_when_engines_drop() {
+    let shared = Arc::new(CommandCacheBudget::new(8));
+    let mut first = engine();
+    let mut second = engine();
+    first.set_command_cache_budget(Arc::clone(&shared), 8);
+    second.set_command_cache_budget(Arc::clone(&shared), 8);
+
+    first.cache_command_output(0, 60_000, "123456".into());
+    second.cache_command_output(0, 60_000, "abcdef".into());
+    assert_eq!(first.command_cache_bytes, 6);
+    assert_eq!(second.command_cache_bytes, 0);
+    assert_eq!(shared.used_bytes(), 6);
+
+    drop(first);
+    assert_eq!(shared.used_bytes(), 0);
+    second.cache_command_output(0, 60_000, "abcdef".into());
+    assert_eq!(second.command_cache_bytes, 6);
+    assert_eq!(shared.used_bytes(), 6);
+}
+
+#[test]
 fn synchronous_command_cache_keeps_raw_output_before_case_propagation() {
     let marker = std::env::temp_dir().join(format!(
         "wayexpand-command-case-cache-{}",
