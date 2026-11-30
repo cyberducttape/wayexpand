@@ -988,7 +988,10 @@ fn best_effort_failure_paths_with_limit(
     let mut roots: Vec<_> = roots.into_iter().collect();
     roots.sort();
     let mut pending: VecDeque<_> = roots.into_iter().map(|path| (path, 0usize)).collect();
-    let mut visited = 0usize;
+    // Count every iterator item against the global effort budget, including
+    // failed directory-entry lookups. Counting only successful entries would
+    // let repeated entry errors reset the allowance for each directory.
+    let mut enumerated = 0usize;
     let mut truncated = false;
     while let Some((directory, depth)) = pending.pop_front() {
         let Ok(metadata) = fs::symlink_metadata(&directory) else {
@@ -1002,7 +1005,7 @@ fn best_effort_failure_paths_with_limit(
         if depth >= MAX_FLEET_DIRECTORY_DEPTH {
             continue;
         }
-        let remaining = maximum_entries.saturating_sub(visited);
+        let remaining = maximum_entries.saturating_sub(enumerated);
         if remaining == 0 {
             truncated = true;
             break;
@@ -1013,18 +1016,12 @@ fn best_effort_failure_paths_with_limit(
         // Limit iterator advancement itself, not only retained memory. If
         // another entry exists beyond the budget, mark this snapshot partial;
         // periodic generation checks will retry discovery later.
-        let mut selected = Vec::with_capacity(remaining.min(256));
-        for entry in entries.take(remaining.saturating_add(1)) {
-            let Ok(entry) = entry else { continue };
-            if selected.len() == remaining {
-                truncated = true;
-                break;
-            }
-            selected.push(entry);
-        }
+        let (mut selected, inspected, over_budget) =
+            collect_entries_with_effort_budget(entries, remaining);
+        enumerated += inspected;
+        truncated |= over_budget;
         selected.sort_by_key(|entry| entry.file_name());
         for entry in selected {
-            visited += 1;
             let path = entry.path();
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 paths.push(path);
@@ -1037,6 +1034,26 @@ fn best_effort_failure_paths_with_limit(
         }
     }
     FailurePathSnapshot { paths, truncated }
+}
+
+fn collect_entries_with_effort_budget<T>(
+    entries: impl IntoIterator<Item = std::io::Result<T>>,
+    maximum_effort: usize,
+) -> (Vec<T>, usize, bool) {
+    let mut selected = Vec::with_capacity(maximum_effort.min(256));
+    let mut inspected = 0usize;
+    let mut over_budget = false;
+    for entry in entries.into_iter().take(maximum_effort.saturating_add(1)) {
+        if inspected == maximum_effort {
+            over_budget = true;
+            break;
+        }
+        inspected += 1;
+        if let Ok(entry) = entry {
+            selected.push(entry);
+        }
+    }
+    (selected, inspected, over_budget)
 }
 
 /// Collect manifest and signature metadata separately from the general file
@@ -1378,6 +1395,28 @@ impl ConfigMerger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_directory_entries_consume_the_shared_discovery_effort_budget() {
+        let entries = vec![
+            Err(std::io::Error::other("entry metadata failure")),
+            Err(std::io::Error::other("entry metadata failure")),
+            Ok("late entry"),
+        ];
+        let (selected, inspected, truncated) = collect_entries_with_effort_budget(entries, 2);
+        assert!(selected.is_empty());
+        assert_eq!(inspected, 2);
+        assert!(truncated, "a third iterator result exceeds the budget");
+
+        // The next directory receives only the remaining aggregate effort,
+        // so its first entry marks the generation truncated without being
+        // retained or enumerating an arbitrarily large tail.
+        let (next, next_inspected, next_truncated) =
+            collect_entries_with_effort_budget(vec![Ok("another")], 0);
+        assert!(next.is_empty());
+        assert_eq!(next_inspected, 0);
+        assert!(next_truncated);
+    }
 
     #[test]
     fn fleet_error_summary_never_echoes_a_trigger() {

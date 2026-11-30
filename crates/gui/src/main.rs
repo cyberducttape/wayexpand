@@ -577,6 +577,12 @@ struct GuiApp {
     settings_buffer: String,
     settings_undo_chord: String,
     settings_compatibility_mode: wayexpand_core::CompatibilityMode,
+    /// `true` means the local config removes its override and inherits the
+    /// fleet value. False means the selected value is an explicit preference,
+    /// even when it equals the typed default (`Off`).
+    settings_compatibility_inherit: bool,
+    settings_compatibility_effective: String,
+    settings_compatibility_effective_mode: wayexpand_core::CompatibilityMode,
     settings_keystroke_limit: String,
     settings_terminal_paste: wayexpand_core::TerminalPaste,
     settings_refusal_notifications: bool,
@@ -842,6 +848,9 @@ struct PendingSave {
     base: Config,
     preview_revision: u64,
     intent: SaveIntent,
+    /// A source-presence mutation that cannot be represented by comparing
+    /// typed values (for example explicitly selecting compatibility Off).
+    setting_mutation: Option<wayexpand_core::ConfigMutation>,
     /// Busy-lock retries so far.
     attempts: u8,
 }
@@ -915,6 +924,12 @@ impl GuiApp {
         let settings_buffer = config.settings.max_buffer_chars.to_string();
         let settings_undo_chord = config.settings.undo_chord.clone().unwrap_or_default();
         let settings_compatibility_mode = config.settings.compatibility_mode;
+        let settings_compatibility_inherit = config_document
+            .get("settings")
+            .and_then(|settings| settings.get("compatibility_mode"))
+            .is_none();
+        let settings_compatibility_effective = String::new();
+        let settings_compatibility_effective_mode = wayexpand_core::CompatibilityMode::Off;
         let settings_keystroke_limit = config.settings.keystroke_max_chars.to_string();
         let settings_terminal_paste = config.settings.terminal_paste;
         let settings_refusal_notifications = config.settings.refusal_notifications;
@@ -1071,6 +1086,9 @@ impl GuiApp {
             settings_buffer,
             settings_undo_chord,
             settings_compatibility_mode,
+            settings_compatibility_inherit,
+            settings_compatibility_effective,
+            settings_compatibility_effective_mode,
             settings_keystroke_limit,
             settings_terminal_paste,
             settings_refusal_notifications,

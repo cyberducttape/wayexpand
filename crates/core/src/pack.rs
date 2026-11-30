@@ -1016,9 +1016,7 @@ fn required_capabilities(
         merged.hotkey.extend(config.hotkey.iter().cloned());
     }
     let snippets = merged.includable_snippets();
-    let snippet_ids = merged.includable_snippet_ids();
-    let mut dependency_index =
-        crate::clipboard_policy::TemplateDependencyIndex::new(&snippets, &snippet_ids);
+    let mut dependency_index = crate::clipboard_policy::TemplateDependencyIndex::new(&snippets);
     for (_, _, config) in configs {
         let commands = config
             .expansion
@@ -1041,7 +1039,7 @@ fn required_capabilities(
             required.extend(
                 metadata
                     .required_capabilities
-                    .into_iter()
+                    .iter()
                     .map(|capability| capability.manifest_name().to_owned()),
             );
         }

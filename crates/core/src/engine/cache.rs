@@ -4,7 +4,7 @@ use crate::{Matcher, SensitiveText};
 
 /// Triggers whose snippets read the clipboard.
 #[derive(Debug, Clone)]
-pub(super) struct ClipboardTriggers {
+pub(crate) struct ClipboardTriggers {
     trie: Matcher,
     /// Every other effective trigger: a prefix that could still become one of
     /// these does not read the clipboard ahead of time.
@@ -16,7 +16,7 @@ pub(super) struct ClipboardTriggers {
 }
 
 impl ClipboardTriggers {
-    pub(super) fn new(triggers: Vec<String>, others: Vec<String>) -> Option<Self> {
+    pub(crate) fn new(triggers: Vec<String>, others: Vec<String>) -> Option<Self> {
         if triggers.is_empty() {
             return None;
         }

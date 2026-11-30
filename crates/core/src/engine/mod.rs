@@ -1,5 +1,5 @@
 mod async_runtime;
-mod cache;
+pub(crate) mod cache;
 pub mod command_runtime;
 mod commands;
 pub mod expansion;
@@ -49,7 +49,7 @@ use std::{
     collections::{BinaryHeap, VecDeque},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
@@ -67,6 +67,43 @@ const ASYNC_HOTKEY_WORKER_COUNT: usize = 1;
 const ASYNC_COMMAND_POOL_QUEUE_CAPACITY: usize = 256;
 const ASYNC_HOTKEY_POOL_QUEUE_CAPACITY: usize = 64;
 const COMMAND_FAILURE_HISTORY_LIMIT: usize = 16;
+
+/// Shared byte accounting for sensitive command-cache allocations. Engines
+/// share only this counter; cached values remain owned by their engine.
+pub struct CommandCacheBudget {
+    max_bytes: usize,
+    used_bytes: AtomicUsize,
+}
+
+impl CommandCacheBudget {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        self.used_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes)
+                    .filter(|next| *next <= self.max_bytes)
+            })
+            .is_ok()
+    }
+
+    fn release(&self, bytes: usize) {
+        let _ = self
+            .used_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                Some(used.saturating_sub(bytes))
+            });
+    }
+}
 
 /// A deferred command may only be delivered while the input context that
 /// scheduled it is still current. Kept as a tiny shared predicate so worker
@@ -145,6 +182,8 @@ pub struct ExpansionEngine {
     next_command_cache_generation: u64,
     command_cache_access_clock: u64,
     command_cache_bytes: usize,
+    command_cache_budget: Arc<CommandCacheBudget>,
+    command_cache_limit_bytes: usize,
     current_window: Option<WindowContext>,
     normalized_window: Option<NormalizedWindowContext>,
     /// The most recent successful expansion, kept only until the very next
@@ -194,7 +233,7 @@ pub struct ExpansionEngine {
     clipboard_prefetch: Option<crate::ClipboardPrefetch>,
     /// Forward trie of the effective triggers of `{{clipboard}}` snippets,
     /// used only to decide when to prefetch. `None` when there are none.
-    clipboard_triggers: Option<ClipboardTriggers>,
+    clipboard_triggers: Option<Arc<ClipboardTriggers>>,
     /// The prefetch hook already fired for the prefix currently being typed.
     clipboard_prefetch_armed: bool,
     /// Applied expansions not yet collected by the host; see
@@ -292,24 +331,6 @@ impl ExpansionEngine {
         // replacement. Validation builds these from `effective_triggers()`
         // and rejects collisions across exactly these variants, so its
         // result is reused here instead of being recomputed.
-        let (clipboard, others): (Vec<_>, Vec<_>) =
-            validated.effective_triggers.iter().partition(|(index, _)| {
-                let expansion = &config.expansion[*index];
-                expansion.command.is_none()
-                    && validated.template_variables[*index]
-                        .iter()
-                        .any(|name| name == "clipboard")
-            });
-        let clipboard_triggers = ClipboardTriggers::new(
-            clipboard
-                .into_iter()
-                .map(|(_, trigger)| trigger.clone())
-                .collect(),
-            others
-                .into_iter()
-                .map(|(_, trigger)| trigger.clone())
-                .collect(),
-        );
         // Snapshot validation caps effective triggers far below the matcher's
         // representable index count. Keep the public constructor fallible for
         // arbitrary callers; this internal boundary consumes validated data.
@@ -400,6 +421,8 @@ impl ExpansionEngine {
             next_command_cache_generation: 0,
             command_cache_access_clock: 0,
             command_cache_bytes: 0,
+            command_cache_budget: Arc::new(CommandCacheBudget::new(MAX_COMMAND_CACHE_BYTES)),
+            command_cache_limit_bytes: MAX_COMMAND_CACHE_BYTES,
             current_window: None,
             normalized_window: None,
             last_expansion: None,
@@ -417,7 +440,7 @@ impl ExpansionEngine {
             template_base,
             clipboard: None,
             clipboard_prefetch: None,
-            clipboard_triggers,
+            clipboard_triggers: validated.clipboard_triggers.clone(),
             clipboard_prefetch_armed: false,
             usage_events: VecDeque::new(),
             usage_events_dropped: 0,
@@ -1389,6 +1412,16 @@ impl ExpansionEngine {
     /// Expire and wipe command output cache entries. The heap keeps cleanup
     /// proportional to entries actually expiring rather than scanning the
     /// entire snippet library on each keystroke.
+    pub fn set_command_cache_budget(
+        &mut self,
+        budget: Arc<CommandCacheBudget>,
+        per_engine_limit: usize,
+    ) {
+        self.clear_command_cache_entries();
+        self.command_cache_budget = budget;
+        self.command_cache_limit_bytes = per_engine_limit.min(MAX_COMMAND_CACHE_BYTES);
+    }
+
     pub fn expire_command_cache(&mut self) {
         let now = Instant::now();
         while let Some(Reverse((expires_at, index, generation))) =
@@ -1406,6 +1439,7 @@ impl ExpansionEngine {
             if expired_current_entry {
                 if let Some(entry) = self.command_cache[index].take() {
                     self.command_cache_bytes = self.command_cache_bytes.saturating_sub(entry.bytes);
+                    self.command_cache_budget.release(entry.bytes);
                     drop(entry);
                 }
             }
@@ -1431,14 +1465,15 @@ impl ExpansionEngine {
         self.expire_command_cache();
         // Count the owned allocation rather than just its initialized bytes.
         let bytes = value.byte_capacity();
-        if bytes > MAX_COMMAND_CACHE_BYTES {
+        if bytes > self.command_cache_limit_bytes {
             return;
         }
         if let Some(previous) = self.command_cache[index].take() {
             self.command_cache_bytes = self.command_cache_bytes.saturating_sub(previous.bytes);
+            self.command_cache_budget.release(previous.bytes);
             drop(previous);
         }
-        while self.command_cache_bytes.saturating_add(bytes) > MAX_COMMAND_CACHE_BYTES {
+        while self.command_cache_bytes.saturating_add(bytes) > self.command_cache_limit_bytes {
             let least_recently_used = self
                 .command_cache
                 .iter()
@@ -1455,10 +1490,13 @@ impl ExpansionEngine {
             };
             if let Some(entry) = self.command_cache[least_recently_used].take() {
                 self.command_cache_bytes = self.command_cache_bytes.saturating_sub(entry.bytes);
+                self.command_cache_budget.release(entry.bytes);
                 drop(entry);
             }
         }
-        if self.command_cache_bytes.saturating_add(bytes) > MAX_COMMAND_CACHE_BYTES {
+        if self.command_cache_bytes.saturating_add(bytes) > self.command_cache_limit_bytes
+            || !self.command_cache_budget.reserve(bytes)
+        {
             return;
         }
         let expires_at = Instant::now() + Duration::from_millis(ttl_ms);
@@ -1568,9 +1606,16 @@ impl ExpansionEngine {
             reservation.matched_text.zeroize();
         }
         self.deferred_matches.clear();
+        self.clear_command_cache_entries();
+    }
+
+    fn clear_command_cache_entries(&mut self) {
         // CommandCacheEntry wipes its output when each cache slot is dropped.
-        self.command_cache.clear();
+        for slot in &mut self.command_cache {
+            slot.take();
+        }
         self.command_cache_expirations.clear();
+        self.command_cache_budget.release(self.command_cache_bytes);
         self.command_cache_bytes = 0;
     }
 }

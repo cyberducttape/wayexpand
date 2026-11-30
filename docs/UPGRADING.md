@@ -49,9 +49,15 @@ For a manually launched daemon, stop and relaunch it with the updated binary.
 
 ### Upgrading to v1.3.3 from an earlier 1.x release
 
-**No breaking changes.** Existing configurations remain loadable. On first
-load, legacy expansions without stable IDs are migrated atomically so usage
-statistics remain attached to the same snippets across daemon and CLI loads.
+**No breaking changes.** Existing configurations remain loadable. Writable
+configurations receive persisted UUIDs for legacy expansions during migration,
+so usage statistics remain attached to snippets across loads and edits. When a
+read-only source cannot be migrated, WayExpand assigns compatibility IDs
+deterministically from the canonical source path and trigger; duplicate
+triggers are disambiguated by their source-order occurrence. These IDs are
+stable while that source identity and ordering remain unchanged, but are not a
+replacement for persisted UUIDs: moving a source or reordering duplicate
+triggers can change them.
 
 Review the active backend capabilities after upgrading. Raw evdev remains an
 explicit expert fallback without sensitive-field or compositor-layout signals;

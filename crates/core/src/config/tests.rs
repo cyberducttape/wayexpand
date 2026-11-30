@@ -16,6 +16,43 @@ fn safe_summary_does_not_echo_trigger_contents() {
 }
 
 #[test]
+fn template_analysis_budget_rejects_generation_independent_of_expansion_order() {
+    const EXPANSIONS: usize = 251;
+    const VARIABLES_PER_EXPANSION: usize = 1_000;
+    let replacement = "{{env:TOKEN}}".repeat(VARIABLES_PER_EXPANSION);
+    let mut source = String::with_capacity(EXPANSIONS * (replacement.len() + 160));
+    source.push_str("[settings]\ntemplate_env = [\"TOKEN\"]\n\n");
+    for index in 0..EXPANSIONS {
+        source.push_str(&format!(
+            "[[expansion]]\nid = \"00000000-0000-4000-8000-{index:012x}\"\ntrigger = \";item{index}\"\nreplacement = {replacement:?}\nenabled = false\n\n"
+        ));
+    }
+    let mut config: Config = toml::from_str(&source).unwrap();
+    let first_error = config
+        .validate_snapshot()
+        .err()
+        .expect("budget is exceeded");
+    assert!(
+        matches!(first_error, ConfigError::TemplateAnalysisLimit),
+        "expected the template-analysis resource limit"
+    );
+
+    config.expansion.reverse();
+    let reordered_error = config
+        .validate_snapshot()
+        .err()
+        .expect("reordered budget is exceeded");
+    assert!(
+        matches!(reordered_error, ConfigError::TemplateAnalysisLimit),
+        "reordering must reach the same template-analysis resource limit"
+    );
+    assert!(
+        first_error.safe_summary() == reordered_error.safe_summary(),
+        "the resource-limit diagnostic should be stable when entries are reordered"
+    );
+}
+
+#[test]
 fn safe_summary_does_not_echo_untrusted_parent_path() {
     let error = ConfigError::InsecureParentOwner {
         path: "/home/user/private/secret-configs".into(),
@@ -1706,4 +1743,93 @@ fn read_only_loads_and_validation_never_rewrite_legacy_files() {
     Config::load_versioned(&primary).unwrap();
     assert_ne!(fs::read_to_string(&primary).unwrap(), primary_text);
     let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn read_only_loading_revalidates_only_after_assigning_legacy_ids() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-read-only-validation-count-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let persisted = directory.join("persisted.toml");
+    fs::write(
+        &persisted,
+        "[[expansion]]\nid = \"00000000-0000-4000-8000-000000000001\"\ntrigger = \":id\"\nreplacement = \"value\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&persisted, fs::Permissions::from_mode(0o600)).unwrap();
+    super::validation::reset_validation_calls_for_test();
+    Config::load_read_only(&persisted).unwrap();
+    assert_eq!(super::validation::validation_calls_for_test(), 1);
+
+    let legacy = directory.join("legacy.toml");
+    fs::write(
+        &legacy,
+        "[[expansion]]\ntrigger = \":legacy\"\nreplacement = \"value\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+    super::validation::reset_validation_calls_for_test();
+    Config::load_read_only(&legacy).unwrap();
+    assert_eq!(
+        super::validation::validation_calls_for_test(),
+        2,
+        "legacy ID assignment needs one follow-up validation after the parse validation"
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn read_only_legacy_duplicate_triggers_get_distinct_stable_ids() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-duplicate-legacy-id-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("config.toml");
+    let source = r#"[[expansion]]
+trigger = ";hello"
+replacement = "Hello"
+enabled = true
+
+[[expansion]]
+trigger = ";hello"
+replacement = "Alternative greeting"
+enabled = false
+"#;
+    fs::write(&path, source).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let first = Config::load_read_only(&path).unwrap();
+    let second = Config::load_read_only(&path).unwrap();
+    assert_eq!(first.config.expansion.len(), 2);
+    assert_ne!(
+        first.config.expansion[0].id, first.config.expansion[1].id,
+        "duplicate legacy triggers still need distinct snippet identities"
+    );
+    assert_eq!(
+        first
+            .config
+            .expansion
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        second
+            .config
+            .expansion
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        "read-only compatibility identities should be stable for an unchanged source"
+    );
+    assert!(first.config.expansion[0].enabled);
+    assert!(!first.config.expansion[1].enabled);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    fs::remove_dir_all(directory).unwrap();
 }

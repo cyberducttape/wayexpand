@@ -96,6 +96,17 @@ Each IBus `CreateEngine` request owns one engine object and adapter. IBus
 releases that object through `Destroy`; the service removes the adapter from
 its registry and unregisters the D-Bus object at that point.
 
+The service admits at most 256 simultaneous engine contexts. This is a
+resource-admission ceiling, not a measured memory guarantee or a promise that
+256 active contexts fit every desktop's memory budget. Requests above the cap
+are rejected until a context is released. The status report exposes the
+current context count, limit, and admission rejections.
+
+Command-output cache accounting is separate from the context ceiling: each
+context may retain at most 1 MiB of command output, and all IBus contexts share
+a 16 MiB process-wide cache budget. Neither value bounds total IBus process
+memory.
+
 Named actions run on the engine's command workers so `ProcessKeyEvent` never
 waits for them. When a result is ready the worker wakes a single completion
 thread with the owning engine's path; there is no polling. That thread locks

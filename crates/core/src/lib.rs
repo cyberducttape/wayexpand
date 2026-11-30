@@ -54,8 +54,8 @@ pub use backend::{
 };
 pub use capabilities::{all_capabilities, Capabilities, TextMethod};
 pub use clipboard_policy::{
-    classify_clipboard_content, clipboard_action_allowed, ClipboardAction, ClipboardContentClass,
-    TemplateCapability, TemplateDependencyMetadata,
+    classify_clipboard_content, clipboard_action_allowed, CapabilitySet, ClipboardAction,
+    ClipboardContentClass, TemplateCapability, TemplateDependencyMetadata,
 };
 pub use config::relative_output_path;
 pub use config::{
@@ -74,12 +74,13 @@ pub use daemon_status::{DaemonRouteState, DaemonStatus};
 pub use engine::route_limit;
 pub use engine::{
     command_preview_sandboxed, run_command, run_command_cancellable, run_command_preview,
-    BrokerOperation, BrokerProtocolFailure, BrokerUnavailableReason, CheckStatus, CommandError,
-    CommandErrorKind, CommandMetrics, CompletionNotifier, ExpansionEngine, ExpansionError,
-    ExpansionResult, ExplainCheck, Explanation, HotkeyError, HotkeyResult, InputEvent, InsertError,
-    PendingExpansionDispatch, PendingExpansionResult, ProcessWaitFailure, ProcessWaitOperation,
-    RouteFit, RouteLimit, SensitiveText, TransactionOutcome, TransactionPhase, TransactionReport,
-    WindowContext, MAX_WINDOW_INSTANCE_ID_BYTES,
+    BrokerOperation, BrokerProtocolFailure, BrokerUnavailableReason, CheckStatus,
+    CommandCacheBudget, CommandError, CommandErrorKind, CommandMetrics, CompletionNotifier,
+    ExpansionEngine, ExpansionError, ExpansionResult, ExplainCheck, Explanation, HotkeyError,
+    HotkeyResult, InputEvent, InsertError, PendingExpansionDispatch, PendingExpansionResult,
+    ProcessWaitFailure, ProcessWaitOperation, RouteFit, RouteLimit, SensitiveText,
+    TransactionOutcome, TransactionPhase, TransactionReport, WindowContext,
+    MAX_WINDOW_INSTANCE_ID_BYTES,
 };
 pub use expansion_diagnosis::{
     ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict, RECENT_OUTCOME_SECS,

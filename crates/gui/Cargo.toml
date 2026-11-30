@@ -21,6 +21,7 @@ serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 toml_edit = { version = "0.25.15", features = ["serde"] }
+toml.workspace = true
 wayexpand-core = { path = "../core" }
 wayexpand-process-supervisor = { path = "../process-supervisor" }
 wayexpand-backend-ibus = { path = "../backend-ibus" }

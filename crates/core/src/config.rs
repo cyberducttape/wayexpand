@@ -68,17 +68,29 @@ fn new_expansion_id() -> String {
 /// the trigger is the stable per-entry key available before migration.
 /// Writable adoption still replaces these compatibility IDs with persisted
 /// random UUIDs through the normal migration path.
-fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
+fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) -> bool {
     use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
 
     let Ok(document) = toml::from_str::<toml::Value>(source) else {
-        return;
+        return false;
     };
     let Some(entries) = document.get("expansion").and_then(toml::Value::as_array) else {
-        return;
+        return false;
     };
+    let mut modified = false;
+    let mut trigger_counts = HashMap::<String, usize>::new();
+    for expansion in &config.expansion {
+        *trigger_counts.entry(expansion.trigger.clone()).or_default() += 1;
+    }
+    let mut trigger_occurrences = HashMap::<String, usize>::new();
     for (index, expansion) in config.expansion.iter_mut().enumerate() {
+        let occurrence = trigger_occurrences
+            .entry(expansion.trigger.clone())
+            .or_default();
+        let ordinal = *occurrence;
+        *occurrence += 1;
         let has_id = entries
             .get(index)
             .and_then(toml::Value::as_table)
@@ -86,11 +98,23 @@ fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
         if has_id {
             continue;
         }
+        modified = true;
         let mut digest = Sha256::new();
         digest.update(b"WayExpand read-only legacy expansion ID v1\0");
         digest.update(path.as_os_str().as_bytes());
         digest.update([0]);
         digest.update(expansion.trigger.as_bytes());
+        // Keep existing compatibility IDs for unique triggers. When a
+        // trigger occurs more than once (for example a disabled alternate),
+        // include its deterministic source-order ordinal to avoid assigning
+        // the same identity to distinct legacy entries.
+        if trigger_counts
+            .get(&expansion.trigger)
+            .is_some_and(|count| *count > 1)
+        {
+            digest.update([0]);
+            digest.update((ordinal as u64).to_be_bytes());
+        }
         let digest = digest.finalize();
         let mut bytes: [u8; 16] = digest[..16].try_into().expect("SHA-256 prefix length");
         // Version 8 is the RFC-defined slot for custom deterministic hashes.
@@ -106,6 +130,7 @@ fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
         }
         expansion.id = id;
     }
+    modified
 }
 
 fn source_has_legacy_expansion_ids(source: &str) -> bool {
@@ -233,14 +258,26 @@ impl SettingKey {
 /// local value, including a default; `InheritSetting` removes the local key.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigMutation {
+    /// Apply a sequence of source-aware edits to one in-memory document and
+    /// validate the final result before writing it.
+    Batch(Vec<ConfigMutation>),
     ReplaceConfig(Config),
-    SetSetting { key: SettingKey, value: toml::Value },
-    InheritSetting { key: SettingKey },
+    SetSetting {
+        key: SettingKey,
+        value: toml::Value,
+    },
+    InheritSetting {
+        key: SettingKey,
+    },
     UpdateSnippet(ExpansionConfig),
     AddSnippet(ExpansionConfig),
-    RemoveSnippet { id: String },
+    RemoveSnippet {
+        id: String,
+    },
     AssignMissingIds,
-    RestoreSource { source: ConfigRevision },
+    RestoreSource {
+        source: ConfigRevision,
+    },
 }
 
 impl std::fmt::Debug for ConfigRevision {
@@ -964,6 +1001,9 @@ pub struct ValidatedConfig {
     /// Immutable compiled trie shared by all engine instances using this
     /// validated generation. Per-engine typing buffers remain independent.
     pub(crate) matcher: Arc<Matcher>,
+    /// Immutable clipboard-prefix matchers are also generation-derived, so
+    /// contexts can share them instead of rebuilding duplicate tries.
+    pub(crate) clipboard_triggers: Option<Arc<crate::engine::cache::ClipboardTriggers>>,
     pub(crate) app_filters: Vec<Vec<AppFilter>>,
     /// Parsed once during validation and reused by matching and diagnostics.
     pub(crate) form_fields: Vec<Option<Arc<Vec<crate::FormField>>>>,
@@ -1115,28 +1155,12 @@ impl Config {
         std::sync::Arc::new(snippets)
     }
 
-    pub(crate) fn includable_snippet_ids(&self) -> HashMap<String, String> {
-        let mut ids = HashMap::new();
-        for expansion in self.expansion.iter().filter(|expansion| {
-            expansion.is_keyboard_matchable()
-                && expansion.command.is_none()
-                && crate::form_fields(&expansion.replacement).is_ok_and(|fields| fields.is_empty())
-        }) {
-            for trigger in std::iter::once(&expansion.trigger).chain(&expansion.aliases) {
-                ids.insert(trigger.clone(), expansion.id.clone());
-            }
-        }
-        ids
-    }
-
     /// Build generation-stable static template dependency metadata without
     /// constructing a matcher. This is useful to secondary consumers such as
     /// the picker that need the same analysis but do not run expansion.
     pub fn template_dependency_metadata(&self) -> Vec<crate::TemplateDependencyMetadata> {
         let snippets = self.includable_snippets();
-        let snippet_ids = self.includable_snippet_ids();
-        let mut index =
-            crate::clipboard_policy::TemplateDependencyIndex::new(&snippets, &snippet_ids);
+        let mut index = crate::clipboard_policy::TemplateDependencyIndex::new(&snippets);
         self.expansion
             .iter()
             .map(|expansion| index.analyze(&expansion.replacement, expansion.command.is_some()))
@@ -1303,8 +1327,9 @@ impl Config {
             source,
         })?;
         let mut loaded = Self::load_versioned_once(&canonical_path)?;
-        assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path);
-        loaded.config.validate()?;
+        if assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path) {
+            loaded.config.validate()?;
+        }
         Ok(loaded)
     }
 
@@ -1333,8 +1358,10 @@ impl Config {
                         source,
                     })?;
                 let mut loaded = loaded;
-                assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path);
-                loaded.config.validate()?;
+                if assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path)
+                {
+                    loaded.config.validate()?;
+                }
                 Ok(loaded)
             }
             result => result,

@@ -1445,6 +1445,27 @@ fn command_output_cache_enforces_a_byte_budget_with_lru_and_expiry_accounting() 
 }
 
 #[test]
+fn command_cache_budget_is_shared_and_released_when_engines_drop() {
+    let shared = Arc::new(CommandCacheBudget::new(8));
+    let mut first = engine();
+    let mut second = engine();
+    first.set_command_cache_budget(Arc::clone(&shared), 8);
+    second.set_command_cache_budget(Arc::clone(&shared), 8);
+
+    first.cache_command_output(0, 60_000, "123456".into());
+    second.cache_command_output(0, 60_000, "abcdef".into());
+    assert_eq!(first.command_cache_bytes, 6);
+    assert_eq!(second.command_cache_bytes, 0);
+    assert_eq!(shared.used_bytes(), 6);
+
+    drop(first);
+    assert_eq!(shared.used_bytes(), 0);
+    second.cache_command_output(0, 60_000, "abcdef".into());
+    assert_eq!(second.command_cache_bytes, 6);
+    assert_eq!(shared.used_bytes(), 6);
+}
+
+#[test]
 fn synchronous_command_cache_keeps_raw_output_before_case_propagation() {
     let marker = std::env::temp_dir().join(format!(
         "wayexpand-command-case-cache-{}",
@@ -7234,6 +7255,23 @@ fn type_text(engine: &mut ExpansionEngine, text: &str) -> Vec<ExpansionResult> {
 }
 
 #[test]
+fn engines_from_one_generation_share_immutable_clipboard_trigger_matchers() {
+    let config = Config::parse(
+        "[settings]\nallow_clipboard = true\n\
+         [[expansion]]\ntrigger = \";clip\"\nreplacement = \"{{clipboard}}\"\n",
+    )
+    .unwrap();
+    let validated = Arc::new(config.validate_snapshot().unwrap());
+    let first = ExpansionEngine::from_validated(Arc::clone(&validated));
+    let second = ExpansionEngine::from_validated(validated);
+
+    assert!(Arc::ptr_eq(
+        first.clipboard_triggers.as_ref().unwrap(),
+        second.clipboard_triggers.as_ref().unwrap(),
+    ));
+}
+
+#[test]
 fn clipboard_prefetch_fires_once_when_only_a_clipboard_trigger_can_follow() {
     let (mut engine, calls) = prefetch_engine(
         "[settings]\nallow_clipboard = true\n\
@@ -7253,6 +7291,28 @@ fn clipboard_prefetch_fires_once_when_only_a_clipboard_trigger_can_follow() {
     // Typing an unrelated word or another trigger never prefetches.
     type_text(&mut engine, " hello :cat");
     assert_eq!(seen(&calls), 1);
+}
+
+#[test]
+fn clipboard_prefetch_includes_transitive_snippet_dependencies() {
+    let (mut engine, calls) = prefetch_engine(
+        r#"
+        [settings]
+        allow_clipboard = true
+        [[expansion]]
+        trigger = ";clip"
+        replacement = "{{clipboard}}"
+        [[expansion]]
+        trigger = ";quoted"
+        replacement = "\"{{snippet:;clip}}\""
+        "#,
+    );
+    type_text(&mut engine, ";qu");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a trigger whose included snippet reads the clipboard should prefetch"
+    );
 }
 
 #[test]

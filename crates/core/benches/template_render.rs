@@ -4,7 +4,7 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use std::{collections::HashMap, hint::black_box, sync::Arc};
 use wayexpand_core::{
-    limits::MAX_RENDERED_BYTES, render_template, render_template_preview, CompiledTemplate,
+    limits::MAX_RENDERED_BYTES, render_template, render_template_preview, CompiledTemplate, Config,
     SnippetLibrary, TemplateContext,
 };
 
@@ -90,6 +90,28 @@ fn bench_template_render(c: &mut Criterion) {
         },
     );
     preview_group.finish();
+
+    let mut dependency_group = c.benchmark_group("config_validation_shared_dependency_graph");
+    dependency_group.sample_size(10);
+    dependency_group.measurement_time(std::time::Duration::from_secs(3));
+    dependency_group.warm_up_time(std::time::Duration::from_secs(1));
+    for expansions in [1_000usize, 10_000] {
+        let mut source = String::with_capacity(expansions.saturating_mul(160));
+        source.push_str("[[expansion]]\ntrigger = ';shared'\nreplacement = 'shared leaf'\n\n");
+        for index in 0..expansions.saturating_sub(1) {
+            source.push_str(&format!(
+                "[[expansion]]\ntrigger = ';root{index}'\nreplacement = '{{{{snippet:;shared}}}}'\n\n"
+            ));
+        }
+        dependency_group.bench_with_input(
+            BenchmarkId::new("validate_roots_sharing_one_include", expansions),
+            &source,
+            |bench, source| {
+                bench.iter(|| black_box(Config::parse(black_box(source)).unwrap()));
+            },
+        );
+    }
+    dependency_group.finish();
 }
 
 criterion_group!(benches, bench_template_render);

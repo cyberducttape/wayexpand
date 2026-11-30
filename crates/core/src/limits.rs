@@ -88,6 +88,10 @@ pub const COMMAND_LIMITS: CommandLimits = CommandLimits {
 pub const MAX_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Aggregate command stdout retained by one expansion engine's short-lived cache.
 pub const MAX_COMMAND_CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// Aggregate cached command output retained across all IBus input contexts.
+pub const MAX_IBUS_PROCESS_COMMAND_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Cached command output retained by one IBus input context.
+pub const MAX_IBUS_CONTEXT_COMMAND_CACHE_BYTES: usize = 1024 * 1024;
 
 // ---- Forms ----------------------------------------------------------------
 

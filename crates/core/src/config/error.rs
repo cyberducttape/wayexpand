@@ -103,6 +103,8 @@ pub enum ConfigError {
     TooManyExpansions { count: usize, maximum: usize },
     #[error("configuration contains {count} hotkeys; maximum is {maximum}")]
     TooManyHotkeys { count: usize, maximum: usize },
+    #[error("template dependency analysis exceeded the configuration generation budget")]
+    TemplateAnalysisLimit,
     #[error("hotkey {index} is invalid: {reason}")]
     InvalidHotkey { index: usize, reason: &'static str },
     #[error("duplicate hotkey {chord:?} in entries {first} and {second}")]
@@ -251,6 +253,9 @@ impl ConfigError {
             }
             Self::TooManyHotkeys { count, maximum } => {
                 format!("too many hotkeys ({count}; maximum {maximum})")
+            }
+            Self::TemplateAnalysisLimit => {
+                "template dependency analysis exceeded its resource budget".into()
             }
             Self::InvalidHotkey { index, reason } => {
                 format!("hotkey {index} is invalid ({reason})")

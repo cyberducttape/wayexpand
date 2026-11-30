@@ -376,25 +376,110 @@ fn notification_action_listener() {
                 continue;
             }
             if let Some(content) = take_for_action(id, Instant::now()) {
-                let Ok(policy) = wayexpand_core::load_organization_policy() else {
-                    debug!(
-                        "clipboard copy action refused because organization policy is unavailable"
-                    );
-                    continue;
-                };
-                if clipboard_action_allowed(
-                    &policy,
-                    content.class,
-                    ClipboardAction::ManualSnippetExport {
-                        verified_target: false,
-                    },
-                ) {
-                    crate::clipboard::copy_text(content.text);
+                match wayexpand_core::load_organization_policy() {
+                    Ok(policy)
+                        if clipboard_action_allowed(
+                            &policy,
+                            content.class,
+                            ClipboardAction::ManualSnippetExport {
+                                verified_target: false,
+                            },
+                        ) =>
+                    {
+                        let result = crate::clipboard::copy_text(content.text);
+                        report_copy_result_async(id, result);
+                    }
+                    Ok(_) => report_copy_result_async(
+                        id,
+                        immediate_copy_result(crate::clipboard::CopyResult::Rejected(
+                            "organization policy does not permit clipboard export",
+                        )),
+                    ),
+                    Err(error) => {
+                        debug!(%error, "clipboard copy action refused because organization policy is unavailable");
+                        report_copy_result_async(
+                            id,
+                            immediate_copy_result(crate::clipboard::CopyResult::Failed(
+                                "organization policy could not be checked",
+                            )),
+                        );
+                    }
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+fn immediate_copy_result(
+    result: crate::clipboard::CopyResult,
+) -> crate::clipboard::CopyResultReceiver {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let _ = sender.try_send(result);
+    receiver
+}
+
+/// Wait outside the D-Bus action listener, then tell the user whether the
+/// explicit copy action reached clipboard ownership. The notification never
+/// includes the copied text.
+fn report_copy_result_async(replaces: u32, result: crate::clipboard::CopyResultReceiver) {
+    if let Err(error) = std::thread::Builder::new()
+        .name("wayexpand-copy-result".into())
+        .spawn(move || {
+            let result = result.recv_timeout(Duration::from_secs(5)).unwrap_or(
+                crate::clipboard::CopyResult::Failed(
+                    "clipboard copy was not confirmed; inspect the clipboard before retrying",
+                ),
+            );
+            let (summary, body) = copy_result_notice(result);
+            if let Err(error) = show_copy_result(replaces, summary, &body) {
+                debug!(%error, "could not report clipboard copy result");
+            }
+        })
+    {
+        warn!(%error, "could not start clipboard copy result reporter");
+    }
+}
+
+fn copy_result_notice(result: crate::clipboard::CopyResult) -> (&'static str, String) {
+    let (summary, body) = match result {
+        crate::clipboard::CopyResult::Copied => (
+            "Snippet copied",
+            "The snippet is available on your clipboard.".to_owned(),
+        ),
+        crate::clipboard::CopyResult::Superseded => (
+            "Snippet not copied",
+            "This copy request was replaced by a newer request.".to_owned(),
+        ),
+        crate::clipboard::CopyResult::Rejected(reason) => {
+            ("Snippet copy rejected", reason.to_owned())
+        }
+        crate::clipboard::CopyResult::Failed(reason) => (
+            "Clipboard copy not confirmed",
+            // Failure text is an internal static reason and contains no
+            // snippet or clipboard contents.
+            reason.to_owned(),
+        ),
+    };
+    (summary, body)
+}
+
+fn show_copy_result(replaces: u32, summary: &str, body: &str) -> zbus::Result<()> {
+    let connection = session()?;
+    let hints: HashMap<&str, Value> = HashMap::new();
+    Proxy::new(&connection, DESTINATION, PATH, INTERFACE)?.call::<_, _, ()>(
+        "Notify",
+        &(
+            "WayExpand",
+            replaces,
+            "wayexpand",
+            summary,
+            body,
+            Vec::<&str>::new(),
+            hints,
+            -1i32,
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -415,6 +500,22 @@ mod tests {
                 assert!(!summary.is_empty() && !body.is_empty() && !copy.is_empty());
                 assert!(!body.contains('{'), "no placeholders: {body}");
             }
+        }
+    }
+
+    #[test]
+    fn clipboard_copy_outcomes_have_distinct_content_free_notices() {
+        let copied = copy_result_notice(crate::clipboard::CopyResult::Copied);
+        let superseded = copy_result_notice(crate::clipboard::CopyResult::Superseded);
+        let rejected = copy_result_notice(crate::clipboard::CopyResult::Rejected("busy"));
+        let failed = copy_result_notice(crate::clipboard::CopyResult::Failed("unavailable"));
+
+        assert_eq!(copied.0, "Snippet copied");
+        assert_eq!(superseded.0, "Snippet not copied");
+        assert_eq!(rejected.0, "Snippet copy rejected");
+        assert_eq!(failed.0, "Clipboard copy not confirmed");
+        for (_, body) in [copied, superseded, rejected, failed] {
+            assert!(!body.contains("private snippet text"));
         }
     }
 

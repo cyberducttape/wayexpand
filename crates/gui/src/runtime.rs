@@ -41,6 +41,7 @@ pub(crate) enum Request {
         // Boxed: the candidate is large and would otherwise size every request.
         candidate: Box<Config>,
         expected_revision: wayexpand_core::ConfigRevision,
+        setting_mutation: Option<wayexpand_core::ConfigMutation>,
     },
 }
 
@@ -748,9 +749,10 @@ pub(crate) fn start() -> std::io::Result<(
                         path,
                         candidate,
                         expected_revision,
+                        setting_mutation,
                     } => Completion::ConfigSaved {
                         request_id,
-                        result: save_config(path, *candidate, expected_revision),
+                        result: save_config(path, *candidate, expected_revision, setting_mutation),
                     },
                     Request::Diagnostics { .. } | Request::SupportPreview => continue,
                 };
@@ -891,6 +893,7 @@ pub(crate) fn save_config(
     path: PathBuf,
     candidate: Config,
     expected_revision: wayexpand_core::ConfigRevision,
+    setting_mutation: Option<wayexpand_core::ConfigMutation>,
 ) -> Result<(wayexpand_core::ConfigRevision, DocumentMut), SaveFailure> {
     // This is the final whole-library gate, intentionally on the save worker
     // rather than the UI thread. Nothing is serialized or committed unless
@@ -898,7 +901,13 @@ pub(crate) fn save_config(
     let (revision, source) = Config::apply_mutation_and_text_if_revision_matches(
         &path,
         &expected_revision,
-        wayexpand_core::ConfigMutation::ReplaceConfig(candidate),
+        match setting_mutation {
+            Some(mutation) => wayexpand_core::ConfigMutation::Batch(vec![
+                wayexpand_core::ConfigMutation::ReplaceConfig(candidate),
+                mutation,
+            ]),
+            None => wayexpand_core::ConfigMutation::ReplaceConfig(candidate),
+        },
     )
     .map_err(|error| match error {
         wayexpand_core::ConfigError::RevisionConflict => SaveFailure::Conflict,
@@ -1251,6 +1260,19 @@ mod tests {
         assert!(
             super::run_bounded_command(command, std::time::Duration::from_secs(1), 32).is_none()
         );
+    }
+
+    #[test]
+    fn diagnostics_subprocess_kills_descendants_holding_stdout() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "sleep 30 & exit 0"]);
+        let started = std::time::Instant::now();
+        let (status, output) =
+            super::run_bounded_command(command, std::time::Duration::from_secs(1), 1024)
+                .expect("the successful leader should still produce a result");
+        assert!(status.success());
+        assert!(output.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     fn current_schema_fixture(fixture: &str) -> String {

@@ -645,6 +645,7 @@ impl DataDevice {
 pub(super) fn copy_session(
     text: zeroize::Zeroizing<String>,
     abort: super::CopyCancellation,
+    result: std::sync::mpsc::SyncSender<super::CopyResult>,
 ) -> Result<(), &'static str> {
     let DataDevice {
         connection,
@@ -676,6 +677,7 @@ pub(super) fn copy_session(
         let _ = connection.flush();
         return Ok(());
     }
+    let _ = result.try_send(super::CopyResult::Copied);
     loop {
         if abort.is_cancelled() {
             break;

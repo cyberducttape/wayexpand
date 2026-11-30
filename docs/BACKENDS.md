@@ -229,6 +229,12 @@ before the trigger is erased. A
 terminal whose paste shortcut is not Ctrl+Shift+V reports an uncertain outcome
 instead.
 
+A complete clipboard text transfer is only evidence that some Wayland client
+read all offered bytes. The protocol does not identify that reader as the
+focused terminal or confirm that the terminal inserted the text. WayExpand
+reports the transfer observation separately from verified application
+insertion; inspect the terminal before retrying an uncertain result.
+
 **When does this happen?** It has been observed with xdg-desktop-portal-kde on
 KWin 6.6. Treat that as a recorded compatibility observation, not a guarantee
 for every later KWin or portal build; use `wayexpand doctor` and compositor

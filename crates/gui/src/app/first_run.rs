@@ -2214,6 +2214,7 @@ mod tests {
             base: app.config.clone(),
             preview_revision: 0,
             intent: crate::SaveIntent::Settings,
+            setting_mutation: None,
             attempts: 0,
         });
         assert_eq!(app.take_ready_picker_start(), None);

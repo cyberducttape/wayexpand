@@ -1,10 +1,27 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static VALIDATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_validation_calls_for_test() {
+    VALIDATION_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn validation_calls_for_test() -> usize {
+    VALIDATION_CALLS.with(std::cell::Cell::get)
+}
+
 impl Config {
     /// Validate a configuration assembled through the public Rust API.
     /// Parsing is not the only way callers can construct `Config`, so engine
     /// construction and other consumers can enforce the same limits here.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        VALIDATION_CALLS.with(|calls| calls.set(calls.get() + 1));
         self.validate_metadata_with_snippets(None).map(drop)
     }
 
@@ -48,6 +65,25 @@ impl Config {
                 },
             )
             .collect();
+        let (clipboard, others): (Vec<_>, Vec<_>) =
+            metadata.effective_triggers.iter().partition(|(index, _)| {
+                let expansion = &config.expansion[*index];
+                expansion.command.is_none()
+                    && metadata.template_dependencies[*index]
+                        .clipboard_class
+                        .uses_clipboard()
+            });
+        let clipboard_triggers = crate::engine::cache::ClipboardTriggers::new(
+            clipboard
+                .into_iter()
+                .map(|(_, trigger)| trigger.clone())
+                .collect(),
+            others
+                .into_iter()
+                .map(|(_, trigger)| trigger.clone())
+                .collect(),
+        )
+        .map(Arc::new);
         Ok(crate::ValidatedConfig {
             config,
             compiled_expansions,
@@ -59,6 +95,7 @@ impl Config {
                 .collect(),
             effective_triggers: metadata.effective_triggers,
             matcher,
+            clipboard_triggers,
             app_filters: metadata.app_filters,
             form_fields: metadata.form_fields,
             template_variables: metadata.template_variables,
@@ -245,7 +282,6 @@ impl Config {
         }
         // An externally supplied library replaces the config's own, so only
         // build the latter when it is actually used.
-        let external_snippets = snippets.is_some();
         let snippets = snippets.unwrap_or_else(|| self.includable_snippets());
         let template_context = self.validation_template_context(Arc::clone(&snippets));
         let mut total_trigger_chars = 0usize;
@@ -406,7 +442,7 @@ impl Config {
                 let compiled = crate::CompiledTemplate::compile(&expansion.replacement)
                     .map_err(|source| ConfigError::InvalidTemplate { index, source })?;
                 compiled
-                    .render_sensitive_with_cursor(&template_context)
+                    .validate_with_cursor(&template_context)
                     .map_err(|source| ConfigError::InvalidTemplate { index, source })?;
                 Some(Arc::new(compiled))
             });
@@ -541,19 +577,26 @@ impl Config {
             ));
         }
 
-        let snippet_ids = if external_snippets {
-            HashMap::new()
-        } else {
-            self.includable_snippet_ids()
-        };
-        let mut dependency_index =
-            crate::clipboard_policy::TemplateDependencyIndex::new(&snippets, &snippet_ids);
-        let template_dependencies = self
-            .expansion
-            .iter()
-            .map(|expansion| {
-                dependency_index.analyze(&expansion.replacement, expansion.command.is_some())
-            })
+        let mut dependency_index = crate::clipboard_policy::TemplateDependencyIndex::new(&snippets);
+        // Analyze roots in stable identity order. A generation-wide operation
+        // budget must produce the same accept/reject result if a user merely
+        // reorders snippets in the source file.
+        let mut analysis_order = (0..self.expansion.len()).collect::<Vec<_>>();
+        analysis_order.sort_unstable_by(|left, right| {
+            self.expansion[*left].id.cmp(&self.expansion[*right].id)
+        });
+        let mut template_dependencies = vec![None; self.expansion.len()];
+        for index in analysis_order {
+            let expansion = &self.expansion[index];
+            template_dependencies[index] =
+                Some(dependency_index.analyze(&expansion.replacement, expansion.command.is_some()));
+        }
+        if dependency_index.budget_exhausted() {
+            return Err(ConfigError::TemplateAnalysisLimit);
+        }
+        let template_dependencies = template_dependencies
+            .into_iter()
+            .map(|metadata| metadata.expect("every expansion is analyzed once"))
             .collect();
 
         Ok(ValidatedMetadata {

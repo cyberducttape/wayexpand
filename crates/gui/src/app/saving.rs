@@ -31,6 +31,24 @@ impl GuiApp {
     }
 
     pub(crate) fn queue_save_config(&mut self, candidate: Config, intent: SaveIntent) -> bool {
+        self.queue_save_config_with_mutation(candidate, intent, None)
+    }
+
+    pub(crate) fn queue_save_config_with_setting_mutation(
+        &mut self,
+        candidate: Config,
+        intent: SaveIntent,
+        mutation: wayexpand_core::ConfigMutation,
+    ) -> bool {
+        self.queue_save_config_with_mutation(candidate, intent, Some(mutation))
+    }
+
+    fn queue_save_config_with_mutation(
+        &mut self,
+        candidate: Config,
+        intent: SaveIntent,
+        setting_mutation: Option<wayexpand_core::ConfigMutation>,
+    ) -> bool {
         let request_id = self.next_save_id;
         self.next_save_id = self.next_save_id.wrapping_add(1).max(1);
         let change = PendingSave {
@@ -39,6 +57,7 @@ impl GuiApp {
             base: self.config.clone(),
             preview_revision: self.preview_revision,
             intent,
+            setting_mutation,
             attempts: 0,
         };
         if self.pending_save.is_some()
@@ -103,6 +122,7 @@ impl GuiApp {
                 self.path.clone(),
                 pending.candidate.clone(),
                 self.config_revision.clone(),
+                pending.setting_mutation.clone(),
             );
             self.pending_save = Some(pending);
             self.finish_save(request_id, result);
@@ -113,6 +133,7 @@ impl GuiApp {
             path: self.path.clone(),
             candidate: Box::new(pending.candidate.clone()),
             expected_revision: self.config_revision.clone(),
+            setting_mutation: pending.setting_mutation.clone(),
         };
         match sender.try_send(request) {
             Ok(()) => {}
@@ -680,9 +701,17 @@ fn combine_changes(earlier: PendingSave, later: PendingSave) -> PendingSave {
         Rebase::LocalWins,
     )
     .unwrap_or_else(|_| later.candidate.clone());
+    // A later library-only edit must not discard a still-pending explicit
+    // settings choice. If both saves changed the same preference, the latest
+    // settings save wins.
+    let setting_mutation = later
+        .setting_mutation
+        .clone()
+        .or_else(|| earlier.setting_mutation.clone());
     PendingSave {
         candidate,
         base: earlier.base,
+        setting_mutation,
         attempts: earlier.attempts.max(later.attempts),
         ..later
     }
