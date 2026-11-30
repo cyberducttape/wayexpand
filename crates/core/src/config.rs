@@ -1420,7 +1420,7 @@ impl Config {
         // again and would time out as Busy. Legacy content on disk cannot
         // match a revision handed out by `load_versioned`, so it is reported
         // as the conflict it is.
-        let current = Self::load_versioned_once(&resolved)?;
+        let current = Self::load_versioned_once(resolved)?;
         if current.revision != *expected {
             return Err(ConfigError::RevisionConflict);
         }
@@ -1431,14 +1431,14 @@ impl Config {
                 .and_then(|name| name.to_str())
                 .unwrap_or("expansions.toml");
             storage::save_atomic_serialized_relative_if_revision_matches(
-                &resolved,
+                resolved,
                 file_name,
                 text.as_bytes(),
                 expected,
             )?;
         }
         #[cfg(not(target_os = "linux"))]
-        Self::save_atomic_serialized(&resolved, text.as_bytes())?;
+        Self::save_atomic_serialized(resolved, text.as_bytes())?;
         Ok(ConfigRevision(Arc::from(text)))
     }
 
