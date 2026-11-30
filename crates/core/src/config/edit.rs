@@ -89,12 +89,9 @@ fn patch_expansions(
 ) -> Result<(), ConfigError> {
     let mut source_tables = HashMap::new();
     if let Some(item) = document.get("expansion") {
-        let tables = item
-            .as_array_of_tables()
-            .ok_or(ConfigError::FormatPreservingEdit)?;
-        for table in tables.iter() {
-            let id = expansion_table_id(table).ok_or(ConfigError::FormatPreservingEdit)?;
-            source_tables.insert(id, table.clone());
+        for table in generated_expansion_tables(item)? {
+            let id = expansion_table_id(&table).ok_or(ConfigError::FormatPreservingEdit)?;
+            source_tables.insert(id, table);
         }
     }
 
