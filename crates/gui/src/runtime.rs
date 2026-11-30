@@ -61,8 +61,16 @@ pub(crate) enum Completion {
     ConfigReloaded(Box<Result<ReloadSnapshot, String>>),
     ConfigSaved {
         request_id: u64,
-        result: Result<(wayexpand_core::ConfigRevision, DocumentMut), SaveFailure>,
+        result: Box<Result<CommittedConfig, SaveFailure>>,
     },
+}
+
+/// One configuration generation as committed by the save worker. These
+/// values must be adopted together so GUI state cannot diverge from source.
+pub(crate) struct CommittedConfig {
+    pub config: Config,
+    pub revision: wayexpand_core::ConfigRevision,
+    pub document: DocumentMut,
 }
 
 /// Why a background save did not land, classified so the editor can react
@@ -752,7 +760,12 @@ pub(crate) fn start() -> std::io::Result<(
                         setting_mutation,
                     } => Completion::ConfigSaved {
                         request_id,
-                        result: save_config(path, *candidate, expected_revision, setting_mutation),
+                        result: Box::new(save_config(
+                            path,
+                            *candidate,
+                            expected_revision,
+                            setting_mutation,
+                        )),
                     },
                     Request::Diagnostics { .. } | Request::SupportPreview => continue,
                 };
@@ -894,7 +907,7 @@ pub(crate) fn save_config(
     candidate: Config,
     expected_revision: wayexpand_core::ConfigRevision,
     setting_mutation: Option<wayexpand_core::ConfigMutation>,
-) -> Result<(wayexpand_core::ConfigRevision, DocumentMut), SaveFailure> {
+) -> Result<CommittedConfig, SaveFailure> {
     // This is the final whole-library gate, intentionally on the save worker
     // rather than the UI thread. Nothing is serialized or committed unless
     // this complete validation succeeds.
@@ -914,9 +927,15 @@ pub(crate) fn save_config(
         wayexpand_core::ConfigError::Busy { .. } => SaveFailure::Busy,
         error => SaveFailure::Failed(error.safe_summary()),
     })?;
+    let config =
+        Config::parse(&source).map_err(|error| SaveFailure::Failed(error.safe_summary()))?;
     let document = crate::persistence::read_config_document(&source)
         .map_err(|error| SaveFailure::Failed(error.to_string()))?;
-    Ok((revision, document))
+    Ok(CommittedConfig {
+        config,
+        revision,
+        document,
+    })
 }
 
 pub(crate) fn load_config_snapshot(path: PathBuf) -> Result<ReloadSnapshot, String> {

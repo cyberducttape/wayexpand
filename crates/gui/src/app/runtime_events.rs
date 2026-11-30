@@ -187,7 +187,7 @@ impl GuiApp {
                     }
                 }
                 runtime::Completion::ConfigSaved { request_id, result } => {
-                    self.finish_save(request_id, result);
+                    self.finish_save(request_id, *result);
                 }
             }
         }

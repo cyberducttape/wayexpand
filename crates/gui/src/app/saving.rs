@@ -279,10 +279,7 @@ impl GuiApp {
     pub(crate) fn finish_save(
         &mut self,
         request_id: u64,
-        result: Result<
-            (wayexpand_core::ConfigRevision, toml_edit::DocumentMut),
-            runtime::SaveFailure,
-        >,
+        result: Result<runtime::CommittedConfig, runtime::SaveFailure>,
     ) {
         let Some(pending) = self.pending_save.take() else {
             return;
@@ -291,7 +288,11 @@ impl GuiApp {
             self.pending_save = Some(pending);
             return;
         }
-        let (revision, document) = match result {
+        let runtime::CommittedConfig {
+            config: candidate,
+            revision,
+            document,
+        } = match result {
             Ok(result) => result,
             Err(runtime::SaveFailure::Conflict) => {
                 // Keep the change (and anything queued behind it), load the
@@ -360,7 +361,6 @@ impl GuiApp {
         self.config_document = document;
         self.config_revision = revision;
         let newer_draft_exists = self.preview_revision != pending.preview_revision;
-        let candidate = pending.candidate;
         // The matcher preview caches a compiled engine. Every committed
         // configuration may change its trigger set or rendering context, so
         // discard that engine before any save intent adopts the new config.

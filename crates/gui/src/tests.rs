@@ -1629,7 +1629,11 @@ fn undo_is_refused_while_a_save_is_in_flight() {
     assert!(app.queued_save.is_none());
     assert_eq!(app.undo.len(), 1);
 
-    let completed = (app.config_revision.clone(), app.config_document.clone());
+    let completed = runtime::CommittedConfig {
+        config: candidate,
+        revision: app.config_revision.clone(),
+        document: app.config_document.clone(),
+    };
     app.finish_save(7, Ok(completed));
     assert!(app.undo.is_empty());
     assert_eq!(app.config.expansion[0].replacement, "before");
@@ -1804,6 +1808,13 @@ fn compatibility_consent_is_saved_and_withdrawn_from_the_settings_editor() {
     fs::create_dir(&directory).unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
     let path = directory.join("expansions.toml");
+    let initial = Config {
+        expansion: vec![import_expansion(":hello", "Hello")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    initial.save_atomic(&path).unwrap();
     let mut app = GuiApp::load(path.clone()).unwrap();
 
     app.open_settings();
@@ -1836,9 +1847,37 @@ fn compatibility_consent_is_saved_and_withdrawn_from_the_settings_editor() {
     assert!(!app.settings_compatibility_inherit);
     app.settings_compatibility_inherit = true;
     app.save_settings(&egui::Context::default());
-    assert!(!fs::read_to_string(&path)
-        .unwrap()
-        .contains("compatibility_mode"));
+
+    let committed = Config::load_versioned(&path).unwrap();
+    assert!(!committed.source().contains("compatibility_mode"));
+    assert_eq!(
+        app.config.settings.compatibility_mode,
+        wayexpand_core::CompatibilityMode::Off
+    );
+    assert_eq!(app.config_revision, committed.revision);
+    assert_eq!(app.config_document.to_string(), committed.source());
+
+    let mut unrelated_edit = app.config.clone();
+    unrelated_edit.expansion[0].description = "Updated after inheritance".into();
+    assert!(app.queue_save_config(
+        unrelated_edit,
+        SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        }
+    ));
+    let committed = Config::load_versioned(&path).unwrap();
+    assert!(!committed.source().contains("compatibility_mode"));
+    assert_eq!(
+        app.config.settings.compatibility_mode,
+        wayexpand_core::CompatibilityMode::Off
+    );
+    assert_eq!(
+        app.config.expansion[0].description,
+        "Updated after inheritance"
+    );
+    assert_eq!(app.config_revision, committed.revision);
+    assert_eq!(app.config_document.to_string(), committed.source());
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -2839,7 +2878,10 @@ fn runtime_disconnect_applies_queued_save_completion_before_retaining_pending_ed
     let request_id = app.pending_save.as_ref().unwrap().request_id;
     let result = runtime::save_config(path.clone(), candidate, app.config_revision.clone(), None);
     completion_sender
-        .send(runtime::Completion::ConfigSaved { request_id, result })
+        .send(runtime::Completion::ConfigSaved {
+            request_id,
+            result: Box::new(result),
+        })
         .unwrap();
     drop(completion_sender);
 
