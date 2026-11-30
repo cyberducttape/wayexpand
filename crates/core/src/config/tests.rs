@@ -1707,3 +1707,54 @@ fn read_only_loads_and_validation_never_rewrite_legacy_files() {
     assert_ne!(fs::read_to_string(&primary).unwrap(), primary_text);
     let _ = fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn read_only_legacy_duplicate_triggers_get_distinct_stable_ids() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-duplicate-legacy-id-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("config.toml");
+    let source = r#"[[expansion]]
+trigger = ";hello"
+replacement = "Hello"
+enabled = true
+
+[[expansion]]
+trigger = ";hello"
+replacement = "Alternative greeting"
+enabled = false
+"#;
+    fs::write(&path, source).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let first = Config::load_read_only(&path).unwrap();
+    let second = Config::load_read_only(&path).unwrap();
+    assert_eq!(first.config.expansion.len(), 2);
+    assert_ne!(
+        first.config.expansion[0].id, first.config.expansion[1].id,
+        "duplicate legacy triggers still need distinct snippet identities"
+    );
+    assert_eq!(
+        first
+            .config
+            .expansion
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        second
+            .config
+            .expansion
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        "read-only compatibility identities should be stable for an unchanged source"
+    );
+    assert!(first.config.expansion[0].enabled);
+    assert!(!first.config.expansion[1].enabled);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    fs::remove_dir_all(directory).unwrap();
+}

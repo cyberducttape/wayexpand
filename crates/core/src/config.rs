@@ -70,6 +70,7 @@ fn new_expansion_id() -> String {
 /// random UUIDs through the normal migration path.
 fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
     use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
     use std::os::unix::ffi::OsStrExt;
 
     let Ok(document) = toml::from_str::<toml::Value>(source) else {
@@ -78,7 +79,17 @@ fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
     let Some(entries) = document.get("expansion").and_then(toml::Value::as_array) else {
         return;
     };
+    let mut trigger_counts = HashMap::<String, usize>::new();
+    for expansion in &config.expansion {
+        *trigger_counts.entry(expansion.trigger.clone()).or_default() += 1;
+    }
+    let mut trigger_occurrences = HashMap::<String, usize>::new();
     for (index, expansion) in config.expansion.iter_mut().enumerate() {
+        let occurrence = trigger_occurrences
+            .entry(expansion.trigger.clone())
+            .or_default();
+        let ordinal = *occurrence;
+        *occurrence += 1;
         let has_id = entries
             .get(index)
             .and_then(toml::Value::as_table)
@@ -91,6 +102,17 @@ fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
         digest.update(path.as_os_str().as_bytes());
         digest.update([0]);
         digest.update(expansion.trigger.as_bytes());
+        // Keep existing compatibility IDs for unique triggers. When a
+        // trigger occurs more than once (for example a disabled alternate),
+        // include its deterministic source-order ordinal to avoid assigning
+        // the same identity to distinct legacy entries.
+        if trigger_counts
+            .get(&expansion.trigger)
+            .is_some_and(|count| *count > 1)
+        {
+            digest.update([0]);
+            digest.update((ordinal as u64).to_be_bytes());
+        }
         let digest = digest.finalize();
         let mut bytes: [u8; 16] = digest[..16].try_into().expect("SHA-256 prefix length");
         // Version 8 is the RFC-defined slot for custom deterministic hashes.
