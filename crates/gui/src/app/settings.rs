@@ -7,22 +7,16 @@ fn effective_compatibility_summary(
     config: &Config,
     source: &str,
     strings: &Strings,
-) -> (String, wayexpand_core::CompatibilityMode) {
+) -> (String, Option<wayexpand_core::CompatibilityMode>) {
     let Ok(policy) = wayexpand_core::load_organization_policy() else {
-        return (
-            strings.compatibility_effective_unavailable(),
-            wayexpand_core::CompatibilityMode::Off,
-        );
+        return (strings.compatibility_effective_unavailable(), None);
     };
     let Ok(fleet) = wayexpand_core::FleetConfig::load_standard_with_base_source_and_policy(
         config.clone(),
         source,
         &policy,
     ) else {
-        return (
-            strings.compatibility_effective_unavailable(),
-            wayexpand_core::CompatibilityMode::Off,
-        );
+        return (strings.compatibility_effective_unavailable(), None);
     };
     let mode = fleet.config.settings.compatibility_mode;
     let source = fleet
@@ -30,7 +24,7 @@ fn effective_compatibility_summary(
         .get("compatibility_mode")
         .map(|provenance| format!("{} ({})", provenance.file, provenance.layer))
         .unwrap_or_else(|| "default".to_owned());
-    (strings.compatibility_effective(mode, &source), mode)
+    (strings.compatibility_effective(mode, &source), Some(mode))
 }
 
 impl GuiApp {
@@ -438,6 +432,12 @@ impl GuiApp {
             .clicked()
             {
                 self.settings_compatibility_inherit = true;
+                // The committed effective value includes the current local
+                // override. Until the inherited result is resolved for this
+                // proposed state, don't reuse it as if it described the save.
+                self.settings_compatibility_effective_mode = None;
+                self.settings_compatibility_effective =
+                    self.strings.compatibility_effective_unavailable();
             }
             for mode in [
                 wayexpand_core::CompatibilityMode::Off,
@@ -456,6 +456,10 @@ impl GuiApp {
                 {
                     self.settings_compatibility_mode = mode;
                     self.settings_compatibility_inherit = false;
+                    self.settings_compatibility_effective_mode = Some(mode);
+                    self.settings_compatibility_effective = self
+                        .strings
+                        .compatibility_effective(mode, "primary configuration");
                 }
             }
         });
@@ -490,9 +494,11 @@ impl GuiApp {
         let effective_compatibility_mode = if self.settings_compatibility_inherit {
             self.settings_compatibility_effective_mode
         } else {
-            self.settings_compatibility_mode
+            Some(self.settings_compatibility_mode)
         };
-        if effective_compatibility_mode != wayexpand_core::CompatibilityMode::Off {
+        if effective_compatibility_mode
+            .is_none_or(|mode| mode != wayexpand_core::CompatibilityMode::Off)
+        {
             egui::Frame::new()
                 .fill(theme::tint(palette.danger, 24))
                 .stroke(egui::Stroke::new(1.0, palette.danger))

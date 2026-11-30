@@ -582,7 +582,7 @@ struct GuiApp {
     /// even when it equals the typed default (`Off`).
     settings_compatibility_inherit: bool,
     settings_compatibility_effective: String,
-    settings_compatibility_effective_mode: wayexpand_core::CompatibilityMode,
+    settings_compatibility_effective_mode: Option<wayexpand_core::CompatibilityMode>,
     settings_keystroke_limit: String,
     settings_terminal_paste: wayexpand_core::TerminalPaste,
     settings_refusal_notifications: bool,
@@ -933,7 +933,7 @@ impl GuiApp {
             .and_then(|settings| settings.get("compatibility_mode"))
             .is_none();
         let settings_compatibility_effective = String::new();
-        let settings_compatibility_effective_mode = wayexpand_core::CompatibilityMode::Off;
+        let settings_compatibility_effective_mode = None;
         let settings_keystroke_limit = config.settings.keystroke_max_chars.to_string();
         let settings_terminal_paste = config.settings.terminal_paste;
         let settings_refusal_notifications = config.settings.refusal_notifications;
