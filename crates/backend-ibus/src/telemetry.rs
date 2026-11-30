@@ -182,6 +182,18 @@ pub struct IbusStatus {
     pub config_reload_error: Option<String>,
     /// Engine objects IBus currently holds.
     pub engines: u64,
+    /// Distinct D-Bus clients currently owning engine contexts.
+    #[serde(default)]
+    pub context_owners: u64,
+    /// Admission ceiling for simultaneous engine contexts.
+    #[serde(default)]
+    pub context_limit: u64,
+    /// Context creation requests rejected because the registry was full.
+    #[serde(default)]
+    pub context_admission_rejections: u64,
+    /// Contexts removed after their D-Bus owner disappeared.
+    #[serde(default)]
+    pub stale_contexts_reaped: u64,
     pub totals: IbusTotals,
     /// Most recent last.
     pub recent_fields: Vec<IbusFieldActivity>,
@@ -255,6 +267,10 @@ impl IbusTelemetry {
                     config_reload_failures: 0,
                     config_reload_error: None,
                     engines: 0,
+                    context_owners: 0,
+                    context_limit: 0,
+                    context_admission_rejections: 0,
+                    stale_contexts_reaped: 0,
                     totals: IbusTotals::default(),
                     recent_fields: Vec::new(),
                     recent_outputs: Vec::new(),
@@ -301,6 +317,29 @@ impl IbusTelemetry {
                 state.status.engines = engines as u64;
                 state.status.config_generation_mismatches = mismatches as u64;
             }
+        });
+    }
+
+    pub fn set_context_lifecycle(&self, owners: usize, limit: usize) {
+        self.update(|state| {
+            state.status.context_owners = owners as u64;
+            state.status.context_limit = limit as u64;
+        });
+    }
+
+    pub fn context_admission_rejected(&self) {
+        self.update(|state| {
+            state.status.context_admission_rejections =
+                state.status.context_admission_rejections.saturating_add(1);
+        });
+    }
+
+    pub fn stale_contexts_reaped(&self, count: usize) {
+        self.update(|state| {
+            state.status.stale_contexts_reaped = state
+                .status
+                .stale_contexts_reaped
+                .saturating_add(count as u64);
         });
     }
 
