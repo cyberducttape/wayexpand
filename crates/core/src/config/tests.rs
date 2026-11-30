@@ -418,11 +418,17 @@ fn legacy_config_in_unwritable_directory_loads_with_in_memory_ids() {
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
 
     let loaded = Config::load_versioned(&path);
+    let reloaded = Config::load_versioned(&path);
 
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
     let loaded = loaded.unwrap();
+    let reloaded = reloaded.unwrap();
     assert_eq!(loaded.config.expansion[0].trigger, ":x");
     assert!(!loaded.config.expansion[0].id.is_empty());
+    assert_eq!(
+        loaded.config.expansion[0].id,
+        reloaded.config.expansion[0].id
+    );
     assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
     fs::remove_dir_all(&directory).unwrap();
 }
@@ -1620,11 +1626,25 @@ fn read_only_loads_and_validation_never_rewrite_legacy_files() {
     let before = listing();
 
     let loaded = Config::load_read_only(&primary).unwrap();
+    let reloaded = Config::load_read_only(&primary).unwrap();
     assert_eq!(loaded.config.expansion.len(), 1);
     assert!(
         !loaded.config.expansion[0].id.is_empty(),
         "legacy snippets still get an in-memory ID"
     );
+    assert_eq!(
+        loaded.config.expansion[0].id, reloaded.config.expansion[0].id,
+        "read-only loads of the same source must retain the same compatibility identity"
+    );
+    let copied = directory.join("copied.toml");
+    fs::write(&copied, primary_text).unwrap();
+    fs::set_permissions(&copied, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_ne!(
+        loaded.config.expansion[0].id,
+        Config::load_read_only(&copied).unwrap().config.expansion[0].id,
+        "identical legacy text in a different source should have a separate identity"
+    );
+    fs::remove_file(copied).unwrap();
     Config::validate_library_files(&primary).unwrap();
     Config::validate_layer_files(&primary).unwrap();
 

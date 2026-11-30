@@ -63,6 +63,51 @@ fn new_expansion_id() -> String {
     hex
 }
 
+/// Assign deterministic UUID-shaped IDs to legacy snippets loaded from a
+/// read-only source. The canonical source path separates independent files;
+/// the trigger is the stable per-entry key available before migration.
+/// Writable adoption still replaces these compatibility IDs with persisted
+/// random UUIDs through the normal migration path.
+fn assign_read_only_legacy_ids(config: &mut Config, source: &str, path: &Path) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(document) = toml::from_str::<toml::Value>(source) else {
+        return;
+    };
+    let Some(entries) = document.get("expansion").and_then(toml::Value::as_array) else {
+        return;
+    };
+    for (index, expansion) in config.expansion.iter_mut().enumerate() {
+        let has_id = entries
+            .get(index)
+            .and_then(toml::Value::as_table)
+            .is_some_and(|table| table.contains_key("id"));
+        if has_id {
+            continue;
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"WayExpand read-only legacy expansion ID v1\0");
+        digest.update(path.as_os_str().as_bytes());
+        digest.update([0]);
+        digest.update(expansion.trigger.as_bytes());
+        let digest = digest.finalize();
+        let mut bytes: [u8; 16] = digest[..16].try_into().expect("SHA-256 prefix length");
+        // Version 8 is the RFC-defined slot for custom deterministic hashes.
+        bytes[6] = (bytes[6] & 0x0f) | 0x80;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let mut id = String::with_capacity(36);
+        for (index, byte) in bytes.iter().enumerate() {
+            if matches!(index, 4 | 6 | 8 | 10) {
+                id.push('-');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(id, "{byte:02x}");
+        }
+        expansion.id = id;
+    }
+}
+
 fn source_has_legacy_expansion_ids(source: &str) -> bool {
     let Ok(document) = toml::from_str::<toml::Value>(source) else {
         return false;
@@ -580,8 +625,9 @@ impl AppFilter {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExpansionConfig {
-    /// Stable identity independent of the editable trigger. Older configs are
-    /// migrated atomically on their first load and receive a persisted UUID.
+    /// Stable identity independent of the editable trigger. Older writable
+    /// configs are migrated atomically on first load; read-only loads derive a
+    /// deterministic compatibility UUID from source identity and trigger.
     #[serde(default = "new_expansion_id")]
     pub id: String,
     pub trigger: String,
@@ -1145,7 +1191,15 @@ impl Config {
     /// active library: backups, profiles, diff inputs, synced content under
     /// review, and every validation-only command.
     pub fn load_read_only(path: impl AsRef<Path>) -> Result<LoadedConfig, ConfigError> {
-        Self::load_versioned_once(path)
+        let path = path.as_ref();
+        let canonical_path = fs::canonicalize(path).map_err(|source| ConfigError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let mut loaded = Self::load_versioned_once(&canonical_path)?;
+        assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path);
+        loaded.config.validate()?;
+        Ok(loaded)
     }
 
     /// Load, validate, and retain the exact source document from one secure
@@ -1156,8 +1210,8 @@ impl Config {
     /// re-reading the file independently.
     ///
     /// A legacy file this process cannot write (for example a root-managed
-    /// configuration read by a service user) is still loaded: its IDs are
-    /// migrated in memory only and are regenerated on every load until an
+    /// configuration read by a service user) is still loaded with deterministic
+    /// in-memory IDs scoped to its canonical path and trigger until an
     /// administrator saves the file.
     pub fn load_versioned(path: impl AsRef<Path>) -> Result<LoadedConfig, ConfigError> {
         let path = path.as_ref();
@@ -1166,7 +1220,17 @@ impl Config {
             return Ok(loaded);
         }
         match Self::persist_legacy_id_migration(path) {
-            Err(error) if error.is_unwritable_target() => Ok(loaded),
+            Err(error) if error.is_unwritable_target() => {
+                let canonical_path =
+                    fs::canonicalize(path).map_err(|source| ConfigError::Read {
+                        path: path.display().to_string(),
+                        source,
+                    })?;
+                let mut loaded = loaded;
+                assign_read_only_legacy_ids(&mut loaded.config, &loaded.source, &canonical_path);
+                loaded.config.validate()?;
+                Ok(loaded)
+            }
             result => result,
         }
     }
