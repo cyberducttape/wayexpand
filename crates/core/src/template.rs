@@ -2267,6 +2267,16 @@ mod tests {
     }
 
     #[test]
+    fn validation_budget_is_deterministic_and_has_no_wall_clock_deadline() {
+        let mut budget = RenderBudget::for_validation();
+        assert!(budget.deadline.is_none());
+        for _ in 0..MAX_RENDER_OPERATIONS {
+            budget.operation().unwrap();
+        }
+        assert_eq!(budget.operation(), Err(TemplateError::RenderBudgetExceeded));
+    }
+
+    #[test]
     fn duration_validators_accept_only_the_syntax_their_tools_understand() {
         let duration = FormFieldValidation::parse("duration").unwrap();
         assert!(duration.accepts("15m"));

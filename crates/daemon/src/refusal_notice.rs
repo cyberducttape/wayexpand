@@ -431,30 +431,37 @@ fn report_copy_result_async(replaces: u32, result: crate::clipboard::CopyResultR
                     "clipboard copy was not confirmed; inspect the clipboard before retrying",
                 ),
             );
-            let (summary, body) = match result {
-                crate::clipboard::CopyResult::Copied => (
-                    "Snippet copied",
-                    "The snippet is available on your clipboard.",
-                ),
-                crate::clipboard::CopyResult::Superseded => (
-                    "Snippet not copied",
-                    "This copy request was replaced by a newer request.",
-                ),
-                crate::clipboard::CopyResult::Rejected(reason) => ("Snippet copy rejected", reason),
-                crate::clipboard::CopyResult::Failed(reason) => (
-                    "Clipboard copy not confirmed",
-                    // Failure text is an internal static reason and contains
-                    // no snippet or clipboard contents.
-                    reason,
-                ),
-            };
-            if let Err(error) = show_copy_result(replaces, summary, body) {
+            let (summary, body) = copy_result_notice(result);
+            if let Err(error) = show_copy_result(replaces, summary, &body) {
                 debug!(%error, "could not report clipboard copy result");
             }
         })
     {
         warn!(%error, "could not start clipboard copy result reporter");
     }
+}
+
+fn copy_result_notice(result: crate::clipboard::CopyResult) -> (&'static str, String) {
+    let (summary, body) = match result {
+        crate::clipboard::CopyResult::Copied => (
+            "Snippet copied",
+            "The snippet is available on your clipboard.".to_owned(),
+        ),
+        crate::clipboard::CopyResult::Superseded => (
+            "Snippet not copied",
+            "This copy request was replaced by a newer request.".to_owned(),
+        ),
+        crate::clipboard::CopyResult::Rejected(reason) => {
+            ("Snippet copy rejected", reason.to_owned())
+        }
+        crate::clipboard::CopyResult::Failed(reason) => (
+            "Clipboard copy not confirmed",
+            // Failure text is an internal static reason and contains no
+            // snippet or clipboard contents.
+            reason.to_owned(),
+        ),
+    };
+    (summary, body)
 }
 
 fn show_copy_result(replaces: u32, summary: &str, body: &str) -> zbus::Result<()> {
@@ -493,6 +500,22 @@ mod tests {
                 assert!(!summary.is_empty() && !body.is_empty() && !copy.is_empty());
                 assert!(!body.contains('{'), "no placeholders: {body}");
             }
+        }
+    }
+
+    #[test]
+    fn clipboard_copy_outcomes_have_distinct_content_free_notices() {
+        let copied = copy_result_notice(crate::clipboard::CopyResult::Copied);
+        let superseded = copy_result_notice(crate::clipboard::CopyResult::Superseded);
+        let rejected = copy_result_notice(crate::clipboard::CopyResult::Rejected("busy"));
+        let failed = copy_result_notice(crate::clipboard::CopyResult::Failed("unavailable"));
+
+        assert_eq!(copied.0, "Snippet copied");
+        assert_eq!(superseded.0, "Snippet not copied");
+        assert_eq!(rejected.0, "Snippet copy rejected");
+        assert_eq!(failed.0, "Clipboard copy not confirmed");
+        for (_, body) in [copied, superseded, rejected, failed] {
+            assert!(!body.contains("private snippet text"));
         }
     }
 

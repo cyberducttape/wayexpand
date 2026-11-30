@@ -23,22 +23,28 @@ fn ibus_engine_generation(c: &mut Criterion) {
     group.measurement_time(std::time::Duration::from_secs(3));
     group.warm_up_time(std::time::Duration::from_secs(1));
 
-    for contexts in [1usize, 4, 16] {
-        group.bench_with_input(
-            BenchmarkId::new("revalidate_for_each_context", contexts),
-            &contexts,
-            |b, &contexts| {
-                b.iter(|| {
-                    let mut adapters = Vec::with_capacity(contexts);
-                    for _ in 0..contexts {
-                        let engine = ExpansionEngine::new(config.clone()).unwrap();
-                        adapters
-                            .push(IbusEngineAdapter::with_policy(engine, policy.clone()).unwrap());
-                    }
-                    black_box(adapters);
-                });
-            },
-        );
+    for contexts in [1usize, 4, 16, 50, 256] {
+        // Revalidation at 50/256 contexts would benchmark an intentionally
+        // obsolete construction path and dominate the practical process
+        // memory workload. Keep that comparison at smaller counts.
+        if contexts <= 16 {
+            group.bench_with_input(
+                BenchmarkId::new("revalidate_for_each_context", contexts),
+                &contexts,
+                |b, &contexts| {
+                    b.iter(|| {
+                        let mut adapters = Vec::with_capacity(contexts);
+                        for _ in 0..contexts {
+                            let engine = ExpansionEngine::new(config.clone()).unwrap();
+                            adapters.push(
+                                IbusEngineAdapter::with_policy(engine, policy.clone()).unwrap(),
+                            );
+                        }
+                        black_box(adapters);
+                    });
+                },
+            );
+        }
         group.bench_with_input(
             BenchmarkId::new("share_validated_generation", contexts),
             &contexts,

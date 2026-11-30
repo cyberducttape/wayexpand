@@ -962,6 +962,13 @@ mod tests {
     use super::*;
     use wayexpand_core::{Config, ExpansionEngine, OrganizationPolicy};
 
+    #[test]
+    fn command_cache_budget_is_one_process_wide_instance() {
+        let first = ibus_command_cache_budget();
+        let second = ibus_command_cache_budget();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
     /// Put an adapter in the state ibus-daemon leaves it in for an ordinary
     /// text field: focused, surrounding text supported, free-form content.
     fn focused(mut adapter: IbusEngineAdapter) -> IbusEngineAdapter {

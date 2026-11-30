@@ -1105,8 +1105,23 @@ mod tests {
     #[test]
     fn copy_supervisor_coalesces_queued_requests_to_the_latest_value() {
         let mut pending = None;
-        retain_latest_copy_request(&mut pending, copy_request("first"));
-        retain_latest_copy_request(&mut pending, copy_request("latest"));
+        let (first_result, first_receiver) = mpsc::sync_channel(1);
+        retain_latest_copy_request(
+            &mut pending,
+            CopyRequest {
+                text: zeroize::Zeroizing::new("first".to_owned()),
+                result: first_result,
+            },
+        );
+        let (latest_result, _latest_receiver) = mpsc::sync_channel(1);
+        retain_latest_copy_request(
+            &mut pending,
+            CopyRequest {
+                text: zeroize::Zeroizing::new("latest".to_owned()),
+                result: latest_result,
+            },
+        );
+        assert_eq!(first_receiver.try_recv(), Ok(CopyResult::Superseded));
         assert_eq!(
             pending.as_ref().map(|request| request.text.as_str()),
             Some("latest")
@@ -1147,6 +1162,24 @@ mod tests {
                 Instant::now() + Duration::from_millis(20)
             ),
             RestoreOutcome::PermanentlyFailed
+        );
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn ownership_change_retires_the_consumed_session() {
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(data_control::PasteEvent::OwnershipChanged)
+            .unwrap();
+        let mut slot = None;
+        assert_eq!(
+            settle_previous_session(
+                receiver,
+                &mut slot,
+                Instant::now() + Duration::from_millis(20)
+            ),
+            RestoreOutcome::OwnershipChanged
         );
         assert!(slot.is_none());
     }

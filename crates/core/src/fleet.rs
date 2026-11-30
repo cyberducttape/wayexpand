@@ -1016,17 +1016,10 @@ fn best_effort_failure_paths_with_limit(
         // Limit iterator advancement itself, not only retained memory. If
         // another entry exists beyond the budget, mark this snapshot partial;
         // periodic generation checks will retry discovery later.
-        let mut selected = Vec::with_capacity(remaining.min(256));
-        for entry in entries.take(remaining.saturating_add(1)) {
-            if enumerated == maximum_entries {
-                truncated = true;
-                break;
-            }
-            enumerated += 1;
-            if let Ok(entry) = entry {
-                selected.push(entry);
-            }
-        }
+        let (mut selected, inspected, over_budget) =
+            collect_entries_with_effort_budget(entries, remaining);
+        enumerated += inspected;
+        truncated |= over_budget;
         selected.sort_by_key(|entry| entry.file_name());
         for entry in selected {
             let path = entry.path();
@@ -1041,6 +1034,26 @@ fn best_effort_failure_paths_with_limit(
         }
     }
     FailurePathSnapshot { paths, truncated }
+}
+
+fn collect_entries_with_effort_budget<T>(
+    entries: impl IntoIterator<Item = std::io::Result<T>>,
+    maximum_effort: usize,
+) -> (Vec<T>, usize, bool) {
+    let mut selected = Vec::with_capacity(maximum_effort.min(256));
+    let mut inspected = 0usize;
+    let mut over_budget = false;
+    for entry in entries.into_iter().take(maximum_effort.saturating_add(1)) {
+        if inspected == maximum_effort {
+            over_budget = true;
+            break;
+        }
+        inspected += 1;
+        if let Ok(entry) = entry {
+            selected.push(entry);
+        }
+    }
+    (selected, inspected, over_budget)
 }
 
 /// Collect manifest and signature metadata separately from the general file
@@ -1382,6 +1395,28 @@ impl ConfigMerger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_directory_entries_consume_the_shared_discovery_effort_budget() {
+        let entries = vec![
+            Err(std::io::Error::other("entry metadata failure")),
+            Err(std::io::Error::other("entry metadata failure")),
+            Ok("late entry"),
+        ];
+        let (selected, inspected, truncated) = collect_entries_with_effort_budget(entries, 2);
+        assert!(selected.is_empty());
+        assert_eq!(inspected, 2);
+        assert!(truncated, "a third iterator result exceeds the budget");
+
+        // The next directory receives only the remaining aggregate effort,
+        // so its first entry marks the generation truncated without being
+        // retained or enumerating an arbitrarily large tail.
+        let (next, next_inspected, next_truncated) =
+            collect_entries_with_effort_budget(vec![Ok("another")], 0);
+        assert!(next.is_empty());
+        assert_eq!(next_inspected, 0);
+        assert!(next_truncated);
+    }
 
     #[test]
     fn fleet_error_summary_never_echoes_a_trigger() {

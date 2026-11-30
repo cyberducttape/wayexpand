@@ -1,10 +1,27 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    static VALIDATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_validation_calls_for_test() {
+    VALIDATION_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn validation_calls_for_test() -> usize {
+    VALIDATION_CALLS.with(std::cell::Cell::get)
+}
+
 impl Config {
     /// Validate a configuration assembled through the public Rust API.
     /// Parsing is not the only way callers can construct `Config`, so engine
     /// construction and other consumers can enforce the same limits here.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        VALIDATION_CALLS.with(|calls| calls.set(calls.get() + 1));
         self.validate_metadata_with_snippets(None).map(drop)
     }
 
@@ -48,6 +65,25 @@ impl Config {
                 },
             )
             .collect();
+        let (clipboard, others): (Vec<_>, Vec<_>) =
+            metadata.effective_triggers.iter().partition(|(index, _)| {
+                let expansion = &config.expansion[*index];
+                expansion.command.is_none()
+                    && metadata.template_dependencies[*index]
+                        .clipboard_class
+                        .uses_clipboard()
+            });
+        let clipboard_triggers = crate::engine::cache::ClipboardTriggers::new(
+            clipboard
+                .into_iter()
+                .map(|(_, trigger)| trigger.clone())
+                .collect(),
+            others
+                .into_iter()
+                .map(|(_, trigger)| trigger.clone())
+                .collect(),
+        )
+        .map(Arc::new);
         Ok(crate::ValidatedConfig {
             config,
             compiled_expansions,
@@ -59,6 +95,7 @@ impl Config {
                 .collect(),
             effective_triggers: metadata.effective_triggers,
             matcher,
+            clipboard_triggers,
             app_filters: metadata.app_filters,
             form_fields: metadata.form_fields,
             template_variables: metadata.template_variables,

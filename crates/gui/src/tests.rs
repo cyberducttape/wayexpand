@@ -1807,7 +1807,9 @@ fn compatibility_consent_is_saved_and_withdrawn_from_the_settings_editor() {
     let mut app = GuiApp::load(path.clone()).unwrap();
 
     app.open_settings();
+    assert!(app.settings_compatibility_inherit);
     app.settings_compatibility_mode = wayexpand_core::CompatibilityMode::TrackedFocus;
+    app.settings_compatibility_inherit = false;
     app.save_settings(&egui::Context::default());
     assert_eq!(
         Config::load(&path).unwrap().settings.compatibility_mode,
@@ -1819,6 +1821,7 @@ fn compatibility_consent_is_saved_and_withdrawn_from_the_settings_editor() {
         app.settings_compatibility_mode,
         wayexpand_core::CompatibilityMode::TrackedFocus
     );
+    assert!(!app.settings_compatibility_inherit);
     app.settings_compatibility_mode = wayexpand_core::CompatibilityMode::Off;
     app.save_settings(&egui::Context::default());
     assert_eq!(
@@ -1828,6 +1831,14 @@ fn compatibility_consent_is_saved_and_withdrawn_from_the_settings_editor() {
     assert!(fs::read_to_string(&path)
         .unwrap()
         .contains("compatibility_mode = \"off\""));
+
+    app.open_settings();
+    assert!(!app.settings_compatibility_inherit);
+    app.settings_compatibility_inherit = true;
+    app.save_settings(&egui::Context::default());
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("compatibility_mode"));
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -1874,7 +1885,9 @@ fn enabling_keystroke_compatibility_shows_the_non_atomic_replacement_risk() {
     let mut app = GuiApp::load(path.clone()).unwrap();
     app.settings_open = true;
     app.settings_tab = SettingsTab::Engine;
+    app.strings.set_language(Language::English);
     app.settings_compatibility_mode = wayexpand_core::CompatibilityMode::TrackedFocus;
+    app.settings_compatibility_inherit = false;
 
     let ctx = egui::Context::default();
     ctx.enable_accesskit();

@@ -514,6 +514,12 @@ mod tests {
         );
         assert_eq!(std::mem::size_of::<CapabilitySet>(), 1);
         assert!(std::mem::size_of::<TemplateDependencyMetadata>() <= 32);
+        assert_eq!(
+            index.memo.len(),
+            roots + 1,
+            "shared dependencies should be analyzed once, with constant-size memo entries"
+        );
+        assert!(std::mem::size_of::<DependencyAnalysis>() <= 32);
     }
 
     #[test]

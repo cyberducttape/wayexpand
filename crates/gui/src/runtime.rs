@@ -1262,6 +1262,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn diagnostics_subprocess_kills_descendants_holding_stdout() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "sleep 30 & exit 0"]);
+        let started = std::time::Instant::now();
+        let (status, output) =
+            super::run_bounded_command(command, std::time::Duration::from_secs(1), 1024)
+                .expect("the successful leader should still produce a result");
+        assert!(status.success());
+        assert!(output.is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
     fn current_schema_fixture(fixture: &str) -> String {
         let (_, fields) = fixture
             .split_once('\n')

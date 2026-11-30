@@ -1001,6 +1001,9 @@ pub struct ValidatedConfig {
     /// Immutable compiled trie shared by all engine instances using this
     /// validated generation. Per-engine typing buffers remain independent.
     pub(crate) matcher: Arc<Matcher>,
+    /// Immutable clipboard-prefix matchers are also generation-derived, so
+    /// contexts can share them instead of rebuilding duplicate tries.
+    pub(crate) clipboard_triggers: Option<Arc<crate::engine::cache::ClipboardTriggers>>,
     pub(crate) app_filters: Vec<Vec<AppFilter>>,
     /// Parsed once during validation and reused by matching and diagnostics.
     pub(crate) form_fields: Vec<Option<Arc<Vec<crate::FormField>>>>,

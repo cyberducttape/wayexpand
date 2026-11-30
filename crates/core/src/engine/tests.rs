@@ -7255,6 +7255,23 @@ fn type_text(engine: &mut ExpansionEngine, text: &str) -> Vec<ExpansionResult> {
 }
 
 #[test]
+fn engines_from_one_generation_share_immutable_clipboard_trigger_matchers() {
+    let config = Config::parse(
+        "[settings]\nallow_clipboard = true\n\
+         [[expansion]]\ntrigger = \";clip\"\nreplacement = \"{{clipboard}}\"\n",
+    )
+    .unwrap();
+    let validated = Arc::new(config.validate_snapshot().unwrap());
+    let first = ExpansionEngine::from_validated(Arc::clone(&validated));
+    let second = ExpansionEngine::from_validated(validated);
+
+    assert!(Arc::ptr_eq(
+        first.clipboard_triggers.as_ref().unwrap(),
+        second.clipboard_triggers.as_ref().unwrap(),
+    ));
+}
+
+#[test]
 fn clipboard_prefetch_fires_once_when_only_a_clipboard_trigger_can_follow() {
     let (mut engine, calls) = prefetch_engine(
         "[settings]\nallow_clipboard = true\n\

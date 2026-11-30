@@ -1,5 +1,5 @@
 mod async_runtime;
-mod cache;
+pub(crate) mod cache;
 pub mod command_runtime;
 mod commands;
 pub mod expansion;
@@ -233,7 +233,7 @@ pub struct ExpansionEngine {
     clipboard_prefetch: Option<crate::ClipboardPrefetch>,
     /// Forward trie of the effective triggers of `{{clipboard}}` snippets,
     /// used only to decide when to prefetch. `None` when there are none.
-    clipboard_triggers: Option<ClipboardTriggers>,
+    clipboard_triggers: Option<Arc<ClipboardTriggers>>,
     /// The prefetch hook already fired for the prefix currently being typed.
     clipboard_prefetch_armed: bool,
     /// Applied expansions not yet collected by the host; see
@@ -331,24 +331,6 @@ impl ExpansionEngine {
         // replacement. Validation builds these from `effective_triggers()`
         // and rejects collisions across exactly these variants, so its
         // result is reused here instead of being recomputed.
-        let (clipboard, others): (Vec<_>, Vec<_>) =
-            validated.effective_triggers.iter().partition(|(index, _)| {
-                let expansion = &config.expansion[*index];
-                expansion.command.is_none()
-                    && validated
-                        .clipboard_content_class(*index)
-                        .is_some_and(crate::ClipboardContentClass::uses_clipboard)
-            });
-        let clipboard_triggers = ClipboardTriggers::new(
-            clipboard
-                .into_iter()
-                .map(|(_, trigger)| trigger.clone())
-                .collect(),
-            others
-                .into_iter()
-                .map(|(_, trigger)| trigger.clone())
-                .collect(),
-        );
         // Snapshot validation caps effective triggers far below the matcher's
         // representable index count. Keep the public constructor fallible for
         // arbitrary callers; this internal boundary consumes validated data.
@@ -458,7 +440,7 @@ impl ExpansionEngine {
             template_base,
             clipboard: None,
             clipboard_prefetch: None,
-            clipboard_triggers,
+            clipboard_triggers: validated.clipboard_triggers.clone(),
             clipboard_prefetch_armed: false,
             usage_events: VecDeque::new(),
             usage_events_dropped: 0,

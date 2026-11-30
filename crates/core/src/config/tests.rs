@@ -1745,6 +1745,44 @@ fn read_only_loads_and_validation_never_rewrite_legacy_files() {
 }
 
 #[test]
+fn read_only_loading_revalidates_only_after_assigning_legacy_ids() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-read-only-validation-count-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let persisted = directory.join("persisted.toml");
+    fs::write(
+        &persisted,
+        "[[expansion]]\nid = \"00000000-0000-4000-8000-000000000001\"\ntrigger = \":id\"\nreplacement = \"value\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&persisted, fs::Permissions::from_mode(0o600)).unwrap();
+    super::validation::reset_validation_calls_for_test();
+    Config::load_read_only(&persisted).unwrap();
+    assert_eq!(super::validation::validation_calls_for_test(), 1);
+
+    let legacy = directory.join("legacy.toml");
+    fs::write(
+        &legacy,
+        "[[expansion]]\ntrigger = \":legacy\"\nreplacement = \"value\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+    super::validation::reset_validation_calls_for_test();
+    Config::load_read_only(&legacy).unwrap();
+    assert_eq!(
+        super::validation::validation_calls_for_test(),
+        2,
+        "legacy ID assignment needs one follow-up validation after the parse validation"
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
 fn read_only_legacy_duplicate_triggers_get_distinct_stable_ids() {
     let directory = std::env::temp_dir().join(format!(
         "wayexpand-duplicate-legacy-id-{}",
