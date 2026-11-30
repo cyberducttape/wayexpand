@@ -15,7 +15,7 @@
 //! trigger. That value is held for at most [`PREFETCH_MAX_AGE`], handed to
 //! the very next render, and then dropped; nothing monitors the clipboard.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -90,8 +90,10 @@ pub(crate) fn paste_text<E>(
     }
     let (events_sender, events) = mpsc::channel();
     let (commands, command_receiver) = mpsc::channel();
-    let paste_dispatched = Arc::new(AtomicBool::new(false));
-    let worker_paste_dispatched = Arc::clone(&paste_dispatched);
+    let paste_dispatch_phase = Arc::new(AtomicU8::new(
+        data_control::PasteDispatchPhase::BeforeDispatch as u8,
+    ));
+    let worker_paste_dispatch_phase = Arc::clone(&paste_dispatch_phase);
     let owned = zeroize::Zeroizing::new(text.to_owned());
     let prepare_deadline = Instant::now() + PASTE_PREPARE_TIMEOUT;
     let prepare_event_deadline =
@@ -103,7 +105,7 @@ pub(crate) fn paste_text<E>(
                 owned,
                 events_sender,
                 command_receiver,
-                worker_paste_dispatched,
+                worker_paste_dispatch_phase,
                 prepare_deadline,
             )
         });
@@ -145,7 +147,11 @@ pub(crate) fn paste_text<E>(
                 ));
             }
             Ok(data_control::PasteEvent::Unavailable(_))
-            | Ok(data_control::PasteEvent::Served | data_control::PasteEvent::TransferFailed(_))
+            | Ok(
+                data_control::PasteEvent::Served
+                | data_control::PasteEvent::TransferFailed(_)
+                | data_control::PasteEvent::DispatchUncertain,
+            )
             | Err(_) => {
                 let _ = commands.send(data_control::PasteCommand::Abort);
                 *previous = Some(events);
@@ -153,12 +159,21 @@ pub(crate) fn paste_text<E>(
             }
         }
     }
+    paste_dispatch_phase.store(
+        data_control::PasteDispatchPhase::Dispatching as u8,
+        Ordering::Release,
+    );
     if let Err(error) = press_paste() {
         let _ = commands.send(data_control::PasteCommand::Abort);
         *previous = Some(events);
         return Err(error);
     }
-    paste_dispatched.store(true, Ordering::Release);
+    // Requests occurring during injection, and requests delivered while the
+    // compositor ordering barrier is in flight, cannot be attributed safely.
+    paste_dispatch_phase.store(
+        data_control::PasteDispatchPhase::Settling as u8,
+        Ordering::Release,
+    );
     if commands
         .send(data_control::PasteCommand::PasteDispatched)
         .is_err()
@@ -172,6 +187,9 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
             PasteOutcome::TransferUncertain(transfer)
         }
+        Ok(data_control::PasteEvent::DispatchUncertain) => PasteOutcome::ClipboardUncertain(
+            "clipboard data was requested during the paste-dispatch ordering window; inspect the target before retrying",
+        ),
         Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
             PasteOutcome::ClipboardUncertain(reason)
         }
