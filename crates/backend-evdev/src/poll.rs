@@ -229,6 +229,7 @@ impl EvdevSource {
             .map_err(|error| EvdevError::Keymap(error.to_string()))?;
         self.state = State::new(keymap);
         self.pressed.clear();
+        self.device_layout_states.clear();
         self.queue_event(InputEvent::Reset);
         tracing::warn!("resetting evdev keyboard state after device disconnect");
         Ok(())
@@ -249,8 +250,18 @@ impl EvdevSource {
         // until that refresh also preserves locked modifiers if the provider
         // temporarily cannot supply a snapshot; matching remains disabled
         // until a fresh snapshot is available.
-        self.layout_generation = None;
-        let _ = self.refresh_layout();
+        if self.layout_provider.has_device_specific_snapshots() {
+            for index in 0..self.device_layout_states.len() {
+                if !lost_devices.contains(&index) {
+                    self.device_layout_states[index].generation = None;
+                    let _ = self.refresh_device_layout(index);
+                }
+            }
+            self.update_device_layout_availability();
+        } else {
+            self.layout_generation = None;
+            let _ = self.refresh_layout();
+        }
         if !matches!(self.pending.back(), Some(InputEvent::Reset)) {
             self.queue_event(InputEvent::Reset);
         }
@@ -297,7 +308,13 @@ impl EvdevSource {
             tracing::info!(path = %keyboard.path().display(), "keyboard device connected");
             self.devices.push(keyboard);
             self.pressed.push(HashSet::new());
+            if self.layout_provider.has_device_specific_snapshots() {
+                self.device_layout_states.push(DeviceLayoutState::default());
+            }
             added += 1;
+        }
+        if added > 0 && self.layout_provider.has_device_specific_snapshots() {
+            self.update_device_layout_availability();
         }
         added
     }
@@ -387,7 +404,15 @@ impl EvdevSource {
             if index < self.devices.len() {
                 self.devices.remove(index);
                 self.pressed.remove(index);
+                if self.layout_provider.has_device_specific_snapshots()
+                    && index < self.device_layout_states.len()
+                {
+                    self.device_layout_states.remove(index);
+                }
             }
+        }
+        if self.layout_provider.has_device_specific_snapshots() {
+            self.update_device_layout_availability();
         }
         Ok(())
     }

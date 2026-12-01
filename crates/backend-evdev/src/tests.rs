@@ -33,6 +33,10 @@ impl device::KeyboardDeviceAccess for TestKeyboard {
         &self.path
     }
 
+    fn name(&self) -> Option<&str> {
+        self.path.file_name()?.to_str()
+    }
+
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.reader.as_fd()
     }
@@ -67,6 +71,35 @@ impl KeyboardLayoutProvider for TestLayoutProvider {
     }
 }
 
+struct DeviceSpecificLayoutProvider;
+
+impl KeyboardLayoutProvider for DeviceSpecificLayoutProvider {
+    fn snapshot(&mut self) -> Option<KeyboardLayoutSnapshot> {
+        None
+    }
+
+    fn has_device_specific_snapshots(&self) -> bool {
+        true
+    }
+
+    fn snapshot_for_device(&mut self, device_name: &str) -> Option<KeyboardLayoutSnapshot> {
+        let (generation, layout) = match device_name {
+            "us-keyboard" => (1, "us"),
+            "de-keyboard" => (2, "de"),
+            _ => return None,
+        };
+        Some(KeyboardLayoutSnapshot {
+            generation,
+            group: 0,
+            rules: None,
+            model: None,
+            layout: Some(layout.into()),
+            variant: None,
+            options: None,
+        })
+    }
+}
+
 struct MutableLayoutProvider(Arc<Mutex<Option<KeyboardLayoutSnapshot>>>);
 
 impl KeyboardLayoutProvider for MutableLayoutProvider {
@@ -85,6 +118,7 @@ fn source_with_provider(provider: Box<dyn KeyboardLayoutProvider>) -> EvdevSourc
         devices: Vec::new(),
         state: test_state(),
         layout_provider: provider,
+        device_layout_states: Vec::new(),
         layout_generation: None,
         layout_available: false,
         raw_key_events_total: 0,
@@ -100,6 +134,39 @@ fn source_with_provider(provider: Box<dyn KeyboardLayoutProvider>) -> EvdevSourc
         topology_watch: None,
         topology_refresh_pending: false,
     }
+}
+
+#[test]
+fn device_specific_layouts_translate_each_captured_keyboard_independently() {
+    let mut source = source_with_provider(Box::new(DeviceSpecificLayoutProvider));
+    let (us_reader, _us_writer) = UnixStream::pair().unwrap();
+    let (de_reader, _de_writer) = UnixStream::pair().unwrap();
+    source.devices = vec![
+        Box::new(TestKeyboard {
+            path: PathBuf::from("/dev/input/us-keyboard"),
+            reader: us_reader,
+            events: Arc::new(Mutex::new(Vec::new())),
+        }),
+        Box::new(TestKeyboard {
+            path: PathBuf::from("/dev/input/de-keyboard"),
+            reader: de_reader,
+            events: Arc::new(Mutex::new(Vec::new())),
+        }),
+    ];
+    source.pressed = vec![HashSet::new(), HashSet::new()];
+    source.device_layout_states = (0..2).map(|_| DeviceLayoutState::default()).collect();
+
+    // Physical Y key is `y` on US and `z` on German QWERTZ.
+    source.translate_for_device(0, evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 1));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('y')));
+    source.translate_for_device(0, evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 0));
+    source.take_pending_events();
+    source.translate_for_device(1, evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 1));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('z')));
 }
 
 #[test]
@@ -399,6 +466,7 @@ fn readable_fake_keyboard_events_are_processed_and_disconnect_resets_state() {
         })],
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -477,6 +545,7 @@ fn output_monitor_observes_physical_input_without_refreshing_devices() {
         })],
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -568,6 +637,7 @@ fn hotplug_test_source(directory: &std::path::Path) -> (EvdevSource, UnixStream)
         })],
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -656,6 +726,7 @@ fn topology_notification_interrupts_before_a_buffered_raw_event_slice() {
         })],
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -699,6 +770,7 @@ fn buffered_key_activity_interrupts_before_raw_backlog_translation() {
         })],
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -745,6 +817,7 @@ fn output_monitor_detects_modifier_activity_without_matcher_input() {
         })],
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -791,6 +864,7 @@ fn oversized_device_batches_are_translated_in_bounded_slices_without_loss() {
         })],
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -853,6 +927,7 @@ fn event_slice_budget_does_not_hide_input_waiting_on_another_device() {
         ],
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -891,6 +966,7 @@ fn press(state: &mut State, code: u16) -> Option<InputEvent> {
         devices: Vec::new(),
         state: std::mem::replace(state, test_state()),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -944,6 +1020,7 @@ fn auto_repeat_forwards_text_without_a_hotkey_event() {
         devices: Vec::new(),
         state: std::mem::replace(&mut state, test_state()),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -972,6 +1049,7 @@ fn release_events_do_not_emit_text() {
         devices: Vec::new(),
         state: std::mem::replace(&mut state, test_state()),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -998,6 +1076,7 @@ fn held_keys_are_tracked_until_released() {
         devices: Vec::new(),
         state: std::mem::replace(&mut state, test_state()),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1037,6 +1116,7 @@ fn identical_keycodes_remain_held_across_devices() {
         devices: Vec::new(),
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1092,6 +1172,7 @@ fn surviving_keyboard_modifiers_are_replayed_after_disconnect() {
             devices: Vec::new(),
             state: test_state(),
             layout_provider: Box::new(TestLayoutProvider),
+            device_layout_states: Vec::new(),
             layout_generation: Some(1),
             layout_available: true,
             raw_key_events_total: 0,
@@ -1161,6 +1242,7 @@ fn quiet_period_rejects_already_queued_input() {
         devices: Vec::new(),
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1189,6 +1271,7 @@ fn auto_repeat_does_not_clear_the_held_key() {
         devices: Vec::new(),
         state: std::mem::replace(&mut state, test_state()),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1216,6 +1299,7 @@ fn disconnect_resets_held_keys_and_modifier_state() {
         devices: Vec::new(),
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1253,6 +1337,7 @@ fn held_key_at_release_deadline_is_rejected() {
         devices: Vec::new(),
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1278,6 +1363,7 @@ fn empty_device_set_is_not_treated_as_a_successful_poll() {
         devices: Vec::new(),
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,
@@ -1305,6 +1391,7 @@ fn pending_event_overflow_resets_the_queue_and_accepts_fresh_input() {
         devices: Vec::new(),
         state: test_state(),
         layout_provider: Box::new(TestLayoutProvider),
+        device_layout_states: Vec::new(),
         layout_generation: Some(1),
         layout_available: true,
         raw_key_events_total: 0,

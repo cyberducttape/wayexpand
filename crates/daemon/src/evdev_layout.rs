@@ -7,7 +7,7 @@
 //! are published from a worker so the input reactor never performs I/O.
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
     env, fs,
     hash::{Hash, Hasher},
     io::{Read, Write},
@@ -71,6 +71,16 @@ impl KeyboardLayoutProvider for SharedLayoutProvider {
     fn snapshot(&mut self) -> Option<KeyboardLayoutSnapshot> {
         self.0.lock().ok()?.snapshot()
     }
+
+    fn has_device_specific_snapshots(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|provider| provider.has_device_specific_snapshots())
+    }
+
+    fn snapshot_for_device(&mut self, device_name: &str) -> Option<KeyboardLayoutSnapshot> {
+        self.0.lock().ok()?.snapshot_for_device(device_name)
+    }
 }
 
 fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
@@ -105,8 +115,7 @@ impl KeyboardLayoutProvider for NoLayoutProvider {
     }
 }
 
-/// Tracks Hyprland's active keymap from its compositor-owned device data.
-/// Evdev uses one shared XKB state, so differing per-device maps are refused.
+/// Tracks Hyprland's per-keyboard keymaps from compositor-owned device data.
 pub(crate) struct HyprlandKeyboardLayoutProvider {
     shared: Arc<SharedSnapshot>,
     stopping: Arc<AtomicBool>,
@@ -117,6 +126,7 @@ impl HyprlandKeyboardLayoutProvider {
     pub(crate) fn new() -> Self {
         let shared = Arc::new(SharedSnapshot {
             value: Mutex::new(None),
+            device_values: Mutex::new(HyprlandDeviceLayouts::default()),
             first_attempt: Mutex::new(false),
             ready: Condvar::new(),
         });
@@ -152,6 +162,19 @@ impl KeyboardLayoutProvider for HyprlandKeyboardLayoutProvider {
             .ok()
             .and_then(|value| value.clone())
     }
+
+    fn has_device_specific_snapshots(&self) -> bool {
+        true
+    }
+
+    fn snapshot_for_device(&mut self, device_name: &str) -> Option<KeyboardLayoutSnapshot> {
+        let name = normalize_keyboard_name(device_name);
+        let devices = self.shared.device_values.lock().ok()?;
+        if devices.ambiguous.contains(&name) {
+            return None;
+        }
+        devices.by_name.get(&name).cloned()
+    }
 }
 
 impl Drop for HyprlandKeyboardLayoutProvider {
@@ -176,6 +199,7 @@ impl GnomeKeyboardLayoutProvider {
     pub(crate) fn new() -> Self {
         let shared = Arc::new(SharedSnapshot {
             value: Mutex::new(None),
+            device_values: Mutex::new(HyprlandDeviceLayouts::default()),
             first_attempt: Mutex::new(false),
             ready: Condvar::new(),
         });
@@ -344,12 +368,21 @@ struct HyprDevices {
 
 #[derive(Debug, serde::Deserialize)]
 struct HyprKeyboard {
+    name: String,
+    #[serde(default)]
+    main: bool,
     rules: String,
     model: String,
     layout: String,
     variant: String,
     options: String,
     active_keymap: String,
+}
+
+#[derive(Default)]
+struct HyprlandDeviceLayouts {
+    by_name: HashMap<String, KeyboardLayoutSnapshot>,
+    ambiguous: HashSet<String>,
 }
 
 fn hyprland_layout_worker(shared: Arc<SharedSnapshot>, stopping: Arc<AtomicBool>) {
@@ -385,7 +418,7 @@ fn hyprland_layout_worker(shared: Arc<SharedSnapshot>, stopping: Arc<AtomicBool>
 
 fn refresh_hyprland_layout(shared: &SharedSnapshot) {
     match hyprland_snapshot() {
-        Ok(snapshot) => publish_snapshot(shared, Some(snapshot)),
+        Ok(snapshots) => publish_hyprland_snapshots(shared, snapshots),
         Err(error) => {
             tracing::debug!(%error, "Hyprland keyboard layout is unavailable or inconsistent");
             publish_snapshot(shared, None);
@@ -487,7 +520,7 @@ fn hyprland_socket_dir() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(runtime).join("hypr").join(signature))
 }
 
-fn hyprland_snapshot() -> anyhow::Result<KeyboardLayoutSnapshot> {
+fn hyprland_snapshot() -> anyhow::Result<HyprlandSnapshots> {
     let socket_path = hyprland_socket_dir()?.join(".socket.sock");
     let mut socket = UnixStream::connect(socket_path)?;
     socket.set_read_timeout(Some(HYPRLAND_SOCKET_TIMEOUT))?;
@@ -520,27 +553,70 @@ fn hyprland_snapshot() -> anyhow::Result<KeyboardLayoutSnapshot> {
         }
     }
     let devices: HyprDevices = serde_json::from_slice(&response)?;
-    snapshot_for_hyprland_devices(devices)
+    snapshots_for_hyprland_devices(devices)
 }
 
-fn snapshot_for_hyprland_devices(devices: HyprDevices) -> anyhow::Result<KeyboardLayoutSnapshot> {
-    let first = devices
+fn snapshots_for_hyprland_devices(devices: HyprDevices) -> anyhow::Result<HyprlandSnapshots> {
+    let main = devices
         .keyboards
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("Hyprland reported no keyboards"))?;
-    if first.layout.is_empty() {
-        anyhow::bail!("Hyprland did not provide an XKB layout");
+        .iter()
+        .filter(|keyboard| keyboard.main)
+        .collect::<Vec<_>>();
+    let [main] = main.as_slice() else {
+        anyhow::bail!("Hyprland did not report exactly one active main keyboard");
+    };
+    let main_snapshot = snapshot_for_hyprland_keyboard(main)?;
+    let mut by_name: HashMap<String, KeyboardLayoutSnapshot> = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for keyboard in &devices.keyboards {
+        let name = normalize_keyboard_name(&keyboard.name);
+        if name.is_empty() {
+            continue;
+        }
+        let snapshot = match snapshot_for_hyprland_keyboard(keyboard) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::debug!(device = %keyboard.name, %error, "Hyprland keyboard layout could not be compiled");
+                by_name.remove(&name);
+                ambiguous.insert(name);
+                continue;
+            }
+        };
+        if ambiguous.contains(&name) {
+            continue;
+        }
+        if let Some(previous) = by_name.get(&name) {
+            if previous.generation != snapshot.generation {
+                by_name.remove(&name);
+                ambiguous.insert(name);
+            }
+        } else {
+            by_name.insert(name, snapshot);
+        }
     }
-    if devices.keyboards.iter().any(|keyboard| {
-        keyboard.rules != first.rules
-            || keyboard.model != first.model
-            || keyboard.layout != first.layout
-            || keyboard.variant != first.variant
-            || keyboard.options != first.options
-            || keyboard.active_keymap != first.active_keymap
-    }) {
+    Ok(HyprlandSnapshots {
+        main: main_snapshot,
+        devices: HyprlandDeviceLayouts { by_name, ambiguous },
+    })
+}
+
+#[cfg(test)]
+fn snapshot_for_hyprland_devices(devices: HyprDevices) -> anyhow::Result<KeyboardLayoutSnapshot> {
+    Ok(snapshots_for_hyprland_devices(devices)?.main)
+}
+
+struct HyprlandSnapshots {
+    main: KeyboardLayoutSnapshot,
+    devices: HyprlandDeviceLayouts,
+}
+
+fn snapshot_for_hyprland_keyboard(
+    keyboard: &HyprKeyboard,
+) -> anyhow::Result<KeyboardLayoutSnapshot> {
+    if keyboard.layout.is_empty() {
         anyhow::bail!(
-            "keyboards have different effective layouts; shared evdev state is ambiguous"
+            "Hyprland did not provide an XKB layout for {}",
+            keyboard.name
         );
     }
     let context =
@@ -548,17 +624,17 @@ fn snapshot_for_hyprland_devices(devices: HyprDevices) -> anyhow::Result<Keyboar
     let keymap = Keymap::new_from_names(
         context,
         Some(RuleNames {
-            rules: Some(first.rules.clone()),
-            model: Some(first.model.clone()),
-            layout: Some(first.layout.clone()),
-            variant: Some(first.variant.clone()),
-            options: Some(first.options.clone()),
+            rules: Some(keyboard.rules.clone()),
+            model: Some(keyboard.model.clone()),
+            layout: Some(keyboard.layout.clone()),
+            variant: Some(keyboard.variant.clone()),
+            options: Some(keyboard.options.clone()),
         }),
         0,
     )
     .map_err(|error| anyhow::anyhow!("cannot compile compositor XKB keymap: {error:?}"))?;
     let groups = (0..keymap.num_layouts())
-        .filter(|group| keymap.layout_get_name(*group) == Some(first.active_keymap.as_str()))
+        .filter(|group| keymap.layout_get_name(*group) == Some(keyboard.active_keymap.as_str()))
         .collect::<Vec<_>>();
     let [group] = groups.as_slice() else {
         anyhow::bail!(
@@ -566,21 +642,28 @@ fn snapshot_for_hyprland_devices(devices: HyprDevices) -> anyhow::Result<Keyboar
         );
     };
     let mut hasher = DefaultHasher::new();
-    first.rules.hash(&mut hasher);
-    first.model.hash(&mut hasher);
-    first.layout.hash(&mut hasher);
-    first.variant.hash(&mut hasher);
-    first.options.hash(&mut hasher);
-    first.active_keymap.hash(&mut hasher);
+    keyboard.rules.hash(&mut hasher);
+    keyboard.model.hash(&mut hasher);
+    keyboard.layout.hash(&mut hasher);
+    keyboard.variant.hash(&mut hasher);
+    keyboard.options.hash(&mut hasher);
+    keyboard.active_keymap.hash(&mut hasher);
     Ok(KeyboardLayoutSnapshot {
         generation: hasher.finish(),
         group: *group as u32,
-        rules: Some(first.rules.clone()),
-        model: Some(first.model.clone()),
-        layout: Some(first.layout.clone()),
-        variant: Some(first.variant.clone()),
-        options: Some(first.options.clone()),
+        rules: Some(keyboard.rules.clone()),
+        model: Some(keyboard.model.clone()),
+        layout: Some(keyboard.layout.clone()),
+        variant: Some(keyboard.variant.clone()),
+        options: Some(keyboard.options.clone()),
     })
+}
+
+fn normalize_keyboard_name(name: &str) -> String {
+    name.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -593,6 +676,7 @@ struct KwinLayoutConfig {
 
 struct SharedSnapshot {
     value: Mutex<Option<KeyboardLayoutSnapshot>>,
+    device_values: Mutex<HyprlandDeviceLayouts>,
     first_attempt: Mutex<bool>,
     ready: Condvar,
 }
@@ -608,6 +692,7 @@ impl KwinKeyboardLayoutProvider {
     pub(crate) fn new() -> Self {
         let shared = Arc::new(SharedSnapshot {
             value: Mutex::new(None),
+            device_values: Mutex::new(HyprlandDeviceLayouts::default()),
             first_attempt: Mutex::new(false),
             ready: Condvar::new(),
         });
@@ -857,6 +942,23 @@ fn publish_snapshot(shared: &SharedSnapshot, value: Option<KeyboardLayoutSnapsho
             *current = value;
         }
     }
+    if let Ok(mut device_values) = shared.device_values.lock() {
+        *device_values = HyprlandDeviceLayouts::default();
+    }
+    mark_snapshot_attempted(shared);
+}
+
+fn publish_hyprland_snapshots(shared: &SharedSnapshot, snapshots: HyprlandSnapshots) {
+    if let Ok(mut current) = shared.value.lock() {
+        *current = Some(snapshots.main);
+    }
+    if let Ok(mut device_values) = shared.device_values.lock() {
+        *device_values = snapshots.devices;
+    }
+    mark_snapshot_attempted(shared);
+}
+
+fn mark_snapshot_attempted(shared: &SharedSnapshot) {
     if let Ok(mut attempted) = shared.first_attempt.lock() {
         *attempted = true;
         shared.ready.notify_all();
@@ -1212,6 +1314,8 @@ mod tests {
 
     fn hypr_keyboard(layout: &str, active_keymap: &str) -> HyprKeyboard {
         HyprKeyboard {
+            name: "kbd".into(),
+            main: true,
             rules: "evdev".into(),
             model: "pc105".into(),
             layout: layout.into(),
@@ -1273,14 +1377,41 @@ mod tests {
     }
 
     #[test]
-    fn hyprland_snapshot_rejects_different_keyboard_layouts() {
-        assert!(snapshot_for_hyprland_devices(HyprDevices {
-            keyboards: vec![
-                hypr_keyboard("us", "English (US)"),
-                hypr_keyboard("de", "German")
-            ],
+    fn hyprland_uses_the_main_keyboard_and_keeps_distinct_device_layouts() {
+        let mut secondary = hypr_keyboard("us", "English (US)");
+        secondary.name = "AT Translated Set 2 keyboard".into();
+        secondary.main = false;
+        let mut active = hypr_keyboard("de", "German");
+        active.name = "usb-keyboard".into();
+        let snapshots = snapshots_for_hyprland_devices(HyprDevices {
+            keyboards: vec![secondary, active],
         })
-        .is_err());
+        .unwrap();
+
+        assert_eq!(snapshots.main.layout.as_deref(), Some("de"));
+        assert_eq!(snapshots.main.group, 0);
+        let physical_us = snapshots
+            .devices
+            .by_name
+            .get(&normalize_keyboard_name("AT Translated Set 2 keyboard"))
+            .unwrap();
+        let physical_de = snapshots.devices.by_name.get("usbkeyboard").unwrap();
+        assert_eq!(physical_us.layout.as_deref(), Some("us"));
+        assert_eq!(physical_de.layout.as_deref(), Some("de"));
+        assert_ne!(physical_us.generation, physical_de.generation);
+    }
+
+    #[test]
+    fn identical_names_with_different_maps_are_refused_per_device() {
+        let mut first = hypr_keyboard("us", "English (US)");
+        first.main = false;
+        let second = hypr_keyboard("de", "German");
+        let snapshots = snapshots_for_hyprland_devices(HyprDevices {
+            keyboards: vec![first, second],
+        })
+        .unwrap();
+        assert!(snapshots.devices.ambiguous.contains("kbd"));
+        assert!(!snapshots.devices.by_name.contains_key("kbd"));
     }
 
     #[test]
