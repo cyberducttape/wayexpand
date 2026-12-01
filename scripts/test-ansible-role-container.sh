@@ -40,6 +40,7 @@ EOF
 docker run --rm \
     --volume "$project:/project" \
     --volume "$script_directory/use-https-ubuntu-mirrors.sh:/tmp/use-https-ubuntu-mirrors.sh:ro" \
+    --volume "$script_directory/retry-apt-command.sh:/tmp/retry-apt-command.sh:ro" \
     --volume /etc/ssl/certs/ca-certificates.crt:/tmp/wayexpand-runner-ca.pem:ro \
     --env WAYEXPAND_APT_CA_FILE=/tmp/wayexpand-runner-ca.pem \
     --workdir /project \
@@ -47,41 +48,17 @@ docker run --rm \
     bash -euc '
         export DEBIAN_FRONTEND=noninteractive
         sh /tmp/use-https-ubuntu-mirrors.sh
-        apt-get update
-        install_ansible_core() {
-            attempt=1
-            while :; do
-                if apt-get install -y --no-install-recommends ansible-core \
-                    >/tmp/wayexpand-ansible-install.log 2>&1; then
-                    cat /tmp/wayexpand-ansible-install.log
-                    return 0
-                else
-                    status=$?
-                fi
-                cat /tmp/wayexpand-ansible-install.log >&2
-                if [ "$attempt" -ge 2 ] || ! grep -Eq \
-                    "Connection failed|Connection timed out|Temporary failure resolving|Could not connect|Failed to fetch" \
-                    /tmp/wayexpand-ansible-install.log; then
-                    return "$status"
-                fi
-                printf "%s\n" \
-                    "Ubuntu package download failed transiently; refreshing indexes and retrying Ansible install once." \
-                    >&2
-                apt-get update
-                attempt=$((attempt + 1))
-            done
-        }
-        install_ansible_core
+        sh /tmp/retry-apt-command.sh update
+        sh /tmp/retry-apt-command.sh install -y --no-install-recommends ansible-core
         ansible-playbook --syntax-check -i localhost, site.yml
         if ! first=$(ansible-playbook -i localhost, site.yml); then
-            # Ubuntu archive indexes and their mirrors can briefly disagree
-            # while a package version is being published or superseded. A
-            # stale index returns 404 for the selected package even though a
-            # fresh index is available. Refresh once only for that transient
-            # archive failure; preserve all other failures as hard errors.
-            if printf "%s\n" "$first" | grep -Eq "404[[:space:]]+Not Found"; then
-                printf "%s\n" "Ubuntu package mirror returned 404; refreshing indexes and retrying once." >&2
-                apt-get update
+            # Ubuntu archive indexes and mirrors can fail transiently while
+            # packages are being published or fetched. Refresh once only for
+            # a recognized archive error; preserve all other failures.
+            if printf "%s\n" "$first" | grep -Eq \
+                "404[[:space:]]+Not Found|Connection failed|Connection timed out|Could not connect|Temporary failure resolving|Could not wait for server fd|Failed to fetch|Some index files failed to download"; then
+                printf "%s\n" "Ubuntu package archive failed transiently; refreshing indexes and retrying once." >&2
+                sh /tmp/retry-apt-command.sh update
                 if ! first=$(ansible-playbook -i localhost, site.yml); then
                     printf "%s\n" "$first" >&2
                     exit 1
