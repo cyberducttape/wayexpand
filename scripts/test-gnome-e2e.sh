@@ -620,12 +620,19 @@ resolve_xwayland_connection() {
             [ -r "$process_cmdline" ] || continue
             process_args=$(tr '\000' '\n' <"$process_cmdline" 2>/dev/null || true)
             process_display=$(printf '%s\n' "$process_args" | awk '/^:[0-9]+$/ { print; exit }')
-            if [ "$process_display" = "$x11_display" ]; then
-                candidate_auth=$(printf '%s\n' "$process_args" | awk 'previous == "-auth" { print; exit } { previous = $0 }')
-                if [ -n "$candidate_auth" ] && [ -r "$candidate_auth" ]; then
-                    xwayland_auth=$candidate_auth
-                    return 0
-                fi
+            # Some Xwayland builds receive a display number through
+            # -displayfd, so the allocated :N never appears in argv. Keep an
+            # explicit argv display as a cheap filter when present, then
+            # verify each candidate cookie against Mutter's public display.
+            if [ -n "$process_display" ] && [ "$process_display" != "$x11_display" ]; then
+                continue
+            fi
+            candidate_auth=$(printf '%s\n' "$process_args" | awk 'previous == "-auth" { print; exit } { previous = $0 }')
+            if [ -n "$candidate_auth" ] && [ -r "$candidate_auth" ] &&
+                XAUTHORITY="$candidate_auth" timeout 2 xdpyinfo -display "$x11_display" \
+                    >/dev/null 2>&1; then
+                xwayland_auth=$candidate_auth
+                return 0
             fi
         done
         xwayland_tries=$((xwayland_tries - 1))
