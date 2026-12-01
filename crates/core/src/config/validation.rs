@@ -16,6 +16,22 @@ pub(super) fn validation_calls_for_test() -> usize {
 }
 
 impl Config {
+    /// Validate scalar settings that frontends can check without compiling or
+    /// analyzing the complete snippet library.
+    pub fn validate_setting_ranges(&self) -> Result<(), ConfigError> {
+        if !(1..=4096).contains(&self.settings.max_buffer_chars) {
+            return Err(ConfigError::InvalidBufferLimit);
+        }
+        if !(1..=crate::config::MAX_KEYSTROKE_MAX_CHARS)
+            .contains(&self.settings.keystroke_max_chars)
+        {
+            return Err(ConfigError::InvalidKeystrokeLimit {
+                maximum: crate::config::MAX_KEYSTROKE_MAX_CHARS,
+            });
+        }
+        Ok(())
+    }
+
     /// Validate a configuration assembled through the public Rust API.
     /// Parsing is not the only way callers can construct `Config`, so engine
     /// construction and other consumers can enforce the same limits here.
@@ -116,16 +132,7 @@ impl Config {
                 maximum: MAX_EXPANSIONS,
             });
         }
-        if !(1..=4096).contains(&self.settings.max_buffer_chars) {
-            return Err(ConfigError::InvalidBufferLimit);
-        }
-        if !(1..=crate::config::MAX_KEYSTROKE_MAX_CHARS)
-            .contains(&self.settings.keystroke_max_chars)
-        {
-            return Err(ConfigError::InvalidKeystrokeLimit {
-                maximum: crate::config::MAX_KEYSTROKE_MAX_CHARS,
-            });
-        }
+        self.validate_setting_ranges()?;
         // Terminal scoping must name a stable app ID or exact executable path;
         // an editable window title is too weak to decide where raw-input
         // expansion may type.
