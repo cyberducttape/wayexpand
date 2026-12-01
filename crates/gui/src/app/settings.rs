@@ -3,6 +3,25 @@
 use crate::settings::save_gui_prefs;
 use crate::*;
 
+fn setting_is_explicit(document: &toml_edit::DocumentMut, key: wayexpand_core::SettingKey) -> bool {
+    document
+        .get("settings")
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|settings| settings.get(key.as_toml_key()).is_some())
+}
+
+fn setting_preference_mutation(
+    key: wayexpand_core::SettingKey,
+    inherit: bool,
+    value: toml::Value,
+) -> wayexpand_core::ConfigMutation {
+    if inherit {
+        wayexpand_core::ConfigMutation::InheritSetting { key }
+    } else {
+        wayexpand_core::ConfigMutation::SetSetting { key, value }
+    }
+}
+
 impl GuiApp {
     pub(crate) fn persist_gui_preferences(&mut self) -> Result<(), String> {
         save_gui_prefs(
@@ -75,13 +94,18 @@ impl GuiApp {
     /// currently persisted, so a previously abandoned edit never reappears.
     pub(crate) fn open_settings(&mut self) {
         self.settings_buffer = self.config.settings.max_buffer_chars.to_string();
+        self.settings_buffer_inherit = !setting_is_explicit(
+            &self.config_document,
+            wayexpand_core::SettingKey::MaxBufferChars,
+        );
         self.settings_undo_chord = self.config.settings.undo_chord.clone().unwrap_or_default();
+        self.settings_undo_chord_inherit =
+            !setting_is_explicit(&self.config_document, wayexpand_core::SettingKey::UndoChord);
         self.settings_compatibility_mode = self.config.settings.compatibility_mode;
-        self.settings_compatibility_inherit = self
-            .config_document
-            .get("settings")
-            .and_then(|settings| settings.get("compatibility_mode"))
-            .is_none();
+        self.settings_compatibility_inherit = !setting_is_explicit(
+            &self.config_document,
+            wayexpand_core::SettingKey::CompatibilityMode,
+        );
         if self.settings_compatibility_inherit {
             self.request_inherited_compatibility_summary();
         } else {
@@ -91,8 +115,20 @@ impl GuiApp {
                 .compatibility_effective(self.settings_compatibility_mode, "primary configuration");
         }
         self.settings_keystroke_limit = self.config.settings.keystroke_max_chars.to_string();
+        self.settings_keystroke_limit_inherit = !setting_is_explicit(
+            &self.config_document,
+            wayexpand_core::SettingKey::KeystrokeMaxChars,
+        );
         self.settings_terminal_paste = self.config.settings.terminal_paste;
+        self.settings_terminal_paste_inherit = !setting_is_explicit(
+            &self.config_document,
+            wayexpand_core::SettingKey::TerminalPaste,
+        );
         self.settings_refusal_notifications = self.config.settings.refusal_notifications;
+        self.settings_refusal_notifications_inherit = !setting_is_explicit(
+            &self.config_document,
+            wayexpand_core::SettingKey::RefusalNotifications,
+        );
         self.settings_error = None;
         self.settings_open = true;
     }
@@ -207,16 +243,44 @@ impl GuiApp {
             self.settings_error = Some(detail);
             return;
         }
-        let setting_mutation = if self.settings_compatibility_inherit {
-            wayexpand_core::ConfigMutation::InheritSetting {
-                key: wayexpand_core::SettingKey::CompatibilityMode,
-            }
-        } else {
-            wayexpand_core::ConfigMutation::SetSetting {
-                key: wayexpand_core::SettingKey::CompatibilityMode,
-                value: toml::Value::String(self.settings_compatibility_mode.as_str().to_owned()),
-            }
-        };
+        let setting_mutation = wayexpand_core::ConfigMutation::Batch(vec![
+            setting_preference_mutation(
+                wayexpand_core::SettingKey::MaxBufferChars,
+                self.settings_buffer_inherit,
+                toml::Value::Integer(max_buffer_chars as i64),
+            ),
+            setting_preference_mutation(
+                wayexpand_core::SettingKey::UndoChord,
+                self.settings_undo_chord_inherit,
+                toml::Value::String(
+                    undo_chord_input
+                        .is_empty()
+                        .then_some("off")
+                        .unwrap_or(undo_chord_input)
+                        .to_owned(),
+                ),
+            ),
+            setting_preference_mutation(
+                wayexpand_core::SettingKey::KeystrokeMaxChars,
+                self.settings_keystroke_limit_inherit,
+                toml::Value::Integer(keystroke_max_chars as i64),
+            ),
+            setting_preference_mutation(
+                wayexpand_core::SettingKey::CompatibilityMode,
+                self.settings_compatibility_inherit,
+                toml::Value::String(self.settings_compatibility_mode.as_str().to_owned()),
+            ),
+            setting_preference_mutation(
+                wayexpand_core::SettingKey::TerminalPaste,
+                self.settings_terminal_paste_inherit,
+                toml::Value::String(self.settings_terminal_paste.as_str().to_owned()),
+            ),
+            setting_preference_mutation(
+                wayexpand_core::SettingKey::RefusalNotifications,
+                self.settings_refusal_notifications_inherit,
+                toml::Value::Boolean(self.settings_refusal_notifications),
+            ),
+        ]);
         if self.queue_save_config_with_setting_mutation(
             candidate,
             SaveIntent::Settings,
@@ -374,11 +438,20 @@ impl GuiApp {
         ui.add_space(10.0);
 
         ui.label(self.strings.buffer_limit());
-        ui.add(
-            TextEdit::singleline(&mut self.settings_buffer)
-                .margin(theme::FIELD_MARGIN)
-                .desired_width(120.0),
+        ui.checkbox(
+            &mut self.settings_buffer_inherit,
+            self.strings.compatibility_inherit_option(),
         );
+        if ui
+            .add(
+                TextEdit::singleline(&mut self.settings_buffer)
+                    .margin(theme::FIELD_MARGIN)
+                    .desired_width(120.0),
+            )
+            .changed()
+        {
+            self.settings_buffer_inherit = false;
+        }
         ui.label(
             RichText::new(self.strings.buffer_limit_help())
                 .small()
@@ -387,12 +460,21 @@ impl GuiApp {
 
         ui.add_space(10.0);
         ui.label(self.strings.undo_chord());
-        ui.add(
-            TextEdit::singleline(&mut self.settings_undo_chord)
-                .margin(theme::FIELD_MARGIN)
-                .hint_text("Ctrl+Z")
-                .desired_width(120.0),
+        ui.checkbox(
+            &mut self.settings_undo_chord_inherit,
+            self.strings.compatibility_inherit_option(),
         );
+        if ui
+            .add(
+                TextEdit::singleline(&mut self.settings_undo_chord)
+                    .margin(theme::FIELD_MARGIN)
+                    .hint_text("Ctrl+Z")
+                    .desired_width(120.0),
+            )
+            .changed()
+        {
+            self.settings_undo_chord_inherit = false;
+        }
         ui.label(
             RichText::new(self.strings.undo_chord_help())
                 .small()
@@ -401,11 +483,20 @@ impl GuiApp {
 
         ui.add_space(10.0);
         ui.label(self.strings.keystroke_limit());
-        ui.add(
-            TextEdit::singleline(&mut self.settings_keystroke_limit)
-                .margin(theme::FIELD_MARGIN)
-                .desired_width(120.0),
+        ui.checkbox(
+            &mut self.settings_keystroke_limit_inherit,
+            self.strings.compatibility_inherit_option(),
         );
+        if ui
+            .add(
+                TextEdit::singleline(&mut self.settings_keystroke_limit)
+                    .margin(theme::FIELD_MARGIN)
+                    .desired_width(120.0),
+            )
+            .changed()
+        {
+            self.settings_keystroke_limit_inherit = false;
+        }
         ui.add(
             egui::Label::new(
                 RichText::new(self.strings.keystroke_limit_help())
@@ -501,6 +592,10 @@ impl GuiApp {
 
         ui.add_space(10.0);
         ui.label(self.strings.terminal_paste_label());
+        ui.checkbox(
+            &mut self.settings_terminal_paste_inherit,
+            self.strings.compatibility_inherit_option(),
+        );
         ui.horizontal_wrapped(|ui| {
             for mode in [
                 wayexpand_core::TerminalPaste::Off,
@@ -511,12 +606,13 @@ impl GuiApp {
                     ui,
                     palette,
                     self.strings.terminal_paste_option(mode),
-                    self.settings_terminal_paste == mode,
+                    !self.settings_terminal_paste_inherit && self.settings_terminal_paste == mode,
                     self.settings_font_scale.multiplier(),
                 )
                 .clicked()
                 {
                     self.settings_terminal_paste = mode;
+                    self.settings_terminal_paste_inherit = false;
                 }
             }
         });
@@ -530,10 +626,19 @@ impl GuiApp {
         );
 
         ui.add_space(10.0);
-        ui.checkbox(
-            &mut self.settings_refusal_notifications,
-            self.strings.refusal_notifications_label(),
-        );
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.settings_refusal_notifications_inherit,
+                self.strings.compatibility_inherit_option(),
+            );
+            ui.add_enabled(
+                !self.settings_refusal_notifications_inherit,
+                egui::Checkbox::new(
+                    &mut self.settings_refusal_notifications,
+                    self.strings.refusal_notifications_label(),
+                ),
+            );
+        });
         ui.add(
             egui::Label::new(
                 RichText::new(self.strings.refusal_notifications_help())

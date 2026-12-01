@@ -575,7 +575,9 @@ struct GuiApp {
     settings_open: bool,
     settings_tab: SettingsTab,
     settings_buffer: String,
+    settings_buffer_inherit: bool,
     settings_undo_chord: String,
+    settings_undo_chord_inherit: bool,
     settings_compatibility_mode: wayexpand_core::CompatibilityMode,
     /// `true` means the local config removes its override and inherits the
     /// fleet value. False means the selected value is an explicit preference,
@@ -585,8 +587,11 @@ struct GuiApp {
     settings_compatibility_effective_mode: Option<wayexpand_core::CompatibilityMode>,
     settings_compatibility_generation: u64,
     settings_keystroke_limit: String,
+    settings_keystroke_limit_inherit: bool,
     settings_terminal_paste: wayexpand_core::TerminalPaste,
+    settings_terminal_paste_inherit: bool,
     settings_refusal_notifications: bool,
+    settings_refusal_notifications_inherit: bool,
     settings_font_scale: FontScale,
     /// Width the one-row toolbar needed when it was last laid out. The
     /// status chips change with the route, so a fixed breakpoint cannot
@@ -926,19 +931,33 @@ impl GuiApp {
         let preview_input = selected
             .map(|index| config.expansion[index].trigger.clone())
             .unwrap_or_default();
+        let setting_is_explicit = |key: wayexpand_core::SettingKey| {
+            config_document
+                .get("settings")
+                .and_then(toml_edit::Item::as_table_like)
+                .is_some_and(|settings| settings.get(key.as_toml_key()).is_some())
+        };
         let settings_buffer = config.settings.max_buffer_chars.to_string();
+        let settings_buffer_inherit =
+            !setting_is_explicit(wayexpand_core::SettingKey::MaxBufferChars);
         let settings_undo_chord = config.settings.undo_chord.clone().unwrap_or_default();
+        let settings_undo_chord_inherit =
+            !setting_is_explicit(wayexpand_core::SettingKey::UndoChord);
         let settings_compatibility_mode = config.settings.compatibility_mode;
-        let settings_compatibility_inherit = config_document
-            .get("settings")
-            .and_then(|settings| settings.get("compatibility_mode"))
-            .is_none();
+        let settings_compatibility_inherit =
+            !setting_is_explicit(wayexpand_core::SettingKey::CompatibilityMode);
         let settings_compatibility_effective = String::new();
         let settings_compatibility_effective_mode = None;
         let settings_compatibility_generation = 0;
         let settings_keystroke_limit = config.settings.keystroke_max_chars.to_string();
+        let settings_keystroke_limit_inherit =
+            !setting_is_explicit(wayexpand_core::SettingKey::KeystrokeMaxChars);
         let settings_terminal_paste = config.settings.terminal_paste;
+        let settings_terminal_paste_inherit =
+            !setting_is_explicit(wayexpand_core::SettingKey::TerminalPaste);
         let settings_refusal_notifications = config.settings.refusal_notifications;
+        let settings_refusal_notifications_inherit =
+            !setting_is_explicit(wayexpand_core::SettingKey::RefusalNotifications);
         let prefs = load_gui_prefs();
         let mut onboarding_state = load_onboarding_state();
         let onboarding_completed =
@@ -1090,15 +1109,20 @@ impl GuiApp {
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
             settings_buffer,
+            settings_buffer_inherit,
             settings_undo_chord,
+            settings_undo_chord_inherit,
             settings_compatibility_mode,
             settings_compatibility_inherit,
             settings_compatibility_effective,
             settings_compatibility_effective_mode,
             settings_compatibility_generation,
             settings_keystroke_limit,
+            settings_keystroke_limit_inherit,
             settings_terminal_paste,
+            settings_terminal_paste_inherit,
             settings_refusal_notifications,
+            settings_refusal_notifications_inherit,
             settings_font_scale,
             toolbar_row_width: 0.0,
             settings_error: None,

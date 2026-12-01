@@ -341,7 +341,9 @@ pub struct Settings {
     /// successful expansion with no other keystroke in between, reverts it
     /// -- erasing the inserted replacement and typing the original trigger
     /// back. `None` (the default) disables this entirely, matching every
-    /// config written before it existed.
+    /// config written before it existed. The explicit string `"off"` also
+    /// represents `None` while preserving a local override over fleet layers.
+    #[serde(default, deserialize_with = "deserialize_undo_chord")]
     pub undo_chord: Option<String>,
     /// Font size scaling for the GUI (Small, Normal, Large, ExtraLarge, Huge).
     /// Defaults to Normal (1.0x). Enables accessibility for vision-impaired users
@@ -543,6 +545,14 @@ impl ClipboardMode {
 
 fn default_usage_stats() -> bool {
     true
+}
+
+fn deserialize_undo_chord<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    Ok((value != "off").then_some(value))
 }
 
 fn default_true() -> bool {

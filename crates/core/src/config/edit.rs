@@ -9,101 +9,70 @@ pub(super) fn render_mutation(
     source: &str,
     mutation: ConfigMutation,
 ) -> Result<String, ConfigError> {
+    let mut document = parse_document(source)?;
+    apply_mutation(&mut document, mutation)?;
+    validate_mutated_document(document)
+}
+
+/// Apply mutations to one in-memory document. Batches deliberately do not
+/// validate intermediate states; only `render_mutation` validates the final
+/// document after every operation has been applied.
+fn apply_mutation(document: &mut DocumentMut, mutation: ConfigMutation) -> Result<(), ConfigError> {
     match mutation {
         ConfigMutation::Batch(mutations) => {
-            if mutations.iter().all(|mutation| {
-                matches!(
-                    mutation,
-                    ConfigMutation::ReplaceConfig(_)
-                        | ConfigMutation::SetSetting { .. }
-                        | ConfigMutation::InheritSetting { .. }
-                )
-            }) {
-                let mut document = parse_document(source)?;
-                for mutation in mutations {
-                    match mutation {
-                        ConfigMutation::ReplaceConfig(updated) => {
-                            let rendered = render_preserving_source_unvalidated(
-                                &updated,
-                                &document.to_string(),
-                            )?;
-                            document = parse_document(&rendered)?;
-                        }
-                        setting @ (ConfigMutation::SetSetting { .. }
-                        | ConfigMutation::InheritSetting { .. }) => {
-                            apply_setting_mutation(&mut document, setting)?;
-                        }
-                        _ => unreachable!("batch mutation kinds were checked above"),
-                    }
-                }
-                return validate_mutated_document(document);
-            }
-            if mutations.iter().all(|mutation| {
-                matches!(
-                    mutation,
-                    ConfigMutation::SetSetting { .. } | ConfigMutation::InheritSetting { .. }
-                )
-            }) {
-                let mut document = parse_document(source)?;
-                for mutation in mutations {
-                    apply_setting_mutation(&mut document, mutation)?;
-                }
-                return validate_mutated_document(document);
-            }
-            let mut rendered = source.to_owned();
             for mutation in mutations {
-                rendered = render_mutation(&rendered, mutation)?;
+                apply_mutation(document, mutation)?;
             }
-            Ok(rendered)
         }
-        ConfigMutation::ReplaceConfig(updated) => {
-            render_preserving_source(&updated, &ConfigRevision(Arc::from(source)))
-        }
-        ConfigMutation::SetSetting { key, value } => {
-            let mut document = parse_document(source)?;
-            apply_setting_mutation(&mut document, ConfigMutation::SetSetting { key, value })?;
-            validate_mutated_document(document)
-        }
-        ConfigMutation::InheritSetting { key } => {
-            let mut document = parse_document(source)?;
-            apply_setting_mutation(&mut document, ConfigMutation::InheritSetting { key })?;
-            validate_mutated_document(document)
+        ConfigMutation::ReplaceConfig(updated) => replace_config(document, &updated)?,
+        setting @ (ConfigMutation::SetSetting { .. } | ConfigMutation::InheritSetting { .. }) => {
+            apply_setting_mutation(document, setting)?;
         }
         ConfigMutation::UpdateSnippet(updated) => {
-            let mut config = parse_config_unvalidated(source)?;
+            let mut config = parse_config_unvalidated(&document.to_string())?;
             let snippet = config
                 .expansion
                 .iter_mut()
                 .find(|snippet| snippet.id == updated.id)
                 .ok_or(ConfigError::FormatPreservingEdit)?;
             *snippet = updated;
-            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
+            replace_config(document, &config)?;
         }
         ConfigMutation::AddSnippet(snippet) => {
-            let mut config = parse_config_unvalidated(source)?;
+            let mut config = parse_config_unvalidated(&document.to_string())?;
             config.expansion.push(snippet);
-            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
+            replace_config(document, &config)?;
         }
         ConfigMutation::RemoveSnippet { id } => {
-            let mut config = parse_config_unvalidated(source)?;
+            let mut config = parse_config_unvalidated(&document.to_string())?;
             let previous_len = config.expansion.len();
             config.expansion.retain(|snippet| snippet.id != id);
             if config.expansion.len() == previous_len {
                 return Err(ConfigError::FormatPreservingEdit);
             }
-            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
+            replace_config(document, &config)?;
         }
         ConfigMutation::AssignMissingIds => {
-            let config = parse_config_unvalidated(source)?;
-            let rendered = super::add_missing_expansion_ids(source, &config)?;
-            Config::parse(&rendered)?;
-            Ok(rendered)
+            let source = document.to_string();
+            let config = parse_config_unvalidated(&source)?;
+            let rendered = super::add_missing_expansion_ids(&source, &config)?;
+            *document = parse_document(&rendered)?;
         }
         ConfigMutation::RestoreSource { source } => {
-            Config::parse(&source.0)?.validate()?;
-            Ok(source.0.to_string())
+            *document = parse_document(&source.0)?;
         }
     }
+    Ok(())
+}
+
+fn replace_config(document: &mut DocumentMut, updated: &Config) -> Result<(), ConfigError> {
+    let replacement = render_preserving_source_unvalidated(updated, &document.to_string())?;
+    let reparsed = parse_config_unvalidated(&replacement.to_string())?;
+    if reparsed != *updated {
+        return Err(ConfigError::FormatPreservingEdit);
+    }
+    *document = replacement;
+    Ok(())
 }
 
 fn apply_setting_mutation(
@@ -149,19 +118,10 @@ fn validate_mutated_document(document: DocumentMut) -> Result<String, ConfigErro
     Ok(rendered)
 }
 
-fn render_preserving_source(
-    updated: &Config,
-    expected: &ConfigRevision,
-) -> Result<String, ConfigError> {
-    let rendered = render_preserving_source_unvalidated(updated, &expected.0)?;
-    ensure_semantic_round_trip(&rendered, updated)?;
-    Ok(rendered)
-}
-
 fn render_preserving_source_unvalidated(
     updated: &Config,
     expected_source: &str,
-) -> Result<String, ConfigError> {
+) -> Result<DocumentMut, ConfigError> {
     let original = parse_config_unvalidated(expected_source)?;
     let mut document = expected_source
         .parse::<DocumentMut>()
@@ -218,15 +178,7 @@ fn render_preserving_source_unvalidated(
         refusal_notifications,
     );
 
-    Ok(document.to_string())
-}
-
-fn ensure_semantic_round_trip(rendered: &str, updated: &Config) -> Result<(), ConfigError> {
-    let reparsed = Config::parse(rendered)?;
-    if reparsed != *updated {
-        return Err(ConfigError::FormatPreservingEdit);
-    }
-    Ok(())
+    Ok(document)
 }
 
 fn patch_expansions(
@@ -394,7 +346,9 @@ mod tests {
             generated.get("expansion"),
         )?;
         let rendered = document.to_string();
-        ensure_semantic_round_trip(&rendered, updated)?;
+        if Config::parse(&rendered)? != *updated {
+            return Err(ConfigError::FormatPreservingEdit);
+        }
         Ok(rendered)
     }
 
@@ -404,10 +358,8 @@ mod tests {
         let mut updated = rendered.clone();
         updated.settings.allow_clipboard = true;
 
-        assert!(matches!(
-            ensure_semantic_round_trip(&toml::to_string(&rendered).unwrap(), &updated),
-            Err(ConfigError::FormatPreservingEdit)
-        ));
+        let reparsed = Config::parse(&toml::to_string(&rendered).unwrap()).unwrap();
+        assert_ne!(reparsed, updated);
     }
 
     #[test]
@@ -487,6 +439,42 @@ mod tests {
                 .compatibility_mode,
             CompatibilityMode::Off
         );
+    }
+
+    #[test]
+    fn mixed_batch_validates_only_the_final_state_in_either_order() {
+        let source = "[settings]\nallow_clipboard = false\n";
+        let snippet = Config::parse(
+            "[settings]\nallow_clipboard = true\n[[expansion]]\nid = \"00000000-0000-4000-8000-000000000001\"\ntrigger = \";clip\"\nreplacement = \"{{clipboard}}\"\n",
+        )
+        .unwrap()
+        .expansion
+        .into_iter()
+        .next()
+        .unwrap();
+        let enable_clipboard = ConfigMutation::SetSetting {
+            key: SettingKey::AllowClipboard,
+            value: toml::Value::Boolean(true),
+        };
+
+        let snippet_first = render_mutation(
+            source,
+            ConfigMutation::Batch(vec![
+                ConfigMutation::AddSnippet(snippet.clone()),
+                enable_clipboard.clone(),
+            ]),
+        )
+        .unwrap();
+        let setting_first = render_mutation(
+            source,
+            ConfigMutation::Batch(vec![enable_clipboard, ConfigMutation::AddSnippet(snippet)]),
+        )
+        .unwrap();
+
+        let first = Config::parse(&snippet_first).unwrap();
+        let second = Config::parse(&setting_first).unwrap();
+        assert!(first.settings.allow_clipboard);
+        assert_eq!(first, second);
     }
 
     #[test]
