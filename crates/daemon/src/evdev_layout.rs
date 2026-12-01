@@ -35,7 +35,10 @@ const UNAVAILABLE_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const INITIAL_SNAPSHOT_WAIT: Duration = Duration::from_millis(300);
 const HYPRLAND_SOCKET_TIMEOUT: Duration = Duration::from_millis(100);
 const HYPRLAND_RESPONSE_LIMIT: usize = 256 * 1024;
-const HYPRLAND_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const HYPRLAND_EVENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const HYPRLAND_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
+const HYPRLAND_EVENT_BUFFER_LIMIT: usize = 64 * 1024;
+const HYPRLAND_RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 const GNOME_LAYOUT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 static SHARED_PROVIDER: std::sync::OnceLock<Arc<Mutex<Box<dyn KeyboardLayoutProvider>>>> =
@@ -351,15 +354,116 @@ struct HyprKeyboard {
 
 fn hyprland_layout_worker(shared: Arc<SharedSnapshot>, stopping: Arc<AtomicBool>) {
     while !stopping.load(Ordering::Acquire) {
-        match hyprland_snapshot() {
-            Ok(snapshot) => publish_snapshot(&shared, Some(snapshot)),
+        match hyprland_socket_dir() {
+            Ok(dir) => match UnixStream::connect(dir.join(".socket2.sock")) {
+                Ok(mut events) => {
+                    if let Err(error) = events.set_read_timeout(Some(HYPRLAND_EVENT_READ_TIMEOUT)) {
+                        tracing::debug!(%error, "cannot configure Hyprland event socket");
+                        publish_snapshot(&shared, None);
+                        sleep_or_stop(&stopping, HYPRLAND_RECONNECT_INTERVAL);
+                        continue;
+                    }
+                    // Subscribe before the initial query so a layout switch
+                    // racing startup is either reflected by this query or by
+                    // the queued activelayout event.
+                    refresh_hyprland_layout(&shared);
+                    hyprland_event_loop(&mut events, &shared, &stopping);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "Hyprland event socket is unavailable");
+                    publish_snapshot(&shared, None);
+                }
+            },
             Err(error) => {
-                tracing::debug!(%error, "Hyprland keyboard layout is unavailable or inconsistent");
+                tracing::debug!(%error, "Hyprland runtime directory is unavailable");
                 publish_snapshot(&shared, None);
             }
         }
-        sleep_or_stop(&stopping, HYPRLAND_POLL_INTERVAL);
+        sleep_or_stop(&stopping, HYPRLAND_RECONNECT_INTERVAL);
     }
+}
+
+fn refresh_hyprland_layout(shared: &SharedSnapshot) {
+    match hyprland_snapshot() {
+        Ok(snapshot) => publish_snapshot(shared, Some(snapshot)),
+        Err(error) => {
+            tracing::debug!(%error, "Hyprland keyboard layout is unavailable or inconsistent");
+            publish_snapshot(shared, None);
+        }
+    }
+}
+
+fn hyprland_event_loop(events: &mut UnixStream, shared: &SharedSnapshot, stopping: &AtomicBool) {
+    let mut next_reconcile = Instant::now() + HYPRLAND_RECONCILE_INTERVAL;
+    let mut buffer = Vec::with_capacity(4096);
+    let mut chunk = [0_u8; 4096];
+    while !stopping.load(Ordering::Acquire) {
+        if Instant::now() >= next_reconcile {
+            refresh_hyprland_layout(shared);
+            next_reconcile = Instant::now() + HYPRLAND_RECONCILE_INTERVAL;
+            continue;
+        }
+        let read_timeout = next_reconcile
+            .saturating_duration_since(Instant::now())
+            .min(HYPRLAND_EVENT_READ_TIMEOUT);
+        if let Err(error) = events.set_read_timeout(Some(read_timeout)) {
+            tracing::debug!(%error, "cannot update Hyprland event read deadline");
+            return;
+        }
+
+        match events.read(&mut chunk) {
+            Ok(0) => {
+                tracing::debug!("Hyprland event socket closed");
+                return;
+            }
+            Ok(count) => {
+                if buffer.len().saturating_add(count) > HYPRLAND_EVENT_BUFFER_LIMIT {
+                    tracing::debug!("Hyprland event line exceeded its size limit");
+                    return;
+                }
+                buffer.extend_from_slice(&chunk[..count]);
+                let mut layout_changed = false;
+                while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+                    let line: Vec<_> = buffer.drain(..=newline).collect();
+                    if is_hyprland_active_layout_event(&line) {
+                        layout_changed = true;
+                    }
+                }
+                if layout_changed {
+                    refresh_hyprland_layout(shared);
+                    next_reconcile = Instant::now() + HYPRLAND_RECONCILE_INTERVAL;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                // A socket timeout is the normal reconciliation wakeup. The
+                // bounded timer also recovers from lost compositor events.
+                if Instant::now() >= next_reconcile {
+                    refresh_hyprland_layout(shared);
+                    next_reconcile = Instant::now() + HYPRLAND_RECONCILE_INTERVAL;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                tracing::debug!(%error, "Hyprland event socket read failed");
+                return;
+            }
+        }
+        if buffer.len() > HYPRLAND_EVENT_BUFFER_LIMIT {
+            tracing::debug!("Hyprland event line exceeded its size limit");
+            return;
+        }
+    }
+}
+
+fn is_hyprland_active_layout_event(line: &[u8]) -> bool {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    line.starts_with(b"activelayout>>")
 }
 
 fn sleep_or_stop(stopping: &AtomicBool, duration: Duration) {
@@ -373,17 +477,18 @@ fn sleep_or_stop(stopping: &AtomicBool, duration: Duration) {
     }
 }
 
-fn hyprland_snapshot() -> anyhow::Result<KeyboardLayoutSnapshot> {
+fn hyprland_socket_dir() -> anyhow::Result<PathBuf> {
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .ok_or_else(|| anyhow::anyhow!("XDG_RUNTIME_DIR is unavailable"))?;
     let signature = env::var("HYPRLAND_INSTANCE_SIGNATURE")?;
     if signature.is_empty() || signature.contains('/') || signature.contains("..") {
         anyhow::bail!("invalid Hyprland instance signature");
     }
-    let socket_path = PathBuf::from(runtime)
-        .join("hypr")
-        .join(signature)
-        .join(".socket.sock");
+    Ok(PathBuf::from(runtime).join("hypr").join(signature))
+}
+
+fn hyprland_snapshot() -> anyhow::Result<KeyboardLayoutSnapshot> {
+    let socket_path = hyprland_socket_dir()?.join(".socket.sock");
     let mut socket = UnixStream::connect(socket_path)?;
     socket.set_read_timeout(Some(HYPRLAND_SOCKET_TIMEOUT))?;
     socket.set_write_timeout(Some(HYPRLAND_SOCKET_TIMEOUT))?;
@@ -1140,6 +1245,22 @@ mod tests {
         .unwrap();
         let snapshot = snapshot_for_hyprland_devices(devices).unwrap();
         assert_eq!(snapshot.group, 0);
+    }
+
+    #[test]
+    fn hyprland_layout_event_is_recognized_without_matching_other_events() {
+        assert!(is_hyprland_active_layout_event(
+            b"activelayout>>AT Translated Set 2 keyboard,English (US)\n"
+        ));
+        assert!(is_hyprland_active_layout_event(
+            b"activelayout>>kbd,German\r\n"
+        ));
+        assert!(!is_hyprland_active_layout_event(
+            b"activewindow>>0x1234,title\n"
+        ));
+        assert!(!is_hyprland_active_layout_event(
+            b"windowtitle>>0x1234,title\n"
+        ));
     }
 
     #[test]
