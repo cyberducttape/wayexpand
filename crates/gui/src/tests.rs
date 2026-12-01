@@ -1885,6 +1885,35 @@ fn compatibility_consent_is_saved_and_withdrawn_from_the_settings_editor() {
 }
 
 #[test]
+fn inherited_compatibility_summary_retries_when_diagnostics_queue_is_full() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-compat-retry-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    sender.try_send(runtime::Request::SupportPreview).unwrap();
+    app.diagnostics_sender = Some(sender);
+
+    app.open_settings();
+    assert!(app.settings_compatibility_request_pending);
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(runtime::Request::SupportPreview)
+    ));
+
+    app.retry_pending_compatibility_summary(&egui::Context::default());
+    assert!(!app.settings_compatibility_request_pending);
+    assert!(matches!(
+        receiver.try_recv(),
+        Ok(runtime::Request::CompatibilitySummary { generation, .. })
+            if generation == app.settings_compatibility_generation
+    ));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn gui_settings_can_explicitly_save_default_values_or_return_them_to_inheritance() {
     let directory = std::env::temp_dir().join(format!(
         "wayexpand-gui-explicit-defaults-{}",

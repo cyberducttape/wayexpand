@@ -140,6 +140,26 @@ impl GuiApp {
             .max(1);
         self.settings_compatibility_effective_mode = None;
         self.settings_compatibility_effective = self.strings.compatibility_effective_unavailable();
+        self.settings_compatibility_request_pending = true;
+        self.try_send_pending_compatibility_summary();
+    }
+
+    pub(crate) fn retry_pending_compatibility_summary(&mut self, ctx: &egui::Context) {
+        if !self.settings_compatibility_request_pending {
+            return;
+        }
+        self.try_send_pending_compatibility_summary();
+        if self.settings_compatibility_request_pending {
+            // Keep the newest request alive until the bounded diagnostics
+            // queue has room; the unavailable state remains conservative.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn try_send_pending_compatibility_summary(&mut self) {
+        if !self.settings_compatibility_request_pending {
+            return;
+        }
         let Some(sender) = self.diagnostics_sender.as_ref() else {
             return;
         };
@@ -148,7 +168,13 @@ impl GuiApp {
             config: Box::new(self.config.clone()),
             source: self.config_document.to_string(),
         };
-        let _ = sender.try_send(request);
+        match sender.try_send(request) {
+            Ok(()) => self.settings_compatibility_request_pending = false,
+            Err(mpsc::TrySendError::Full(_)) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.settings_compatibility_request_pending = false;
+            }
+        }
     }
 
     pub(crate) fn open_compatibility_settings(&mut self) {
