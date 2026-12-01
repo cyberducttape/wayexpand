@@ -1,8 +1,9 @@
 #!/bin/sh
-# Certification driver for a live, physical desktop session: KDE Plasma on
-# the IBus route, or Sway or Hyprland on the input-method-v2 route. Started
+# Certification driver for a live, physical desktop session: KDE Plasma or
+# GNOME on the IBus route, or Sway or Hyprland on the input-method-v2 route. Started
 # once per matrix cell by scripts/run-certification-driver.sh, which
-# scripts/kde-live-certification.sh or scripts/wlroots-live-certification.sh
+# scripts/kde-live-certification.sh, scripts/gnome-live-certification.sh, or
+# scripts/wlroots-live-certification.sh
 # runs after its preflight; do not run it directly.
 #
 # For the cells a person can perform, it opens a real GTK 3 or Qt 6 readback
@@ -46,7 +47,7 @@ case "$backend" in
     *) unverified "the live driver exercises only the IBus and input-method-v2 routes, not $backend" ;;
 esac
 [ -n "$live_layout" ] && [ -n "$state_dir" ] ||
-    unverified 'run through scripts/kde-live-certification.sh or scripts/wlroots-live-certification.sh, which set up the live session'
+    unverified 'run through a compositor live-certification wrapper, which sets up the live session'
 [ "$layout" = "$live_layout" ] ||
     unverified "the session typed on layout $live_layout; switch the desktop to $layout and rerun to cover it"
 
