@@ -297,6 +297,13 @@ pub fn spawn_window_tracker(
     };
 
     let (sender, receiver) = window_update_channel();
+    if kind == WindowTrackerKind::Sway {
+        receiver.set_focus_verifier(move || {
+            SwayWindowTracker::query_focused_window(requires_titles)
+                .ok()
+                .flatten()
+        });
+    }
     let connected = Arc::new(AtomicBool::new(false));
     let supervisor_connected = Arc::clone(&connected);
     let stop = Arc::new(AtomicBool::new(false));

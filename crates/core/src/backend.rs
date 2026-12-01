@@ -146,6 +146,7 @@ pub fn window_update_channel() -> (WindowUpdateSender, WindowUpdateReceiver) {
         WindowUpdateReceiver {
             state,
             wake: wake_receiver,
+            focus_verifier: Arc::new(Mutex::new(None)),
         },
     )
 }
@@ -212,7 +213,11 @@ impl Drop for WindowUpdateSender {
 pub struct WindowUpdateReceiver {
     state: Arc<Mutex<WindowChannelState>>,
     wake: Receiver<()>,
+    focus_verifier: SharedFocusVerifier,
 }
+
+type FocusVerifier = dyn Fn() -> Option<WindowContext> + Send + Sync;
+type SharedFocusVerifier = Arc<Mutex<Option<Arc<FocusVerifier>>>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WindowUpdateSendError;
@@ -265,6 +270,7 @@ pub enum FocusCheck {
 #[derive(Clone)]
 pub struct FocusWitness {
     state: Arc<Mutex<WindowChannelState>>,
+    focus_verifier: SharedFocusVerifier,
 }
 
 impl FocusWitness {
@@ -277,6 +283,28 @@ impl FocusWitness {
         } else {
             FocusCheck::Unconfirmed
         }
+    }
+
+    /// Re-query a backend that supports a synchronous freshness check before
+    /// admitting a destructive operation. A missing or changed target fails
+    /// closed. Backends without such a query retain event-driven checking.
+    pub fn verify(&self, stamp: FocusStamp) -> FocusCheck {
+        let verifier = self
+            .focus_verifier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(verifier) = verifier {
+            let Some(window) = verifier() else {
+                return FocusCheck::Changed;
+            };
+            let queried_identity = Some((window.app_id, window.instance_id));
+            let current = lock_state(&self.state);
+            if current.identity != queried_identity {
+                return FocusCheck::Changed;
+            }
+        }
+        self.check(stamp)
     }
 }
 
@@ -322,7 +350,20 @@ impl WindowUpdateReceiver {
     pub fn focus_witness(&self) -> FocusWitness {
         FocusWitness {
             state: Arc::clone(&self.state),
+            focus_verifier: Arc::clone(&self.focus_verifier),
         }
+    }
+
+    /// Install an optional bounded backend query used immediately before
+    /// destructive output. `None` means focus could not be verified.
+    pub fn set_focus_verifier(
+        &self,
+        verifier: impl Fn() -> Option<WindowContext> + Send + Sync + 'static,
+    ) {
+        *self
+            .focus_verifier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(verifier));
     }
 }
 
@@ -1543,6 +1584,18 @@ mod tests {
 
         sender.send(None).unwrap();
         assert_eq!(witness.check(stamp), FocusCheck::Changed);
+    }
+
+    #[test]
+    fn fresh_focus_verifier_fails_closed_when_target_disagrees() {
+        let (sender, receiver) = window_update_channel();
+        sender.send(focused("editor", Some("w1"), "draft")).unwrap();
+        let (_, stamp) = receiver.try_recv_stamped().unwrap();
+        receiver.set_focus_verifier(|| focused("browser", Some("w2"), ""));
+        assert_eq!(receiver.focus_witness().verify(stamp), FocusCheck::Changed);
+
+        receiver.set_focus_verifier(|| None);
+        assert_eq!(receiver.focus_witness().verify(stamp), FocusCheck::Changed);
     }
 
     #[test]

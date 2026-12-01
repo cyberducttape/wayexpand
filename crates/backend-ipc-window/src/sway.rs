@@ -29,6 +29,7 @@ const EVENT_BIT: u32 = 0x8000_0000;
 const EVENT_WORKSPACE: u32 = EVENT_BIT;
 const EVENT_WINDOW: u32 = EVENT_BIT | 3;
 const EVENT_SHUTDOWN: u32 = EVENT_BIT | 0x10;
+const TREE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The socket path Sway advertises to its clients.
 fn socket_path() -> Result<PathBuf, IpcWindowError> {
@@ -75,9 +76,18 @@ fn take_message(buffer: &mut Vec<u8>) -> Result<Option<(u32, Vec<u8>)>, IpcWindo
 
 /// Send one request on `stream` and wait for its reply.
 fn exchange(stream: &mut UnixStream, kind: u32, payload: &[u8]) -> Result<Value, IpcWindowError> {
-    stream.set_write_timeout(Some(crate::REQUEST_TIMEOUT))?;
+    exchange_with_timeout(stream, kind, payload, crate::REQUEST_TIMEOUT)
+}
+
+fn exchange_with_timeout(
+    stream: &mut UnixStream,
+    kind: u32,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<Value, IpcWindowError> {
+    stream.set_write_timeout(Some(timeout))?;
     stream.write_all(&encode(kind, payload))?;
-    let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut buffer = Vec::new();
     loop {
         if let Some((reply_kind, body)) = take_message(&mut buffer)? {
@@ -96,6 +106,15 @@ fn exchange(stream: &mut UnixStream, kind: u32, payload: &[u8]) -> Result<Value,
             )));
         }
     }
+}
+
+fn request_with_timeout(
+    socket: &Path,
+    kind: u32,
+    timeout: Duration,
+) -> Result<Value, IpcWindowError> {
+    let mut stream = UnixStream::connect(socket)?;
+    exchange_with_timeout(&mut stream, kind, b"", timeout)
 }
 
 fn request(socket: &Path, kind: u32) -> Result<Value, IpcWindowError> {
@@ -183,6 +202,7 @@ pub struct SwayWindowTracker {
     include_titles: bool,
     current: Focused,
     pending: Option<Option<WindowContext>>,
+    reconcile_at: Instant,
 }
 
 impl SwayWindowTracker {
@@ -193,6 +213,16 @@ impl SwayWindowTracker {
             return Err(IpcWindowError::Protocol("GET_VERSION has no major".into()));
         }
         Ok(())
+    }
+
+    /// Fresh focused-window snapshot for the final safety check immediately
+    /// before non-atomic output. The short deadline keeps compositor trouble
+    /// from holding the output path indefinitely.
+    pub fn query_focused_window(
+        include_titles: bool,
+    ) -> Result<Option<WindowContext>, IpcWindowError> {
+        let tree = request_with_timeout(&socket_path()?, GET_TREE, Duration::from_millis(200))?;
+        Ok(focused_from_tree(&tree, include_titles).context)
     }
 
     pub fn new() -> Result<Self, IpcWindowError> {
@@ -243,6 +273,7 @@ impl SwayWindowTracker {
             include_titles,
             current,
             pending,
+            reconcile_at: Instant::now() + TREE_RECONCILE_INTERVAL,
         })
     }
 
@@ -319,9 +350,27 @@ impl WindowTracker for SwayWindowTracker {
                     return Ok(Some(update));
                 }
             }
-            match fill_until(&mut self.events, &mut self.buffer, deadline, MESSAGE_LIMIT) {
+            if Instant::now() >= self.reconcile_at {
+                let tree = request(&self.socket, GET_TREE)
+                    .map_err(|error| lost(BACKEND_NAME, error.to_string()))?;
+                self.reconcile_at = Instant::now() + TREE_RECONCILE_INTERVAL;
+                if let Some(update) = self.update(focused_from_tree(&tree, self.include_titles)) {
+                    return Ok(Some(update));
+                }
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+            }
+            let wait_until = deadline.min(self.reconcile_at);
+            match fill_until(
+                &mut self.events,
+                &mut self.buffer,
+                wait_until,
+                MESSAGE_LIMIT,
+            ) {
                 Ok(Filled::Data) => {}
-                Ok(Filled::TimedOut) => return Ok(None),
+                Ok(Filled::TimedOut) if Instant::now() >= deadline => return Ok(None),
+                Ok(Filled::TimedOut) => {}
                 Err(error) => return Err(lost(BACKEND_NAME, error.to_string())),
             }
         }
@@ -463,6 +512,40 @@ mod tests {
         let mut tracker = connect(&dir, false);
         assert!(next(&mut tracker).unwrap().is_some());
         assert_eq!(next(&mut tracker), Some(None));
+        assert_eq!(tracker.identity_source(), WindowIdentitySource::Unavailable);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn quiet_event_stream_reconciles_layer_surface_focus_from_tree() {
+        let (dir, server) = fake_sway(
+            tree(window(10, Some("firefox"), None, "")),
+            |events, listener| {
+                // A layer surface can take keyboard focus without producing
+                // a normal focused window event. The periodic tree query is
+                // the authoritative reconciliation for that transition.
+                let (mut query, _) = listener.accept().unwrap();
+                assert_eq!(read_request(&mut query).0, GET_TREE);
+                send(
+                    &mut query,
+                    GET_TREE,
+                    &json!({"id": 1, "type": "root", "focused": false, "nodes": [
+                        {"id": 4, "type": "workspace", "focused": true, "nodes": [], "floating_nodes": []}
+                    ]}),
+                );
+                thread::sleep(Duration::from_millis(50));
+                drop(events);
+            },
+        );
+        let mut tracker = connect(&dir, false);
+        assert_eq!(
+            next(&mut tracker).unwrap().unwrap().app_id.as_deref(),
+            Some("firefox")
+        );
+        let cleared = tracker
+            .next_window_timeout(Duration::from_secs(2))
+            .expect("tracker remains connected");
+        assert_eq!(cleared, Some(None));
         assert_eq!(tracker.identity_source(), WindowIdentitySource::Unavailable);
         server.join().unwrap();
     }
