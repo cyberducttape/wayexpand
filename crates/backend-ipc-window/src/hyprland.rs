@@ -3,6 +3,10 @@
 //! Hyprland publishes events as `NAME>>DATA` lines on `.socket2.sock` and
 //! answers one request per connection on `.socket.sock`. Focus events carry
 //! only a window address, so each change is resolved with `j/activewindow`.
+//! Active-window identity is best-effort: the IPC API does not identify the
+//! surface receiving keyboard input. Mapped layer surfaces therefore clear
+//! the normal-window identity until a fresh layer and active-window query can
+//! safely reestablish it.
 
 use std::env;
 use std::io::Write;
@@ -24,6 +28,7 @@ const LINE_LIMIT: usize = 64 * 1024;
 /// Reconcile the focused-window metadata periodically while retaining the
 /// event socket for prompt focus and title updates.
 const FOCUSED_WINDOW_RECONCILE_INTERVAL: Duration = Duration::from_millis(500);
+const FOCUS_QUERY_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Hyprland's per-instance socket directory. Current releases use
 /// `$XDG_RUNTIME_DIR/hypr/<signature>`; releases before 0.40 used `/tmp/hypr`.
@@ -141,6 +146,38 @@ fn describe(window: &Value, include_titles: bool) -> Focused {
     }
 }
 
+/// `j/layers` returns a monitor map containing four arrays under `levels`.
+/// Any mapped layer surface can take keyboard focus, and the socket protocol
+/// does not identify which one owns it, so presence is treated conservatively.
+fn has_layer_surfaces(snapshot: &Value) -> Result<bool, IpcWindowError> {
+    let monitors = snapshot
+        .as_object()
+        .ok_or_else(|| IpcWindowError::Protocol("j/layers is not an object".into()))?;
+    for monitor in monitors.values() {
+        let levels = monitor
+            .get("levels")
+            .and_then(Value::as_object)
+            .ok_or_else(|| IpcWindowError::Protocol("j/layers has no levels object".into()))?;
+        for level in levels.values() {
+            let layers = level
+                .as_array()
+                .ok_or_else(|| IpcWindowError::Protocol("j/layers level is not an array".into()))?;
+            if !layers.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn focused_if_no_layers(window: &Value, layers_present: bool, include_titles: bool) -> Focused {
+    if layers_present {
+        Focused::nothing()
+    } else {
+        describe(window, include_titles)
+    }
+}
+
 pub struct HyprlandWindowTracker {
     dir: PathBuf,
     events: UnixStream,
@@ -149,6 +186,7 @@ pub struct HyprlandWindowTracker {
     current: Focused,
     pending: Option<Option<WindowContext>>,
     next_reconcile: Instant,
+    layers_present: bool,
 }
 
 impl HyprlandWindowTracker {
@@ -173,6 +211,19 @@ impl HyprlandWindowTracker {
         Self::new_cancellable_with_titles(None, include_titles)
     }
 
+    /// Best-effort current application context for the output admission
+    /// check. Hyprland's IPC exposes mapped layers and the active window, but
+    /// cannot prove which surface is the keyboard destination.
+    pub fn query_focused_window() -> Result<Option<WindowContext>, IpcWindowError> {
+        let dir = instance_dir()?;
+        let window = request_with_timeout(&dir, "j/activewindow", FOCUS_QUERY_TIMEOUT)?;
+        let layers = request_with_timeout(&dir, "j/layers", FOCUS_QUERY_TIMEOUT)?;
+        if has_layer_surfaces(&layers)? {
+            return Ok(None);
+        }
+        Ok(focused_if_no_layers(&window, false, false).context)
+    }
+
     pub fn new_cancellable_with_titles(
         cancelled: Option<&AtomicBool>,
         include_titles: bool,
@@ -189,7 +240,9 @@ impl HyprlandWindowTracker {
         // Listen before asking, so a change in between is not lost.
         let events = UnixStream::connect(dir.join(".socket2.sock"))?;
         check_cancelled(cancelled)?;
-        let current = describe(&request(dir, "j/activewindow")?, include_titles);
+        let window = request(dir, "j/activewindow")?;
+        let layers = has_layer_surfaces(&request(dir, "j/layers")?)?;
+        let current = focused_if_no_layers(&window, layers, include_titles);
         let pending = Some(current.context.clone());
         Ok(Self {
             dir: dir.to_owned(),
@@ -199,6 +252,7 @@ impl HyprlandWindowTracker {
             current,
             pending,
             next_reconcile: Instant::now() + FOCUSED_WINDOW_RECONCILE_INTERVAL,
+            layers_present: layers,
         })
     }
 
@@ -218,9 +272,22 @@ impl HyprlandWindowTracker {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<Option<WindowContext>>, WindowTrackerError> {
+        let deadline = Instant::now() + timeout;
         let window = request_with_timeout(&self.dir, "j/activewindow", timeout)
             .map_err(|error| lost(BACKEND_NAME, error.to_string()))?;
-        let next = describe(&window, self.include_titles);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(lost(
+                BACKEND_NAME,
+                "Hyprland focus reconciliation timed out",
+            ));
+        }
+        self.layers_present = has_layer_surfaces(
+            &request_with_timeout(&self.dir, "j/layers", remaining)
+                .map_err(|error| lost(BACKEND_NAME, error.to_string()))?,
+        )
+        .map_err(|error| lost(BACKEND_NAME, error.to_string()))?;
+        let next = focused_if_no_layers(&window, self.layers_present, self.include_titles);
         Ok(self.update(next))
     }
 
@@ -233,7 +300,15 @@ impl HyprlandWindowTracker {
             return Ok(None);
         };
         match event {
+            "openlayer" => {
+                // The layer may receive keyboard input while the active-window
+                // query continues to report the underlying normal window.
+                self.layers_present = true;
+                Ok(self.update(Focused::nothing()))
+            }
+            "closelayer" => self.refresh(),
             "activewindowv2" => match normalize_address(data) {
+                None if self.layers_present => Ok(None),
                 None => Ok(self.update(Focused::nothing())),
                 Some(_) => self.refresh(),
             },
@@ -326,11 +401,12 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    /// A scripted Hyprland: the request socket answers `j/activewindow`
-    /// from a queue; the event socket is handed to the test.
+    /// A scripted Hyprland: active-window replies and layer snapshots are
+    /// queued independently; the event socket is handed to the test.
     struct FakeHyprland {
         dir: TempDir,
         answers: mpsc::Sender<Value>,
+        layer_answers: mpsc::Sender<Value>,
         events: mpsc::Receiver<UnixStream>,
     }
 
@@ -340,14 +416,22 @@ mod tests {
             let requests = UnixListener::bind(dir.path().join(".socket.sock")).unwrap();
             let events = UnixListener::bind(dir.path().join(".socket2.sock")).unwrap();
             let (answers, queue) = mpsc::channel::<Value>();
+            let (layer_answers, layer_queue) = mpsc::channel::<Value>();
             thread::spawn(move || {
-                for answer in queue {
-                    let Ok((mut stream, _)) = requests.accept() else {
-                        return;
-                    };
+                while let Ok((mut stream, _)) = requests.accept() {
                     let mut command = [0_u8; 64];
                     let count = stream.read(&mut command).unwrap();
-                    assert_eq!(&command[..count], b"j/activewindow");
+                    let command = &command[..count];
+                    let answer = if command == b"j/activewindow" {
+                        let Ok(answer) = queue.recv() else {
+                            return;
+                        };
+                        answer
+                    } else if command == b"j/layers" {
+                        layer_queue.try_recv().unwrap_or_else(|_| empty_layers())
+                    } else {
+                        panic!("unexpected Hyprland IPC request: {command:?}");
+                    };
                     stream.write_all(answer.to_string().as_bytes()).unwrap();
                 }
             });
@@ -360,12 +444,23 @@ mod tests {
             Self {
                 dir,
                 answers,
+                layer_answers,
                 events: event_streams,
             }
         }
 
         fn answer(&self, window: Value) {
             self.answers.send(window).unwrap();
+        }
+
+        fn answer_layers(&self, has_layers: bool) {
+            self.layer_answers
+                .send(if has_layers {
+                    json!({"DP-1": {"levels": {"0": [], "1": [], "2": [{"namespace": "launcher"}], "3": []}}})
+                } else {
+                    empty_layers()
+                })
+                .unwrap();
         }
 
         fn connect(&self, titles: bool) -> (HyprlandWindowTracker, UnixStream) {
@@ -378,6 +473,10 @@ mod tests {
     fn window(address: &str, class: &str, title: &str, xwayland: bool) -> Value {
         json!({"address": address, "class": class, "title": title,
                "initialClass": class, "xwayland": xwayland, "pid": 42})
+    }
+
+    fn empty_layers() -> Value {
+        json!({"DP-1": {"levels": {"0": [], "1": [], "2": [], "3": []}}})
     }
 
     fn next(tracker: &mut HyprlandWindowTracker) -> Option<Option<WindowContext>> {
@@ -412,6 +511,70 @@ mod tests {
         assert_eq!(
             tracker.identity_source(),
             WindowIdentitySource::ResourceClass
+        );
+    }
+
+    #[test]
+    fn existing_layer_surface_suppresses_initial_window_identity() {
+        let hypr = FakeHyprland::start();
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        hypr.answer_layers(true);
+        let (mut tracker, _events) = hypr.connect(false);
+        assert_eq!(next(&mut tracker), Some(None));
+        assert_eq!(tracker.identity_source(), WindowIdentitySource::Unavailable);
+    }
+
+    #[test]
+    fn observed_layer_mapping_invalidates_focus_until_layers_are_gone() {
+        let hypr = FakeHyprland::start();
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        let (mut tracker, mut events) = hypr.connect(false);
+        assert!(next(&mut tracker).unwrap().is_some());
+
+        events.write_all(b"openlayer>>launcher\n").unwrap();
+        assert_eq!(next(&mut tracker), Some(None));
+
+        // Unmapping one layer is not enough if another layer remains mapped.
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        hypr.answer_layers(true);
+        events.write_all(b"closelayer>>launcher-one\n").unwrap();
+        assert_eq!(
+            tracker
+                .next_window_timeout(Duration::from_millis(100))
+                .unwrap(),
+            None
+        );
+        assert_eq!(tracker.identity_source(), WindowIdentitySource::Unavailable);
+
+        hypr.answer(window("0x77bb", "browser", "page", false));
+        hypr.answer_layers(false);
+        events.write_all(b"closelayer>>launcher-two\n").unwrap();
+        let restored = next(&mut tracker).unwrap().unwrap();
+        assert_eq!(restored.app_id.as_deref(), Some("browser"));
+    }
+
+    #[test]
+    fn layer_snapshot_requires_the_documented_levels_shape() {
+        assert!(!has_layer_surfaces(&empty_layers()).unwrap());
+        assert!(has_layer_surfaces(
+            &json!({"DP-1": {"levels": {"2": [{"namespace": "launcher"}]}}})
+        )
+        .unwrap());
+        assert!(has_layer_surfaces(&json!({"DP-1": {}})).is_err());
+
+        let active = window("0x55aa", "kitty", "terminal", false);
+        assert_eq!(
+            focused_if_no_layers(&active, true, false).context,
+            None,
+            "Hyprland active-window metadata is suppressed while any layer is mapped"
+        );
+        assert_eq!(
+            focused_if_no_layers(&active, false, false)
+                .context
+                .unwrap()
+                .app_id
+                .as_deref(),
+            Some("kitty")
         );
     }
 

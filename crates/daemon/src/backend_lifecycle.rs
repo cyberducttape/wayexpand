@@ -303,6 +303,9 @@ pub fn spawn_window_tracker(
                 .ok()
                 .flatten()
         });
+    } else if kind == WindowTrackerKind::Hyprland {
+        receiver
+            .set_focus_verifier(|| HyprlandWindowTracker::query_focused_window().ok().flatten());
     }
     let connected = Arc::new(AtomicBool::new(false));
     let supervisor_connected = Arc::clone(&connected);
