@@ -1885,6 +1885,79 @@ fn compatibility_consent_is_saved_and_withdrawn_from_the_settings_editor() {
 }
 
 #[test]
+fn gui_settings_can_explicitly_save_default_values_or_return_them_to_inheritance() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-gui-explicit-defaults-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    fs::write(&path, "[settings]\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut app = GuiApp::load(path.clone()).unwrap();
+
+    app.open_settings();
+    assert!(app.settings_terminal_paste_inherit);
+    assert!(app.settings_refusal_notifications_inherit);
+    assert!(app.settings_undo_chord_inherit);
+    assert!(app.settings_buffer_inherit);
+    assert!(app.settings_keystroke_limit_inherit);
+    app.settings_terminal_paste_inherit = false;
+    app.settings_refusal_notifications_inherit = false;
+    app.settings_undo_chord_inherit = false;
+    app.settings_buffer_inherit = false;
+    app.settings_keystroke_limit_inherit = false;
+    app.save_settings(&egui::Context::default());
+
+    let committed = Config::load_versioned(&path).unwrap();
+    assert!(committed.source().contains("terminal_paste = \"off\""));
+    assert!(committed.source().contains("refusal_notifications = true"));
+    assert!(committed.source().contains("undo_chord = \"off\""));
+    assert!(committed.source().contains(&format!(
+        "max_buffer_chars = {}",
+        Settings::default().max_buffer_chars
+    )));
+    assert!(committed.source().contains(&format!(
+        "keystroke_max_chars = {}",
+        Settings::default().keystroke_max_chars
+    )));
+    assert_eq!(
+        committed.config.settings.terminal_paste,
+        wayexpand_core::TerminalPaste::Off
+    );
+    assert_eq!(committed.config.settings.undo_chord, None);
+
+    app.open_settings();
+    assert!(!app.settings_terminal_paste_inherit);
+    assert!(!app.settings_refusal_notifications_inherit);
+    assert!(!app.settings_undo_chord_inherit);
+    assert!(!app.settings_buffer_inherit);
+    assert!(!app.settings_keystroke_limit_inherit);
+    app.settings_terminal_paste_inherit = true;
+    app.settings_refusal_notifications_inherit = true;
+    app.settings_undo_chord_inherit = true;
+    app.settings_buffer_inherit = true;
+    app.settings_keystroke_limit_inherit = true;
+    app.save_settings(&egui::Context::default());
+    let inherited = Config::load_versioned(&path).unwrap();
+    for key in [
+        "terminal_paste",
+        "refusal_notifications",
+        "undo_chord",
+        "max_buffer_chars",
+        "keystroke_max_chars",
+    ] {
+        assert!(
+            !inherited.source().contains(key),
+            "{key} should be absent after selecting inheritance"
+        );
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn unrelated_gui_save_preserves_explicit_default_safety_settings() {
     let directory = std::env::temp_dir().join(format!(
         "wayexpand-gui-explicit-default-settings-{}",
@@ -1997,6 +2070,7 @@ fn keystroke_limit_is_saved_validated_and_preserved_at_its_default() {
 
     app.open_settings();
     assert_eq!(app.settings_keystroke_limit, "8");
+    app.settings_keystroke_limit_inherit = false;
     app.settings_keystroke_limit = "1000".into();
     app.save_settings(&egui::Context::default());
     assert_eq!(
