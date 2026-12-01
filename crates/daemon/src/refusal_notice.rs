@@ -467,8 +467,12 @@ fn copy_result_notice(result: crate::clipboard::CopyResult) -> (&'static str, St
 
 fn show_copy_result(summary: &str, body: &str) -> zbus::Result<()> {
     let connection = session()?;
+    show_copy_result_on(&connection, summary, body).map(|_| ())
+}
+
+fn show_copy_result_on(connection: &Connection, summary: &str, body: &str) -> zbus::Result<u32> {
     let hints: HashMap<&str, Value> = HashMap::new();
-    Proxy::new(&connection, DESTINATION, PATH, INTERFACE)?.call::<_, _, ()>(
+    Proxy::new(connection, DESTINATION, PATH, INTERFACE)?.call(
         "Notify",
         &(
             "WayExpand",
@@ -555,10 +559,17 @@ mod tests {
             replaced, first,
             "a newer refusal replaces the visible notice"
         );
+        let copy_result =
+            show_copy_result_on(&bus, "Copy result", "The test notification was accepted.")
+                .expect("copy-result Notify decodes the returned u32 notification ID");
         std::thread::sleep(Duration::from_secs(2));
         Proxy::new(&bus, DESTINATION, PATH, INTERFACE)
             .unwrap()
             .call::<_, _, ()>("CloseNotification", &(first,))
+            .expect("CloseNotification");
+        Proxy::new(&bus, DESTINATION, PATH, INTERFACE)
+            .unwrap()
+            .call::<_, _, ()>("CloseNotification", &(copy_result,))
             .expect("CloseNotification");
     }
 

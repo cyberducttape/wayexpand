@@ -586,6 +586,7 @@ struct GuiApp {
     settings_compatibility_effective: String,
     settings_compatibility_effective_mode: Option<wayexpand_core::CompatibilityMode>,
     settings_compatibility_generation: u64,
+    settings_compatibility_request_pending: bool,
     settings_keystroke_limit: String,
     settings_keystroke_limit_inherit: bool,
     settings_terminal_paste: wayexpand_core::TerminalPaste,
@@ -949,6 +950,7 @@ impl GuiApp {
         let settings_compatibility_effective = String::new();
         let settings_compatibility_effective_mode = None;
         let settings_compatibility_generation = 0;
+        let settings_compatibility_request_pending = false;
         let settings_keystroke_limit = config.settings.keystroke_max_chars.to_string();
         let settings_keystroke_limit_inherit =
             !setting_is_explicit(wayexpand_core::SettingKey::KeystrokeMaxChars);
@@ -1117,6 +1119,7 @@ impl GuiApp {
             settings_compatibility_effective,
             settings_compatibility_effective_mode,
             settings_compatibility_generation,
+            settings_compatibility_request_pending,
             settings_keystroke_limit,
             settings_keystroke_limit_inherit,
             settings_terminal_paste,

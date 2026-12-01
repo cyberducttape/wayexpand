@@ -8,7 +8,7 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 pub(super) fn render_mutation(
     source: &str,
     mutation: ConfigMutation,
-) -> Result<String, ConfigError> {
+) -> Result<(String, Config), ConfigError> {
     let mut document = parse_document(source)?;
     apply_mutation(&mut document, mutation)?;
     validate_mutated_document(document)
@@ -112,10 +112,10 @@ fn parse_config_unvalidated(source: &str) -> Result<Config, ConfigError> {
     toml::from_str(source).map_err(ConfigError::from)
 }
 
-fn validate_mutated_document(document: DocumentMut) -> Result<String, ConfigError> {
+fn validate_mutated_document(document: DocumentMut) -> Result<(String, Config), ConfigError> {
     let rendered = document.to_string();
-    Config::parse(&rendered)?;
-    Ok(rendered)
+    let config = Config::parse(&rendered)?;
+    Ok((rendered, config))
 }
 
 fn render_preserving_source_unvalidated(
@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn set_default_and_inherit_remain_distinct_source_mutations() {
         let source = "[settings]\nallow_clipboard = true\n";
-        let set_default = render_mutation(
+        let (set_default, set_default_config) = render_mutation(
             source,
             ConfigMutation::SetSetting {
                 key: SettingKey::CompatibilityMode,
@@ -417,14 +417,12 @@ mod tests {
         .unwrap();
         assert!(set_default.contains("compatibility_mode = \"off\""));
         assert_eq!(
-            Config::parse(&set_default)
-                .unwrap()
-                .settings
-                .compatibility_mode,
+            set_default_config.settings.compatibility_mode,
             CompatibilityMode::Off
         );
+        assert_eq!(Config::parse(&set_default).unwrap(), set_default_config);
 
-        let inherited = render_mutation(
+        let (inherited, inherited_config) = render_mutation(
             &set_default,
             ConfigMutation::InheritSetting {
                 key: SettingKey::CompatibilityMode,
@@ -433,10 +431,7 @@ mod tests {
         .unwrap();
         assert!(!inherited.contains("compatibility_mode"));
         assert_eq!(
-            Config::parse(&inherited)
-                .unwrap()
-                .settings
-                .compatibility_mode,
+            inherited_config.settings.compatibility_mode,
             CompatibilityMode::Off
         );
     }
@@ -457,7 +452,7 @@ mod tests {
             value: toml::Value::Boolean(true),
         };
 
-        let snippet_first = render_mutation(
+        let (_snippet_first, first) = render_mutation(
             source,
             ConfigMutation::Batch(vec![
                 ConfigMutation::AddSnippet(snippet.clone()),
@@ -465,14 +460,12 @@ mod tests {
             ]),
         )
         .unwrap();
-        let setting_first = render_mutation(
+        let (_setting_first, second) = render_mutation(
             source,
             ConfigMutation::Batch(vec![enable_clipboard, ConfigMutation::AddSnippet(snippet)]),
         )
         .unwrap();
 
-        let first = Config::parse(&snippet_first).unwrap();
-        let second = Config::parse(&setting_first).unwrap();
         assert!(first.settings.allow_clipboard);
         assert_eq!(first, second);
     }
@@ -487,22 +480,20 @@ mod tests {
         updated.description = "Greeting".into();
         config.expansion[0] = updated.clone();
 
-        let rendered = render_mutation(&source, ConfigMutation::UpdateSnippet(updated)).unwrap();
+        let (rendered, parsed) =
+            render_mutation(&source, ConfigMutation::UpdateSnippet(updated)).unwrap();
         assert!(rendered.contains("# operational note stays attached to the library"));
         assert!(rendered.contains("# second entry stays intact"));
-        assert_eq!(
-            Config::parse(&rendered).unwrap().expansion,
-            config.expansion
-        );
+        assert_eq!(parsed.expansion, config.expansion);
     }
 
     #[test]
     fn id_assignment_mutation_only_inserts_ids_into_legacy_source() {
         let source = "[settings]\ncompatibility_mode = \"off\"\n\n# keep this note\n[[expansion]]\ntrigger = \";hello\"\nreplacement = \"Hello\"\n";
-        let rendered = render_mutation(source, ConfigMutation::AssignMissingIds).unwrap();
+        let (rendered, config) = render_mutation(source, ConfigMutation::AssignMissingIds).unwrap();
         assert!(rendered.contains("compatibility_mode = \"off\""));
         assert!(rendered.contains("# keep this note"));
-        assert!(Config::parse(&rendered).unwrap().expansion[0].id.len() == 36);
+        assert!(config.expansion[0].id.len() == 36);
     }
 }
 

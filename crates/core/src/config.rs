@@ -1397,9 +1397,8 @@ impl Config {
         let current = Self::load_versioned_once(&resolved)?;
         if source_has_legacy_expansion_ids(&current.source) {
             current.config.validate()?;
-            let migrated =
+            let (migrated, _) =
                 edit::render_mutation(&current.source, ConfigMutation::AssignMissingIds)?;
-            Self::parse(&migrated)?;
             Self::save_text_if_revision_matches_locked(&resolved, &migrated, &current.revision)?;
             Self::load_versioned_once(&resolved)
         } else {
@@ -1607,9 +1606,21 @@ impl Config {
         expected: &ConfigRevision,
         mutation: ConfigMutation,
     ) -> Result<(ConfigRevision, String), ConfigError> {
-        let rendered = edit::render_mutation(&expected.0, mutation)?;
+        let (revision, source, _) =
+            Self::apply_mutation_and_config_and_text_if_revision_matches(path, expected, mutation)?;
+        Ok((revision, source))
+    }
+
+    /// Apply and validate a mutation once, then return the exact committed
+    /// source and its parsed configuration from that same validation pass.
+    pub fn apply_mutation_and_config_and_text_if_revision_matches(
+        path: impl AsRef<Path>,
+        expected: &ConfigRevision,
+        mutation: ConfigMutation,
+    ) -> Result<(ConfigRevision, String, Config), ConfigError> {
+        let (rendered, config) = edit::render_mutation(&expected.0, mutation)?;
         let revision = Self::save_text_if_revision_matches(path, &rendered, expected)?;
-        Ok((revision, rendered))
+        Ok((revision, rendered, config))
     }
 
     /// Restore an exact previously loaded source snapshot, provided the

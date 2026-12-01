@@ -15,6 +15,7 @@ impl GuiApp {
     }
 
     pub(crate) fn poll_runtime(&mut self, ctx: &egui::Context) {
+        self.retry_pending_compatibility_summary(ctx);
         self.poll_profiles(ctx);
         self.poll_pack_operation(ctx);
         let mut completions = Vec::new();
