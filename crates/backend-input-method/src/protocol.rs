@@ -1,6 +1,45 @@
 use super::*;
 use wayland_client::{Dispatch, QueueHandle};
 
+pub(super) struct SeatCandidate {
+    pub(super) global_name: u32,
+    pub(super) proxy: WlSeat,
+    pub(super) name: Option<String>,
+    pub(super) has_keyboard: bool,
+}
+
+pub(super) fn discover_registry(
+    connection: &Connection,
+    event_queue: &mut EventQueue<StateData>,
+    state: &mut StateData,
+) -> Result<(), InputMethodError> {
+    let registry = connection.display().get_registry(&event_queue.handle(), ());
+    state.registry = Some(registry);
+    // The first barrier collects registry globals and binds seats. A second
+    // barrier receives each bound seat's name and capabilities before seat
+    // selection is allowed.
+    roundtrip_with_timeout(connection, event_queue, state, INITIAL_ROUNDTRIP_TIMEOUT)?;
+    roundtrip_with_timeout(connection, event_queue, state, INITIAL_ROUNDTRIP_TIMEOUT)?;
+
+    let candidates: Vec<_> = state
+        .seats
+        .iter()
+        .map(|seat| WaylandSeatCandidate {
+            name: seat.name.as_deref(),
+            has_keyboard: seat.has_keyboard,
+        })
+        .collect();
+    let preferred = std::env::var("WAYEXPAND_SEAT").ok();
+    let selected = select_wayland_seat(&candidates, preferred.as_deref())?;
+    let seat = state
+        .seats
+        .get(selected)
+        .ok_or(InputMethodError::MissingGlobal("wl_seat"))?;
+    state.seat_global_name = Some(seat.global_name);
+    state.seat = Some(seat.proxy.clone());
+    Ok(())
+}
+
 impl Dispatch<wl_registry::WlRegistry, ()> for StateData {
     fn event(
         state: &mut Self,
@@ -10,22 +49,38 @@ impl Dispatch<wl_registry::WlRegistry, ()> for StateData {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        else {
-            return;
-        };
-        if interface == "zwp_input_method_manager_v2" && state.manager.is_none() {
-            state.manager = Some(registry.bind(name, version.min(1), qh, ()));
-        } else if interface == "wl_seat" && state.seat.is_none() {
-            state.seat = Some(registry.bind(name, version.min(7), qh, ()));
-        } else if interface == "zwp_virtual_keyboard_manager_v1"
-            && state.virtual_keyboard_manager.is_none()
-        {
-            state.virtual_keyboard_manager = Some(registry.bind(name, version.min(1), qh, ()));
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => {
+                if interface == "zwp_input_method_manager_v2" && state.manager.is_none() {
+                    state.manager = Some(registry.bind(name, version.min(1), qh, ()));
+                } else if interface == "wl_seat" {
+                    let proxy = registry.bind(name, version.min(7), qh, name);
+                    state.seats.push(SeatCandidate {
+                        global_name: name,
+                        proxy,
+                        name: None,
+                        has_keyboard: false,
+                    });
+                } else if interface == "zwp_virtual_keyboard_manager_v1"
+                    && state.virtual_keyboard_manager.is_none()
+                {
+                    state.virtual_keyboard_manager =
+                        Some(registry.bind(name, version.min(1), qh, ()));
+                }
+            }
+            wl_registry::Event::GlobalRemove { name } => {
+                if state.seat_global_name == Some(name) {
+                    state.error = Some(InputMethodError::SeatRemoved);
+                    state.seat_global_name = None;
+                    state.seat = None;
+                }
+                state.seats.retain(|seat| seat.global_name != name);
+            }
+            _ => {}
         }
     }
 }
@@ -81,15 +136,31 @@ impl Dispatch<ZwpVirtualKeyboardV1, ()> for StateData {
     }
 }
 
-impl Dispatch<WlSeat, ()> for StateData {
+impl Dispatch<WlSeat, u32> for StateData {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &WlSeat,
-        _: wayland_client::protocol::wl_seat::Event,
-        _: &(),
+        event: wayland_client::protocol::wl_seat::Event,
+        global_name: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(seat) = state
+            .seats
+            .iter_mut()
+            .find(|seat| seat.global_name == *global_name)
+        else {
+            return;
+        };
+        match event {
+            wayland_client::protocol::wl_seat::Event::Name { name } => {
+                seat.name = Some(name);
+            }
+            wayland_client::protocol::wl_seat::Event::Capabilities { capabilities } => {
+                seat.has_keyboard = matches!(capabilities, wayland_client::WEnum::Value(value) if value.contains(wayland_client::protocol::wl_seat::Capability::Keyboard));
+            }
+            _ => {}
+        }
     }
 }
 

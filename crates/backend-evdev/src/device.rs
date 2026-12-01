@@ -3,6 +3,7 @@
 //! stays unit-testable without a real device.
 
 use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use evdev::{Device, KeyCode};
@@ -61,6 +62,35 @@ fn is_keyboard(device: &Device) -> bool {
         && keys.contains(KeyCode::KEY_SPACE)
 }
 
+/// Resolve the logind/udev seat assigned to an evdev node. On Linux, devices
+/// without an explicit ID_SEAT belong to the default seat0. An explicit
+/// WAYEXPAND_SEAT must match this assignment so capture cannot silently read
+/// keyboards belonging to a different user seat than Wayland injection.
+fn seat_matches(selected: &str, udev_properties: Option<&str>) -> bool {
+    let assigned = udev_properties
+        .and_then(|data| {
+            data.lines()
+                .find_map(|line| line.strip_prefix("E:ID_SEAT="))
+        })
+        .unwrap_or("seat0");
+    assigned == selected
+}
+
+fn belongs_to_selected_seat(path: &Path, selected: Option<&str>) -> bool {
+    let Some(selected) = selected.filter(|seat| !seat.trim().is_empty()) else {
+        return true;
+    };
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    let device = metadata.rdev();
+    let major = ((device >> 8) & 0x0fff) | ((device >> 32) & 0xffff_f000);
+    let minor = (device & 0x00ff) | ((device >> 12) & 0xffff_ff00);
+    let udev_path = format!("/run/udev/data/c{major}:{minor}");
+    let properties = std::fs::read_to_string(udev_path).ok();
+    seat_matches(selected, properties.as_deref())
+}
+
 /// Discovery outcome, distinguishing "no keyboard hardware present" from
 /// "keyboards exist but none were readable" so callers (notably `doctor`)
 /// can give an actionable permission message instead of a generic failure.
@@ -75,8 +105,9 @@ pub struct Discovery {
 pub fn discover_keyboards() -> Discovery {
     let mut keyboards = Vec::new();
     let mut unreadable_event_paths = Vec::new();
+    let selected_seat = std::env::var("WAYEXPAND_SEAT").ok();
     for (path, device) in evdev::enumerate() {
-        if !is_keyboard(&device) {
+        if !is_keyboard(&device) || !belongs_to_selected_seat(&path, selected_seat.as_deref()) {
             continue;
         }
         keyboards.push(KeyboardDevice { path, device });
@@ -104,5 +135,18 @@ pub fn discover_keyboards() -> Discovery {
     Discovery {
         keyboards,
         unreadable_event_paths,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::seat_matches;
+
+    #[test]
+    fn evdev_capture_matches_configured_udev_seat() {
+        assert!(seat_matches("desk-seat", Some("E:ID_SEAT=desk-seat\n")));
+        assert!(!seat_matches("seat0", Some("E:ID_SEAT=seat1\n")));
+        assert!(seat_matches("seat0", None));
+        assert!(!seat_matches("desk-seat", None));
     }
 }
