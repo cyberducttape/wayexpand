@@ -24,7 +24,7 @@ for argument in "$@"; do
     esac
 done
 for tool in gnome-shell dbus-run-session gsettings gdbus xdotool xprop xdpyinfo \
-    iconv locale xterm timeout python3; do
+    iconv locale xterm timeout python3 pgrep; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         printf '%s\n' "error: $tool is required (install GNOME Shell, XWayland, xdotool and the GTK/IBus test dependencies)" >&2
         exit 2
