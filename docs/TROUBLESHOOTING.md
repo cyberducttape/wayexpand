@@ -579,6 +579,11 @@ found through `SWAYSOCK` (Sway) or `HYPRLAND_INSTANCE_SIGNATURE` (Hyprland).
 A systemd user service only sees those variables if the session exported
 them. Check with `wayexpand doctor`, or:
 
+On Hyprland, a mapped layer surface also makes the focused application
+unavailable: the IPC active-window value does not prove which surface receives
+keyboard input. App-filtered expansions resume after the layer surfaces are
+gone and a fresh snapshot confirms that state.
+
 ```sh
 systemctl --user show-environment | grep -E 'SWAYSOCK|HYPRLAND_INSTANCE_SIGNATURE'
 ```
