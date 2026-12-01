@@ -14,7 +14,10 @@ use std::{
 };
 use thiserror::Error;
 use unicode_segmentation::UnicodeSegmentation;
-use wayexpand_core::{InjectorCapabilities, InjectorError, OutputCheckpoint, TextInjector};
+use wayexpand_core::{
+    select_wayland_seat, InjectorCapabilities, InjectorError, OutputCheckpoint, TextInjector,
+    WaylandSeatCandidate, WaylandSeatSelectionError,
+};
 use wayland_client::{
     protocol::{wl_callback, wl_keyboard, wl_registry, wl_seat::WlSeat},
     Connection, Dispatch, EventQueue, QueueHandle,
@@ -63,6 +66,10 @@ pub enum WlrootsError {
     Dispatch(#[from] wayland_client::DispatchError),
     #[error("compositor does not advertise {0}")]
     MissingGlobal(&'static str),
+    #[error("Wayland seat selection failed: {0}")]
+    SeatSelection(#[from] WaylandSeatSelectionError),
+    #[error("the selected Wayland seat disappeared")]
+    SeatRemoved,
     #[error("could not create keymap: {0}")]
     Keymap(std::io::Error),
     #[error("text contains unsupported control character U+{0:04X}")]
@@ -90,14 +97,54 @@ impl WlrootsError {
                 | Self::Flush(_)
                 | Self::Timeout(_)
                 | Self::Transport(_)
+                | Self::SeatRemoved
         )
     }
 }
 
 struct State {
     seat: Option<WlSeat>,
+    seat_global_name: Option<u32>,
+    seats: Vec<SeatCandidate>,
+    registry: Option<wl_registry::WlRegistry>,
+    seat_lost: bool,
     manager: Option<ZwpVirtualKeyboardManagerV1>,
     roundtrip_done: bool,
+}
+
+struct SeatCandidate {
+    global_name: u32,
+    proxy: WlSeat,
+    name: Option<String>,
+    has_keyboard: bool,
+}
+
+fn discover_registry(
+    connection: &Connection,
+    event_queue: &mut EventQueue<State>,
+    state: &mut State,
+) -> Result<(), WlrootsError> {
+    let registry = connection.display().get_registry(&event_queue.handle(), ());
+    state.registry = Some(registry);
+    roundtrip_with_timeout(connection, event_queue, state, INITIAL_ROUNDTRIP_TIMEOUT)?;
+    roundtrip_with_timeout(connection, event_queue, state, INITIAL_ROUNDTRIP_TIMEOUT)?;
+    let candidates: Vec<_> = state
+        .seats
+        .iter()
+        .map(|seat| WaylandSeatCandidate {
+            name: seat.name.as_deref(),
+            has_keyboard: seat.has_keyboard,
+        })
+        .collect();
+    let preferred = std::env::var("WAYEXPAND_SEAT").ok();
+    let selected = select_wayland_seat(&candidates, preferred.as_deref())?;
+    let seat = state
+        .seats
+        .get(selected)
+        .ok_or(WlrootsError::MissingGlobal("wl_seat"))?;
+    state.seat_global_name = Some(seat.global_name);
+    state.seat = Some(seat.proxy.clone());
+    Ok(())
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -109,20 +156,32 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        else {
-            return;
-        };
-        match interface.as_str() {
-            "wl_seat" if state.seat.is_none() => {
-                state.seat = Some(registry.bind(name, version.min(7), qh, ()))
-            }
-            "zwp_virtual_keyboard_manager_v1" if state.manager.is_none() => {
-                state.manager = Some(registry.bind(name, version.min(1), qh, ()))
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
+                "wl_seat" => {
+                    let proxy = registry.bind(name, version.min(7), qh, name);
+                    state.seats.push(SeatCandidate {
+                        global_name: name,
+                        proxy,
+                        name: None,
+                        has_keyboard: false,
+                    });
+                }
+                "zwp_virtual_keyboard_manager_v1" if state.manager.is_none() => {
+                    state.manager = Some(registry.bind(name, version.min(1), qh, ()))
+                }
+                _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                if state.seat_global_name == Some(name) {
+                    state.seat_lost = true;
+                    state.seat = None;
+                }
+                state.seats.retain(|seat| seat.global_name != name);
             }
             _ => {}
         }
@@ -144,15 +203,29 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
     }
 }
 
-impl Dispatch<WlSeat, ()> for State {
+impl Dispatch<WlSeat, u32> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &WlSeat,
-        _: wayland_client::protocol::wl_seat::Event,
-        _: &(),
+        event: wayland_client::protocol::wl_seat::Event,
+        global_name: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(seat) = state
+            .seats
+            .iter_mut()
+            .find(|seat| seat.global_name == *global_name)
+        else {
+            return;
+        };
+        match event {
+            wayland_client::protocol::wl_seat::Event::Name { name } => seat.name = Some(name),
+            wayland_client::protocol::wl_seat::Event::Capabilities { capabilities } => {
+                seat.has_keyboard = matches!(capabilities, wayland_client::WEnum::Value(value) if value.contains(wayland_client::protocol::wl_seat::Capability::Keyboard));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -196,19 +269,16 @@ impl WlrootsInjector {
     pub fn probe() -> Result<(), WlrootsError> {
         let connection = Connection::connect_to_env()?;
         let mut event_queue = connection.new_event_queue();
-        let qh = event_queue.handle();
         let mut state = State {
             seat: None,
+            seat_global_name: None,
+            seats: Vec::new(),
+            registry: None,
+            seat_lost: false,
             manager: None,
             roundtrip_done: false,
         };
-        connection.display().get_registry(&qh, ());
-        roundtrip_with_timeout(
-            &connection,
-            &mut event_queue,
-            &mut state,
-            INITIAL_ROUNDTRIP_TIMEOUT,
-        )?;
+        discover_registry(&connection, &mut event_queue, &mut state)?;
         state.seat.ok_or(WlrootsError::MissingGlobal("wl_seat"))?;
         state.manager.ok_or(WlrootsError::MissingGlobal(
             "zwp_virtual_keyboard_manager_v1",
@@ -222,16 +292,14 @@ impl WlrootsInjector {
         let qh = event_queue.handle();
         let mut state = State {
             seat: None,
+            seat_global_name: None,
+            seats: Vec::new(),
+            registry: None,
+            seat_lost: false,
             manager: None,
             roundtrip_done: false,
         };
-        connection.display().get_registry(&qh, ());
-        roundtrip_with_timeout(
-            &connection,
-            &mut event_queue,
-            &mut state,
-            INITIAL_ROUNDTRIP_TIMEOUT,
-        )?;
+        discover_registry(&connection, &mut event_queue, &mut state)?;
         let seat = state
             .seat
             .clone()
@@ -317,6 +385,9 @@ impl WlrootsInjector {
                     .flush()
                     .map_err(|error| WlrootsError::Flush(error.to_string()))?;
                 event_queue.dispatch_pending(state)?;
+                if state.seat_lost {
+                    return Err(WlrootsError::SeatRemoved);
+                }
                 match progress_kind {
                     ProgressKind::Erase => progress_checkpoint.record_erasure(1),
                     ProgressKind::Insert => progress_checkpoint.record_insertion(1),
@@ -781,6 +852,10 @@ mod tests {
         let mut event_queue = connection.new_event_queue();
         let mut state = State {
             seat: None,
+            seat_global_name: None,
+            seats: Vec::new(),
+            registry: None,
+            seat_lost: false,
             manager: None,
             roundtrip_done: false,
         };

@@ -34,8 +34,9 @@ use std::{
 use thiserror::Error;
 use unicode_segmentation::UnicodeSegmentation;
 use wayexpand_core::{
-    InjectorCapabilities, InjectorError, InputEvent, InputSource, InputSourceCapabilities,
-    InputSourceError, KeyChord, KeyEventState, Modifiers, TextInjector,
+    select_wayland_seat, InjectorCapabilities, InjectorError, InputEvent, InputSource,
+    InputSourceCapabilities, InputSourceError, KeyChord, KeyEventState, Modifiers, TextInjector,
+    WaylandSeatCandidate, WaylandSeatSelectionError,
 };
 use wayland_client::{
     protocol::{wl_callback, wl_keyboard, wl_registry, wl_seat::WlSeat},
@@ -208,6 +209,10 @@ pub enum InputMethodError {
     Dispatch(#[from] wayland_client::DispatchError),
     #[error("compositor does not advertise {0}")]
     MissingGlobal(&'static str),
+    #[error("Wayland seat selection failed: {0}")]
+    SeatSelection(#[from] WaylandSeatSelectionError),
+    #[error("the selected Wayland seat disappeared")]
+    SeatRemoved,
     #[error("input method became unavailable")]
     Unavailable,
     #[error("input method keymap could not be decoded: {0}")]
@@ -229,6 +234,7 @@ impl InputMethodError {
             Self::Connect(_)
                 | Self::Dispatch(_)
                 | Self::Unavailable
+                | Self::SeatRemoved
                 | Self::Transport(_)
                 | Self::Timeout(_)
                 | Self::PassThrough {
@@ -250,6 +256,9 @@ fn source_error(error: InputMethodError) -> InputSourceError {
 struct StateData {
     manager: Option<ZwpInputMethodManagerV2>,
     seat: Option<WlSeat>,
+    seat_global_name: Option<u32>,
+    seats: Vec<protocol::SeatCandidate>,
+    registry: Option<wl_registry::WlRegistry>,
     input_method: Option<ZwpInputMethodV2>,
     keyboard: Option<ZwpInputMethodKeyboardGrabV2>,
     virtual_keyboard_manager: Option<ZwpVirtualKeyboardManagerV1>,
@@ -289,6 +298,9 @@ impl StateData {
         Self {
             manager: None,
             seat: None,
+            seat_global_name: None,
+            seats: Vec::new(),
+            registry: None,
             input_method: None,
             keyboard: None,
             virtual_keyboard_manager: None,
@@ -906,15 +918,8 @@ impl InputMethodSource {
     pub fn probe() -> Result<(), InputMethodError> {
         let connection = Connection::connect_to_env()?;
         let mut event_queue = connection.new_event_queue();
-        let qh = event_queue.handle();
         let mut state = StateData::new();
-        connection.display().get_registry(&qh, ());
-        roundtrip_with_timeout(
-            &connection,
-            &mut event_queue,
-            &mut state,
-            INITIAL_ROUNDTRIP_TIMEOUT,
-        )?;
+        protocol::discover_registry(&connection, &mut event_queue, &mut state)?;
         state.manager.ok_or(InputMethodError::MissingGlobal(
             "zwp_input_method_manager_v2",
         ))?;
@@ -955,15 +960,8 @@ impl InputMethodSource {
     pub fn probe_virtual_keyboard_pass_through() -> Result<(), InputMethodError> {
         let connection = Connection::connect_to_env()?;
         let mut event_queue = connection.new_event_queue();
-        let qh = event_queue.handle();
         let mut state = StateData::new();
-        connection.display().get_registry(&qh, ());
-        roundtrip_with_timeout(
-            &connection,
-            &mut event_queue,
-            &mut state,
-            INITIAL_ROUNDTRIP_TIMEOUT,
-        )?;
+        protocol::discover_registry(&connection, &mut event_queue, &mut state)?;
         state.manager.ok_or(InputMethodError::MissingGlobal(
             "zwp_input_method_manager_v2",
         ))?;
@@ -981,15 +979,9 @@ impl InputMethodSource {
     fn connect(key_pass_through: Option<Box<dyn TextInjector>>) -> Result<Self, InputMethodError> {
         let connection = Connection::connect_to_env()?;
         let mut event_queue = connection.new_event_queue();
-        let qh = event_queue.handle();
         let mut state = StateData::new();
-        connection.display().get_registry(&qh, ());
-        roundtrip_with_timeout(
-            &connection,
-            &mut event_queue,
-            &mut state,
-            INITIAL_ROUNDTRIP_TIMEOUT,
-        )?;
+        let qh = event_queue.handle();
+        protocol::discover_registry(&connection, &mut event_queue, &mut state)?;
         let manager = state
             .manager
             .clone()
@@ -1195,6 +1187,7 @@ fn roundtrip_with_timeout(
     timeout: Duration,
 ) -> Result<(), InputMethodError> {
     let qh = event_queue.handle();
+    state.initial_roundtrip_done = false;
     connection.display().sync(&qh, ());
     connection
         .flush()

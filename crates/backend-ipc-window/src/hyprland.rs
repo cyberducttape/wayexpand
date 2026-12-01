@@ -20,6 +20,10 @@ const BACKEND_NAME: &str = "hyprland-ipc";
 const REPLY_LIMIT: usize = 1024 * 1024;
 /// A single event line is short; anything longer is not Hyprland.
 const LINE_LIMIT: usize = 64 * 1024;
+/// Hyprland has no socket2 event for a window's class changing after map.
+/// Reconcile the focused-window metadata periodically while retaining the
+/// event socket for prompt focus and title updates.
+const FOCUSED_WINDOW_RECONCILE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Hyprland's per-instance socket directory. Current releases use
 /// `$XDG_RUNTIME_DIR/hypr/<signature>`; releases before 0.40 used `/tmp/hypr`.
@@ -49,10 +53,18 @@ fn instance_dir() -> Result<PathBuf, IpcWindowError> {
 }
 
 fn request(dir: &Path, command: &str) -> Result<Value, IpcWindowError> {
+    request_with_timeout(dir, command, crate::REQUEST_TIMEOUT)
+}
+
+fn request_with_timeout(
+    dir: &Path,
+    command: &str,
+    timeout: Duration,
+) -> Result<Value, IpcWindowError> {
     let mut stream = UnixStream::connect(dir.join(".socket.sock"))?;
-    stream.set_write_timeout(Some(crate::REQUEST_TIMEOUT))?;
+    stream.set_write_timeout(Some(timeout))?;
     stream.write_all(command.as_bytes())?;
-    let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut reply = Vec::new();
     // Hyprland closes the connection after its reply.
     loop {
@@ -136,6 +148,7 @@ pub struct HyprlandWindowTracker {
     include_titles: bool,
     current: Focused,
     pending: Option<Option<WindowContext>>,
+    next_reconcile: Instant,
 }
 
 impl HyprlandWindowTracker {
@@ -185,6 +198,7 @@ impl HyprlandWindowTracker {
             include_titles,
             current,
             pending,
+            next_reconcile: Instant::now() + FOCUSED_WINDOW_RECONCILE_INTERVAL,
         })
     }
 
@@ -197,7 +211,14 @@ impl HyprlandWindowTracker {
     }
 
     fn refresh(&mut self) -> Result<Option<Option<WindowContext>>, WindowTrackerError> {
-        let window = request(&self.dir, "j/activewindow")
+        self.refresh_with_timeout(crate::REQUEST_TIMEOUT)
+    }
+
+    fn refresh_with_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Option<WindowContext>>, WindowTrackerError> {
+        let window = request_with_timeout(&self.dir, "j/activewindow", timeout)
             .map_err(|error| lost(BACKEND_NAME, error.to_string()))?;
         let next = describe(&window, self.include_titles);
         Ok(self.update(next))
@@ -226,9 +247,12 @@ impl HyprlandWindowTracker {
             }
             // The next focused window follows with its own event.
             "closewindow" if self.is_current(data) => Ok(self.update(Focused::nothing())),
-            // A window can change class after mapping (some toolkits set it
-            // late); Hyprland reports that only through a fresh query.
-            "windowclass" | "changefloatingmode" if self.is_current(data) => self.refresh(),
+            // changefloatingmode carries "WINDOWADDRESS,FLOATING". Class
+            // changes have no documented socket2 event, so periodic
+            // reconciliation below refreshes those independently.
+            "changefloatingmode" if self.is_current(data.split(',').next().unwrap_or_default()) => {
+                self.refresh()
+            }
             _ => Ok(None),
         }
     }
@@ -259,8 +283,32 @@ impl WindowTracker for HyprlandWindowTracker {
                     return Ok(Some(update));
                 }
             }
-            match fill_until(&mut self.events, &mut self.buffer, deadline, LINE_LIMIT) {
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            if now >= self.next_reconcile {
+                self.next_reconcile = now + FOCUSED_WINDOW_RECONCILE_INTERVAL;
+                let refresh_budget = deadline
+                    .saturating_duration_since(now)
+                    .min(crate::REQUEST_TIMEOUT);
+                if refresh_budget.is_zero() {
+                    return Ok(None);
+                }
+                if let Some(update) = self.refresh_with_timeout(refresh_budget)? {
+                    return Ok(Some(update));
+                }
+                continue;
+            }
+            let read_deadline = deadline.min(self.next_reconcile);
+            match fill_until(
+                &mut self.events,
+                &mut self.buffer,
+                read_deadline,
+                LINE_LIMIT,
+            ) {
                 Ok(Filled::Data) => {}
+                Ok(Filled::TimedOut) if read_deadline == self.next_reconcile => continue,
                 Ok(Filled::TimedOut) => return Ok(None),
                 Err(error) => return Err(lost(BACKEND_NAME, error.to_string())),
             }
@@ -405,6 +453,55 @@ mod tests {
                 assert_eq!(update, None);
             }
         }
+    }
+
+    #[test]
+    fn changefloatingmode_parses_the_address_before_its_payload() {
+        let hypr = FakeHyprland::start();
+        hypr.answer(window("abcdef", "old-class", "title", false));
+        let (mut tracker, mut events) = hypr.connect(false);
+        next(&mut tracker);
+
+        hypr.answer(window("abcdef", "new-class", "title", false));
+        events.write_all(b"changefloatingmode>>abcdef,1\n").unwrap();
+
+        let update = next(&mut tracker).unwrap().unwrap();
+        assert_eq!(update.app_id.as_deref(), Some("new-class"));
+    }
+
+    #[test]
+    fn focused_metadata_is_reconciled_without_a_class_event() {
+        let hypr = FakeHyprland::start();
+        hypr.answer(window("abcdef", "initial-class", "title", false));
+        let (mut tracker, _events) = hypr.connect(false);
+        next(&mut tracker);
+
+        hypr.answer(window("abcdef", "late-class", "title", false));
+        let update = tracker
+            .next_window_timeout(Duration::from_secs(2))
+            .unwrap()
+            .expect("periodic active-window query should detect the class update");
+        let update = update.expect("focused window remains present");
+        assert_eq!(update.app_id.as_deref(), Some("late-class"));
+    }
+
+    #[test]
+    fn undocumented_windowclass_event_is_ignored() {
+        let hypr = FakeHyprland::start();
+        hypr.answer(window("abcdef", "stable-class", "title", false));
+        let (mut tracker, mut events) = hypr.connect(false);
+        next(&mut tracker);
+
+        events
+            .write_all(b"windowclass>>abcdef,new-class\n")
+            .unwrap();
+        assert_eq!(
+            tracker
+                .next_window_timeout(Duration::from_millis(100))
+                .unwrap(),
+            None,
+            "class changes are reconciled by polling, not an undocumented event"
+        );
     }
 
     #[test]

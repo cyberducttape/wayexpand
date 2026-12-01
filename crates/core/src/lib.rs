@@ -39,6 +39,7 @@ mod store;
 mod template;
 mod template_dynamic;
 mod usage;
+mod wayland_seat;
 
 pub use autokey_import::{
     import_autokey, AutoKeyImport, AutoKeyImportError, AutoKeyImportMode, AutoKeyImportReport,
@@ -128,3 +129,4 @@ pub use usage::{
     UsageEvent, UsageLine, UsageReport, UsageStats,
 };
 pub use wayexpand_broker_client::ActionError;
+pub use wayland_seat::{select_wayland_seat, WaylandSeatCandidate, WaylandSeatSelectionError};
