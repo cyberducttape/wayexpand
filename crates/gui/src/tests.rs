@@ -1931,11 +1931,13 @@ fn gui_settings_can_explicitly_save_default_values_or_return_them_to_inheritance
     assert!(app.settings_terminal_paste_inherit);
     assert!(app.settings_refusal_notifications_inherit);
     assert!(app.settings_undo_chord_inherit);
+    assert!(app.settings_compatibility_inherit);
     assert!(app.settings_buffer_inherit);
     assert!(app.settings_keystroke_limit_inherit);
     app.settings_terminal_paste_inherit = false;
     app.settings_refusal_notifications_inherit = false;
     app.settings_undo_chord_inherit = false;
+    app.settings_compatibility_inherit = false;
     app.settings_buffer_inherit = false;
     app.settings_keystroke_limit_inherit = false;
     app.save_settings(&egui::Context::default());
@@ -1944,6 +1946,7 @@ fn gui_settings_can_explicitly_save_default_values_or_return_them_to_inheritance
     assert!(committed.source().contains("terminal_paste = \"off\""));
     assert!(committed.source().contains("refusal_notifications = true"));
     assert!(committed.source().contains("undo_chord = \"off\""));
+    assert!(committed.source().contains("compatibility_mode = \"off\""));
     assert!(committed.source().contains(&format!(
         "max_buffer_chars = {}",
         Settings::default().max_buffer_chars
@@ -1962,11 +1965,62 @@ fn gui_settings_can_explicitly_save_default_values_or_return_them_to_inheritance
     assert!(!app.settings_terminal_paste_inherit);
     assert!(!app.settings_refusal_notifications_inherit);
     assert!(!app.settings_undo_chord_inherit);
+    assert!(!app.settings_compatibility_inherit);
+    assert!(!app.settings_buffer_inherit);
+    assert!(!app.settings_keystroke_limit_inherit);
+
+    // Move every source-aware field through a non-default explicit value as
+    // well. This guards against treating a typed default as equivalent to an
+    // absent local override during a subsequent save.
+    app.settings_buffer = "2048".into();
+    app.settings_undo_chord = "Ctrl+Shift+Z".into();
+    app.settings_compatibility_mode = wayexpand_core::CompatibilityMode::TrackedFocus;
+    app.settings_compatibility_inherit = false;
+    app.settings_keystroke_limit = "64".into();
+    app.settings_terminal_paste = wayexpand_core::TerminalPaste::Multiline;
+    app.settings_refusal_notifications = false;
+    app.save_settings(&egui::Context::default());
+
+    let non_default = Config::load_versioned(&path).unwrap();
+    assert_eq!(non_default.config.settings.max_buffer_chars, 2048);
+    assert_eq!(
+        non_default.config.settings.undo_chord.as_deref(),
+        Some("Ctrl+Shift+Z")
+    );
+    assert_eq!(
+        non_default.config.settings.compatibility_mode,
+        wayexpand_core::CompatibilityMode::TrackedFocus
+    );
+    assert_eq!(non_default.config.settings.keystroke_max_chars, 64);
+    assert_eq!(
+        non_default.config.settings.terminal_paste,
+        wayexpand_core::TerminalPaste::Multiline
+    );
+    assert!(!non_default.config.settings.refusal_notifications);
+    for key in [
+        "max_buffer_chars",
+        "undo_chord",
+        "compatibility_mode",
+        "keystroke_max_chars",
+        "terminal_paste",
+        "refusal_notifications",
+    ] {
+        assert!(
+            non_default.source().contains(key),
+            "{key} should remain explicitly configured after a non-default save"
+        );
+    }
+
+    app.open_settings();
+    assert!(!app.settings_terminal_paste_inherit);
+    assert!(!app.settings_refusal_notifications_inherit);
+    assert!(!app.settings_undo_chord_inherit);
     assert!(!app.settings_buffer_inherit);
     assert!(!app.settings_keystroke_limit_inherit);
     app.settings_terminal_paste_inherit = true;
     app.settings_refusal_notifications_inherit = true;
     app.settings_undo_chord_inherit = true;
+    app.settings_compatibility_inherit = true;
     app.settings_buffer_inherit = true;
     app.settings_keystroke_limit_inherit = true;
     app.save_settings(&egui::Context::default());
@@ -1975,6 +2029,7 @@ fn gui_settings_can_explicitly_save_default_values_or_return_them_to_inheritance
         "terminal_paste",
         "refusal_notifications",
         "undo_chord",
+        "compatibility_mode",
         "max_buffer_chars",
         "keystroke_max_chars",
     ] {
