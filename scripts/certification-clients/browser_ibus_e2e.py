@@ -154,6 +154,9 @@ def main():
             # the disposable CI container sets this, for a local test page.
             *(["--no-sandbox"] if os.environ.get("E2E_BROWSER_NO_SANDBOX") == "1" else []),
             "--no-first-run",
+            # Keep the isolated acceptance browser from opening a system
+            # keyring prompt that can steal focus from the test field.
+            "--password-store=basic",
             "--no-default-browser-check",
             "--disable-background-networking",
             "--disable-component-update",

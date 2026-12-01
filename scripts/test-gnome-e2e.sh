@@ -83,6 +83,8 @@ if [ "${E2E_SKIP_BUILD:-0}" != 1 ]; then
 fi
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/wayexpand-gnome-e2e.XXXXXX")
+runtime_version_result_file="$work/runtime-version-result"
+printf '%s\n' "$runtime_version_result" >"$runtime_version_result_file"
 # Wayland socket paths must stay short, so the runtime directory is separate.
 runtime=$(mktemp -d /tmp/wxgnome.XXXXXX)
 cleanup() {
@@ -599,13 +601,22 @@ resolve_xwayland_connection() {
         "$shell_log" | head -n 1)
     [ -n "$x11_display" ] || return 1
 
+    # Mutter may defer starting XWayland until the first X client connects,
+    # especially after a headless Shell restart. Probe the advertised display
+    # before looking for the server's generated authorization file.
+    timeout 2 xdpyinfo -display "$x11_display" >/dev/null 2>&1 || true
+
     # GNOME Shell restarts XWayland during the simulated logout/login. The
     # display number may be reused while its authorization file changes, so
     # resolve a readable auth file for the current XWayland process each time.
     xwayland_auth=
     xwayland_tries=100
     while [ "$xwayland_tries" -gt 0 ]; do
-        for process_cmdline in /proc/[0-9]*/cmdline; do
+        # Do not walk every process and launch tr/awk for each entry on every
+        # retry. On a busy desktop that can turn this bounded 10-second wait
+        # into several minutes of process-table work.
+        for process_pid in $(pgrep -x Xwayland 2>/dev/null || true); do
+            process_cmdline="/proc/$process_pid/cmdline"
             [ -r "$process_cmdline" ] || continue
             process_args=$(tr '\000' '\n' <"$process_cmdline" 2>/dev/null || true)
             process_display=$(printf '%s\n' "$process_args" | awk '/^:[0-9]+$/ { print; exit }')
@@ -1516,9 +1527,9 @@ env -i \
     E2E_STATE_HELPER="$project_dir/scripts/gnome-extension-state.sh" \
     E2E_DBUS_HELPER="$project_dir/scripts/gnome-extension-dbus.sh" \
     dbus-run-session -- "$work/session.sh" >"$work/results.txt" 2>"$work/session.log" || status=$?
-# The runtime-version check ran before the session; record it with the
-# session's results so the checkpoint list below can find it.
-printf '%s\n' "$runtime_version_result" >>"$work/results.txt"
+# The runtime-version check ran before the private session. Add its saved
+# result after the session log has been collected for the checkpoint gate.
+cat "$runtime_version_result_file" >>"$work/results.txt"
 
 cat "$work/results.txt"
 expected_checks='gnome-shell-runtime-version extension-active unauthorized-tracker-subscription extension-initial-build extension-upgrade-not-current ibus-engine-registered gnome-ibus-source-registered ibus-engine-active deprecated-current-no-activation gnome-ibus-source-active gnome-x11-terminal-baseline gnome-gtk-wayland-baseline gnome-gtk-insertion gnome-gtk-unicode gnome-gtk-password gnome-gtk-gtk4-insertion gnome-gtk-gtk4-unicode gnome-gtk-gtk4-password gnome-qt-safe-passthrough gnome-qt-unicode-passthrough gnome-qt-password gnome-terminal-safe-passthrough gnome-terminal-unicode-passthrough gnome-layout-de gnome-layout-fr extension-disabled extension-after-login gnome-ibus-source-persisted-after-login gnome-ibus-source-after-login gnome-gtk-after-login'
