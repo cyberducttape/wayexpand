@@ -10,6 +10,34 @@ driver="$project_dir/scripts/live-certification-driver.sh"
 editor="$project_dir/scripts/live-certification-config.py"
 test_dir=$(mktemp -d)
 trap 'rm -rf -- "$test_dir"' EXIT INT TERM
+
+# Compositor-specific wrappers must reject the wrong real desktop before
+# inspecting the installed engine or mutating the user's configuration.
+for wrapper in kde gnome; do
+    output=$("$project_dir/scripts/${wrapper}-live-certification.sh" --help)
+    printf '%s' "$output" | grep -F "${wrapper}-live-certification.sh" >/dev/null || {
+        printf 'error: %s live-certification help is missing its entry point\n' "$wrapper" >&2
+        exit 1
+    }
+done
+if output=$(XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-test XDG_CURRENT_DESKTOP=KDE \
+    "$project_dir/scripts/gnome-live-certification.sh" --reviewed-by test --physical-keyboard test 2>&1); then
+    echo 'error: GNOME live certification accepted a KDE session' >&2
+    exit 1
+fi
+printf '%s' "$output" | grep -F 'this is a gnome certification' >/dev/null || {
+    printf 'error: GNOME preflight failed for an unexpected reason: %s\n' "$output" >&2
+    exit 1
+}
+if output=$(XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-test XDG_CURRENT_DESKTOP=GNOME \
+    "$project_dir/scripts/kde-live-certification.sh" --reviewed-by test --physical-keyboard test 2>&1); then
+    echo 'error: KDE live certification accepted a GNOME session' >&2
+    exit 1
+fi
+printf '%s' "$output" | grep -F 'this is a kde certification' >/dev/null || {
+    printf 'error: KDE preflight failed for an unexpected reason: %s\n' "$output" >&2
+    exit 1
+}
 fake="$test_dir/clients"
 mkdir -p "$fake" "$test_dir/state"
 

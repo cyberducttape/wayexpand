@@ -512,6 +512,29 @@ or composition awareness), and this run does not change that.
 `scripts/test-live-certification.sh` checks the driver's outcome rules
 and the configuration restore with scripted stand-in clients.
 
+### Live GNOME IBus session driver
+
+`scripts/gnome-live-certification.sh` runs the physical-keyboard IBus checks
+in a real GNOME Wayland session. Install the exact commit, activate the
+WayExpand IBus engine, and ensure the GNOME Shell window-tracker extension is
+connected before running:
+
+```sh
+scripts/gnome-live-certification.sh --reviewed-by "NAME" --physical-keyboard "MODEL"
+```
+
+The preflight checks the session is GNOME Wayland, the selected IBus engine
+and running daemon match the checkout, and the window tracker is connected.
+It uses the active configuration path reported by the daemon and backs
+up the active snippet file, adds the temporary certification snippets, and
+restores the original content when the run ends. GTK 3, GTK 4, Qt, password,
+terminal, browser, Electron, and editor clients appear in the evidence matrix;
+the current readback driver executes only its GTK 3, Qt 6, and password-field
+cases. Other clients, unperformed layouts, lock/restart behavior, and timing-
+sensitive focus races remain `UNVERIFIED`. This adds an operator path for
+collecting GNOME evidence; it does not certify GNOME or make IBus replacement
+atomic.
+
 ### Live Sway and Hyprland session driver
 
 `scripts/wlroots-live-certification.sh` runs the same driver on the
