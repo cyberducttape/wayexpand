@@ -11,6 +11,45 @@ pub(super) fn render_mutation(
 ) -> Result<String, ConfigError> {
     match mutation {
         ConfigMutation::Batch(mutations) => {
+            if mutations.iter().all(|mutation| {
+                matches!(
+                    mutation,
+                    ConfigMutation::ReplaceConfig(_)
+                        | ConfigMutation::SetSetting { .. }
+                        | ConfigMutation::InheritSetting { .. }
+                )
+            }) {
+                let mut document = parse_document(source)?;
+                for mutation in mutations {
+                    match mutation {
+                        ConfigMutation::ReplaceConfig(updated) => {
+                            let rendered = render_preserving_source_unvalidated(
+                                &updated,
+                                &document.to_string(),
+                            )?;
+                            document = parse_document(&rendered)?;
+                        }
+                        setting @ (ConfigMutation::SetSetting { .. }
+                        | ConfigMutation::InheritSetting { .. }) => {
+                            apply_setting_mutation(&mut document, setting)?;
+                        }
+                        _ => unreachable!("batch mutation kinds were checked above"),
+                    }
+                }
+                return validate_mutated_document(document);
+            }
+            if mutations.iter().all(|mutation| {
+                matches!(
+                    mutation,
+                    ConfigMutation::SetSetting { .. } | ConfigMutation::InheritSetting { .. }
+                )
+            }) {
+                let mut document = parse_document(source)?;
+                for mutation in mutations {
+                    apply_setting_mutation(&mut document, mutation)?;
+                }
+                return validate_mutated_document(document);
+            }
             let mut rendered = source.to_owned();
             for mutation in mutations {
                 rendered = render_mutation(&rendered, mutation)?;
@@ -22,12 +61,61 @@ pub(super) fn render_mutation(
         }
         ConfigMutation::SetSetting { key, value } => {
             let mut document = parse_document(source)?;
-            let item = serialize_item(&value)?;
-            settings_table_mut(&mut document)?.insert(key.as_toml_key(), item);
+            apply_setting_mutation(&mut document, ConfigMutation::SetSetting { key, value })?;
             validate_mutated_document(document)
         }
         ConfigMutation::InheritSetting { key } => {
             let mut document = parse_document(source)?;
+            apply_setting_mutation(&mut document, ConfigMutation::InheritSetting { key })?;
+            validate_mutated_document(document)
+        }
+        ConfigMutation::UpdateSnippet(updated) => {
+            let mut config = parse_config_unvalidated(source)?;
+            let snippet = config
+                .expansion
+                .iter_mut()
+                .find(|snippet| snippet.id == updated.id)
+                .ok_or(ConfigError::FormatPreservingEdit)?;
+            *snippet = updated;
+            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
+        }
+        ConfigMutation::AddSnippet(snippet) => {
+            let mut config = parse_config_unvalidated(source)?;
+            config.expansion.push(snippet);
+            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
+        }
+        ConfigMutation::RemoveSnippet { id } => {
+            let mut config = parse_config_unvalidated(source)?;
+            let previous_len = config.expansion.len();
+            config.expansion.retain(|snippet| snippet.id != id);
+            if config.expansion.len() == previous_len {
+                return Err(ConfigError::FormatPreservingEdit);
+            }
+            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
+        }
+        ConfigMutation::AssignMissingIds => {
+            let config = parse_config_unvalidated(source)?;
+            let rendered = super::add_missing_expansion_ids(source, &config)?;
+            Config::parse(&rendered)?;
+            Ok(rendered)
+        }
+        ConfigMutation::RestoreSource { source } => {
+            Config::parse(&source.0)?.validate()?;
+            Ok(source.0.to_string())
+        }
+    }
+}
+
+fn apply_setting_mutation(
+    document: &mut DocumentMut,
+    mutation: ConfigMutation,
+) -> Result<(), ConfigError> {
+    match mutation {
+        ConfigMutation::SetSetting { key, value } => {
+            let item = serialize_item(&value)?;
+            settings_table_mut(document)?.insert(key.as_toml_key(), item);
+        }
+        ConfigMutation::InheritSetting { key } => {
             if let Some(settings) = document.get_mut("settings") {
                 if let Some(table) = settings.as_table_mut() {
                     table.remove(key.as_toml_key());
@@ -39,45 +127,10 @@ pub(super) fn render_mutation(
                     return Err(ConfigError::FormatPreservingEdit);
                 }
             }
-            validate_mutated_document(document)
         }
-        ConfigMutation::UpdateSnippet(updated) => {
-            let mut config = Config::parse(source)?;
-            let snippet = config
-                .expansion
-                .iter_mut()
-                .find(|snippet| snippet.id == updated.id)
-                .ok_or(ConfigError::FormatPreservingEdit)?;
-            *snippet = updated;
-            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
-        }
-        ConfigMutation::AddSnippet(snippet) => {
-            let mut config = Config::parse(source)?;
-            config.expansion.push(snippet);
-            config.validate()?;
-            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
-        }
-        ConfigMutation::RemoveSnippet { id } => {
-            let mut config = Config::parse(source)?;
-            let previous_len = config.expansion.len();
-            config.expansion.retain(|snippet| snippet.id != id);
-            if config.expansion.len() == previous_len {
-                return Err(ConfigError::FormatPreservingEdit);
-            }
-            render_preserving_source(&config, &ConfigRevision(Arc::from(source)))
-        }
-        ConfigMutation::AssignMissingIds => {
-            let config = Config::parse(source)?;
-            let rendered = super::add_missing_expansion_ids(source, &config)?;
-            let parsed = Config::parse(&rendered)?;
-            parsed.validate()?;
-            Ok(rendered)
-        }
-        ConfigMutation::RestoreSource { source } => {
-            Config::parse(&source.0)?.validate()?;
-            Ok(source.0.to_string())
-        }
+        _ => return Err(ConfigError::FormatPreservingEdit),
     }
+    Ok(())
 }
 
 fn parse_document(source: &str) -> Result<DocumentMut, ConfigError> {
@@ -86,9 +139,13 @@ fn parse_document(source: &str) -> Result<DocumentMut, ConfigError> {
         .map_err(|_| ConfigError::FormatPreservingEdit)
 }
 
+fn parse_config_unvalidated(source: &str) -> Result<Config, ConfigError> {
+    toml::from_str(source).map_err(ConfigError::from)
+}
+
 fn validate_mutated_document(document: DocumentMut) -> Result<String, ConfigError> {
     let rendered = document.to_string();
-    Config::parse(&rendered)?.validate()?;
+    Config::parse(&rendered)?;
     Ok(rendered)
 }
 
@@ -96,10 +153,17 @@ fn render_preserving_source(
     updated: &Config,
     expected: &ConfigRevision,
 ) -> Result<String, ConfigError> {
-    updated.validate()?;
-    let original = Config::parse(&expected.0)?;
-    let mut document = expected
-        .0
+    let rendered = render_preserving_source_unvalidated(updated, &expected.0)?;
+    ensure_semantic_round_trip(&rendered, updated)?;
+    Ok(rendered)
+}
+
+fn render_preserving_source_unvalidated(
+    updated: &Config,
+    expected_source: &str,
+) -> Result<String, ConfigError> {
+    let original = parse_config_unvalidated(expected_source)?;
+    let mut document = expected_source
         .parse::<DocumentMut>()
         .map_err(|_| ConfigError::FormatPreservingEdit)?;
     let generated =
@@ -154,9 +218,7 @@ fn render_preserving_source(
         refusal_notifications,
     );
 
-    let rendered = document.to_string();
-    ensure_semantic_round_trip(&rendered, updated)?;
-    Ok(rendered)
+    Ok(document.to_string())
 }
 
 fn ensure_semantic_round_trip(rendered: &str, updated: &Config) -> Result<(), ConfigError> {

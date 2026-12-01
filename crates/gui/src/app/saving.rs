@@ -12,6 +12,27 @@ impl GuiApp {
         let Some(entry) = UndoEntry::between(&previous, &self.config) else {
             return;
         };
+        self.push_undo_entry(entry);
+    }
+
+    fn remember_undo_with_setting_mutation(
+        &mut self,
+        previous: Config,
+        source_before: &toml_edit::DocumentMut,
+        mutation: Option<&wayexpand_core::ConfigMutation>,
+    ) {
+        let Some(entry) = UndoEntry::between_with_setting_mutation(
+            &previous,
+            &self.config,
+            source_before,
+            mutation,
+        ) else {
+            return;
+        };
+        self.push_undo_entry(entry);
+    }
+
+    fn push_undo_entry(&mut self, entry: UndoEntry) {
         if entry.estimated_bytes > MAX_UNDO_BYTES {
             self.undo.clear();
             self.undo_bytes = 0;
@@ -55,6 +76,7 @@ impl GuiApp {
             request_id,
             candidate,
             base: self.config.clone(),
+            base_document: self.config_document.clone(),
             preview_revision: self.preview_revision,
             intent,
             setting_mutation,
@@ -195,7 +217,14 @@ impl GuiApp {
         let Some(failed) = self.failed_save.take() else {
             return;
         };
-        let candidate = if failed.base == self.config {
+        let mutation_conflicts = setting_mutation_conflicts(
+            &failed.base_document,
+            failed.setting_mutation.as_ref(),
+            &self.config_document,
+        );
+        let candidate = if !mutation_conflicts.is_empty() {
+            Err(mutation_conflicts)
+        } else if failed.base == self.config {
             Ok(failed.candidate.clone())
         } else {
             rebase_change(
@@ -279,10 +308,7 @@ impl GuiApp {
     pub(crate) fn finish_save(
         &mut self,
         request_id: u64,
-        result: Result<
-            (wayexpand_core::ConfigRevision, toml_edit::DocumentMut),
-            runtime::SaveFailure,
-        >,
+        result: Result<runtime::CommittedConfig, runtime::SaveFailure>,
     ) {
         let Some(pending) = self.pending_save.take() else {
             return;
@@ -291,7 +317,11 @@ impl GuiApp {
             self.pending_save = Some(pending);
             return;
         }
-        let (revision, document) = match result {
+        let runtime::CommittedConfig {
+            config: candidate,
+            revision,
+            document,
+        } = match result {
             Ok(result) => result,
             Err(runtime::SaveFailure::Conflict) => {
                 // Keep the change (and anything queued behind it), load the
@@ -360,7 +390,6 @@ impl GuiApp {
         self.config_document = document;
         self.config_revision = revision;
         let newer_draft_exists = self.preview_revision != pending.preview_revision;
-        let candidate = pending.candidate;
         // The matcher preview caches a compiled engine. Every committed
         // configuration may change its trigger set or rendering context, so
         // discard that engine before any save intent adopts the new config.
@@ -368,7 +397,11 @@ impl GuiApp {
         match pending.intent {
             SaveIntent::Settings => {
                 let previous = std::mem::replace(&mut self.config, candidate);
-                self.remember_undo(previous);
+                self.remember_undo_with_setting_mutation(
+                    previous,
+                    &pending.base_document,
+                    pending.setting_mutation.as_ref(),
+                );
                 self.settings_buffer = self.config.settings.max_buffer_chars.to_string();
                 self.settings_keystroke_limit =
                     self.config.settings.keystroke_max_chars.to_string();
@@ -466,7 +499,7 @@ impl GuiApp {
                 self.rebuild_search_index();
                 self.remember_undo(previous);
                 let next_selection = (!self.config.expansion.is_empty())
-                    .then_some(index.min(self.config.expansion.len() - 1));
+                    .then(|| index.min(self.config.expansion.len() - 1));
                 self.set_selected_index(next_selection);
                 self.draft = self
                     .selected
@@ -586,6 +619,22 @@ impl GuiApp {
             &snapshot.config,
             Rebase::DetectConflicts,
         );
+        let source_conflicts = setting_mutation_conflicts(
+            &conflicted.base_document,
+            conflicted.setting_mutation.as_ref(),
+            &snapshot.document,
+        );
+        let merged = match (merged, source_conflicts.is_empty()) {
+            (Ok(candidate), true) => Ok(candidate),
+            (Ok(_), false) => Err(source_conflicts),
+            (Err(mut conflicts), false) => {
+                conflicts.extend(source_conflicts);
+                conflicts.sort();
+                conflicts.dedup();
+                Err(conflicts)
+            }
+            (Err(conflicts), true) => Err(conflicts),
+        };
         // Adopt the disk version as the base either way, so no later save
         // can overwrite the external edit without the user seeing it.
         self.config = snapshot.config;
@@ -602,6 +651,7 @@ impl GuiApp {
                 let mut merged = PendingSave {
                     candidate,
                     base,
+                    base_document: self.config_document.clone(),
                     ..conflicted
                 };
                 if let Some(queued) = self.queued_save.take() {
@@ -683,7 +733,8 @@ impl GuiApp {
                 return;
             }
         };
-        self.queue_save_config(restored, SaveIntent::Undo);
+        let inverse_setting_mutation = entry.inverse_setting_mutation();
+        self.queue_save_config_with_mutation(restored, SaveIntent::Undo, inverse_setting_mutation);
     }
 }
 
@@ -711,10 +762,133 @@ fn combine_changes(earlier: PendingSave, later: PendingSave) -> PendingSave {
     PendingSave {
         candidate,
         base: earlier.base,
+        base_document: earlier.base_document,
         setting_mutation,
         attempts: earlier.attempts.max(later.attempts),
         ..later
     }
+}
+
+/// Report conflicts for source-presence mutations, which typed `Config`
+/// comparisons cannot see when an absent setting and its default deserialize
+/// to the same value. An external edit is safe to merge only if it left the
+/// key as it was or independently made the same requested source-level edit.
+fn setting_mutation_conflicts(
+    base: &toml_edit::DocumentMut,
+    mutation: Option<&wayexpand_core::ConfigMutation>,
+    current: &toml_edit::DocumentMut,
+) -> Vec<String> {
+    fn visit(
+        base: &toml_edit::DocumentMut,
+        mutation: &wayexpand_core::ConfigMutation,
+        current: &toml_edit::DocumentMut,
+        conflicts: &mut Vec<String>,
+    ) {
+        use wayexpand_core::ConfigMutation;
+        match mutation {
+            ConfigMutation::Batch(mutations) => {
+                for mutation in mutations {
+                    visit(base, mutation, current, conflicts);
+                }
+            }
+            ConfigMutation::SetSetting { key, value } => {
+                check_setting_source_conflict(base, current, *key, Some(value), conflicts);
+            }
+            ConfigMutation::InheritSetting { key } => {
+                check_setting_source_conflict(base, current, *key, None, conflicts);
+            }
+            _ => {}
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    if let Some(mutation) = mutation {
+        visit(base, mutation, current, &mut conflicts);
+    }
+    conflicts.sort();
+    conflicts.dedup();
+    conflicts
+}
+
+fn check_setting_source_conflict(
+    base: &toml_edit::DocumentMut,
+    current: &toml_edit::DocumentMut,
+    key: wayexpand_core::SettingKey,
+    desired: Option<&toml::Value>,
+    conflicts: &mut Vec<String>,
+) {
+    let base_value = source_setting_value(base, key);
+    let current_value = source_setting_value(current, key);
+    let desired = desired.cloned();
+    if base_value.is_err()
+        || current_value.is_err()
+        || (current_value.as_ref().ok() != base_value.as_ref().ok()
+            && current_value.as_ref().ok() != Some(&desired))
+    {
+        conflicts.push(key.as_toml_key().to_owned());
+    }
+}
+
+/// `Ok(None)` means the key is absent; `Err(())` means malformed source that
+/// must be treated as a conflict rather than authorizing a setting replay.
+fn source_setting_value(
+    document: &toml_edit::DocumentMut,
+    key: wayexpand_core::SettingKey,
+) -> Result<Option<toml::Value>, ()> {
+    let Some(item) = document
+        .get("settings")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|settings| settings.get(key.as_toml_key()))
+    else {
+        return Ok(None);
+    };
+    let wrapped = format!("value = {item}");
+    let parsed = toml::from_str::<toml::Value>(&wrapped).map_err(|_| ())?;
+    parsed.get("value").cloned().map(Some).ok_or(())
+}
+
+fn inverse_setting_mutations(
+    source_before: &toml_edit::DocumentMut,
+    mutation: Option<&wayexpand_core::ConfigMutation>,
+) -> Vec<wayexpand_core::ConfigMutation> {
+    fn visit(
+        source_before: &toml_edit::DocumentMut,
+        mutation: &wayexpand_core::ConfigMutation,
+        inverse: &mut Vec<wayexpand_core::ConfigMutation>,
+    ) {
+        use wayexpand_core::ConfigMutation;
+        match mutation {
+            ConfigMutation::Batch(mutations) => {
+                for mutation in mutations {
+                    visit(source_before, mutation, inverse);
+                }
+            }
+            ConfigMutation::SetSetting { key, .. } | ConfigMutation::InheritSetting { key } => {
+                let restored = match source_setting_value(source_before, *key) {
+                    Ok(Some(value)) => ConfigMutation::SetSetting { key: *key, value },
+                    Ok(None) | Err(()) => ConfigMutation::InheritSetting { key: *key },
+                };
+                // A setting can occur more than once in a batch. Keep only
+                // the original source state and emit one inverse operation.
+                if let Some(existing) = inverse.iter_mut().find(|existing| match existing {
+                    ConfigMutation::SetSetting { key: existing, .. }
+                    | ConfigMutation::InheritSetting { key: existing } => existing == key,
+                    _ => false,
+                }) {
+                    *existing = restored;
+                } else {
+                    inverse.push(restored);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut inverse = Vec::new();
+    if let Some(mutation) = mutation {
+        visit(source_before, mutation, &mut inverse);
+    }
+    inverse
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -917,11 +1091,21 @@ pub(crate) struct UndoEntry {
     prior_hotkeys: Option<Vec<wayexpand_core::HotkeyConfig>>,
     prior_settings: Option<Settings>,
     prior_organization: Option<OrganizationPolicy>,
+    inverse_setting_mutations: Vec<wayexpand_core::ConfigMutation>,
     estimated_bytes: usize,
 }
 
 impl UndoEntry {
     pub(crate) fn between(previous: &Config, current: &Config) -> Option<Self> {
+        Self::between_with_setting_mutation(previous, current, &toml_edit::DocumentMut::new(), None)
+    }
+
+    fn between_with_setting_mutation(
+        previous: &Config,
+        current: &Config,
+        source_before: &toml_edit::DocumentMut,
+        mutation: Option<&wayexpand_core::ConfigMutation>,
+    ) -> Option<Self> {
         let current_by_id: std::collections::HashMap<_, _> = current
             .expansion
             .iter()
@@ -953,12 +1137,14 @@ impl UndoEntry {
             (previous.settings != current.settings).then(|| previous.settings.clone());
         let prior_organization =
             (previous.organization != current.organization).then(|| previous.organization.clone());
+        let inverse_setting_mutations = inverse_setting_mutations(source_before, mutation);
 
         if prior_expansions.is_empty()
             && prior_order.is_none()
             && prior_hotkeys.is_none()
             && prior_settings.is_none()
             && prior_organization.is_none()
+            && inverse_setting_mutations.is_empty()
         {
             return None;
         }
@@ -969,10 +1155,19 @@ impl UndoEntry {
             prior_hotkeys,
             prior_settings,
             prior_organization,
+            inverse_setting_mutations,
             estimated_bytes: 0,
         };
         entry.estimated_bytes = entry.estimate_retained_bytes();
         Some(entry)
+    }
+
+    fn inverse_setting_mutation(&self) -> Option<wayexpand_core::ConfigMutation> {
+        match self.inverse_setting_mutations.as_slice() {
+            [] => None,
+            [mutation] => Some(mutation.clone()),
+            mutations => Some(wayexpand_core::ConfigMutation::Batch(mutations.to_vec())),
+        }
     }
 
     pub(crate) fn restore(&self, current: &Config) -> Result<Config, String> {
@@ -1096,6 +1291,19 @@ impl UndoEntry {
                     .as_ref()
                     .map_or(0, serialized_estimate),
             );
+        let inverse_bytes = self
+            .inverse_setting_mutations
+            .iter()
+            .map(|mutation| match mutation {
+                wayexpand_core::ConfigMutation::SetSetting { key, value } => key
+                    .as_toml_key()
+                    .len()
+                    .saturating_add(serialized_estimate(value)),
+                wayexpand_core::ConfigMutation::InheritSetting { key } => key.as_toml_key().len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        let payload = payload.saturating_add(inverse_bytes);
         structural.saturating_add(payload)
     }
 }

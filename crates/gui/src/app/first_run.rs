@@ -2212,6 +2212,7 @@ mod tests {
             request_id: 0,
             candidate: app.config.clone(),
             base: app.config.clone(),
+            base_document: app.config_document.clone(),
             preview_revision: 0,
             intent: crate::SaveIntent::Settings,
             setting_mutation: None,

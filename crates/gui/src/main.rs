@@ -582,7 +582,8 @@ struct GuiApp {
     /// even when it equals the typed default (`Off`).
     settings_compatibility_inherit: bool,
     settings_compatibility_effective: String,
-    settings_compatibility_effective_mode: wayexpand_core::CompatibilityMode,
+    settings_compatibility_effective_mode: Option<wayexpand_core::CompatibilityMode>,
+    settings_compatibility_generation: u64,
     settings_keystroke_limit: String,
     settings_terminal_paste: wayexpand_core::TerminalPaste,
     settings_refusal_notifications: bool,
@@ -846,6 +847,10 @@ struct PendingSave {
     /// difference between the two is the change; it is replayed onto newer
     /// configurations rather than writing a stale whole-file snapshot.
     base: Config,
+    /// Source-level baseline needed to detect conflicts for field-presence
+    /// mutations whose typed values can be identical (for example absent vs
+    /// explicitly configured Off).
+    base_document: toml_edit::DocumentMut,
     preview_revision: u64,
     intent: SaveIntent,
     /// A source-presence mutation that cannot be represented by comparing
@@ -929,7 +934,8 @@ impl GuiApp {
             .and_then(|settings| settings.get("compatibility_mode"))
             .is_none();
         let settings_compatibility_effective = String::new();
-        let settings_compatibility_effective_mode = wayexpand_core::CompatibilityMode::Off;
+        let settings_compatibility_effective_mode = None;
+        let settings_compatibility_generation = 0;
         let settings_keystroke_limit = config.settings.keystroke_max_chars.to_string();
         let settings_terminal_paste = config.settings.terminal_paste;
         let settings_refusal_notifications = config.settings.refusal_notifications;
@@ -1089,6 +1095,7 @@ impl GuiApp {
             settings_compatibility_inherit,
             settings_compatibility_effective,
             settings_compatibility_effective_mode,
+            settings_compatibility_generation,
             settings_keystroke_limit,
             settings_terminal_paste,
             settings_refusal_notifications,

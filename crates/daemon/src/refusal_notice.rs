@@ -387,22 +387,20 @@ fn notification_action_listener() {
                         ) =>
                     {
                         let result = crate::clipboard::copy_text(content.text);
-                        report_copy_result_async(id, result);
+                        report_copy_result_async(result);
                     }
-                    Ok(_) => report_copy_result_async(
-                        id,
-                        immediate_copy_result(crate::clipboard::CopyResult::Rejected(
+                    Ok(_) => report_copy_result_async(immediate_copy_result(
+                        crate::clipboard::CopyResult::Rejected(
                             "organization policy does not permit clipboard export",
-                        )),
-                    ),
+                        ),
+                    )),
                     Err(error) => {
                         debug!(%error, "clipboard copy action refused because organization policy is unavailable");
-                        report_copy_result_async(
-                            id,
-                            immediate_copy_result(crate::clipboard::CopyResult::Failed(
+                        report_copy_result_async(immediate_copy_result(
+                            crate::clipboard::CopyResult::Failed(
                                 "organization policy could not be checked",
-                            )),
-                        );
+                            ),
+                        ));
                     }
                 }
             }
@@ -422,7 +420,7 @@ fn immediate_copy_result(
 /// Wait outside the D-Bus action listener, then tell the user whether the
 /// explicit copy action reached clipboard ownership. The notification never
 /// includes the copied text.
-fn report_copy_result_async(replaces: u32, result: crate::clipboard::CopyResultReceiver) {
+fn report_copy_result_async(result: crate::clipboard::CopyResultReceiver) {
     if let Err(error) = std::thread::Builder::new()
         .name("wayexpand-copy-result".into())
         .spawn(move || {
@@ -432,7 +430,10 @@ fn report_copy_result_async(replaces: u32, result: crate::clipboard::CopyResultR
                 ),
             );
             let (summary, body) = copy_result_notice(result);
-            if let Err(error) = show_copy_result(replaces, summary, &body) {
+            // A delayed result belongs to an earlier refusal action. Show it
+            // separately so it cannot replace a newer refusal notification
+            // and remove that notification's copy action.
+            if let Err(error) = show_copy_result(summary, &body) {
                 debug!(%error, "could not report clipboard copy result");
             }
         })
@@ -464,14 +465,14 @@ fn copy_result_notice(result: crate::clipboard::CopyResult) -> (&'static str, St
     (summary, body)
 }
 
-fn show_copy_result(replaces: u32, summary: &str, body: &str) -> zbus::Result<()> {
+fn show_copy_result(summary: &str, body: &str) -> zbus::Result<()> {
     let connection = session()?;
     let hints: HashMap<&str, Value> = HashMap::new();
     Proxy::new(&connection, DESTINATION, PATH, INTERFACE)?.call::<_, _, ()>(
         "Notify",
         &(
             "WayExpand",
-            replaces,
+            0u32,
             "wayexpand",
             summary,
             body,

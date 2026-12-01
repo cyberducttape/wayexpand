@@ -1206,6 +1206,7 @@ fn changes_queued_behind_a_save_in_flight_are_all_kept() {
         request_id: 9,
         candidate: first.clone(),
         base: app.config.clone(),
+        base_document: app.config_document.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Snippet {
             is_new: false,
@@ -1620,6 +1621,7 @@ fn undo_is_refused_while_a_save_is_in_flight() {
         request_id: 7,
         candidate: candidate.clone(),
         base: app.config.clone(),
+        base_document: app.config_document.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Undo,
         setting_mutation: None,
@@ -1629,7 +1631,11 @@ fn undo_is_refused_while_a_save_is_in_flight() {
     assert!(app.queued_save.is_none());
     assert_eq!(app.undo.len(), 1);
 
-    let completed = (app.config_revision.clone(), app.config_document.clone());
+    let completed = runtime::CommittedConfig {
+        config: candidate,
+        revision: app.config_revision.clone(),
+        document: app.config_document.clone(),
+    };
     app.finish_save(7, Ok(completed));
     assert!(app.undo.is_empty());
     assert_eq!(app.config.expansion[0].replacement, "before");
@@ -1674,6 +1680,7 @@ fn a_save_that_finishes_after_newer_edits_still_updates_the_loaded_config() {
         request_id: 41,
         candidate: candidate.clone(),
         base: app.config.clone(),
+        base_document: app.config_document.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Snippet {
             is_new: false,
@@ -1804,6 +1811,13 @@ fn compatibility_consent_is_saved_and_withdrawn_from_the_settings_editor() {
     fs::create_dir(&directory).unwrap();
     fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
     let path = directory.join("expansions.toml");
+    let initial = Config {
+        expansion: vec![import_expansion(":hello", "Hello")],
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    initial.save_atomic(&path).unwrap();
     let mut app = GuiApp::load(path.clone()).unwrap();
 
     app.open_settings();
@@ -1836,9 +1850,37 @@ fn compatibility_consent_is_saved_and_withdrawn_from_the_settings_editor() {
     assert!(!app.settings_compatibility_inherit);
     app.settings_compatibility_inherit = true;
     app.save_settings(&egui::Context::default());
-    assert!(!fs::read_to_string(&path)
-        .unwrap()
-        .contains("compatibility_mode"));
+
+    let committed = Config::load_versioned(&path).unwrap();
+    assert!(!committed.source().contains("compatibility_mode"));
+    assert_eq!(
+        app.config.settings.compatibility_mode,
+        wayexpand_core::CompatibilityMode::Off
+    );
+    assert_eq!(app.config_revision, committed.revision);
+    assert_eq!(app.config_document.to_string(), committed.source());
+
+    let mut unrelated_edit = app.config.clone();
+    unrelated_edit.expansion[0].description = "Updated after inheritance".into();
+    assert!(app.queue_save_config(
+        unrelated_edit,
+        SaveIntent::Snippet {
+            is_new: false,
+            index: 0,
+        }
+    ));
+    let committed = Config::load_versioned(&path).unwrap();
+    assert!(!committed.source().contains("compatibility_mode"));
+    assert_eq!(
+        app.config.settings.compatibility_mode,
+        wayexpand_core::CompatibilityMode::Off
+    );
+    assert_eq!(
+        app.config.expansion[0].description,
+        "Updated after inheritance"
+    );
+    assert_eq!(app.config_revision, committed.revision);
+    assert_eq!(app.config_document.to_string(), committed.source());
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -2839,7 +2881,10 @@ fn runtime_disconnect_applies_queued_save_completion_before_retaining_pending_ed
     let request_id = app.pending_save.as_ref().unwrap().request_id;
     let result = runtime::save_config(path.clone(), candidate, app.config_revision.clone(), None);
     completion_sender
-        .send(runtime::Completion::ConfigSaved { request_id, result })
+        .send(runtime::Completion::ConfigSaved {
+            request_id,
+            result: Box::new(result),
+        })
         .unwrap();
     drop(completion_sender);
 
@@ -3906,6 +3951,7 @@ fn queued_edits_survive_an_overlapping_external_conflict() {
         request_id: 1,
         candidate: conflicted_candidate,
         base: base.clone(),
+        base_document: app.config_document.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Snippet {
             is_new: false,
@@ -3918,6 +3964,7 @@ fn queued_edits_survive_an_overlapping_external_conflict() {
         request_id: 2,
         candidate: later_candidate,
         base,
+        base_document: app.config_document.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Snippet {
             is_new: false,
@@ -3942,6 +3989,85 @@ fn queued_edits_survive_an_overlapping_external_conflict() {
     assert!(app.queued_save.is_none());
     assert_eq!(app.config.expansion[0].replacement, "external edit");
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn source_presence_mutations_conflict_with_external_compatibility_changes() {
+    for (case, base_is_explicit_off, mutation) in [
+        (
+            "explicit-off",
+            false,
+            wayexpand_core::ConfigMutation::SetSetting {
+                key: wayexpand_core::SettingKey::CompatibilityMode,
+                value: toml::Value::String("off".into()),
+            },
+        ),
+        (
+            "inherit",
+            true,
+            wayexpand_core::ConfigMutation::InheritSetting {
+                key: wayexpand_core::SettingKey::CompatibilityMode,
+            },
+        ),
+    ] {
+        let (path, mut app) = failed_save_test_app(&format!("source-mutation-conflict-{case}"));
+        if base_is_explicit_off {
+            let source = fs::read_to_string(&path).unwrap();
+            let source = source.replacen(
+                "[settings]\n",
+                "[settings]\ncompatibility_mode = \"off\"\n",
+                1,
+            );
+            fs::write(&path, source).unwrap();
+            app.apply_reload_snapshot(runtime::load_config_snapshot(path.clone()).unwrap());
+        }
+
+        let base = app.config.clone();
+        let mut candidate = base.clone();
+        candidate.settings.compatibility_mode = wayexpand_core::CompatibilityMode::Off;
+        app.conflicted_save = Some(PendingSave {
+            request_id: 11,
+            candidate,
+            base,
+            base_document: app.config_document.clone(),
+            preview_revision: app.preview_revision,
+            intent: SaveIntent::Settings,
+            setting_mutation: Some(mutation),
+            attempts: 0,
+        });
+
+        let mut external = app.config.clone();
+        external.settings.compatibility_mode = wayexpand_core::CompatibilityMode::TrackedFocus;
+        external.save_atomic(&path).unwrap();
+        let external_snapshot = runtime::load_config_snapshot(path.clone()).unwrap();
+        app.resolve_conflicted_save(external_snapshot);
+
+        assert_eq!(
+            app.config.settings.compatibility_mode,
+            wayexpand_core::CompatibilityMode::TrackedFocus,
+            "the external safety preference must remain active in {case}"
+        );
+        assert!(
+            app.failed_save.is_some(),
+            "the {case} choice needs conflict review"
+        );
+        assert!(app.status.text().contains("compatibility_mode"));
+        assert_eq!(
+            Config::load(&path).unwrap().settings.compatibility_mode,
+            wayexpand_core::CompatibilityMode::TrackedFocus
+        );
+
+        app.retry_failed_save();
+        assert!(
+            app.failed_save.is_some(),
+            "retry must not replay {case} silently"
+        );
+        assert_eq!(
+            Config::load(&path).unwrap().settings.compatibility_mode,
+            wayexpand_core::CompatibilityMode::TrackedFocus
+        );
+        fs::remove_file(path).unwrap();
+    }
 }
 
 #[test]
@@ -3978,6 +4104,7 @@ fn a_failed_write_is_kept_until_it_is_discarded() {
         request_id: 5,
         candidate: settings_change(&app),
         base: app.config.clone(),
+        base_document: app.config_document.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Settings,
         setting_mutation: None,
@@ -4008,6 +4135,7 @@ fn a_change_that_outlasts_the_busy_retries_is_kept() {
         request_id: 6,
         candidate: settings_change(&app),
         base: app.config.clone(),
+        base_document: app.config_document.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Settings,
         setting_mutation: None,
@@ -4035,6 +4163,7 @@ fn retrying_a_kept_change_reports_overlap_with_an_external_edit() {
         request_id: 7,
         candidate,
         base: app.config.clone(),
+        base_document: app.config_document.clone(),
         preview_revision: app.preview_revision,
         intent: SaveIntent::Snippet {
             is_new: false,
