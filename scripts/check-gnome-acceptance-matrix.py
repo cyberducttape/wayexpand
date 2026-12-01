@@ -44,6 +44,7 @@ REQUIRED_LIFECYCLE = {
     "component-registration",
     "gnome-source-registration-and-activation",
     "real-trigger-replacement",
+    "physical-input-during-replacement",
     "unicode-replacement",
     "multiple-layout-switching",
     "password-field-refusal",
