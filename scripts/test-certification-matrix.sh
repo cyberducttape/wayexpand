@@ -38,7 +38,7 @@ jq -e '
   ([.platforms[].id] | sort == ["fedora-45-gnome51", "ubuntu-24.04-gnome", "ubuntu-26.04-gnome"]) and
   ([.platforms[] | select(.id == "fedora-45-gnome51" and .gnome_shell == "51.x" and (.automated_extension_runtime_compatibility | contains("not desktop route certification")))] | length == 1) and
   (.application_classes | sort == ["browser-chromium", "browser-firefox", "electron", "gtk3", "gtk4", "qt", "terminal"]) and
-  ([.required_lifecycle_scenarios[]] | unique | sort == ["clean-user-install", "component-registration", "gnome-source-registration-and-activation", "logout-login-persistence", "multiple-layout-switching", "package-upgrade-preserves-input-sources", "password-field-refusal", "real-trigger-replacement", "shell-restart-and-extension-reload", "switch-away-and-back", "unicode-replacement", "uninstall-preserves-original-desktop-settings", "uninstall-removes-wayexpand-components"]) and
+  ([.required_lifecycle_scenarios[]] | unique | sort == ["clean-user-install", "component-registration", "gnome-source-registration-and-activation", "logout-login-persistence", "multiple-layout-switching", "package-upgrade-preserves-input-sources", "password-field-refusal", "physical-input-during-replacement", "real-trigger-replacement", "screen-lock-and-unlock", "shell-restart-and-extension-reload", "switch-away-and-back", "unicode-replacement", "uninstall-preserves-original-desktop-settings", "uninstall-removes-wayexpand-components"]) and
   (.evidence_requirement | contains("exact package") and contains("GNOME Shell version") and contains("physical-session evidence"))
 ' "$gnome_ibus_matrix" >/dev/null
 

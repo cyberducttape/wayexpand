@@ -267,6 +267,14 @@ impl GuardState {
             .map_or(FocusCheck::Unconfirmed, |witness| witness.check(stamp))
     }
 
+    fn verify_focus_at(&self, stamp: FocusStamp) -> FocusCheck {
+        self.witness
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or(FocusCheck::Unconfirmed, |witness| witness.verify(stamp))
+    }
+
     fn begin_output_transaction(&self) {
         let mode_state = self.mode_state.load(Ordering::Acquire);
         let mode = Self::mode_from_state(mode_state);
@@ -318,7 +326,11 @@ impl GuardState {
         if capabilities.replacement_admission(mode) == ReplacementAdmission::Refused {
             return Err(Refusal::CompatibilityModeOff);
         }
-        match (self.focus(), mode) {
+        let stamp = *self
+            .stamp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match (self.verify_focus_at(stamp), mode) {
             (FocusCheck::Unchanged, _) => Ok(()),
             (FocusCheck::Changed, _) => Err(Refusal::FocusChanged),
             (FocusCheck::Unconfirmed, CompatibilityMode::UntrackedFocus) => Ok(()),

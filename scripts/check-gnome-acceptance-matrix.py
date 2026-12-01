@@ -26,6 +26,7 @@ REQUIRED_APPLICATIONS = {
 }
 REQUIRED_SCENARIOS = {
     "real-trigger-replacement",
+    "physical-input-during-replacement",
     "unicode-replacement",
     "multiple-layout-switching",
     "password-field-refusal",
@@ -43,10 +44,12 @@ REQUIRED_LIFECYCLE = {
     "component-registration",
     "gnome-source-registration-and-activation",
     "real-trigger-replacement",
+    "physical-input-during-replacement",
     "unicode-replacement",
     "multiple-layout-switching",
     "password-field-refusal",
     "switch-away-and-back",
+    "screen-lock-and-unlock",
     "logout-login-persistence",
     "shell-restart-and-extension-reload",
     "package-upgrade-preserves-input-sources",

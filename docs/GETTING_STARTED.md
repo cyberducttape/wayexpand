@@ -307,8 +307,14 @@ IPC socket, so `app_filter` works there; river has no window tracking yet.
   systemd integration (for example uwsm) export it. Otherwise run
   `systemctl --user import-environment SWAYSOCK` (or
   `HYPRLAND_INSTANCE_SIGNATURE`) from the compositor's startup config.
-  Tracking is experimental: Sway's is exercised by a headless CI session,
-  Hyprland's by a nested developer-run session (`scripts/test-hyprland-e2e.sh`).
+  Tracking is experimental and best-effort, not proof of the actual keyboard
+  destination. On Hyprland, any mapped layer surface temporarily clears the
+  tracked window identity; app-filtered expansions and tracked-focus
+  compatibility replacements remain unavailable until a fresh compositor
+  snapshot confirms no layers remain. Explicit `untracked-focus` consent keeps
+  its separately documented behavior.
+  Sway's tracker is exercised by a headless CI session, Hyprland's by a nested
+  developer-run session (`scripts/test-hyprland-e2e.sh`).
 - ⏳ river: no window tracking; app filters fail closed
 - ⚠️ Password field detection requires input-method-v2
 

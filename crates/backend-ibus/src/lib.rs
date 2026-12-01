@@ -61,7 +61,6 @@ pub const IBUS_CAP_SURROUNDING_TEXT: u32 = 1 << 5;
 // IBusInputPurpose / IBusInputHints values from ibustypes.h.
 const IBUS_INPUT_PURPOSE_PASSWORD: u32 = 8;
 const IBUS_INPUT_PURPOSE_PIN: u32 = 9;
-const IBUS_INPUT_PURPOSE_LAST_KNOWN: u32 = 13; // IBUS_INPUT_PURPOSE_DATETIME
 const IBUS_INPUT_HINT_PRIVATE: u32 = 1 << 11;
 const IBUS_INPUT_HINT_HIDDEN_TEXT: u32 = 1 << 12;
 
@@ -79,14 +78,14 @@ use text::{keysym_to_char, replacement_actions, SurroundingText};
 mod policy;
 
 /// Whether an IBus content type must disable capture. Password and PIN
-/// purposes, the private and hidden-text hints, and any purpose newer than
-/// this build knows are all treated as sensitive: unknown means sensitive.
+/// purposes and the private and hidden-text hints disable capture. IBus
+/// specifies that unknown purpose values are free-form, so future values are
+/// not treated as sensitive by default.
 pub fn content_type_is_sensitive(purpose: u32, hints: u32) -> bool {
     matches!(
         purpose,
         IBUS_INPUT_PURPOSE_PASSWORD | IBUS_INPUT_PURPOSE_PIN
-    ) || purpose > IBUS_INPUT_PURPOSE_LAST_KNOWN
-        || hints & (IBUS_INPUT_HINT_PRIVATE | IBUS_INPUT_HINT_HIDDEN_TEXT) != 0
+    ) || hints & (IBUS_INPUT_HINT_PRIVATE | IBUS_INPUT_HINT_HIDDEN_TEXT) != 0
 }
 
 /// Output guarantees of the IBus route. Delete and commit are two separate
@@ -2314,8 +2313,8 @@ timeout_ms = 1000
             (DATETIME, 0, false),
             (PASSWORD, 0, true),
             (PIN, 0, true),
-            (UNKNOWN, 0, true),
-            (u32::MAX, 0, true),
+            (UNKNOWN, 0, false),
+            (u32::MAX, 0, false),
             (0, PRIVATE, true),
             (0, HIDDEN_TEXT, true),
             (0, 1 << 0, false),

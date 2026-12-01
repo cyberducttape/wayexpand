@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RESULTS = {"p": "pass", "f": "fail", "u": "unsupported"}
 APPLICATION_EXERCISES = {
     "real-trigger-replacement": "In an ordinary empty text field, type the configured test trigger once. Check capture, removal, one replacement, and retained focus below.",
+    "physical-input-during-replacement": "In an empty scratch field, repeatedly type a harmless marker with the physical keyboard while a harmless trigger is being replaced. Record any lost, duplicated, reordered, or corrupted text. This probes interleaving; passing samples do not make a separate delete-and-commit route atomic or certify it.",
     "unicode-replacement": "Expand a harmless test snippet containing non-ASCII text and compare the full output with its expected value.",
     "multiple-layout-switching": "Switch among the installed US, German, and French layouts; verify the expected trigger behavior after each switch and on return.",
     "password-field-refusal": "In a password-purpose field, type only a harmless test trigger. Confirm it passes through unchanged and no replacement occurs.",
@@ -29,6 +30,7 @@ LIFECYCLE_EXERCISES = {
     "multiple-layout-switching": "Switch between the installed layouts and back to WayExpand; record each observed state.",
     "password-field-refusal": "Confirm a harmless trigger passes unchanged in a password-purpose field.",
     "switch-away-and-back": "Select another input source, type normally, then return to WayExpand and verify the source and test behavior.",
+    "screen-lock-and-unlock": "Lock the GNOME session while WayExpand is active, unlock it, then verify the selected input source, extension state, focus identity, and harmless trigger behavior recover. Do not test with secrets.",
     "logout-login-persistence": "Log out and back in; verify registration, selected source, and setup state persist as expected.",
     "shell-restart-and-extension-reload": "Restart GNOME Shell or reload the extension using the supported session procedure; verify route recovery.",
     "package-upgrade-preserves-input-sources": "Upgrade the package and verify GNOME input-source settings and component registration remain valid.",

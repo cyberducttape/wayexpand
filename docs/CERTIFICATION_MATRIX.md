@@ -123,11 +123,13 @@ coverage required before making GNOME IBus support claims. It explicitly
 requires Fedora 45/GNOME 51 and Ubuntu 24.04/26.04, with separate GTK 3, GTK 4,
 Qt, Firefox, Chromium, Electron, and terminal results for each declared
 keyboard profile (`us`, `de`, `fr`, `altgr`, and active layout switching). Each
-application/profile combination needs real replacement, Unicode,
-password-field refusal, layout-switching, and focus-change results;
-each platform also needs source activation, multiple-layout switching,
-logout/login persistence, Shell/extension restart, package upgrade, and
-uninstall results. `scripts/check-gnome-acceptance-matrix.py` checks that the
+application/profile combination needs real replacement, physical input during
+replacement, Unicode, password-field refusal, layout-switching, and
+focus-change results; the interleaving check probes behavior but cannot prove
+atomicity for IBus's separate delete-and-commit contract. Each platform also
+needs source activation, multiple-layout switching, screen lock/unlock
+recovery, logout/login persistence, Shell/extension restart, package upgrade,
+and uninstall results. `scripts/check-gnome-acceptance-matrix.py` checks that the
 plan retains every required cell and validates reviewed per-platform JSON
 reports without accepting missing or unsupported cells as passes. Each
 application result is a separate scenario × keyboard-profile cell and links to
@@ -493,8 +495,13 @@ expansions fail closed. See the generated route table and
 
 Focused-window tracking reads Hyprland's event socket
 (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock`) and
-resolves each focus change with `j/activewindow`. Hyprland cannot run
-headless without a GPU, so CI has no Hyprland job; the developer-run
+resolves each focus change with `j/activewindow`, with periodic reconciliation
+against `j/layers`. Any mapped layer surface suppresses the normal-window
+identity until a fresh snapshot confirms that no layers remain. This is
+deliberately conservative: Hyprland IPC does not prove which surface currently
+receives keyboard input, so its window identity is best-effort, not a verified
+insertion destination. Hyprland cannot run headless without a GPU, so CI has
+no Hyprland job; the developer-run
 `scripts/test-hyprland-e2e.sh` runs a private Hyprland nested in a Wayland
 session, where tracked focus, app filters and input-method-v2 with
 virtual-keyboard pass-through pass on Hyprland 0.53.3. Without
