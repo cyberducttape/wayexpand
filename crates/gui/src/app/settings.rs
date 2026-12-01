@@ -252,13 +252,11 @@ impl GuiApp {
             setting_preference_mutation(
                 wayexpand_core::SettingKey::UndoChord,
                 self.settings_undo_chord_inherit,
-                toml::Value::String(
-                    undo_chord_input
-                        .is_empty()
-                        .then_some("off")
-                        .unwrap_or(undo_chord_input)
-                        .to_owned(),
-                ),
+                toml::Value::String(if undo_chord_input.is_empty() {
+                    "off".to_owned()
+                } else {
+                    undo_chord_input.to_owned()
+                }),
             ),
             setting_preference_mutation(
                 wayexpand_core::SettingKey::KeystrokeMaxChars,
