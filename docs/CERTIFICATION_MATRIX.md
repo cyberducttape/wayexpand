@@ -123,11 +123,13 @@ coverage required before making GNOME IBus support claims. It explicitly
 requires Fedora 45/GNOME 51 and Ubuntu 24.04/26.04, with separate GTK 3, GTK 4,
 Qt, Firefox, Chromium, Electron, and terminal results for each declared
 keyboard profile (`us`, `de`, `fr`, `altgr`, and active layout switching). Each
-application/profile combination needs real replacement, Unicode,
-password-field refusal, layout-switching, and focus-change results;
-each platform also needs source activation, multiple-layout switching,
-logout/login persistence, Shell/extension restart, package upgrade, and
-uninstall results. `scripts/check-gnome-acceptance-matrix.py` checks that the
+application/profile combination needs real replacement, physical input during
+replacement, Unicode, password-field refusal, layout-switching, and
+focus-change results; the interleaving check probes behavior but cannot prove
+atomicity for IBus's separate delete-and-commit contract. Each platform also
+needs source activation, multiple-layout switching, screen lock/unlock
+recovery, logout/login persistence, Shell/extension restart, package upgrade,
+and uninstall results. `scripts/check-gnome-acceptance-matrix.py` checks that the
 plan retains every required cell and validates reviewed per-platform JSON
 reports without accepting missing or unsupported cells as passes. Each
 application result is a separate scenario × keyboard-profile cell and links to
