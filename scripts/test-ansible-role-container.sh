@@ -48,7 +48,30 @@ docker run --rm \
         export DEBIAN_FRONTEND=noninteractive
         sh /tmp/use-https-ubuntu-mirrors.sh
         apt-get update
-        apt-get install -y --no-install-recommends ansible-core
+        install_ansible_core() {
+            attempt=1
+            while :; do
+                if apt-get install -y --no-install-recommends ansible-core \
+                    >/tmp/wayexpand-ansible-install.log 2>&1; then
+                    cat /tmp/wayexpand-ansible-install.log
+                    return 0
+                else
+                    status=$?
+                fi
+                cat /tmp/wayexpand-ansible-install.log >&2
+                if [ "$attempt" -ge 2 ] || ! grep -Eq \
+                    "Connection failed|Connection timed out|Temporary failure resolving|Could not connect|Failed to fetch" \
+                    /tmp/wayexpand-ansible-install.log; then
+                    return "$status"
+                fi
+                printf "%s\n" \
+                    "Ubuntu package download failed transiently; refreshing indexes and retrying Ansible install once." \
+                    >&2
+                apt-get update
+                attempt=$((attempt + 1))
+            done
+        }
+        install_ansible_core
         ansible-playbook --syntax-check -i localhost, site.yml
         if ! first=$(ansible-playbook -i localhost, site.yml); then
             # Ubuntu archive indexes and their mirrors can briefly disagree
