@@ -13,7 +13,7 @@
 //! reason and text with a non-blocking send.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,8 @@ const COPY_ACTION: &str = "copy";
 /// zeroized afterwards, or as soon as a newer refusal replaces it.
 const COPY_WINDOW: Duration = Duration::from_secs(120);
 const DBUS_TIMEOUT: Duration = Duration::from_secs(2);
+const COPY_RESULT_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+const COPY_RESULT_QUEUE_CAPACITY: usize = 16;
 
 /// Why the route refused a snippet, as the notification explains it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,8 +167,21 @@ struct Copyable {
     until: Instant,
 }
 
+struct CopyResultJob {
+    notice_id: u32,
+    result: crate::clipboard::CopyResultReceiver,
+    deadline: Instant,
+}
+
+#[derive(Default)]
+struct CopyReporterState {
+    generation: u64,
+    sender: Option<SyncSender<CopyResultJob>>,
+}
+
 static COPYABLE: Mutex<Option<Copyable>> = Mutex::new(None);
 static ACTION_LISTENER: OnceLock<bool> = OnceLock::new();
+static COPY_REPORTER: OnceLock<Mutex<CopyReporterState>> = OnceLock::new();
 
 fn copyable() -> std::sync::MutexGuard<'static, Option<Copyable>> {
     COPYABLE
@@ -387,20 +402,22 @@ fn notification_action_listener() {
                         ) =>
                     {
                         let result = crate::clipboard::copy_text(content.text);
-                        report_copy_result_async(result);
+                        report_copy_result_async(id, result);
                     }
-                    Ok(_) => report_copy_result_async(immediate_copy_result(
-                        crate::clipboard::CopyResult::Rejected(
+                    Ok(_) => report_copy_result_async(
+                        id,
+                        immediate_copy_result(crate::clipboard::CopyResult::Rejected(
                             "organization policy does not permit clipboard export",
-                        ),
-                    )),
+                        )),
+                    ),
                     Err(error) => {
                         debug!(%error, "clipboard copy action refused because organization policy is unavailable");
-                        report_copy_result_async(immediate_copy_result(
-                            crate::clipboard::CopyResult::Failed(
+                        report_copy_result_async(
+                            id,
+                            immediate_copy_result(crate::clipboard::CopyResult::Failed(
                                 "organization policy could not be checked",
-                            ),
-                        ));
+                            )),
+                        );
                     }
                 }
             }
@@ -417,28 +434,117 @@ fn immediate_copy_result(
     receiver
 }
 
-/// Wait outside the D-Bus action listener, then tell the user whether the
-/// explicit copy action reached clipboard ownership. The notification never
-/// includes the copied text.
-fn report_copy_result_async(result: crate::clipboard::CopyResultReceiver) {
-    if let Err(error) = std::thread::Builder::new()
-        .name("wayexpand-copy-result".into())
-        .spawn(move || {
-            let result = result.recv_timeout(Duration::from_secs(5)).unwrap_or(
-                crate::clipboard::CopyResult::Failed(
-                    "clipboard copy was not confirmed; inspect the clipboard before retrying",
-                ),
+/// Queue a result for the single bounded worker. A full queue drops the
+/// feedback job and its receiver; clipboard content is never replayed.
+fn report_copy_result_async(notice_id: u32, result: crate::clipboard::CopyResultReceiver) {
+    let job = CopyResultJob {
+        notice_id,
+        result,
+        deadline: Instant::now() + COPY_RESULT_REPORT_TIMEOUT,
+    };
+    let Some((generation, sender)) = copy_result_reporter_sender() else {
+        warn!(
+            notice_id,
+            "could not start the clipboard copy-result reporter"
+        );
+        return;
+    };
+    match sender.try_send(job) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_job)) => {
+            debug!(
+                notice_id,
+                "clipboard copy-result queue is full; dropping feedback"
             );
-            let (summary, body) = copy_result_notice(result);
-            // A delayed result belongs to an earlier refusal action. Show it
-            // separately so it cannot replace a newer refusal notification
-            // and remove that notification's copy action.
-            if let Err(error) = show_copy_result(summary, &body) {
-                debug!(%error, "could not report clipboard copy result");
+        }
+        Err(TrySendError::Disconnected(job)) => {
+            retire_copy_result_reporter(generation);
+            let Some((_, replacement)) = copy_result_reporter_sender() else {
+                warn!(
+                    notice_id,
+                    "clipboard copy-result reporter stopped and could not restart"
+                );
+                return;
+            };
+            if let Err(error) = replacement.try_send(job) {
+                match error {
+                    TrySendError::Full(_) => {
+                        debug!(
+                            notice_id,
+                            "clipboard copy-result queue is full; dropping feedback"
+                        );
+                    }
+                    TrySendError::Disconnected(_) => {
+                        warn!(
+                            notice_id,
+                            "restarted clipboard copy-result reporter stopped"
+                        );
+                    }
+                }
             }
-        })
+        }
+    }
+}
+
+fn copy_result_reporter_sender() -> Option<(u64, SyncSender<CopyResultJob>)> {
+    let reporter = COPY_REPORTER.get_or_init(|| Mutex::new(CopyReporterState::default()));
+    let mut state = reporter
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(sender) = state.sender.as_ref() {
+        return Some((state.generation, sender.clone()));
+    }
+
+    let (sender, receiver) = copy_result_channel();
+    let generation = state.generation.wrapping_add(1).max(1);
+    match std::thread::Builder::new()
+        .name("wayexpand-copy-results".into())
+        .spawn(move || copy_result_reporter(receiver))
     {
-        warn!(%error, "could not start clipboard copy result reporter");
+        Ok(_) => {
+            state.generation = generation;
+            state.sender = Some(sender.clone());
+            Some((generation, sender))
+        }
+        Err(error) => {
+            warn!(%error, "could not start the clipboard copy-result reporter");
+            None
+        }
+    }
+}
+
+fn copy_result_channel() -> (SyncSender<CopyResultJob>, Receiver<CopyResultJob>) {
+    mpsc::sync_channel(COPY_RESULT_QUEUE_CAPACITY)
+}
+
+fn retire_copy_result_reporter(generation: u64) {
+    let Some(reporter) = COPY_REPORTER.get() else {
+        return;
+    };
+    let mut state = reporter
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.generation == generation {
+        state.sender = None;
+    }
+}
+
+/// Wait on the single reporter worker, then show content-free feedback.
+fn copy_result_reporter(receiver: Receiver<CopyResultJob>) {
+    while let Ok(job) = receiver.recv() {
+        let result = job
+            .result
+            .recv_timeout(job.deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(crate::clipboard::CopyResult::Failed(
+                "clipboard copy was not confirmed; inspect the clipboard before retrying",
+            ));
+        let (summary, body) = copy_result_notice(result);
+        // A delayed result belongs to an earlier refusal action. Show it
+        // separately so it cannot replace a newer refusal notification and
+        // remove that notification's copy action.
+        if let Err(error) = show_copy_result(summary, &body) {
+            debug!(%error, notice_id = job.notice_id, "could not report clipboard copy result");
+        }
     }
 }
 
@@ -522,6 +628,29 @@ mod tests {
         for (_, body) in [copied, superseded, rejected, failed] {
             assert!(!body.contains("private snippet text"));
         }
+    }
+
+    #[test]
+    fn copy_result_reporting_queue_is_bounded() {
+        let (sender, receiver) = copy_result_channel();
+        for notice_id in 0..COPY_RESULT_QUEUE_CAPACITY as u32 {
+            assert!(sender
+                .try_send(CopyResultJob {
+                    notice_id,
+                    result: immediate_copy_result(crate::clipboard::CopyResult::Copied),
+                    deadline: Instant::now() + COPY_RESULT_REPORT_TIMEOUT,
+                })
+                .is_ok());
+        }
+        assert!(matches!(
+            sender.try_send(CopyResultJob {
+                notice_id: COPY_RESULT_QUEUE_CAPACITY as u32,
+                result: immediate_copy_result(crate::clipboard::CopyResult::Copied),
+                deadline: Instant::now() + COPY_RESULT_REPORT_TIMEOUT,
+            }),
+            Err(TrySendError::Full(_))
+        ));
+        drop(receiver);
     }
 
     #[test]
