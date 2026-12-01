@@ -21,13 +21,26 @@ impl EvdevSource {
         };
         self.raw_key_events_total = self.raw_key_events_total.saturating_add(1);
         let keycode = u32::from(key_code.code());
+        let device_specific = self.layout_provider.has_device_specific_snapshots();
         if value == 2 {
-            if !self.refresh_layout() {
+            let layout_available = if device_specific {
+                self.refresh_device_layout(device_index)
+            } else {
+                self.refresh_layout()
+            };
+            if !layout_available {
                 self.layout_unavailable_key_events_total =
                     self.layout_unavailable_key_events_total.saturating_add(1);
                 return;
             }
-            let action = key_action(&self.state, keycode);
+            let action = if device_specific {
+                self.device_layout_states
+                    .get(device_index)
+                    .and_then(|layout| layout.state.as_ref())
+                    .and_then(|state| key_action(state, keycode))
+            } else {
+                key_action(&self.state, keycode)
+            };
             self.queue_action(action);
             return;
         }
@@ -36,7 +49,11 @@ impl EvdevSource {
             1 => KeyState::Pressed,
             _ => return,
         };
-        let layout_available = self.refresh_layout();
+        let layout_available = if device_specific {
+            self.refresh_device_layout(device_index)
+        } else {
+            self.refresh_layout()
+        };
         if self.pressed.len() <= device_index {
             self.pressed.resize_with(device_index + 1, HashSet::new);
         }
@@ -60,12 +77,131 @@ impl EvdevSource {
             return;
         }
         if key_state == KeyState::Pressed {
-            if let Some(chord) = key_chord(&self.state, keycode) {
+            let chord = if device_specific {
+                self.device_layout_states
+                    .get(device_index)
+                    .and_then(|layout| layout.state.as_ref())
+                    .and_then(|state| key_chord(state, keycode))
+            } else {
+                key_chord(&self.state, keycode)
+            };
+            if let Some(chord) = chord {
                 self.queue_event(InputEvent::Key(chord));
             }
         }
-        let action = key_action_and_update(&mut self.state, keycode, key_state);
+        let action = if device_specific {
+            self.device_layout_states
+                .get_mut(device_index)
+                .and_then(|layout| layout.state.as_mut())
+                .and_then(|state| key_action_and_update(state, keycode, key_state))
+        } else {
+            key_action_and_update(&mut self.state, keycode, key_state)
+        };
         self.queue_action(action);
+    }
+
+    pub(super) fn refresh_device_layout(&mut self, device_index: usize) -> bool {
+        let Some(device_name) = self
+            .devices
+            .get(device_index)
+            .and_then(|device| device.name())
+            .map(str::to_owned)
+        else {
+            return self.mark_device_layout_unavailable(device_index, None);
+        };
+        let Some(snapshot) = self.layout_provider.snapshot_for_device(&device_name) else {
+            return self.mark_device_layout_unavailable(device_index, None);
+        };
+        if let Some(layout) = self.device_layout_states.get(device_index) {
+            if layout.generation == Some(snapshot.generation) {
+                return layout.available;
+            }
+        }
+        let snapshot_generation = snapshot.generation;
+        if self.device_layout_states.len() <= device_index {
+            self.device_layout_states
+                .resize_with(device_index + 1, DeviceLayoutState::default);
+        }
+
+        let context = match Context::new(0) {
+            Ok(context) => context,
+            Err(error) => {
+                tracing::warn!(%error, device = %device_name, "cannot initialize device-specific compositor keyboard layout");
+                return self
+                    .mark_device_layout_unavailable(device_index, Some(snapshot_generation));
+            }
+        };
+        let keymap = match Keymap::new_from_names(
+            context,
+            Some(RuleNames {
+                rules: snapshot.rules,
+                model: snapshot.model,
+                layout: snapshot.layout,
+                variant: snapshot.variant,
+                options: snapshot.options,
+            }),
+            0,
+        ) {
+            Ok(keymap) => keymap,
+            Err(error) => {
+                tracing::warn!(%error, device = %device_name, "cannot load device-specific compositor keyboard layout");
+                return self
+                    .mark_device_layout_unavailable(device_index, Some(snapshot_generation));
+            }
+        };
+
+        let layout = &mut self.device_layout_states[device_index];
+        let locked_modifiers = layout
+            .state
+            .as_ref()
+            .map(|state| state.serialize_mods(xkbcommon_rs::xkb_state::StateComponent::MODS_LOCKED))
+            .unwrap_or_default();
+        let mut state = State::new(keymap);
+        state.update_mask(0, 0, locked_modifiers, 0, 0, snapshot.group as usize);
+        if let Some(pressed) = self.pressed.get(device_index) {
+            let mut held_keys = pressed.iter().copied().collect::<Vec<_>>();
+            held_keys.sort_unstable();
+            for keycode in held_keys {
+                if let Some(xkb_keycode) = keycode.checked_add(8) {
+                    state.update_key(xkb_keycode, KeyDirection::Down);
+                }
+            }
+        }
+        layout.generation = Some(snapshot.generation);
+        layout.available = true;
+        layout.state = Some(state);
+        self.update_device_layout_availability();
+        self.queue_event(InputEvent::Reset);
+        true
+    }
+
+    fn mark_device_layout_unavailable(
+        &mut self,
+        device_index: usize,
+        generation: Option<u64>,
+    ) -> bool {
+        if self.device_layout_states.len() <= device_index {
+            self.device_layout_states
+                .resize_with(device_index + 1, DeviceLayoutState::default);
+        }
+        let layout = &mut self.device_layout_states[device_index];
+        let was_available = layout.available;
+        layout.generation = generation;
+        layout.available = false;
+        self.update_device_layout_availability();
+        if was_available {
+            self.queue_event(InputEvent::Reset);
+        }
+        false
+    }
+
+    pub(super) fn update_device_layout_availability(&mut self) -> bool {
+        self.layout_available = !self.device_layout_states.is_empty()
+            && self
+                .device_layout_states
+                .iter()
+                .all(|layout| layout.available);
+        self.layout_available
     }
 
     pub(super) fn refresh_layout(&mut self) -> bool {

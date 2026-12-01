@@ -116,6 +116,19 @@ pub struct KeyboardLayoutSnapshot {
 /// fail closed.
 pub trait KeyboardLayoutProvider: Send {
     fn snapshot(&mut self) -> Option<KeyboardLayoutSnapshot>;
+
+    /// Whether this provider can supply a different keymap for each captured
+    /// physical device. Providers that do not override this retain the
+    /// traditional seat-wide snapshot behavior.
+    fn has_device_specific_snapshots(&self) -> bool {
+        false
+    }
+
+    /// Return the snapshot for one evdev device. `device_name` is the kernel
+    /// device name; compositor providers may normalize it to their own names.
+    fn snapshot_for_device(&mut self, _device_name: &str) -> Option<KeyboardLayoutSnapshot> {
+        self.snapshot()
+    }
 }
 
 struct UnavailableLayoutProvider;
@@ -180,6 +193,7 @@ pub struct EvdevSource {
     devices: Vec<Box<dyn device::KeyboardDeviceAccess>>,
     state: State,
     layout_provider: Box<dyn KeyboardLayoutProvider>,
+    device_layout_states: Vec<DeviceLayoutState>,
     layout_generation: Option<u64>,
     layout_available: bool,
     raw_key_events_total: u64,
@@ -212,6 +226,13 @@ pub struct EvdevSource {
     /// Defer device discovery until the next ordinary input turn, so handling
     /// a hotplug notification never delays cancellation of in-flight output.
     topology_refresh_pending: bool,
+}
+
+#[derive(Default)]
+struct DeviceLayoutState {
+    generation: Option<u64>,
+    available: bool,
+    state: Option<State>,
 }
 
 impl Drop for EvdevSource {
@@ -271,10 +292,15 @@ impl EvdevSource {
             .map(|keyboard| Box::new(keyboard) as Box<dyn device::KeyboardDeviceAccess>)
             .collect();
         let pressed = (0..devices.len()).map(|_| HashSet::new()).collect();
+        let device_specific_layouts = layout_provider.has_device_specific_snapshots();
+        let device_count = devices.len();
         let mut source = Self {
             devices,
             state: State::new(keymap),
             layout_provider,
+            device_layout_states: (0..device_count)
+                .map(|_| DeviceLayoutState::default())
+                .collect(),
             layout_generation: None,
             layout_available: false,
             raw_key_events_total: 0,
@@ -290,7 +316,15 @@ impl EvdevSource {
             topology_watch: Some(topology_watch),
             topology_refresh_pending: false,
         };
-        if !source.refresh_layout() {
+        let layout_ready = if device_specific_layouts {
+            for device_index in 0..device_count {
+                source.refresh_device_layout(device_index);
+            }
+            source.update_device_layout_availability()
+        } else {
+            source.refresh_layout()
+        };
+        if !layout_ready {
             tracing::warn!(
                 "no trustworthy compositor keyboard-layout snapshot is available; evdev \
                  matching and hotkeys are disabled until one becomes available"

@@ -564,10 +564,13 @@ On KDE Plasma, evdev obtains the active XKB group from KWin's keyboard-layout
 D-Bus interface and cross-checks KWin's effective layouts and variants
 against `kxkbrc`, or systemd-localed keyboard properties when `kxkbrc` is
 absent. Hyprland reports per-device keymap settings and active keymap names;
-WayExpand compiles the reported keymap and requires every keyboard to agree
-before matching. Layout changes reset matcher state and replay held modifiers
-under the new group. If compositor data is absent, ambiguous, or inconsistent,
-matching and hotkeys stay disabled. Sway currently has no evdev layout provider
+WayExpand matches those settings to each captured evdev keyboard by normalized
+device name and keeps an independent XKB state per device. A different layout
+on another keyboard, including WayExpand's own virtual keyboard, does not make
+the captured keyboard ambiguous. Missing or duplicate device-name matches and
+invalid compositor data fail closed for that device. Layout changes reset
+matcher state and replay that device's held keys under its new group. Sway
+currently has no evdev layout provider
 because its input query does not expose sufficient effective XKB settings.
 
 **Hotplug and layout limitations:**

@@ -10,6 +10,7 @@ use evdev::{Device, KeyCode};
 
 pub(super) trait KeyboardDeviceAccess: Send {
     fn path(&self) -> &Path;
+    fn name(&self) -> Option<&str>;
     fn as_fd(&self) -> BorrowedFd<'_>;
     fn fetch_events(&mut self, events: &mut Vec<evdev::InputEvent>) -> std::io::Result<()>;
 }
@@ -22,6 +23,10 @@ pub struct KeyboardDevice {
 impl KeyboardDevice {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.device.name()
     }
 
     pub fn as_fd(&self) -> BorrowedFd<'_> {
@@ -38,6 +43,10 @@ impl KeyboardDevice {
 impl KeyboardDeviceAccess for KeyboardDevice {
     fn path(&self) -> &Path {
         KeyboardDevice::path(self)
+    }
+
+    fn name(&self) -> Option<&str> {
+        KeyboardDevice::name(self)
     }
 
     fn as_fd(&self) -> BorrowedFd<'_> {
