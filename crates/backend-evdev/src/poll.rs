@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// A release alone cannot add text to the target. The output admission path
+/// waits until all held keys are released before replacement begins, so only
+/// presses and repeats interrupt an in-flight replacement.
+pub(super) fn key_event_interrupts_output(event: &evdev::InputEvent) -> bool {
+    matches!(
+        event.destructure(),
+        evdev::EventSummary::Key(_, _, value) if value != 0
+    )
+}
+
 impl EvdevSource {
     pub(super) fn poll_once(
         &mut self,
@@ -346,10 +356,8 @@ impl EvdevSource {
             key_activity |= activity;
             remaining -= processed;
             if self.has_buffered_raw_events() {
-                // The retained remainder has not yet been inspected for key
-                // activity. Treat it as an interruption until the next
-                // bounded slice classifies it.
-                key_activity = true;
+                // The output monitor classifies the retained slice before
+                // deciding whether it contains a press or repeat.
                 break;
             }
             if remaining == 0 {
@@ -376,7 +384,7 @@ impl EvdevSource {
         while self.raw_event_cursor < end {
             let event = self.raw_events[self.raw_event_cursor];
             self.raw_event_cursor += 1;
-            key_activity |= matches!(event.destructure(), evdev::EventSummary::Key(..));
+            key_activity |= key_event_interrupts_output(&event);
             self.translate_for_device(device_index, event);
         }
         if self.raw_event_cursor == self.raw_events.len() {

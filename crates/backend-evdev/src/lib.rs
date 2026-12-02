@@ -479,9 +479,9 @@ impl EvdevSource {
     }
 
     /// Poll open keyboard devices and the input-device topology without
-    /// sleeping. Reports raw key activity, including modifiers, and device
-    /// changes so the daemon can interrupt non-atomic output before unseen
-    /// input changes its target.
+    /// sleeping. Key presses, repeats, translated events and relevant device
+    /// changes interrupt non-atomic output. A release alone is ignored after
+    /// the pre-output held-key barrier has established that no key was down.
     pub fn next_event_during_output(
         &mut self,
         timeout: Duration,
@@ -511,7 +511,7 @@ impl EvdevSource {
             // normal post-interruption quiet-window path can discard it.
             if self.raw_events[self.raw_event_cursor..]
                 .iter()
-                .any(|event| matches!(event.destructure(), evdev::EventSummary::Key(..)))
+                .any(poll::key_event_interrupts_output)
             {
                 return Ok(true);
             }
@@ -527,7 +527,7 @@ impl EvdevSource {
             })?;
         key_activity |= self.raw_events[self.raw_event_cursor..]
             .iter()
-            .any(|event| matches!(event.destructure(), evdev::EventSummary::Key(..)));
+            .any(poll::key_event_interrupts_output);
         if !key_activity && self.topology_change_interrupts_output() {
             return Ok(true);
         }
