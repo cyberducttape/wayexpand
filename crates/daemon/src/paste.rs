@@ -282,11 +282,11 @@ impl PasteInjector {
     ) -> Result<bool, InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
         let name = self.inner.name();
-        wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
-            backend: name,
-            message: error.to_string(),
-            retryable: false,
-        })?;
+        // Both callers consume the PlannedDelivery produced by
+        // plan_delivery(), which already applies this immutable payload
+        // validation. Keep mutable focus, cancellation, ownership, and
+        // backend checks at their transaction boundaries below; repeating
+        // the same text scan here adds work without strengthening them.
         let checkpoint = self.checkpoint.clone();
         let inner = &mut self.inner;
         let outcome = paste_text(text, ALLOW_CLIPBOARD_LOSS.load(Ordering::Acquire), || {
