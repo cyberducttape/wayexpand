@@ -763,6 +763,20 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_preparation_refusal_is_classified_as_pre_output() {
+        let error = InjectorError {
+            backend: "test",
+            message: format!(
+                "{} the clipboard contains rich or non-text data",
+                InjectorError::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION
+            ),
+            retryable: false,
+        };
+
+        assert!(error.is_pre_output_refusal());
+    }
+
+    #[test]
     fn observed_clipboard_transfer_is_acknowledged_and_non_retryable() {
         let outcome = wayexpand_core::TransactionOutcome::ClipboardTransferObserved;
         assert!(outcome.is_output_acknowledged());
