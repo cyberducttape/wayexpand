@@ -318,6 +318,30 @@ pub fn route_limit(
 }
 
 impl ExpansionEngine {
+    fn classify_replace_failure<I: TextInjector + ?Sized>(
+        injector: &I,
+        source: InjectorError,
+    ) -> TransactionOutcome {
+        let progress = injector.output_progress();
+        if progress.erased_units > 0 || progress.inserted_units > 0 {
+            // A refusal message can also occur after trigger deletion, such
+            // as a focus checkpoint stopping terminal paste before Ctrl+Shift+V.
+            // Confirmed progress takes precedence over message text.
+            TransactionOutcome::UnknownPartialFailure { source }
+        } else {
+            let atomic = injector.capabilities().has_atomic_replacement_contract();
+            if source.is_pre_output_refusal()
+                || (atomic && !injector.replace_error_may_have_applied())
+            {
+                TransactionOutcome::NotApplied { source }
+            } else if atomic {
+                TransactionOutcome::UnknownApplicationOutcome { source }
+            } else {
+                TransactionOutcome::UnknownPartialFailure { source }
+            }
+        }
+    }
+
     fn preflight_output<I: TextInjector + ?Sized>(
         injector: &mut I,
         result: &ExpansionResult,
@@ -412,16 +436,7 @@ impl ExpansionEngine {
                     &result.insert,
                     result.insert.clipboard_content_class(),
                 ) {
-                    let atomic = injector.capabilities().has_atomic_replacement_contract();
-                    let outcome = if source.is_pre_output_refusal()
-                        || (atomic && !injector.replace_error_may_have_applied())
-                    {
-                        TransactionOutcome::NotApplied { source }
-                    } else if atomic {
-                        TransactionOutcome::UnknownApplicationOutcome { source }
-                    } else {
-                        TransactionOutcome::UnknownPartialFailure { source }
-                    };
+                    let outcome = Self::classify_replace_failure(injector, source);
                     return journal.finish(outcome, injector.output_progress());
                 }
             }
@@ -440,16 +455,7 @@ impl ExpansionEngine {
                     insert.as_str(),
                     result.insert.clipboard_content_class(),
                 ) {
-                    let atomic = injector.capabilities().has_atomic_replacement_contract();
-                    let outcome = if source.is_pre_output_refusal()
-                        || (atomic && !injector.replace_error_may_have_applied())
-                    {
-                        TransactionOutcome::NotApplied { source }
-                    } else if atomic {
-                        TransactionOutcome::UnknownApplicationOutcome { source }
-                    } else {
-                        TransactionOutcome::UnknownPartialFailure { source }
-                    };
+                    let outcome = Self::classify_replace_failure(injector, source);
                     return journal.finish(outcome, injector.output_progress());
                 }
             }
