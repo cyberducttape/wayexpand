@@ -528,10 +528,13 @@ and running daemon match the checkout, and the window tracker is connected.
 It uses the active configuration path reported by the daemon and backs
 up the active snippet file, adds the temporary certification snippets, and
 restores the original content when the run ends. GTK 3, GTK 4, Qt, password,
-terminal, browser, Electron, and editor clients appear in the evidence matrix;
-the current readback driver executes only its GTK 3, Qt 6, and password-field
-cases. Other clients, unperformed layouts, lock/restart behavior, and timing-
-sensitive focus races remain `UNVERIFIED`. This adds an operator path for
+terminal, browser, Electron, and editor clients appear in the evidence matrix.
+The readback driver executes GTK 3 and Qt 6 test widgets, a password field,
+Firefox with a local textarea, and GNOME Text Editor with a temporary
+document. The Firefox and editor cases launch the actual applications and
+read their focused editable text through AT-SPI. Foot and Electron/VS Code,
+unperformed layouts, lock/restart behavior, and timing-sensitive focus races
+remain `UNVERIFIED`. This adds an operator path for
 collecting GNOME evidence; it does not certify GNOME or make IBus replacement
 atomic.
 

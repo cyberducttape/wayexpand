@@ -55,6 +55,8 @@ case "$app" in
     gtk3-textview) client=gtk ;;
     qt6-plaintextedit) client=qt ;;
     password-field) client=password ;;
+    browser-firefox) client=firefox ;;
+    gtk4-editor-gnome-text-editor) client='text-editor' ;;
     *) unverified "the live driver has no readback client for $app" ;;
 esac
 
@@ -114,6 +116,8 @@ case "$client" in
     gtk) python3 "$clients/gtk_client.py" "$title" "$state" >/dev/null 2>&1 & ;;
     password) python3 "$clients/gtk_client.py" "$title" "$state" --password >/dev/null 2>&1 & ;;
     qt) python3 "$clients/qt_client.py" "$title" "$state" >/dev/null 2>&1 & ;;
+    firefox | text-editor)
+        python3 "$clients/application_atspi_client.py" "$client" "$app" "$title" "$state" >/dev/null 2>&1 & ;;
 esac
 client_pid=$!
 trap 'kill "$client_pid" 2>/dev/null || true' EXIT INT TERM
