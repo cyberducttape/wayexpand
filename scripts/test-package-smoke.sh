@@ -51,7 +51,7 @@ case "$package" in
         export DEBIAN_FRONTEND=noninteractive
         script_directory=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
         sh "$script_directory/use-https-ubuntu-mirrors.sh"
-        apt-get update -qq
+        sh "$script_directory/retry-apt-command.sh" update
         # APT treats `dist/package.deb` as a package selector with a release
         # qualifier. Prefix relative archive paths with `./` so it recognizes
         # them as local files; absolute paths are already unambiguous.
@@ -63,10 +63,10 @@ case "$package" in
             /*) previous_package_path=$previous_package ;;
             *) previous_package_path=./$previous_package ;;
         esac
-        install_package() { apt-get install -y -q "$package_path"; }
-        reinstall_package() { apt-get install -y -q --reinstall "$package_path"; }
-        install_previous_package() { apt-get install -y -q "$previous_package_path"; }
-        rollback_package() { apt-get install -y -q --allow-downgrades "$previous_package_path"; }
+        install_package() { sh "$script_directory/retry-apt-command.sh" install -y -q "$package_path"; }
+        reinstall_package() { sh "$script_directory/retry-apt-command.sh" install -y -q --reinstall "$package_path"; }
+        install_previous_package() { sh "$script_directory/retry-apt-command.sh" install -y -q "$previous_package_path"; }
+        rollback_package() { sh "$script_directory/retry-apt-command.sh" install -y -q --allow-downgrades "$previous_package_path"; }
         remove_package() { apt-get remove -y -qq wayexpand; }
         ;;
     *.rpm)
