@@ -254,6 +254,9 @@ pub(crate) fn window_context(
 #[cfg(test)]
 mod tests {
     use super::connect_until;
+    use crate::test_support::TempDir;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixListener;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -264,6 +267,42 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn saturated_unix_backlog_does_not_hold_the_focus_query() {
+        let directory = TempDir::new();
+        let socket = directory.path().join("ipc.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let result = unsafe { libc::listen(listener.as_raw_fd(), 1) };
+        assert_eq!(result, 0);
+
+        let mut queued = Vec::new();
+        let mut backlog_full = false;
+        for _ in 0..4096 {
+            match connect_until(&socket, Instant::now() + Duration::from_secs(1)) {
+                Ok(stream) => queued.push(stream),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == Some(libc::EAGAIN) =>
+                {
+                    backlog_full = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected connection error: {error}"),
+            }
+        }
+        assert!(backlog_full, "the unaccepted Unix backlog should fill");
+
+        let started = Instant::now();
+        let result = connect_until(&socket, started + Duration::from_millis(200));
+        let error = result.expect_err("a full Unix backlog must refuse another client");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            error.kind() == std::io::ErrorKind::WouldBlock
+                || error.kind() == std::io::ErrorKind::TimedOut
+        );
+        drop(queued);
     }
 }
 
