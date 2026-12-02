@@ -308,10 +308,11 @@ IPC socket, so `app_filter` works there; river has no window tracking yet.
   `systemctl --user import-environment SWAYSOCK` (or
   `HYPRLAND_INSTANCE_SIGNATURE`) from the compositor's startup config.
   Tracking is experimental and best-effort, not proof of the actual keyboard
-  destination. On Hyprland, any mapped layer surface temporarily clears the
-  tracked window identity; app-filtered expansions and tracked-focus
-  compatibility replacements remain unavailable until a fresh compositor
-  snapshot confirms no layers remain. Explicit `untracked-focus` consent keeps
+  destination. On Hyprland versions/configurations exposing layer keyboard
+  interactivity through the Lua REPL, keyboard-interactive layers temporarily
+  clear tracked window identity while ordinary panels and wallpapers do not.
+  Older Hyprland setups use a conservative fallback that treats any mapped
+  layer as potentially interactive. Explicit `untracked-focus` consent keeps
   its separately documented behavior.
   Sway's tracker is exercised by a headless CI session, Hyprland's by a nested
   developer-run session (`scripts/test-hyprland-e2e.sh`).
