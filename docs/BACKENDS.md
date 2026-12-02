@@ -458,8 +458,9 @@ capture input or support GNOME/KDE just because a Wayland session exists.
 
 On multi-seat compositors, input-method-v2 and wlroots output resolve the same
 seat name. Set `WAYEXPAND_SEAT` to an advertised `wl_seat.name` to select it
-explicitly. Without that setting, WayExpand uses a sole seat or a uniquely
-keyboard-capable named seat; ambiguous configurations fail closed. Evdev
+explicitly. Without that setting, WayExpand uses a sole seat; on multi-seat
+compositors it selects `seat0` only when that seat advertises a keyboard and
+otherwise fails closed. Evdev
 capture defaults to `seat0` and honors `WAYEXPAND_SEAT` using udev `ID_SEAT`
 metadata (devices without an explicit assignment belong to `seat0`). This
 prevents an unset seat preference from capturing keyboards on other seats

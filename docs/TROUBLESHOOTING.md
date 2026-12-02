@@ -585,7 +585,7 @@ keyboard input. App-filtered expansions resume after the layer surfaces are
 gone and a fresh snapshot confirms that state.
 
 ```sh
-systemctl --user show-environment | grep -E 'SWAYSOCK|HYPRLAND_INSTANCE_SIGNATURE'
+systemctl --user show-environment | grep -E 'SWAYSOCK|HYPRLAND_INSTANCE_SIGNATURE|WAYEXPAND_SEAT'
 ```
 
 **Fix:** add one line to the compositor config, then log in again:
@@ -596,6 +596,12 @@ exec systemctl --user import-environment SWAYSOCK WAYLAND_DISPLAY XDG_CURRENT_DE
 # Hyprland (~/.config/hypr/hyprland.conf)
 exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
 ```
+
+For a non-default multi-seat setup, also export the intended seat name to the
+user service manager (for example, `systemctl --user set-environment
+WAYEXPAND_SEAT=seat1`) and restart WayExpand. The value must match the
+compositor's `wl_seat.name`; evdev capture additionally requires the same
+value in udev `ID_SEAT`. With no setting, evdev capture is limited to `seat0`.
 
 Then `systemctl --user restart wayexpand`. Use the app ID that
 `swaymsg -t get_tree` (`app_id`, or `window_properties.class` for Xwayland
