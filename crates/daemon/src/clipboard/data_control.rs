@@ -849,13 +849,11 @@ pub(super) fn paste_session(
     let previous = match state.selection.as_ref() {
         Some(None) => None,
         Some(Some(_)) if unsupported_representation && allow_clipboard_loss => None,
-        Some(Some(_)) => {
-            match receive_text(&connection, &state, prepare_deadline, MAX_RESTORE_BYTES) {
-                Some(text) => Some(zeroize::Zeroizing::new(text)),
-                None if allow_clipboard_loss => None,
-                None => return unavailable("the clipboard holds data that cannot be restored"),
-            }
-        }
+        Some(Some(_)) => match snapshot_selection(&connection, &state, prepare_deadline) {
+            Some(snapshot) => Some(snapshot),
+            None if allow_clipboard_loss => None,
+            None => return unavailable("the clipboard holds data that cannot be restored"),
+        },
         None => return unavailable("the current clipboard selection was not announced"),
     };
     // Drain events and wait for a compositor sync callback after snapshot
@@ -1365,7 +1363,7 @@ fn selected_offer_has_unsupported_representation(state: &State) -> bool {
 fn has_unsupported_representation(mime_types: &[String]) -> bool {
     mime_types
         .iter()
-        .any(|mime_type| !TEXT_TYPES.contains(&mime_type.as_str()))
+        .any(|mime_type| mime_type != "text/html" && !TEXT_TYPES.contains(&mime_type.as_str()))
 }
 
 /// Best-effort restoration: Wayland data-control has no compare-and-set
@@ -1380,7 +1378,7 @@ fn restore(
     state: &mut State,
     manager: &ExtDataControlManagerV1,
     device: &ExtDataControlDeviceV1,
-    previous: Option<zeroize::Zeroizing<String>>,
+    previous: Option<ClipboardSnapshot>,
     events: &std::sync::mpsc::Sender<PasteEvent>,
     expected_owner: Option<(u64, &ExtDataControlSourceV1)>,
 ) -> ClipboardSelectionState {
@@ -1418,7 +1416,7 @@ fn restore(
         return ClipboardSelectionState::RestoreFailed;
     };
     let source = manager.create_data_source(&handle, SourceTag::Restore);
-    for mime_type in TEXT_TYPES {
+    for (mime_type, _) in &previous {
         source.offer(mime_type.to_owned());
     }
     device.set_selection(Some(&source));
@@ -1443,10 +1441,14 @@ fn restore(
         let alive = dispatch_until(connection, queue, state, tick, restore_wait_should_wake);
         for (tag, event) in std::mem::take(&mut state.source_events) {
             match (tag, event) {
-                (SourceTag::Restore, SourceEvent::Send { fd, .. }) => {
+                (SourceTag::Restore, SourceEvent::Send { mime_type, fd, .. }) => {
+                    let Some((_, data)) = previous.iter().find(|(name, _)| name == &mime_type)
+                    else {
+                        continue;
+                    };
                     let transfer = write_all_with_deadline(
                         fd,
-                        previous.as_bytes(),
+                        data.as_bytes(),
                         Instant::now() + PASTE_WRITE_TIMEOUT,
                     );
                     if !matches!(transfer, ClipboardTransfer::Complete { .. }) {
@@ -1621,8 +1623,40 @@ fn receive_text(
     let mime_type = TEXT_TYPES
         .iter()
         .find(|wanted| types.iter().any(|offered| offered == *wanted))?;
+    receive_representation(connection, offer, mime_type, deadline, max_bytes)
+}
+
+type ClipboardSnapshot = Vec<(String, zeroize::Zeroizing<String>)>;
+
+fn snapshot_selection(
+    connection: &Connection,
+    state: &State,
+    deadline: Instant,
+) -> Option<ClipboardSnapshot> {
+    let selected = state.selection.as_ref()?.as_ref()?;
+    let (_, metadata) = state.offers.iter().find(|(offer, _)| offer == selected)?;
+    let mut snapshot = Vec::new();
+    let mut remaining = MAX_RESTORE_BYTES;
+    for mime in &metadata.mime_types {
+        if snapshot.iter().any(|(name, _)| name == mime) {
+            continue;
+        }
+        let data = receive_representation(connection, selected, mime, deadline, remaining)?;
+        remaining -= data.len();
+        snapshot.push((mime.clone(), zeroize::Zeroizing::new(data)));
+    }
+    (!snapshot.is_empty()).then_some(snapshot)
+}
+
+fn receive_representation(
+    connection: &Connection,
+    offer: &ExtDataControlOfferV1,
+    mime_type: &str,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<String> {
     let (reader, writer) = std::io::pipe().ok()?;
-    offer.receive((*mime_type).to_owned(), std::os::fd::AsFd::as_fd(&writer));
+    offer.receive(mime_type.to_owned(), std::os::fd::AsFd::as_fd(&writer));
     connection.flush().ok()?;
     // Only the clipboard owner may hold the write end, or EOF never comes.
     drop(writer);
@@ -1884,7 +1918,6 @@ mod tests {
     #[test]
     fn rich_and_non_text_clipboard_representations_block_temporary_replacement() {
         for types in [
-            vec!["text/plain".to_owned(), "text/html".to_owned()],
             vec![
                 "text/plain;charset=utf-8".to_owned(),
                 "text/uri-list".to_owned(),
@@ -1898,6 +1931,7 @@ mod tests {
             assert!(has_unsupported_representation(&types), "{types:?}");
         }
         assert!(!has_unsupported_representation(&[
+            "text/html".to_owned(),
             "text/plain;charset=utf-8".to_owned(),
             "UTF8_STRING".to_owned(),
         ]));
