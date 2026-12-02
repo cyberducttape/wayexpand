@@ -638,9 +638,64 @@ impl TextInjector for PasteInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static PASTE_MODE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct PreflightCounter {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl TextInjector for PreflightCounter {
+        fn name(&self) -> &'static str {
+            "preflight-counter"
+        }
+
+        fn preflight_text(&mut self, _text: &str) -> Result<(), InjectorError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn erase(&mut self, _trigger: &str) -> Result<(), InjectorError> {
+            Ok(())
+        }
+
+        fn insert(&mut self, _text: &str) -> Result<(), InjectorError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn planned_delivery_consumes_cached_route_without_repeating_preflight() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let injector = PreflightCounter {
+            calls: calls.clone(),
+        };
+        let mut paste = PasteInjector {
+            inner: Box::new(injector),
+            checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
+        };
+        set_active_mode(TerminalPaste::Off, false, false, false);
+
+        paste.preflight_text("short text").unwrap();
+        assert_eq!(
+            paste.take_or_plan_delivery("short text").unwrap(),
+            DeliveryRoute::KeySequence
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(paste.pending_plan.is_none());
+    }
 
     #[test]
     fn modes_round_trip_and_unfocused_terminals_never_paste() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for mode in [
             TerminalPaste::Off,
             TerminalPaste::Multiline,
@@ -669,6 +724,9 @@ mod tests {
 
     #[test]
     fn multiline_text_never_falls_back_to_individual_keystrokes() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         set_active_mode(TerminalPaste::Off, true, false, false);
         assert!(!allows_typing_fallback("first\nsecond", false));
         assert!(!allows_typing_fallback("first\rsecond", false));
