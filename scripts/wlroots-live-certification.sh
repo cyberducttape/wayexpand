@@ -183,13 +183,20 @@ esac
 
 gtk_version=$(python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk; print("%d.%d.%d" % (Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version()))')
 qt_version=$(python3 -c 'from PyQt6.QtCore import QT_VERSION_STR; print(QT_VERSION_STR)')
-client_versions=$(jq -nc --arg gtk "$gtk_version" --arg qt "$qt_version" '
+firefox_version=$(firefox --version 2>/dev/null | head -n 1 || true)
+text_editor_version=$(gnome-text-editor --version 2>/dev/null | head -n 1 || true)
+gtk4_version=$(python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk; print("%d.%d.%d" % (Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version()))' 2>/dev/null || true)
+client_versions=$(jq -nc --arg gtk "$gtk_version" --arg qt "$qt_version" \
+    --arg firefox "$firefox_version" --arg text_editor "$text_editor_version" --arg gtk4 "$gtk4_version" '
     {"application_version": "not-exercised-by-live-driver", "toolkit_name": "none", "toolkit_version": "none"} as $none |
     {
       "gtk3-textview": {"application_version": "certification gtk_client.py", "toolkit_name": "GTK", "toolkit_version": $gtk},
       "password-field": {"application_version": "certification gtk_client.py --password", "toolkit_name": "GTK", "toolkit_version": $gtk},
       "qt6-plaintextedit": {"application_version": "certification qt_client.py", "toolkit_name": "Qt", "toolkit_version": $qt},
-      "terminal-foot": $none, "browser-firefox": $none, "electron-vscode": $none, "gtk4-editor-gnome-text-editor": $none
+      "terminal-foot": $none,
+      "browser-firefox": {"application_version": (if $firefox == "" then "not-installed" else $firefox end), "toolkit_name": "GTK", "toolkit_version": $gtk},
+      "electron-vscode": $none,
+      "gtk4-editor-gnome-text-editor": {"application_version": (if $text_editor == "" then "not-installed" else $text_editor end), "toolkit_name": "GTK", "toolkit_version": (if $gtk4 == "" then "not-installed" else $gtk4 end)}
     }')
 evidence="$output_dir/$compositor-live-input-method-v2-$commit.json"
 # shellcheck disable=SC2086 # physical_flag is empty or one flag.

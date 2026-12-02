@@ -59,6 +59,16 @@ write(os.environ.get("FAKE_TEXT", ""))
 time.sleep(30)
 PY
 cp "$fake/gtk_client.py" "$fake/qt_client.py"
+cat >"$fake/application_atspi_client.py" <<'PY'
+import json, os, sys, time
+state = sys.argv[4]
+text = os.environ.get("FAKE_TEXT", "")
+tmp = state + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump({"app_id": sys.argv[2], "focused": True, "text": text, "cursor": len(text)}, handle)
+os.replace(tmp, state)
+time.sleep(30)
+PY
 
 run_cell() {
     # run_cell EXPECTED_EXIT SCENARIO APP [BACKEND] [LAYOUT]
@@ -81,7 +91,7 @@ run_cell() {
 # Cells nobody can perform here are unverified, without opening a window.
 run_cell 2 printable-press-release gtk3-textview evdev+libei
 run_cell 2 printable-press-release gtk3-textview ibus de
-run_cell 2 printable-press-release browser-firefox
+run_cell 2 printable-press-release browser-firefox evdev+libei
 run_cell 2 keyboard-hotplug gtk3-textview
 run_cell 2 focus-change-during-expansion gtk3-textview
 run_cell 2 backspace password-field
@@ -92,6 +102,8 @@ FAKE_TEXT=alpha run_cell 0 printable-press-release gtk3-textview
 FAKE_TEXT=alpha run_cell 0 backspace qt6-plaintextedit
 FAKE_TEXT='go alpha now' run_cell 0 fast-typing gtk3-textview
 FAKE_TEXT='café ✓ naïve 日本語' run_cell 0 unicode-combining qt6-plaintextedit
+FAKE_TEXT=alpha run_cell 0 printable-press-release browser-firefox input-method-v2
+FAKE_TEXT=alpha run_cell 0 printable-press-release gtk4-editor-gnome-text-editor input-method-v2
 FAKE_TEXT=';wxa' run_cell 0 printable-press-release password-field
 FAKE_TEXT=alpha run_cell 1 printable-press-release password-field
 FAKE_TEXT=alphaalpha run_cell 1 printable-press-release gtk3-textview
