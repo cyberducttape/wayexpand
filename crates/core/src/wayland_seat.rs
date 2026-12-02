@@ -24,8 +24,10 @@ pub enum WaylandSeatSelectionError {
 }
 
 /// Choose one seat consistently for paired Wayland input and output backends.
-/// A named preference always wins. Automatic selection is accepted only when
-/// the compositor exposes one seat or exactly one named keyboard-capable seat.
+/// A named preference always wins. With one compositor seat, select it
+/// automatically. With several seats, select the Linux default `seat0` only
+/// when it advertises a keyboard; otherwise require an explicit mapping so
+/// capture cannot silently observe one seat while output targets another.
 pub fn select_wayland_seat(
     candidates: &[WaylandSeatCandidate<'_>],
     preferred_name: Option<&str>,
@@ -52,18 +54,15 @@ pub fn select_wayland_seat(
         return Ok(0);
     }
 
-    let mut keyboard_seats = candidates
+    let mut default_seats = candidates
         .iter()
         .enumerate()
-        .filter(|(_, candidate)| candidate.has_keyboard);
-    let (index, candidate) = keyboard_seats
+        .filter(|(_, candidate)| candidate.name == Some("seat0") && candidate.has_keyboard);
+    let (index, _) = default_seats
         .next()
         .ok_or(WaylandSeatSelectionError::Ambiguous)?;
-    if keyboard_seats.next().is_some() {
+    if default_seats.next().is_some() {
         return Err(WaylandSeatSelectionError::Ambiguous);
-    }
-    if candidate.name.is_none_or(|name| name.trim().is_empty()) {
-        return Err(WaylandSeatSelectionError::MissingName);
     }
     Ok(index)
 }
@@ -88,7 +87,22 @@ mod tests {
     }
 
     #[test]
-    fn automatic_selection_requires_one_keyboard_seat_on_multi_seat_compositors() {
+    fn automatic_multi_seat_selection_uses_only_keyboard_capable_seat0() {
+        let seats = [
+            WaylandSeatCandidate {
+                name: Some("seat0"),
+                has_keyboard: true,
+            },
+            WaylandSeatCandidate {
+                name: Some("seat1"),
+                has_keyboard: true,
+            },
+        ];
+        assert_eq!(select_wayland_seat(&seats, None), Ok(0));
+    }
+
+    #[test]
+    fn non_default_unique_keyboard_seat_requires_explicit_mapping() {
         let seats = [
             WaylandSeatCandidate {
                 name: Some("seat0"),
@@ -99,7 +113,10 @@ mod tests {
                 has_keyboard: true,
             },
         ];
-        assert_eq!(select_wayland_seat(&seats, None), Ok(1));
+        assert_eq!(
+            select_wayland_seat(&seats, None),
+            Err(WaylandSeatSelectionError::Ambiguous)
+        );
     }
 
     #[test]
@@ -114,10 +131,7 @@ mod tests {
                 has_keyboard: true,
             },
         ];
-        assert_eq!(
-            select_wayland_seat(&seats, None),
-            Err(WaylandSeatSelectionError::Ambiguous)
-        );
+        assert_eq!(select_wayland_seat(&seats, None), Ok(0));
         assert_eq!(
             select_wayland_seat(&seats, Some("seat2")),
             Err(WaylandSeatSelectionError::PreferredSeatUnavailable)

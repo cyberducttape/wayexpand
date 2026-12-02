@@ -2,6 +2,7 @@
 //! separate from `lib.rs` so the event-translation state machine in `lib.rs`
 //! stays unit-testable without a real device.
 
+use std::io::ErrorKind;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -85,10 +86,24 @@ fn seat_matches(selected: &str, udev_properties: Option<&str>) -> bool {
     assigned == selected
 }
 
-fn belongs_to_selected_seat(path: &Path, selected: Option<&str>) -> bool {
-    let Some(selected) = selected.filter(|seat| !seat.trim().is_empty()) else {
-        return true;
-    };
+fn seat_matches_udev_result(selected: &str, properties: Result<&str, ErrorKind>) -> bool {
+    match properties {
+        Ok(properties) => seat_matches(selected, Some(properties)),
+        // An absent udev record means no explicit ID_SEAT, which Linux
+        // assigns to seat0. Other read errors leave the device's seat
+        // unknown and must not make it eligible for capture.
+        Err(ErrorKind::NotFound) => seat_matches(selected, None),
+        Err(_) => false,
+    }
+}
+
+fn selected_seat_name(configured: Option<&str>) -> &str {
+    configured
+        .filter(|seat| !seat.trim().is_empty())
+        .unwrap_or("seat0")
+}
+
+fn belongs_to_selected_seat(path: &Path, selected: &str) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -96,8 +111,10 @@ fn belongs_to_selected_seat(path: &Path, selected: Option<&str>) -> bool {
     let major = ((device >> 8) & 0x0fff) | ((device >> 32) & 0xffff_f000);
     let minor = (device & 0x00ff) | ((device >> 12) & 0xffff_ff00);
     let udev_path = format!("/run/udev/data/c{major}:{minor}");
-    let properties = std::fs::read_to_string(udev_path).ok();
-    seat_matches(selected, properties.as_deref())
+    match std::fs::read_to_string(udev_path) {
+        Ok(properties) => seat_matches_udev_result(selected, Ok(&properties)),
+        Err(error) => seat_matches_udev_result(selected, Err(error.kind())),
+    }
 }
 
 /// Discovery outcome, distinguishing "no keyboard hardware present" from
@@ -114,9 +131,13 @@ pub struct Discovery {
 pub fn discover_keyboards() -> Discovery {
     let mut keyboards = Vec::new();
     let mut unreadable_event_paths = Vec::new();
-    let selected_seat = std::env::var("WAYEXPAND_SEAT").ok();
+    let configured_seat = std::env::var("WAYEXPAND_SEAT").ok();
+    // Match Wayland's automatic default-seat behavior. Reading every evdev
+    // seat while injection targets one compositor seat could let another
+    // user's keyboard trigger output into the selected seat's focused app.
+    let selected_seat = selected_seat_name(configured_seat.as_deref());
     for (path, device) in evdev::enumerate() {
-        if !is_keyboard(&device) || !belongs_to_selected_seat(&path, selected_seat.as_deref()) {
+        if !is_keyboard(&device) || !belongs_to_selected_seat(&path, selected_seat) {
             continue;
         }
         keyboards.push(KeyboardDevice { path, device });
@@ -149,7 +170,15 @@ pub fn discover_keyboards() -> Discovery {
 
 #[cfg(test)]
 mod tests {
-    use super::seat_matches;
+    use super::{seat_matches, seat_matches_udev_result, selected_seat_name};
+    use std::io::ErrorKind;
+
+    #[test]
+    fn evdev_capture_defaults_to_the_wayland_default_seat() {
+        assert_eq!(selected_seat_name(None), "seat0");
+        assert_eq!(selected_seat_name(Some("  ")), "seat0");
+        assert_eq!(selected_seat_name(Some("desk-seat")), "desk-seat");
+    }
 
     #[test]
     fn evdev_capture_matches_configured_udev_seat() {
@@ -157,5 +186,18 @@ mod tests {
         assert!(!seat_matches("seat0", Some("E:ID_SEAT=seat1\n")));
         assert!(seat_matches("seat0", None));
         assert!(!seat_matches("desk-seat", None));
+    }
+
+    #[test]
+    fn udev_lookup_errors_do_not_default_unknown_devices_to_seat0() {
+        assert!(seat_matches_udev_result("seat0", Err(ErrorKind::NotFound)));
+        assert!(!seat_matches_udev_result(
+            "seat0",
+            Err(ErrorKind::PermissionDenied)
+        ));
+        assert!(!seat_matches_udev_result(
+            "desk-seat",
+            Err(ErrorKind::NotFound)
+        ));
     }
 }

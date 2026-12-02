@@ -111,6 +111,14 @@ start_password_sink() {
     wait_until 50 test -s "$case_dir/$1.json"
 }
 
+start_pin_sink() {
+    "$bin/wx-e2e-sink" "$1" "$case_dir/$1.json" --pin \
+        >>"$case_dir/$1.log" 2>&1 &
+    sink_pids="$sink_pids $!"
+    eval "pid_$(printf '%s' "$1" | tr -c 'a-z0-9\n' _)=$!"
+    wait_until 50 test -s "$case_dir/$1.json"
+}
+
 sink_pid() {
     eval "printf '%s' \"\$pid_$(printf '%s' "$1" | tr -c 'a-z0-9\n' _)\""
 }
@@ -681,6 +689,21 @@ trigger = "sig"
 replacement = "signature"
 EOF
     start_input_method_case start_password_sink || return 2
+    wait_until 50 sink_text_input_active e2e-a || return 2
+    expand_in e2e-a "" "sig" || return 2
+    wait_until 50 sink_text_is e2e-a "sig"
+    result=$?
+    describe e2e-a
+    return "$result"
+}
+
+scenario_input_method_pin_field() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = "sig"
+replacement = "signature"
+EOF
+    start_input_method_case start_pin_sink || return 2
     wait_until 50 sink_text_input_active e2e-a || return 2
     expand_in e2e-a "" "sig" || return 2
     wait_until 50 sink_text_is e2e-a "sig"

@@ -10,7 +10,8 @@
 //! Neither tracker ever reports a title or app ID in an error message.
 
 use std::io::{self, Read};
-use std::os::unix::net::UnixStream;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::{ffi::OsStrExt, net::UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,129 @@ pub use sway::SwayWindowTracker;
 
 /// Bound on every request/reply exchange used for probes and snapshots.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Establish a Unix stream without allowing a full listener backlog to block
+/// the focus path beyond its transaction deadline.
+pub(crate) fn connect_until(path: &std::path::Path, deadline: Instant) -> io::Result<UnixStream> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "compositor IPC connection exceeded its deadline",
+        ));
+    }
+    let path_bytes = path.as_os_str().as_bytes();
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.is_empty()
+        || path_bytes.len() >= address.sun_path.len()
+        || path_bytes.contains(&0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "compositor socket path is empty, too long, or contains a NUL byte",
+        ));
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (destination, source) in address.sun_path.iter_mut().zip(path_bytes) {
+        *destination = *source as libc::c_char;
+    }
+
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let result = unsafe {
+        libc::connect(
+            fd,
+            (&address as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINPROGRESS | libc::EALREADY | libc::EINTR) => {
+                wait_for_connect(fd, deadline)?;
+            }
+            // Linux reports a full AF_UNIX listen queue as EAGAIN. Fail
+            // promptly; retrying focus IPC must not stall output admission.
+            _ => return Err(error),
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "compositor IPC connection exceeded its deadline",
+        ));
+    }
+    let stream = unsafe { UnixStream::from_raw_fd(owned.into_raw_fd()) };
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+fn wait_for_connect(fd: libc::c_int, deadline: Instant) -> io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "compositor IPC connection exceeded its deadline",
+            ));
+        }
+        let timeout_ms = remaining
+            .as_millis()
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
+            .clamp(1, libc::c_int::MAX as u128) as libc::c_int;
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if result == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "compositor IPC connection exceeded its deadline",
+            ));
+        }
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        let mut socket_error: libc::c_int = 0;
+        let mut length = std::mem::size_of_val(&socket_error) as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                (&mut socket_error as *mut libc::c_int).cast(),
+                &mut length,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if socket_error == 0 {
+            return Ok(());
+        }
+        if socket_error == libc::EINPROGRESS || socket_error == libc::EALREADY {
+            continue;
+        }
+        return Err(io::Error::from_raw_os_error(socket_error));
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum IpcWindowError {
@@ -125,6 +249,61 @@ pub(crate) fn window_context(
         title: title.map(str::to_owned),
         instance_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect_until;
+    use crate::test_support::TempDir;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn expired_deadline_refuses_connection_before_socket_work() {
+        let error = connect_until(
+            std::path::Path::new("/definitely-not-a-wayexpand-socket"),
+            Instant::now() - Duration::from_millis(1),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn saturated_unix_backlog_does_not_hold_the_focus_query() {
+        let directory = TempDir::new();
+        let socket = directory.path().join("ipc.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let result = unsafe { libc::listen(listener.as_raw_fd(), 1) };
+        assert_eq!(result, 0);
+
+        let mut queued = Vec::new();
+        let mut backlog_full = false;
+        for _ in 0..4096 {
+            match connect_until(&socket, Instant::now() + Duration::from_secs(1)) {
+                Ok(stream) => queued.push(stream),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == Some(libc::EAGAIN) =>
+                {
+                    backlog_full = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected connection error: {error}"),
+            }
+        }
+        assert!(backlog_full, "the unaccepted Unix backlog should fill");
+
+        let started = Instant::now();
+        let result = connect_until(&socket, started + Duration::from_millis(200));
+        let error = result.expect_err("a full Unix backlog must refuse another client");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            error.kind() == std::io::ErrorKind::WouldBlock
+                || error.kind() == std::io::ErrorKind::TimedOut
+        );
+        drop(queued);
+    }
 }
 
 #[cfg(test)]
