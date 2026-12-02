@@ -24,6 +24,9 @@ pub enum TransactionOutcome {
     /// protocol cannot verify which client consumed it. This is acknowledged
     /// and non-retryable, but is not evidence of a partial write.
     ClipboardTransferObserved,
+    /// Complete transfer observed, but cursor placement was skipped because
+    /// the protocol cannot identify which client consumed the clipboard.
+    ClipboardTransferObservedCursorUnplaced,
     AppliedWithCursorPositionFailure {
         source: InjectorError,
     },
@@ -115,6 +118,7 @@ impl TransactionJournal {
         let terminal = match outcome {
             TransactionOutcome::Applied
             | TransactionOutcome::ClipboardTransferObserved
+            | TransactionOutcome::ClipboardTransferObservedCursorUnplaced
             | TransactionOutcome::AppliedWithCursorPositionFailure { .. } => {
                 TransactionPhase::Committed
             }
@@ -147,6 +151,7 @@ impl TransactionOutcome {
             self,
             Self::Applied
                 | Self::ClipboardTransferObserved
+                | Self::ClipboardTransferObservedCursorUnplaced
                 | Self::AppliedWithCursorPositionFailure { .. }
         )
     }
@@ -162,7 +167,9 @@ impl TransactionOutcome {
 
     pub fn source(&self) -> Option<&InjectorError> {
         match self {
-            Self::Applied | Self::ClipboardTransferObserved => None,
+            Self::Applied
+            | Self::ClipboardTransferObserved
+            | Self::ClipboardTransferObservedCursorUnplaced => None,
             Self::AppliedWithCursorPositionFailure { source }
             | Self::UnknownApplicationOutcome { source }
             | Self::NotApplied { source }
@@ -179,6 +186,9 @@ impl std::fmt::Display for TransactionOutcome {
             }
             Self::ClipboardTransferObserved => formatter.write_str(
                 "complete clipboard transfer observed; consuming application unverified; inspect before retrying",
+            ),
+            Self::ClipboardTransferObservedCursorUnplaced => formatter.write_str(
+                "complete clipboard transfer observed; consuming application unverified; cursor placement was skipped; inspect before retrying",
             ),
             Self::AppliedWithCursorPositionFailure { source } => {
                 write!(
@@ -446,11 +456,19 @@ impl ExpansionEngine {
         }
         let delivery = injector.replacement_delivery();
         let trailing_offset = usize::from(result.reinsert_after.is_some());
-        if let Some(offset) = result
+        let cursor_offset = result
             .cursor_offset
             .map(|offset| offset.saturating_add(trailing_offset))
-            .filter(|offset| *offset > 0)
+            .filter(|offset| *offset > 0);
+        if delivery == crate::ReplacementDelivery::ClipboardTransferObserved
+            && cursor_offset.is_some()
         {
+            return journal.finish(
+                TransactionOutcome::ClipboardTransferObservedCursorUnplaced,
+                injector.output_progress(),
+            );
+        }
+        if let Some(offset) = cursor_offset {
             if let Err(source) = injector.move_cursor_left(offset) {
                 return journal.finish(
                     TransactionOutcome::AppliedWithCursorPositionFailure { source },

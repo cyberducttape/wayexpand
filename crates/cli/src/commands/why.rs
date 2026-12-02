@@ -1149,6 +1149,10 @@ fn verdict_text(
                 "WayExpand could not prepare the terminal clipboard, so it left the trigger in place instead of typing a multiline replacement as Enter key presses.".into(),
                 Some("Run `wayexpand doctor` to check clipboard protocol availability; the clipboard-loss option only applies when an existing selection cannot be restored.".into()),
             ),
+            Some("terminal_control_keys_refused") => return (
+                "WayExpand matched the trigger but refused to send Enter or Tab keys into the terminal. The trigger was left in place; the multiline snippet was not typed.".into(),
+                Some("Enable terminal paste for configured terminal apps, or explicitly set `terminal_paste_allow_multiline_typing = true` if you accept that Enter can execute commands and Tab can trigger completion.".into()),
+            ),
             _ => {}
         }
         match terminal_paste_failure {
@@ -1287,14 +1291,14 @@ fn verdict_text(
             stopped_text(kind, completion)
         }
         Verdict::LastExpanded => (
-            if diagnosis.recent.first().is_some_and(|outcome| outcome.kind == OutcomeKind::ClipboardTransferObserved) {
+            if diagnosis.recent.first().is_some_and(|outcome| matches!(outcome.kind, OutcomeKind::ClipboardTransferObserved | OutcomeKind::ClipboardTransferObservedCursorUnplaced)) {
                 "WayExpand observed a complete clipboard transfer after the paste shortcut, but Wayland cannot identify which application read it. This is not a partial-write failure."
                     .to_owned()
             } else {
                 "WayExpand matched the trigger and submitted replacement output, but cannot verify that the application changed its text."
                     .to_owned()
             },
-            Some(if diagnosis.recent.first().is_some_and(|outcome| outcome.kind == OutcomeKind::ClipboardTransferObserved) {
+            Some(if diagnosis.recent.first().is_some_and(|outcome| matches!(outcome.kind, OutcomeKind::ClipboardTransferObserved | OutcomeKind::ClipboardTransferObservedCursorUnplaced)) {
                 "inspect the intended field before deciding whether to try anything again; the complete transfer may already have been inserted".to_owned()
             } else {
                 "inspect the field; if the text is missing or wrong, run `wayexpand debug --test` for a harmless real-application test; do not retry uncertain output".to_owned()
@@ -1321,6 +1325,10 @@ fn stopped_text(kind: OutcomeKind, completion: &str) -> (String, Option<String>)
         K::ClipboardTransferObserved => (
             "WayExpand observed the complete clipboard transfer, but cannot identify which application read it. This is not a partial-write failure.".into(),
             Some("inspect the intended field before deciding whether to try anything again; the complete transfer may already have been inserted"),
+        ),
+        K::ClipboardTransferObservedCursorUnplaced => (
+            "WayExpand observed a complete clipboard transfer but skipped cursor placement because the receiving application is unverified.".into(),
+            Some("inspect the replacement and cursor position before continuing; do not retry uncertain output"),
         ),
         K::BlockedByPolicy => (
             "Organization or command policy stopped the last expansion.".into(),
@@ -1349,6 +1357,9 @@ fn outcome_line(outcome: &RecentOutcome) -> String {
         K::ExpandedCursorMisplaced => "expanded, but the cursor could not be placed".into(),
         K::ClipboardTransferObserved => {
             "clipboard transfer complete; receiving application unverified".into()
+        }
+        K::ClipboardTransferObservedCursorUnplaced => {
+            "clipboard transfer complete; cursor placement skipped; receiving application unverified".into()
         }
         K::NotApplied => "refused before changing anything".into(),
         K::Unknown => "result unknown".into(),
@@ -1485,6 +1496,9 @@ fn recent_delivery_status(kind: OutcomeKind) -> &'static str {
     match kind {
         OutcomeKind::Expanded | OutcomeKind::ExpandedCursorMisplaced => "submitted_unverified",
         OutcomeKind::ClipboardTransferObserved => "transfer_observed_destination_unverified",
+        OutcomeKind::ClipboardTransferObservedCursorUnplaced => {
+            "transfer_observed_cursor_unplaced_destination_unverified"
+        }
         OutcomeKind::NotApplied => "not_submitted",
         OutcomeKind::Unknown => "uncertain",
         OutcomeKind::Partial => "partial_or_uncertain",

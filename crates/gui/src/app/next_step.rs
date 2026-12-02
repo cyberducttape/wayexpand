@@ -296,6 +296,9 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
                 | O::ClipboardTransferObserved => {
                     Some((Problem::OutputUnverified, Action::InspectText))
                 }
+                O::ClipboardTransferObservedCursorUnplaced => {
+                    Some((Problem::OutputUnverified, Action::InspectText))
+                }
                 O::NotApplied => Some((Problem::OutputNotApplied, Action::InspectText)),
                 O::BlockedByPolicy => Some((Problem::OutputBlockedByPolicy, Action::InspectText)),
                 O::InterruptedByTyping => Some((Problem::OutputInterrupted, Action::InspectText)),

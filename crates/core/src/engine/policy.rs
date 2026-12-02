@@ -65,6 +65,11 @@ impl ExpansionEngine {
         self.config.settings.terminal_paste_allow_clipboard_loss
     }
 
+    /// Whether terminal replacements may synthesize Enter or Tab for multiline text.
+    pub fn terminal_paste_allow_multiline_typing(&self) -> bool {
+        self.config.settings.terminal_paste_allow_multiline_typing
+    }
+
     /// Whether refused snippets are announced with a desktop notification.
     pub fn refusal_notifications(&self) -> bool {
         self.config.settings.refusal_notifications

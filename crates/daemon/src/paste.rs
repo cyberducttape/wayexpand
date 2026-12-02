@@ -12,7 +12,7 @@
 //! output backend runs on its own worker thread. The output assurance gate
 //! still wraps this injector, so consent and focus checks apply unchanged.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use wayexpand_core::{
     InjectorCapabilities, InjectorError, KeyEventState, Modifiers, OutputCheckpoint,
@@ -33,8 +33,9 @@ const PASTE_MODIFIERS: Modifiers = Modifiers {
 /// Paste mode in effect for the focused window: the configured mode while a
 /// listed terminal has focus, otherwise off.
 static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
-static ALLOW_CLIPBOARD_LOSS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static ACTIVE_TERMINAL: AtomicBool = AtomicBool::new(false);
+static ALLOW_CLIPBOARD_LOSS: AtomicBool = AtomicBool::new(false);
+static ALLOW_MULTILINE_TYPING: AtomicBool = AtomicBool::new(false);
 
 fn encode(mode: TerminalPaste) -> u8 {
     match mode {
@@ -58,7 +59,9 @@ pub(crate) fn set_active_mode(
     configured: TerminalPaste,
     focused_terminal: bool,
     allow_clipboard_loss: bool,
+    allow_multiline_typing: bool,
 ) {
+    ACTIVE_TERMINAL.store(focused_terminal, Ordering::Release);
     let mode = if focused_terminal {
         configured
     } else {
@@ -66,6 +69,7 @@ pub(crate) fn set_active_mode(
     };
     ACTIVE_MODE.store(encode(mode), Ordering::Release);
     ALLOW_CLIPBOARD_LOSS.store(allow_clipboard_loss, Ordering::Release);
+    ALLOW_MULTILINE_TYPING.store(allow_multiline_typing, Ordering::Release);
 }
 
 pub(crate) fn active_mode() -> TerminalPaste {
@@ -120,6 +124,7 @@ pub(crate) fn totals() -> PasteTotals {
             19 => "clipboard_not_restorable",
             20 => "clipboard_selection_changed",
             21 => "clipboard_preparation_unavailable",
+            22 => "terminal_control_keys_refused",
             _ => "none",
         },
     }
@@ -161,7 +166,8 @@ impl PasteInjector {
     fn pastes(&mut self, text: &str) -> bool {
         let mode = active_mode();
         mode != TerminalPaste::Off
-            && (mode.pastes(text, wayexpand_core::keystroke_max_chars())
+            && (has_terminal_control_chars(text)
+                || mode.pastes(text, wayexpand_core::keystroke_max_chars())
                 || self.inner.preflight_text(text).is_err())
     }
 
@@ -263,12 +269,15 @@ impl PasteInjector {
                 Ok(true)
             }
             PasteOutcome::Unavailable(reason) => {
-                if !allows_typing_fallback(text) {
+                if !allows_typing_fallback(
+                    text,
+                    ALLOW_MULTILINE_TYPING.load(Ordering::Acquire),
+                ) {
                     LAST_FAILURE.store(clipboard_preparation_failure_code(reason), Ordering::Relaxed);
                     return Err(InjectorError {
                         backend: name,
                         message: format!(
-                            "{} {reason}; multiline replacement was left untouched because typing line breaks could execute commands",
+                            "{} {reason}; terminal replacement with Enter or Tab was left untouched because synthetic keys can execute or alter commands",
                             InjectorError::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION
                         ),
                         retryable: false,
@@ -326,8 +335,32 @@ fn clipboard_preparation_failure_code(reason: &str) -> u8 {
     }
 }
 
-fn allows_typing_fallback(text: &str) -> bool {
-    !text.contains(['\n', '\r'])
+fn has_terminal_control_chars(text: &str) -> bool {
+    text.contains(['\n', '\r', '\t'])
+}
+
+fn allows_typing_fallback(text: &str, allow_multiline_typing: bool) -> bool {
+    !ACTIVE_TERMINAL.load(Ordering::Acquire)
+        || !has_terminal_control_chars(text)
+        || allow_multiline_typing
+}
+
+impl PasteInjector {
+    fn refuse_terminal_control_typing(&self, text: &str) -> Result<(), InjectorError> {
+        if ACTIVE_TERMINAL.load(Ordering::Acquire)
+            && active_mode() == TerminalPaste::Off
+            && has_terminal_control_chars(text)
+            && !ALLOW_MULTILINE_TYPING.load(Ordering::Acquire)
+        {
+            LAST_FAILURE.store(22, Ordering::Relaxed);
+            return Err(InjectorError {
+                backend: self.inner.name(),
+                message: "terminal multiline or tab-containing replacement was refused before output; enable terminal paste or explicitly allow synthetic Enter and Tab keys".into(),
+                retryable: false,
+            });
+        }
+        Ok(())
+    }
 }
 
 impl TextInjector for PasteInjector {
@@ -363,6 +396,7 @@ impl TextInjector for PasteInjector {
     }
 
     fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
+        self.refuse_terminal_control_typing(text)?;
         if self.pastes(text) {
             Ok(())
         } else {
@@ -398,6 +432,7 @@ impl TextInjector for PasteInjector {
 
     fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
+        self.refuse_terminal_control_typing(text)?;
         if self.pastes(text) && self.paste(text, |_| Ok(()))? {
             return Ok(());
         }
@@ -423,6 +458,7 @@ impl TextInjector for PasteInjector {
     ) -> Result<(), InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
         self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
+        self.refuse_terminal_control_typing(text)?;
         if self.pastes(text) {
             let policy =
                 wayexpand_core::load_organization_policy().map_err(|message| InjectorError {
@@ -493,9 +529,9 @@ mod tests {
         ] {
             assert_eq!(decode(encode(mode)), mode);
         }
-        set_active_mode(TerminalPaste::Always, false, false);
+        set_active_mode(TerminalPaste::Always, false, false, false);
         assert_eq!(active_mode(), TerminalPaste::Off);
-        set_active_mode(TerminalPaste::Multiline, true, false);
+        set_active_mode(TerminalPaste::Multiline, true, false, false);
         assert_eq!(active_mode(), TerminalPaste::Multiline);
         let adjusted = adjust_capabilities(InjectorCapabilities {
             max_text_chars: 8,
@@ -504,7 +540,7 @@ mod tests {
         });
         assert_eq!(adjusted.max_text_chars, 0);
         assert!(adjusted.full_unicode);
-        set_active_mode(TerminalPaste::Off, true, false);
+        set_active_mode(TerminalPaste::Off, true, false, false);
         let unchanged = adjust_capabilities(InjectorCapabilities {
             max_text_chars: 8,
             ..InjectorCapabilities::default()
@@ -514,9 +550,14 @@ mod tests {
 
     #[test]
     fn multiline_text_never_falls_back_to_individual_keystrokes() {
-        assert!(!allows_typing_fallback("first\nsecond"));
-        assert!(!allows_typing_fallback("first\rsecond"));
-        assert!(allows_typing_fallback("single line"));
+        set_active_mode(TerminalPaste::Off, true, false, false);
+        assert!(!allows_typing_fallback("first\nsecond", false));
+        assert!(!allows_typing_fallback("first\rsecond", false));
+        assert!(!allows_typing_fallback("tab\tcomplete", false));
+        assert!(allows_typing_fallback("first\nsecond", true));
+        set_active_mode(TerminalPaste::Off, false, false, false);
+        assert!(allows_typing_fallback("first\nsecond", false));
+        assert!(allows_typing_fallback("single line", false));
     }
 
     #[test]

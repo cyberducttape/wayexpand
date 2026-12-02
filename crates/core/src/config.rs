@@ -229,6 +229,7 @@ pub enum SettingKey {
     RawCaptureFallbackEnabled,
     TerminalPaste,
     TerminalPasteAllowClipboardLoss,
+    TerminalPasteAllowMultilineTyping,
     RefusalNotifications,
 }
 
@@ -251,6 +252,7 @@ impl SettingKey {
             Self::RawCaptureFallbackEnabled => "raw_capture_fallback_enabled",
             Self::TerminalPaste => "terminal_paste",
             Self::TerminalPasteAllowClipboardLoss => "terminal_paste_allow_clipboard_loss",
+            Self::TerminalPasteAllowMultilineTyping => "terminal_paste_allow_multiline_typing",
             Self::RefusalNotifications => "refusal_notifications",
         }
     }
@@ -439,6 +441,11 @@ pub struct Settings {
     /// MIME advertisements are always refused.
     #[serde(default, skip_serializing_if = "is_false")]
     pub terminal_paste_allow_clipboard_loss: bool,
+    /// Allow terminal replacements containing line breaks or tabs to be sent
+    /// as synthetic key presses when clipboard paste is unavailable or off.
+    /// This can execute shell lines or trigger completion; disabled by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminal_paste_allow_multiline_typing: bool,
     /// Show a desktop notification when the typing route refuses a snippet
     /// it cannot type here (too long, a character the layout lacks, a cursor
     /// move it cannot make). The notification names only the reason, never
@@ -629,6 +636,7 @@ impl Default for Settings {
             raw_capture_fallback_enabled: false,
             terminal_paste: TerminalPaste::Off,
             terminal_paste_allow_clipboard_loss: false,
+            terminal_paste_allow_multiline_typing: false,
             refusal_notifications: true,
         }
     }

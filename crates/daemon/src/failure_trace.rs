@@ -204,6 +204,9 @@ impl<'a> TracedInjector<'a> {
             TransactionOutcome::ClipboardTransferObserved => {
                 "clipboard transfer observed; consuming application unverified"
             }
+            TransactionOutcome::ClipboardTransferObservedCursorUnplaced => {
+                "clipboard transfer observed; cursor placement skipped"
+            }
             TransactionOutcome::AppliedWithCursorPositionFailure { .. } => {
                 "inserted; cursor placement failed"
             }

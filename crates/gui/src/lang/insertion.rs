@@ -260,13 +260,13 @@ impl Strings {
     pub fn terminal_paste_help(&self) -> &'static str {
         match self.lang {
             Language::English => {
-                "In your terminal apps, the libei route can paste a replacement with the clipboard and Ctrl+Shift+V instead of typing it. Typed line breaks press Enter, so a shell runs each line as it arrives; a paste arrives at once and bracketed paste waits for your Enter. Pasted text is not limited by the keystroke limit or the keyboard layout. The clipboard manager is asked not to keep the replacement, and your previous clipboard text is restored. If the clipboard holds something other than text, the replacement is typed."
+                "In your terminal apps, the libei route can paste a replacement with the clipboard and Ctrl+Shift+V instead of typing it. Typed line breaks press Enter, so a shell runs each line as it arrives; a paste arrives at once and bracketed paste waits for your Enter. Pasted text is not limited by the keystroke limit or the keyboard layout. The clipboard manager is asked not to keep the replacement, and your previous clipboard text is restored. If the clipboard holds data that cannot safely be restored, terminal replacements containing Enter or Tab are refused by default; ordinary single-line text can still be typed."
             }
             Language::German => {
-                "In Ihren Terminal-Apps kann der libei-Weg eine Ersetzung über die Zwischenablage und Strg+Umschalt+V einfügen, statt sie zu tippen. Getippte Zeilenumbrüche drücken die Eingabetaste, sodass eine Shell jede Zeile sofort ausführt; eingefügter Text kommt auf einmal an, und Bracketed Paste wartet auf Ihre Eingabetaste. Eingefügter Text ist weder durch das Tastenanschlag-Limit noch durch das Tastaturlayout begrenzt. Die Zwischenablageverwaltung wird gebeten, die Ersetzung nicht zu speichern, und Ihr vorheriger Text in der Zwischenablage wird wiederhergestellt. Enthält die Zwischenablage etwas anderes als Text, wird die Ersetzung getippt."
+                "In Ihren Terminal-Apps kann der libei-Weg eine Ersetzung über die Zwischenablage und Strg+Umschalt+V einfügen, statt sie zu tippen. Getippte Zeilenumbrüche drücken die Eingabetaste, sodass eine Shell jede Zeile sofort ausführt; eingefügter Text kommt auf einmal an, und Bracketed Paste wartet auf Ihre Eingabetaste. Eingefügter Text ist weder durch das Tastenanschlag-Limit noch durch das Tastaturlayout begrenzt. Die Zwischenablageverwaltung wird gebeten, die Ersetzung nicht zu speichern, und Ihr vorheriger Text in der Zwischenablage wird wiederhergestellt. Enthält die Zwischenablage nicht sicher wiederherstellbare Daten, werden Ersetzungen mit Enter oder Tab standardmäßig abgelehnt; gewöhnlicher einzeiliger Text kann weiterhin getippt werden."
             }
             Language::Indonesian => {
-                "Di aplikasi terminal Anda, jalur libei dapat menempelkan pengganti melalui papan klip dan Ctrl+Shift+V alih-alih mengetiknya. Baris baru yang diketik menekan Enter, sehingga shell menjalankan setiap baris begitu tiba; tempelan tiba sekaligus dan bracketed paste menunggu Enter Anda. Teks yang ditempel tidak dibatasi oleh batas penekanan tombol maupun tata letak keyboard. Pengelola papan klip diminta untuk tidak menyimpan pengganti, dan teks papan klip Anda sebelumnya dipulihkan. Jika papan klip berisi selain teks, pengganti diketik."
+                "Di aplikasi terminal Anda, jalur libei dapat menempelkan pengganti melalui papan klip dan Ctrl+Shift+V alih-alih mengetiknya. Baris baru yang diketik menekan Enter, sehingga shell menjalankan setiap baris begitu tiba; tempelan tiba sekaligus dan bracketed paste menunggu Enter Anda. Teks yang ditempel tidak dibatasi oleh batas penekanan tombol maupun tata letak keyboard. Pengelola papan klip diminta untuk tidak menyimpan pengganti, dan teks papan klip Anda sebelumnya dipulihkan. Jika papan klip berisi data yang tidak dapat dipulihkan dengan aman, pengganti yang mengandung Enter atau Tab ditolak secara default; teks satu baris biasa tetap dapat diketik."
             }
         }
     }
@@ -288,6 +288,22 @@ impl Strings {
             Language::English => "Off by default. When enabled, rich or otherwise unrestorable clipboard data may be discarded and the clipboard cleared after paste. WayExpand still refuses selections marked sensitive or offers whose MIME list is incomplete.",
             Language::German => "Standardmäßig aus. Wenn aktiviert, können umfangreiche oder anderweitig nicht wiederherstellbare Zwischenablagedaten verloren gehen; nach dem Einfügen kann die Zwischenablage geleert werden. Als sensibel markierte Inhalte und unvollständige MIME-Listen werden weiterhin abgelehnt.",
             Language::Indonesian => "Nonaktif secara default. Jika diaktifkan, data papan klip berformat kaya atau yang tidak dapat dipulihkan dapat hilang dan papan klip dapat dikosongkan setelah ditempel. Konten bertanda sensitif dan daftar MIME yang tidak lengkap tetap ditolak.",
+        }
+    }
+
+    pub fn terminal_paste_multiline_typing_label(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Allow typing multiline text in terminals",
+            Language::German => "Mehrzeiligen Text in Terminals tippen erlauben",
+            Language::Indonesian => "Izinkan mengetik teks multibaris di terminal",
+        }
+    }
+
+    pub fn terminal_paste_multiline_typing_help(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Off by default, even when terminal paste is off. Enabling this can send Enter for each line and Tab for completion; a shell may execute commands before the whole snippet arrives.",
+            Language::German => "Standardmäßig aus, auch wenn Terminal-Einfügen deaktiviert ist. Aktiviert kann jede Zeile mit Enter gesendet und Tab zur Vervollständigung verwendet werden; eine Shell kann Befehle ausführen, bevor das ganze Snippet ankommt.",
+            Language::Indonesian => "Nonaktif secara default, termasuk saat tempel terminal nonaktif. Jika diaktifkan, setiap baris dapat mengirim Enter dan Tab dapat memicu pelengkapan; shell dapat menjalankan perintah sebelum seluruh snippet tiba.",
         }
     }
 }

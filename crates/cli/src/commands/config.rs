@@ -583,7 +583,7 @@ pub(crate) fn schema_command(mut args: Args) -> Result<()> {
                     "fields": ["chord", "description", "command", "enabled"]
                 },
                 "Settings": {
-                    "fields": ["max_buffer_chars", "undo_chord", "font_scale", "libei_token_persistence", "fcitx5_direct_commit", "template_env", "allow_clipboard", "clipboard_mode", "usage_stats", "terminal_paste", "terminal_paste_allow_clipboard_loss"]
+                    "fields": ["max_buffer_chars", "undo_chord", "font_scale", "libei_token_persistence", "fcitx5_direct_commit", "template_env", "allow_clipboard", "clipboard_mode", "usage_stats", "terminal_paste", "terminal_paste_allow_clipboard_loss", "terminal_paste_allow_multiline_typing"]
                 },
                 "CommandConfig": {
                     "fields": ["action", "program", "args", "timeout_ms", "cache_ms", "environment", "pass_env"]

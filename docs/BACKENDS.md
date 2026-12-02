@@ -236,6 +236,11 @@ cannot be restored. In that case the previous selection may be discarded and
 the clipboard may be cleared after paste. This setting is off by default; it
 does not bypass sensitive-data metadata checks or offers whose MIME lists are
 incomplete. The GUI labels this option as potentially discarding the clipboard.
+Terminal replacements containing Enter or Tab are never sent as synthetic
+keys by default, even when terminal paste mode is off. Set
+`terminal_paste_allow_multiline_typing = true` only if you accept that Enter
+may execute shell commands and Tab may invoke completion; the GUI exposes this
+as a separate explicit opt-in.
 
 A complete clipboard text transfer is only evidence that some Wayland client
 read all offered bytes. The protocol does not identify that reader as the

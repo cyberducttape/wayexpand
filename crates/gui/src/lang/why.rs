@@ -111,6 +111,9 @@ impl Strings {
             (K::ClipboardTransferObserved, En) => ("WayExpand observed the complete clipboard transfer, but cannot identify which application read it. This is not a partial-write failure.", Some("Inspect the intended field before deciding whether to try anything again; the transfer may already have been inserted.")),
             (K::ClipboardTransferObserved, De) => ("WayExpand hat die vollständige Zwischenablageübertragung beobachtet, kann aber nicht feststellen, welche Anwendung sie gelesen hat. Dies ist kein Fehler durch eine teilweise Ausgabe.", Some("Prüfen Sie das vorgesehene Feld, bevor Sie etwas erneut versuchen; die Übertragung könnte bereits eingefügt worden sein.")),
             (K::ClipboardTransferObserved, Id) => ("WayExpand melihat transfer clipboard selesai, tetapi tidak dapat memastikan aplikasi mana yang membacanya. Ini bukan kegagalan penulisan sebagian.", Some("Periksa kolom yang dituju sebelum mencoba lagi; transfer mungkin sudah dimasukkan.")),
+            (K::ClipboardTransferObservedCursorUnplaced, En) => ("WayExpand observed a complete clipboard transfer but could not verify the receiving application, so cursor placement was skipped.", Some("Inspect the text and cursor position before continuing; do not retry uncertain output.")),
+            (K::ClipboardTransferObservedCursorUnplaced, De) => ("WayExpand hat eine vollständige Zwischenablageübertragung beobachtet, konnte die empfangende Anwendung aber nicht bestätigen und hat daher die Cursorposition übersprungen.", Some("Prüfen Sie Text und Cursorposition, bevor Sie fortfahren; unsichere Ausgabe nicht wiederholen.")),
+            (K::ClipboardTransferObservedCursorUnplaced, Id) => ("WayExpand melihat transfer clipboard selesai tetapi tidak dapat memastikan aplikasi penerima, sehingga penempatan kursor dilewati.", Some("Periksa teks dan posisi kursor sebelum melanjutkan; jangan ulangi keluaran yang belum pasti.")),
         }
     }
 }

@@ -1252,6 +1252,10 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   A complete clipboard transfer during key dispatch or after the ordering
   barrier is recorded as an acknowledged, non-retryable transfer observation;
   neither phase verifies which client consumed the bytes.
+- `Settings::terminal_paste_allow_multiline_typing` (bool, default `false`)
+  explicitly allows synthetic Enter and Tab key delivery for terminal
+  replacements containing line breaks or tabs, even when terminal paste mode
+  is off. Enter may execute shell lines and Tab may invoke completion.
 - `ExpansionConfig::output_file` (relative path string or absent, omitted
   from saved TOML and JSON when absent) — the file `wayexpand new` writes the
   snippet to. It may not be absolute or contain `..`, and command-backed

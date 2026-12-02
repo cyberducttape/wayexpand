@@ -110,7 +110,8 @@ pub(crate) fn outcome_invalidates_context(outcome: &wayexpand_core::TransactionO
         wayexpand_core::TransactionOutcome::UnknownApplicationOutcome { .. }
         | wayexpand_core::TransactionOutcome::UnknownPartialFailure { .. }
         | wayexpand_core::TransactionOutcome::AppliedWithCursorPositionFailure { .. }
-        | wayexpand_core::TransactionOutcome::ClipboardTransferObserved => true,
+        | wayexpand_core::TransactionOutcome::ClipboardTransferObserved
+        | wayexpand_core::TransactionOutcome::ClipboardTransferObservedCursorUnplaced => true,
         wayexpand_core::TransactionOutcome::NotApplied { source } => {
             source.invalidates_target_context()
         }
@@ -420,6 +421,9 @@ impl Daemon {
                     // acknowledged outcome while invalidating stale context.
                     wayexpand_core::TransactionOutcome::ClipboardTransferObserved
                 }
+                wayexpand_core::TransactionOutcome::ClipboardTransferObservedCursorUnplaced => {
+                    wayexpand_core::TransactionOutcome::ClipboardTransferObservedCursorUnplaced
+                }
                 wayexpand_core::TransactionOutcome::Applied
                 | wayexpand_core::TransactionOutcome::AppliedWithCursorPositionFailure { .. } => {
                     if let Some(trace_id) = trace_id.as_deref() {
@@ -487,6 +491,7 @@ impl Daemon {
                 &outcome,
                 wayexpand_core::TransactionOutcome::Applied
                     | wayexpand_core::TransactionOutcome::ClipboardTransferObserved
+                    | wayexpand_core::TransactionOutcome::ClipboardTransferObservedCursorUnplaced
                     | wayexpand_core::TransactionOutcome::AppliedWithCursorPositionFailure { .. }
                     | wayexpand_core::TransactionOutcome::UnknownApplicationOutcome { .. }
                     | wayexpand_core::TransactionOutcome::UnknownPartialFailure { .. }

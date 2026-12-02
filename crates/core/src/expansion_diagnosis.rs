@@ -77,6 +77,9 @@ pub enum OutcomeKind {
     /// A complete clipboard transfer was observed, but its consuming client
     /// could not be verified. Inspect the target before deciding what to do.
     ClipboardTransferObserved,
+    /// Transfer observed, but cursor movement was deliberately skipped because
+    /// the receiving client could not be identified.
+    ClipboardTransferObservedCursorUnplaced,
     /// The route refused it before changing anything.
     NotApplied,
     /// The route cannot say whether the application received it.
@@ -101,6 +104,9 @@ impl OutcomeKind {
             "applied" => Self::Expanded,
             "clipboard transfer observed; consuming application unverified" => {
                 Self::ClipboardTransferObserved
+            }
+            "clipboard transfer observed; cursor placement skipped" => {
+                Self::ClipboardTransferObservedCursorUnplaced
             }
             "inserted; cursor placement failed" => Self::ExpandedCursorMisplaced,
             "not applied" => Self::NotApplied,
@@ -131,7 +137,10 @@ impl OutcomeKind {
     pub fn expanded(self) -> bool {
         matches!(
             self,
-            Self::Expanded | Self::ExpandedCursorMisplaced | Self::ClipboardTransferObserved
+            Self::Expanded
+                | Self::ExpandedCursorMisplaced
+                | Self::ClipboardTransferObserved
+                | Self::ClipboardTransferObservedCursorUnplaced
         )
     }
 
@@ -141,6 +150,9 @@ impl OutcomeKind {
             Self::Expanded => "expanded",
             Self::ExpandedCursorMisplaced => "expanded_cursor_misplaced",
             Self::ClipboardTransferObserved => "clipboard_transfer_observed",
+            Self::ClipboardTransferObservedCursorUnplaced => {
+                "clipboard_transfer_observed_cursor_unplaced"
+            }
             Self::NotApplied => "not_applied",
             Self::Unknown => "unknown",
             Self::Partial => "partial",

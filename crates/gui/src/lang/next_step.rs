@@ -165,6 +165,15 @@ impl Strings {
             (Some(O::ClipboardTransferObserved), Id) => {
                 "Teks aplikasi: transfer clipboard selesai, tetapi aplikasi penerima belum diketahui. Periksa sebelum mencoba lagi."
             }
+            (Some(O::ClipboardTransferObservedCursorUnplaced), En) => {
+                "Clipboard transfer completed, but cursor placement was skipped because the receiving application is unverified. Inspect before continuing."
+            }
+            (Some(O::ClipboardTransferObservedCursorUnplaced), De) => {
+                "Zwischenablageübertragung abgeschlossen, aber die Cursorposition wurde übersprungen, da die empfangende Anwendung ungeprüft ist. Vor dem Weitermachen prüfen."
+            }
+            (Some(O::ClipboardTransferObservedCursorUnplaced), Id) => {
+                "Transfer clipboard selesai, tetapi penempatan kursor dilewati karena aplikasi penerima belum diketahui. Periksa sebelum melanjutkan."
+            }
             (Some(O::Unknown | O::Other), En) => {
                 "Application text: delivery is uncertain; inspect it and do not retry."
             }

@@ -130,6 +130,12 @@ impl GuiApp {
             &self.config_document,
             wayexpand_core::SettingKey::TerminalPasteAllowClipboardLoss,
         );
+        self.settings_terminal_paste_allow_multiline_typing =
+            self.config.settings.terminal_paste_allow_multiline_typing;
+        self.settings_terminal_paste_allow_multiline_typing_inherit = !setting_is_explicit(
+            &self.config_document,
+            wayexpand_core::SettingKey::TerminalPasteAllowMultilineTyping,
+        );
         self.settings_refusal_notifications = self.config.settings.refusal_notifications;
         self.settings_refusal_notifications_inherit = !setting_is_explicit(
             &self.config_document,
@@ -270,6 +276,8 @@ impl GuiApp {
         candidate.settings.terminal_paste = self.settings_terminal_paste;
         candidate.settings.terminal_paste_allow_clipboard_loss =
             self.settings_terminal_paste_allow_clipboard_loss;
+        candidate.settings.terminal_paste_allow_multiline_typing =
+            self.settings_terminal_paste_allow_multiline_typing;
         candidate.settings.refusal_notifications = self.settings_refusal_notifications;
         if let Err(error) = candidate.validate_setting_ranges() {
             let detail = error.safe_summary();
@@ -311,6 +319,11 @@ impl GuiApp {
                 wayexpand_core::SettingKey::TerminalPasteAllowClipboardLoss,
                 self.settings_terminal_paste_allow_clipboard_loss_inherit,
                 toml::Value::Boolean(self.settings_terminal_paste_allow_clipboard_loss),
+            ),
+            setting_preference_mutation(
+                wayexpand_core::SettingKey::TerminalPasteAllowMultilineTyping,
+                self.settings_terminal_paste_allow_multiline_typing_inherit,
+                toml::Value::Boolean(self.settings_terminal_paste_allow_multiline_typing),
             ),
             setting_preference_mutation(
                 wayexpand_core::SettingKey::RefusalNotifications,
@@ -679,6 +692,27 @@ impl GuiApp {
         ui.add(
             egui::Label::new(
                 RichText::new(self.strings.terminal_paste_clipboard_loss_help())
+                    .small()
+                    .color(palette.danger),
+            )
+            .wrap(),
+        );
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.settings_terminal_paste_allow_multiline_typing_inherit,
+                self.strings.compatibility_inherit_option(),
+            );
+            ui.add_enabled(
+                !self.settings_terminal_paste_allow_multiline_typing_inherit,
+                egui::Checkbox::new(
+                    &mut self.settings_terminal_paste_allow_multiline_typing,
+                    self.strings.terminal_paste_multiline_typing_label(),
+                ),
+            );
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(self.strings.terminal_paste_multiline_typing_help())
                     .small()
                     .color(palette.danger),
             )

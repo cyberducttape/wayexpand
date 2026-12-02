@@ -114,6 +114,7 @@ impl Daemon {
             self.config.engine.terminal_paste(),
             self.config.engine.focused_app_is_listed_terminal(),
             self.config.engine.terminal_paste_allow_clipboard_loss(),
+            self.config.engine.terminal_paste_allow_multiline_typing(),
         );
         for (action, result) in self.config.engine.drain_completed_hotkeys() {
             match result {
