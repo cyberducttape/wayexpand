@@ -452,6 +452,10 @@ impl TextInjector for AssuredInjector {
         self.inner.reset_output_progress();
     }
 
+    fn replacement_delivery(&self) -> wayexpand_core::ReplacementDelivery {
+        self.inner.replacement_delivery()
+    }
+
     fn admit(&self, erases: bool) -> Result<(), InjectorError> {
         self.inner.admit(erases)?;
         self.guard

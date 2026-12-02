@@ -108,6 +108,9 @@ impl Strings {
             (K::ExpandedCursorMisplaced, En) => ("WayExpand submitted the replacement but could not confirm cursor placement; application text is unverified.", Some("Inspect the field and cursor before continuing. Run a real-application test if the result is wrong.")),
             (K::ExpandedCursorMisplaced, De) => ("WayExpand hat die Ersetzung gesendet, konnte die Cursorposition aber nicht bestätigen; der Anwendungstext ist ungeprüft.", Some("Prüfen Sie Feld und Cursor, bevor Sie weitertippen. Testen Sie in einer echten Anwendung, wenn das Ergebnis falsch ist.")),
             (K::ExpandedCursorMisplaced, Id) => ("WayExpand mengirim penggantian tetapi tidak dapat memastikan posisi kursor; teks aplikasi belum diverifikasi.", Some("Periksa kolom dan kursor sebelum melanjutkan. Uji di aplikasi nyata jika hasilnya salah.")),
+            (K::ClipboardTransferObserved, En) => ("WayExpand observed the complete clipboard transfer, but cannot identify which application read it. This is not a partial-write failure.", Some("Inspect the intended field before deciding whether to try anything again; the transfer may already have been inserted.")),
+            (K::ClipboardTransferObserved, De) => ("WayExpand hat die vollständige Zwischenablageübertragung beobachtet, kann aber nicht feststellen, welche Anwendung sie gelesen hat. Dies ist kein Fehler durch eine teilweise Ausgabe.", Some("Prüfen Sie das vorgesehene Feld, bevor Sie etwas erneut versuchen; die Übertragung könnte bereits eingefügt worden sein.")),
+            (K::ClipboardTransferObserved, Id) => ("WayExpand melihat transfer clipboard selesai, tetapi tidak dapat memastikan aplikasi mana yang membacanya. Ini bukan kegagalan penulisan sebagian.", Some("Periksa kolom yang dituju sebelum mencoba lagi; transfer mungkin sudah dimasukkan.")),
         }
     }
 }

@@ -201,6 +201,9 @@ impl<'a> TracedInjector<'a> {
     ) -> String {
         let completion = match outcome {
             TransactionOutcome::Applied => "applied",
+            TransactionOutcome::ClipboardTransferObserved => {
+                "clipboard transfer observed; consuming application unverified"
+            }
             TransactionOutcome::AppliedWithCursorPositionFailure { .. } => {
                 "inserted; cursor placement failed"
             }
@@ -491,6 +494,9 @@ impl TextInjector for TracedInjector<'_> {
     }
     fn output_progress(&self) -> wayexpand_core::OutputProgress {
         self.inner.output_progress()
+    }
+    fn replacement_delivery(&self) -> wayexpand_core::ReplacementDelivery {
+        self.inner.replacement_delivery()
     }
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {
         match self.inner.erase(trigger) {

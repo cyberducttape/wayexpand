@@ -123,6 +123,9 @@ impl EventError {
             wayexpand_core::TransactionOutcome::AppliedWithCursorPositionFailure { .. } => {
                 "cursor_reposition_failed"
             }
+            wayexpand_core::TransactionOutcome::ClipboardTransferObserved => {
+                "clipboard_transfer_observed"
+            }
             wayexpand_core::TransactionOutcome::NotApplied { source }
             | wayexpand_core::TransactionOutcome::UnknownApplicationOutcome { source }
             | wayexpand_core::TransactionOutcome::UnknownPartialFailure { source } => {

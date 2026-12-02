@@ -50,8 +50,9 @@ pub use backend::{
     BackendKind, BackendState, BackendStatus, FocusCheck, FocusStamp, FocusWitness,
     InjectorCapabilities, InjectorError, InjectorErrorKind, InputSource, InputSourceCapabilities,
     InputSourceError, KeyEventState, OutputCheckpoint, OutputProgress, ProcessIdentityState,
-    ReplacementAdmission, ReplacementGuarantee, TextInjector, WindowIdentitySource, WindowTracker,
-    WindowTrackerError, WindowUpdateReceiver, WindowUpdateSendError, WindowUpdateSender,
+    ReplacementAdmission, ReplacementDelivery, ReplacementGuarantee, TextInjector,
+    WindowIdentitySource, WindowTracker, WindowTrackerError, WindowUpdateReceiver,
+    WindowUpdateSendError, WindowUpdateSender,
 };
 pub use capabilities::{all_capabilities, Capabilities, TextMethod};
 pub use clipboard_policy::{

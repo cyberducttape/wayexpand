@@ -107,7 +107,6 @@ pub(crate) fn totals() -> PasteTotals {
             13 => "output_cancelled",
             14 => "safety_checkpoint_failed",
             15 => "paste_key_failed",
-            16 => "clipboard_reader_target_unconfirmed",
             _ => "none",
         },
     }
@@ -131,6 +130,7 @@ pub(crate) fn adjust_capabilities(mut capabilities: InjectorCapabilities) -> Inj
 pub(crate) struct PasteInjector {
     inner: Box<dyn TextInjector>,
     checkpoint: OutputCheckpoint,
+    delivery: wayexpand_core::ReplacementDelivery,
 }
 
 impl PasteInjector {
@@ -138,6 +138,7 @@ impl PasteInjector {
         Box::new(Self {
             inner,
             checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
         })
     }
 
@@ -244,8 +245,8 @@ impl PasteInjector {
         match outcome {
             PasteOutcome::TransferObserved => {
                 PASTED.fetch_add(1, Ordering::Relaxed);
-                LAST_FAILURE.store(16, Ordering::Relaxed);
-                Err(transfer_observed_error(name))
+                self.delivery = wayexpand_core::ReplacementDelivery::ClipboardTransferObserved;
+                Ok(true)
             }
             PasteOutcome::Unavailable(reason) => {
                 if !allows_typing_fallback(text) {
@@ -295,14 +296,6 @@ impl PasteInjector {
 
 fn allows_typing_fallback(text: &str) -> bool {
     !text.contains(['\n', '\r'])
-}
-
-fn transfer_observed_error(backend: &'static str) -> InjectorError {
-    InjectorError {
-        backend,
-        message: "a clipboard reader received the replacement after the paste shortcut, but Wayland cannot confirm it was the focused application; inspect the target before retrying".into(),
-        retryable: false,
-    }
 }
 
 impl TextInjector for PasteInjector {
@@ -355,7 +348,12 @@ impl TextInjector for PasteInjector {
         // it before preflight so a later refusal cannot inherit an older
         // paste failure from the process-wide status field.
         LAST_FAILURE.store(0, Ordering::Relaxed);
+        self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
         self.inner.reset_output_progress();
+    }
+
+    fn replacement_delivery(&self) -> wayexpand_core::ReplacementDelivery {
+        self.delivery
     }
 
     fn output_progress(&self) -> OutputProgress {
@@ -392,6 +390,7 @@ impl TextInjector for PasteInjector {
         class: wayexpand_core::ClipboardContentClass,
     ) -> Result<(), InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
+        self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
         if self.pastes(text) {
             let policy =
                 wayexpand_core::load_organization_policy().map_err(|message| InjectorError {

@@ -51,6 +51,16 @@ pub struct OutputProgress {
     pub inserted_units: usize,
 }
 
+/// Additional delivery evidence reported after a successful replacement.
+/// A clipboard transfer can be complete while Wayland cannot identify which
+/// client consumed it; callers must not retry such an acknowledged operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplacementDelivery {
+    #[default]
+    Acknowledged,
+    ClipboardTransferObserved,
+}
+
 impl OutputCheckpoint {
     pub fn new(check: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> Self {
         Self {
@@ -801,6 +811,10 @@ pub trait TextInjector: Send {
     fn output_progress(&self) -> OutputProgress {
         OutputProgress::default()
     }
+    /// Delivery evidence for the most recently successful `replace` call.
+    fn replacement_delivery(&self) -> ReplacementDelivery {
+        ReplacementDelivery::Acknowledged
+    }
     /// Remove the exact trigger text immediately before the cursor.
     ///
     /// Backends may need the original UTF-8 string rather than only its
@@ -926,6 +940,10 @@ impl<T: TextInjector + ?Sized> TextInjector for Box<T> {
 
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
         (**self).set_output_checkpoint(checkpoint)
+    }
+
+    fn replacement_delivery(&self) -> ReplacementDelivery {
+        (**self).replacement_delivery()
     }
 
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {

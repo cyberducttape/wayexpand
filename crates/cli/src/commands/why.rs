@@ -1260,9 +1260,18 @@ fn verdict_text(
             stopped_text(kind, completion)
         }
         Verdict::LastExpanded => (
-            "WayExpand matched the trigger and submitted replacement output, but cannot verify that the application changed its text."
-                .to_owned(),
-            Some("inspect the field; if the text is missing or wrong, run `wayexpand debug --test` for a harmless real-application test; do not retry uncertain output".to_owned()),
+            if diagnosis.recent.first().is_some_and(|outcome| outcome.kind == OutcomeKind::ClipboardTransferObserved) {
+                "WayExpand observed a complete clipboard transfer after the paste shortcut, but Wayland cannot identify which application read it. This is not a partial-write failure."
+                    .to_owned()
+            } else {
+                "WayExpand matched the trigger and submitted replacement output, but cannot verify that the application changed its text."
+                    .to_owned()
+            },
+            Some(if diagnosis.recent.first().is_some_and(|outcome| outcome.kind == OutcomeKind::ClipboardTransferObserved) {
+                "inspect the intended field before deciding whether to try anything again; the complete transfer may already have been inserted".to_owned()
+            } else {
+                "inspect the field; if the text is missing or wrong, run `wayexpand debug --test` for a harmless real-application test; do not retry uncertain output".to_owned()
+            }),
         ),
     }
 }
@@ -1281,6 +1290,10 @@ fn stopped_text(kind: OutcomeKind, completion: &str) -> (String, Option<String>)
         K::Partial => (
             "The last expansion was only partly written.".into(),
             Some("inspect the intended field and any field that may have received output; correct partial or misplaced text by hand, and do not retry this expansion"),
+        ),
+        K::ClipboardTransferObserved => (
+            "WayExpand observed the complete clipboard transfer, but cannot identify which application read it. This is not a partial-write failure.".into(),
+            Some("inspect the intended field before deciding whether to try anything again; the complete transfer may already have been inserted"),
         ),
         K::BlockedByPolicy => (
             "Organization or command policy stopped the last expansion.".into(),
@@ -1307,6 +1320,9 @@ fn outcome_line(outcome: &RecentOutcome) -> String {
     match outcome.kind {
         K::Expanded => "expanded (the app's text is not checked)".into(),
         K::ExpandedCursorMisplaced => "expanded, but the cursor could not be placed".into(),
+        K::ClipboardTransferObserved => {
+            "clipboard transfer complete; receiving application unverified".into()
+        }
         K::NotApplied => "refused before changing anything".into(),
         K::Unknown => "result unknown".into(),
         K::Partial => "partly written".into(),
@@ -1441,6 +1457,7 @@ fn recent_pattern_match_status(kind: OutcomeKind) -> &'static str {
 fn recent_delivery_status(kind: OutcomeKind) -> &'static str {
     match kind {
         OutcomeKind::Expanded | OutcomeKind::ExpandedCursorMisplaced => "submitted_unverified",
+        OutcomeKind::ClipboardTransferObserved => "transfer_observed_destination_unverified",
         OutcomeKind::NotApplied => "not_submitted",
         OutcomeKind::Unknown => "uncertain",
         OutcomeKind::Partial => "partial_or_uncertain",

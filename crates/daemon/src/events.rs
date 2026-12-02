@@ -621,6 +621,12 @@ pub(crate) fn finish_expansion_with_retry_allowed(
             failure_trace::note_output_acknowledged();
             crate::route_refresh::note_healthy();
         }
+        wayexpand_core::TransactionOutcome::ClipboardTransferObserved => {
+            failure_trace::note_expansion_outcome(true);
+            failure_trace::note_output_acknowledged();
+            crate::route_refresh::note_healthy();
+            warn!("complete clipboard transfer observed; consuming application is unverified; inspect before retrying");
+        }
         wayexpand_core::TransactionOutcome::AppliedWithCursorPositionFailure { ref source } => {
             failure_trace::note_expansion_outcome(true);
             failure_trace::note_output_acknowledged();

@@ -20,10 +20,22 @@ use crate::{InjectorCapabilities, InjectorError, OutputProgress, SensitiveText, 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransactionOutcome {
     Applied,
-    AppliedWithCursorPositionFailure { source: InjectorError },
-    NotApplied { source: InjectorError },
-    UnknownApplicationOutcome { source: InjectorError },
-    UnknownPartialFailure { source: InjectorError },
+    /// The full replacement was transferred through the clipboard, but the
+    /// protocol cannot verify which client consumed it. This is acknowledged
+    /// and non-retryable, but is not evidence of a partial write.
+    ClipboardTransferObserved,
+    AppliedWithCursorPositionFailure {
+        source: InjectorError,
+    },
+    NotApplied {
+        source: InjectorError,
+    },
+    UnknownApplicationOutcome {
+        source: InjectorError,
+    },
+    UnknownPartialFailure {
+        source: InjectorError,
+    },
 }
 
 /// Ordered, content-free phases of one replacement attempt.
@@ -102,6 +114,7 @@ impl TransactionJournal {
     ) -> TransactionReport {
         let terminal = match outcome {
             TransactionOutcome::Applied
+            | TransactionOutcome::ClipboardTransferObserved
             | TransactionOutcome::AppliedWithCursorPositionFailure { .. } => {
                 TransactionPhase::Committed
             }
@@ -132,7 +145,9 @@ impl TransactionOutcome {
     pub fn is_output_acknowledged(&self) -> bool {
         matches!(
             self,
-            Self::Applied | Self::AppliedWithCursorPositionFailure { .. }
+            Self::Applied
+                | Self::ClipboardTransferObserved
+                | Self::AppliedWithCursorPositionFailure { .. }
         )
     }
 
@@ -147,7 +162,7 @@ impl TransactionOutcome {
 
     pub fn source(&self) -> Option<&InjectorError> {
         match self {
-            Self::Applied => None,
+            Self::Applied | Self::ClipboardTransferObserved => None,
             Self::AppliedWithCursorPositionFailure { source }
             | Self::UnknownApplicationOutcome { source }
             | Self::NotApplied { source }
@@ -162,6 +177,9 @@ impl std::fmt::Display for TransactionOutcome {
             Self::Applied => {
                 formatter.write_str("output acknowledged; application text unverified")
             }
+            Self::ClipboardTransferObserved => formatter.write_str(
+                "complete clipboard transfer observed; consuming application unverified; inspect before retrying",
+            ),
             Self::AppliedWithCursorPositionFailure { source } => {
                 write!(
                     formatter,
@@ -426,6 +444,7 @@ impl ExpansionEngine {
                 }
             }
         }
+        let delivery = injector.replacement_delivery();
         let trailing_offset = usize::from(result.reinsert_after.is_some());
         if let Some(offset) = result
             .cursor_offset
@@ -439,7 +458,13 @@ impl ExpansionEngine {
                 );
             }
         }
-        journal.finish(TransactionOutcome::Applied, injector.output_progress())
+        let outcome = match delivery {
+            crate::ReplacementDelivery::Acknowledged => TransactionOutcome::Applied,
+            crate::ReplacementDelivery::ClipboardTransferObserved => {
+                TransactionOutcome::ClipboardTransferObserved
+            }
+        };
+        journal.finish(outcome, injector.output_progress())
     }
 }
 

@@ -156,6 +156,15 @@ impl Strings {
             (Some(O::Expanded | O::ExpandedCursorMisplaced), Id) => {
                 "Teks aplikasi: keluaran dikirim, tetapi hasilnya belum terverifikasi."
             }
+            (Some(O::ClipboardTransferObserved), En) => {
+                "Application text: clipboard transfer completed, but the receiving application is unverified. Inspect before retrying."
+            }
+            (Some(O::ClipboardTransferObserved), De) => {
+                "Anwendungstext: Zwischenablageübertragung abgeschlossen, empfangende Anwendung aber ungeprüft. Vor einem erneuten Versuch prüfen."
+            }
+            (Some(O::ClipboardTransferObserved), Id) => {
+                "Teks aplikasi: transfer clipboard selesai, tetapi aplikasi penerima belum diketahui. Periksa sebelum mencoba lagi."
+            }
             (Some(O::Unknown | O::Other), En) => {
                 "Application text: delivery is uncertain; inspect it and do not retry."
             }
