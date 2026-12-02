@@ -103,7 +103,9 @@ fn wait_for_connect(fd: libc::c_int, deadline: Instant) -> io::Result<()> {
         }
         let timeout_ms = remaining
             .as_millis()
-            .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0))
+            .saturating_add(u128::from(
+                !remaining.subsec_nanos().is_multiple_of(1_000_000),
+            ))
             .clamp(1, libc::c_int::MAX as u128) as libc::c_int;
         let mut descriptor = libc::pollfd {
             fd,
