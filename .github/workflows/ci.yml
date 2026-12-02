@@ -782,7 +782,13 @@ jobs:
         if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
       - name: Install GNOME Shell, GTK, IBus, browser protocol, and D-Bus dependencies
         if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gnome-shell xwayland xdotool x11-utils xterm ibus ibus-gtk3 ibus-gtk4 dconf-service dbus-daemon libglib2.0-bin libgl1-mesa-dri libwayland-dev libxkbcommon-dev pkg-config python3-gi python3-pyqt6 python3-websocket gir1.2-gtk-3.0 gir1.2-gtk-4.0
+        run: |
+          sudo sh scripts/retry-apt-command.sh update
+          sudo sh scripts/retry-apt-command.sh install -y --no-install-recommends \
+            gnome-shell xwayland xdotool x11-utils xterm ibus ibus-gtk3 ibus-gtk4 \
+            dconf-service dbus-daemon libglib2.0-bin libgl1-mesa-dri \
+            libwayland-dev libxkbcommon-dev pkg-config python3-gi python3-pyqt6 \
+            python3-websocket gir1.2-gtk-3.0 gir1.2-gtk-4.0
       - name: Verify the hosted browser test runtime
         if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
         run: google-chrome --version
