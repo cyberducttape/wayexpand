@@ -9,6 +9,7 @@
 //! older configurations conservatively treat every mapped layer as possibly
 //! interactive. Neither observation verifies the actual keyboard destination.
 
+use std::collections::HashMap;
 use std::env;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -171,10 +172,11 @@ fn describe(window: &Value, include_titles: bool) -> Focused {
 /// Older Hyprland releases and legacy configuration mode do not expose layer
 /// keyboard interactivity through the IPC snapshot, so callers must treat any
 /// mapped layer as potentially keyboard focused in that fallback.
-fn has_layer_surfaces(snapshot: &Value) -> Result<bool, IpcWindowError> {
+fn layer_surface_counts(snapshot: &Value) -> Result<HashMap<String, usize>, IpcWindowError> {
     let monitors = snapshot
         .as_object()
         .ok_or_else(|| IpcWindowError::Protocol("j/layers is not an object".into()))?;
+    let mut counts = HashMap::new();
     for monitor in monitors.values() {
         let levels = monitor
             .get("levels")
@@ -184,12 +186,23 @@ fn has_layer_surfaces(snapshot: &Value) -> Result<bool, IpcWindowError> {
             let layers = level
                 .as_array()
                 .ok_or_else(|| IpcWindowError::Protocol("j/layers level is not an array".into()))?;
-            if !layers.is_empty() {
-                return Ok(true);
+            for layer in layers {
+                let namespace = layer
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .filter(|namespace| !namespace.is_empty())
+                    .ok_or_else(|| {
+                        IpcWindowError::Protocol("j/layers entry has no usable namespace".into())
+                    })?;
+                *counts.entry(namespace.to_owned()).or_default() += 1;
             }
         }
     }
-    Ok(false)
+    Ok(counts)
+}
+
+fn has_layer_surfaces(snapshot: &Value) -> Result<bool, IpcWindowError> {
+    Ok(!layer_surface_counts(snapshot)?.is_empty())
 }
 
 /// Query layer keyboard interactivity through Hyprland's Lua REPL API, which
@@ -274,6 +287,11 @@ pub struct HyprlandWindowTracker {
     pending: Option<Option<WindowContext>>,
     next_reconcile: Instant,
     layers_present: bool,
+    /// `Some` means the Lua interactivity query is unavailable. In that
+    /// compatibility mode, socket2 mapping events maintain the conservative
+    /// set of possibly interactive layers. Re-querying j/layers is avoided:
+    /// legacy Hyprland can return a stale snapshot after closelayer.
+    legacy_layer_counts: Option<HashMap<String, usize>>,
 }
 
 impl HyprlandWindowTracker {
@@ -348,7 +366,15 @@ impl HyprlandWindowTracker {
                 "Hyprland initial focus query exceeded its deadline",
             )));
         }
-        let layers = has_keyboard_interactive_layers(dir, remaining)?;
+        let (layers, legacy_layer_counts) =
+            match has_keyboard_interactive_layers_with_repl(dir, remaining)? {
+                Some(interactive) => (interactive, None),
+                None => {
+                    let counts =
+                        layer_surface_counts(&request_with_timeout(dir, "j/layers", remaining)?)?;
+                    (!counts.is_empty(), Some(counts))
+                }
+            };
         let current = focused_if_no_layers(&window, layers, include_titles);
         let pending = Some(current.context.clone());
         Ok(Self {
@@ -360,6 +386,7 @@ impl HyprlandWindowTracker {
             pending,
             next_reconcile: Instant::now() + FOCUSED_WINDOW_RECONCILE_INTERVAL,
             layers_present: layers,
+            legacy_layer_counts,
         })
     }
 
@@ -389,8 +416,10 @@ impl HyprlandWindowTracker {
                 "Hyprland focus reconciliation timed out",
             ));
         }
-        self.layers_present = has_keyboard_interactive_layers(&self.dir, remaining)
-            .map_err(|error| lost(BACKEND_NAME, error.to_string()))?;
+        if self.legacy_layer_counts.is_none() {
+            self.layers_present = has_keyboard_interactive_layers(&self.dir, remaining)
+                .map_err(|error| lost(BACKEND_NAME, error.to_string()))?;
+        }
         let next = focused_if_no_layers(&window, self.layers_present, self.include_titles);
         Ok(self.update(next))
     }
@@ -408,9 +437,13 @@ impl HyprlandWindowTracker {
                 // Reconcile immediately: non-interactive panels and wallpapers
                 // should not suppress identity, while a keyboard-capable layer
                 // must invalidate the normal-window snapshot.
+                self.observe_layer_event(event, data)?;
                 self.refresh()
             }
-            "closelayer" => self.refresh(),
+            "closelayer" => {
+                self.observe_layer_event(event, data)?;
+                self.refresh()
+            }
             "activewindowv2" => match normalize_address(data) {
                 None if self.layers_present => Ok(None),
                 None => Ok(self.update(Focused::nothing())),
@@ -434,6 +467,29 @@ impl HyprlandWindowTracker {
             }
             _ => Ok(None),
         }
+    }
+
+    fn observe_layer_event(&mut self, event: &str, data: &str) -> Result<(), WindowTrackerError> {
+        let Some(counts) = self.legacy_layer_counts.as_mut() else {
+            return Ok(());
+        };
+        let namespace = data.trim();
+        if namespace.is_empty() {
+            // Without an identifiable close event, preserve the conservative
+            // state instead of accidentally restoring an application filter.
+            self.layers_present = true;
+            return Ok(());
+        }
+        if event == "openlayer" {
+            *counts.entry(namespace.to_owned()).or_default() += 1;
+        } else if let Some(count) = counts.get_mut(namespace) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(namespace);
+            }
+        }
+        self.layers_present = !counts.is_empty();
+        Ok(())
     }
 }
 
@@ -693,6 +749,68 @@ mod tests {
         hypr.answer_legacy_layers(true);
         let (mut tracker, _events) = hypr.connect(false);
         assert_eq!(next(&mut tracker), Some(None));
+    }
+
+    #[test]
+    fn legacy_layer_events_recover_identity_without_trusting_stale_snapshot() {
+        let hypr = FakeHyprland::start();
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        hypr.answer_legacy_layers(false);
+        let (mut tracker, mut events) = hypr.connect(false);
+        assert!(next(&mut tracker).unwrap().is_some());
+
+        // A mapped layer conservatively invalidates normal-window identity.
+        // The subsequent j/layers response is intentionally absent: legacy
+        // Hyprland's snapshot may remain stale after a surface is destroyed.
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        events.write_all(b"openlayer>>launcher\n").unwrap();
+        assert_eq!(next(&mut tracker), Some(None));
+
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        events.write_all(b"closelayer>>launcher\n").unwrap();
+        assert_eq!(
+            next(&mut tracker).unwrap().unwrap().app_id.as_deref(),
+            Some("kitty")
+        );
+    }
+
+    #[test]
+    fn legacy_layer_event_counts_preserve_other_mapped_layers() {
+        let hypr = FakeHyprland::start();
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        hypr.answer_legacy_layers(false);
+        let (mut tracker, mut events) = hypr.connect(false);
+        assert!(next(&mut tracker).unwrap().is_some());
+
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        events.write_all(b"openlayer>>launcher-one\n").unwrap();
+        assert_eq!(next(&mut tracker), Some(None));
+
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        events.write_all(b"openlayer>>launcher-two\n").unwrap();
+        assert_eq!(
+            tracker
+                .next_window_timeout(Duration::from_millis(100))
+                .unwrap(),
+            None
+        );
+
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        events.write_all(b"closelayer>>launcher-one\n").unwrap();
+        assert_eq!(
+            tracker
+                .next_window_timeout(Duration::from_millis(100))
+                .unwrap(),
+            None
+        );
+        assert_eq!(tracker.identity_source(), WindowIdentitySource::Unavailable);
+
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        events.write_all(b"closelayer>>launcher-two\n").unwrap();
+        assert_eq!(
+            next(&mut tracker).unwrap().unwrap().app_id.as_deref(),
+            Some("kitty")
+        );
     }
 
     #[test]

@@ -36,7 +36,8 @@ path = "src/bin/layer_surface.rs"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rustix = { workspace = true, features = ["fs", "net"] }
+rustix = { workspace = true, features = ["event", "fs", "net"] }
+signal-hook.workspace = true
 wayland-client.workspace = true
 wayland-protocols = { workspace = true, features = ["client"] }
 wayland-protocols-wlr = { workspace = true, features = ["client"] }
