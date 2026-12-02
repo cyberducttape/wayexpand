@@ -19,6 +19,8 @@ pub enum WaylandSeatSelectionError {
     PreferredSeatUnavailable,
     #[error("multiple Wayland seats are eligible; configure WAYEXPAND_SEAT")]
     Ambiguous,
+    #[error("the selected Wayland seat has no stable name for cross-backend pairing")]
+    MissingName,
 }
 
 /// Choose one seat consistently for paired Wayland input and output backends.
