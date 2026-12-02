@@ -431,7 +431,14 @@ mod tests {
             assert!(matches!(wait_for(attempt), Err(error) if error.retryable));
         }
         drop(attempts);
-        assert_eq!(worker_stats().active, baseline.active);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while worker_stats().active != baseline.active {
+            assert!(
+                Instant::now() < deadline,
+                "connection workers did not return their slots"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         assert!(worker_stats().rejected_total > baseline.rejected_total);
     }
 
