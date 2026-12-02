@@ -123,6 +123,12 @@ impl EventError {
             wayexpand_core::TransactionOutcome::AppliedWithCursorPositionFailure { .. } => {
                 "cursor_reposition_failed"
             }
+            wayexpand_core::TransactionOutcome::ClipboardTransferObserved => {
+                "clipboard_transfer_observed"
+            }
+            wayexpand_core::TransactionOutcome::ClipboardTransferObservedCursorUnplaced => {
+                "clipboard_transfer_observed_cursor_unplaced"
+            }
             wayexpand_core::TransactionOutcome::NotApplied { source }
             | wayexpand_core::TransactionOutcome::UnknownApplicationOutcome { source }
             | wayexpand_core::TransactionOutcome::UnknownPartialFailure { source } => {
@@ -472,6 +478,8 @@ fn main() -> Result<()> {
     paste::set_active_mode(
         config.engine.terminal_paste(),
         config.engine.focused_app_is_listed_terminal(),
+        config.engine.terminal_paste_allow_clipboard_loss(),
+        config.engine.terminal_paste_allow_multiline_typing(),
     );
     if let Some(socket) = control.path() {
         info!(path = %socket.display(), "control socket ready");

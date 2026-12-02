@@ -290,7 +290,13 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
         if let Some(outcome) = s.recent_outcome {
             match outcome {
                 O::Partial => Some((Problem::PartialOutput, Action::InspectText)),
-                O::Unknown | O::Expanded | O::ExpandedCursorMisplaced => {
+                O::Unknown
+                | O::Expanded
+                | O::ExpandedCursorMisplaced
+                | O::ClipboardTransferObserved => {
+                    Some((Problem::OutputUnverified, Action::InspectText))
+                }
+                O::ClipboardTransferObservedCursorUnplaced => {
                     Some((Problem::OutputUnverified, Action::InspectText))
                 }
                 O::NotApplied => Some((Problem::OutputNotApplied, Action::InspectText)),

@@ -654,6 +654,7 @@ fn report_json(
                 "at_unix": outcome.at_unix,
                 "outcome": outcome.kind.code(),
                 "completion": outcome.completion,
+                "terminal_paste_failure": outcome.terminal_paste_failure,
                 "pattern_match": recent_pattern_match_status(outcome.kind),
                 "delivery_status": recent_delivery_status(outcome.kind),
                 "application_delivery_verified": false,
@@ -722,7 +723,6 @@ fn report_json(
             let (answer, next_action) = verdict_text(
                 &route.diagnosis,
                 now,
-                route.terminal_paste_last_failure.as_deref(),
                 route.raw_capture_app_count.unwrap_or_default(),
             );
             serde_json::json!({
@@ -1061,7 +1061,6 @@ fn print_report(
                 verdict_text(
                     diagnosis,
                     now,
-                    route.terminal_paste_last_failure.as_deref(),
                     route.raw_capture_app_count.unwrap_or_default(),
                 )
             };
@@ -1118,12 +1117,61 @@ fn print_report(
 fn verdict_text(
     diagnosis: &ExpansionDiagnosis,
     now: u64,
-    terminal_paste_failure: Option<&str>,
     raw_capture_app_count: usize,
 ) -> (String, Option<String>) {
     use MatchingBlock as B;
     let verdict = diagnosis.verdict(now);
-    if matches!(verdict, Verdict::LastStopped(OutcomeKind::NotApplied)) {
+    let terminal_paste_failure = diagnosis
+        .recent
+        .first()
+        .and_then(|outcome| outcome.terminal_paste_failure.as_deref());
+    if matches!(
+        verdict,
+        Verdict::LastStopped(OutcomeKind::NotApplied | OutcomeKind::Partial | OutcomeKind::Unknown)
+    ) {
+        match terminal_paste_failure {
+            Some("clipboard_rich_content") => return (
+                "WayExpand matched the trigger but left it in place because the current clipboard contains rich or non-text data it cannot restore. The replacement was not pasted.".into(),
+                Some("Keep the safe default and copy plain text first, or add `terminal_paste_allow_clipboard_loss = true` under `[settings]` in config.toml. That option can discard the existing clipboard; it still refuses sensitive metadata and incomplete MIME offers.".into()),
+            ),
+            Some("clipboard_sensitive_metadata") => return (
+                "WayExpand left the trigger in place because the clipboard marks its contents as sensitive, and that privacy metadata cannot be preserved.".into(),
+                Some("Leave the protected selection untouched. Clear or replace it yourself, then type the trigger again; the clipboard-loss option does not bypass sensitive-data protection.".into()),
+            ),
+            Some("clipboard_mime_limit") => return (
+                "WayExpand left the trigger in place because the clipboard advertises more formats than it can inspect safely.".into(),
+                Some("Copy ordinary text or clear the clipboard, then try the trigger again. WayExpand will not bypass an incomplete privacy inspection.".into()),
+            ),
+            Some("clipboard_not_restorable") => return (
+                "WayExpand left the trigger in place because it could not save the current clipboard for restoration.".into(),
+                Some("Keep the safe default and copy plain text first, or add `terminal_paste_allow_clipboard_loss = true` under `[settings]` in config.toml; this can discard the current clipboard contents.".into()),
+            ),
+            Some("clipboard_selection_changed") => return (
+                "WayExpand left the trigger in place because the clipboard changed while it was being inspected.".into(),
+                Some("Wait until clipboard activity stops, then type the trigger again. The clipboard-loss option does not bypass this ownership check.".into()),
+            ),
+            Some("clipboard_preparation_unavailable") => return (
+                "WayExpand could not prepare the terminal clipboard, so it left the trigger in place instead of typing a multiline replacement as Enter key presses.".into(),
+                Some("Run `wayexpand doctor` to check clipboard protocol availability; the clipboard-loss option only applies when an existing selection cannot be restored.".into()),
+            ),
+            Some("clipboard_transfer_unobserved") => return (
+                "WayExpand sent the terminal paste shortcut but observed no complete clipboard read. The replacement may or may not have reached the terminal.".into(),
+                Some("Inspect the terminal before continuing; do not retry uncertain output. Verify that this terminal's paste shortcut matches Ctrl+Shift+V.".into()),
+            ),
+            Some("clipboard_transfer_incomplete") => return (
+                "The terminal began reading the replacement, but the clipboard transfer did not complete. Some or all of the text may already be present.".into(),
+                Some("Inspect the terminal and correct any partial text by hand. Do not retry this expansion.".into()),
+            ),
+            Some("clipboard_ownership_uncertain") => return (
+                "WayExpand could not confirm clipboard ownership or restoration during terminal paste. The clipboard or target may have changed.".into(),
+                Some("Inspect both the terminal and clipboard before continuing. Do not retry uncertain output.".into()),
+            ),
+            Some("terminal_control_keys_refused") => return (
+                "WayExpand matched the trigger but refused to send Enter or Tab keys into the terminal. The trigger was left in place; the multiline snippet was not typed.".into(),
+                Some("Enable terminal paste for configured terminal apps, or explicitly set `terminal_paste_allow_multiline_typing = true` if you accept that Enter can execute commands and Tab can trigger completion.".into()),
+            ),
+            _ => {}
+        }
         match terminal_paste_failure {
             Some("trigger_erase_focus_changed") => return (
                 "WayExpand matched the trigger, but focus changed while it was trying to erase it for terminal paste. The field may be unchanged or partly changed.".into(),
@@ -1260,9 +1308,18 @@ fn verdict_text(
             stopped_text(kind, completion)
         }
         Verdict::LastExpanded => (
-            "WayExpand matched the trigger and submitted replacement output, but cannot verify that the application changed its text."
-                .to_owned(),
-            Some("inspect the field; if the text is missing or wrong, run `wayexpand debug --test` for a harmless real-application test; do not retry uncertain output".to_owned()),
+            if diagnosis.recent.first().is_some_and(|outcome| matches!(outcome.kind, OutcomeKind::ClipboardTransferObserved | OutcomeKind::ClipboardTransferObservedCursorUnplaced)) {
+                "WayExpand observed a complete clipboard transfer after the paste shortcut, but Wayland cannot identify which application read it. This is not a partial-write failure."
+                    .to_owned()
+            } else {
+                "WayExpand matched the trigger and submitted replacement output, but cannot verify that the application changed its text."
+                    .to_owned()
+            },
+            Some(if diagnosis.recent.first().is_some_and(|outcome| matches!(outcome.kind, OutcomeKind::ClipboardTransferObserved | OutcomeKind::ClipboardTransferObservedCursorUnplaced)) {
+                "inspect the intended field before deciding whether to try anything again; the complete transfer may already have been inserted".to_owned()
+            } else {
+                "inspect the field; if the text is missing or wrong, run `wayexpand debug --test` for a harmless real-application test; do not retry uncertain output".to_owned()
+            }),
         ),
     }
 }
@@ -1281,6 +1338,14 @@ fn stopped_text(kind: OutcomeKind, completion: &str) -> (String, Option<String>)
         K::Partial => (
             "The last expansion was only partly written.".into(),
             Some("inspect the intended field and any field that may have received output; correct partial or misplaced text by hand, and do not retry this expansion"),
+        ),
+        K::ClipboardTransferObserved => (
+            "WayExpand observed the complete clipboard transfer, but cannot identify which application read it. This is not a partial-write failure.".into(),
+            Some("inspect the intended field before deciding whether to try anything again; the complete transfer may already have been inserted"),
+        ),
+        K::ClipboardTransferObservedCursorUnplaced => (
+            "WayExpand observed a complete clipboard transfer but skipped cursor placement because the receiving application is unverified.".into(),
+            Some("inspect the replacement and cursor position before continuing; do not retry uncertain output"),
         ),
         K::BlockedByPolicy => (
             "Organization or command policy stopped the last expansion.".into(),
@@ -1307,6 +1372,12 @@ fn outcome_line(outcome: &RecentOutcome) -> String {
     match outcome.kind {
         K::Expanded => "expanded (the app's text is not checked)".into(),
         K::ExpandedCursorMisplaced => "expanded, but the cursor could not be placed".into(),
+        K::ClipboardTransferObserved => {
+            "clipboard transfer complete; receiving application unverified".into()
+        }
+        K::ClipboardTransferObservedCursorUnplaced => {
+            "clipboard transfer complete; cursor placement skipped; receiving application unverified".into()
+        }
         K::NotApplied => "refused before changing anything".into(),
         K::Unknown => "result unknown".into(),
         K::Partial => "partly written".into(),
@@ -1441,6 +1512,10 @@ fn recent_pattern_match_status(kind: OutcomeKind) -> &'static str {
 fn recent_delivery_status(kind: OutcomeKind) -> &'static str {
     match kind {
         OutcomeKind::Expanded | OutcomeKind::ExpandedCursorMisplaced => "submitted_unverified",
+        OutcomeKind::ClipboardTransferObserved => "transfer_observed_destination_unverified",
+        OutcomeKind::ClipboardTransferObservedCursorUnplaced => {
+            "transfer_observed_cursor_unplaced_destination_unverified"
+        }
         OutcomeKind::NotApplied => "not_submitted",
         OutcomeKind::Unknown => "uncertain",
         OutcomeKind::Partial => "partial_or_uncertain",
@@ -1562,7 +1637,6 @@ mod tests {
         let (answer, _) = verdict_text(
             &route.diagnosis,
             1,
-            None,
             route.raw_capture_app_count.unwrap_or_default(),
         );
         assert!(answer.contains("explicitly allowlisted raw-capture apps"));
@@ -1591,7 +1665,7 @@ mod tests {
             .map(|command| command.name)
             .collect::<Vec<_>>();
         for body in bodies {
-            let (answer, fix) = verdict_text(&diagnosis(body), 1, None, 0);
+            let (answer, fix) = verdict_text(&diagnosis(body), 1, 0);
             assert!(answer.ends_with('.'), "{body}: {answer}");
             let commands = fix
                 .iter()

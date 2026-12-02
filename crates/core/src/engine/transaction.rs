@@ -20,10 +20,25 @@ use crate::{InjectorCapabilities, InjectorError, OutputProgress, SensitiveText, 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransactionOutcome {
     Applied,
-    AppliedWithCursorPositionFailure { source: InjectorError },
-    NotApplied { source: InjectorError },
-    UnknownApplicationOutcome { source: InjectorError },
-    UnknownPartialFailure { source: InjectorError },
+    /// The full replacement was transferred through the clipboard, but the
+    /// protocol cannot verify which client consumed it. This is acknowledged
+    /// and non-retryable, but is not evidence of a partial write.
+    ClipboardTransferObserved,
+    /// Complete transfer observed, but cursor placement was skipped because
+    /// the protocol cannot identify which client consumed the clipboard.
+    ClipboardTransferObservedCursorUnplaced,
+    AppliedWithCursorPositionFailure {
+        source: InjectorError,
+    },
+    NotApplied {
+        source: InjectorError,
+    },
+    UnknownApplicationOutcome {
+        source: InjectorError,
+    },
+    UnknownPartialFailure {
+        source: InjectorError,
+    },
 }
 
 /// Ordered, content-free phases of one replacement attempt.
@@ -102,6 +117,8 @@ impl TransactionJournal {
     ) -> TransactionReport {
         let terminal = match outcome {
             TransactionOutcome::Applied
+            | TransactionOutcome::ClipboardTransferObserved
+            | TransactionOutcome::ClipboardTransferObservedCursorUnplaced
             | TransactionOutcome::AppliedWithCursorPositionFailure { .. } => {
                 TransactionPhase::Committed
             }
@@ -132,7 +149,10 @@ impl TransactionOutcome {
     pub fn is_output_acknowledged(&self) -> bool {
         matches!(
             self,
-            Self::Applied | Self::AppliedWithCursorPositionFailure { .. }
+            Self::Applied
+                | Self::ClipboardTransferObserved
+                | Self::ClipboardTransferObservedCursorUnplaced
+                | Self::AppliedWithCursorPositionFailure { .. }
         )
     }
 
@@ -147,7 +167,9 @@ impl TransactionOutcome {
 
     pub fn source(&self) -> Option<&InjectorError> {
         match self {
-            Self::Applied => None,
+            Self::Applied
+            | Self::ClipboardTransferObserved
+            | Self::ClipboardTransferObservedCursorUnplaced => None,
             Self::AppliedWithCursorPositionFailure { source }
             | Self::UnknownApplicationOutcome { source }
             | Self::NotApplied { source }
@@ -162,6 +184,12 @@ impl std::fmt::Display for TransactionOutcome {
             Self::Applied => {
                 formatter.write_str("output acknowledged; application text unverified")
             }
+            Self::ClipboardTransferObserved => formatter.write_str(
+                "complete clipboard transfer observed; consuming application unverified; inspect before retrying",
+            ),
+            Self::ClipboardTransferObservedCursorUnplaced => formatter.write_str(
+                "complete clipboard transfer observed; consuming application unverified; cursor placement was skipped; inspect before retrying",
+            ),
             Self::AppliedWithCursorPositionFailure { source } => {
                 write!(
                     formatter,
@@ -290,6 +318,30 @@ pub fn route_limit(
 }
 
 impl ExpansionEngine {
+    fn classify_replace_failure<I: TextInjector + ?Sized>(
+        injector: &I,
+        source: InjectorError,
+    ) -> TransactionOutcome {
+        let progress = injector.output_progress();
+        if progress.erased_units > 0 || progress.inserted_units > 0 {
+            // A refusal message can also occur after trigger deletion, such
+            // as a focus checkpoint stopping terminal paste before Ctrl+Shift+V.
+            // Confirmed progress takes precedence over message text.
+            TransactionOutcome::UnknownPartialFailure { source }
+        } else {
+            let atomic = injector.capabilities().has_atomic_replacement_contract();
+            if source.is_pre_output_refusal()
+                || (atomic && !injector.replace_error_may_have_applied())
+            {
+                TransactionOutcome::NotApplied { source }
+            } else if atomic {
+                TransactionOutcome::UnknownApplicationOutcome { source }
+            } else {
+                TransactionOutcome::UnknownPartialFailure { source }
+            }
+        }
+    }
+
     fn preflight_output<I: TextInjector + ?Sized>(
         injector: &mut I,
         result: &ExpansionResult,
@@ -384,16 +436,7 @@ impl ExpansionEngine {
                     &result.insert,
                     result.insert.clipboard_content_class(),
                 ) {
-                    let atomic = injector.capabilities().has_atomic_replacement_contract();
-                    let outcome = if source.is_pre_output_refusal()
-                        || (atomic && !injector.replace_error_may_have_applied())
-                    {
-                        TransactionOutcome::NotApplied { source }
-                    } else if atomic {
-                        TransactionOutcome::UnknownApplicationOutcome { source }
-                    } else {
-                        TransactionOutcome::UnknownPartialFailure { source }
-                    };
+                    let outcome = Self::classify_replace_failure(injector, source);
                     return journal.finish(outcome, injector.output_progress());
                 }
             }
@@ -412,26 +455,26 @@ impl ExpansionEngine {
                     insert.as_str(),
                     result.insert.clipboard_content_class(),
                 ) {
-                    let atomic = injector.capabilities().has_atomic_replacement_contract();
-                    let outcome = if source.is_pre_output_refusal()
-                        || (atomic && !injector.replace_error_may_have_applied())
-                    {
-                        TransactionOutcome::NotApplied { source }
-                    } else if atomic {
-                        TransactionOutcome::UnknownApplicationOutcome { source }
-                    } else {
-                        TransactionOutcome::UnknownPartialFailure { source }
-                    };
+                    let outcome = Self::classify_replace_failure(injector, source);
                     return journal.finish(outcome, injector.output_progress());
                 }
             }
         }
+        let delivery = injector.replacement_delivery();
         let trailing_offset = usize::from(result.reinsert_after.is_some());
-        if let Some(offset) = result
+        let cursor_offset = result
             .cursor_offset
             .map(|offset| offset.saturating_add(trailing_offset))
-            .filter(|offset| *offset > 0)
+            .filter(|offset| *offset > 0);
+        if delivery == crate::ReplacementDelivery::ClipboardTransferObserved
+            && cursor_offset.is_some()
         {
+            return journal.finish(
+                TransactionOutcome::ClipboardTransferObservedCursorUnplaced,
+                injector.output_progress(),
+            );
+        }
+        if let Some(offset) = cursor_offset {
             if let Err(source) = injector.move_cursor_left(offset) {
                 return journal.finish(
                     TransactionOutcome::AppliedWithCursorPositionFailure { source },
@@ -439,7 +482,13 @@ impl ExpansionEngine {
                 );
             }
         }
-        journal.finish(TransactionOutcome::Applied, injector.output_progress())
+        let outcome = match delivery {
+            crate::ReplacementDelivery::Acknowledged => TransactionOutcome::Applied,
+            crate::ReplacementDelivery::ClipboardTransferObserved => {
+                TransactionOutcome::ClipboardTransferObserved
+            }
+        };
+        journal.finish(outcome, injector.output_progress())
     }
 }
 

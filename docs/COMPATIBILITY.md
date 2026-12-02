@@ -862,7 +862,7 @@ legacy same-commit daemon as verified. Builds without Git metadata report
 - `terminal_paste_total` (integer): Complete clipboard text transfers observed after a terminal paste shortcut since daemon start. Wayland does not identify the reader as the focused terminal, so this counter does not confirm target insertion. Added in status schema 44.
 - `terminal_paste_fallbacks_total` (integer): Pastes that could not start (no data control, or a clipboard holding non-text data) and were typed instead. Added in status schema 44.
 - `terminal_paste_unread_total` (integer): Paste keys pressed that the terminal never answered by reading the clipboard; such outcomes are uncertain. Added in status schema 44.
-- `terminal_paste_last_failure` (string): Content-free failure category from the latest output transaction, or `none`. Categories distinguish trigger-erasure focus refusal, EIS device/disconnect/backlog/flush failures, cancellation, input interruption, safety-check failure, paste-key failure, and a clipboard transfer whose target could not be confirmed. It never contains an error string or text content. Added in status contract version 26.
+- `terminal_paste_last_failure` (string): Content-free failure category from the latest output transaction, or `none`. Categories distinguish trigger-erasure focus refusal, EIS device/disconnect/backlog/flush failures, cancellation, input interruption, safety-check failure, paste-key failure, and clipboard preparation refusals such as rich data, sensitive metadata, incomplete MIME lists, or an unrestorable selection. A complete clipboard transfer is a distinct acknowledged outcome, not a failure. It never contains an error string or text content. Added in status contract version 26.
 - `input_events_total` (integer): Count of text/key/backspace/delimiter events accepted by the matching engine since daemon start. It contains no key or text values and is intended for sanitized live diagnostics. Added in status schema 27.
 - `evdev_raw_key_events_total` (integer): Count of raw key press, release, and repeat events processed by the evdev source since daemon start. It contains no keycodes or text and distinguishes device activity from matcher input. Added in status schema 34.
 - `evdev_layout_unavailable_key_events_total` (integer): Count of evdev key events discarded because no trustworthy active keyboard layout snapshot was available. Added in status schema 34.
@@ -1168,6 +1168,12 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
 - `OrganizationPolicy::require_verified_insert_target` (bool, default
   `false`, omitted from saved TOML when `false`) — refuse explicit inserts
   that do not name a verified focus target; see the `insert` section.
+- `OrganizationPolicy::allow_secret_clipboard_delivery` (bool, default
+  `false`, omitted from saved TOML when `false`) — explicitly allow
+  secret-dependent templates to use temporary terminal clipboard delivery.
+  Focus checks identify the intended window, but Wayland clipboard transfer
+  does not authenticate its reader or confirm insertion; see
+  [ORGANIZATION_POLICY.md](ORGANIZATION_POLICY.md).
 - `OrganizationPolicy::disable_control_socket_mutations` (bool, default
   `false`, omitted from saved TOML when `false`) — deny insert, pause, resume,
   reload, stop, and usage-stat clearing over the daemon control socket. This
@@ -1242,8 +1248,20 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   `ext-data-control-v1`; it refuses selections advertising rich or non-text
   representations that cannot be preserved, and falls back to typing when
   WayExpand's temporary selection is confirmed inactive. A content
-  pack cannot set it. Older readers
-  that reject unknown fields will not load a config that sets it.
+- A content pack cannot set `Settings::terminal_paste`. Older readers that
+  reject unknown fields will not load a config that sets it.
+- `Settings::terminal_paste_allow_clipboard_loss` (bool, default `false`,
+  omitted when false) explicitly permits terminal paste to replace and later
+  clear a clipboard selection whose rich or unreadable contents cannot be
+  snapshotted. It does not bypass sensitive metadata or incomplete MIME-list
+  checks. The GUI warns that enabling it may discard existing clipboard data.
+  A complete clipboard transfer during key dispatch or after the ordering
+  barrier is recorded as an acknowledged, non-retryable transfer observation;
+  neither phase verifies which client consumed the bytes.
+- `Settings::terminal_paste_allow_multiline_typing` (bool, default `false`)
+  explicitly allows synthetic Enter and Tab key delivery for terminal
+  replacements containing line breaks or tabs, even when terminal paste mode
+  is off. Enter may execute shell lines and Tab may invoke completion.
 - `ExpansionConfig::output_file` (relative path string or absent, omitted
   from saved TOML and JSON when absent) — the file `wayexpand new` writes the
   snippet to. It may not be absolute or contain `..`, and command-backed

@@ -591,6 +591,10 @@ struct GuiApp {
     settings_keystroke_limit_inherit: bool,
     settings_terminal_paste: wayexpand_core::TerminalPaste,
     settings_terminal_paste_inherit: bool,
+    settings_terminal_paste_allow_clipboard_loss: bool,
+    settings_terminal_paste_allow_clipboard_loss_inherit: bool,
+    settings_terminal_paste_allow_multiline_typing: bool,
+    settings_terminal_paste_allow_multiline_typing_inherit: bool,
     settings_refusal_notifications: bool,
     settings_refusal_notifications_inherit: bool,
     settings_font_scale: FontScale,
@@ -957,6 +961,14 @@ impl GuiApp {
         let settings_terminal_paste = config.settings.terminal_paste;
         let settings_terminal_paste_inherit =
             !setting_is_explicit(wayexpand_core::SettingKey::TerminalPaste);
+        let settings_terminal_paste_allow_clipboard_loss =
+            config.settings.terminal_paste_allow_clipboard_loss;
+        let settings_terminal_paste_allow_clipboard_loss_inherit =
+            !setting_is_explicit(wayexpand_core::SettingKey::TerminalPasteAllowClipboardLoss);
+        let settings_terminal_paste_allow_multiline_typing =
+            config.settings.terminal_paste_allow_multiline_typing;
+        let settings_terminal_paste_allow_multiline_typing_inherit =
+            !setting_is_explicit(wayexpand_core::SettingKey::TerminalPasteAllowMultilineTyping);
         let settings_refusal_notifications = config.settings.refusal_notifications;
         let settings_refusal_notifications_inherit =
             !setting_is_explicit(wayexpand_core::SettingKey::RefusalNotifications);
@@ -1124,6 +1136,10 @@ impl GuiApp {
             settings_keystroke_limit_inherit,
             settings_terminal_paste,
             settings_terminal_paste_inherit,
+            settings_terminal_paste_allow_clipboard_loss,
+            settings_terminal_paste_allow_clipboard_loss_inherit,
+            settings_terminal_paste_allow_multiline_typing,
+            settings_terminal_paste_allow_multiline_typing_inherit,
             settings_refusal_notifications,
             settings_refusal_notifications_inherit,
             settings_font_scale,

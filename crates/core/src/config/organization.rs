@@ -111,6 +111,12 @@ pub struct OrganizationPolicy {
     /// Disable the `{{env:NAME}}` snippet variable.
     pub disable_template_env: bool,
 
+    /// Permit secret-dependent templates to use temporary clipboard delivery.
+    /// The clipboard protocol does not authenticate its reader, so this is a
+    /// deliberate administrator grant and defaults to false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_secret_clipboard_delivery: bool,
+
     /// Policy violation audit log. When violations occur, they're logged
     /// to journald with this prefix for easy filtering.
     pub audit_prefix: String,
@@ -140,6 +146,7 @@ impl Default for OrganizationPolicy {
             pack_signers_file: "/etc/wayexpand/pack-signers".to_string(),
             disable_clipboard: false,
             disable_template_env: false,
+            allow_secret_clipboard_delivery: false,
             audit_prefix: "wayexpand-policy".to_string(),
         }
     }
@@ -177,6 +184,7 @@ impl OrganizationPolicy {
         effective.allowed_packs.clear();
         effective.disable_clipboard = false;
         effective.disable_template_env = false;
+        effective.allow_secret_clipboard_delivery = false;
         effective.require_signed_packs = false;
         effective
     }
@@ -214,6 +222,7 @@ impl OrganizationPolicy {
             || !self.allowed_packs.is_empty()
             || self.disable_clipboard
             || self.disable_template_env
+            || self.allow_secret_clipboard_delivery
             || self.require_signed_packs
     }
 

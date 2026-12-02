@@ -321,6 +321,8 @@ fn resolve_setting_candidates(
     resolve_field!(raw_capture_apps, non_pack_sources);
     resolve_field!(raw_capture_fallback_enabled, non_pack_sources);
     resolve_field!(terminal_paste, non_pack_sources);
+    resolve_field!(terminal_paste_allow_clipboard_loss, non_pack_sources);
+    resolve_field!(terminal_paste_allow_multiline_typing, non_pack_sources);
     resolve_field!(refusal_notifications, all_sources);
 
     for field in [
@@ -339,6 +341,8 @@ fn resolve_setting_candidates(
         "raw_capture_apps",
         "raw_capture_fallback_enabled",
         "terminal_paste",
+        "terminal_paste_allow_clipboard_loss",
+        "terminal_paste_allow_multiline_typing",
         "refusal_notifications",
     ] {
         sources

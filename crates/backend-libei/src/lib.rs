@@ -88,7 +88,7 @@ const KEY_LEFTALT: u32 = 56;
 const KEY_LEFT: u32 = 105;
 const KEY_LEFTMETA: u32 = 125;
 const EI_TEXT_MAX_UTF8_BYTES: usize = 254;
-const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_TEXT_BYTES: usize = wayexpand_core::limits::MAX_REPLACEMENT_BYTES;
 const MAX_KEYMAP_BYTES: u32 = 4 * 1024 * 1024;
 const EIS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause between synthesized key events in the `ei_keyboard` fallback. Set

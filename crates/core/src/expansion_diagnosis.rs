@@ -74,6 +74,12 @@ pub enum OutcomeKind {
     Expanded,
     /// Inserted, but the cursor could not be moved to `{{cursor}}`.
     ExpandedCursorMisplaced,
+    /// A complete clipboard transfer was observed, but its consuming client
+    /// could not be verified. Inspect the target before deciding what to do.
+    ClipboardTransferObserved,
+    /// Transfer observed, but cursor movement was deliberately skipped because
+    /// the receiving client could not be identified.
+    ClipboardTransferObservedCursorUnplaced,
     /// The route refused it before changing anything.
     NotApplied,
     /// The route cannot say whether the application received it.
@@ -96,6 +102,12 @@ impl OutcomeKind {
     pub fn from_completion(completion: &str) -> Self {
         match completion {
             "applied" => Self::Expanded,
+            "clipboard transfer observed; consuming application unverified" => {
+                Self::ClipboardTransferObserved
+            }
+            "clipboard transfer observed; cursor placement skipped" => {
+                Self::ClipboardTransferObservedCursorUnplaced
+            }
             "inserted; cursor placement failed" => Self::ExpandedCursorMisplaced,
             "not applied" => Self::NotApplied,
             "application outcome unknown" => Self::Unknown,
@@ -123,7 +135,13 @@ impl OutcomeKind {
     /// Whether this outcome put the replacement in place as far as the
     /// route can tell.
     pub fn expanded(self) -> bool {
-        matches!(self, Self::Expanded | Self::ExpandedCursorMisplaced)
+        matches!(
+            self,
+            Self::Expanded
+                | Self::ExpandedCursorMisplaced
+                | Self::ClipboardTransferObserved
+                | Self::ClipboardTransferObservedCursorUnplaced
+        )
     }
 
     /// A stable identifier for JSON output.
@@ -131,6 +149,10 @@ impl OutcomeKind {
         match self {
             Self::Expanded => "expanded",
             Self::ExpandedCursorMisplaced => "expanded_cursor_misplaced",
+            Self::ClipboardTransferObserved => "clipboard_transfer_observed",
+            Self::ClipboardTransferObservedCursorUnplaced => {
+                "clipboard_transfer_observed_cursor_unplaced"
+            }
             Self::NotApplied => "not_applied",
             Self::Unknown => "unknown",
             Self::Partial => "partial",
@@ -150,6 +172,9 @@ pub struct RecentOutcome {
     /// The daemon's own label, kept for `--json` and bug reports. It is a
     /// fixed string from the daemon, never user content.
     pub completion: String,
+    /// A fixed terminal-paste stage code tied to this output transaction.
+    /// Absent for older daemons and non-terminal transactions.
+    pub terminal_paste_failure: Option<String>,
 }
 
 /// The most likely answer, most fundamental first.
@@ -213,6 +238,10 @@ impl ExpansionDiagnosis {
                     at_unix: record.get("at_unix")?.as_u64()?,
                     kind: OutcomeKind::from_completion(&completion),
                     completion,
+                    terminal_paste_failure: record
+                        .get("terminal_paste_failure")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
                 })
             })
             .collect();

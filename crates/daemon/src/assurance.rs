@@ -452,6 +452,10 @@ impl TextInjector for AssuredInjector {
         self.inner.reset_output_progress();
     }
 
+    fn replacement_delivery(&self) -> wayexpand_core::ReplacementDelivery {
+        self.inner.replacement_delivery()
+    }
+
     fn admit(&self, erases: bool) -> Result<(), InjectorError> {
         self.inner.admit(erases)?;
         self.guard
@@ -476,6 +480,18 @@ impl TextInjector for AssuredInjector {
             self.admit_erase()?;
         }
         self.inner.replace(trigger, text)
+    }
+
+    fn replace_classified(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        if !trigger.is_empty() {
+            self.admit_erase()?;
+        }
+        self.inner.replace_classified(trigger, text, class)
     }
 
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {
@@ -557,6 +573,48 @@ mod tests {
             Arc::clone(guard),
         );
         (injector, typed)
+    }
+
+    #[test]
+    fn classified_replacement_survives_tracing_and_assurance_wrappers() {
+        struct ClassifiedRecorder(Arc<Mutex<Option<wayexpand_core::ClipboardContentClass>>>);
+
+        impl TextInjector for ClassifiedRecorder {
+            fn name(&self) -> &'static str {
+                "classified-recorder"
+            }
+
+            fn erase(&mut self, _trigger: &str) -> Result<(), InjectorError> {
+                Ok(())
+            }
+
+            fn insert(&mut self, _text: &str) -> Result<(), InjectorError> {
+                Ok(())
+            }
+
+            fn replace_classified(
+                &mut self,
+                _trigger: &str,
+                _text: &str,
+                class: wayexpand_core::ClipboardContentClass,
+            ) -> Result<(), InjectorError> {
+                *self.0.lock().unwrap() = Some(class);
+                Ok(())
+            }
+        }
+
+        let observed = Arc::new(Mutex::new(None));
+        let guard = Arc::new(GuardState::default());
+        let mut assured =
+            AssuredInjector::wrap(Box::new(ClassifiedRecorder(Arc::clone(&observed))), guard);
+        let mut traced = crate::failure_trace::TracedInjector::new(assured.as_mut(), 5);
+        let class = wayexpand_core::ClipboardContentClass::public_text();
+
+        traced
+            .replace_classified("", "replacement", class)
+            .expect("classified replacement should reach the injector");
+
+        assert_eq!(*observed.lock().unwrap(), Some(class));
     }
 
     fn expansion(matched: &str) -> ExpansionResult {

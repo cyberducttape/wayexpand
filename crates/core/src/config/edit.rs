@@ -175,6 +175,8 @@ fn render_preserving_source_unvalidated(
         raw_capture_apps,
         raw_capture_fallback_enabled,
         terminal_paste,
+        terminal_paste_allow_clipboard_loss,
+        terminal_paste_allow_multiline_typing,
         refusal_notifications,
     );
 

@@ -12,7 +12,7 @@
 //! output backend runs on its own worker thread. The output assurance gate
 //! still wraps this injector, so consent and focus checks apply unchanged.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use wayexpand_core::{
     InjectorCapabilities, InjectorError, KeyEventState, Modifiers, OutputCheckpoint,
@@ -33,6 +33,9 @@ const PASTE_MODIFIERS: Modifiers = Modifiers {
 /// Paste mode in effect for the focused window: the configured mode while a
 /// listed terminal has focus, otherwise off.
 static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_TERMINAL: AtomicBool = AtomicBool::new(false);
+static ALLOW_CLIPBOARD_LOSS: AtomicBool = AtomicBool::new(false);
+static ALLOW_MULTILINE_TYPING: AtomicBool = AtomicBool::new(false);
 
 fn encode(mode: TerminalPaste) -> u8 {
     match mode {
@@ -52,13 +55,21 @@ fn decode(code: u8) -> TerminalPaste {
 
 /// Publish the paste mode for the focused window. Called by the reactor
 /// whenever focus or configuration may have changed.
-pub(crate) fn set_active_mode(configured: TerminalPaste, focused_terminal: bool) {
+pub(crate) fn set_active_mode(
+    configured: TerminalPaste,
+    focused_terminal: bool,
+    allow_clipboard_loss: bool,
+    allow_multiline_typing: bool,
+) {
+    ACTIVE_TERMINAL.store(focused_terminal, Ordering::Release);
     let mode = if focused_terminal {
         configured
     } else {
         TerminalPaste::Off
     };
     ACTIVE_MODE.store(encode(mode), Ordering::Release);
+    ALLOW_CLIPBOARD_LOSS.store(allow_clipboard_loss, Ordering::Release);
+    ALLOW_MULTILINE_TYPING.store(allow_multiline_typing, Ordering::Release);
 }
 
 pub(crate) fn active_mode() -> TerminalPaste {
@@ -107,10 +118,58 @@ pub(crate) fn totals() -> PasteTotals {
             13 => "output_cancelled",
             14 => "safety_checkpoint_failed",
             15 => "paste_key_failed",
-            16 => "clipboard_reader_target_unconfirmed",
+            16 => "clipboard_rich_content",
+            17 => "clipboard_sensitive_metadata",
+            18 => "clipboard_mime_limit",
+            19 => "clipboard_not_restorable",
+            20 => "clipboard_selection_changed",
+            21 => "clipboard_preparation_unavailable",
+            22 => "terminal_control_keys_refused",
             _ => "none",
         },
     }
+}
+
+/// Stable, content-free code for the failure produced by the current
+/// transaction. The code is copied onto that transaction's InjectorError
+/// before it leaves this injector; status-wide `last_failure` remains only a
+/// compatibility summary and is not used to explain an older expansion.
+fn failure_code(code: u8) -> Option<&'static str> {
+    Some(match code {
+        1 => "trigger_erase_focus_changed",
+        2 => "trigger_erase_focus_unconfirmed",
+        3 => "trigger_erase_input_interrupted",
+        4 => "trigger_erase_output_cancelled",
+        5 => "trigger_erase_event_backlog",
+        6 => "trigger_erase_device_unavailable",
+        7 => "trigger_erase_disconnected",
+        8 => "trigger_erase_flush_failed",
+        9 => "trigger_erase_other",
+        10 => "focus_changed",
+        11 => "focus_unconfirmed",
+        12 => "input_interrupted",
+        13 => "output_cancelled",
+        14 => "safety_checkpoint_failed",
+        15 => "paste_key_failed",
+        16 => "clipboard_rich_content",
+        17 => "clipboard_sensitive_metadata",
+        18 => "clipboard_mime_limit",
+        19 => "clipboard_not_restorable",
+        20 => "clipboard_selection_changed",
+        21 => "clipboard_preparation_unavailable",
+        22 => "terminal_control_keys_refused",
+        23 => "clipboard_transfer_unobserved",
+        24 => "clipboard_transfer_incomplete",
+        25 => "clipboard_ownership_uncertain",
+        _ => return None,
+    })
+}
+
+fn annotate_failure(mut error: InjectorError, code: Option<&'static str>) -> InjectorError {
+    if let Some(code) = code {
+        error.message = format!("[terminal-paste:{code}] {}", error.message);
+    }
+    error
 }
 
 /// Route capabilities while paste mode is active for the focused window:
@@ -131,6 +190,21 @@ pub(crate) fn adjust_capabilities(mut capabilities: InjectorCapabilities) -> Inj
 pub(crate) struct PasteInjector {
     inner: Box<dyn TextInjector>,
     checkpoint: OutputCheckpoint,
+    delivery: wayexpand_core::ReplacementDelivery,
+    pending_plan: Option<PlannedDelivery>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryRoute {
+    ClipboardPaste,
+    KeySequence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlannedDelivery {
+    route: DeliveryRoute,
+    mode: TerminalPaste,
+    terminal: bool,
 }
 
 impl PasteInjector {
@@ -138,17 +212,62 @@ impl PasteInjector {
         Box::new(Self {
             inner,
             checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
         })
     }
 
-    /// Whether `text` is delivered by pasting. Text the typing backend could
-    /// not type (a character missing from the keyboard layout, or over the
-    /// typing limit) is pasted whenever paste mode is on at all.
-    fn pastes(&mut self, text: &str) -> bool {
+    /// Select the delivery route once during transaction preflight. Shared
+    /// safety validation is delivery-independent; the wrapped backend's
+    /// representability check is used only to choose between key delivery and
+    /// clipboard paste, never repeated by this wrapper during the same plan.
+    fn plan_delivery(&mut self, text: &str) -> Result<PlannedDelivery, InjectorError> {
+        wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
+            backend: self.inner.name(),
+            message: error.to_string(),
+            retryable: false,
+        })?;
+        self.refuse_terminal_control_typing(text)?;
         let mode = active_mode();
-        mode != TerminalPaste::Off
-            && (mode.pastes(text, wayexpand_core::keystroke_max_chars())
-                || self.inner.preflight_text(text).is_err())
+        let terminal = ACTIVE_TERMINAL.load(Ordering::Acquire);
+        let route = if mode != TerminalPaste::Off
+            && (has_terminal_control_chars(text)
+                || mode.pastes(text, wayexpand_core::keystroke_max_chars()))
+        {
+            DeliveryRoute::ClipboardPaste
+        } else {
+            // This preflight checks text size and mutable keyboard-layout
+            // representability. If the terminal mode is active and only
+            // keyboard layout/size prevents direct typing, choose clipboard
+            // delivery instead. Other direct-output refusals remain fatal.
+            match self.inner.preflight_text(text) {
+                Ok(()) => DeliveryRoute::KeySequence,
+                Err(_) if mode != TerminalPaste::Off => DeliveryRoute::ClipboardPaste,
+                Err(error) => return Err(error),
+            }
+        };
+        Ok(PlannedDelivery {
+            route,
+            mode,
+            terminal,
+        })
+    }
+
+    fn take_or_plan_delivery(&mut self, text: &str) -> Result<DeliveryRoute, InjectorError> {
+        let planned = match self.pending_plan.take() {
+            Some(planned) => planned,
+            None => self.plan_delivery(text)?,
+        };
+        if planned.mode != active_mode()
+            || planned.terminal != ACTIVE_TERMINAL.load(Ordering::Acquire)
+        {
+            return Err(InjectorError {
+                backend: self.inner.name(),
+                message: "terminal delivery mode changed after output preflight".into(),
+                retryable: false,
+            });
+        }
+        Ok(planned.route)
     }
 
     /// Paste `text`. `before_press` runs once the text is on the clipboard
@@ -163,9 +282,14 @@ impl PasteInjector {
     ) -> Result<bool, InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
         let name = self.inner.name();
+        wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
+            backend: name,
+            message: error.to_string(),
+            retryable: false,
+        })?;
         let checkpoint = self.checkpoint.clone();
         let inner = &mut self.inner;
-        let outcome = paste_text(text, || {
+        let outcome = paste_text(text, ALLOW_CLIPBOARD_LOSS.load(Ordering::Acquire), || {
             if let Err(error) = before_press(inner.as_mut()) {
                 let (failure, category) = match error.message.as_str() {
                     wayexpand_core::InjectorError::REFUSAL_FOCUS_CHANGED => (1, "focus_changed"),
@@ -204,7 +328,7 @@ impl PasteInjector {
                     category,
                     "terminal paste stopped before paste key"
                 );
-                return Err(error);
+                return Err(annotate_failure(error, failure_code(failure)));
             }
             // The clipboard can take a moment; do not press the paste key
             // into a window that took focus meanwhile.
@@ -228,34 +352,47 @@ impl PasteInjector {
                     reason,
                     "terminal paste stopped after trigger erase and before paste key"
                 );
-                return Err(InjectorError {
-                    backend: name,
-                    message,
-                    retryable: false,
-                });
+                return Err(annotate_failure(
+                    InjectorError {
+                        backend: name,
+                        message,
+                        retryable: false,
+                    },
+                    failure_code(failure),
+                ));
             }
             if let Err(error) = inner.inject_key_with_modifiers(KEY_V, PASTE_MODIFIERS) {
                 LAST_FAILURE.store(15, Ordering::Relaxed);
                 tracing::warn!(stage = "paste_key", "terminal paste key was not accepted");
-                return Err(error);
+                return Err(annotate_failure(error, failure_code(15)));
             }
             Ok(())
-        })?;
+        });
+        let outcome = outcome?;
         match outcome {
-            PasteOutcome::TransferObserved => {
+            PasteOutcome::TransferObserved(timing) => {
                 PASTED.fetch_add(1, Ordering::Relaxed);
-                LAST_FAILURE.store(16, Ordering::Relaxed);
-                Err(transfer_observed_error(name))
+                self.delivery = wayexpand_core::ReplacementDelivery::ClipboardTransferObserved;
+                tracing::debug!(
+                    ?timing,
+                    "complete terminal clipboard transfer observed; reader identity is unavailable"
+                );
+                Ok(true)
             }
             PasteOutcome::Unavailable(reason) => {
-                if !allows_typing_fallback(text) {
-                    return Err(InjectorError {
+                if !allows_typing_fallback(text, ALLOW_MULTILINE_TYPING.load(Ordering::Acquire)) {
+                    LAST_FAILURE.store(
+                        clipboard_preparation_failure_code(reason),
+                        Ordering::Relaxed,
+                    );
+                    return Err(annotate_failure(InjectorError {
                         backend: name,
                         message: format!(
-                            "terminal clipboard paste was unavailable ({reason}); multiline text was left untyped to avoid converting newlines into Enter key presses"
+                            "{} {reason}; terminal replacement with Enter or Tab was left untouched because synthetic keys can execute or alter commands",
+                            InjectorError::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION
                         ),
                         retryable: false,
-                    });
+                    }, failure_code(clipboard_preparation_failure_code(reason))));
                 }
                 FALLBACKS.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
@@ -266,42 +403,79 @@ impl PasteInjector {
             }
             PasteOutcome::NotRequested => {
                 UNREAD.fetch_add(1, Ordering::Relaxed);
-                Err(InjectorError {
+                LAST_FAILURE.store(23, Ordering::Relaxed);
+                Err(annotate_failure(InjectorError {
                 backend: name,
                     message: "no complete clipboard transfer was observed after Ctrl+Shift+V; some or all replacement text may have reached the application, so inspect it before retrying".into(),
                     retryable: false,
-                })
+                }, failure_code(23)))
             }
             PasteOutcome::TransferUncertain(transfer) => {
                 UNREAD.fetch_add(1, Ordering::Relaxed);
-                Err(InjectorError {
+                LAST_FAILURE.store(24, Ordering::Relaxed);
+                Err(annotate_failure(InjectorError {
                     backend: name,
                     message: format!(
                         "terminal clipboard transfer was incomplete ({transfer:?}); some or all replacement text may have reached the application, so inspect it before retrying"
                     ),
                     retryable: false,
-                })
+                }, failure_code(24)))
             }
-            PasteOutcome::ClipboardUncertain(reason) => Err(InjectorError {
-                backend: name,
-                message: format!(
-                    "terminal paste may have changed the clipboard ({reason}); inspect the clipboard and target before retrying"
-                ),
-                retryable: false,
-            }),
+            PasteOutcome::ClipboardUncertain(reason) => {
+                LAST_FAILURE.store(25, Ordering::Relaxed);
+                Err(annotate_failure(InjectorError {
+                    backend: name,
+                    message: format!(
+                        "terminal paste may have changed the clipboard ({reason}); inspect the clipboard and target before retrying"
+                    ),
+                    retryable: false,
+                }, failure_code(25)))
+            }
         }
     }
 }
 
-fn allows_typing_fallback(text: &str) -> bool {
-    !text.contains(['\n', '\r'])
+fn clipboard_preparation_failure_code(reason: &str) -> u8 {
+    if reason.contains("sensitive data") {
+        17
+    } else if reason.contains("too many MIME types") {
+        18
+    } else if reason.contains("rich or non-text data") {
+        16
+    } else if reason.contains("cannot be restored") {
+        19
+    } else if reason.contains("selection changed") || reason.contains("revalidated") {
+        20
+    } else {
+        21
+    }
 }
 
-fn transfer_observed_error(backend: &'static str) -> InjectorError {
-    InjectorError {
-        backend,
-        message: "a clipboard reader received the replacement after the paste shortcut, but Wayland cannot confirm it was the focused application; inspect the target before retrying".into(),
-        retryable: false,
+fn has_terminal_control_chars(text: &str) -> bool {
+    text.contains(['\n', '\r', '\t'])
+}
+
+fn allows_typing_fallback(text: &str, allow_multiline_typing: bool) -> bool {
+    !ACTIVE_TERMINAL.load(Ordering::Acquire)
+        || !has_terminal_control_chars(text)
+        || allow_multiline_typing
+}
+
+impl PasteInjector {
+    fn refuse_terminal_control_typing(&self, text: &str) -> Result<(), InjectorError> {
+        if ACTIVE_TERMINAL.load(Ordering::Acquire)
+            && active_mode() == TerminalPaste::Off
+            && has_terminal_control_chars(text)
+            && !ALLOW_MULTILINE_TYPING.load(Ordering::Acquire)
+        {
+            LAST_FAILURE.store(22, Ordering::Relaxed);
+            return Err(InjectorError {
+                backend: self.inner.name(),
+                message: "[terminal-paste:terminal_control_keys_refused] terminal multiline or tab-containing replacement was refused before output; enable terminal paste or explicitly allow synthetic Enter and Tab keys".into(),
+                retryable: false,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -338,11 +512,8 @@ impl TextInjector for PasteInjector {
     }
 
     fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
-        if self.pastes(text) {
-            Ok(())
-        } else {
-            self.inner.preflight_text(text)
-        }
+        self.pending_plan = Some(self.plan_delivery(text)?);
+        Ok(())
     }
 
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
@@ -355,7 +526,13 @@ impl TextInjector for PasteInjector {
         // it before preflight so a later refusal cannot inherit an older
         // paste failure from the process-wide status field.
         LAST_FAILURE.store(0, Ordering::Relaxed);
+        self.pending_plan = None;
+        self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
         self.inner.reset_output_progress();
+    }
+
+    fn replacement_delivery(&self) -> wayexpand_core::ReplacementDelivery {
+        self.delivery
     }
 
     fn output_progress(&self) -> OutputProgress {
@@ -368,12 +545,19 @@ impl TextInjector for PasteInjector {
 
     fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
-        if self.pastes(text) && self.paste(text, |_| Ok(()))? {
-            return Ok(());
+        match self.take_or_plan_delivery(text)? {
+            DeliveryRoute::ClipboardPaste => {
+                if self.paste(text, |_| Ok(()))? {
+                    return Ok(());
+                }
+                // Clipboard setup made no mutation; recheck the key route
+                // immediately before falling back to it.
+                self.inner.preflight_text(text)?;
+            }
+            DeliveryRoute::KeySequence => {}
         }
-        // Not pasted, and nothing was sent: type it, after the same checks
-        // the typing backend applies to any text.
-        self.inner.preflight_text(text)?;
+        // The backend refreshes mutable protocol and layout state before
+        // emitting the direct key sequence.
         self.inner.insert(text)
     }
 
@@ -392,7 +576,8 @@ impl TextInjector for PasteInjector {
         class: wayexpand_core::ClipboardContentClass,
     ) -> Result<(), InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
-        if self.pastes(text) {
+        self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
+        if self.take_or_plan_delivery(text)? == DeliveryRoute::ClipboardPaste {
             let policy =
                 wayexpand_core::load_organization_policy().map_err(|message| InjectorError {
                     backend: self.inner.name(),
@@ -406,7 +591,7 @@ impl TextInjector for PasteInjector {
                     // The output transaction's focus and cancellation
                     // checkpoints run immediately before erasing the trigger
                     // and again before the paste key.
-                    verified_target: true,
+                    verified_focus: true,
                 },
             ) {
                 return Err(InjectorError {
@@ -419,7 +604,8 @@ impl TextInjector for PasteInjector {
                 return Ok(());
             }
         }
-        self.inner.preflight_text(text)?;
+        // `replace` revalidates mutable protocol and layout state before it
+        // erases the trigger or emits replacement text.
         self.inner.replace(trigger, text)
     }
 
@@ -462,9 +648,9 @@ mod tests {
         ] {
             assert_eq!(decode(encode(mode)), mode);
         }
-        set_active_mode(TerminalPaste::Always, false);
+        set_active_mode(TerminalPaste::Always, false, false, false);
         assert_eq!(active_mode(), TerminalPaste::Off);
-        set_active_mode(TerminalPaste::Multiline, true);
+        set_active_mode(TerminalPaste::Multiline, true, false, false);
         assert_eq!(active_mode(), TerminalPaste::Multiline);
         let adjusted = adjust_capabilities(InjectorCapabilities {
             max_text_chars: 8,
@@ -473,7 +659,7 @@ mod tests {
         });
         assert_eq!(adjusted.max_text_chars, 0);
         assert!(adjusted.full_unicode);
-        set_active_mode(TerminalPaste::Off, true);
+        set_active_mode(TerminalPaste::Off, true, false, false);
         let unchanged = adjust_capabilities(InjectorCapabilities {
             max_text_chars: 8,
             ..InjectorCapabilities::default()
@@ -483,18 +669,23 @@ mod tests {
 
     #[test]
     fn multiline_text_never_falls_back_to_individual_keystrokes() {
-        assert!(!allows_typing_fallback("first\nsecond"));
-        assert!(!allows_typing_fallback("first\rsecond"));
-        assert!(allows_typing_fallback("single line"));
+        set_active_mode(TerminalPaste::Off, true, false, false);
+        assert!(!allows_typing_fallback("first\nsecond", false));
+        assert!(!allows_typing_fallback("first\rsecond", false));
+        assert!(!allows_typing_fallback("tab\tcomplete", false));
+        assert!(allows_typing_fallback("first\nsecond", true));
+        set_active_mode(TerminalPaste::Off, false, false, false);
+        assert!(allows_typing_fallback("first\nsecond", false));
+        assert!(allows_typing_fallback("single line", false));
     }
 
     #[test]
-    fn observed_clipboard_transfer_is_reported_as_target_uncertain_without_retry() {
-        let error = transfer_observed_error("terminal-paste");
-        assert!(!error.retryable);
-        assert!(error
-            .message
-            .contains("cannot confirm it was the focused application"));
-        assert!(error.message.contains("inspect the target before retrying"));
+    fn observed_clipboard_transfer_is_acknowledged_and_non_retryable() {
+        let outcome = wayexpand_core::TransactionOutcome::ClipboardTransferObserved;
+        assert!(outcome.is_output_acknowledged());
+        assert!(!outcome.is_safe_to_retry());
+        assert!(outcome
+            .to_string()
+            .contains("consuming application unverified"));
     }
 }

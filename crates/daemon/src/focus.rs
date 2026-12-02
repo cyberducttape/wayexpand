@@ -173,6 +173,8 @@ pub(crate) fn drain_pending_window_events(
     crate::paste::set_active_mode(
         engine.terminal_paste(),
         engine.focused_app_is_listed_terminal(),
+        engine.terminal_paste_allow_clipboard_loss(),
+        engine.terminal_paste_allow_multiline_typing(),
     );
     // Runs on every loop iteration: compare by reference and publish only on
     // an actual focus change.

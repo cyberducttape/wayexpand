@@ -29,6 +29,7 @@ mod keys;
 pub mod limits;
 mod matcher;
 mod migration;
+mod output_text;
 mod pack;
 mod paths;
 mod policy;
@@ -50,8 +51,9 @@ pub use backend::{
     BackendKind, BackendState, BackendStatus, FocusCheck, FocusStamp, FocusWitness,
     InjectorCapabilities, InjectorError, InjectorErrorKind, InputSource, InputSourceCapabilities,
     InputSourceError, KeyEventState, OutputCheckpoint, OutputProgress, ProcessIdentityState,
-    ReplacementAdmission, ReplacementGuarantee, TextInjector, WindowIdentitySource, WindowTracker,
-    WindowTrackerError, WindowUpdateReceiver, WindowUpdateSendError, WindowUpdateSender,
+    ReplacementAdmission, ReplacementDelivery, ReplacementGuarantee, TextInjector,
+    WindowIdentitySource, WindowTracker, WindowTrackerError, WindowUpdateReceiver,
+    WindowUpdateSendError, WindowUpdateSender,
 };
 pub use capabilities::{all_capabilities, Capabilities, TextMethod};
 pub use clipboard_policy::{
@@ -97,6 +99,7 @@ pub use migration::{
     import_espanso, import_espanso_with_mode, EspansoImport, EspansoImportMode,
     EspansoImportReport, EspansoImportWarning, EspansoUnsupportedMatch, MigrationError,
 };
+pub use output_text::{validate_output_text, OutputTextError};
 pub use pack::{
     import_pack, inspect_pack, is_valid_pack_id, pack_digest, pack_fingerprint, sign_pack,
     trusted_signers_file, verify_pack_signature, PackCompatibility, PackError, PackExpansionReview,

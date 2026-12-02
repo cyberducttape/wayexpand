@@ -38,7 +38,7 @@ const PASTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) enum PasteOutcome {
     /// A clipboard reader received the full payload after paste dispatch.
     /// Wayland does not identify that reader as the intended application.
-    TransferObserved,
+    TransferObserved(data_control::TransferTiming),
     /// Paste mode could not start before the paste key. No clipboard
     /// mutation remains active, so the text may be typed instead.
     Unavailable(&'static str),
@@ -64,6 +64,7 @@ pub(crate) enum PasteOutcome {
 /// Never logs or retains the text.
 pub(crate) fn paste_text<E>(
     text: &str,
+    allow_clipboard_loss: bool,
     press_paste: impl FnOnce() -> Result<(), E>,
 ) -> Result<PasteOutcome, E> {
     // A session that has not restored the clipboard yet still offers its
@@ -107,6 +108,7 @@ pub(crate) fn paste_text<E>(
                 command_receiver,
                 worker_paste_dispatch_phase,
                 prepare_deadline,
+                allow_clipboard_loss,
             )
         });
     if spawned.is_err() {
@@ -160,7 +162,7 @@ pub(crate) fn paste_text<E>(
             }
             Ok(data_control::PasteEvent::Unavailable(_))
             | Ok(
-                data_control::PasteEvent::Served
+                data_control::PasteEvent::Served(_)
                 | data_control::PasteEvent::TransferFailed(_)
                 | data_control::PasteEvent::DispatchUncertain,
             )
@@ -198,7 +200,7 @@ pub(crate) fn paste_text<E>(
     let received = events.recv_timeout(PASTE_REQUEST_TIMEOUT);
     let restoration_terminal = received.as_ref().is_ok_and(restoration_event_is_terminal);
     let outcome = match received {
-        Ok(data_control::PasteEvent::Served) => PasteOutcome::TransferObserved,
+        Ok(data_control::PasteEvent::Served(timing)) => PasteOutcome::TransferObserved(timing),
         Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
             PasteOutcome::TransferUncertain(transfer)
         }
@@ -1199,7 +1201,7 @@ mod tests {
             data_control::PasteEvent::MutationStarted,
             data_control::PasteEvent::Ready,
             data_control::PasteEvent::Unavailable("unavailable"),
-            data_control::PasteEvent::Served,
+            data_control::PasteEvent::Served(data_control::TransferTiming::AfterBarrier),
             data_control::PasteEvent::DispatchUncertain,
         ] {
             assert!(!restoration_event_is_terminal(&event));
