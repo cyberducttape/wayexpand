@@ -530,11 +530,12 @@ up the active snippet file, adds the temporary certification snippets, and
 restores the original content when the run ends. GTK 3, GTK 4, Qt, password,
 terminal, browser, Electron, and editor clients appear in the evidence matrix.
 The readback driver executes GTK 3 and Qt 6 test widgets, a password field,
-Firefox with a local textarea, and GNOME Text Editor with a temporary
-document. The Firefox and editor cases launch the actual applications and
-read their focused editable text through AT-SPI. Foot and Electron/VS Code,
-unperformed layouts, lock/restart behavior, and timing-sensitive focus races
-remain `UNVERIFIED`. This adds an operator path for
+Foot with a byte-level PTY recorder, Firefox with a local textarea, and GNOME
+Text Editor with a temporary document. The Foot case also requires the
+daemon's focused-app diagnostic to report the exact `foot` app ID. Firefox
+and the editor launch the actual applications and read their focused editable
+text through AT-SPI. Electron/VS Code, unperformed layouts, lock/restart
+behavior, and timing-sensitive focus races remain `UNVERIFIED`. This adds an operator path for
 collecting GNOME evidence; it does not certify GNOME or make IBus replacement
 atomic.
 

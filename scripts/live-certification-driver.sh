@@ -6,10 +6,10 @@
 # scripts/wlroots-live-certification.sh
 # runs after its preflight; do not run it directly.
 #
-# For the cells a person can perform, it opens a real GTK 3 or Qt 6 readback
-# client (scripts/certification-clients), tells the person at the physical
-# keyboard what to type, and decides the outcome from the text the toolkit
-# actually received, never from the person's judgment. Cells that need
+# For the cells a person can perform, it opens a target-appropriate readback
+# client (GTK 3, Qt 6, Foot, Firefox, or GNOME Text Editor), tells the person
+# at the physical keyboard what to type, and decides the outcome from the
+# received text and verified focus state, never from the person's judgment. Cells that need
 # another layout, another client, hardware events, or timing no person can
 # hit are reported UNVERIFIED with the reason.
 #
@@ -55,6 +55,7 @@ case "$app" in
     gtk3-textview) client=gtk ;;
     qt6-plaintextedit) client=qt ;;
     password-field) client=password ;;
+    terminal-foot) client=terminal ;;
     browser-firefox) client=firefox ;;
     gtk4-editor-gnome-text-editor) client='text-editor' ;;
     *) unverified "the live driver has no readback client for $app" ;;
@@ -118,6 +119,8 @@ case "$client" in
     qt) python3 "$clients/qt_client.py" "$title" "$state" >/dev/null 2>&1 & ;;
     firefox | text-editor)
         python3 "$clients/application_atspi_client.py" "$client" "$app" "$title" "$state" >/dev/null 2>&1 & ;;
+    terminal)
+        python3 "$clients/terminal_client.py" "$app" "$title" "$state" >/dev/null 2>&1 & ;;
 esac
 client_pid=$!
 trap 'kill "$client_pid" 2>/dev/null || true' EXIT INT TERM
@@ -133,7 +136,16 @@ say ''
 say "── $scenario · $app"
 say "1. Click into the window \"$title\"."
 deadline=$(( $(now_ms) + 60000 ))
-until [ "$(field .focused)" = true ]; do
+window_focused() {
+    if [ "$client" = terminal ]; then
+        focused_app=$(timeout 2 "${WAYEXPAND_LIVE_CLI:-wayexpand}" debug --focused-app-id --json 2>/dev/null \
+            | jq -r '.focused_app_id // empty' 2>/dev/null || true)
+        [ "$focused_app" = foot ]
+    else
+        [ "$(field .focused)" = true ]
+    fi
+}
+until window_focused; do
     kill -0 "$client_pid" 2>/dev/null || unverified "the $client readback client exited before it was focused"
     [ "$(now_ms)" -lt "$deadline" ] || unverified 'the test window was not focused within 60 seconds'
     sleep 0.2
