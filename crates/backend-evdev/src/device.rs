@@ -2,6 +2,7 @@
 //! separate from `lib.rs` so the event-translation state machine in `lib.rs`
 //! stays unit-testable without a real device.
 
+use std::io::ErrorKind;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -85,6 +86,17 @@ fn seat_matches(selected: &str, udev_properties: Option<&str>) -> bool {
     assigned == selected
 }
 
+fn seat_matches_udev_result(selected: &str, properties: Result<&str, ErrorKind>) -> bool {
+    match properties {
+        Ok(properties) => seat_matches(selected, Some(properties)),
+        // An absent udev record means no explicit ID_SEAT, which Linux
+        // assigns to seat0. Other read errors leave the device's seat
+        // unknown and must not make it eligible for capture.
+        Err(ErrorKind::NotFound) => seat_matches(selected, None),
+        Err(_) => false,
+    }
+}
+
 fn selected_seat_name(configured: Option<&str>) -> &str {
     configured
         .filter(|seat| !seat.trim().is_empty())
@@ -99,8 +111,10 @@ fn belongs_to_selected_seat(path: &Path, selected: &str) -> bool {
     let major = ((device >> 8) & 0x0fff) | ((device >> 32) & 0xffff_f000);
     let minor = (device & 0x00ff) | ((device >> 12) & 0xffff_ff00);
     let udev_path = format!("/run/udev/data/c{major}:{minor}");
-    let properties = std::fs::read_to_string(udev_path).ok();
-    seat_matches(selected, properties.as_deref())
+    match std::fs::read_to_string(udev_path) {
+        Ok(properties) => seat_matches_udev_result(selected, Ok(&properties)),
+        Err(error) => seat_matches_udev_result(selected, Err(error.kind())),
+    }
 }
 
 /// Discovery outcome, distinguishing "no keyboard hardware present" from
@@ -156,7 +170,8 @@ pub fn discover_keyboards() -> Discovery {
 
 #[cfg(test)]
 mod tests {
-    use super::{seat_matches, selected_seat_name};
+    use super::{seat_matches, seat_matches_udev_result, selected_seat_name};
+    use std::io::ErrorKind;
 
     #[test]
     fn evdev_capture_defaults_to_the_wayland_default_seat() {
@@ -171,5 +186,18 @@ mod tests {
         assert!(!seat_matches("seat0", Some("E:ID_SEAT=seat1\n")));
         assert!(seat_matches("seat0", None));
         assert!(!seat_matches("desk-seat", None));
+    }
+
+    #[test]
+    fn udev_lookup_errors_do_not_default_unknown_devices_to_seat0() {
+        assert!(seat_matches_udev_result("seat0", Err(ErrorKind::NotFound)));
+        assert!(!seat_matches_udev_result(
+            "seat0",
+            Err(ErrorKind::PermissionDenied)
+        ));
+        assert!(!seat_matches_udev_result(
+            "desk-seat",
+            Err(ErrorKind::NotFound)
+        ));
     }
 }
