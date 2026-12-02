@@ -235,6 +235,12 @@ enum OutputCommand {
         text: wayexpand_core::SensitiveText,
         completion: Completion,
     },
+    ReplaceClassified {
+        trigger: wayexpand_core::SensitiveText,
+        text: wayexpand_core::SensitiveText,
+        class: wayexpand_core::ClipboardContentClass,
+        completion: Completion,
+    },
     Erase(wayexpand_core::SensitiveText, Completion),
     Insert(wayexpand_core::SensitiveText, Completion),
     MoveCursor(usize, Completion),
@@ -497,6 +503,15 @@ pub(crate) fn spawn_async_injector_with_stdin_monitor(
                         text,
                         completion,
                     } => (backend.replace(trigger.as_str(), text.as_str()), completion),
+                    OutputCommand::ReplaceClassified {
+                        trigger,
+                        text,
+                        class,
+                        completion,
+                    } => (
+                        backend.replace_classified(trigger.as_str(), text.as_str(), class),
+                        completion,
+                    ),
                     OutputCommand::Erase(text, completion) => {
                         (backend.erase(text.as_str()), completion)
                     }
@@ -676,6 +691,21 @@ impl TextInjector for AsyncInjector {
         self.submit(chars, |completion| OutputCommand::Replace {
             trigger: trigger.into(),
             text: text.into(),
+            completion,
+        })
+    }
+
+    fn replace_classified(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        let chars = trigger.chars().count() + text.chars().count();
+        self.submit(chars, |completion| OutputCommand::ReplaceClassified {
+            trigger: trigger.into(),
+            text: text.into(),
+            class,
             completion,
         })
     }
@@ -904,6 +934,48 @@ mod tests {
         fn insert(&mut self, _: &str) -> Result<(), InjectorError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn async_injector_preserves_replacement_classification() {
+        struct ClassifiedInjector(Arc<Mutex<Option<wayexpand_core::ClipboardContentClass>>>);
+
+        impl TextInjector for ClassifiedInjector {
+            fn name(&self) -> &'static str {
+                "classified-output-test"
+            }
+
+            fn erase(&mut self, _trigger: &str) -> Result<(), InjectorError> {
+                Ok(())
+            }
+
+            fn insert(&mut self, _text: &str) -> Result<(), InjectorError> {
+                Ok(())
+            }
+
+            fn replace_classified(
+                &mut self,
+                _trigger: &str,
+                _text: &str,
+                class: wayexpand_core::ClipboardContentClass,
+            ) -> Result<(), InjectorError> {
+                *self.0.lock().unwrap() = Some(class);
+                Ok(())
+            }
+        }
+
+        let observed = Arc::new(Mutex::new(None));
+        let (mut injector, _failures, _state) =
+            spawn_async_injector(Box::new(ClassifiedInjector(Arc::clone(&observed))), None)
+                .unwrap();
+        let class = wayexpand_core::ClipboardContentClass::public_text();
+
+        injector
+            .replace_classified("", "replacement", class)
+            .expect("classified replacement should be acknowledged");
+
+        assert_eq!(*observed.lock().unwrap(), Some(class));
+        injector.shutdown();
     }
 
     struct FailingInjector;

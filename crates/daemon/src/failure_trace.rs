@@ -526,6 +526,26 @@ impl TextInjector for TracedInjector<'_> {
             Err(error) => Err(error),
         }
     }
+    fn replace_classified(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        self.stages.insertion_attempted = true;
+        let atomic = self.inner.capabilities().has_atomic_replacement_contract();
+        match self.inner.replace_classified(trigger, text, class) {
+            Ok(()) => {
+                self.stages.erase = if atomic {
+                    "atomic replacement acknowledged"
+                } else {
+                    "transaction acknowledged; substeps not exposed"
+                };
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {
         self.inner.move_cursor_left(count)
     }

@@ -958,6 +958,15 @@ impl<T: TextInjector + ?Sized> TextInjector for Box<T> {
         (**self).replace(trigger, text)
     }
 
+    fn replace_classified(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        class: crate::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        (**self).replace_classified(trigger, text, class)
+    }
+
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {
         (**self).move_cursor_left(count)
     }

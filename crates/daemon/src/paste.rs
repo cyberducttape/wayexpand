@@ -520,12 +520,12 @@ mod tests {
     }
 
     #[test]
-    fn observed_clipboard_transfer_is_reported_as_target_uncertain_without_retry() {
-        let error = transfer_observed_error("terminal-paste");
-        assert!(!error.retryable);
-        assert!(error
-            .message
-            .contains("cannot confirm it was the focused application"));
-        assert!(error.message.contains("inspect the target before retrying"));
+    fn observed_clipboard_transfer_is_acknowledged_and_non_retryable() {
+        let outcome = wayexpand_core::TransactionOutcome::ClipboardTransferObserved;
+        assert!(outcome.is_output_acknowledged());
+        assert!(!outcome.is_safe_to_retry());
+        assert!(outcome
+            .to_string()
+            .contains("consuming application unverified"));
     }
 }
