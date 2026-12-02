@@ -1078,7 +1078,7 @@ fn unrelated_keysym_is_left_for_utf8_conversion() {
 }
 
 #[test]
-fn password_and_unknown_content_purposes_are_sensitive() {
+fn password_pin_and_unknown_content_purposes_are_sensitive() {
     use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
         ContentHint, ContentPurpose,
     };
@@ -1086,6 +1086,10 @@ fn password_and_unknown_content_purposes_are_sensitive() {
     assert!(content_type_is_sensitive(
         WEnum::Value(ContentHint::None),
         WEnum::Value(ContentPurpose::Password),
+    ));
+    assert!(content_type_is_sensitive(
+        WEnum::Value(ContentHint::None),
+        WEnum::Value(ContentPurpose::Pin),
     ));
     assert!(content_type_is_sensitive(
         WEnum::Value(ContentHint::None),
@@ -1131,15 +1135,14 @@ fn content_purpose_updates_apply_only_at_done_and_only_once() {
     assert_eq!(state.commit_serial, 2);
     assert!(state.events.is_empty());
 
-    state.set_content_type(
-        WEnum::Value(ContentHint::None),
-        WEnum::Value(ContentPurpose::Password),
-    );
-    state.finish_protocol_batch();
-    assert_eq!(
-        state.events.pop_front(),
-        Some(InputEvent::FocusChanged { sensitive: true })
-    );
+    for purpose in [ContentPurpose::Password, ContentPurpose::Pin] {
+        state.set_content_type(WEnum::Value(ContentHint::None), WEnum::Value(purpose));
+        state.finish_protocol_batch();
+        assert_eq!(
+            state.events.pop_front(),
+            Some(InputEvent::FocusChanged { sensitive: true })
+        );
+    }
 }
 
 #[test]

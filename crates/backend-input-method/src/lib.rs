@@ -169,7 +169,8 @@ fn content_type_is_sensitive(
         || match purpose {
         WEnum::Value(
             wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentPurpose::
-                Password,
+                Password
+                | wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ContentPurpose::Pin,
         )
         | WEnum::Unknown(_) => true,
         WEnum::Value(_) => false,
