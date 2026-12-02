@@ -381,18 +381,31 @@ impl PasteInjector {
             }
             PasteOutcome::Unavailable(reason) => {
                 if !allows_typing_fallback(text, ALLOW_MULTILINE_TYPING.load(Ordering::Acquire)) {
-                    LAST_FAILURE.store(
-                        clipboard_preparation_failure_code(reason),
-                        Ordering::Relaxed,
-                    );
-                    return Err(annotate_failure(InjectorError {
-                        backend: name,
-                        message: format!(
-                            "{} {reason}; terminal replacement with Enter or Tab was left untouched because synthetic keys can execute or alter commands",
-                            InjectorError::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION
-                        ),
-                        retryable: false,
-                    }, failure_code(clipboard_preparation_failure_code(reason))));
+                    let failure = clipboard_preparation_failure_code(reason);
+                    LAST_FAILURE.store(failure, Ordering::Relaxed);
+                    let fallback_reason = if has_terminal_control_chars(text)
+                        && !ALLOW_MULTILINE_TYPING.load(Ordering::Acquire)
+                    {
+                        "synthetic Enter or Tab keys could execute or alter terminal commands"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "{} characters exceed the configured {}-character keystroke limit",
+                            text.chars().count(),
+                            wayexpand_core::keystroke_max_chars()
+                        )
+                    };
+                    return Err(annotate_failure(
+                        InjectorError {
+                            backend: name,
+                            message: format!(
+                                "{} {reason}; {fallback_reason}; no replacement output was sent",
+                                InjectorError::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION
+                            ),
+                            retryable: false,
+                        },
+                        failure_code(failure),
+                    ));
                 }
                 FALLBACKS.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
@@ -457,8 +470,8 @@ fn has_terminal_control_chars(text: &str) -> bool {
 
 fn allows_typing_fallback(text: &str, allow_multiline_typing: bool) -> bool {
     !ACTIVE_TERMINAL.load(Ordering::Acquire)
-        || !has_terminal_control_chars(text)
-        || allow_multiline_typing
+        || ((!has_terminal_control_chars(text) || allow_multiline_typing)
+            && text.chars().count() <= wayexpand_core::keystroke_max_chars())
 }
 
 impl PasteInjector {
@@ -728,13 +741,25 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         set_active_mode(TerminalPaste::Off, true, false, false);
-        assert!(!allows_typing_fallback("first\nsecond", false));
-        assert!(!allows_typing_fallback("first\rsecond", false));
-        assert!(!allows_typing_fallback("tab\tcomplete", false));
-        assert!(allows_typing_fallback("first\nsecond", true));
+        assert!(!allows_typing_fallback("a\nb", false));
+        assert!(!allows_typing_fallback("a\rb", false));
+        assert!(!allows_typing_fallback("a\tb", false));
+        assert!(allows_typing_fallback("a\nb", true));
         set_active_mode(TerminalPaste::Off, false, false, false);
-        assert!(allows_typing_fallback("first\nsecond", false));
-        assert!(allows_typing_fallback("single line", false));
+        assert!(allows_typing_fallback("a\nb", false));
+        assert!(allows_typing_fallback("short", false));
+    }
+
+    #[test]
+    fn terminal_keystroke_fallback_respects_the_configured_character_limit() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_active_mode(TerminalPaste::Multiline, true, false, false);
+        let limit = wayexpand_core::keystroke_max_chars();
+        assert!(allows_typing_fallback(&"x".repeat(limit), false));
+        assert!(!allows_typing_fallback(&"x".repeat(limit + 1), false));
+        assert!(!allows_typing_fallback(&"x".repeat(limit + 1), true));
     }
 
     #[test]
