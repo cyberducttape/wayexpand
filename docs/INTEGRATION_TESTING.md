@@ -607,10 +607,15 @@ Capture `systemctl --user status wayexpand-input-method.service` and relevant
 user-journal output after each failure. Do not include typed secrets or
 replacement contents in reports.
 
-The daemon starts input-method capture only after it has connected libei key
-pass-through, because an exclusive keyboard grab without pass-through would
-swallow non-text keys. A compositor with input-method-v2 but no libei/EIS
-server (Sway, for example) therefore cannot run this route.
+The daemon starts input-method capture only after it has connected a key
+pass-through path, because an exclusive keyboard grab without pass-through
+would swallow non-text keys. On Sway and Hyprland, WayExpand uses a
+same-client `zwp_virtual_keyboard_v1` for that path; those compositors exempt
+the input method's own virtual keyboard from its grab. Other supported
+compositors use libei/EIS. An explicitly configured `LIBEI_SOCKET` selects the
+libei path even on Sway or Hyprland. The headless Sway input-method lane in CI
+and the nested Hyprland lane exercise the virtual-keyboard path, but neither
+substitutes for physical-session and real-client certification.
 
 Do not substitute a GNOME or KDE session for this prerequisite. The protocol
 is experimental and current compositor support is not uniform; a failed probe
