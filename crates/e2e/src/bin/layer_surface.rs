@@ -9,6 +9,10 @@ use std::{
     fs::File,
     io::Write,
     os::fd::{AsFd, OwnedFd},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use anyhow::{bail, Context, Result};
@@ -192,6 +196,9 @@ fn main() -> Result<()> {
     if mode != "exclusive" && mode != "none" {
         bail!("usage: wx-e2e-layer-surface exclusive|none");
     }
+    let shutdown = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&shutdown))
+        .context("register layer-surface shutdown signal")?;
     let connection = Connection::connect_to_env().context("connect to Wayland compositor")?;
     let mut queue = connection.new_event_queue();
     let qh = queue.handle();
@@ -236,10 +243,44 @@ fn main() -> Result<()> {
     }
     connection.flush()?;
     println!("ready");
-    loop {
-        queue.blocking_dispatch(&mut state)?;
-        if state.closed {
-            return Ok(());
+    while !state.closed && !shutdown.load(Ordering::Acquire) {
+        queue.dispatch_pending(&mut state)?;
+        if state.closed || shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        connection.flush()?;
+        if let Some(read_guard) = queue.prepare_read() {
+            let mut poll_fds = [rustix::event::PollFd::new(
+                &queue,
+                rustix::event::PollFlags::IN | rustix::event::PollFlags::ERR,
+            )];
+            let timeout = rustix::time::Timespec {
+                tv_sec: 0,
+                tv_nsec: 100_000_000,
+            };
+            match rustix::event::poll(&mut poll_fds, Some(&timeout)) {
+                Ok(ready) if ready > 0 => {
+                    read_guard.read()?;
+                }
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
     }
+    if let Some(surface) = state.surface.as_ref() {
+        surface.attach(None, 0, 0);
+        surface.commit();
+    }
+    connection.flush()?;
+    queue.roundtrip(&mut state)?;
+    if let Some(layer_surface) = state.layer_surface.take() {
+        layer_surface.destroy();
+    }
+    if let Some(surface) = state.surface.take() {
+        surface.destroy();
+    }
+    connection.flush()?;
+    queue.roundtrip(&mut state)?;
+    Ok(())
 }

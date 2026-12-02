@@ -1123,6 +1123,16 @@ EOF
     }
     stop_layer_surface
     wait_until 30 focused_app_is e2e-a || {
+        {
+            printf '%s\n' 'activewindow:'
+            hyprctl -j activewindow
+            printf '%s\n' 'layers:'
+            hyprctl -j layers
+            printf '%s\n' 'layer interactivity:'
+            hyprctl repl "return (function() for _, layer in ipairs(hl.get_layers()) do if layer.mapped then print(layer.namespace, layer.keyboard_interactivity) end end return 'done' end)()"
+            printf '%s\n' 'WayExpand focus:'
+            "$app_bin/wayexpand" debug --focused-app-id --json
+        } >"$case_dir/layer-close-state.log" 2>&1
         printf 'identity did not recover after the layer closed; '
         return 1
     }

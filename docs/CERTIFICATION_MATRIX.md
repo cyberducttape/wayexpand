@@ -471,43 +471,59 @@ production-certified. Without a window tracker, `app_filter`-scoped
 expansions fail closed. See the generated route table and
 [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md) for current status.
 
-### ⚠️ Sway 0.20.x - EXPERIMENTAL
+### ⚠️ Sway / wlroots — EXPERIMENTAL; no certified version range
 
-**Configuration:**
-- Compositor: Sway 0.20.x
-- Capture: evdev
-- Injection: wlroots virtual keyboard (experimental)
-- Window Tracking: Sway IPC window events (experimental; headless CI gate)
+The headless Sway CI job exercises wlroots virtual-keyboard output, IPC focus
+tracking (including keyboard-interactive layer surfaces), and the
+input-method-v2 path. This is automated runtime evidence, not physical-session
+certification. The CI-installed Sway version is recorded in its job artifacts;
+the project does not currently declare a supported Sway version range.
 
-**Known Limitations:**
-- **Untested at scale:** Limited real-world usage feedback
-- **Manual setup required:** Backend selection not automatic; requires explicit configuration
-- **Portal reconnection edge cases:** libei socket reconnection not fully tested
-- **Window tracking needs `SWAYSOCK`:** the WayExpand service reads focus
-  from Sway's IPC socket; without that variable in its environment,
-  `app_filter`-scoped expansions fail closed.
+**Route limitations:**
+- Sway's `GET_INPUTS` response exposes active layout names but not the complete
+  effective XKB rules, model, variant, and options. WayExpand therefore keeps
+  evdev layout-dependent matching unavailable on Sway rather than guessing.
+- input-method-v2 availability depends on the compositor build and the seat;
+  probe the live route instead of assuming it is present.
+- The evdev + wlroots virtual-keyboard compatibility route is non-atomic and
+  does not provide sensitive-field detection. It remains an explicit,
+  best-effort route, not an equivalent substitute for input-method-v2.
+- `app_filter` requires `SWAYSOCK` in the WayExpand service environment and
+  fails closed when the tracker cannot establish a focused normal window.
+- No physical keyboard, application matrix, lock/unlock, hotplug, or
+  multi-seat session has been certified.
 
-**Recommendation:** ⚠️ Experimental. Likely compatible based on architecture, but limited validation. Contributions and testing welcome.
+### ⚠️ Hyprland / wlroots — EXPERIMENTAL; no certified version range
 
-### ⚠️ Hyprland 0.45.x - EXPERIMENTAL
-
-**Same as Sway 0.20.x**
+The developer-run nested E2E scenario has passed on Hyprland 0.53.3. It
+exercises the production IPC focus tracker, application filtering, layer
+surface focus handling, and input-method-v2 with virtual-keyboard pass-through.
+It uses simulated capture input and does not certify physical keyboards or a
+real multi-seat desktop session. Hyprland has no headless CI job.
 
 Focused-window tracking reads Hyprland's event socket
 (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock`) and
-resolves each focus change with `j/activewindow`, with periodic reconciliation.
-Where Hyprland's Lua REPL layer API is available, keyboard-interactive layers
-suppress normal-window identity; older/legacy configurations conservatively
-treat any mapped layer as potentially interactive. This is deliberately
-conservative: Hyprland IPC does not prove which surface currently receives
-keyboard input, so its window identity is best-effort, not a verified
-insertion destination. Hyprland cannot run headless without a GPU, so CI has
-no Hyprland job; the developer-run
-`scripts/test-hyprland-e2e.sh` runs a private Hyprland nested in a Wayland
-session, where tracked focus, app filters and input-method-v2 with
-virtual-keyboard pass-through pass on Hyprland 0.53.3. Without
-`HYPRLAND_INSTANCE_SIGNATURE` in the service environment, `app_filter`-scoped
-expansions fail closed.
+resolves focus through `j/activewindow`, with periodic reconciliation. When
+the Lua REPL layer API is available, keyboard-interactive layers suppress
+normal-window identity. In legacy configurations, the tracker conservatively
+uses the initial `j/layers` snapshot and subsequent `openlayer`/`closelayer`
+events; it does not trust a stale layer snapshot to restore identity. Hyprland
+IPC still cannot prove which surface receives keyboard input, so app identity
+is best-effort, not a verified insertion destination.
+
+**Route limitations:**
+- input-method-v2 availability depends on the compositor build and selected
+  seat; probe the live route instead of assuming it is present.
+- Hyprland evdev matching requires a complete compositor-reported keymap for
+  the captured keyboard. Missing or ambiguous per-device information disables
+  layout-dependent matching.
+- The evdev + wlroots virtual-keyboard compatibility route is non-atomic and
+  does not provide sensitive-field detection. It remains an explicit,
+  best-effort route.
+- `app_filter` requires `HYPRLAND_INSTANCE_SIGNATURE` in the WayExpand service
+  environment and fails closed when focus cannot be established.
+- No physical keyboard, application matrix, lock/unlock, hotplug, or
+  multi-seat session has been certified.
 
 ### ❌ X11 - UNSUPPORTED
 

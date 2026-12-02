@@ -70,6 +70,17 @@ case "$target_dir" in
     *) target_dir="$project_dir/$target_dir" ;;
 esac
 export CARGO_TARGET_DIR="$target_dir"
+startup_seconds=${E2E_HYPRLAND_STARTUP_SECONDS:-60}
+case "$startup_seconds" in
+    '' | *[!0-9]*)
+        printf '%s\n' 'error: E2E_HYPRLAND_STARTUP_SECONDS must be an integer' >&2
+        exit 2
+        ;;
+esac
+if [ "$startup_seconds" -lt 1 ] || [ "$startup_seconds" -gt 180 ]; then
+    printf '%s\n' 'error: E2E_HYPRLAND_STARTUP_SECONDS must be between 1 and 180' >&2
+    exit 2
+fi
 cargo build --quiet --locked -p wayexpand -p wayexpand-daemon -p wayexpand-e2e \
     --manifest-path "$project_dir/Cargo.toml"
 bin="$target_dir/debug"
@@ -83,25 +94,60 @@ results="$work/results.txt"
 : >"$results"
 
 hyprland_pid=
-# Stop every process of this user whose HOME is this run's private home --
-# no other process can have it.
+# Stop every process of this user whose private runtime or HOME belongs to
+# this run; no unrelated process can have either value.
 reap_session_processes() {
-    local pid home
+    local pid attempt pids empty_checks
     for pid in $(ps -u "$(id -u)" -o pid=); do
-        home=$({ tr '\0' '\n' <"/proc/$pid/environ"; } 2>/dev/null | sed -n 's/^HOME=//p') ||
-            continue
-        if [ "$home" = "$work/home" ]; then
+        if process_uses_test_runtime "$pid" || process_uses_test_home "$pid"; then
             kill "$pid" 2>/dev/null || true
         fi
     done
+    attempt=0
+    empty_checks=0
+    while [ "$attempt" -lt 20 ]; do
+        attempt=$((attempt + 1))
+        pids=
+        for pid in $(ps -u "$(id -u)" -o pid=); do
+            if process_uses_test_runtime "$pid" || process_uses_test_home "$pid"; then
+                pids="$pids $pid"
+            fi
+        done
+        if [ -z "$pids" ]; then
+            empty_checks=$((empty_checks + 1))
+            [ "$empty_checks" -ge 5 ] && return
+        else
+            empty_checks=0
+        fi
+        sleep 0.1
+    done
+    for pid in $pids; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+}
+process_uses_test_runtime() {
+    local environment
+    environment=$( { tr '\0' '\n' <"/proc/$1/environ"; } 2>/dev/null ) || return 1
+    printf '%s\n' "$environment" | grep -Fxq "XDG_RUNTIME_DIR=$runtime"
+}
+process_uses_test_home() {
+    local environment
+    environment=$( { tr '\0' '\n' <"/proc/$1/environ"; } 2>/dev/null ) || return 1
+    printf '%s\n' "$environment" | grep -Fxq "HOME=$work/home"
 }
 cleanup() {
     if [ -n "$hyprland_pid" ]; then
-        kill "$hyprland_pid" 2>/dev/null || true
-        wait "$hyprland_pid" 2>/dev/null || true
+        kill -TERM -- "-$hyprland_pid" 2>/dev/null || true
+        sleep 0.5
+        kill -KILL -- "-$hyprland_pid" 2>/dev/null || true
     fi
     reap_session_processes
-    sleep 0.2
+    if [ -n "$hyprland_pid" ]; then
+        wait "$hyprland_pid" 2>/dev/null || true
+    fi
+    if [ -d "$runtime/hypr" ]; then
+        cp -a "$runtime/hypr" "$work/hypr-runtime"
+    fi
     rm -rf "$runtime"
     if [ "$keep" = true ]; then
         printf 'Kept %s\n' "$work"
@@ -126,6 +172,9 @@ ecosystem {
     no_update_news = true
     no_donation_nag = true
 }
+debug {
+    disable_logs = false
+}
 EOF
 
 session_env=(
@@ -147,13 +196,13 @@ fi
 
 # The nested compositor connects to the parent through an absolute socket
 # path, so its own clients get a private runtime directory.
-env -i "${session_env[@]}" WAYLAND_DISPLAY="$parent_socket" \
+setsid env -i "${session_env[@]}" WAYLAND_DISPLAY="$parent_socket" \
     "$hyprland" --config "$work/home/.config/hypr/hyprland.conf" >"$work/hyprland.log" 2>&1 &
 hyprland_pid=$!
 
 signature=''
 wayland_socket=''
-for _ in $(seq 100); do
+for _ in $(seq "$((startup_seconds * 10))"); do
     for candidate in "$runtime"/hypr/*/.socket2.sock; do
         [ -S "$candidate" ] && signature=$(basename -- "$(dirname -- "$candidate")")
     done
@@ -183,6 +232,7 @@ env -i "${session_env[@]}" \
     E2E_RESULTS="$results" \
     E2E_SCENARIOS="$*" \
     E2E_INPUT_SOURCE="${E2E_INPUT_SOURCE:-stdin}" \
+    E2E_HYPRLAND_STARTUP_SECONDS="$startup_seconds" \
     E2E_SOAK_SECONDS="${E2E_SOAK_SECONDS:-90}" \
     E2E_SOAK_RESTART_EVERY="${E2E_SOAK_RESTART_EVERY:-1}" \
     E2E_SOAK_MAX_RSS_GROWTH_KIB="${E2E_SOAK_MAX_RSS_GROWTH_KIB:-65536}" \

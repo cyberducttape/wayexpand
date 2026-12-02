@@ -136,6 +136,12 @@ if [ -z "$wayland_socket" ] || [ -z "$ipc_socket" ]; then
     tail -20 "$work/sway.log" >&2
     exit 2
 fi
+sway_version=$(sway --version 2>/dev/null | awk 'NR == 1 { print $3 }')
+if [ -z "$sway_version" ]; then
+    printf '%s\n' 'error: could not determine the Sway compositor version' >&2
+    exit 2
+fi
+printf 'sway_version=%s\n' "$sway_version" >"$work/sway-version.txt"
 
 # The whole private session is bounded; a long soak extends the bound by
 # its own duration.
@@ -188,5 +194,5 @@ case "${E2E_INPUT_SOURCE:-stdin}" in
     *) capture_label='capture simulated' ;;
 esac
 printf '\n%s passed, %s failed, %s unverified (Sway %s, headless, %s, focus tracked over IPC)\n' \
-    "$pass" "$fail" "$unverified" "$(sway --version 2>/dev/null | awk '{print $3}')" "$capture_label"
+    "$pass" "$fail" "$unverified" "$sway_version" "$capture_label"
 [ "$fail" -eq 0 ] && [ "$unverified" -eq 0 ]

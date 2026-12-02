@@ -72,8 +72,14 @@ route_ready() {
 
 # --- runner -------------------------------------------------------------
 
-if ! wait_until 50 hyprctl version >/dev/null 2>&1; then
+startup_seconds=${E2E_HYPRLAND_STARTUP_SECONDS:-60}
+if ! wait_until "$((startup_seconds * 10))" hyprctl version \
+    >"$E2E_WORK/hyprctl-startup.log" 2>&1; then
     printf 'unverified session Hyprland did not answer on its IPC socket\n' >>"$results"
+    tail -20 "$E2E_WORK/hyprctl-startup.log" >&2
+    if [ -f "$E2E_WORK/hyprland.log" ]; then
+        tail -30 "$E2E_WORK/hyprland.log" >&2
+    fi
     exit 0
 fi
 trap end_case EXIT
