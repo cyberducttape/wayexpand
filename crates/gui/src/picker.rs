@@ -802,7 +802,7 @@ fn picker_copy_form_allowed(
         &config.organization,
         clipboard_class,
         ClipboardAction::ManualSnippetExport {
-            verified_target: false,
+            verified_focus: false,
         },
     ) && clipboard_allowed
         && picker_availability_with_class(expansion, false, clipboard_allowed, clipboard_class)
@@ -1577,7 +1577,7 @@ impl PickerApp {
             &effective.organization,
             class,
             ClipboardAction::ManualSnippetExport {
-                verified_target: false,
+                verified_focus: false,
             },
         )
     }
@@ -2995,7 +2995,7 @@ fn clipboard_fallback_allowed_by_policy(policy: &wayexpand_core::OrganizationPol
         policy,
         ClipboardContentClass::public_text(),
         ClipboardAction::ManualSnippetExport {
-            verified_target: false,
+            verified_focus: false,
         },
     )
 }

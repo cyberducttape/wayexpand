@@ -25,17 +25,13 @@ pub(super) fn split_text_chunks(text: &str) -> Vec<&str> {
 }
 
 pub(super) fn validate_text(text: &str) -> Result<(), LibeiError> {
-    if text.len() > MAX_TEXT_BYTES {
-        return Err(LibeiError::TextTooLarge {
-            length: text.len(),
-            maximum: MAX_TEXT_BYTES,
-        });
-    }
-    if let Some(character) = text
-        .chars()
-        .find(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
-    {
-        return Err(LibeiError::ControlCharacter(character as u32));
-    }
-    Ok(())
+    wayexpand_core::validate_output_text(text).map_err(|error| match error {
+        wayexpand_core::OutputTextError::TooLarge { length, maximum } => {
+            debug_assert_eq!(maximum, MAX_TEXT_BYTES);
+            LibeiError::TextTooLarge { length, maximum }
+        }
+        wayexpand_core::OutputTextError::ControlCharacter(codepoint) => {
+            LibeiError::ControlCharacter(codepoint)
+        }
+    })
 }

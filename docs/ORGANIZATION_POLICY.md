@@ -65,6 +65,10 @@ pack_signers_file = "/etc/wayexpand/pack-signers"
 # Disable the {{clipboard}} and {{env:NAME}} snippet variables (see TEMPLATES.md)
 disable_clipboard = false
 disable_template_env = false
+# Clipboard reads do not authenticate their consumer. Secret-dependent
+# templates are refused for terminal clipboard delivery unless this explicit
+# grant is enabled.
+allow_secret_clipboard_delivery = false
 
 # Require a backend with a protocol-level atomic replacement transaction
 require_atomic_replace = false
@@ -153,6 +157,14 @@ insert` requests in safe mode. Verified inserts (`wayexpand insert --verified`
 and the quick-insert picker) keep working: they read a fresh focus token and
 are refused if focus moved. Target verification protects against focus races;
 it does not authenticate the requesting application.
+
+`allow_secret_clipboard_delivery` (default `false`) is an explicit grant for
+secret-dependent templates to use temporary terminal clipboard delivery. A
+verified focus checkpoint identifies the window WayExpand intended to target;
+the clipboard protocol still does not identify the client that reads the
+selection, and a complete transfer does not prove that the application
+inserted the text. Keep this disabled unless that residual exposure is
+acceptable for the managed environment.
 
 ### Audit Mode (Logging Only)
 When `safe_mode = false`:

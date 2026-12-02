@@ -1168,6 +1168,12 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
 - `OrganizationPolicy::require_verified_insert_target` (bool, default
   `false`, omitted from saved TOML when `false`) — refuse explicit inserts
   that do not name a verified focus target; see the `insert` section.
+- `OrganizationPolicy::allow_secret_clipboard_delivery` (bool, default
+  `false`, omitted from saved TOML when `false`) — explicitly allow
+  secret-dependent templates to use temporary terminal clipboard delivery.
+  Focus checks identify the intended window, but Wayland clipboard transfer
+  does not authenticate its reader or confirm insertion; see
+  [ORGANIZATION_POLICY.md](ORGANIZATION_POLICY.md).
 - `OrganizationPolicy::disable_control_socket_mutations` (bool, default
   `false`, omitted from saved TOML when `false`) — deny insert, pause, resume,
   reload, stop, and usage-stat clearing over the daemon control socket. This

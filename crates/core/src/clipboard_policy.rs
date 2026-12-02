@@ -314,9 +314,17 @@ impl<'a> TemplateDependencyIndex<'a> {
 /// temporary clipboard transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardAction {
-    ManualSnippetExport { verified_target: bool },
+    ManualSnippetExport {
+        verified_focus: bool,
+    },
     Preview,
-    TemporaryDelivery { verified_target: bool },
+    /// The focused window may be verified by the output checkpoint, but the
+    /// compositor does not authenticate which client reads this selection.
+    /// A transfer observation therefore never means verified application
+    /// insertion.
+    TemporaryDelivery {
+        verified_focus: bool,
+    },
 }
 
 /// Classify a template, recursively following static snippet includes.
@@ -333,24 +341,24 @@ pub fn classify_clipboard_content(
 
 /// The shared authorization decision for clipboard-related snippet surfaces.
 /// Manual exports require a safe template and policy permission. Previews
-/// never read clipboard/secret values. Temporary delivery is governed by its
-/// output-target checkpoint and clipboard snapshot rules, not manual-export
-/// policy.
+/// never read clipboard/secret values. Temporary delivery has a verified-focus
+/// checkpoint but an unauthenticated clipboard consumer; secret-dependent
+/// content therefore needs an explicit organization grant.
 pub fn clipboard_action_allowed(
     policy: &OrganizationPolicy,
     class: ClipboardContentClass,
     action: ClipboardAction,
 ) -> bool {
-    let verified_required = policy
-        .effective_enforcement_policy()
-        .require_verified_insert_target;
+    let enforcement = policy.effective_enforcement_policy();
+    let verified_required = enforcement.require_verified_insert_target;
     match action {
-        ClipboardAction::ManualSnippetExport { verified_target } => {
-            class.is_safe_for_manual_export() && (!verified_required || verified_target)
+        ClipboardAction::ManualSnippetExport { verified_focus } => {
+            class.is_safe_for_manual_export() && (!verified_required || verified_focus)
         }
         ClipboardAction::Preview => class.is_safe_for_manual_export(),
-        ClipboardAction::TemporaryDelivery { verified_target } => {
-            !verified_required || verified_target
+        ClipboardAction::TemporaryDelivery { verified_focus } => {
+            (!verified_required || verified_focus)
+                && (!class.uses_secret() || enforcement.allow_secret_clipboard_delivery)
         }
     }
 }
@@ -534,14 +542,14 @@ mod tests {
             &policy,
             public,
             ClipboardAction::ManualSnippetExport {
-                verified_target: false
+                verified_focus: false
             }
         ));
         assert!(clipboard_action_allowed(
             &policy,
             public,
             ClipboardAction::ManualSnippetExport {
-                verified_target: true
+                verified_focus: true
             }
         ));
         assert!(clipboard_action_allowed(
@@ -551,7 +559,7 @@ mod tests {
                 ..public
             },
             ClipboardAction::TemporaryDelivery {
-                verified_target: true
+                verified_focus: true
             }
         ));
     }

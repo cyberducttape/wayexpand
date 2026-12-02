@@ -59,6 +59,7 @@ pub(crate) fn print_policy_diagnostics_json(
                 "require_sensitive_focus": policy.require_sensitive_focus,
                 "require_composition_aware": policy.require_composition_aware,
                 "require_verified_insert_target": policy.require_verified_insert_target,
+                "allow_secret_clipboard_delivery": policy.allow_secret_clipboard_delivery,
                 "disable_control_socket_mutations": policy.disable_control_socket_mutations,
                 "disable_hotkeys": policy.disable_hotkeys,
                 "disable_title_matching": policy.disable_title_matching,
@@ -103,6 +104,7 @@ pub(crate) fn effective_policy_report(policy: &OrganizationPolicy) -> serde_json
             "require_broker_actions",
             "require_exclusive_capture",
             "require_verified_insert_target",
+            "allow_secret_clipboard_delivery",
             "disable_control_socket_mutations",
         ] {
             all_fields
@@ -130,6 +132,8 @@ pub(crate) fn effective_policy_report(policy: &OrganizationPolicy) -> serde_json
             };
             let status = if !configured_on {
                 "not_configured"
+            } else if name == "allow_secret_clipboard_delivery" {
+                "explicit_grant"
             } else if name == "disable_control_socket_mutations" || policy.safe_mode {
                 "enforced"
             } else if configured_value == &effective_value {

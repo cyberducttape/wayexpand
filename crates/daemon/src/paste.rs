@@ -225,6 +225,11 @@ impl PasteInjector {
     ) -> Result<bool, InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
         let name = self.inner.name();
+        wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
+            backend: name,
+            message: error.to_string(),
+            retryable: false,
+        })?;
         let checkpoint = self.checkpoint.clone();
         let inner = &mut self.inner;
         let outcome = paste_text(text, ALLOW_CLIPBOARD_LOSS.load(Ordering::Acquire), || {
@@ -453,6 +458,11 @@ impl TextInjector for PasteInjector {
     }
 
     fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
+        wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
+            backend: self.inner.name(),
+            message: error.to_string(),
+            retryable: false,
+        })?;
         self.refuse_terminal_control_typing(text)?;
         if self.pastes(text) {
             Ok(())
@@ -530,7 +540,7 @@ impl TextInjector for PasteInjector {
                     // The output transaction's focus and cancellation
                     // checkpoints run immediately before erasing the trigger
                     // and again before the paste key.
-                    verified_target: true,
+                    verified_focus: true,
                 },
             ) {
                 return Err(InjectorError {

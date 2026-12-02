@@ -223,7 +223,7 @@ pub(crate) fn announce(
                 policy,
                 class,
                 ClipboardAction::ManualSnippetExport {
-                    verified_target: false,
+                    verified_focus: false,
                 },
             )
             .then(|| ExportableText {
@@ -397,7 +397,7 @@ fn notification_action_listener() {
                             &policy,
                             content.class,
                             ClipboardAction::ManualSnippetExport {
-                                verified_target: false,
+                                verified_focus: false,
                             },
                         ) =>
                     {

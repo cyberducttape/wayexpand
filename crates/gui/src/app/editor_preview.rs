@@ -55,7 +55,7 @@ impl GuiApp {
             &config.organization,
             class,
             wayexpand_core::ClipboardAction::ManualSnippetExport {
-                verified_target: false,
+                verified_focus: false,
             },
         )
     }
