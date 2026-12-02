@@ -97,7 +97,10 @@ focused_app_unavailable() {
 
 hyprland_can_classify_layer_interactivity() {
     [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || return 1
-    [ "$(hyprctl repl "return 'wayexpand-layer-probe'" 2>/dev/null)" = wayexpand-layer-probe ]
+    case "$(hyprctl repl "return (function() for _, layer in ipairs(hl.get_layers()) do if layer.mapped and layer.keyboard_interactivity ~= 0 then return 'interactive' end end return 'no-layers' end)()" 2>/dev/null)" in
+        interactive | no-layers) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 start_layer_surface() {
