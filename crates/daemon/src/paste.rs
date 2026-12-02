@@ -191,6 +191,20 @@ pub(crate) struct PasteInjector {
     inner: Box<dyn TextInjector>,
     checkpoint: OutputCheckpoint,
     delivery: wayexpand_core::ReplacementDelivery,
+    pending_plan: Option<PlannedDelivery>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryRoute {
+    ClipboardPaste,
+    KeySequence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlannedDelivery {
+    route: DeliveryRoute,
+    mode: TerminalPaste,
+    terminal: bool,
 }
 
 impl PasteInjector {
@@ -199,18 +213,61 @@ impl PasteInjector {
             inner,
             checkpoint: OutputCheckpoint::default(),
             delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
         })
     }
 
-    /// Whether `text` is delivered by pasting. Text the typing backend could
-    /// not type (a character missing from the keyboard layout, or over the
-    /// typing limit) is pasted whenever paste mode is on at all.
-    fn pastes(&mut self, text: &str) -> bool {
+    /// Select the delivery route once during transaction preflight. Shared
+    /// safety validation is delivery-independent; the wrapped backend's
+    /// representability check is used only to choose between key delivery and
+    /// clipboard paste, never repeated by this wrapper during the same plan.
+    fn plan_delivery(&mut self, text: &str) -> Result<PlannedDelivery, InjectorError> {
+        wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
+            backend: self.inner.name(),
+            message: error.to_string(),
+            retryable: false,
+        })?;
+        self.refuse_terminal_control_typing(text)?;
         let mode = active_mode();
-        mode != TerminalPaste::Off
+        let terminal = ACTIVE_TERMINAL.load(Ordering::Acquire);
+        let route = if mode != TerminalPaste::Off
             && (has_terminal_control_chars(text)
-                || mode.pastes(text, wayexpand_core::keystroke_max_chars())
-                || self.inner.preflight_text(text).is_err())
+                || mode.pastes(text, wayexpand_core::keystroke_max_chars()))
+        {
+            DeliveryRoute::ClipboardPaste
+        } else {
+            // This preflight checks text size and mutable keyboard-layout
+            // representability. If the terminal mode is active and only
+            // keyboard layout/size prevents direct typing, choose clipboard
+            // delivery instead. Other direct-output refusals remain fatal.
+            match self.inner.preflight_text(text) {
+                Ok(()) => DeliveryRoute::KeySequence,
+                Err(_) if mode != TerminalPaste::Off => DeliveryRoute::ClipboardPaste,
+                Err(error) => return Err(error),
+            }
+        };
+        Ok(PlannedDelivery {
+            route,
+            mode,
+            terminal,
+        })
+    }
+
+    fn take_or_plan_delivery(&mut self, text: &str) -> Result<DeliveryRoute, InjectorError> {
+        let planned = match self.pending_plan.take() {
+            Some(planned) => planned,
+            None => self.plan_delivery(text)?,
+        };
+        if planned.mode != active_mode()
+            || planned.terminal != ACTIVE_TERMINAL.load(Ordering::Acquire)
+        {
+            return Err(InjectorError {
+                backend: self.inner.name(),
+                message: "terminal delivery mode changed after output preflight".into(),
+                retryable: false,
+            });
+        }
+        Ok(planned.route)
     }
 
     /// Paste `text`. `before_press` runs once the text is on the clipboard
@@ -458,17 +515,8 @@ impl TextInjector for PasteInjector {
     }
 
     fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
-        wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
-            backend: self.inner.name(),
-            message: error.to_string(),
-            retryable: false,
-        })?;
-        self.refuse_terminal_control_typing(text)?;
-        if self.pastes(text) {
-            Ok(())
-        } else {
-            self.inner.preflight_text(text)
-        }
+        self.pending_plan = Some(self.plan_delivery(text)?);
+        Ok(())
     }
 
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
@@ -481,6 +529,7 @@ impl TextInjector for PasteInjector {
         // it before preflight so a later refusal cannot inherit an older
         // paste failure from the process-wide status field.
         LAST_FAILURE.store(0, Ordering::Relaxed);
+        self.pending_plan = None;
         self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
         self.inner.reset_output_progress();
     }
@@ -499,13 +548,19 @@ impl TextInjector for PasteInjector {
 
     fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
-        self.refuse_terminal_control_typing(text)?;
-        if self.pastes(text) && self.paste(text, |_| Ok(()))? {
-            return Ok(());
+        match self.take_or_plan_delivery(text)? {
+            DeliveryRoute::ClipboardPaste => {
+                if self.paste(text, |_| Ok(()))? {
+                    return Ok(());
+                }
+                // Clipboard setup made no mutation; recheck the key route
+                // immediately before falling back to it.
+                self.inner.preflight_text(text)?;
+            }
+            DeliveryRoute::KeySequence => {}
         }
-        // Not pasted, and nothing was sent: type it, after the same checks
-        // the typing backend applies to any text.
-        self.inner.preflight_text(text)?;
+        // The backend refreshes mutable protocol and layout state before
+        // emitting the direct key sequence.
         self.inner.insert(text)
     }
 
@@ -525,8 +580,7 @@ impl TextInjector for PasteInjector {
     ) -> Result<(), InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
         self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
-        self.refuse_terminal_control_typing(text)?;
-        if self.pastes(text) {
+        if self.take_or_plan_delivery(text)? == DeliveryRoute::ClipboardPaste {
             let policy =
                 wayexpand_core::load_organization_policy().map_err(|message| InjectorError {
                     backend: self.inner.name(),
@@ -553,7 +607,8 @@ impl TextInjector for PasteInjector {
                 return Ok(());
             }
         }
-        self.inner.preflight_text(text)?;
+        // `replace` revalidates mutable protocol and layout state before it
+        // erases the trigger or emits replacement text.
         self.inner.replace(trigger, text)
     }
 
