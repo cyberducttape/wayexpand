@@ -95,6 +95,11 @@ focused_app_unavailable() {
             >/dev/null 2>&1
 }
 
+hyprland_can_classify_layer_interactivity() {
+    [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || return 1
+    [ "$(hyprctl repl "return 'wayexpand-layer-probe'" 2>/dev/null)" = wayexpand-layer-probe ]
+}
+
 start_layer_surface() {
     mode=$1
     layer_log="$case_dir/layer-$mode.log"
@@ -1086,10 +1091,23 @@ EOF
         printf 'non-interactive layer did not map; '
         return 2
     }
-    wait_until 30 focused_app_is e2e-a || {
-        printf 'non-interactive layer cleared identity; '
-        return 1
-    }
+    if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] &&
+        ! hyprland_can_classify_layer_interactivity; then
+        # Older Hyprland and legacy configs cannot report the layer's
+        # keyboard-interactivity property. The production tracker must fail
+        # closed for every mapped layer on that path.
+        wait_until 30 focused_app_unavailable || {
+            printf 'legacy Hyprland layer fallback retained stale identity; '
+            return 1
+        }
+        layer_result='legacy fallback cleared identity conservatively'
+    else
+        wait_until 30 focused_app_is e2e-a || {
+            printf 'non-interactive layer cleared identity; '
+            return 1
+        }
+        layer_result='non-interactive layer preserved identity'
+    fi
     stop_layer_surface
 
     start_layer_surface exclusive || {
@@ -1105,7 +1123,7 @@ EOF
         printf 'identity did not recover after the layer closed; '
         return 1
     }
-    printf 'non-interactive layer preserved identity; exclusive layer cleared it and closure restored it'
+    printf '%s; exclusive layer cleared identity and closure restored it' "$layer_result"
 }
 
 slow_command_config() {
