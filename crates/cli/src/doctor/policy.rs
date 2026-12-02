@@ -132,7 +132,9 @@ pub(crate) fn effective_policy_report(policy: &OrganizationPolicy) -> serde_json
             };
             let status = if !configured_on {
                 "not_configured"
-            } else if name == "allow_secret_clipboard_delivery" {
+            } else if name == "allow_secret_clipboard_delivery"
+                && effective_value.as_bool() == Some(true)
+            {
                 "explicit_grant"
             } else if name == "disable_control_socket_mutations" || policy.safe_mode {
                 "enforced"

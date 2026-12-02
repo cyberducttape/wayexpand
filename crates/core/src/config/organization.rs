@@ -184,6 +184,7 @@ impl OrganizationPolicy {
         effective.allowed_packs.clear();
         effective.disable_clipboard = false;
         effective.disable_template_env = false;
+        effective.allow_secret_clipboard_delivery = false;
         effective.require_signed_packs = false;
         effective
     }

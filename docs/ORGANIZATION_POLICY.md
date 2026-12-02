@@ -158,13 +158,14 @@ and the quick-insert picker) keep working: they read a fresh focus token and
 are refused if focus moved. Target verification protects against focus races;
 it does not authenticate the requesting application.
 
-`allow_secret_clipboard_delivery` (default `false`) is an explicit grant for
-secret-dependent templates to use temporary terminal clipboard delivery. A
-verified focus checkpoint identifies the window WayExpand intended to target;
-the clipboard protocol still does not identify the client that reads the
-selection, and a complete transfer does not prove that the application
-inserted the text. Keep this disabled unless that residual exposure is
-acceptable for the managed environment.
+`allow_secret_clipboard_delivery` (default `false`) is an explicit grant, and
+is effective only when `safe_mode = true`. It permits secret-dependent
+templates to use temporary terminal clipboard delivery. A verified focus
+checkpoint identifies the window WayExpand intended to target; the clipboard
+protocol still does not identify the client that reads the selection, and a
+complete transfer does not prove that the application inserted the text. Keep
+this disabled unless that residual exposure is acceptable for the managed
+environment. Audit mode does not grant secret clipboard delivery.
 
 ### Audit Mode (Logging Only)
 When `safe_mode = false`:
