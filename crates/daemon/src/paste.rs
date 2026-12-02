@@ -368,10 +368,7 @@ impl PasteInjector {
             }
             Ok(())
         });
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => return Err(error),
-        };
+        let outcome = outcome?;
         match outcome {
             PasteOutcome::TransferObserved(timing) => {
                 PASTED.fetch_add(1, Ordering::Relaxed);
