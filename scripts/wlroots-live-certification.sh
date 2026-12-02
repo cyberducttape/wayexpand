@@ -12,10 +12,11 @@
 # compositor's window tracker is connected, adds a few clearly marked test
 # snippets to your library (your own snippets are not touched, and the file is
 # restored when the session ends, even on Ctrl-C), then walks you through each
-# cell a person can perform: a real GTK 3 or Qt 6 window opens, you type what
-# it asks on the physical keyboard, and the outcome comes from the text the
-# toolkit received. Everything else in the matrix is recorded UNVERIFIED with
-# its reason. The result is an evidence file from
+# cell a person can perform. Target readback clients include GTK 3 and Qt 6
+# widgets, a Foot terminal, Firefox, and GNOME Text Editor. The result comes
+# from received text and verified focus identity, not the person's judgment.
+# Everything else in the matrix is recorded UNVERIFIED with its reason. The
+# result is an evidence file from
 # scripts/certify-compositor.sh; review it before submitting it.
 set -eu
 umask 077
@@ -167,6 +168,7 @@ apps=gtk3-textview,qt6-plaintextedit,password-field,terminal-foot,browser-firefo
 mkdir -p "$output_dir/state"
 results="$output_dir/results.txt"
 WAYEXPAND_LIVE_LAYOUT=$live_layout WAYEXPAND_LIVE_STATE_DIR="$output_dir/state" \
+    WAYEXPAND_LIVE_CLI="$cli" \
     sh "$project_dir/scripts/run-certification-driver.sh" \
     --driver "$project_dir/scripts/live-certification-driver.sh" \
     --compositor "$compositor" --version "$compositor_version" --backend input-method-v2 \
@@ -183,17 +185,19 @@ esac
 
 gtk_version=$(python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk; print("%d.%d.%d" % (Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version()))')
 qt_version=$(python3 -c 'from PyQt6.QtCore import QT_VERSION_STR; print(QT_VERSION_STR)')
+foot_version=$(foot --version 2>/dev/null | head -n 1 || true)
 firefox_version=$(firefox --version 2>/dev/null | head -n 1 || true)
 text_editor_version=$(gnome-text-editor --version 2>/dev/null | head -n 1 || true)
 gtk4_version=$(python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk; print("%d.%d.%d" % (Gtk.get_major_version(), Gtk.get_minor_version(), Gtk.get_micro_version()))' 2>/dev/null || true)
 client_versions=$(jq -nc --arg gtk "$gtk_version" --arg qt "$qt_version" \
-    --arg firefox "$firefox_version" --arg text_editor "$text_editor_version" --arg gtk4 "$gtk4_version" '
+    --arg foot "$foot_version" --arg firefox "$firefox_version" \
+    --arg text_editor "$text_editor_version" --arg gtk4 "$gtk4_version" '
     {"application_version": "not-exercised-by-live-driver", "toolkit_name": "none", "toolkit_version": "none"} as $none |
     {
       "gtk3-textview": {"application_version": "certification gtk_client.py", "toolkit_name": "GTK", "toolkit_version": $gtk},
       "password-field": {"application_version": "certification gtk_client.py --password", "toolkit_name": "GTK", "toolkit_version": $gtk},
       "qt6-plaintextedit": {"application_version": "certification qt_client.py", "toolkit_name": "Qt", "toolkit_version": $qt},
-      "terminal-foot": $none,
+      "terminal-foot": {"application_version": (if $foot == "" then "not-installed" else $foot end), "toolkit_name": "foot", "toolkit_version": (if $foot == "" then "not-installed" else $foot end)},
       "browser-firefox": {"application_version": (if $firefox == "" then "not-installed" else $firefox end), "toolkit_name": "GTK", "toolkit_version": $gtk},
       "electron-vscode": $none,
       "gtk4-editor-gnome-text-editor": {"application_version": (if $text_editor == "" then "not-installed" else $text_editor end), "toolkit_name": "GTK", "toolkit_version": (if $gtk4 == "" then "not-installed" else $gtk4 end)}

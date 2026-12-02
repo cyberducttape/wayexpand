@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Terminal-side recorder for the KWin certification driver.
+"""Terminal-side recorder for live compositor certification.
 
     tty_client.py APP_ID STATE_FILE
 
@@ -8,8 +8,8 @@ exactly the bytes the terminal sent for each key. It applies a minimal line
 editor (printable UTF-8, Backspace, Return, Left/Right/Home/End/Delete) and
 records the result in STATE_FILE as JSON: {"app_id", "focused", "text",
 "cursor", "bytes"}. "focused" is null: a terminal application cannot observe
-window focus. "bytes" is the hex of everything received. Only run inside the
-private certification session.
+window focus. "bytes" is the hex of everything received. Only run inside an
+isolated Wayland certification session.
 """
 
 import codecs

@@ -59,6 +59,16 @@ write(os.environ.get("FAKE_TEXT", ""))
 time.sleep(30)
 PY
 cp "$fake/gtk_client.py" "$fake/qt_client.py"
+cat >"$fake/terminal_client.py" <<'PY'
+import json, os, sys, time
+state = sys.argv[3]
+text = os.environ.get("FAKE_TEXT", "")
+tmp = state + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump({"app_id": sys.argv[1], "focused": None, "text": text, "cursor": len(text), "bytes": text.encode().hex()}, handle)
+os.replace(tmp, state)
+time.sleep(30)
+PY
 cat >"$fake/application_atspi_client.py" <<'PY'
 import json, os, sys, time
 state = sys.argv[4]
@@ -69,6 +79,12 @@ with open(tmp, "w", encoding="utf-8") as handle:
 os.replace(tmp, state)
 time.sleep(30)
 PY
+cat >"$fake/cli" <<'SH'
+#!/bin/sh
+[ "$1" = debug ] && [ "$2" = --focused-app-id ] && [ "$3" = --json ] || exit 2
+printf '{"focused_app_id":"%s"}\n' "${FAKE_FOCUSED_APP_ID:-foot}"
+SH
+chmod +x "$fake/cli"
 
 run_cell() {
     # run_cell EXPECTED_EXIT SCENARIO APP [BACKEND] [LAYOUT]
@@ -78,6 +94,7 @@ run_cell() {
     output=$(WAYEXPAND_CERTIFICATION_TARGET_APP=$app WAYEXPAND_CERTIFICATION_LAYOUT=$layout \
         WAYEXPAND_CERTIFICATION_BACKEND=$backend WAYEXPAND_LIVE_LAYOUT=us \
         WAYEXPAND_LIVE_STATE_DIR="$test_dir/state" WAYEXPAND_LIVE_CLIENTS="$fake" \
+        WAYEXPAND_LIVE_CLI="$fake/cli" \
         sh "$driver" "$scenario" 2>/dev/null </dev/null)
     status=$?
     set -e
@@ -104,6 +121,7 @@ FAKE_TEXT='go alpha now' run_cell 0 fast-typing gtk3-textview
 FAKE_TEXT='café ✓ naïve 日本語' run_cell 0 unicode-combining qt6-plaintextedit
 FAKE_TEXT=alpha run_cell 0 printable-press-release browser-firefox input-method-v2
 FAKE_TEXT=alpha run_cell 0 printable-press-release gtk4-editor-gnome-text-editor input-method-v2
+FAKE_TEXT=alpha run_cell 0 printable-press-release terminal-foot input-method-v2
 FAKE_TEXT=';wxa' run_cell 0 printable-press-release password-field
 FAKE_TEXT=alpha run_cell 1 printable-press-release password-field
 FAKE_TEXT=alphaalpha run_cell 1 printable-press-release gtk3-textview
