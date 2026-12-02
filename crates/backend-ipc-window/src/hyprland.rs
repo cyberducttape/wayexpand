@@ -4,9 +4,10 @@
 //! answers one request per connection on `.socket.sock`. Focus events carry
 //! only a window address, so each change is resolved with `j/activewindow`.
 //! Active-window identity is best-effort: the IPC API does not identify the
-//! surface receiving keyboard input. Mapped layer surfaces therefore clear
-//! the normal-window identity until a fresh layer and active-window query can
-//! safely reestablish it.
+//! surface receiving keyboard input. Keyboard-interactive layers therefore
+//! clear normal-window identity when the compositor exposes that property;
+//! older configurations conservatively treat every mapped layer as possibly
+//! interactive. Neither observation verifies the actual keyboard destination.
 
 use std::env;
 use std::io::Write;
@@ -24,6 +25,7 @@ use crate::{
 
 const BACKEND_NAME: &str = "hyprland-ipc";
 const REPLY_LIMIT: usize = 1024 * 1024;
+const REPL_REPLY_LIMIT: usize = 16 * 1024;
 /// A single event line is short; anything longer is not Hyprland.
 const LINE_LIMIT: usize = 64 * 1024;
 /// Hyprland has no socket2 event for a window's class changing after map.
@@ -68,6 +70,16 @@ fn request_with_timeout(
     command: &str,
     timeout: Duration,
 ) -> Result<Value, IpcWindowError> {
+    let reply = request_bytes_with_timeout(dir, command, timeout, REPLY_LIMIT)?;
+    serde_json::from_slice(&reply).map_err(|error| IpcWindowError::Protocol(error.to_string()))
+}
+
+fn request_bytes_with_timeout(
+    dir: &Path,
+    command: &str,
+    timeout: Duration,
+    reply_limit: usize,
+) -> Result<Vec<u8>, IpcWindowError> {
     let deadline = Instant::now() + timeout;
     let mut stream = connect_until(&dir.join(".socket.sock"), deadline)?;
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -82,7 +94,7 @@ fn request_with_timeout(
     let mut reply = Vec::new();
     // Hyprland closes the connection after its reply.
     loop {
-        match fill_until(&mut stream, &mut reply, deadline, REPLY_LIMIT) {
+        match fill_until(&mut stream, &mut reply, deadline, reply_limit) {
             Ok(Filled::Data) => {}
             Ok(Filled::TimedOut) => {
                 return Err(IpcWindowError::Io(std::io::Error::new(
@@ -94,7 +106,7 @@ fn request_with_timeout(
             Err(error) => return Err(error.into()),
         }
     }
-    serde_json::from_slice(&reply).map_err(|error| IpcWindowError::Protocol(error.to_string()))
+    Ok(reply)
 }
 
 fn normalize_address(address: &str) -> Option<String> {
@@ -156,8 +168,9 @@ fn describe(window: &Value, include_titles: bool) -> Focused {
 }
 
 /// `j/layers` returns a monitor map containing four arrays under `levels`.
-/// Any mapped layer surface can take keyboard focus, and the socket protocol
-/// does not identify which one owns it, so presence is treated conservatively.
+/// Older Hyprland releases and legacy configuration mode do not expose layer
+/// keyboard interactivity through the IPC snapshot, so callers must treat any
+/// mapped layer as potentially keyboard focused in that fallback.
 fn has_layer_surfaces(snapshot: &Value) -> Result<bool, IpcWindowError> {
     let monitors = snapshot
         .as_object()
@@ -177,6 +190,71 @@ fn has_layer_surfaces(snapshot: &Value) -> Result<bool, IpcWindowError> {
         }
     }
     Ok(false)
+}
+
+/// Query layer keyboard interactivity through Hyprland's Lua REPL API, which
+/// exposes the actual `wlr-layer-shell` keyboard-interactivity value. A layer
+/// with interactivity `none` cannot receive keyboard events and must not make
+/// ordinary window identity unavailable (for example, Waybar and wallpaper
+/// surfaces). Return `None` only when this API is unavailable; callers then
+/// use the older, conservative `j/layers` check.
+fn has_keyboard_interactive_layers_with_repl(
+    dir: &Path,
+    timeout: Duration,
+) -> Result<Option<bool>, IpcWindowError> {
+    const QUERY: &str = concat!(
+        "repl return (function() ",
+        "for _, layer in ipairs(hl.get_layers()) do ",
+        "if layer.mapped and layer.keyboard_interactivity ~= 0 then return 'true' end ",
+        "end return 'false' end)()"
+    );
+    let reply = request_bytes_with_timeout(dir, QUERY, timeout, REPL_REPLY_LIMIT)?;
+    let reply = std::str::from_utf8(&reply)
+        .map_err(|error| {
+            IpcWindowError::Protocol(format!("Hyprland REPL reply is not UTF-8: {error}"))
+        })?
+        .trim();
+    match reply {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        // `repl` is supported only by the Lua configuration manager, which
+        // became the default in newer Hyprland releases. Preserve compatibility
+        // with legacy hyprlang configurations and releases without this API.
+        response
+            if response.starts_with("eval is only supported with the lua config manager")
+                || response.to_ascii_lowercase().contains("unknown request")
+                || response.to_ascii_lowercase().contains("unknown command")
+                || response.to_ascii_lowercase().starts_with("unknown command")
+                || response.starts_with("error:")
+                    && (response.contains("get_layers")
+                        || response.contains("keyboard_interactivity")) =>
+        {
+            Ok(None)
+        }
+        response => Err(IpcWindowError::Protocol(format!(
+            "unexpected Hyprland layer-focus REPL response: {response:?}"
+        ))),
+    }
+}
+
+fn has_keyboard_interactive_layers(dir: &Path, timeout: Duration) -> Result<bool, IpcWindowError> {
+    let deadline = Instant::now() + timeout;
+    match has_keyboard_interactive_layers_with_repl(
+        dir,
+        deadline.saturating_duration_since(Instant::now()),
+    )? {
+        Some(has_interactive_layers) => Ok(has_interactive_layers),
+        None => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(IpcWindowError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Hyprland layer-focus query exceeded its deadline",
+                )));
+            }
+            has_layer_surfaces(&request_with_timeout(dir, "j/layers", remaining)?)
+        }
+    }
 }
 
 fn focused_if_no_layers(window: &Value, layers_present: bool, include_titles: bool) -> Focused {
@@ -225,9 +303,14 @@ impl HyprlandWindowTracker {
     /// cannot prove which surface is the keyboard destination.
     pub fn query_focused_window() -> Result<Option<WindowContext>, IpcWindowError> {
         let dir = instance_dir()?;
-        let window = request_with_timeout(&dir, "j/activewindow", FOCUS_QUERY_TIMEOUT)?;
-        let layers = request_with_timeout(&dir, "j/layers", FOCUS_QUERY_TIMEOUT)?;
-        if has_layer_surfaces(&layers)? {
+        let deadline = Instant::now() + FOCUS_QUERY_TIMEOUT;
+        let window = request_with_timeout(
+            &dir,
+            "j/activewindow",
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || has_keyboard_interactive_layers(&dir, remaining)? {
             return Ok(None);
         }
         Ok(focused_if_no_layers(&window, false, false).context)
@@ -252,8 +335,20 @@ impl HyprlandWindowTracker {
             Instant::now() + crate::REQUEST_TIMEOUT,
         )?;
         check_cancelled(cancelled)?;
-        let window = request(dir, "j/activewindow")?;
-        let layers = has_layer_surfaces(&request(dir, "j/layers")?)?;
+        let focus_deadline = Instant::now() + crate::REQUEST_TIMEOUT;
+        let window = request_with_timeout(
+            dir,
+            "j/activewindow",
+            focus_deadline.saturating_duration_since(Instant::now()),
+        )?;
+        let remaining = focus_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(IpcWindowError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Hyprland initial focus query exceeded its deadline",
+            )));
+        }
+        let layers = has_keyboard_interactive_layers(dir, remaining)?;
         let current = focused_if_no_layers(&window, layers, include_titles);
         let pending = Some(current.context.clone());
         Ok(Self {
@@ -294,11 +389,8 @@ impl HyprlandWindowTracker {
                 "Hyprland focus reconciliation timed out",
             ));
         }
-        self.layers_present = has_layer_surfaces(
-            &request_with_timeout(&self.dir, "j/layers", remaining)
-                .map_err(|error| lost(BACKEND_NAME, error.to_string()))?,
-        )
-        .map_err(|error| lost(BACKEND_NAME, error.to_string()))?;
+        self.layers_present = has_keyboard_interactive_layers(&self.dir, remaining)
+            .map_err(|error| lost(BACKEND_NAME, error.to_string()))?;
         let next = focused_if_no_layers(&window, self.layers_present, self.include_titles);
         Ok(self.update(next))
     }
@@ -313,10 +405,10 @@ impl HyprlandWindowTracker {
         };
         match event {
             "openlayer" => {
-                // The layer may receive keyboard input while the active-window
-                // query continues to report the underlying normal window.
-                self.layers_present = true;
-                Ok(self.update(Focused::nothing()))
+                // Reconcile immediately: non-interactive panels and wallpapers
+                // should not suppress identity, while a keyboard-capable layer
+                // must invalidate the normal-window snapshot.
+                self.refresh()
             }
             "closelayer" => self.refresh(),
             "activewindowv2" => match normalize_address(data) {
@@ -413,13 +505,18 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    /// A scripted Hyprland: active-window replies and layer snapshots are
+    /// A scripted Hyprland: active-window replies and layer-focus results are
     /// queued independently; the event socket is handed to the test.
     struct FakeHyprland {
         dir: TempDir,
         answers: mpsc::Sender<Value>,
-        layer_answers: mpsc::Sender<Value>,
+        layer_answers: mpsc::Sender<LayerAnswer>,
         events: mpsc::Receiver<UnixStream>,
+    }
+
+    enum LayerAnswer {
+        Repl(bool),
+        Legacy(bool),
     }
 
     impl FakeHyprland {
@@ -428,23 +525,38 @@ mod tests {
             let requests = UnixListener::bind(dir.path().join(".socket.sock")).unwrap();
             let events = UnixListener::bind(dir.path().join(".socket2.sock")).unwrap();
             let (answers, queue) = mpsc::channel::<Value>();
-            let (layer_answers, layer_queue) = mpsc::channel::<Value>();
+            let (layer_answers, layer_queue) = mpsc::channel::<LayerAnswer>();
             thread::spawn(move || {
+                let mut legacy_layers = None;
                 while let Ok((mut stream, _)) = requests.accept() {
-                    let mut command = [0_u8; 64];
+                    let mut command = [0_u8; 1024];
                     let count = stream.read(&mut command).unwrap();
                     let command = &command[..count];
                     let answer = if command == b"j/activewindow" {
                         let Ok(answer) = queue.recv() else {
                             return;
                         };
-                        answer
+                        answer.to_string()
+                    } else if command.starts_with(b"repl ") {
+                        match layer_queue.try_recv() {
+                            Ok(LayerAnswer::Repl(value)) => value.to_string(),
+                            Ok(LayerAnswer::Legacy(has_layers)) => {
+                                legacy_layers = Some(has_layers);
+                                "eval is only supported with the lua config manager".to_owned()
+                            }
+                            Err(_) => "false".to_owned(),
+                        }
                     } else if command == b"j/layers" {
-                        layer_queue.try_recv().unwrap_or_else(|_| empty_layers())
+                        match legacy_layers.take() {
+                            Some(true) => json!({
+                                "DP-1": {"levels": {"0": [], "1": [], "2": [{"namespace": "launcher"}], "3": []}}
+                            }).to_string(),
+                            Some(false) | None => empty_layers().to_string(),
+                        }
                     } else {
                         panic!("unexpected Hyprland IPC request: {command:?}");
                     };
-                    stream.write_all(answer.to_string().as_bytes()).unwrap();
+                    stream.write_all(answer.as_bytes()).unwrap();
                 }
             });
             let (event_sender, event_streams) = mpsc::channel();
@@ -465,13 +577,15 @@ mod tests {
             self.answers.send(window).unwrap();
         }
 
-        fn answer_layers(&self, has_layers: bool) {
+        fn answer_layers(&self, has_keyboard_interactive_layers: bool) {
             self.layer_answers
-                .send(if has_layers {
-                    json!({"DP-1": {"levels": {"0": [], "1": [], "2": [{"namespace": "launcher"}], "3": []}}})
-                } else {
-                    empty_layers()
-                })
+                .send(LayerAnswer::Repl(has_keyboard_interactive_layers))
+                .unwrap();
+        }
+
+        fn answer_legacy_layers(&self, has_layers: bool) {
+            self.layer_answers
+                .send(LayerAnswer::Legacy(has_layers))
                 .unwrap();
         }
 
@@ -527,7 +641,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_layer_surface_suppresses_initial_window_identity() {
+    fn keyboard_interactive_layer_suppresses_initial_window_identity() {
         let hypr = FakeHyprland::start();
         hypr.answer(window("0x55aa", "kitty", "terminal", false));
         hypr.answer_layers(true);
@@ -537,12 +651,59 @@ mod tests {
     }
 
     #[test]
+    fn non_interactive_panel_does_not_suppress_initial_window_identity() {
+        let hypr = FakeHyprland::start();
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        // The Lua query reports no keyboard-capable layer; ordinary panels
+        // and wallpapers commonly remain mapped for the whole session.
+        hypr.answer_layers(false);
+        let (mut tracker, _events) = hypr.connect(false);
+        assert_eq!(
+            next(&mut tracker).unwrap().unwrap().app_id.as_deref(),
+            Some("kitty")
+        );
+    }
+
+    #[test]
+    fn mapping_a_non_interactive_panel_keeps_window_identity() {
+        let hypr = FakeHyprland::start();
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        let (mut tracker, mut events) = hypr.connect(false);
+        assert!(next(&mut tracker).unwrap().is_some());
+
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        hypr.answer_layers(false);
+        events.write_all(b"openlayer>>waybar\n").unwrap();
+        assert_eq!(
+            tracker
+                .next_window_timeout(Duration::from_millis(100))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            tracker.identity_source(),
+            WindowIdentitySource::DesktopFileName
+        );
+    }
+
+    #[test]
+    fn legacy_hyprland_falls_back_to_conservative_layer_snapshot() {
+        let hypr = FakeHyprland::start();
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        hypr.answer_legacy_layers(true);
+        let (mut tracker, _events) = hypr.connect(false);
+        assert_eq!(next(&mut tracker), Some(None));
+    }
+
+    #[test]
     fn observed_layer_mapping_invalidates_focus_until_layers_are_gone() {
         let hypr = FakeHyprland::start();
         hypr.answer(window("0x55aa", "kitty", "terminal", false));
         let (mut tracker, mut events) = hypr.connect(false);
         assert!(next(&mut tracker).unwrap().is_some());
 
+        hypr.answer(window("0x55aa", "kitty", "terminal", false));
+        hypr.answer_layers(true);
         events.write_all(b"openlayer>>launcher\n").unwrap();
         assert_eq!(next(&mut tracker), Some(None));
 

@@ -495,11 +495,12 @@ expansions fail closed. See the generated route table and
 
 Focused-window tracking reads Hyprland's event socket
 (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket2.sock`) and
-resolves each focus change with `j/activewindow`, with periodic reconciliation
-against `j/layers`. Any mapped layer surface suppresses the normal-window
-identity until a fresh snapshot confirms that no layers remain. This is
-deliberately conservative: Hyprland IPC does not prove which surface currently
-receives keyboard input, so its window identity is best-effort, not a verified
+resolves each focus change with `j/activewindow`, with periodic reconciliation.
+Where Hyprland's Lua REPL layer API is available, keyboard-interactive layers
+suppress normal-window identity; older/legacy configurations conservatively
+treat any mapped layer as potentially interactive. This is deliberately
+conservative: Hyprland IPC does not prove which surface currently receives
+keyboard input, so its window identity is best-effort, not a verified
 insertion destination. Hyprland cannot run headless without a GPU, so CI has
 no Hyprland job; the developer-run
 `scripts/test-hyprland-e2e.sh` runs a private Hyprland nested in a Wayland

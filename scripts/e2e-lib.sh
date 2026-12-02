@@ -83,6 +83,46 @@ sink_focused() {
     [ "$(sink_field "$1" focused)" = true ]
 }
 
+focused_app_is() {
+    "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
+        jq -e --arg app "$1" '.focused_app_id == $app and .window_tracker_connected == true' \
+            >/dev/null 2>&1
+}
+
+focused_app_unavailable() {
+    "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
+        jq -e '.focused_app_id == null and .window_tracker_connected == true' \
+            >/dev/null 2>&1
+}
+
+hyprland_can_classify_layer_interactivity() {
+    [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || return 1
+    case "$(hyprctl repl "return (function() for _, layer in ipairs(hl.get_layers()) do if layer.mapped and layer.keyboard_interactivity ~= 0 then return 'interactive' end end return 'no-layers' end)()" 2>/dev/null)" in
+        interactive | no-layers) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+start_layer_surface() {
+    mode=$1
+    layer_log="$case_dir/layer-$mode.log"
+    "$bin/wx-e2e-layer-surface" "$mode" >"$layer_log" 2>&1 &
+    layer_pid=$!
+    sink_pids="$sink_pids $layer_pid"
+    wait_until 50 grep -q '^ready$' "$layer_log"
+}
+
+stop_layer_surface() {
+    kill "$layer_pid" 2>/dev/null || true
+    wait "$layer_pid" 2>/dev/null || true
+    remaining_pids=
+    for pid in $sink_pids; do
+        [ "$pid" = "$layer_pid" ] || remaining_pids="$remaining_pids $pid"
+    done
+    sink_pids=$remaining_pids
+    layer_pid=
+}
+
 sink_text_input_active() {
     [ "$(sink_field "$1" text_input_active)" = true ]
 }
@@ -1034,6 +1074,59 @@ EOF
     result=$?
     describe e2e-a
     return "$result"
+}
+
+scenario_layer_shell_focus_identity() {
+    # A mapped panel must not disturb identity, but a keyboard-interactive
+    # layer must invalidate the normal-window snapshot. Exercise the actual
+    # compositor layer-shell protocol and the daemon's production tracker.
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";o"
+replacement = "A"
+app_filter = ["e2e-a"]
+EOF
+    start_sink e2e-a && start_daemon || return 2
+    activate e2e-a || return 2
+    wait_until 30 focused_app_is e2e-a || return 2
+
+    start_layer_surface none || {
+        printf 'non-interactive layer did not map; '
+        return 2
+    }
+    if [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] &&
+        ! hyprland_can_classify_layer_interactivity; then
+        # Older Hyprland and legacy configs cannot report the layer's
+        # keyboard-interactivity property. The production tracker must fail
+        # closed for every mapped layer on that path.
+        wait_until 30 focused_app_unavailable || {
+            printf 'legacy Hyprland layer fallback retained stale identity; '
+            return 1
+        }
+        layer_result='legacy fallback cleared identity conservatively'
+    else
+        wait_until 30 focused_app_is e2e-a || {
+            printf 'non-interactive layer cleared identity; '
+            return 1
+        }
+        layer_result='non-interactive layer preserved identity'
+    fi
+    stop_layer_surface
+
+    start_layer_surface exclusive || {
+        printf 'keyboard-interactive layer did not map; '
+        return 2
+    }
+    wait_until 30 focused_app_unavailable || {
+        printf 'keyboard-interactive layer left stale identity available; '
+        return 1
+    }
+    stop_layer_surface
+    wait_until 30 focused_app_is e2e-a || {
+        printf 'identity did not recover after the layer closed; '
+        return 1
+    }
+    printf '%s; exclusive layer cleared identity and closure restored it' "$layer_result"
 }
 
 slow_command_config() {
