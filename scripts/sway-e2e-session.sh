@@ -75,7 +75,7 @@ trap end_case EXIT
 trap 'exit 1' INT TERM
 
 if [ "$e2e_input_source" = input-method ]; then
-    run_scenarios "input-method-expansion input-method-pass-through input-method-password-field"
+    run_scenarios "input-method-expansion input-method-pass-through input-method-password-field input-method-pin-field"
     exit 0
 fi
 

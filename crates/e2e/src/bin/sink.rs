@@ -52,6 +52,7 @@ struct Sink {
     focused: bool,
     text_input_enabled: bool,
     password_field: bool,
+    pin_field: bool,
     text_input_active: bool,
     pending_commit: Option<String>,
     pending_delete: Option<(u32, u32)>,
@@ -67,7 +68,13 @@ impl Sink {
             "app_id": self.app_id,
             "focused": self.focused,
             "text_input_active": self.text_input_active,
-            "content_purpose": if self.password_field { "password" } else { "normal" },
+            "content_purpose": if self.password_field {
+                "password"
+            } else if self.pin_field {
+                "pin"
+            } else {
+                "normal"
+            },
             "text": self.text.iter().collect::<String>(),
             "cursor": self.cursor,
             "keys": self.keys,
@@ -151,6 +158,8 @@ impl Sink {
                 ContentHint::SensitiveData | ContentHint::HiddenText,
                 ContentPurpose::Password,
             );
+        } else if self.pin_field {
+            text_input.set_content_type(ContentHint::empty(), ContentPurpose::Pin);
         } else {
             text_input.set_content_type(ContentHint::empty(), ContentPurpose::Normal);
         }
@@ -523,19 +532,24 @@ ignore_events!(
 fn main() -> Result<()> {
     let mut arguments = std::env::args().skip(1);
     let Some(app_id) = arguments.next() else {
-        bail!("usage: wx-e2e-sink APP_ID STATE_FILE [--text-input] [--password]");
+        bail!("usage: wx-e2e-sink APP_ID STATE_FILE [--text-input] [--password|--pin]");
     };
     let Some(state_path) = arguments.next() else {
-        bail!("usage: wx-e2e-sink APP_ID STATE_FILE [--text-input] [--password]");
+        bail!("usage: wx-e2e-sink APP_ID STATE_FILE [--text-input] [--password|--pin]");
     };
     let mut text_input_enabled = false;
     let mut password_field = false;
+    let mut pin_field = false;
     for argument in arguments {
         match argument.as_str() {
             "--text-input" => text_input_enabled = true,
             "--password" => {
                 text_input_enabled = true;
                 password_field = true;
+            }
+            "--pin" => {
+                text_input_enabled = true;
+                pin_field = true;
             }
             _ => bail!("unknown wx-e2e-sink option {argument:?}"),
         }
@@ -560,6 +574,7 @@ fn main() -> Result<()> {
         focused: false,
         text_input_enabled,
         password_field,
+        pin_field,
         text_input_active: false,
         pending_commit: None,
         pending_delete: None,
