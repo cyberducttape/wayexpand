@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use wayexpand_core::{WindowContext, WindowIdentitySource, WindowTracker, WindowTrackerError};
 
-use crate::{check_cancelled, fill_until, lost, window_context, Filled, IpcWindowError};
+use crate::{
+    check_cancelled, connect_until, fill_until, lost, window_context, Filled, IpcWindowError,
+};
 
 const BACKEND_NAME: &str = "hyprland-ipc";
 const REPLY_LIMIT: usize = 1024 * 1024;
@@ -66,10 +68,17 @@ fn request_with_timeout(
     command: &str,
     timeout: Duration,
 ) -> Result<Value, IpcWindowError> {
-    let mut stream = UnixStream::connect(dir.join(".socket.sock"))?;
-    stream.set_write_timeout(Some(timeout))?;
-    stream.write_all(command.as_bytes())?;
     let deadline = Instant::now() + timeout;
+    let mut stream = connect_until(&dir.join(".socket.sock"), deadline)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(IpcWindowError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Hyprland request exceeded its deadline",
+        )));
+    }
+    stream.set_write_timeout(Some(remaining))?;
+    stream.write_all(command.as_bytes())?;
     let mut reply = Vec::new();
     // Hyprland closes the connection after its reply.
     loop {
@@ -238,7 +247,10 @@ impl HyprlandWindowTracker {
     ) -> Result<Self, IpcWindowError> {
         check_cancelled(cancelled)?;
         // Listen before asking, so a change in between is not lost.
-        let events = UnixStream::connect(dir.join(".socket2.sock"))?;
+        let events = connect_until(
+            &dir.join(".socket2.sock"),
+            Instant::now() + crate::REQUEST_TIMEOUT,
+        )?;
         check_cancelled(cancelled)?;
         let window = request(dir, "j/activewindow")?;
         let layers = has_layer_surfaces(&request(dir, "j/layers")?)?;

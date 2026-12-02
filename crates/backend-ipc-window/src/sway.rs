@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use wayexpand_core::{WindowContext, WindowIdentitySource, WindowTracker, WindowTrackerError};
 
-use crate::{check_cancelled, fill_until, lost, window_context, Filled, IpcWindowError};
+use crate::{
+    check_cancelled, connect_until, fill_until, lost, window_context, Filled, IpcWindowError,
+};
 
 const BACKEND_NAME: &str = "sway-ipc";
 const MAGIC: &[u8; 6] = b"i3-ipc";
@@ -74,20 +76,23 @@ fn take_message(buffer: &mut Vec<u8>) -> Result<Option<(u32, Vec<u8>)>, IpcWindo
     Ok(Some((kind, payload)))
 }
 
-/// Send one request on `stream` and wait for its reply.
-fn exchange(stream: &mut UnixStream, kind: u32, payload: &[u8]) -> Result<Value, IpcWindowError> {
-    exchange_with_timeout(stream, kind, payload, crate::REQUEST_TIMEOUT)
-}
-
-fn exchange_with_timeout(
+/// Send one request on `stream` and wait for its reply until an absolute
+/// deadline shared with connection establishment.
+fn exchange_until(
     stream: &mut UnixStream,
     kind: u32,
     payload: &[u8],
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Value, IpcWindowError> {
-    stream.set_write_timeout(Some(timeout))?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(IpcWindowError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Sway request exceeded its deadline",
+        )));
+    }
+    stream.set_write_timeout(Some(remaining))?;
     stream.write_all(&encode(kind, payload))?;
-    let deadline = Instant::now() + timeout;
     let mut buffer = Vec::new();
     loop {
         if let Some((reply_kind, body)) = take_message(&mut buffer)? {
@@ -113,13 +118,13 @@ fn request_with_timeout(
     kind: u32,
     timeout: Duration,
 ) -> Result<Value, IpcWindowError> {
-    let mut stream = UnixStream::connect(socket)?;
-    exchange_with_timeout(&mut stream, kind, b"", timeout)
+    let deadline = Instant::now() + timeout;
+    let mut stream = connect_until(socket, deadline)?;
+    exchange_until(&mut stream, kind, b"", deadline)
 }
 
 fn request(socket: &Path, kind: u32) -> Result<Value, IpcWindowError> {
-    let mut stream = UnixStream::connect(socket)?;
-    exchange(&mut stream, kind, b"")
+    request_with_timeout(socket, kind, crate::REQUEST_TIMEOUT)
 }
 
 /// A focused application window, reduced to what the engine may use.
@@ -252,13 +257,15 @@ impl SwayWindowTracker {
         include_titles: bool,
     ) -> Result<Self, IpcWindowError> {
         check_cancelled(cancelled)?;
-        let mut events = UnixStream::connect(socket)?;
+        let subscription_deadline = Instant::now() + crate::REQUEST_TIMEOUT;
+        let mut events = connect_until(socket, subscription_deadline)?;
         // Subscribe before reading the tree, so a focus change between the
         // two is delivered as an event instead of being lost.
-        let reply = exchange(
+        let reply = exchange_until(
             &mut events,
             SUBSCRIBE,
             br#"["window","workspace","shutdown"]"#,
+            subscription_deadline,
         )?;
         if reply.get("success").and_then(Value::as_bool) != Some(true) {
             return Err(IpcWindowError::SubscriptionRefused);
