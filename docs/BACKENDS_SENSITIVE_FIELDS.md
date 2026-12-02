@@ -12,7 +12,7 @@ Sensitive-field detection allows WayExpand to automatically suspend text matchin
 
 | Backend | Sensitive Detection | How It Works | When It Applies |
 |---------|-------------------|--------------|-----------------|
-| **input-method-v2** | ⚠️ Implemented, compositor-dependent | Compositor sends content-type signal; unknown state fails closed | Password, hidden-text, sensitive-data fields when reported |
+| **input-method-v2** | ⚠️ Implemented, compositor-dependent | Compositor sends content-type signal; unknown state fails closed | Password and PIN purposes, hidden-text, sensitive-data fields when reported |
 | **evdev** | ❌ No | Raw kernel input (no field signals) | Never — no way to detect |
 | **libei** | ❌ No | Output-only (doesn't see input type) | Never — not an input source |
 | **wlroots** | ❌ No | Output-only (doesn't see input type) | Never — not an input source |
@@ -26,6 +26,8 @@ When using `--source=input-method`:
 - WayExpand receives content-type signals from the input method protocol
 - These signals indicate the semantic purpose of the focused field:
   - `password` — Password input
+  - `pin` — Numeric password input, treated as sensitive even if the client
+    omits the sensitive-data hint
   - `hidden-text` — Hidden text (PINs, tokens, etc.)
   - `sensitive-data` — Generic sensitive data
   - `unknown` — Treated as sensitive for safety
@@ -38,8 +40,8 @@ When using `--source=input-method`:
 
 This behavior is a source capability, not a compositor certification claim.
 The desktop must be validated empirically for each compositor and client in
-the [certification matrix](CERTIFICATION_MATRIX.md) before password-field
-protection is described as a deployment guarantee.
+the [certification matrix](CERTIFICATION_MATRIX.md) before password or PIN
+field protection is described as a deployment guarantee.
 
 **Tradeoff:** 
 - ⚠️ Password protection is automatic only when the compositor supplies the
