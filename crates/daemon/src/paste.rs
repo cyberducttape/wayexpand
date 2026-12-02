@@ -130,6 +130,48 @@ pub(crate) fn totals() -> PasteTotals {
     }
 }
 
+/// Stable, content-free code for the failure produced by the current
+/// transaction. The code is copied onto that transaction's InjectorError
+/// before it leaves this injector; status-wide `last_failure` remains only a
+/// compatibility summary and is not used to explain an older expansion.
+fn failure_code(code: u8) -> Option<&'static str> {
+    Some(match code {
+        1 => "trigger_erase_focus_changed",
+        2 => "trigger_erase_focus_unconfirmed",
+        3 => "trigger_erase_input_interrupted",
+        4 => "trigger_erase_output_cancelled",
+        5 => "trigger_erase_event_backlog",
+        6 => "trigger_erase_device_unavailable",
+        7 => "trigger_erase_disconnected",
+        8 => "trigger_erase_flush_failed",
+        9 => "trigger_erase_other",
+        10 => "focus_changed",
+        11 => "focus_unconfirmed",
+        12 => "input_interrupted",
+        13 => "output_cancelled",
+        14 => "safety_checkpoint_failed",
+        15 => "paste_key_failed",
+        16 => "clipboard_rich_content",
+        17 => "clipboard_sensitive_metadata",
+        18 => "clipboard_mime_limit",
+        19 => "clipboard_not_restorable",
+        20 => "clipboard_selection_changed",
+        21 => "clipboard_preparation_unavailable",
+        22 => "terminal_control_keys_refused",
+        23 => "clipboard_transfer_unobserved",
+        24 => "clipboard_transfer_incomplete",
+        25 => "clipboard_ownership_uncertain",
+        _ => return None,
+    })
+}
+
+fn annotate_failure(mut error: InjectorError, code: Option<&'static str>) -> InjectorError {
+    if let Some(code) = code {
+        error.message = format!("[terminal-paste:{code}] {}", error.message);
+    }
+    error
+}
+
 /// Route capabilities while paste mode is active for the focused window:
 /// pasted text is neither limited by `keystroke_max_chars` nor by the
 /// keyboard layout. Text this mode would type instead is still checked by
@@ -224,7 +266,7 @@ impl PasteInjector {
                     category,
                     "terminal paste stopped before paste key"
                 );
-                return Err(error);
+                return Err(annotate_failure(error, failure_code(failure)));
             }
             // The clipboard can take a moment; do not press the paste key
             // into a window that took focus meanwhile.
@@ -248,40 +290,50 @@ impl PasteInjector {
                     reason,
                     "terminal paste stopped after trigger erase and before paste key"
                 );
-                return Err(InjectorError {
-                    backend: name,
-                    message,
-                    retryable: false,
-                });
+                return Err(annotate_failure(
+                    InjectorError {
+                        backend: name,
+                        message,
+                        retryable: false,
+                    },
+                    failure_code(failure),
+                ));
             }
             if let Err(error) = inner.inject_key_with_modifiers(KEY_V, PASTE_MODIFIERS) {
                 LAST_FAILURE.store(15, Ordering::Relaxed);
                 tracing::warn!(stage = "paste_key", "terminal paste key was not accepted");
-                return Err(error);
+                return Err(annotate_failure(error, failure_code(15)));
             }
             Ok(())
-        })?;
+        });
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => return Err(error),
+        };
         match outcome {
             PasteOutcome::TransferObserved(timing) => {
                 PASTED.fetch_add(1, Ordering::Relaxed);
                 self.delivery = wayexpand_core::ReplacementDelivery::ClipboardTransferObserved;
-                tracing::debug!(?timing, "complete terminal clipboard transfer observed; reader identity is unavailable");
+                tracing::debug!(
+                    ?timing,
+                    "complete terminal clipboard transfer observed; reader identity is unavailable"
+                );
                 Ok(true)
             }
             PasteOutcome::Unavailable(reason) => {
-                if !allows_typing_fallback(
-                    text,
-                    ALLOW_MULTILINE_TYPING.load(Ordering::Acquire),
-                ) {
-                    LAST_FAILURE.store(clipboard_preparation_failure_code(reason), Ordering::Relaxed);
-                    return Err(InjectorError {
+                if !allows_typing_fallback(text, ALLOW_MULTILINE_TYPING.load(Ordering::Acquire)) {
+                    LAST_FAILURE.store(
+                        clipboard_preparation_failure_code(reason),
+                        Ordering::Relaxed,
+                    );
+                    return Err(annotate_failure(InjectorError {
                         backend: name,
                         message: format!(
                             "{} {reason}; terminal replacement with Enter or Tab was left untouched because synthetic keys can execute or alter commands",
                             InjectorError::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION
                         ),
                         retryable: false,
-                    });
+                    }, failure_code(clipboard_preparation_failure_code(reason))));
                 }
                 FALLBACKS.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
@@ -292,29 +344,34 @@ impl PasteInjector {
             }
             PasteOutcome::NotRequested => {
                 UNREAD.fetch_add(1, Ordering::Relaxed);
-                Err(InjectorError {
+                LAST_FAILURE.store(23, Ordering::Relaxed);
+                Err(annotate_failure(InjectorError {
                 backend: name,
                     message: "no complete clipboard transfer was observed after Ctrl+Shift+V; some or all replacement text may have reached the application, so inspect it before retrying".into(),
                     retryable: false,
-                })
+                }, failure_code(23)))
             }
             PasteOutcome::TransferUncertain(transfer) => {
                 UNREAD.fetch_add(1, Ordering::Relaxed);
-                Err(InjectorError {
+                LAST_FAILURE.store(24, Ordering::Relaxed);
+                Err(annotate_failure(InjectorError {
                     backend: name,
                     message: format!(
                         "terminal clipboard transfer was incomplete ({transfer:?}); some or all replacement text may have reached the application, so inspect it before retrying"
                     ),
                     retryable: false,
-                })
+                }, failure_code(24)))
             }
-            PasteOutcome::ClipboardUncertain(reason) => Err(InjectorError {
-                backend: name,
-                message: format!(
-                    "terminal paste may have changed the clipboard ({reason}); inspect the clipboard and target before retrying"
-                ),
-                retryable: false,
-            }),
+            PasteOutcome::ClipboardUncertain(reason) => {
+                LAST_FAILURE.store(25, Ordering::Relaxed);
+                Err(annotate_failure(InjectorError {
+                    backend: name,
+                    message: format!(
+                        "terminal paste may have changed the clipboard ({reason}); inspect the clipboard and target before retrying"
+                    ),
+                    retryable: false,
+                }, failure_code(25)))
+            }
         }
     }
 }
@@ -355,7 +412,7 @@ impl PasteInjector {
             LAST_FAILURE.store(22, Ordering::Relaxed);
             return Err(InjectorError {
                 backend: self.inner.name(),
-                message: "terminal multiline or tab-containing replacement was refused before output; enable terminal paste or explicitly allow synthetic Enter and Tab keys".into(),
+                message: "[terminal-paste:terminal_control_keys_refused] terminal multiline or tab-containing replacement was refused before output; enable terminal paste or explicitly allow synthetic Enter and Tab keys".into(),
                 retryable: false,
             });
         }

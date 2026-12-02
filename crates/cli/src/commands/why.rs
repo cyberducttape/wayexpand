@@ -654,6 +654,7 @@ fn report_json(
                 "at_unix": outcome.at_unix,
                 "outcome": outcome.kind.code(),
                 "completion": outcome.completion,
+                "terminal_paste_failure": outcome.terminal_paste_failure,
                 "pattern_match": recent_pattern_match_status(outcome.kind),
                 "delivery_status": recent_delivery_status(outcome.kind),
                 "application_delivery_verified": false,
@@ -722,7 +723,6 @@ fn report_json(
             let (answer, next_action) = verdict_text(
                 &route.diagnosis,
                 now,
-                route.terminal_paste_last_failure.as_deref(),
                 route.raw_capture_app_count.unwrap_or_default(),
             );
             serde_json::json!({
@@ -1061,7 +1061,6 @@ fn print_report(
                 verdict_text(
                     diagnosis,
                     now,
-                    route.terminal_paste_last_failure.as_deref(),
                     route.raw_capture_app_count.unwrap_or_default(),
                 )
             };
@@ -1118,12 +1117,18 @@ fn print_report(
 fn verdict_text(
     diagnosis: &ExpansionDiagnosis,
     now: u64,
-    terminal_paste_failure: Option<&str>,
     raw_capture_app_count: usize,
 ) -> (String, Option<String>) {
     use MatchingBlock as B;
     let verdict = diagnosis.verdict(now);
-    if matches!(verdict, Verdict::LastStopped(OutcomeKind::NotApplied)) {
+    let terminal_paste_failure = diagnosis
+        .recent
+        .first()
+        .and_then(|outcome| outcome.terminal_paste_failure.as_deref());
+    if matches!(
+        verdict,
+        Verdict::LastStopped(OutcomeKind::NotApplied | OutcomeKind::Partial | OutcomeKind::Unknown)
+    ) {
         match terminal_paste_failure {
             Some("clipboard_rich_content") => return (
                 "WayExpand matched the trigger but left it in place because the current clipboard contains rich or non-text data it cannot restore. The replacement was not pasted.".into(),
@@ -1148,6 +1153,18 @@ fn verdict_text(
             Some("clipboard_preparation_unavailable") => return (
                 "WayExpand could not prepare the terminal clipboard, so it left the trigger in place instead of typing a multiline replacement as Enter key presses.".into(),
                 Some("Run `wayexpand doctor` to check clipboard protocol availability; the clipboard-loss option only applies when an existing selection cannot be restored.".into()),
+            ),
+            Some("clipboard_transfer_unobserved") => return (
+                "WayExpand sent the terminal paste shortcut but observed no complete clipboard read. The replacement may or may not have reached the terminal.".into(),
+                Some("Inspect the terminal before continuing; do not retry uncertain output. Verify that this terminal's paste shortcut matches Ctrl+Shift+V.".into()),
+            ),
+            Some("clipboard_transfer_incomplete") => return (
+                "The terminal began reading the replacement, but the clipboard transfer did not complete. Some or all of the text may already be present.".into(),
+                Some("Inspect the terminal and correct any partial text by hand. Do not retry this expansion.".into()),
+            ),
+            Some("clipboard_ownership_uncertain") => return (
+                "WayExpand could not confirm clipboard ownership or restoration during terminal paste. The clipboard or target may have changed.".into(),
+                Some("Inspect both the terminal and clipboard before continuing. Do not retry uncertain output.".into()),
             ),
             Some("terminal_control_keys_refused") => return (
                 "WayExpand matched the trigger but refused to send Enter or Tab keys into the terminal. The trigger was left in place; the multiline snippet was not typed.".into(),
@@ -1620,7 +1637,6 @@ mod tests {
         let (answer, _) = verdict_text(
             &route.diagnosis,
             1,
-            None,
             route.raw_capture_app_count.unwrap_or_default(),
         );
         assert!(answer.contains("explicitly allowlisted raw-capture apps"));
@@ -1649,7 +1665,7 @@ mod tests {
             .map(|command| command.name)
             .collect::<Vec<_>>();
         for body in bodies {
-            let (answer, fix) = verdict_text(&diagnosis(body), 1, None, 0);
+            let (answer, fix) = verdict_text(&diagnosis(body), 1, 0);
             assert!(answer.ends_with('.'), "{body}: {answer}");
             let commands = fix
                 .iter()

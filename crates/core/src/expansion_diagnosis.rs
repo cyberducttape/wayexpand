@@ -172,6 +172,9 @@ pub struct RecentOutcome {
     /// The daemon's own label, kept for `--json` and bug reports. It is a
     /// fixed string from the daemon, never user content.
     pub completion: String,
+    /// A fixed terminal-paste stage code tied to this output transaction.
+    /// Absent for older daemons and non-terminal transactions.
+    pub terminal_paste_failure: Option<String>,
 }
 
 /// The most likely answer, most fundamental first.
@@ -235,6 +238,10 @@ impl ExpansionDiagnosis {
                     at_unix: record.get("at_unix")?.as_u64()?,
                     kind: OutcomeKind::from_completion(&completion),
                     completion,
+                    terminal_paste_failure: record
+                        .get("terminal_paste_failure")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
                 })
             })
             .collect();

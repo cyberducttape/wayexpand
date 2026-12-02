@@ -159,6 +159,7 @@ pub(crate) struct FailureTrace {
     insertion_attempted: bool,
     transaction_phases: Vec<&'static str>,
     completion: &'static str,
+    terminal_paste_failure: Option<&'static str>,
     progress_tracked: bool,
     erased_units: usize,
     inserted_units: usize,
@@ -177,6 +178,37 @@ pub(crate) struct TracedInjector<'a> {
     stages: Stages,
     started: Instant,
     expected_insert_units: usize,
+}
+
+fn terminal_paste_failure_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "trigger_erase_focus_changed" => "trigger_erase_focus_changed",
+        "trigger_erase_focus_unconfirmed" => "trigger_erase_focus_unconfirmed",
+        "trigger_erase_input_interrupted" => "trigger_erase_input_interrupted",
+        "trigger_erase_output_cancelled" => "trigger_erase_output_cancelled",
+        "trigger_erase_event_backlog" => "trigger_erase_event_backlog",
+        "trigger_erase_device_unavailable" => "trigger_erase_device_unavailable",
+        "trigger_erase_disconnected" => "trigger_erase_disconnected",
+        "trigger_erase_flush_failed" => "trigger_erase_flush_failed",
+        "trigger_erase_other" => "trigger_erase_other",
+        "focus_changed" => "focus_changed",
+        "focus_unconfirmed" => "focus_unconfirmed",
+        "input_interrupted" => "input_interrupted",
+        "output_cancelled" => "output_cancelled",
+        "safety_checkpoint_failed" => "safety_checkpoint_failed",
+        "paste_key_failed" => "paste_key_failed",
+        "clipboard_rich_content" => "clipboard_rich_content",
+        "clipboard_sensitive_metadata" => "clipboard_sensitive_metadata",
+        "clipboard_mime_limit" => "clipboard_mime_limit",
+        "clipboard_not_restorable" => "clipboard_not_restorable",
+        "clipboard_selection_changed" => "clipboard_selection_changed",
+        "clipboard_preparation_unavailable" => "clipboard_preparation_unavailable",
+        "terminal_control_keys_refused" => "terminal_control_keys_refused",
+        "clipboard_transfer_unobserved" => "clipboard_transfer_unobserved",
+        "clipboard_transfer_incomplete" => "clipboard_transfer_incomplete",
+        "clipboard_ownership_uncertain" => "clipboard_ownership_uncertain",
+        _ => return None,
+    })
 }
 
 impl<'a> TracedInjector<'a> {
@@ -214,6 +246,16 @@ impl<'a> TracedInjector<'a> {
             TransactionOutcome::UnknownApplicationOutcome { .. } => "application outcome unknown",
             TransactionOutcome::UnknownPartialFailure { .. } => "partial_write",
         };
+        // PasteInjector prefixes its own fixed diagnostic code onto the
+        // transaction error. Capture it here, while this outcome is still
+        // correlated with the transaction, instead of making `why` guess
+        // from a process-wide last-failure counter.
+        let terminal_paste_failure = outcome
+            .source()
+            .and_then(|source| source.message.strip_prefix("[terminal-paste:"))
+            .and_then(|message| message.split_once(']'))
+            .map(|(code, _)| code)
+            .and_then(terminal_paste_failure_code);
         let erase_acknowledged = if self.stages.erase.is_empty() {
             if self.inner.capabilities().has_atomic_replacement_contract() {
                 "atomic replacement not acknowledged"
@@ -240,6 +282,7 @@ impl<'a> TracedInjector<'a> {
             insertion_attempted: self.stages.insertion_attempted,
             transaction_phases,
             completion,
+            terminal_paste_failure,
             progress_tracked: progress.tracked,
             erased_units: progress.erased_units,
             inserted_units: progress.inserted_units,
@@ -298,6 +341,7 @@ pub(crate) fn mark_partial_after_input(transaction_id: &str, backend: &str) -> b
             insertion_attempted: true,
             transaction_phases: vec!["uncertain"],
             completion: "partial_write",
+            terminal_paste_failure: None,
             progress_tracked: false,
             erased_units: 0,
             inserted_units: 0,
@@ -371,6 +415,7 @@ pub(crate) fn record_blocked_expansion(backend: &str, reason: &'static str) {
         insertion_attempted: false,
         transaction_phases: vec!["prepared", "failed"],
         completion: reason,
+        terminal_paste_failure: None,
         progress_tracked: false,
         erased_units: 0,
         inserted_units: 0,
@@ -648,6 +693,7 @@ fn traces_json<'a>(traces: impl Iterator<Item = &'a FailureTrace>) -> String {
                 "insertion_attempted": trace.insertion_attempted,
                 "transaction_phases": trace.transaction_phases,
                 "completion": trace.completion,
+                "terminal_paste_failure": trace.terminal_paste_failure,
                 "application_result": application_result,
                 "recovery": if trace.completion == "partial_write" {
                     "manual_review"
@@ -696,6 +742,7 @@ pub(crate) fn saturate_for_test() {
             insertion_attempted: true,
             transaction_phases: vec!["prepared", "validated", "applying", "committed"],
             completion: "inserted; cursor placement failed",
+            terminal_paste_failure: None,
             progress_tracked: false,
             erased_units: 0,
             inserted_units: 0,
@@ -783,6 +830,7 @@ mod tests {
                 insertion_attempted: false,
                 transaction_phases: vec!["prepared", "failed"],
                 completion: "blocked by organization policy",
+                terminal_paste_failure: None,
                 progress_tracked: false,
                 erased_units: 0,
                 inserted_units: 0,
@@ -805,6 +853,7 @@ mod tests {
                     insertion_attempted: true,
                     transaction_phases: vec!["prepared", "validated", "applying", "committed"],
                     completion: "applied",
+                    terminal_paste_failure: None,
                     progress_tracked: false,
                     erased_units: 0,
                     inserted_units: 0,
