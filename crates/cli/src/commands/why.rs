@@ -1125,6 +1125,33 @@ fn verdict_text(
     let verdict = diagnosis.verdict(now);
     if matches!(verdict, Verdict::LastStopped(OutcomeKind::NotApplied)) {
         match terminal_paste_failure {
+            Some("clipboard_rich_content") => return (
+                "WayExpand matched the trigger but left it in place because the current clipboard contains rich or non-text data it cannot restore. The replacement was not pasted.".into(),
+                Some("Keep the safe default and copy plain text first, or add `terminal_paste_allow_clipboard_loss = true` under `[settings]` in config.toml. That option can discard the existing clipboard; it still refuses sensitive metadata and incomplete MIME offers.".into()),
+            ),
+            Some("clipboard_sensitive_metadata") => return (
+                "WayExpand left the trigger in place because the clipboard marks its contents as sensitive, and that privacy metadata cannot be preserved.".into(),
+                Some("Leave the protected selection untouched. Clear or replace it yourself, then type the trigger again; the clipboard-loss option does not bypass sensitive-data protection.".into()),
+            ),
+            Some("clipboard_mime_limit") => return (
+                "WayExpand left the trigger in place because the clipboard advertises more formats than it can inspect safely.".into(),
+                Some("Copy ordinary text or clear the clipboard, then try the trigger again. WayExpand will not bypass an incomplete privacy inspection.".into()),
+            ),
+            Some("clipboard_not_restorable") => return (
+                "WayExpand left the trigger in place because it could not save the current clipboard for restoration.".into(),
+                Some("Keep the safe default and copy plain text first, or add `terminal_paste_allow_clipboard_loss = true` under `[settings]` in config.toml; this can discard the current clipboard contents.".into()),
+            ),
+            Some("clipboard_selection_changed") => return (
+                "WayExpand left the trigger in place because the clipboard changed while it was being inspected.".into(),
+                Some("Wait until clipboard activity stops, then type the trigger again. The clipboard-loss option does not bypass this ownership check.".into()),
+            ),
+            Some("clipboard_preparation_unavailable") => return (
+                "WayExpand could not prepare the terminal clipboard, so it left the trigger in place instead of typing a multiline replacement as Enter key presses.".into(),
+                Some("Run `wayexpand doctor` to check clipboard protocol availability; the clipboard-loss option only applies when an existing selection cannot be restored.".into()),
+            ),
+            _ => {}
+        }
+        match terminal_paste_failure {
             Some("trigger_erase_focus_changed") => return (
                 "WayExpand matched the trigger, but focus changed while it was trying to erase it for terminal paste. The field may be unchanged or partly changed.".into(),
                 Some("Inspect the field before typing again; do not replay uncertain output. Restore focus to the intended terminal and run a harmless real-application test.".into()),

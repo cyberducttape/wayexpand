@@ -270,4 +270,24 @@ impl Strings {
             }
         }
     }
+
+    pub fn terminal_paste_clipboard_loss_label(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Allow terminal paste to discard an unrestorable clipboard",
+            Language::German => {
+                "Terminal-Einfügen darf eine nicht wiederherstellbare Zwischenablage verwerfen"
+            }
+            Language::Indonesian => {
+                "Izinkan tempel terminal membuang papan klip yang tidak dapat dipulihkan"
+            }
+        }
+    }
+
+    pub fn terminal_paste_clipboard_loss_help(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Off by default. When enabled, rich or otherwise unrestorable clipboard data may be discarded and the clipboard cleared after paste. WayExpand still refuses selections marked sensitive or offers whose MIME list is incomplete.",
+            Language::German => "Standardmäßig aus. Wenn aktiviert, können umfangreiche oder anderweitig nicht wiederherstellbare Zwischenablagedaten verloren gehen; nach dem Einfügen kann die Zwischenablage geleert werden. Als sensibel markierte Inhalte und unvollständige MIME-Listen werden weiterhin abgelehnt.",
+            Language::Indonesian => "Nonaktif secara default. Jika diaktifkan, data papan klip berformat kaya atau yang tidak dapat dipulihkan dapat hilang dan papan klip dapat dikosongkan setelah ditempel. Konten bertanda sensitif dan daftar MIME yang tidak lengkap tetap ditolak.",
+        }
+    }
 }

@@ -229,11 +229,20 @@ before the trigger is erased. A
 terminal whose paste shortcut is not Ctrl+Shift+V reports an uncertain outcome
 instead.
 
+By default the previous selection must be completely inspectable and
+restorable. The optional `terminal_paste_allow_clipboard_loss = true` setting
+allows a terminal paste to proceed when rich or otherwise unreadable data
+cannot be restored. In that case the previous selection may be discarded and
+the clipboard may be cleared after paste. This setting is off by default; it
+does not bypass sensitive-data metadata checks or offers whose MIME lists are
+incomplete. The GUI labels this option as potentially discarding the clipboard.
+
 A complete clipboard text transfer is only evidence that some Wayland client
 read all offered bytes. The protocol does not identify that reader as the
 focused terminal or confirm that the terminal inserted the text. WayExpand
 reports the transfer observation separately from verified application
-insertion; inspect the terminal before retrying an uncertain result.
+insertion; a complete transfer is not reported as a partial-write failure.
+Inspect the terminal before deciding whether to retry.
 
 **When does this happen?** It has been observed with xdg-desktop-portal-kde on
 KWin 6.6. Treat that as a recorded compatibility observation, not a guarantee

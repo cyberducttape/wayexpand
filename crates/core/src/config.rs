@@ -228,6 +228,7 @@ pub enum SettingKey {
     RawCaptureApps,
     RawCaptureFallbackEnabled,
     TerminalPaste,
+    TerminalPasteAllowClipboardLoss,
     RefusalNotifications,
 }
 
@@ -249,6 +250,7 @@ impl SettingKey {
             Self::RawCaptureApps => "raw_capture_apps",
             Self::RawCaptureFallbackEnabled => "raw_capture_fallback_enabled",
             Self::TerminalPaste => "terminal_paste",
+            Self::TerminalPasteAllowClipboardLoss => "terminal_paste_allow_clipboard_loss",
             Self::RefusalNotifications => "refusal_notifications",
         }
     }
@@ -431,6 +433,12 @@ pub struct Settings {
     /// running each line as it is typed. Omitted when off.
     #[serde(skip_serializing_if = "TerminalPaste::is_off")]
     pub terminal_paste: TerminalPaste,
+    /// Permit terminal paste to replace and later clear clipboard selections
+    /// whose complete contents WayExpand cannot snapshot and restore. This
+    /// may discard rich clipboard data; sensitive metadata and incomplete
+    /// MIME advertisements are always refused.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub terminal_paste_allow_clipboard_loss: bool,
     /// Show a desktop notification when the typing route refuses a snippet
     /// it cannot type here (too long, a character the layout lacks, a cursor
     /// move it cannot make). The notification names only the reason, never
@@ -563,6 +571,10 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn default_libei_persistence() -> bool {
     true
 }
@@ -616,6 +628,7 @@ impl Default for Settings {
             raw_capture_apps: Vec::new(),
             raw_capture_fallback_enabled: false,
             terminal_paste: TerminalPaste::Off,
+            terminal_paste_allow_clipboard_loss: false,
             refusal_notifications: true,
         }
     }

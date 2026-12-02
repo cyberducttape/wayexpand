@@ -475,6 +475,7 @@ fn main() -> Result<()> {
     paste::set_active_mode(
         config.engine.terminal_paste(),
         config.engine.focused_app_is_listed_terminal(),
+        config.engine.terminal_paste_allow_clipboard_loss(),
     );
     if let Some(socket) = control.path() {
         info!(path = %socket.display(), "control socket ready");

@@ -1020,6 +1020,8 @@ impl InjectorError {
         "refused: the focused window changed after the trigger was typed";
     pub const REFUSAL_FOCUS_UNCONFIRMED: &'static str =
         "refused: no window tracker confirmed the focused window and compatibility_mode is tracked-focus";
+    pub const REFUSAL_TERMINAL_CLIPBOARD_PREPARATION: &'static str =
+        "refused: terminal clipboard preparation unavailable:";
 
     /// Build the content-free failure used when user input overlaps a
     /// non-atomic replacement. This is an uncertain output result, not a
@@ -1058,12 +1060,14 @@ impl InjectorError {
     /// carries this classification across serialized worker boundaries.
     pub fn is_pre_output_refusal(&self) -> bool {
         !self.retryable
-            && matches!(
+            && (matches!(
                 self.message.as_str(),
                 Self::REFUSAL_COMPATIBILITY_MODE_OFF
                     | Self::REFUSAL_FOCUS_CHANGED
                     | Self::REFUSAL_FOCUS_UNCONFIRMED
-            )
+            ) || self
+                .message
+                .starts_with(Self::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION))
     }
 
     /// Whether a known pre-output refusal proves that the trigger's original

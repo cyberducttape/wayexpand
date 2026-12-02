@@ -33,6 +33,8 @@ const PASTE_MODIFIERS: Modifiers = Modifiers {
 /// Paste mode in effect for the focused window: the configured mode while a
 /// listed terminal has focus, otherwise off.
 static ACTIVE_MODE: AtomicU8 = AtomicU8::new(0);
+static ALLOW_CLIPBOARD_LOSS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn encode(mode: TerminalPaste) -> u8 {
     match mode {
@@ -52,13 +54,18 @@ fn decode(code: u8) -> TerminalPaste {
 
 /// Publish the paste mode for the focused window. Called by the reactor
 /// whenever focus or configuration may have changed.
-pub(crate) fn set_active_mode(configured: TerminalPaste, focused_terminal: bool) {
+pub(crate) fn set_active_mode(
+    configured: TerminalPaste,
+    focused_terminal: bool,
+    allow_clipboard_loss: bool,
+) {
     let mode = if focused_terminal {
         configured
     } else {
         TerminalPaste::Off
     };
     ACTIVE_MODE.store(encode(mode), Ordering::Release);
+    ALLOW_CLIPBOARD_LOSS.store(allow_clipboard_loss, Ordering::Release);
 }
 
 pub(crate) fn active_mode() -> TerminalPaste {
@@ -107,6 +114,12 @@ pub(crate) fn totals() -> PasteTotals {
             13 => "output_cancelled",
             14 => "safety_checkpoint_failed",
             15 => "paste_key_failed",
+            16 => "clipboard_rich_content",
+            17 => "clipboard_sensitive_metadata",
+            18 => "clipboard_mime_limit",
+            19 => "clipboard_not_restorable",
+            20 => "clipboard_selection_changed",
+            21 => "clipboard_preparation_unavailable",
             _ => "none",
         },
     }
@@ -166,7 +179,7 @@ impl PasteInjector {
         let name = self.inner.name();
         let checkpoint = self.checkpoint.clone();
         let inner = &mut self.inner;
-        let outcome = paste_text(text, || {
+        let outcome = paste_text(text, ALLOW_CLIPBOARD_LOSS.load(Ordering::Acquire), || {
             if let Err(error) = before_press(inner.as_mut()) {
                 let (failure, category) = match error.message.as_str() {
                     wayexpand_core::InjectorError::REFUSAL_FOCUS_CHANGED => (1, "focus_changed"),
@@ -243,17 +256,20 @@ impl PasteInjector {
             Ok(())
         })?;
         match outcome {
-            PasteOutcome::TransferObserved => {
+            PasteOutcome::TransferObserved(timing) => {
                 PASTED.fetch_add(1, Ordering::Relaxed);
                 self.delivery = wayexpand_core::ReplacementDelivery::ClipboardTransferObserved;
+                tracing::debug!(?timing, "complete terminal clipboard transfer observed; reader identity is unavailable");
                 Ok(true)
             }
             PasteOutcome::Unavailable(reason) => {
                 if !allows_typing_fallback(text) {
+                    LAST_FAILURE.store(clipboard_preparation_failure_code(reason), Ordering::Relaxed);
                     return Err(InjectorError {
                         backend: name,
                         message: format!(
-                            "terminal clipboard paste was unavailable ({reason}); multiline text was left untyped to avoid converting newlines into Enter key presses"
+                            "{} {reason}; multiline replacement was left untouched because typing line breaks could execute commands",
+                            InjectorError::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION
                         ),
                         retryable: false,
                     });
@@ -291,6 +307,22 @@ impl PasteInjector {
                 retryable: false,
             }),
         }
+    }
+}
+
+fn clipboard_preparation_failure_code(reason: &str) -> u8 {
+    if reason.contains("sensitive data") {
+        17
+    } else if reason.contains("too many MIME types") {
+        18
+    } else if reason.contains("rich or non-text data") {
+        16
+    } else if reason.contains("cannot be restored") {
+        19
+    } else if reason.contains("selection changed") || reason.contains("revalidated") {
+        20
+    } else {
+        21
     }
 }
 
@@ -461,9 +493,9 @@ mod tests {
         ] {
             assert_eq!(decode(encode(mode)), mode);
         }
-        set_active_mode(TerminalPaste::Always, false);
+        set_active_mode(TerminalPaste::Always, false, false);
         assert_eq!(active_mode(), TerminalPaste::Off);
-        set_active_mode(TerminalPaste::Multiline, true);
+        set_active_mode(TerminalPaste::Multiline, true, false);
         assert_eq!(active_mode(), TerminalPaste::Multiline);
         let adjusted = adjust_capabilities(InjectorCapabilities {
             max_text_chars: 8,
@@ -472,7 +504,7 @@ mod tests {
         });
         assert_eq!(adjusted.max_text_chars, 0);
         assert!(adjusted.full_unicode);
-        set_active_mode(TerminalPaste::Off, true);
+        set_active_mode(TerminalPaste::Off, true, false);
         let unchanged = adjust_capabilities(InjectorCapabilities {
             max_text_chars: 8,
             ..InjectorCapabilities::default()

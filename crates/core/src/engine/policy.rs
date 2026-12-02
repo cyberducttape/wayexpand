@@ -58,6 +58,13 @@ impl ExpansionEngine {
         self.config.settings.terminal_paste
     }
 
+    /// Whether terminal paste may discard a prior selection it cannot fully
+    /// snapshot and restore. Sensitive metadata and incomplete offers remain
+    /// blocked regardless of this opt-in.
+    pub fn terminal_paste_allow_clipboard_loss(&self) -> bool {
+        self.config.settings.terminal_paste_allow_clipboard_loss
+    }
+
     /// Whether refused snippets are announced with a desktop notification.
     pub fn refusal_notifications(&self) -> bool {
         self.config.settings.refusal_notifications
