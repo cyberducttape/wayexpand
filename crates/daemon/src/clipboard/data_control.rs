@@ -839,30 +839,32 @@ pub(super) fn paste_session(
             "the clipboard contains rich or non-text data that temporary paste cannot preserve",
         );
     }
-    // The pipe read below does not dispatch Wayland events. Save the observed
-    // generation so that ownership changes queued while the owner serves the
-    // bytes are rejected before we publish our temporary selection.
     let snapshot_generation = state.selection_generation;
-    // Only selections represented entirely by the text MIME types we offer
-    // during restoration can be saved and reconstructed without dropping
-    // formatting, file-transfer semantics, or application-specific data.
-    let previous = match state.selection.as_ref() {
-        Some(None) => None,
-        Some(Some(_)) if unsupported_representation && allow_clipboard_loss => None,
-        Some(Some(_)) => match snapshot_selection(&connection, &state, prepare_deadline) {
-            Some(snapshot) => Some(snapshot),
-            None if allow_clipboard_loss => None,
-            None => return unavailable("the clipboard holds data that cannot be restored"),
-        },
-        None => return unavailable("the current clipboard selection was not announced"),
+    let previous = if allow_clipboard_loss {
+        None
+    } else {
+        match state.selection.as_ref() {
+            Some(None) => None,
+            Some(Some(_)) => match snapshot_selection(&connection, &state, prepare_deadline) {
+                Some(snapshot) => Some(snapshot),
+                None => return unavailable("the clipboard holds data that cannot be restored"),
+            },
+            None => return unavailable("the current clipboard selection was not announced"),
+        }
     };
-    // Drain events and wait for a compositor sync callback after snapshot
-    // acquisition. This closes the avoidable interval where a newer selection
-    // is already announced but has not yet been processed. The protocol has
-    // no compare-and-set operation, so a final race with a later copy remains.
-    if !sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline)
-        || !snapshot_is_current(&state, snapshot_generation)
-    {
+    if !sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline) {
+        return unavailable("the clipboard selection could not be revalidated before replacement");
+    }
+    if state.finished {
+        return unavailable("the clipboard selection changed while it was being inspected");
+    }
+    if selected_offer_metadata_is_incomplete(&state) {
+        return unavailable("the clipboard's current privacy metadata is incomplete");
+    }
+    if selected_offer_has_sensitive_metadata(&state) {
+        return unavailable("the clipboard's current selection is marked sensitive");
+    }
+    if !allow_clipboard_loss && !snapshot_is_current(&state, snapshot_generation) {
         return unavailable(
             "the clipboard selection changed or could not be revalidated after it was read",
         );
@@ -882,7 +884,7 @@ pub(super) fn paste_session(
         state => state,
     };
     debug_assert_eq!(selection_state, ClipboardSelectionState::MutationPending);
-    let generation_before_request = snapshot_generation;
+    let generation_before_request = state.selection_generation;
     let owned_generation = generation_before_request.saturating_add(1);
     // Publish the transaction boundary before asking the compositor to mutate
     // the selection. If the caller has already gone away, don't mutate at all.
@@ -1361,9 +1363,17 @@ fn selected_offer_has_unsupported_representation(state: &State) -> bool {
 }
 
 fn has_unsupported_representation(mime_types: &[String]) -> bool {
-    mime_types
-        .iter()
-        .any(|mime_type| mime_type != "text/html" && !TEXT_TYPES.contains(&mime_type.as_str()))
+    mime_types.iter().any(|mime_type| {
+        !matches!(
+            mime_type.as_str(),
+            "text/html"
+                | "text/_moz_htmlcontext"
+                | "text/_moz_htmlinfo"
+                | "COMPOUND_TEXT"
+                | "text/x-moz-url-priv"
+                | "SAVE_TARGETS"
+        ) && !TEXT_TYPES.contains(&mime_type.as_str())
+    })
 }
 
 /// Best-effort restoration: Wayland data-control has no compare-and-set

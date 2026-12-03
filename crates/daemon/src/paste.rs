@@ -53,20 +53,67 @@ fn decode(code: u8) -> TerminalPaste {
     }
 }
 
+/// Locally opted-in GUI applications use the ordinary paste shortcut.
+pub(crate) fn update_focused_mode(engine: &wayexpand_core::ExpansionEngine) {
+    static APPS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let apps = APPS.get_or_init(|| {
+        std::env::var("WAYEXPAND_GUI_PASTE_APPS")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    let terminal = engine.focused_app_is_listed_terminal();
+    let gui_paste = !terminal
+        && engine.focused_app_is_terminal()
+        && engine
+            .current_window()
+            .and_then(|window| window.app_id.as_ref())
+            .is_some_and(|id| apps.iter().any(|app| app.eq_ignore_ascii_case(id)));
+    publish_mode(
+        if gui_paste {
+            TerminalPaste::Always
+        } else if terminal {
+            engine.terminal_paste()
+        } else {
+            TerminalPaste::Off
+        },
+        terminal,
+        (terminal || gui_paste) && engine.terminal_paste_allow_clipboard_loss(),
+        terminal && engine.terminal_paste_allow_multiline_typing(),
+    );
+}
+
 /// Publish the paste mode for the focused window. Called by the reactor
 /// whenever focus or configuration may have changed.
-pub(crate) fn set_active_mode(
+#[cfg(test)]
+fn set_active_mode(
     configured: TerminalPaste,
     focused_terminal: bool,
     allow_clipboard_loss: bool,
     allow_multiline_typing: bool,
 ) {
-    ACTIVE_TERMINAL.store(focused_terminal, Ordering::Release);
     let mode = if focused_terminal {
         configured
     } else {
         TerminalPaste::Off
     };
+    publish_mode(
+        mode,
+        focused_terminal,
+        allow_clipboard_loss,
+        allow_multiline_typing,
+    );
+}
+
+fn publish_mode(
+    mode: TerminalPaste,
+    focused_terminal: bool,
+    allow_clipboard_loss: bool,
+    allow_multiline_typing: bool,
+) {
+    ACTIVE_TERMINAL.store(focused_terminal, Ordering::Release);
     ACTIVE_MODE.store(encode(mode), Ordering::Release);
     ALLOW_CLIPBOARD_LOSS.store(allow_clipboard_loss, Ordering::Release);
     ALLOW_MULTILINE_TYPING.store(allow_multiline_typing, Ordering::Release);
@@ -289,6 +336,10 @@ impl PasteInjector {
         // the same text scan here adds work without strengthening them.
         let checkpoint = self.checkpoint.clone();
         let inner = &mut self.inner;
+        let modifiers = Modifiers {
+            shift: ACTIVE_TERMINAL.load(Ordering::Acquire),
+            ..PASTE_MODIFIERS
+        };
         let outcome = paste_text(text, ALLOW_CLIPBOARD_LOSS.load(Ordering::Acquire), || {
             if let Err(error) = before_press(inner.as_mut()) {
                 let (failure, category) = match error.message.as_str() {
@@ -361,7 +412,7 @@ impl PasteInjector {
                     failure_code(failure),
                 ));
             }
-            if let Err(error) = inner.inject_key_with_modifiers(KEY_V, PASTE_MODIFIERS) {
+            if let Err(error) = inner.inject_key_with_modifiers(KEY_V, modifiers) {
                 LAST_FAILURE.store(15, Ordering::Relaxed);
                 tracing::warn!(stage = "paste_key", "terminal paste key was not accepted");
                 return Err(annotate_failure(error, failure_code(15)));
@@ -380,10 +431,14 @@ impl PasteInjector {
                 Ok(true)
             }
             PasteOutcome::Unavailable(reason) => {
-                if !allows_typing_fallback(text, ALLOW_MULTILINE_TYPING.load(Ordering::Acquire)) {
+                if !ACTIVE_TERMINAL.load(Ordering::Acquire)
+                    || !allows_typing_fallback(text, ALLOW_MULTILINE_TYPING.load(Ordering::Acquire))
+                {
                     let failure = clipboard_preparation_failure_code(reason);
                     LAST_FAILURE.store(failure, Ordering::Relaxed);
-                    let fallback_reason = if has_terminal_control_chars(text)
+                    let fallback_reason = if !ACTIVE_TERMINAL.load(Ordering::Acquire) {
+                        "GUI clipboard delivery was unavailable".to_owned()
+                    } else if has_terminal_control_chars(text)
                         && !ALLOW_MULTILINE_TYPING.load(Ordering::Acquire)
                     {
                         "synthetic Enter or Tab keys could execute or alter terminal commands"
