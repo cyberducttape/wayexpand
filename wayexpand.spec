@@ -1,5 +1,5 @@
 Name:           wayexpand
-Version:        1.3.6
+Version:        1.3.7
 Release:        1%{?dist}
 Summary:        A privacy-first, Wayland-native text expander for Linux
 License:        MIT
@@ -116,6 +116,9 @@ install -Dm644 LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
 %{_datadir}/icons/hicolor/*/apps/wayexpand.png
 
 %changelog
+* Thu Dec 03 2026 Stephan Loesevitz <stephan.loesevitz@gmail.com> - 1.3.7-1
+- Release v1.3.7
+
 * Sun Nov 15 2026 Stephan Loesevitz <stephan.loesevitz@gmail.com> - 1.3.6-1
 - Release v1.3.6
 
