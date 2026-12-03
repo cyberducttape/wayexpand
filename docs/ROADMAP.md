@@ -42,6 +42,13 @@ safe to recommend for everyday desktop use.
 
 ### 2. GNOME certification
 
+- [x] Focused-window tracking through the bundled GNOME Shell extension, with
+      headless runtime gates for GNOME Shell 46, 48, 50, and 51 (CI's
+      `gnome-e2e`). IBus input contexts are bound to the authenticated Shell
+      tracker for exact app identity.
+- [x] Live acceptance tooling: `scripts/gnome-live-certification.sh` and the
+      GNOME IBus acceptance runner record real-session evidence in the
+      acceptance matrix. No real-session run has been recorded yet.
 - [ ] Establish the supported GNOME/Mutter capture and injection path.
 - [ ] Test GTK, Electron, Firefox, Chromium, terminals, password fields, focus
       changes, and compositor/session restart.
@@ -49,6 +56,15 @@ safe to recommend for everyday desktop use.
 
 ### 3. Sway and Hyprland certification
 
+- [x] Focused-window tracking through Sway IPC and Hyprland's event socket,
+      so `app_filter` works on both (layer-surface focus handled on
+      Hyprland, including legacy layer events). Headless Sway E2E runs in CI;
+      Hyprland E2E is nested and developer-run only.
+- [x] input-method-v2 key pass-through on its own virtual keyboard (no EIS
+      server on either compositor); PIN/password fields are treated as
+      sensitive; evdev capture and wlroots output stay on the selected seat.
+- [x] Live certification tooling: `scripts/wlroots-live-certification.sh`
+      with real-application readback, including a Foot terminal client.
 - [ ] Certify the applicable input-method-v2, libei, and wlroots paths on
       representative versions.
 - [ ] Test text controls, terminals, Unicode, rapid input, shortcuts, focus
@@ -124,7 +140,8 @@ supported end state before broad adoption:
       reconnects.
 - [ ] Verify no input loss, stale expansion, unsafe replacement, stuck key,
       or restart-loop behavior.
-- [ ] Publish representative soak duration and results.
+- [ ] Publish representative soak duration and results. The 1.3.7 release
+      soak (`scripts/soak-daemon.sh`, 24 h) started 2026-12-03.
 - [x] Headless lifecycle soak against real output
       (`scripts/test-kwin-e2e.sh lifecycle-soak`, 2 minutes in CI;
       `E2E_SOAK_SECONDS` for longer runs). Each cycle checks the exact target
