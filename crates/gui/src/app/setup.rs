@@ -45,7 +45,7 @@ pub(super) fn current_guided_setup_backend(
     if daemon_reachable != Some(true) {
         return None;
     }
-    let status = wayexpand_core::DaemonStatus::parse(daemon_status);
+    let status = crate::runtime::parse_daemon_status(daemon_status);
     if status.status_schema() != Some(wayexpand_core::CONTROL_STATUS_SCHEMA)
         || !status.field_is_unique("source")
     {
@@ -1696,7 +1696,7 @@ impl GuiApp {
             self.status = Status::warning(self.strings.portal_reconnect_unavailable());
             return;
         }
-        let status = wayexpand_core::DaemonStatus::parse(&self.daemon_status);
+        let status = crate::runtime::parse_daemon_status(&self.daemon_status);
         if status.status_schema() != Some(wayexpand_core::CONTROL_STATUS_SCHEMA)
             || !status.field_is_unique("source")
         {

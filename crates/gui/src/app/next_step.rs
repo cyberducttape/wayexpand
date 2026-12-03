@@ -784,7 +784,7 @@ impl GuiApp {
         if self.daemon_reachable != Some(true) {
             return None;
         }
-        let status = wayexpand_core::DaemonStatus::parse(&self.daemon_status);
+        let status = crate::runtime::parse_daemon_status(&self.daemon_status);
         if status.status_schema() != Some(wayexpand_core::CONTROL_STATUS_SCHEMA) {
             return None;
         }

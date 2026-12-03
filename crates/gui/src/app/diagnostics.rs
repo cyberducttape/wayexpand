@@ -361,7 +361,7 @@ impl GuiApp {
             return None;
         }
         let diagnosis = wayexpand_core::ExpansionDiagnosis::from_status(
-            &wayexpand_core::DaemonStatus::parse(&self.daemon_status),
+            &crate::runtime::parse_daemon_status(&self.daemon_status),
         );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
