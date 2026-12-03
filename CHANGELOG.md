@@ -4,6 +4,8 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The daemon no longer logs about 700 xkbcommon-rs keymap parser warnings
+  each time it loads a keymap; `RUST_LOG` can still show them.
 - A user install registered system-wide for IBus no longer keeps running an
   old engine after an upgrade. Setup copies the engine to
   `/usr/local/libexec/wayexpand/` once, and an upgrade did not touch that
