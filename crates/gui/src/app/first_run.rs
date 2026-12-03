@@ -1388,6 +1388,7 @@ impl GuiApp {
                             self.daemon_reachable,
                             &self.daemon_status,
                             self.route_plan.as_ref(),
+                            self.ibus_route_active(),
                         );
                         if route_ready
                             && self

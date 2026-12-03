@@ -41,6 +41,7 @@ pub(super) fn current_guided_setup_backend(
     daemon_reachable: Option<bool>,
     daemon_status: &str,
     route_plan: Option<&wayexpand_backend_selection::RoutePlan>,
+    ibus_route_active: bool,
 ) -> Option<&'static str> {
     if daemon_reachable != Some(true) {
         return None;
@@ -52,6 +53,11 @@ pub(super) fn current_guided_setup_backend(
         return None;
     }
     let backend = match status.field("source")? {
+        // An app-scoped evdev daemon beside an active IBus route is IBus's
+        // terminal/browser companion; IBus is the typing route.
+        "evdev" if ibus_route_active && status.bool_field("terminal_apps_only") == Some(true) => {
+            return Some("ibus");
+        }
         "evdev" => "evdev",
         "input-method" | "input-method-v2" => "input-method",
         // The control-only service is not a typing route. IBus readiness and
@@ -622,6 +628,7 @@ impl GuiApp {
             self.daemon_reachable,
             &self.daemon_status,
             self.route_plan.as_ref(),
+            self.ibus_route_active(),
         );
         if !ibus_route {
             if let Some(backend) = current_backend.filter(|backend| *backend != "ibus") {
@@ -2368,6 +2375,24 @@ pub(crate) fn onboarding_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_evdev_beside_active_ibus_is_the_ibus_route() {
+        let status = format!(
+            "status_schema={}\nsource=evdev\nterminal_apps_only=true\n",
+            wayexpand_core::CONTROL_STATUS_SCHEMA
+        );
+        assert_eq!(
+            super::current_guided_setup_backend(Some(true), &status, None, true),
+            Some("ibus")
+        );
+        // Without an active IBus route the scoped daemon is not relabelled;
+        // with no route plan it is not offered as a guided route either.
+        assert_eq!(
+            super::current_guided_setup_backend(Some(true), &status, None, false),
+            None
+        );
+    }
 
     #[test]
     fn first_run_consent_explains_interleaving_risk_and_no_retry() {

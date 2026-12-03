@@ -577,6 +577,7 @@ impl GuiApp {
             self.daemon_reachable,
             &self.daemon_status,
             self.route_plan.as_ref(),
+            self.ibus_route_active(),
         );
         recommends_ibus && configured_backend.is_some_and(|backend| backend != "ibus")
     }
@@ -876,6 +877,7 @@ impl GuiApp {
             self.daemon_reachable,
             &self.daemon_status,
             self.route_plan.as_ref(),
+            self.ibus_route_active(),
         );
         let ibus_route = situation.gnome_ibus
             || situation.ibus_route_expected

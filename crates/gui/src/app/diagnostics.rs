@@ -1689,6 +1689,7 @@ impl GuiApp {
                     self.daemon_reachable,
                     &self.daemon_status,
                     self.route_plan.as_ref(),
+                    self.ibus_route_active(),
                 );
                 if route.setup_backend() == "ibus"
                     && current_backend.is_some_and(|backend| backend != "ibus")
