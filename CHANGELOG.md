@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand setup --backend ibus --terminals` and the `--evdev-apps` browser
+  fallback now enable `terminal_paste = "multiline"` when they first set up
+  the evdev handoff, so a fresh KDE setup pastes multi-line snippets in
+  terminals and pastes into browsers without hand-editing the config. An
+  existing paste mode, or a later explicit `"off"`, is left alone.
 - Browsers and other apps in `raw_capture_apps` now receive replacements
   through the clipboard with Ctrl+V whenever `terminal_paste` is enabled,
   instead of synthetic typing. No extra setup is needed; if the clipboard is

@@ -1381,6 +1381,7 @@ struct ConfigMutationJournal {
     original_terminal_apps: Vec<String>,
     original_raw_capture_apps: Vec<String>,
     original_raw_capture_fallback_enabled: bool,
+    original_terminal_paste: wayexpand_core::TerminalPaste,
     last_written_revision: Option<wayexpand_core::ConfigRevision>,
     write_attempted: bool,
     replacement_authorization_granted: bool,
@@ -1404,6 +1405,7 @@ impl ConfigMutationJournal {
                 .config
                 .settings
                 .raw_capture_fallback_enabled,
+            original_terminal_paste: loaded.config.settings.terminal_paste,
             last_written_revision: None,
             write_attempted: false,
             replacement_authorization_granted: false,
@@ -1429,6 +1431,7 @@ impl ConfigMutationJournal {
             loaded.config.settings.raw_capture_apps != self.original_raw_capture_apps;
         let raw_capture_changed = loaded.config.settings.raw_capture_fallback_enabled
             != self.original_raw_capture_fallback_enabled;
+        let paste_changed = loaded.config.settings.terminal_paste != self.original_terminal_paste;
         if self
             .last_written_revision
             .as_ref()
@@ -1459,6 +1462,11 @@ impl ConfigMutationJournal {
             if raw_apps_changed {
                 remaining.push(format!(
                     "settings.raw_capture_apps remains changed because {reason}"
+                ));
+            }
+            if paste_changed {
+                remaining.push(format!(
+                    "settings.terminal_paste remains changed because {reason}"
                 ));
             }
             if remaining.is_empty() {
@@ -1496,6 +1504,9 @@ impl ConfigMutationJournal {
         if raw_apps_changed {
             restored.push("settings.raw_capture_apps was restored".into());
         }
+        if paste_changed {
+            restored.push("settings.terminal_paste was restored".into());
+        }
         if restored.is_empty() {
             restored.push("the original configuration source snapshot was restored".into());
         }
@@ -1512,6 +1523,7 @@ fn ensure_terminal_apps(journal: &mut ConfigMutationJournal) -> Result<(Vec<Stri
     if !changed {
         return Ok((config.settings.terminal_apps, false));
     }
+    let paste_enabled = config.settings.terminal_paste != loaded.config.settings.terminal_paste;
     config.validate().map_err(|error| {
         config_error(format!(
             "configuration invalid after edit: {}",
@@ -1535,6 +1547,9 @@ fn ensure_terminal_apps(journal: &mut ConfigMutationJournal) -> Result<(Vec<Stri
         "Configured app-scoped evdev ownership for {} terminal app IDs",
         config.settings.terminal_apps.len()
     ));
+    if paste_enabled {
+        step(CLIPBOARD_PASTE_STEP);
+    }
     Ok((config.settings.terminal_apps, true))
 }
 
@@ -1552,10 +1567,25 @@ fn enable_terminal_evdev_handoff(config: &mut Config) -> bool {
     // even when a terminal advertises surrounding-text support.
     if !config.settings.raw_capture_fallback_enabled {
         config.settings.raw_capture_fallback_enabled = true;
+        enable_default_clipboard_paste(config);
         changed = true;
     }
     changed
 }
+
+/// On the first evdev handoff, turn on clipboard paste so multi-line
+/// snippets work in terminals and browsers get one atomic Ctrl+V instead of
+/// synthetic typing. Only called when the handoff is newly enabled, so a
+/// later explicit `terminal_paste = "off"` survives re-running setup.
+fn enable_default_clipboard_paste(config: &mut Config) -> bool {
+    if config.settings.terminal_paste != wayexpand_core::TerminalPaste::Off {
+        return false;
+    }
+    config.settings.terminal_paste = wayexpand_core::TerminalPaste::Multiline;
+    true
+}
+
+const CLIPBOARD_PASTE_STEP: &str = "Enabled clipboard paste for terminals and browsers (terminal_paste = \"multiline\"); choose \"Off: type\" under terminal paste in Settings to type instead";
 
 /// IBus replacement is verified but not atomic, which the default
 /// `compatibility_mode = "off"` refuses. Ask for that consent explicitly;
@@ -2509,6 +2539,9 @@ fn prepare_evdev_apps(
             ))
         })?;
         config_journal.note_write(revision);
+        if config.settings.terminal_paste != loaded.config.settings.terminal_paste {
+            step(CLIPBOARD_PASTE_STEP);
+        }
     }
     let raw_capture_app_count = config.settings.raw_capture_apps.len();
     let terminal_app_count = config.settings.terminal_apps.len();
@@ -2637,6 +2670,9 @@ fn apply_evdev_browser_defaults(config: &mut Config) -> (bool, bool) {
     };
     let was_enabled = config.settings.raw_capture_fallback_enabled;
     config.settings.raw_capture_fallback_enabled = true;
+    if !was_enabled {
+        enable_default_clipboard_paste(config);
+    }
     (seeded_defaults || !was_enabled, seeded_defaults)
 }
 
@@ -3601,9 +3637,39 @@ terminal_apps = ["app_id_exact:com.example.Terminal"]
             ["app_id_exact:com.example.Terminal"]
         );
         assert!(config.settings.raw_capture_fallback_enabled);
+        assert_eq!(
+            config.settings.terminal_paste,
+            wayexpand_core::TerminalPaste::Multiline
+        );
         config.validate().unwrap();
 
         assert!(!enable_terminal_evdev_handoff(&mut config));
+    }
+
+    #[test]
+    fn setup_enables_clipboard_paste_only_on_the_first_handoff() {
+        use wayexpand_core::TerminalPaste;
+        // An explicit mode is never replaced.
+        let mut always = Config::parse("[settings]\nterminal_paste = \"always\"\n").unwrap();
+        assert!(enable_terminal_evdev_handoff(&mut always));
+        assert_eq!(always.settings.terminal_paste, TerminalPaste::Always);
+
+        // Once the handoff exists, re-running setup keeps a later "off".
+        let mut configured = Config::parse(
+            "[settings]\nraw_capture_fallback_enabled = true\nterminal_apps = [\"kitty\"]\n",
+        )
+        .unwrap();
+        assert!(!enable_terminal_evdev_handoff(&mut configured));
+        assert_eq!(configured.settings.terminal_paste, TerminalPaste::Off);
+        let _ = apply_evdev_browser_defaults(&mut configured);
+        assert_eq!(configured.settings.terminal_paste, TerminalPaste::Off);
+
+        // The browser fallback enables it when it creates the handoff.
+        let mut fresh =
+            Config::parse("[[expansion]]\ntrigger = \":x\"\nreplacement = \"y\"\n").unwrap();
+        let _ = apply_evdev_browser_defaults(&mut fresh);
+        assert_eq!(fresh.settings.terminal_paste, TerminalPaste::Multiline);
+        fresh.validate().unwrap();
     }
 
     #[test]
