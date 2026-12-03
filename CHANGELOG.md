@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GUI's IBus route summary no longer says "Not ready" forever on a
+  working route. Its target-insertion check can never pass, so the summary
+  always named it; per-field evidence is now listed without blocking the
+  summary.
 - The editor's insertion plan says a snippet will be pasted through the
   clipboard on the app-scoped evdev route with terminal paste on, instead
   of "copy and paste manually" for anything longer than the keystroke limit.
