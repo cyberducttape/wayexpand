@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The recovered-crash rule for the KDE IBus helper also accepts keys
+  counted by an engine session that started after the crash. Retained field
+  records age out, so a working route was flagged again once none of them
+  showed recent keys.
 - The GUI's IBus route summary no longer says "Not ready" forever on a
   working route. Its target-insertion check can never pass, so the summary
   always named it; per-field evidence is now listed without blocking the
