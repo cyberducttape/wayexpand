@@ -24,6 +24,11 @@ fn setup_command_timeout(program: &str, arguments: &[&str]) -> Duration {
         && (joined.contains("daemon-reload") || joined.contains("enable"))
     {
         Duration::from_secs(20)
+    } else if program == "pkexec" {
+        // Waits for a person to notice the desktop prompt and type a
+        // password; 30 seconds made the IBus system integration fail before
+        // most people could answer.
+        Duration::from_secs(300)
     } else {
         DEFAULT_SETUP_COMMAND_TIMEOUT
     }
@@ -360,6 +365,10 @@ mod timeout_tests {
         assert_eq!(
             setup_command_timeout("unknown", &["operation"]),
             Duration::from_secs(30)
+        );
+        assert_eq!(
+            setup_command_timeout("pkexec", &["/usr/bin/install", "-D"]),
+            Duration::from_secs(300)
         );
     }
 }
