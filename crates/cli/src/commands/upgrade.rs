@@ -315,6 +315,7 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
         if crate::setup::run_setup_command("systemctl", &["--user", "is-active", "--quiet", broker])
             .is_ok_and(|status| status.success())
         {
+            reload_user_units();
             let status =
                 crate::setup::run_setup_command("systemctl", &["--user", "restart", broker])?;
             if !status.success()
@@ -343,6 +344,7 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
     let Some(unit) = service else {
         bail!("{}", runnable_cli_text("daemon route is not mapped to a managed user service; restart it using its owner, then run `wayexpand upgrade --check`"))
     };
+    reload_user_units();
     let status = crate::setup::run_setup_command("systemctl", &["--user", "restart", unit])?;
     if !status.success() {
         if rollback_file.is_file() {
@@ -556,6 +558,18 @@ fn upgrade_mutation_cli_identity_is_valid(
     action != "--apply" || !content_addressed_install || cli_matches_current_install == Some(true)
 }
 
+/// The installer rewrites the user units with each payload. Without a reload,
+/// systemd restarts the service from the unit it loaded earlier and warns that
+/// the unit file changed on disk.
+fn reload_user_units() {
+    match crate::setup::run_setup_command("systemctl", &["--user", "daemon-reload"]) {
+        Ok(status) if status.success() => {}
+        _ => eprintln!(
+            "warning: `systemctl --user daemon-reload` failed; the restart may use the previously loaded unit files"
+        ),
+    }
+}
+
 /// Print what to do about IBus engines from an older build, if anything.
 fn print_ibus_engine_restart_guidance(processes: &[crate::setup_ibus::StaleEngineProcess]) {
     // The shared IBus component launches a root-owned copy of the engine
@@ -668,6 +682,7 @@ fn restore_previous_install(
     std::os::unix::fs::symlink(target, &temp)?;
     fs::rename(&temp, current)?;
     fs::File::open(library)?.sync_all()?;
+    reload_user_units();
     if let Some(unit) = service {
         let status = crate::setup::run_setup_command("systemctl", &["--user", "restart", unit])?;
         if !status.success() {

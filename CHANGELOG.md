@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand upgrade --apply` and `--rollback` reload the user units before
+  restarting the service. The installer rewrites the units with each
+  payload, so the restart used the previously loaded unit and systemd
+  warned that the unit file had changed on disk.
 - Setup waits up to 5 minutes for the administrator authorization prompt
   when installing the IBus system integration. It gave up after 30 seconds,
   often before the user could find the prompt and type a password.
