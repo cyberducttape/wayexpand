@@ -2002,7 +2002,11 @@ fn surrounding_text_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
         .recent_fields
         .iter()
         .filter(|field| {
-            field.focused && field.content_type == crate::telemetry::IbusContentTypeState::Normal
+            field.focused
+                && field.content_type == crate::telemetry::IbusContentTypeState::Normal
+                // The app-scoped evdev route expands in these apps; their
+                // missing surrounding text is not an IBus readiness failure.
+                && !field.is_owned_by_evdev()
         })
         .collect::<Vec<_>>();
     if normal_fields
@@ -2575,6 +2579,43 @@ mod tests {
         let unknown = surrounding_text_check(Some(&no_field_activity));
         assert_eq!(unknown.state, IbusCheckState::Unknown);
         assert_eq!(unknown.problem_id, None);
+    }
+
+    #[test]
+    fn fields_owned_by_the_evdev_route_do_not_fail_ibus_replacement_readiness() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let terminal = telemetry.focus_in(None);
+        telemetry.content_type(Some(terminal), false);
+        telemetry.capabilities(Some(terminal), false);
+        for _ in 0..3 {
+            telemetry.key_owned_by_evdev(Some(terminal));
+        }
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        let field = reading.status.recent_fields.last().unwrap();
+        assert_eq!(field.keys, 3);
+        assert_eq!(field.keys_owned_by_evdev, 3);
+        assert_eq!(
+            crate::IbusFieldVerdict::of(field),
+            crate::IbusFieldVerdict::EvdevRoute
+        );
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Unknown
+        );
+
+        // A key IBus itself captured in the same field is still judged.
+        telemetry.key(Some(terminal), true);
+        let mixed = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&mixed)).state,
+            IbusCheckState::Fail
+        );
     }
 
     #[test]

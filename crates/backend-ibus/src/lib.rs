@@ -691,7 +691,9 @@ impl IbusEngineAdapter {
     /// `org.freedesktop.IBus.Engine.ProcessKeyEvent`.
     pub fn process_key_event(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusKeyResult {
         self.expire_cached_command_output();
-        if state & IBUS_RELEASE_MASK == 0 {
+        if state & IBUS_RELEASE_MASK == 0 && self.engine.evdev_fallback_owns_focus() {
+            self.note(|telemetry, field| telemetry.key_owned_by_evdev(field));
+        } else if state & IBUS_RELEASE_MASK == 0 {
             let captured = self.enabled
                 && self.capability_block.is_none()
                 && self.advertises_surrounding_text()

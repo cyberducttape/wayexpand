@@ -370,13 +370,17 @@ verified rather than merely free of hard failures.
   `refusals`, `output_failures`), and `recent_fields` (up to 8, newest last)
   with `content_type` (`unknown`, `normal`, `sensitive`),
   `surrounding_capability`, `surrounding_reports`, `surrounding_nonempty`,
-  `keys`, `keys_without_capture`, `expansions`, `refusals` (counts for
+  `keys`, `keys_without_capture`, `keys_owned_by_evdev` (keys IBus left to
+  the app-scoped evdev route; absent from older engines), `expansions`,
+  `refusals` (counts for
   `no_surrounding_capability`, `surrounding_text_empty`,
   `surrounding_text_unknown`, `surrounding_text_mismatch`, `policy`),
   `last_refusal`, and a derived `verdict` (`output-emitted-unverified`,
   `replacement-context-observed`,
   `no-content-type`, `sensitive`, `no-surrounding-text`, `text-mismatch`,
-  `refused-by-policy`, `idle`) with an `explanation`.
+  `refused-by-policy`, `idle`, `handled-by-evdev-route`) with an
+  `explanation`. A focused field whose keys all went to the evdev route is not
+  used to judge `surrounding-text`.
 - `other_route` (object): `scope` (`none`, `app-scoped`, `control-only`,
   `everywhere`, `unknown`) of a running WayExpand capture daemon, from its
   `terminal_apps_only` status field, with `state`, `detail`, and `fix`. A
