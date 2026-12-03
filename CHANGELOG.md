@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand setup` now treats an app-scoped evdev daemon running beside
+  the selected WayExpand IBus engine as the IBus route. It used to report
+  the companion as the selected evdev route, and a repair run of
+  `setup --apply` would have reconfigured evdev as the typing route.
+- A complete clipboard paste is logged at info level. Every successful
+  terminal or browser paste used to log a warning to inspect the text.
 - The GUI menu now opens Quick Picker in copy-only mode when clipboard use is
   allowed, so users can reopen it without first configuring a desktop shortcut.
 - `scripts/wlroots-live-certification.sh` guides a reviewer through live
