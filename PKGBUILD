@@ -1,6 +1,6 @@
 # Maintainer: Stephan Loesevitz <stephan.loesevitz at gmail dot com>
 pkgname=wayexpand
-pkgver=1.3.6
+pkgver=1.3.7
 pkgrel=1
 pkgdesc="A privacy-first, Wayland-native text expander for Linux"
 arch=('x86_64' 'aarch64')
@@ -24,8 +24,8 @@ optdepends=(
     'wl-clipboard: for the certification harness clipboard scenarios'
     'polkit: for action-specific authorization of broker actions'
 )
-source=("https://github.com/cyberducttape/wayexpand/releases/download/1.3.6/wayexpand-1.3.6.tar.gz")
-sha256sums=('6cd12421cbcb9952efa7916dcd2aa27bdac0d9fcf8eedc9a1ecd27491511b6d2')
+source=("https://github.com/cyberducttape/wayexpand/releases/download/1.3.7/wayexpand-1.3.7.tar.gz")
+sha256sums=('bb8ccf2ff063b794a5d32278784c10114b5ae24a98bfa636c8bbb7c7642911c9')
 conflicts=('wayexpand-git')
 
 prepare() {
