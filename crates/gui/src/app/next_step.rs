@@ -1286,7 +1286,7 @@ mod tests {
         ] {
             let state = Situation {
                 recent_outcome: Some(outcome),
-                ..verified.clone()
+                ..verified
             };
             assert_eq!(next_step(&state), next_step(&verified), "{outcome:?}");
         }
