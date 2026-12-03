@@ -238,7 +238,7 @@ pub(crate) fn permission_health(
     capabilities: Option<&crate::runtime::DaemonCapabilities>,
     daemon_status: &str,
 ) -> String {
-    let status = wayexpand_core::DaemonStatus::parse(daemon_status);
+    let status = crate::runtime::parse_daemon_status(daemon_status);
     let source = status.field("source").unwrap_or_default();
     let output_backend = status.field("backend").unwrap_or_default();
     if source.is_empty() || output_backend.is_empty() {

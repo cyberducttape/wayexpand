@@ -922,6 +922,7 @@ recovery_action_failed = "Das hat nicht funktioniert; nichts wurde ersetzt: {err
 route_fit_too_long_hint = "Dieses Snippet tippt {chars} Zeichen; Ihr aktueller Eingabeweg akzeptiert höchstens {max}. WayExpand lehnt es ab, bevor etwas geändert wird. Kürzen Sie es, erhöhen Sie keystroke_max_chars in den Einstellungen oder fügen Sie es mit der Schnellauswahl ein."
 route_fit_cannot_type_hint = "Ihr aktueller Eingabeweg kann Zeichen {position} dieses Snippets nicht tippen. WayExpand lehnt es ab, bevor etwas geändert wird; fügen Sie es mit der Schnellauswahl ein oder richten Sie einen Eingabeweg mit voller Unicode-Unterstützung ein."
 route_badge_too_long = "zu lang"
+insertion_plan_scoped_paste = "Plan: über die Zwischenablage einfügen. Die app-bezogene evdev-Route fügt Ersetzungen in ihren Terminals und Browsern per Einfügen ein; die Ersetzung ist nicht atomar und das Ergebnis in der Anwendung bleibt unbestätigt."
 route_badge_cannot_type = "nicht tippbar"
 route_badge_cursor = "kein Cursor"
 route_badge_layout = "Layout"

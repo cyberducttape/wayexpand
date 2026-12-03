@@ -922,6 +922,7 @@ recovery_action_failed = "Itu tidak berhasil, dan tidak ada yang diganti: {error
 route_fit_too_long_hint = "Cuplikan ini mengetik {chars} karakter; jalur pengetikan Anda saat ini menerima paling banyak {max}. WayExpand menolaknya sebelum mengubah apa pun. Persingkat, naikkan keystroke_max_chars di Pengaturan, atau gunakan Pemilih Cepat untuk menempelkannya."
 route_fit_cannot_type_hint = "Jalur pengetikan Anda saat ini tidak dapat mengetik karakter ke-{position} cuplikan ini. WayExpand menolaknya sebelum mengubah apa pun; gunakan Pemilih Cepat untuk menempelkannya, atau siapkan jalur dengan dukungan Unicode penuh."
 route_badge_too_long = "terlalu panjang"
+insertion_plan_scoped_paste = "Rencana: tempel melalui papan klip. Rute evdev berlingkup aplikasi menempelkan pengganti di terminal dan peramban yang dilayaninya; penggantian tidak atomik dan hasil di aplikasi tetap belum terverifikasi."
 route_badge_cannot_type = "tak bisa diketik"
 route_badge_cursor = "tanpa kursor"
 route_badge_layout = "tata letak"

@@ -286,15 +286,22 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
     }
     let field = || {
         // A transaction result is more specific than the most recent field's
-        // general capability state, and must not be hidden by it.
-        if let Some(outcome) = s.recent_outcome {
+        // general capability state, and must not be hidden by it. A clean
+        // success is not a problem to inspect: it leaves the general
+        // verification step below (test once in a real application, or
+        // nothing once that is verified) instead of warning that output
+        // "may not have appeared" after every successful expansion.
+        let actionable_outcome = s
+            .recent_outcome
+            .filter(|outcome| !matches!(outcome, O::Expanded | O::ClipboardTransferObserved));
+        if let Some(outcome) = actionable_outcome {
             match outcome {
                 O::Partial => Some((Problem::PartialOutput, Action::InspectText)),
-                O::Unknown
-                | O::Expanded
-                | O::ExpandedCursorMisplaced
-                | O::ClipboardTransferObserved => {
+                O::Unknown | O::ExpandedCursorMisplaced => {
                     Some((Problem::OutputUnverified, Action::InspectText))
+                }
+                O::Expanded | O::ClipboardTransferObserved => {
+                    unreachable!("clean successes are filtered above")
                 }
                 O::ClipboardTransferObservedCursorUnplaced => {
                     Some((Problem::OutputUnverified, Action::InspectText))
@@ -580,6 +587,7 @@ impl GuiApp {
             self.daemon_reachable,
             &self.daemon_status,
             self.route_plan.as_ref(),
+            self.ibus_route_active(),
         );
         recommends_ibus && configured_backend.is_some_and(|backend| backend != "ibus")
     }
@@ -787,7 +795,7 @@ impl GuiApp {
         if self.daemon_reachable != Some(true) {
             return None;
         }
-        let status = wayexpand_core::DaemonStatus::parse(&self.daemon_status);
+        let status = crate::runtime::parse_daemon_status(&self.daemon_status);
         if status.status_schema() != Some(wayexpand_core::CONTROL_STATUS_SCHEMA) {
             return None;
         }
@@ -879,6 +887,7 @@ impl GuiApp {
             self.daemon_reachable,
             &self.daemon_status,
             self.route_plan.as_ref(),
+            self.ibus_route_active(),
         );
         let ibus_route = situation.gnome_ibus
             || situation.ibus_route_expected
@@ -1262,6 +1271,64 @@ mod tests {
         assert_eq!(
             next_step(&current),
             Some((Problem::TerminalFocusUnknown, Action::QuickPicker))
+        );
+    }
+
+    #[test]
+    fn a_clean_success_asks_for_a_real_test_not_an_inspection() {
+        let unverified = Situation {
+            daemon_reachable: Some(true),
+            build: Some(DaemonBuildState::Current),
+            route_state: Some(RouteState::Connected),
+            replacement_allowed: true,
+            recent_outcome: Some(wayexpand_core::OutcomeKind::ClipboardTransferObserved),
+            ..Situation::default()
+        };
+        assert_eq!(
+            next_step(&unverified),
+            Some((
+                Problem::ApplicationDeliveryUnverified,
+                Action::TestInApplication
+            ))
+        );
+        let unknown = Situation {
+            recent_outcome: Some(wayexpand_core::OutcomeKind::Unknown),
+            ..unverified
+        };
+        assert_eq!(
+            next_step(&unknown),
+            Some((Problem::OutputUnverified, Action::InspectText))
+        );
+    }
+
+    #[test]
+    fn verified_delivery_is_not_followed_by_a_banner_after_each_success() {
+        let verified = Situation {
+            daemon_reachable: Some(true),
+            build: Some(DaemonBuildState::Current),
+            route_state: Some(RouteState::Connected),
+            replacement_allowed: true,
+            application_delivery_verified: true,
+            ..Situation::default()
+        };
+        for outcome in [
+            wayexpand_core::OutcomeKind::Expanded,
+            wayexpand_core::OutcomeKind::ClipboardTransferObserved,
+        ] {
+            let state = Situation {
+                recent_outcome: Some(outcome),
+                ..verified
+            };
+            assert_eq!(next_step(&state), next_step(&verified), "{outcome:?}");
+        }
+        // A partial write is never hidden by an earlier successful test.
+        let partial = Situation {
+            recent_outcome: Some(wayexpand_core::OutcomeKind::Partial),
+            ..verified
+        };
+        assert_eq!(
+            next_step(&partial),
+            Some((Problem::PartialOutput, Action::InspectText))
         );
     }
 

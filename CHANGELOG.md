@@ -4,6 +4,25 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GUI's IBus route summary no longer says "Not ready" forever on a
+  working route. Its target-insertion check can never pass, so the summary
+  always named it; per-field evidence is now listed without blocking the
+  summary.
+- The editor's insertion plan says a snippet will be pasted through the
+  clipboard on the app-scoped evdev route with terminal paste on, instead
+  of "copy and paste manually" for anything longer than the keystroke limit.
+- The GUI treats an app-scoped evdev daemon beside an active IBus route as
+  the IBus route, and no longer asks to inspect the text after every clean
+  expansion once delivery has been verified in an application.
+- The GUI no longer reports a matching daemon as an unverified build. Since
+  1.3.6 it parsed the daemon status in the form it keeps for display, which
+  hides every field, so the build check always failed. The same flaw also
+  disabled permission health, portal reconnection, next-step advice and the
+  recent-expansion diagnosis.
+- Snippet badges and the editor preview no longer say "too long" for the
+  app-scoped evdev companion when terminal paste is on. The daemon reports
+  the keystroke limit whenever an app it does not serve has focus, but it
+  pastes in every app it serves.
 - `wayexpand doctor` no longer fails every working IBus route. Its target
   insertion check can never pass (IBus clients do not confirm the resulting
   text), and doctor counted its "not verified" states as route problems,

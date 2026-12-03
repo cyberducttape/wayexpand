@@ -361,7 +361,7 @@ impl GuiApp {
             return None;
         }
         let diagnosis = wayexpand_core::ExpansionDiagnosis::from_status(
-            &wayexpand_core::DaemonStatus::parse(&self.daemon_status),
+            &crate::runtime::parse_daemon_status(&self.daemon_status),
         );
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1689,6 +1689,7 @@ impl GuiApp {
                     self.daemon_reachable,
                     &self.daemon_status,
                     self.route_plan.as_ref(),
+                    self.ibus_route_active(),
                 );
                 if route.setup_backend() == "ibus"
                     && current_backend.is_some_and(|backend| backend != "ibus")
@@ -2833,17 +2834,23 @@ impl GuiApp {
                     palette.danger,
                 ),
                 IbusCheckState::Warn | IbusCheckState::Unknown | IbusCheckState::Skip => {
-                    let incomplete = report
-                        .checks
-                        .iter()
-                        .find(|check| {
-                            matches!(check.state, IbusCheckState::Warn | IbusCheckState::Unknown)
-                        })
-                        .map_or("operational verification", |check| check.title);
-                    (
-                        self.strings.ibus_route_not_ready(incomplete),
-                        palette.warning,
-                    )
+                    // Target insertion can never pass (IBus clients do not
+                    // confirm the resulting text), and field evidence depends
+                    // on which field was used last. Neither makes the route
+                    // "not ready"; per-field results are listed below.
+                    match report.checks.iter().find(|check| {
+                        matches!(check.state, IbusCheckState::Warn | IbusCheckState::Unknown)
+                            && !matches!(
+                                check.id,
+                                "field-input" | "surrounding-text" | "target-insertion"
+                            )
+                    }) {
+                        Some(check) => (
+                            self.strings.ibus_route_not_ready(check.title),
+                            palette.warning,
+                        ),
+                        None => (self.strings.ibus_route_ready().to_owned(), palette.success),
+                    }
                 }
             }
         };
