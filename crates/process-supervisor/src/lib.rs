@@ -372,15 +372,19 @@ fn kill_if_escaped(pid: u32, me: u32, expected_cgroup: &str) {
 /// Before the command cgroup is killed, kill processes that left it but whose
 /// live parent chain still proves they descend from the command. This works in
 /// shared service cgroups too, because it never relies on cgroup membership
-/// alone.
+/// alone. Processes still inside `command` are left to its `cgroup.kill`; only
+/// real escapees are reported.
 #[cfg(target_os = "linux")]
-fn sweep_command_descendants(root: &std::path::Path, owner_pid: u32) {
+fn sweep_command_descendants(root: &std::path::Path, command: &std::path::Path, owner_pid: u32) {
     let Ok(relative) = root.strip_prefix("/sys/fs/cgroup") else {
         return;
     };
     let expected_root = format!("/{}", relative.display());
     let mut pids = Vec::new();
     collect_cgroup_pids(root, &mut pids);
+    let mut contained = Vec::new();
+    collect_cgroup_pids(command, &mut contained);
+    pids.retain(|pid| !contained.contains(pid));
     sweep_owned_pids(
         pids,
         owner_pid,
@@ -1082,7 +1086,7 @@ impl ChildSupervisor {
             // Child, so /proc can prove live ancestry before cgroup.kill
             // terminates the command and orphans its descendants.
             if let (Some(owner_pid), Some(root)) = (self.pid, cgroup.path.parent()) {
-                sweep_command_descendants(root, owner_pid);
+                sweep_command_descendants(root, &cgroup.path, owner_pid);
             }
             if let Err(error) = cgroup.kill_and_remove() {
                 let total = KILL_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
