@@ -220,8 +220,8 @@ sent yet; once WayExpand has it, the picker stays until the result is known.
 **Copy and paste** is used otherwise, and that is the common case today: none
 of the standard routes in the [support matrix](SUPPORT_MATRIX.md) currently
 combines atomic output with exact window identity (KDE's evdev/libei route
-tracks windows but types non-atomically; the IBus and input-method-v2 routes
-are atomic or text-committing but declare no window tracker for the picker).
+tracks windows but types non-atomically; IBus commits text non-atomically, and
+window identity is available only where a trusted compositor tracker is active).
 So the picker is often copy-only even when the service and desktop
 integration are running. Enter copies the snippet, and the window stays open so
 the clipboard remains available; press Esc when done. An enforced organization

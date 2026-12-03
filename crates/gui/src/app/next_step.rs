@@ -334,6 +334,9 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
                     Some((Problem::OutputUnverified, Action::InspectText))
                 }
                 V::Idle => Some((Problem::IbusInputNotObserved, Action::TestInApplication)),
+                // The app-scoped evdev route owns this app; IBus readiness
+                // does not apply and the daemon's own outcomes are used.
+                V::EvdevRoute => None,
                 V::ReplacementContextObserved
                     if s.ibus_latest_match
                         == Some(wayexpand_backend_ibus::telemetry::IbusLatestMatch::NoMatch) =>

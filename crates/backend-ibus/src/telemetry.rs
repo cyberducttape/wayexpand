@@ -106,10 +106,22 @@ pub struct IbusFieldActivity {
     pub latest_match: IbusLatestMatch,
     /// Keys passed through untouched because capture was off or sensitive.
     pub keys_without_capture: u64,
+    /// Keys IBus left to the app-scoped evdev route because the focused app
+    /// is in `terminal_apps` or an enabled `raw_capture_apps`. Also counted
+    /// in `keys` and `keys_without_capture`.
+    #[serde(default)]
+    pub keys_owned_by_evdev: u64,
     pub expansions: u64,
     pub refusals: IbusRefusalCounts,
     pub last_refusal: Option<IbusRefusal>,
     pub output_failures: u64,
+}
+
+impl IbusFieldActivity {
+    /// Whether the app-scoped evdev route owned every key in this field.
+    pub fn is_owned_by_evdev(&self) -> bool {
+        self.keys > 0 && self.keys_owned_by_evdev == self.keys
+    }
 }
 
 /// Content-free result of the latest captured key evaluated by the matcher.
@@ -453,6 +465,15 @@ impl IbusTelemetry {
         });
     }
 
+    /// A key IBus passed through because the app-scoped evdev route owns
+    /// the focused app; that route, not IBus, expands there.
+    pub fn key_owned_by_evdev(&self, field: Option<u64>) {
+        self.key(field, false);
+        self.update_field(field, |field| {
+            field.keys_owned_by_evdev = field.keys_owned_by_evdev.saturating_add(1);
+        });
+    }
+
     pub fn key(&self, field: Option<u64>, captured: bool) {
         self.update(|state| state.status.totals.keys = state.status.totals.keys.saturating_add(1));
         self.update_field(field, |field| {
@@ -671,10 +692,15 @@ pub enum IbusFieldVerdict {
     Policy,
     /// The engine saw no keys in this field.
     Idle,
+    /// Every key went to the app-scoped evdev route, which owns this app.
+    EvdevRoute,
 }
 
 impl IbusFieldVerdict {
     pub fn of(field: &IbusFieldActivity) -> Self {
+        if field.is_owned_by_evdev() {
+            return Self::EvdevRoute;
+        }
         match field.latest_match {
             IbusLatestMatch::OutputSubmitted => return Self::OutputEmittedUnverified,
             IbusLatestMatch::NoMatch | IbusLatestMatch::Refused => {}
@@ -724,6 +750,7 @@ impl IbusFieldVerdict {
             Self::Mismatch => "text-mismatch",
             Self::Policy => "refused-by-policy",
             Self::Idle => "idle",
+            Self::EvdevRoute => "handled-by-evdev-route",
         }
     }
 
@@ -745,6 +772,7 @@ impl IbusFieldVerdict {
                 "organization policy, compatibility consent, or the configured non-atomic output-length limit refused the replacement; see `wayexpand doctor --security` and review `keystroke_max_chars` for longer text"
             }
             Self::Idle => "no keys were seen in this field",
+            Self::EvdevRoute => "this app is assigned to the app-scoped evdev route (settings.terminal_apps or raw_capture_apps), which expands here instead of IBus",
         }
     }
 }

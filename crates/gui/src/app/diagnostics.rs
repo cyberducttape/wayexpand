@@ -3063,7 +3063,8 @@ impl GuiApp {
                         palette.muted
                     }
                     wayexpand_backend_ibus::IbusFieldVerdict::Sensitive
-                    | wayexpand_backend_ibus::IbusFieldVerdict::Idle => palette.muted,
+                    | wayexpand_backend_ibus::IbusFieldVerdict::Idle
+                    | wayexpand_backend_ibus::IbusFieldVerdict::EvdevRoute => palette.muted,
                     _ => palette.warning,
                 };
                 ui.horizontal_wrapped(|ui| {
