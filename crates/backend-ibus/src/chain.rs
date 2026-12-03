@@ -1997,18 +1997,31 @@ fn surrounding_text_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             Some("focus a normal text field, run `wayexpand ibus watch --seconds 30`, type harmless text, then rerun `wayexpand ibus status`".into()),
         );
     };
-    let normal_fields = reading
+    let typed_normal = |field: &&crate::telemetry::IbusFieldActivity| {
+        field.content_type == crate::telemetry::IbusContentTypeState::Normal
+            // The app-scoped evdev route expands in these apps; their
+            // missing surrounding text is not an IBus readiness failure.
+            && !field.is_owned_by_evdev()
+    };
+    let mut normal_fields = reading
         .status
         .recent_fields
         .iter()
-        .filter(|field| {
-            field.focused
-                && field.content_type == crate::telemetry::IbusContentTypeState::Normal
-                // The app-scoped evdev route expands in these apps; their
-                // missing surrounding text is not an IBus readiness failure.
-                && !field.is_owned_by_evdev()
-        })
+        .filter(|field| field.focused)
+        .filter(typed_normal)
         .collect::<Vec<_>>();
+    // The command is usually run from a terminal, which takes focus from the
+    // field the user just typed in. When the focused field has seen no keys,
+    // judge the recent normal fields that have, instead of reporting nothing.
+    if !normal_fields.iter().any(|field| field.keys > 0) {
+        normal_fields = reading
+            .status
+            .recent_fields
+            .iter()
+            .filter(typed_normal)
+            .filter(|field| field.keys > 0)
+            .collect();
+    }
     if normal_fields
         .iter()
         .any(|field| field.keys > 0 && field.surrounding_reports > 0 && field.surrounding_nonempty)
@@ -2615,6 +2628,28 @@ mod tests {
         assert_eq!(
             surrounding_text_check(Some(&mixed)).state,
             IbusCheckState::Fail
+        );
+    }
+
+    #[test]
+    fn replacement_context_survives_focus_moving_to_the_terminal_running_status() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let editor = telemetry.focus_in(None);
+        telemetry.content_type(Some(editor), false);
+        telemetry.capabilities(Some(editor), true);
+        telemetry.surrounding_text(Some(editor), true);
+        telemetry.key(Some(editor), true);
+        // `wayexpand ibus status` is typed in a terminal that IBus sees as a
+        // new, idle field.
+        let terminal = telemetry.focus_in(Some(editor));
+        telemetry.content_type(Some(terminal), false);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Pass
         );
     }
 

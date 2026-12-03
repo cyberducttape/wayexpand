@@ -4,6 +4,9 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand ibus status` no longer reports replacement context as unknown
+  just because focus moved to the terminal running it; it judges the recent
+  fields the user typed in when the focused field has seen no keys.
 - The daemon no longer logs about 700 xkbcommon-rs keymap parser warnings
   each time it loads a keymap; `RUST_LOG` can still show them.
 - A user install registered system-wide for IBus no longer keeps running an
