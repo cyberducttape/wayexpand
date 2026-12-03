@@ -300,8 +300,9 @@ snippet text, clipboard data, and environment values. The older
 content-free activity (counts and states only, never text) to
 `$XDG_RUNTIME_DIR/wayexpand-ibus-status.json`; field verdicts distinguish
 `output-emitted-unverified`, `replacement-context-observed`, `sensitive` (password/PIN), `no-surrounding-text`
-(typical of terminals), `text-mismatch`, `refused-by-policy`, and
-`no-content-type`. Configuration reload diagnostics publish the requested
+(typical of terminals), `text-mismatch`, `refused-by-policy`,
+`no-content-type`, and `handled-by-evdev-route` (an app in `terminal_apps` or
+`raw_capture_apps` that the evdev companion expands instead of IBus). Configuration reload diagnostics publish the requested
 and effective generations, an outcome (`unchanged`, `applied`, `rejected`, or
 `retry-pending`), and a content-free error identifier when applicable.
 
@@ -344,6 +345,13 @@ Existing evdev users can enable the scoped browser route directly with
 `wayexpand setup --backend evdev --evdev-apps --apply`, without IBus
 registration. An existing custom app list is preserved. Add or replace IDs if
 your browser uses a different desktop ID or KWin resource class.
+
+When either setup flow first enables this handoff (or `--terminals` does),
+it also sets `terminal_paste = "multiline"` unless a paste mode is already
+configured. Terminals then paste multi-line and long snippets, and the listed
+browsers receive every replacement through one Ctrl+V paste instead of
+synthetic typing. Re-running setup never changes a later explicit
+`terminal_paste = "off"`.
 
 The compositor's authenticated focus tracker supplies the app ID to both
 routes. IBus yields matching in those apps, and the evdev companion matches

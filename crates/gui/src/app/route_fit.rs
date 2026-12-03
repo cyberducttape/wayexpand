@@ -12,7 +12,7 @@ impl GuiApp {
     /// `None` while that route is unknown. Recomputed only when the saved
     /// configuration or the route changes.
     pub(crate) fn route_fits(&mut self) -> Option<&[RouteFit]> {
-        let capabilities = self.daemon_capabilities.as_ref()?.output_capabilities()?;
+        let capabilities = self.route_output_capabilities()?;
         let stale = !matches!(
             &self.route_fit_cache,
             Some((revision, cached, _)) if *revision == self.config_revision && *cached == capabilities
@@ -27,6 +27,38 @@ impl GuiApp {
         self.route_fit_cache
             .as_ref()
             .map(|(_, _, fits)| fits.as_slice())
+    }
+
+    /// The output capabilities snippets are judged against. The daemon
+    /// reports its route for the window focused right now, so a scoped
+    /// companion (terminals and `raw_capture_apps` only) would report the
+    /// keystroke limit whenever any other app, such as this GUI, has focus.
+    /// With terminal paste on, that companion pastes in every app it serves,
+    /// so judge snippets by paste instead.
+    pub(crate) fn route_output_capabilities(&self) -> Option<InjectorCapabilities> {
+        let output = self.daemon_capabilities.as_ref()?.output_capabilities()?;
+        Some(scoped_paste_capabilities(
+            output,
+            self.scoped_libei_companion(),
+            self.config.settings.terminal_paste,
+        ))
+    }
+
+    /// Whether the daemon is the app-scoped libei companion and terminal
+    /// paste is on, so it pastes in every app it serves.
+    pub(crate) fn scoped_paste_route(&self) -> bool {
+        self.scoped_libei_companion()
+            && self.config.settings.terminal_paste != wayexpand_core::TerminalPaste::Off
+    }
+
+    fn scoped_libei_companion(&self) -> bool {
+        self.daemon_capabilities
+            .as_ref()
+            .is_some_and(|capabilities| {
+                capabilities.injection_mode == Some("libei keysym fallback")
+            })
+            && crate::runtime::status_field(&self.daemon_status, "terminal_apps_only").as_deref()
+                == Some("true")
     }
 
     pub(crate) fn route_badge(&self, fit: RouteFit) -> Option<RouteBadge<'static>> {
@@ -61,6 +93,22 @@ impl GuiApp {
     }
 }
 
+/// Paste capabilities for a scoped libei companion with terminal paste on,
+/// matching what the daemon's paste wrapper advertises while it is active.
+fn scoped_paste_capabilities(
+    mut output: InjectorCapabilities,
+    scoped_libei: bool,
+    terminal_paste: wayexpand_core::TerminalPaste,
+) -> InjectorCapabilities {
+    if scoped_libei && terminal_paste != wayexpand_core::TerminalPaste::Off {
+        output.max_text_chars = 0;
+        output.full_unicode = true;
+        output.layout_checked_text = false;
+        output.clipboard_assisted_replace = true;
+    }
+    output
+}
+
 /// The verdict for text already rendered by the editor preview, using the
 /// same rule as [`ExpansionEngine::route_fit`].
 pub(crate) fn rendered_route_fit(
@@ -90,6 +138,29 @@ mod tests {
             max_text_chars: 8,
             layout_checked_text,
             ..InjectorCapabilities::default()
+        }
+    }
+
+    #[test]
+    fn scoped_paste_companion_is_not_judged_by_the_keystroke_limit() {
+        use wayexpand_core::TerminalPaste;
+        let typed = keysym(true);
+        let pasted = scoped_paste_capabilities(typed, true, TerminalPaste::Multiline);
+        assert_eq!(
+            rendered_route_fit(&pasted, "Best regards, Ada Lovelace", None, None),
+            RouteFit::Types
+        );
+        assert_eq!(
+            rendered_route_fit(&pasted, "Grüße", None, None),
+            RouteFit::Types
+        );
+        // Paste off, or a companion serving every app, keeps the limit.
+        for (scoped, mode) in [(true, TerminalPaste::Off), (false, TerminalPaste::Always)] {
+            let unchanged = scoped_paste_capabilities(typed, scoped, mode);
+            assert!(matches!(
+                rendered_route_fit(&unchanged, "Best regards, Ada", None, None),
+                RouteFit::Refused(RouteLimit::TooLong { chars: 17, max: 8 })
+            ));
         }
     }
 

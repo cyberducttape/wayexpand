@@ -233,7 +233,14 @@ impl GuiApp {
                                     ..
                                 } => palette.danger,
                             };
-                            ui.colored_label(color, self.strings.insertion_plan_notice(plan));
+                            if self.scoped_paste_route() {
+                                ui.colored_label(
+                                    palette.warning,
+                                    self.strings.insertion_plan_scoped_paste(),
+                                );
+                            } else {
+                                ui.colored_label(color, self.strings.insertion_plan_notice(plan));
+                            }
                             // Command and form output is only known when the
                             // snippet runs; the daemon checks it then.
                             let static_draft = self.draft.as_ref().filter(|draft| {
@@ -243,7 +250,7 @@ impl GuiApp {
                                     && !draft.replacement.contains("{{field:")
                             });
                             if let (Some(draft), Some(output)) =
-                                (static_draft, capabilities.output_capabilities())
+                                (static_draft, self.route_output_capabilities())
                             {
                                 let delimiter = (draft.match_mode
                                     == wayexpand_core::MatchMode::WordBoundary)

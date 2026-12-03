@@ -4,6 +4,75 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GUI's IBus route summary no longer says "Not ready" forever on a
+  working route. Its target-insertion check can never pass, so the summary
+  always named it; per-field evidence is now listed without blocking the
+  summary.
+- The editor's insertion plan says a snippet will be pasted through the
+  clipboard on the app-scoped evdev route with terminal paste on, instead
+  of "copy and paste manually" for anything longer than the keystroke limit.
+- The GUI treats an app-scoped evdev daemon beside an active IBus route as
+  the IBus route, and no longer asks to inspect the text after every clean
+  expansion once delivery has been verified in an application.
+- The GUI no longer reports a matching daemon as an unverified build. Since
+  1.3.6 it parsed the daemon status in the form it keeps for display, which
+  hides every field, so the build check always failed. The same flaw also
+  disabled permission health, portal reconnection, next-step advice and the
+  recent-expansion diagnosis.
+- Snippet badges and the editor preview no longer say "too long" for the
+  app-scoped evdev companion when terminal paste is on. The daemon reports
+  the keystroke limit whenever an app it does not serve has focus, but it
+  pastes in every app it serves.
+- `wayexpand doctor` no longer fails every working IBus route. Its target
+  insertion check can never pass (IBus clients do not confirm the resulting
+  text), and doctor counted its "not verified" states as route problems,
+  against the documented `healthy` contract. Per-field evidence (no input
+  yet, a field without surrounding text, unverified insertion) no longer
+  fails host health; a recorded output failure still does. Doctor now says
+  "IBus route: working" for a selected route without a route problem, and
+  names the actual problem otherwise. `doctor --gnome` likewise keeps the
+  unverified end-to-end result in its report without letting it block the
+  snippet-insertion section.
+- A recovered IBus Wayland helper crash no longer keeps the KDE IBus route
+  in a warning state for the whole 7-day coredump window: once IBus has
+  received field input after the crash, the check passes and keeps the
+  crash in its detail.
+- `wayexpand ibus status` no longer reports replacement context as unknown
+  just because focus moved to the terminal running it; it judges the recent
+  fields the user typed in when the focused field has seen no keys.
+- The daemon no longer logs about 700 xkbcommon-rs keymap parser warnings
+  each time it loads a keymap; `RUST_LOG` can still show them.
+- A user install registered system-wide for IBus no longer keeps running an
+  old engine after an upgrade. Setup copies the engine to
+  `/usr/local/libexec/wayexpand/` once, and an upgrade did not touch that
+  copy; re-running setup even preserved it. Setup now refreshes the copy
+  when it differs from the installed engine, `setup --check` warns about it,
+  and `upgrade` says to refresh it instead of suggesting an IBus restart
+  that would start the old copy again. A running copy identical to the
+  installed engine is no longer reported as stale or stopped by setup.
+- `wayexpand setup` now treats an app-scoped evdev daemon running beside
+  the selected WayExpand IBus engine as the IBus route. It used to report
+  the companion as the selected evdev route, and a repair run of
+  `setup --apply` would have reconfigured evdev as the typing route.
+- A complete clipboard paste is logged at info level. Every successful
+  terminal or browser paste used to log a warning to inspect the text.
+- `wayexpand setup --backend ibus --terminals` and the `--evdev-apps` browser
+  fallback now enable `terminal_paste = "multiline"` when they first set up
+  the evdev handoff, so a fresh KDE setup pastes multi-line snippets in
+  terminals and pastes into browsers without hand-editing the config. An
+  existing paste mode, or a later explicit `"off"`, is left alone.
+- Browsers and other apps in `raw_capture_apps` now receive replacements
+  through the clipboard with Ctrl+V whenever `terminal_paste` is enabled,
+  instead of synthetic typing. No extra setup is needed; if the clipboard is
+  unusable, short replacements are typed as before.
+- With `terminal_paste_allow_clipboard_loss = true`, terminal paste no longer
+  refuses when a clipboard manager such as Klipper re-announces the selection
+  while it is read, and plain-text clipboard contents are still restored
+  after each paste instead of being cleared.
+- The GNOME window tracker reports focus changes immediately instead of after
+  the title debounce, so an IBus context is not briefly matched against the
+  previously focused app.
+
 - The GUI menu now opens Quick Picker in copy-only mode when clipboard use is
   allowed, so users can reopen it without first configuring a desktop shortcut.
 - `scripts/wlroots-live-certification.sh` guides a reviewer through live

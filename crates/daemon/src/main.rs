@@ -278,6 +278,9 @@ struct Daemon {
 /// per core, which alone exceeds the units' `TasksMax=32` on large machines.
 const DBUS_RUNTIME_WORKERS: &str = "2";
 
+/// The log filter when RUST_LOG is unset.
+const DEFAULT_LOG_FILTER: &str = "info,xkbcommon_rs=error";
+
 fn main() -> Result<()> {
     // Set the process umask before any library can create a thread. The
     // control socket is then private from bind onward without temporarily
@@ -292,10 +295,13 @@ fn main() -> Result<()> {
     // silently dropped every warning (policy violations, rejected reloads,
     // reconnects) from the journal. Default to info; RUST_LOG still wins.
     // Colour codes only belong on a terminal, not in journald.
+    // xkbcommon-rs warns about every numeric or unknown keysym while parsing
+    // an ordinary desktop keymap: about 700 lines per keymap load, none of
+    // them actionable, so its warnings are hidden by default.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER)),
         )
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
@@ -475,12 +481,7 @@ fn main() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("could not start signal handler: {error}"))?;
     info!(path = %config.path().display(), fleet = use_fleet, "configuration loaded");
     wayexpand_core::set_keystroke_max_chars(config.engine.keystroke_max_chars());
-    paste::set_active_mode(
-        config.engine.terminal_paste(),
-        config.engine.focused_app_is_listed_terminal(),
-        config.engine.terminal_paste_allow_clipboard_loss(),
-        config.engine.terminal_paste_allow_multiline_typing(),
-    );
+    paste::update_focused_mode(&config.engine);
     if let Some(socket) = control.path() {
         info!(path = %socket.display(), "control socket ready");
     } else {
@@ -825,3 +826,13 @@ fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod log_filter_tests {
+    #[test]
+    fn default_log_filter_parses() {
+        super::DEFAULT_LOG_FILTER
+            .parse::<tracing_subscriber::EnvFilter>()
+            .expect("the default log filter must parse");
+    }
+}

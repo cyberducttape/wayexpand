@@ -325,6 +325,27 @@ fn preserve_shared_registration(
     exec == shared_engine_path().to_str() && component_ok && manifest_ok && shared_trusted
 }
 
+/// Whether the shared component points at the root-owned engine copy, and
+/// that copy differs from the engine in this user's installation. Setup copies
+/// the engine once; a later user-level upgrade does not touch the copy, so IBus
+/// would keep launching the previous build.
+pub(crate) fn shared_engine_outdated() -> bool {
+    let manifest_targets_shared_engine =
+        fs::read(chain::component_install_directory().join("wayexpand.xml"))
+            .ok()
+            .is_some_and(|contents| manifest_exec(&contents) == shared_engine_path().to_str());
+    manifest_targets_shared_engine
+        && engine_binary()
+            .is_some_and(|installed| !same_file_contents(&installed, &shared_engine_path()))
+}
+
+fn same_file_contents(left: &Path, right: &Path) -> bool {
+    match (fs::read(left), fs::read(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 fn shared_engine_is_trusted() -> bool {
     let path = shared_engine_path();
     let Ok(metadata) = fs::symlink_metadata(&path) else {
@@ -806,13 +827,24 @@ pub(crate) fn stale_engine_processes() -> Vec<StaleEngineProcess> {
     let Some(installed) = engine_binary().and_then(|path| fs::canonicalize(path).ok()) else {
         return Vec::new();
     };
-    stale_engine_processes_at(Path::new("/proc"), unsafe { libc::geteuid() }, &installed)
+    // The shared component launches a root-owned copy of the engine. A copy
+    // with the installed engine's contents is current, not stale: stopping
+    // it would only make IBus start the same binary again.
+    let shared = shared_engine_path();
+    let current_shared = same_file_contents(&installed, &shared).then_some(shared);
+    stale_engine_processes_at(
+        Path::new("/proc"),
+        unsafe { libc::geteuid() },
+        &installed,
+        current_shared.as_deref(),
+    )
 }
 
 fn stale_engine_processes_at(
     proc_root: &Path,
     uid: u32,
     installed: &Path,
+    current_shared: Option<&Path>,
 ) -> Vec<StaleEngineProcess> {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return Vec::new();
@@ -855,7 +887,8 @@ fn stale_engine_processes_at(
             if !(comm_matches || exe_matches || argv_matches) {
                 return None;
             }
-            (executable != installed).then_some(StaleEngineProcess { pid, executable })
+            (executable != installed && Some(executable.as_path()) != current_shared)
+                .then_some(StaleEngineProcess { pid, executable })
         })
         .collect();
     processes.sort_by_key(|process| process.pid);
@@ -898,14 +931,22 @@ fn install_component(
         }
         bail!("WX-IBUS-PACKAGE-001: the distribution-owned IBus component is present but its engine is unavailable or untrusted. Repair or reinstall WayExpand with the package manager; a per-user source install will not replace the shared package registration.");
     }
-    if preserve_shared_registration(
+    let shared_registration = preserve_shared_registration(
         component_ok,
         manifest_ok,
         shared_engine_is_trusted(),
         original_exec.as_deref(),
-    ) {
+    );
+    let refresh_shared_engine = shared_registration && shared_engine_outdated();
+    if shared_registration && !refresh_shared_engine {
         step("The shared IBus component and engine are already valid; preserving the system-wide registration");
         return Ok(());
+    }
+    if refresh_shared_engine {
+        step(&format!(
+            "The shared IBus engine at {} is from a different build than this installation; refreshing it",
+            shared_engine_path().display()
+        ));
     }
     if component_ok && manifest_ok && journal.original.is_none() {
         step("The IBus component is installed where IBus reads it");
@@ -938,6 +979,8 @@ fn install_component(
         true
     } else if options.install_system_integration {
         true
+    } else if options.assume_yes && refresh_shared_engine {
+        bail!("WX-IBUS-INTEGRATION-CONSENT: the shared IBus engine is from a different build than this installation, so IBus would keep running the old engine. `--yes` does not authorize a system-wide change. Rerun `wayexpand setup --backend ibus --install-system-integration` to refresh it.");
     } else if options.assume_yes {
         bail!("WX-IBUS-INTEGRATION-CONSENT: the IBus manifest is not registered. `--yes` does not authorize a system-wide integration change. Review the plan, then rerun `wayexpand setup --backend ibus --install-system-integration`, or install WayExpand through your distribution package manager.");
     } else {
@@ -1381,6 +1424,7 @@ struct ConfigMutationJournal {
     original_terminal_apps: Vec<String>,
     original_raw_capture_apps: Vec<String>,
     original_raw_capture_fallback_enabled: bool,
+    original_terminal_paste: wayexpand_core::TerminalPaste,
     last_written_revision: Option<wayexpand_core::ConfigRevision>,
     write_attempted: bool,
     replacement_authorization_granted: bool,
@@ -1404,6 +1448,7 @@ impl ConfigMutationJournal {
                 .config
                 .settings
                 .raw_capture_fallback_enabled,
+            original_terminal_paste: loaded.config.settings.terminal_paste,
             last_written_revision: None,
             write_attempted: false,
             replacement_authorization_granted: false,
@@ -1429,6 +1474,7 @@ impl ConfigMutationJournal {
             loaded.config.settings.raw_capture_apps != self.original_raw_capture_apps;
         let raw_capture_changed = loaded.config.settings.raw_capture_fallback_enabled
             != self.original_raw_capture_fallback_enabled;
+        let paste_changed = loaded.config.settings.terminal_paste != self.original_terminal_paste;
         if self
             .last_written_revision
             .as_ref()
@@ -1459,6 +1505,11 @@ impl ConfigMutationJournal {
             if raw_apps_changed {
                 remaining.push(format!(
                     "settings.raw_capture_apps remains changed because {reason}"
+                ));
+            }
+            if paste_changed {
+                remaining.push(format!(
+                    "settings.terminal_paste remains changed because {reason}"
                 ));
             }
             if remaining.is_empty() {
@@ -1496,6 +1547,9 @@ impl ConfigMutationJournal {
         if raw_apps_changed {
             restored.push("settings.raw_capture_apps was restored".into());
         }
+        if paste_changed {
+            restored.push("settings.terminal_paste was restored".into());
+        }
         if restored.is_empty() {
             restored.push("the original configuration source snapshot was restored".into());
         }
@@ -1512,6 +1566,7 @@ fn ensure_terminal_apps(journal: &mut ConfigMutationJournal) -> Result<(Vec<Stri
     if !changed {
         return Ok((config.settings.terminal_apps, false));
     }
+    let paste_enabled = config.settings.terminal_paste != loaded.config.settings.terminal_paste;
     config.validate().map_err(|error| {
         config_error(format!(
             "configuration invalid after edit: {}",
@@ -1535,6 +1590,9 @@ fn ensure_terminal_apps(journal: &mut ConfigMutationJournal) -> Result<(Vec<Stri
         "Configured app-scoped evdev ownership for {} terminal app IDs",
         config.settings.terminal_apps.len()
     ));
+    if paste_enabled {
+        step(CLIPBOARD_PASTE_STEP);
+    }
     Ok((config.settings.terminal_apps, true))
 }
 
@@ -1552,10 +1610,25 @@ fn enable_terminal_evdev_handoff(config: &mut Config) -> bool {
     // even when a terminal advertises surrounding-text support.
     if !config.settings.raw_capture_fallback_enabled {
         config.settings.raw_capture_fallback_enabled = true;
+        enable_default_clipboard_paste(config);
         changed = true;
     }
     changed
 }
+
+/// On the first evdev handoff, turn on clipboard paste so multi-line
+/// snippets work in terminals and browsers get one atomic Ctrl+V instead of
+/// synthetic typing. Only called when the handoff is newly enabled, so a
+/// later explicit `terminal_paste = "off"` survives re-running setup.
+fn enable_default_clipboard_paste(config: &mut Config) -> bool {
+    if config.settings.terminal_paste != wayexpand_core::TerminalPaste::Off {
+        return false;
+    }
+    config.settings.terminal_paste = wayexpand_core::TerminalPaste::Multiline;
+    true
+}
+
+const CLIPBOARD_PASTE_STEP: &str = "Enabled clipboard paste for terminals and browsers (terminal_paste = \"multiline\"); choose \"Off: type\" under terminal paste in Settings to type instead";
 
 /// IBus replacement is verified but not atomic, which the default
 /// `compatibility_mode = "off"` refuses. Ask for that consent explicitly;
@@ -2509,6 +2582,9 @@ fn prepare_evdev_apps(
             ))
         })?;
         config_journal.note_write(revision);
+        if config.settings.terminal_paste != loaded.config.settings.terminal_paste {
+            step(CLIPBOARD_PASTE_STEP);
+        }
     }
     let raw_capture_app_count = config.settings.raw_capture_apps.len();
     let terminal_app_count = config.settings.terminal_apps.len();
@@ -2637,6 +2713,9 @@ fn apply_evdev_browser_defaults(config: &mut Config) -> (bool, bool) {
     };
     let was_enabled = config.settings.raw_capture_fallback_enabled;
     config.settings.raw_capture_fallback_enabled = true;
+    if !was_enabled {
+        enable_default_clipboard_paste(config);
+    }
     (seeded_defaults || !was_enabled, seeded_defaults)
 }
 
@@ -3464,12 +3543,16 @@ mod tests {
         let old = root.join("previous-engine");
         fs::write(&installed, b"current").unwrap();
         fs::write(&old, b"previous").unwrap();
+        // The root-owned copy the shared IBus component launches.
+        let shared = root.join("shared-engine");
+        fs::write(&shared, b"current").unwrap();
 
         for (pid, executable, comm) in [
             (101, &installed, "wayexpand-ibus"),
             (202, &old, "wayexpand-ibus"),
             (303, &old, "other-process"),
             (404, &old, "ibus-wrapper"),
+            (505, &shared, "wayexpand-ibus"),
         ] {
             let process = proc_root.join(pid.to_string());
             fs::create_dir(&process).unwrap();
@@ -3486,6 +3569,7 @@ mod tests {
             &proc_root,
             unsafe { libc::geteuid() },
             &fs::canonicalize(&installed).unwrap(),
+            Some(&shared),
         );
         assert_eq!(
             stale,
@@ -3500,6 +3584,14 @@ mod tests {
                 }
             ]
         );
+        // A shared copy from another build is stale like any old engine.
+        let stale = stale_engine_processes_at(
+            &proc_root,
+            unsafe { libc::geteuid() },
+            &fs::canonicalize(&installed).unwrap(),
+            None,
+        );
+        assert!(stale.iter().any(|process| process.pid == 505));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3601,9 +3693,39 @@ terminal_apps = ["app_id_exact:com.example.Terminal"]
             ["app_id_exact:com.example.Terminal"]
         );
         assert!(config.settings.raw_capture_fallback_enabled);
+        assert_eq!(
+            config.settings.terminal_paste,
+            wayexpand_core::TerminalPaste::Multiline
+        );
         config.validate().unwrap();
 
         assert!(!enable_terminal_evdev_handoff(&mut config));
+    }
+
+    #[test]
+    fn setup_enables_clipboard_paste_only_on_the_first_handoff() {
+        use wayexpand_core::TerminalPaste;
+        // An explicit mode is never replaced.
+        let mut always = Config::parse("[settings]\nterminal_paste = \"always\"\n").unwrap();
+        assert!(enable_terminal_evdev_handoff(&mut always));
+        assert_eq!(always.settings.terminal_paste, TerminalPaste::Always);
+
+        // Once the handoff exists, re-running setup keeps a later "off".
+        let mut configured = Config::parse(
+            "[settings]\nraw_capture_fallback_enabled = true\nterminal_apps = [\"kitty\"]\n",
+        )
+        .unwrap();
+        assert!(!enable_terminal_evdev_handoff(&mut configured));
+        assert_eq!(configured.settings.terminal_paste, TerminalPaste::Off);
+        let _ = apply_evdev_browser_defaults(&mut configured);
+        assert_eq!(configured.settings.terminal_paste, TerminalPaste::Off);
+
+        // The browser fallback enables it when it creates the handoff.
+        let mut fresh =
+            Config::parse("[[expansion]]\ntrigger = \":x\"\nreplacement = \"y\"\n").unwrap();
+        let _ = apply_evdev_browser_defaults(&mut fresh);
+        assert_eq!(fresh.settings.terminal_paste, TerminalPaste::Multiline);
+        fresh.validate().unwrap();
     }
 
     #[test]
