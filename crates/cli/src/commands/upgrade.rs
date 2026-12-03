@@ -164,6 +164,7 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
         broker_restart_process.is_some(),
     );
     let stale_ibus_processes = crate::setup_ibus::stale_engine_processes();
+    let shared_ibus_engine_outdated = crate::setup_ibus::shared_engine_outdated();
     let stale_ibus_processes_json: Vec<_> = stale_ibus_processes
         .iter()
         .map(|process| {
@@ -198,6 +199,7 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
         "broker_restart_process":broker_restart_process.clone(),
         "runtime_action":runtime_action,
         "ibus_stale_engine_processes":stale_ibus_processes_json,
+        "ibus_shared_engine_outdated":shared_ibus_engine_outdated,
         "ibus_engine_note":"IBus engine processes are owned by ibus-daemon; restarting a WayExpand systemd unit does not reload a stale engine.",
         "installation_check":{"schema":2,"level":"installed","ready":installation_ready,"checks":installation_checks}
     });
@@ -282,9 +284,12 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
                     target["unit"].as_str().unwrap_or("unknown")
                 );
             }
-            if source == Some("ibus") && stale_ibus_processes.is_empty() {
+            if source == Some("ibus")
+                && stale_ibus_processes.is_empty()
+                && !shared_ibus_engine_outdated
+            {
                 println!("IBus: no stale WayExpand engine process was found.");
-            } else if !stale_ibus_processes.is_empty() {
+            } else {
                 print_ibus_engine_restart_guidance(&stale_ibus_processes);
             }
         }
@@ -332,9 +337,7 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
                 failures.join(", ")
             )))
         }
-        if !stale_ibus_processes.is_empty() {
-            print_ibus_engine_restart_guidance(&stale_ibus_processes);
-        }
+        print_ibus_engine_restart_guidance(&stale_ibus_processes);
         return Ok(());
     }
     let Some(unit) = service else {
@@ -447,10 +450,7 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
         )))
     }
     println!("Restarted {unit}; daemon build {restarted_build} now matches this CLI.");
-    let stale_ibus_processes = crate::setup_ibus::stale_engine_processes();
-    if !stale_ibus_processes.is_empty() {
-        print_ibus_engine_restart_guidance(&stale_ibus_processes);
-    }
+    print_ibus_engine_restart_guidance(&crate::setup_ibus::stale_engine_processes());
     Ok(())
 }
 
@@ -556,7 +556,20 @@ fn upgrade_mutation_cli_identity_is_valid(
     action != "--apply" || !content_addressed_install || cli_matches_current_install == Some(true)
 }
 
+/// Print what to do about IBus engines from an older build, if anything.
 fn print_ibus_engine_restart_guidance(processes: &[crate::setup_ibus::StaleEngineProcess]) {
+    // The shared IBus component launches a root-owned copy of the engine
+    // that a user-level upgrade cannot replace; restarting IBus would only
+    // start the old copy again.
+    if crate::setup_ibus::shared_engine_outdated() {
+        println!("{}", runnable_cli_text(
+            "IBus launches a system-wide copy of the WayExpand engine from an older build. Refresh it with `wayexpand setup --backend ibus --install-system-integration` (asks for administrator authorization)."
+        ));
+        return;
+    }
+    if processes.is_empty() {
+        return;
+    }
     println!("IBus still has WayExpand engine process(es) running the previous binary:");
     for process in processes {
         println!(

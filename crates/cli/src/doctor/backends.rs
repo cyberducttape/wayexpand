@@ -73,6 +73,18 @@ fn print_ibus_route_summary(policy_allowed: bool) -> bool {
             "IBus route: ready (sensitive-field aware, verified non-atomic replacement); check an app with `wayexpand ibus watch`"
         );
         return true;
+    } else if route["checks"].as_array().is_some_and(|checks| {
+        checks
+            .iter()
+            .any(|check| check["id"] == "selected" && check["state"] == "pass")
+    }) && !super::json::selected_ibus_has_problem(&route)
+    {
+        // `ready` also needs independently confirmed insertion, which IBus
+        // cannot provide. A selected route without a route problem works.
+        println!(
+            "IBus route: working (selected, no route problem found; replacement in each application is not verified); check an app with `wayexpand ibus watch`"
+        );
+        return true;
     } else {
         // A live-shell toolkit environment warning is the actionable cause
         // when IBus itself is selected but GTK/Qt apps are not sending input.
@@ -119,6 +131,18 @@ fn primary_ibus_issue(
         .first_failure()
         .or(actionable_scope_warning)
         .or(actionable_environment)
+        // Otherwise the first route problem doctor counts, so the headline
+        // never names a passing check.
+        .or_else(|| {
+            report.checks.iter().find(|check| {
+                matches!(check.state.label(), "fail" | "warn" | "unknown")
+                    && check.problem_id.is_some()
+                    && !super::json::is_unverified_field_activity(&serde_json::json!({
+                        "id": check.id,
+                        "state": check.state.label(),
+                    }))
+            })
+        })
 }
 
 pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool) -> bool {

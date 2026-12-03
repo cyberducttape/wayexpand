@@ -4,6 +4,39 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand doctor` no longer fails every working IBus route. Its target
+  insertion check can never pass (IBus clients do not confirm the resulting
+  text), and doctor counted its "not verified" states as route problems,
+  against the documented `healthy` contract. Per-field evidence (no input
+  yet, a field without surrounding text, unverified insertion) no longer
+  fails host health; a recorded output failure still does. Doctor now says
+  "IBus route: working" for a selected route without a route problem, and
+  names the actual problem otherwise. `doctor --gnome` likewise keeps the
+  unverified end-to-end result in its report without letting it block the
+  snippet-insertion section.
+- A recovered IBus Wayland helper crash no longer keeps the KDE IBus route
+  in a warning state for the whole 7-day coredump window: once IBus has
+  received field input after the crash, the check passes and keeps the
+  crash in its detail.
+- `wayexpand ibus status` no longer reports replacement context as unknown
+  just because focus moved to the terminal running it; it judges the recent
+  fields the user typed in when the focused field has seen no keys.
+- The daemon no longer logs about 700 xkbcommon-rs keymap parser warnings
+  each time it loads a keymap; `RUST_LOG` can still show them.
+- A user install registered system-wide for IBus no longer keeps running an
+  old engine after an upgrade. Setup copies the engine to
+  `/usr/local/libexec/wayexpand/` once, and an upgrade did not touch that
+  copy; re-running setup even preserved it. Setup now refreshes the copy
+  when it differs from the installed engine, `setup --check` warns about it,
+  and `upgrade` says to refresh it instead of suggesting an IBus restart
+  that would start the old copy again. A running copy identical to the
+  installed engine is no longer reported as stale or stopped by setup.
+- `wayexpand setup` now treats an app-scoped evdev daemon running beside
+  the selected WayExpand IBus engine as the IBus route. It used to report
+  the companion as the selected evdev route, and a repair run of
+  `setup --apply` would have reconfigured evdev as the typing route.
+- A complete clipboard paste is logged at info level. Every successful
+  terminal or browser paste used to log a warning to inspect the text.
 - `wayexpand setup --backend ibus --terminals` and the `--evdev-apps` browser
   fallback now enable `terminal_paste = "multiline"` when they first set up
   the evdev handoff, so a fresh KDE setup pastes multi-line snippets in

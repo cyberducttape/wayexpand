@@ -382,6 +382,14 @@ fn integrated_checks(ibus: &wayexpand_backend_ibus::chain::IbusChainReport) -> V
         if mismatch { "PATH, CLI, and running daemon resolve to different installations; PATH may be selecting an older executable" } else { "CLI PATH resolution and running daemon installation are consistent" },
         identity,
     ));
+    if crate::setup_ibus::shared_engine_outdated() {
+        checks.push(readiness_check(
+            "ibus_shared_engine",
+            "warning",
+            "the system-wide IBus engine copy is from a different build than this installation; refresh it with `wayexpand setup --backend ibus --install-system-integration`",
+            serde_json::json!({"outdated":true}),
+        ));
+    }
     checks
 }
 

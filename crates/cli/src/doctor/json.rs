@@ -322,7 +322,22 @@ pub(crate) fn selected_ibus_has_problem(route: &serde_json::Value) -> bool {
         && checks.iter().any(|check| {
             matches!(check["state"].as_str(), Some("fail" | "warn" | "unknown"))
                 && check["problem_id"].as_str().is_some()
+                && !is_unverified_field_activity(check)
         })
+}
+
+/// Evidence about recent fields rather than the route: no field input yet
+/// (WX-IBUS-003), a field without usable surrounding text (WX-IBUS-008), and
+/// insertion that no client can confirm (WX-IBUS-006, or WX-IBUS-007 before
+/// the first expansion). Target insertion can never pass, so counting these
+/// made every healthy IBus route fail doctor. A recorded output failure
+/// (WX-IBUS-005) still does.
+pub(super) fn is_unverified_field_activity(check: &serde_json::Value) -> bool {
+    match (check["id"].as_str(), check["state"].as_str()) {
+        (Some("field-input" | "surrounding-text"), _) => true,
+        (Some("target-insertion"), Some(state)) => state != "fail",
+        _ => false,
+    }
 }
 
 fn selected_ibus_problem_hint(route: &serde_json::Value) -> Option<String> {
@@ -330,6 +345,7 @@ fn selected_ibus_problem_hint(route: &serde_json::Value) -> Option<String> {
     let has_problem_id = |check: &&serde_json::Value| {
         matches!(check["state"].as_str(), Some("fail" | "warn" | "unknown"))
             && check["problem_id"].as_str().is_some()
+            && !is_unverified_field_activity(check)
     };
     let first_failure = route["first_failure"].as_str();
     checks
@@ -591,5 +607,30 @@ mod tests {
         });
         assert!(!selected_ibus_has_problem(&unselected));
         assert!(!selected_ibus_has_problem(&unknown_field_activity));
+    }
+
+    #[test]
+    fn unverified_insertion_does_not_fail_a_healthy_ibus_route() {
+        for (id, state, problem_id) in [
+            ("target-insertion", "unknown", "WX-IBUS-007"),
+            ("target-insertion", "warn", "WX-IBUS-006"),
+            ("field-input", "unknown", "WX-IBUS-003"),
+            ("surrounding-text", "fail", "WX-IBUS-008"),
+        ] {
+            let report = json!({
+                "checks": [
+                    { "id": "selected", "state": "pass" },
+                    { "id": id, "state": state, "problem_id": problem_id }
+                ]
+            });
+            assert!(!selected_ibus_has_problem(&report), "{problem_id}");
+        }
+        let output_failure = json!({
+            "checks": [
+                { "id": "selected", "state": "pass" },
+                { "id": "target-insertion", "state": "fail", "problem_id": "WX-IBUS-005" }
+            ]
+        });
+        assert!(selected_ibus_has_problem(&output_failure));
     }
 }

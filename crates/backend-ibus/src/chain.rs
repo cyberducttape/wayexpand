@@ -832,11 +832,20 @@ pub fn diagnose() -> IbusChainReport {
             if !ibus_configured {
                 kwin_unconfigured_input_method(configured.as_deref())
             } else {
-                kwin_input_method_check(
+                let crash = recent_ibus_wayland_segv();
+                let recovered = crash.as_ref().is_some_and(|crash| {
+                    input_observed_since(activity.as_ref(), crash.latest_unix)
+                });
+                let check = kwin_input_method_check(
                     kwin_input_method_available(),
                     ibus_wayland_helper_running(),
-                    recent_ibus_wayland_segv(),
-                )
+                    crash,
+                );
+                if recovered {
+                    recovered_from_crash(check)
+                } else {
+                    check
+                }
             }
         }
         IbusDesktop::Gnome => skipped(
@@ -1150,6 +1159,35 @@ fn config_generation_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
         result.problem_id = Some("WX-IBUS-RELOAD-001");
     }
     result
+}
+
+/// Whether the live engine received field input after `since`: evidence
+/// that KWin sends input to IBus again after an earlier helper crash.
+fn input_observed_since(activity: Option<&IbusStatusReading>, since: Option<u64>) -> bool {
+    let (Some(reading), Some(since)) = (activity.filter(|reading| reading.live), since) else {
+        return false;
+    };
+    reading
+        .status
+        .recent_fields
+        .iter()
+        .any(|field| field.keys > 0 && field.last_key_unix > since)
+}
+
+/// A helper that crashed, is running again, and has since delivered input
+/// is working; the crash stays in the detail as history. Without this, one
+/// crash kept the route "not ready" for the whole 7-day coredump window.
+fn recovered_from_crash(mut check: IbusCheck) -> IbusCheck {
+    if check.state == IbusCheckState::Warn && check.problem_id == Some("WX-KWIN-IBUS-002") {
+        check.state = IbusCheckState::Pass;
+        check.problem_id = None;
+        check.fix = None;
+        check.detail = format!(
+            "{}; IBus has received field input since the crash, so the helper has recovered",
+            check.detail
+        );
+    }
+    check
 }
 
 fn kwin_input_method_check(
@@ -1997,14 +2035,31 @@ fn surrounding_text_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             Some("focus a normal text field, run `wayexpand ibus watch --seconds 30`, type harmless text, then rerun `wayexpand ibus status`".into()),
         );
     };
-    let normal_fields = reading
+    let typed_normal = |field: &&crate::telemetry::IbusFieldActivity| {
+        field.content_type == crate::telemetry::IbusContentTypeState::Normal
+            // The app-scoped evdev route expands in these apps; their
+            // missing surrounding text is not an IBus readiness failure.
+            && !field.is_owned_by_evdev()
+    };
+    let mut normal_fields = reading
         .status
         .recent_fields
         .iter()
-        .filter(|field| {
-            field.focused && field.content_type == crate::telemetry::IbusContentTypeState::Normal
-        })
+        .filter(|field| field.focused)
+        .filter(typed_normal)
         .collect::<Vec<_>>();
+    // The command is usually run from a terminal, which takes focus from the
+    // field the user just typed in. When the focused field has seen no keys,
+    // judge the recent normal fields that have, instead of reporting nothing.
+    if !normal_fields.iter().any(|field| field.keys > 0) {
+        normal_fields = reading
+            .status
+            .recent_fields
+            .iter()
+            .filter(typed_normal)
+            .filter(|field| field.keys > 0)
+            .collect();
+    }
     if normal_fields
         .iter()
         .any(|field| field.keys > 0 && field.surrounding_reports > 0 && field.surrounding_nonempty)
@@ -2578,6 +2633,65 @@ mod tests {
     }
 
     #[test]
+    fn fields_owned_by_the_evdev_route_do_not_fail_ibus_replacement_readiness() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let terminal = telemetry.focus_in(None);
+        telemetry.content_type(Some(terminal), false);
+        telemetry.capabilities(Some(terminal), false);
+        for _ in 0..3 {
+            telemetry.key_owned_by_evdev(Some(terminal));
+        }
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        let field = reading.status.recent_fields.last().unwrap();
+        assert_eq!(field.keys, 3);
+        assert_eq!(field.keys_owned_by_evdev, 3);
+        assert_eq!(
+            crate::IbusFieldVerdict::of(field),
+            crate::IbusFieldVerdict::EvdevRoute
+        );
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Unknown
+        );
+
+        // A key IBus itself captured in the same field is still judged.
+        telemetry.key(Some(terminal), true);
+        let mixed = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&mixed)).state,
+            IbusCheckState::Fail
+        );
+    }
+
+    #[test]
+    fn replacement_context_survives_focus_moving_to_the_terminal_running_status() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let editor = telemetry.focus_in(None);
+        telemetry.content_type(Some(editor), false);
+        telemetry.capabilities(Some(editor), true);
+        telemetry.surrounding_text(Some(editor), true);
+        telemetry.key(Some(editor), true);
+        // `wayexpand ibus status` is typed in a terminal that IBus sees as a
+        // new, idle field.
+        let terminal = telemetry.focus_in(Some(editor));
+        telemetry.content_type(Some(terminal), false);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        assert_eq!(
+            surrounding_text_check(Some(&reading)).state,
+            IbusCheckState::Pass
+        );
+    }
+
+    #[test]
     fn surrounding_text_from_a_different_field_cannot_prove_replacement_support() {
         let telemetry = crate::telemetry::IbusTelemetry::new();
         let context_only_field = telemetry.focus_in(None);
@@ -2784,6 +2898,36 @@ mod tests {
             fix.find("wayexpand ibus watch --seconds 30").unwrap()
                 < fix.find("log out of Plasma and back in").unwrap()
         );
+    }
+
+    #[test]
+    fn a_crash_followed_by_field_input_is_reported_as_recovered() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let field = telemetry.focus_in(None);
+        telemetry.content_type(Some(field), false);
+        telemetry.key(Some(field), true);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        let typed_at = reading.status.recent_fields[0].last_key_unix;
+        assert!(input_observed_since(Some(&reading), Some(typed_at - 60)));
+        assert!(!input_observed_since(Some(&reading), Some(typed_at)));
+        assert!(!input_observed_since(Some(&reading), None));
+
+        let mut crash = test_recent_crash(1234);
+        crash.latest_unix = Some(typed_at - 60);
+        let running = recovered_from_crash(kwin_input_method_check(Some(true), true, Some(crash)));
+        assert_eq!(running.state, IbusCheckState::Pass);
+        assert_eq!(running.problem_id, None);
+        assert!(running.detail.contains("has recovered"));
+        // A helper that is not running is never treated as recovered.
+        let stopped = recovered_from_crash(kwin_input_method_check(
+            None,
+            false,
+            Some(test_recent_crash(1)),
+        ));
+        assert_eq!(stopped.state, IbusCheckState::Fail);
     }
 
     #[test]
