@@ -627,7 +627,9 @@ pub(crate) fn finish_expansion_with_retry_allowed(
             crate::route_refresh::note_healthy();
             // The normal result of a clipboard paste: the application read
             // the whole replacement. Wayland cannot say which client read it.
-            info!("clipboard paste delivered; the reading application is not identified by Wayland");
+            info!(
+                "clipboard paste delivered; the reading application is not identified by Wayland"
+            );
         }
         wayexpand_core::TransactionOutcome::ClipboardTransferObservedCursorUnplaced => {
             failure_trace::note_expansion_outcome(true);
