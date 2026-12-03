@@ -1231,7 +1231,7 @@ jobs:
     # package build still skips this job and keeps the merge blocked.
     if: ${{ !cancelled() && (needs.change-scope.outputs.integration != 'true' || needs.packaging.result == 'success') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -1272,6 +1272,9 @@ jobs:
             "${{ matrix.image }}" \
             sh -euc '
               if command -v dnf >/dev/null; then
+                # Slow Fedora mirrors timed this job out; every later dnf call
+                # in the smoke script reads these settings.
+                printf "%s\n" max_parallel_downloads=10 fastestmirror=True >>/etc/dnf/dnf.conf
                 dnf install -y -q glibc-common shadow-utils util-linux python3
               else
                 sh scripts/use-https-ubuntu-mirrors.sh
