@@ -4,6 +4,9 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Setup waits up to 5 minutes for the administrator authorization prompt
+  when installing the IBus system integration. It gave up after 30 seconds,
+  often before the user could find the prompt and type a password.
 - The recovered-crash rule for the KDE IBus helper also accepts keys
   counted by an engine session that started after the crash. Retained field
   records age out, so a working route was flagged again once none of them
