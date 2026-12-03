@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The editor's insertion plan says a snippet will be pasted through the
+  clipboard on the app-scoped evdev route with terminal paste on, instead
+  of "copy and paste manually" for anything longer than the keystroke limit.
+- The GUI treats an app-scoped evdev daemon beside an active IBus route as
+  the IBus route, and no longer asks to inspect the text after every clean
+  expansion once delivery has been verified in an application.
 - The GUI no longer reports a matching daemon as an unverified build. Since
   1.3.6 it parsed the daemon status in the form it keeps for display, which
   hides every field, so the build check always failed. The same flaw also
