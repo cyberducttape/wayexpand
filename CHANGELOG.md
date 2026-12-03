@@ -4,6 +4,18 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand doctor` no longer fails every working IBus route. Its target
+  insertion check can never pass (IBus clients do not confirm the resulting
+  text), and doctor counted its "not verified" states as route problems,
+  against the documented `healthy` contract. Per-field evidence (no input
+  yet, a field without surrounding text, unverified insertion) no longer
+  fails host health; a recorded output failure still does. Doctor now says
+  "IBus route: working" for a selected route without a route problem, and
+  names the actual problem otherwise.
+- A recovered IBus Wayland helper crash no longer keeps the KDE IBus route
+  in a warning state for the whole 7-day coredump window: once IBus has
+  received field input after the crash, the check passes and keeps the
+  crash in its detail.
 - `wayexpand ibus status` no longer reports replacement context as unknown
   just because focus moved to the terminal running it; it judges the recent
   fields the user typed in when the focused field has seen no keys.

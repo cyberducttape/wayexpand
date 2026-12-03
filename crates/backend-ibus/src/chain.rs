@@ -832,11 +832,20 @@ pub fn diagnose() -> IbusChainReport {
             if !ibus_configured {
                 kwin_unconfigured_input_method(configured.as_deref())
             } else {
-                kwin_input_method_check(
+                let crash = recent_ibus_wayland_segv();
+                let recovered = crash.as_ref().is_some_and(|crash| {
+                    input_observed_since(activity.as_ref(), crash.latest_unix)
+                });
+                let check = kwin_input_method_check(
                     kwin_input_method_available(),
                     ibus_wayland_helper_running(),
-                    recent_ibus_wayland_segv(),
-                )
+                    crash,
+                );
+                if recovered {
+                    recovered_from_crash(check)
+                } else {
+                    check
+                }
             }
         }
         IbusDesktop::Gnome => skipped(
@@ -1150,6 +1159,35 @@ fn config_generation_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
         result.problem_id = Some("WX-IBUS-RELOAD-001");
     }
     result
+}
+
+/// Whether the live engine received field input after `since`: evidence
+/// that KWin sends input to IBus again after an earlier helper crash.
+fn input_observed_since(activity: Option<&IbusStatusReading>, since: Option<u64>) -> bool {
+    let (Some(reading), Some(since)) = (activity.filter(|reading| reading.live), since) else {
+        return false;
+    };
+    reading
+        .status
+        .recent_fields
+        .iter()
+        .any(|field| field.keys > 0 && field.last_key_unix > since)
+}
+
+/// A helper that crashed, is running again, and has since delivered input
+/// is working; the crash stays in the detail as history. Without this, one
+/// crash kept the route "not ready" for the whole 7-day coredump window.
+fn recovered_from_crash(mut check: IbusCheck) -> IbusCheck {
+    if check.state == IbusCheckState::Warn && check.problem_id == Some("WX-KWIN-IBUS-002") {
+        check.state = IbusCheckState::Pass;
+        check.problem_id = None;
+        check.fix = None;
+        check.detail = format!(
+            "{}; IBus has received field input since the crash, so the helper has recovered",
+            check.detail
+        );
+    }
+    check
 }
 
 fn kwin_input_method_check(
@@ -2860,6 +2898,36 @@ mod tests {
             fix.find("wayexpand ibus watch --seconds 30").unwrap()
                 < fix.find("log out of Plasma and back in").unwrap()
         );
+    }
+
+    #[test]
+    fn a_crash_followed_by_field_input_is_reported_as_recovered() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let field = telemetry.focus_in(None);
+        telemetry.content_type(Some(field), false);
+        telemetry.key(Some(field), true);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+        let typed_at = reading.status.recent_fields[0].last_key_unix;
+        assert!(input_observed_since(Some(&reading), Some(typed_at - 60)));
+        assert!(!input_observed_since(Some(&reading), Some(typed_at)));
+        assert!(!input_observed_since(Some(&reading), None));
+
+        let mut crash = test_recent_crash(1234);
+        crash.latest_unix = Some(typed_at - 60);
+        let running = recovered_from_crash(kwin_input_method_check(Some(true), true, Some(crash)));
+        assert_eq!(running.state, IbusCheckState::Pass);
+        assert_eq!(running.problem_id, None);
+        assert!(running.detail.contains("has recovered"));
+        // A helper that is not running is never treated as recovered.
+        let stopped = recovered_from_crash(kwin_input_method_check(
+            None,
+            false,
+            Some(test_recent_crash(1)),
+        ));
+        assert_eq!(stopped.state, IbusCheckState::Fail);
     }
 
     #[test]

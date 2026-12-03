@@ -73,6 +73,18 @@ fn print_ibus_route_summary(policy_allowed: bool) -> bool {
             "IBus route: ready (sensitive-field aware, verified non-atomic replacement); check an app with `wayexpand ibus watch`"
         );
         return true;
+    } else if route["checks"].as_array().is_some_and(|checks| {
+        checks
+            .iter()
+            .any(|check| check["id"] == "selected" && check["state"] == "pass")
+    }) && !super::json::selected_ibus_has_problem(&route)
+    {
+        // `ready` also needs independently confirmed insertion, which IBus
+        // cannot provide. A selected route without a route problem works.
+        println!(
+            "IBus route: working (selected, no route problem found; replacement in each application is not verified); check an app with `wayexpand ibus watch`"
+        );
+        return true;
     } else {
         // A live-shell toolkit environment warning is the actionable cause
         // when IBus itself is selected but GTK/Qt apps are not sending input.
