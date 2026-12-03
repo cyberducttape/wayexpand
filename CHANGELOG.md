@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A user install registered system-wide for IBus no longer keeps running an
+  old engine after an upgrade. Setup copies the engine to
+  `/usr/local/libexec/wayexpand/` once, and an upgrade did not touch that
+  copy; re-running setup even preserved it. Setup now refreshes the copy
+  when it differs from the installed engine, `setup --check` warns about it,
+  and `upgrade` says to refresh it instead of suggesting an IBus restart
+  that would start the old copy again. A running copy identical to the
+  installed engine is no longer reported as stale or stopped by setup.
 - `wayexpand setup` now treats an app-scoped evdev daemon running beside
   the selected WayExpand IBus engine as the IBus route. It used to report
   the companion as the selected evdev route, and a repair run of

@@ -325,6 +325,27 @@ fn preserve_shared_registration(
     exec == shared_engine_path().to_str() && component_ok && manifest_ok && shared_trusted
 }
 
+/// Whether the shared component points at the root-owned engine copy, and
+/// that copy differs from the engine in this user's installation. Setup copies
+/// the engine once; a later user-level upgrade does not touch the copy, so IBus
+/// would keep launching the previous build.
+pub(crate) fn shared_engine_outdated() -> bool {
+    let manifest_targets_shared_engine =
+        fs::read(chain::component_install_directory().join("wayexpand.xml"))
+            .ok()
+            .is_some_and(|contents| manifest_exec(&contents) == shared_engine_path().to_str());
+    manifest_targets_shared_engine
+        && engine_binary()
+            .is_some_and(|installed| !same_file_contents(&installed, &shared_engine_path()))
+}
+
+fn same_file_contents(left: &Path, right: &Path) -> bool {
+    match (fs::read(left), fs::read(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 fn shared_engine_is_trusted() -> bool {
     let path = shared_engine_path();
     let Ok(metadata) = fs::symlink_metadata(&path) else {
@@ -806,13 +827,24 @@ pub(crate) fn stale_engine_processes() -> Vec<StaleEngineProcess> {
     let Some(installed) = engine_binary().and_then(|path| fs::canonicalize(path).ok()) else {
         return Vec::new();
     };
-    stale_engine_processes_at(Path::new("/proc"), unsafe { libc::geteuid() }, &installed)
+    // The shared component launches a root-owned copy of the engine. A copy
+    // with the installed engine's contents is current, not stale: stopping
+    // it would only make IBus start the same binary again.
+    let shared = shared_engine_path();
+    let current_shared = same_file_contents(&installed, &shared).then_some(shared);
+    stale_engine_processes_at(
+        Path::new("/proc"),
+        unsafe { libc::geteuid() },
+        &installed,
+        current_shared.as_deref(),
+    )
 }
 
 fn stale_engine_processes_at(
     proc_root: &Path,
     uid: u32,
     installed: &Path,
+    current_shared: Option<&Path>,
 ) -> Vec<StaleEngineProcess> {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return Vec::new();
@@ -855,7 +887,8 @@ fn stale_engine_processes_at(
             if !(comm_matches || exe_matches || argv_matches) {
                 return None;
             }
-            (executable != installed).then_some(StaleEngineProcess { pid, executable })
+            (executable != installed && Some(executable.as_path()) != current_shared)
+                .then_some(StaleEngineProcess { pid, executable })
         })
         .collect();
     processes.sort_by_key(|process| process.pid);
@@ -898,14 +931,22 @@ fn install_component(
         }
         bail!("WX-IBUS-PACKAGE-001: the distribution-owned IBus component is present but its engine is unavailable or untrusted. Repair or reinstall WayExpand with the package manager; a per-user source install will not replace the shared package registration.");
     }
-    if preserve_shared_registration(
+    let shared_registration = preserve_shared_registration(
         component_ok,
         manifest_ok,
         shared_engine_is_trusted(),
         original_exec.as_deref(),
-    ) {
+    );
+    let refresh_shared_engine = shared_registration && shared_engine_outdated();
+    if shared_registration && !refresh_shared_engine {
         step("The shared IBus component and engine are already valid; preserving the system-wide registration");
         return Ok(());
+    }
+    if refresh_shared_engine {
+        step(&format!(
+            "The shared IBus engine at {} is from a different build than this installation; refreshing it",
+            shared_engine_path().display()
+        ));
     }
     if component_ok && manifest_ok && journal.original.is_none() {
         step("The IBus component is installed where IBus reads it");
@@ -938,6 +979,8 @@ fn install_component(
         true
     } else if options.install_system_integration {
         true
+    } else if options.assume_yes && refresh_shared_engine {
+        bail!("WX-IBUS-INTEGRATION-CONSENT: the shared IBus engine is from a different build than this installation, so IBus would keep running the old engine. `--yes` does not authorize a system-wide change. Rerun `wayexpand setup --backend ibus --install-system-integration` to refresh it.");
     } else if options.assume_yes {
         bail!("WX-IBUS-INTEGRATION-CONSENT: the IBus manifest is not registered. `--yes` does not authorize a system-wide integration change. Review the plan, then rerun `wayexpand setup --backend ibus --install-system-integration`, or install WayExpand through your distribution package manager.");
     } else {
@@ -3464,12 +3507,16 @@ mod tests {
         let old = root.join("previous-engine");
         fs::write(&installed, b"current").unwrap();
         fs::write(&old, b"previous").unwrap();
+        // The root-owned copy the shared IBus component launches.
+        let shared = root.join("shared-engine");
+        fs::write(&shared, b"current").unwrap();
 
         for (pid, executable, comm) in [
             (101, &installed, "wayexpand-ibus"),
             (202, &old, "wayexpand-ibus"),
             (303, &old, "other-process"),
             (404, &old, "ibus-wrapper"),
+            (505, &shared, "wayexpand-ibus"),
         ] {
             let process = proc_root.join(pid.to_string());
             fs::create_dir(&process).unwrap();
@@ -3486,6 +3533,7 @@ mod tests {
             &proc_root,
             unsafe { libc::geteuid() },
             &fs::canonicalize(&installed).unwrap(),
+            Some(&shared),
         );
         assert_eq!(
             stale,
@@ -3500,6 +3548,14 @@ mod tests {
                 }
             ]
         );
+        // A shared copy from another build is stale like any old engine.
+        let stale = stale_engine_processes_at(
+            &proc_root,
+            unsafe { libc::geteuid() },
+            &fs::canonicalize(&installed).unwrap(),
+            None,
+        );
+        assert!(stale.iter().any(|process| process.pid == 505));
         fs::remove_dir_all(root).unwrap();
     }
 
