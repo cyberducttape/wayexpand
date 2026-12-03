@@ -129,7 +129,11 @@ pub(crate) fn run(json_output: bool) -> Result<()> {
         window_status.as_deref(),
     );
     let (input_state, input_problem) = section_state(&input_capture);
-    let (insertion_state, insertion_problem) = section_state(&insertion);
+    // IBus clients never confirm the resulting text, so the end-to-end
+    // result is unknown or "emitted, unverified" on every working route. Keep
+    // it in the report, but only a recorded output failure decides the
+    // section; otherwise doctor --gnome could never report a healthy route.
+    let (insertion_state, insertion_problem) = insertion_section_state(&insertion);
     let (tracking_state, tracking_problem) = section_state(&tracking);
     let is_gnome = report.desktop == IbusDesktop::Gnome;
     let conclusion = if !is_gnome {
@@ -795,6 +799,15 @@ fn problem_for(check: &IbusCheck) -> Option<&'static str> {
     })
 }
 
+fn insertion_section_state(checks: &[DoctorCheck]) -> (&'static str, Option<&'static str>) {
+    let verdict = checks
+        .iter()
+        .filter(|check| check.id != "target-insertion" || check.state == "fail")
+        .cloned()
+        .collect::<Vec<_>>();
+    section_state(&verdict)
+}
+
 fn section_state(checks: &[DoctorCheck]) -> (&'static str, Option<&'static str>) {
     let mut state = "pass";
     let mut problem = None;
@@ -829,6 +842,37 @@ fn section_state(checks: &[DoctorCheck]) -> (&'static str, Option<&'static str>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn insertion_check(id: &'static str, state: &'static str) -> DoctorCheck {
+        DoctorCheck {
+            id,
+            title: id.into(),
+            state,
+            detail: String::new(),
+            problem_id: Some("WX-TEST"),
+            remedy: None,
+            remediation_command: None,
+            retest_instructions: None,
+            evidence: None,
+        }
+    }
+
+    #[test]
+    fn unverified_end_to_end_result_does_not_block_snippet_insertion() {
+        for state in ["unknown", "warn"] {
+            let checks = [
+                insertion_check("consent", "pass"),
+                insertion_check("surrounding-text", "pass"),
+                insertion_check("target-insertion", state),
+            ];
+            assert_eq!(insertion_section_state(&checks), ("pass", None));
+        }
+        let failed = [
+            insertion_check("consent", "pass"),
+            insertion_check("target-insertion", "fail"),
+        ];
+        assert_eq!(insertion_section_state(&failed).0, "fail");
+    }
 
     fn extension_report(state: &str, build_state: &str, handshake: &str) -> Value {
         json!({

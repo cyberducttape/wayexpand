@@ -11,7 +11,9 @@ All notable changes to WayExpand are documented here.
   yet, a field without surrounding text, unverified insertion) no longer
   fails host health; a recorded output failure still does. Doctor now says
   "IBus route: working" for a selected route without a route problem, and
-  names the actual problem otherwise.
+  names the actual problem otherwise. `doctor --gnome` likewise keeps the
+  unverified end-to-end result in its report without letting it block the
+  snippet-insertion section.
 - A recovered IBus Wayland helper crash no longer keeps the KDE IBus route
   in a warning state for the whole 7-day coredump window: once IBus has
   received field input after the crash, the check passes and keeps the
