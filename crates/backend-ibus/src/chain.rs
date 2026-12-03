@@ -1167,11 +1167,15 @@ fn input_observed_since(activity: Option<&IbusStatusReading>, since: Option<u64>
     let (Some(reading), Some(since)) = (activity.filter(|reading| reading.live), since) else {
         return false;
     };
-    reading
-        .status
-        .recent_fields
-        .iter()
-        .any(|field| field.keys > 0 && field.last_key_unix > since)
+    // Retained fields age out and may all be idle, so an engine session that
+    // started after the crash and has received keys also counts: KWin is
+    // delivering input to IBus again.
+    (reading.status.started_unix > since && reading.status.totals.keys > 0)
+        || reading
+            .status
+            .recent_fields
+            .iter()
+            .any(|field| field.keys > 0 && field.last_key_unix > since)
 }
 
 /// A helper that crashed, is running again, and has since delivered input
@@ -2913,6 +2917,15 @@ mod tests {
         let typed_at = reading.status.recent_fields[0].last_key_unix;
         assert!(input_observed_since(Some(&reading), Some(typed_at - 60)));
         assert!(!input_observed_since(Some(&reading), Some(typed_at)));
+        // Keys counted by an engine session that began after the crash count
+        // even when no retained field shows them.
+        let mut aged_out = reading.clone();
+        aged_out.status.recent_fields.clear();
+        let started = aged_out.status.started_unix;
+        assert!(input_observed_since(Some(&aged_out), Some(started - 1)));
+        assert!(!input_observed_since(Some(&aged_out), Some(started)));
+        aged_out.status.totals.keys = 0;
+        assert!(!input_observed_since(Some(&aged_out), Some(started - 1)));
         assert!(!input_observed_since(Some(&reading), None));
 
         let mut crash = test_recent_crash(1234);
