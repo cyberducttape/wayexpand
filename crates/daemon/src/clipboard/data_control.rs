@@ -439,6 +439,9 @@ const PASTE_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 /// starting a fresh transaction timeout.
 const PASTE_TRANSACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const OWNERSHIP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Read budget for the best-effort snapshot taken when clipboard loss is
+/// allowed, so a slow owner cannot use up the whole preparation deadline.
+const LOSSY_SNAPSHOT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Progress of a paste session, sent to the output worker.
 pub(super) enum PasteEvent {
@@ -839,19 +842,35 @@ pub(super) fn paste_session(
             "the clipboard contains rich or non-text data that temporary paste cannot preserve",
         );
     }
+    // The pipe reads below do not dispatch Wayland events. Save the observed
+    // generation so that ownership changes queued while the owner serves the
+    // bytes are noticed before we publish our temporary selection.
     let snapshot_generation = state.selection_generation;
-    let previous = if allow_clipboard_loss {
-        None
+    // With clipboard loss allowed, preservation is best effort: a short read
+    // budget leaves time to revalidate, and any failure (unreadable data, a
+    // timeout, or a clipboard manager such as Klipper re-announcing the
+    // selection) drops the snapshot instead of refusing the paste. Plain
+    // text is still restored whenever it can be.
+    let snapshot_deadline = if allow_clipboard_loss {
+        prepare_deadline.min(Instant::now() + LOSSY_SNAPSHOT_BUDGET)
     } else {
-        match state.selection.as_ref() {
-            Some(None) => None,
-            Some(Some(_)) => match snapshot_selection(&connection, &state, prepare_deadline) {
-                Some(snapshot) => Some(snapshot),
-                None => return unavailable("the clipboard holds data that cannot be restored"),
-            },
-            None => return unavailable("the current clipboard selection was not announced"),
-        }
+        prepare_deadline
     };
+    let mut previous = match state.selection.as_ref() {
+        Some(None) => None,
+        // Only reachable with loss allowed; rich data cannot be rebuilt.
+        Some(Some(_)) if unsupported_representation => None,
+        Some(Some(_)) => match snapshot_selection(&connection, &state, snapshot_deadline) {
+            Some(snapshot) => Some(snapshot),
+            None if allow_clipboard_loss => None,
+            None => return unavailable("the clipboard holds data that cannot be restored"),
+        },
+        None => return unavailable("the current clipboard selection was not announced"),
+    };
+    // Drain events and wait for a compositor sync callback after snapshot
+    // acquisition, then re-check privacy metadata of whatever is current.
+    // The protocol has no compare-and-set operation, so a final race with a
+    // later copy remains.
     if !sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline) {
         return unavailable("the clipboard selection could not be revalidated before replacement");
     }
@@ -864,10 +883,14 @@ pub(super) fn paste_session(
     if selected_offer_has_sensitive_metadata(&state) {
         return unavailable("the clipboard's current selection is marked sensitive");
     }
-    if !allow_clipboard_loss && !snapshot_is_current(&state, snapshot_generation) {
-        return unavailable(
-            "the clipboard selection changed or could not be revalidated after it was read",
-        );
+    if !snapshot_is_current(&state, snapshot_generation) {
+        if !allow_clipboard_loss {
+            return unavailable(
+                "the clipboard selection changed or could not be revalidated after it was read",
+            );
+        }
+        // Never restore a stale snapshot over a newer selection.
+        previous = None;
     }
     for (offer, _) in state.offers.drain(..) {
         offer.destroy();
@@ -1362,6 +1385,14 @@ fn selected_offer_has_unsupported_representation(state: &State) -> bool {
         .is_some_and(|(_, metadata)| has_unsupported_representation(&metadata.mime_types))
 }
 
+/// Representations the snapshot saves and restoration re-offers. Auxiliary
+/// browser and X11 targets accepted by `has_unsupported_representation`
+/// (HTML context, private URLs, SAVE_TARGETS, COMPOUND_TEXT) are dropped:
+/// they add no content beyond the text and HTML kept here.
+fn is_restorable_mime_type(mime_type: &str) -> bool {
+    mime_type == "text/html" || TEXT_TYPES.contains(&mime_type)
+}
+
 fn has_unsupported_representation(mime_types: &[String]) -> bool {
     mime_types.iter().any(|mime_type| {
         !matches!(
@@ -1648,7 +1679,7 @@ fn snapshot_selection(
     let mut snapshot = Vec::new();
     let mut remaining = MAX_RESTORE_BYTES;
     for mime in &metadata.mime_types {
-        if snapshot.iter().any(|(name, _)| name == mime) {
+        if !is_restorable_mime_type(mime) || snapshot.iter().any(|(name, _)| name == mime) {
             continue;
         }
         let data = receive_representation(connection, selected, mime, deadline, remaining)?;
@@ -1945,6 +1976,30 @@ mod tests {
             "text/plain;charset=utf-8".to_owned(),
             "UTF8_STRING".to_owned(),
         ]));
+    }
+
+    #[test]
+    fn browser_auxiliary_targets_are_accepted_but_not_snapshotted() {
+        let firefox = [
+            "text/html",
+            "text/_moz_htmlcontext",
+            "text/_moz_htmlinfo",
+            "text/x-moz-url-priv",
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+            "COMPOUND_TEXT",
+            "SAVE_TARGETS",
+        ]
+        .map(str::to_owned);
+        assert!(!has_unsupported_representation(&firefox));
+        let kept: Vec<_> = firefox
+            .iter()
+            .filter(|mime| is_restorable_mime_type(mime))
+            .collect();
+        assert_eq!(
+            kept,
+            ["text/html", "text/plain;charset=utf-8", "UTF8_STRING"]
+        );
     }
 
     #[test]
