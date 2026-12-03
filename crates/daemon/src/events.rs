@@ -625,7 +625,9 @@ pub(crate) fn finish_expansion_with_retry_allowed(
             failure_trace::note_expansion_outcome(true);
             failure_trace::note_output_acknowledged();
             crate::route_refresh::note_healthy();
-            warn!("complete clipboard transfer observed; consuming application is unverified; inspect before retrying");
+            // The normal result of a clipboard paste: the application read
+            // the whole replacement. Wayland cannot say which client read it.
+            info!("clipboard paste delivered; the reading application is not identified by Wayland");
         }
         wayexpand_core::TransactionOutcome::ClipboardTransferObservedCursorUnplaced => {
             failure_trace::note_expansion_outcome(true);
