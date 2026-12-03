@@ -131,6 +131,18 @@ fn primary_ibus_issue(
         .first_failure()
         .or(actionable_scope_warning)
         .or(actionable_environment)
+        // Otherwise the first route problem doctor counts, so the headline
+        // never names a passing check.
+        .or_else(|| {
+            report.checks.iter().find(|check| {
+                matches!(check.state.label(), "fail" | "warn" | "unknown")
+                    && check.problem_id.is_some()
+                    && !super::json::is_unverified_field_activity(&serde_json::json!({
+                        "id": check.id,
+                        "state": check.state.label(),
+                    }))
+            })
+        })
 }
 
 pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool) -> bool {

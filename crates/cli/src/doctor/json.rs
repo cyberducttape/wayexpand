@@ -332,7 +332,7 @@ pub(crate) fn selected_ibus_has_problem(route: &serde_json::Value) -> bool {
 /// the first expansion). Target insertion can never pass, so counting these
 /// made every healthy IBus route fail doctor. A recorded output failure
 /// (WX-IBUS-005) still does.
-fn is_unverified_field_activity(check: &serde_json::Value) -> bool {
+pub(super) fn is_unverified_field_activity(check: &serde_json::Value) -> bool {
     match (check["id"].as_str(), check["state"].as_str()) {
         (Some("field-input" | "surrounding-text"), _) => true,
         (Some("target-insertion"), Some(state)) => state != "fail",
