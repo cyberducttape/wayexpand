@@ -1239,8 +1239,11 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   does not certify every browser field or guarantee atomic replacement.
 - `Settings::terminal_paste` (`"off"`, `"multiline"` or `"always"`, default
   `"off"`, omitted when off) — on the libei route, deliver replacements in
-  `settings.terminal_apps` (not `raw_capture_apps`) through the clipboard and
-  Ctrl+Shift+V instead of typing them. `multiline` pastes replacements that
+  `settings.terminal_apps` through the clipboard and Ctrl+Shift+V instead of
+  typing them. When it is not `"off"` and `raw_capture_fallback_enabled` is
+  true, apps in `raw_capture_apps` paste every replacement with Ctrl+V
+  regardless of the mode; if the clipboard cannot be used there, only
+  replacements within `keystroke_max_chars` are typed. `multiline` pastes replacements that
   contain a line break, exceed `keystroke_max_chars`, or contain characters
   the keyboard layout cannot type; `always` pastes every replacement. The
   trigger is still erased with backspaces, and only after the clipboard holds
@@ -1257,7 +1260,8 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
 - `Settings::terminal_paste_allow_clipboard_loss` (bool, default `false`,
   omitted when false) explicitly permits terminal paste to replace and later
   clear a clipboard selection whose rich or unreadable contents cannot be
-  snapshotted. It does not bypass sensitive metadata or incomplete MIME-list
+  snapshotted, or that changed while it was read. Plain-text and HTML
+  selections that can be read are still restored. It does not bypass sensitive metadata or incomplete MIME-list
   checks. The GUI warns that enabling it may discard existing clipboard data.
   A complete clipboard transfer during key dispatch or after the ordering
   barrier is recorded as an acknowledged, non-retryable transfer observation;

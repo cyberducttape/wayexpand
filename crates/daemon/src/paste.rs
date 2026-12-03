@@ -55,18 +55,70 @@ fn decode(code: u8) -> TerminalPaste {
 
 /// Publish the paste mode for the focused window. Called by the reactor
 /// whenever focus or configuration may have changed.
-pub(crate) fn set_active_mode(
+pub(crate) fn update_focused_mode(engine: &wayexpand_core::ExpansionEngine) {
+    let terminal = engine.focused_app_is_listed_terminal();
+    let (mode, gui_paste) = focused_mode(
+        engine.terminal_paste(),
+        terminal,
+        engine.focused_app_is_terminal(),
+    );
+    publish_mode(
+        mode,
+        terminal,
+        (terminal || gui_paste) && engine.terminal_paste_allow_clipboard_loss(),
+        terminal && engine.terminal_paste_allow_multiline_typing(),
+    );
+}
+
+/// Paste mode for the focused window, and whether it is a GUI paste.
+///
+/// Listed terminals use the configured mode and Ctrl+Shift+V. Apps in
+/// `raw_capture_apps` (in `evdev_scope` but not a listed terminal) paste
+/// every replacement with Ctrl+V whenever terminal paste is enabled: one
+/// atomic paste is far more reliable in browsers than synthetic typing, and
+/// GUI text fields have no shell that could run a pasted Enter. Every other
+/// window types.
+fn focused_mode(
+    configured: TerminalPaste,
+    listed_terminal: bool,
+    evdev_scope: bool,
+) -> (TerminalPaste, bool) {
+    if listed_terminal {
+        (configured, false)
+    } else if evdev_scope && configured != TerminalPaste::Off {
+        (TerminalPaste::Always, true)
+    } else {
+        (TerminalPaste::Off, false)
+    }
+}
+
+#[cfg(test)]
+fn set_active_mode(
     configured: TerminalPaste,
     focused_terminal: bool,
     allow_clipboard_loss: bool,
     allow_multiline_typing: bool,
 ) {
-    ACTIVE_TERMINAL.store(focused_terminal, Ordering::Release);
     let mode = if focused_terminal {
         configured
     } else {
         TerminalPaste::Off
     };
+    publish_mode(
+        mode,
+        focused_terminal,
+        allow_clipboard_loss,
+        allow_multiline_typing,
+    );
+}
+
+fn publish_mode(
+    mode: TerminalPaste,
+    focused_terminal: bool,
+    allow_clipboard_loss: bool,
+    allow_multiline_typing: bool,
+) {
+    ACTIVE_TERMINAL.store(focused_terminal, Ordering::Release);
     ACTIVE_MODE.store(encode(mode), Ordering::Release);
     ALLOW_CLIPBOARD_LOSS.store(allow_clipboard_loss, Ordering::Release);
     ALLOW_MULTILINE_TYPING.store(allow_multiline_typing, Ordering::Release);
@@ -289,6 +341,10 @@ impl PasteInjector {
         // the same text scan here adds work without strengthening them.
         let checkpoint = self.checkpoint.clone();
         let inner = &mut self.inner;
+        let modifiers = Modifiers {
+            shift: ACTIVE_TERMINAL.load(Ordering::Acquire),
+            ..PASTE_MODIFIERS
+        };
         let outcome = paste_text(text, ALLOW_CLIPBOARD_LOSS.load(Ordering::Acquire), || {
             if let Err(error) = before_press(inner.as_mut()) {
                 let (failure, category) = match error.message.as_str() {
@@ -361,7 +417,7 @@ impl PasteInjector {
                     failure_code(failure),
                 ));
             }
-            if let Err(error) = inner.inject_key_with_modifiers(KEY_V, PASTE_MODIFIERS) {
+            if let Err(error) = inner.inject_key_with_modifiers(KEY_V, modifiers) {
                 LAST_FAILURE.store(15, Ordering::Relaxed);
                 tracing::warn!(stage = "paste_key", "terminal paste key was not accepted");
                 return Err(annotate_failure(error, failure_code(15)));
@@ -383,7 +439,8 @@ impl PasteInjector {
                 if !allows_typing_fallback(text, ALLOW_MULTILINE_TYPING.load(Ordering::Acquire)) {
                     let failure = clipboard_preparation_failure_code(reason);
                     LAST_FAILURE.store(failure, Ordering::Relaxed);
-                    let fallback_reason = if has_terminal_control_chars(text)
+                    let fallback_reason = if ACTIVE_TERMINAL.load(Ordering::Acquire)
+                        && has_terminal_control_chars(text)
                         && !ALLOW_MULTILINE_TYPING.load(Ordering::Acquire)
                     {
                         "synthetic Enter or Tab keys could execute or alter terminal commands"
@@ -419,7 +476,10 @@ impl PasteInjector {
                 LAST_FAILURE.store(23, Ordering::Relaxed);
                 Err(annotate_failure(InjectorError {
                 backend: name,
-                    message: "no complete clipboard transfer was observed after Ctrl+Shift+V; some or all replacement text may have reached the application, so inspect it before retrying".into(),
+                    message: format!(
+                        "no complete clipboard transfer was observed after {}; some or all replacement text may have reached the application, so inspect it before retrying",
+                        if ACTIVE_TERMINAL.load(Ordering::Acquire) { "Ctrl+Shift+V" } else { "Ctrl+V" }
+                    ),
                     retryable: false,
                 }, failure_code(23)))
             }
@@ -468,10 +528,15 @@ fn has_terminal_control_chars(text: &str) -> bool {
     text.contains(['\n', '\r', '\t'])
 }
 
+/// Whether text that could not be pasted may be typed instead. GUI apps
+/// type exactly what they would without paste mode (bounded by
+/// `keystroke_max_chars`); terminals additionally refuse Enter and Tab unless
+/// multiline typing was explicitly allowed.
 fn allows_typing_fallback(text: &str, allow_multiline_typing: bool) -> bool {
-    !ACTIVE_TERMINAL.load(Ordering::Acquire)
-        || ((!has_terminal_control_chars(text) || allow_multiline_typing)
-            && text.chars().count() <= wayexpand_core::keystroke_max_chars())
+    let control_ok = !ACTIVE_TERMINAL.load(Ordering::Acquire)
+        || !has_terminal_control_chars(text)
+        || allow_multiline_typing;
+    control_ok && text.chars().count() <= wayexpand_core::keystroke_max_chars()
 }
 
 impl PasteInjector {
@@ -748,6 +813,33 @@ mod tests {
         set_active_mode(TerminalPaste::Off, false, false, false);
         assert!(allows_typing_fallback("a\nb", false));
         assert!(allows_typing_fallback("short", false));
+    }
+
+    #[test]
+    fn raw_capture_gui_apps_paste_whenever_terminal_paste_is_enabled() {
+        use TerminalPaste::{Always, Multiline, Off};
+        // Listed terminals keep the configured mode and the terminal shortcut.
+        assert_eq!(focused_mode(Multiline, true, true), (Multiline, false));
+        assert_eq!(focused_mode(Off, true, true), (Off, false));
+        // raw_capture_apps paste every replacement once paste is enabled.
+        assert_eq!(focused_mode(Multiline, false, true), (Always, true));
+        assert_eq!(focused_mode(Always, false, true), (Always, true));
+        // Paste disabled, or an app outside the evdev scope, types.
+        assert_eq!(focused_mode(Off, false, true), (Off, false));
+        assert_eq!(focused_mode(Always, false, false), (Off, false));
+    }
+
+    #[test]
+    fn gui_typing_fallback_respects_the_character_limit_but_not_terminal_key_rules() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        publish_mode(TerminalPaste::Always, false, false, false);
+        let limit = wayexpand_core::keystroke_max_chars();
+        assert!(allows_typing_fallback(&"x".repeat(limit), false));
+        assert!(!allows_typing_fallback(&"x".repeat(limit + 1), false));
+        assert!(allows_typing_fallback("a\tb", false));
+        publish_mode(TerminalPaste::Off, false, false, false);
     }
 
     #[test]
