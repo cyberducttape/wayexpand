@@ -286,8 +286,14 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
     }
     let field = || {
         // A transaction result is more specific than the most recent field's
-        // general capability state, and must not be hidden by it.
-        if let Some(outcome) = s.recent_outcome {
+        // general capability state, and must not be hidden by it. A clean
+        // success after the user verified delivery in a real application
+        // needs no action, so it does not ask to inspect the text again.
+        let actionable_outcome = s.recent_outcome.filter(|outcome| {
+            !(s.application_delivery_verified
+                && matches!(outcome, O::Expanded | O::ClipboardTransferObserved))
+        });
+        if let Some(outcome) = actionable_outcome {
             match outcome {
                 O::Partial => Some((Problem::PartialOutput, Action::InspectText)),
                 O::Unknown
@@ -1261,6 +1267,37 @@ mod tests {
         assert_eq!(
             next_step(&current),
             Some((Problem::TerminalFocusUnknown, Action::QuickPicker))
+        );
+    }
+
+    #[test]
+    fn verified_delivery_is_not_followed_by_a_banner_after_each_success() {
+        let verified = Situation {
+            daemon_reachable: Some(true),
+            build: Some(DaemonBuildState::Current),
+            route_state: Some(RouteState::Connected),
+            replacement_allowed: true,
+            application_delivery_verified: true,
+            ..Situation::default()
+        };
+        for outcome in [
+            wayexpand_core::OutcomeKind::Expanded,
+            wayexpand_core::OutcomeKind::ClipboardTransferObserved,
+        ] {
+            let state = Situation {
+                recent_outcome: Some(outcome),
+                ..verified.clone()
+            };
+            assert_eq!(next_step(&state), next_step(&verified), "{outcome:?}");
+        }
+        // A partial write is never hidden by an earlier successful test.
+        let partial = Situation {
+            recent_outcome: Some(wayexpand_core::OutcomeKind::Partial),
+            ..verified
+        };
+        assert_eq!(
+            next_step(&partial),
+            Some((Problem::PartialOutput, Action::InspectText))
         );
     }
 
