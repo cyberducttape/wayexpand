@@ -932,6 +932,7 @@ route_fit_too_long_hint = "This snippet types {chars} characters; your current t
 # A character the route cannot type, by position only.
 route_fit_cannot_type_hint = "Your current typing route cannot type character {position} of this snippet. WayExpand refuses it before changing anything; use Quick Picker to paste it, or set up a route with full Unicode support."
 route_badge_too_long = "too long"
+insertion_plan_scoped_paste = "Plan: paste through the clipboard. The app-scoped evdev route pastes replacements in its terminals and browsers; replacement is non-atomic and the application result remains unverified."
 route_badge_cannot_type = "won't type"
 route_badge_cursor = "no cursor"
 route_badge_layout = "layout"

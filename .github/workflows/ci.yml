@@ -832,13 +832,17 @@ jobs:
     needs: change-scope
     if: needs.change-scope.outputs.gnome_extension == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The install alone takes 2 minutes from a fast mirror and timed out at 20
+    # minutes on slow ones; parallel downloads and the fastest mirror shorten
+    # the slow case and the limit leaves room for it.
+    timeout-minutes: 40
     container:
       image: fedora:45
     steps:
       - name: Install GNOME Shell 51 and isolated-session requirements
         run: |
-          dnf install -y curl dbus-daemon dconf glib2 gnome-shell gsettings-desktop-schemas \
+          dnf install -y --setopt=max_parallel_downloads=10 --setopt=fastestmirror=True \
+            curl dbus-daemon dconf glib2 gnome-shell gsettings-desktop-schemas \
             libxkbcommon-devel mesa-dri-drivers pkgconf-pkg-config python3 systemd \
             shadow-utils git gcc tar gzip wayland-devel
           useradd --create-home wayexpand-test
@@ -887,7 +891,8 @@ jobs:
     steps:
       - name: Install Fedora GNOME, IBus, and client test dependencies
         run: |
-          dnf install -y chromium dbus-daemon dconf gcc gcc-c++ glib2 gtk3 gtk4 \
+          dnf install -y --setopt=max_parallel_downloads=10 --setopt=fastestmirror=True \
+            chromium dbus-daemon dconf gcc gcc-c++ glib2 gtk3 gtk4 \
             gnome-shell gsettings-desktop-schemas ibus ibus-gtk3 ibus-gtk4 \
             libei-devel libinput-devel libudev-devel libxkbcommon-devel \
             mesa-dri-drivers pkgconf-pkg-config python3 python3-gobject \

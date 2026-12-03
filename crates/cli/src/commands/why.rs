@@ -587,6 +587,10 @@ fn diagnose_input_method_route(
                 "field_input_not_observed",
                 "The most recently observed IBus field has not supplied enough normal-field input to diagnose expansion.",
             )),
+            IbusFieldVerdict::EvdevRoute => Some((
+                "field_owned_by_evdev_route",
+                "The most recently observed field belongs to an app assigned to the app-scoped evdev route, so IBus deliberately passed its keys through and the WayExpand daemon expands there.",
+            )),
             IbusFieldVerdict::ReplacementContextObserved => Some((
                 "replacement_context_observed",
                 "The most recently observed field provides replacement context, but this does not prove the trigger matched or the application changed its text.",
@@ -1444,6 +1448,9 @@ fn ibus_field_action(
         V::Idle => {
             "Focus this field, run `wayexpand ibus watch --seconds 30`, and type harmless text to check input delivery."
         }
+        V::EvdevRoute => {
+            "IBus diagnostics do not apply to this app. Check the daemon route instead: run `wayexpand doctor` and confirm wayexpand-evdev.service is running."
+        }
     }
 }
 
@@ -1541,6 +1548,7 @@ fn input_method_stage_status(
             | "replacement_not_allowed"
             | "replacement_consent_unknown"
             | "field_input_not_observed"
+            | "field_owned_by_evdev_route"
             | "replacement_context_observed"
     );
     if field_specific {

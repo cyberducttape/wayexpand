@@ -708,6 +708,23 @@ fn latency_profile_lines(profiles: &serde_json::Value) -> Vec<String> {
 /// daemon reports a stalled output route, refuses typed expansions, or is
 /// stale/incompatible with this CLI. An unreachable daemon is not a failure
 /// here (doctor also runs before the service is started).
+fn keysym_warning(scoped: bool) -> &'static str {
+    if scoped {
+        "Injection warning: keysym fallback types text key by key; Unicode coverage is limited and longer expansions take longer. With terminal_paste on, the apps this route serves receive replacements by clipboard paste instead."
+    } else {
+        "Injection warning: keysym fallback types text key by key; Unicode coverage is limited and longer expansions take longer."
+    }
+}
+
+/// The app lists an app-scoped capture route serves.
+fn scoped_app_lists(raw_capture_apps: bool) -> &'static str {
+    if raw_capture_apps {
+        "the apps listed in settings.terminal_apps and settings.raw_capture_apps"
+    } else {
+        "the terminals listed in settings.terminal_apps"
+    }
+}
+
 pub(crate) fn print_output_health_diagnostics() -> bool {
     let Some(snapshot) = read_daemon_status()
         .ok()
@@ -756,10 +773,10 @@ pub(crate) fn print_output_health_diagnostics() -> bool {
             println!("Injection detail: {detail}");
         }
     }
+    let terminal_apps_only = snapshot["terminal_apps_only"].as_bool() == Some(true);
+    let raw_capture_apps = snapshot["raw_capture_fallback_enabled"].as_bool() == Some(true);
     if route["keysym_fallback"] == true {
-        println!(
-            "Injection warning: keysym fallback types text key by key; Unicode coverage is limited and longer expansions take longer."
-        );
+        println!("{}", keysym_warning(terminal_apps_only));
     }
     if let Some(discarded) = route["evdev_quarantined_events_total"]
         .as_u64()
@@ -769,11 +786,11 @@ pub(crate) fn print_output_health_diagnostics() -> bool {
             "Input note: {discarded} captured evdev event(s) were discarded after output to prevent stale triggers; retry a missed trigger once output settles."
         );
     }
-    let terminal_apps_only = snapshot["terminal_apps_only"].as_bool() == Some(true);
     match route["sensitive_field_detection"].as_bool() {
         Some(true) => println!("Sensitive-field detection: available on the active capture route"),
         Some(false) if terminal_apps_only => println!(
-            "Sensitive-field warning: the active capture route cannot identify password fields; it acts only in the terminals listed in settings.terminal_apps"
+            "Sensitive-field warning: the active capture route cannot identify password fields; it acts only in {}",
+            scoped_app_lists(raw_capture_apps)
         ),
         Some(false) => println!(
             "Sensitive-field warning: the active capture route cannot identify password fields"
@@ -1167,5 +1184,18 @@ mod commit_tests {
             assert!(daemon_build_matches(Some(crate::build_info::COMMIT), None));
             assert!(!daemon_build_unknown(Some(crate::build_info::COMMIT), None));
         }
+    }
+}
+
+#[cfg(test)]
+mod scoped_route_wording_tests {
+    use super::{keysym_warning, scoped_app_lists};
+
+    #[test]
+    fn scoped_route_wording_names_every_list_it_serves() {
+        assert!(scoped_app_lists(true).contains("raw_capture_apps"));
+        assert!(!scoped_app_lists(false).contains("raw_capture_apps"));
+        assert!(keysym_warning(true).contains("clipboard paste"));
+        assert!(!keysym_warning(false).contains("clipboard paste"));
     }
 }

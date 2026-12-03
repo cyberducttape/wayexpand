@@ -229,11 +229,20 @@ before the trigger is erased. A
 terminal whose paste shortcut is not Ctrl+Shift+V reports an uncertain outcome
 instead.
 
+Apps in `raw_capture_apps` (the browser fallback set up by
+`wayexpand setup --backend ibus --evdev-apps`) also use the clipboard once
+`terminal_paste` is not `"off"`: every replacement there is pasted with Ctrl+V,
+which is far more reliable in browsers than synthetic typing. If the clipboard
+cannot be used, replacements within `keystroke_max_chars` are typed and longer
+ones are refused before the trigger is erased.
+
 By default the previous selection must be completely inspectable and
 restorable. The optional `terminal_paste_allow_clipboard_loss = true` setting
 allows a terminal paste to proceed when rich or otherwise unreadable data
-cannot be restored. In that case the previous selection may be discarded and
-the clipboard may be cleared after paste. This setting is off by default; it
+cannot be restored, or when the selection changes while it is read (as KDE's
+Klipper can cause). In that case the previous selection may be discarded and
+the clipboard may be cleared after paste; readable plain text is still
+restored. This setting is off by default; it
 does not bypass sensitive-data metadata checks or offers whose MIME lists are
 incomplete. The GUI labels this option as potentially discarding the clipboard.
 Terminal replacements containing Enter or Tab are never sent as synthetic

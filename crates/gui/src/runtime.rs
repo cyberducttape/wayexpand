@@ -1217,6 +1217,18 @@ fn run_installation_audit(config_path: &std::path::Path) -> InstallationAudit {
     }
 }
 
+/// Parse a daemon status the GUI kept for display. The GUI stores the
+/// response with its lines joined by " · "; the daemon never emits that
+/// separator, so restore the lines before using the line-oriented parser.
+/// Parsing the joined text directly finds no fields at all.
+pub(crate) fn parse_daemon_status(response: &str) -> wayexpand_core::DaemonStatus {
+    if response.contains('\n') {
+        wayexpand_core::DaemonStatus::parse(response)
+    } else {
+        wayexpand_core::DaemonStatus::parse(&response.replace(" · ", "\n"))
+    }
+}
+
 pub(crate) fn status_field(response: &str, key: &str) -> Option<String> {
     wayexpand_core::DaemonStatus::parse(response)
         .field(key)
@@ -1239,7 +1251,7 @@ pub(crate) enum DaemonBuildState {
 /// A responsive daemon can still be running old safety or output behavior.
 /// Compare exact build identities when available, as `wayexpand doctor` does.
 pub(crate) fn daemon_build_state(response: &str) -> DaemonBuildState {
-    let status = wayexpand_core::DaemonStatus::parse(response);
+    let status = parse_daemon_status(response);
     if !daemon_status_schema_compatible(&status) {
         return DaemonBuildState::Unverified;
     }
@@ -1427,6 +1439,26 @@ mod tests {
         .unwrap();
         assert_eq!(capabilities.window_tracker_state, None);
         assert_eq!(capabilities.window_tracker_last_failure_reason, None);
+    }
+
+    #[test]
+    fn daemon_status_kept_for_display_is_still_parsed() {
+        let commit = env!("WAYEXPAND_COMMIT");
+        let version = env!("WAYEXPAND_BUILD_VERSION");
+        let schema = wayexpand_core::CONTROL_STATUS_SCHEMA;
+        // The GUI stores every status response with its lines joined like
+        // this; parsing it must find the same fields as the raw response.
+        let raw = format!(
+            "daemon running\nstatus_schema={schema}\nsource=evdev\ndaemon_commit={commit}\ndaemon_version={version}\n"
+        );
+        let display = raw.trim().replace('\n', " · ");
+        let parsed = super::parse_daemon_status(&display);
+        assert_eq!(parsed.status_schema(), Some(schema));
+        assert_eq!(parsed.field("source"), Some("evdev"));
+        assert_eq!(
+            super::daemon_build_state(&display),
+            super::daemon_build_state(&raw)
+        );
     }
 
     #[test]
