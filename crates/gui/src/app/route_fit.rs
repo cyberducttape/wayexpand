@@ -36,16 +36,29 @@ impl GuiApp {
     /// With terminal paste on, that companion pastes in every app it serves,
     /// so judge snippets by paste instead.
     pub(crate) fn route_output_capabilities(&self) -> Option<InjectorCapabilities> {
-        let capabilities = self.daemon_capabilities.as_ref()?;
-        let output = capabilities.output_capabilities()?;
-        let scoped = crate::runtime::status_field(&self.daemon_status, "terminal_apps_only")
-            .as_deref()
-            == Some("true");
+        let output = self.daemon_capabilities.as_ref()?.output_capabilities()?;
         Some(scoped_paste_capabilities(
             output,
-            scoped && capabilities.injection_mode == Some("libei keysym fallback"),
+            self.scoped_libei_companion(),
             self.config.settings.terminal_paste,
         ))
+    }
+
+    /// Whether the daemon is the app-scoped libei companion and terminal
+    /// paste is on, so it pastes in every app it serves.
+    pub(crate) fn scoped_paste_route(&self) -> bool {
+        self.scoped_libei_companion()
+            && self.config.settings.terminal_paste != wayexpand_core::TerminalPaste::Off
+    }
+
+    fn scoped_libei_companion(&self) -> bool {
+        self.daemon_capabilities
+            .as_ref()
+            .is_some_and(|capabilities| {
+                capabilities.injection_mode == Some("libei keysym fallback")
+            })
+            && crate::runtime::status_field(&self.daemon_status, "terminal_apps_only").as_deref()
+                == Some("true")
     }
 
     pub(crate) fn route_badge(&self, fit: RouteFit) -> Option<RouteBadge<'static>> {
