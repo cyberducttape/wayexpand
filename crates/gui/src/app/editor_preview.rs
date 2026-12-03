@@ -243,7 +243,7 @@ impl GuiApp {
                                     && !draft.replacement.contains("{{field:")
                             });
                             if let (Some(draft), Some(output)) =
-                                (static_draft, capabilities.output_capabilities())
+                                (static_draft, self.route_output_capabilities())
                             {
                                 let delimiter = (draft.match_mode
                                     == wayexpand_core::MatchMode::WordBoundary)

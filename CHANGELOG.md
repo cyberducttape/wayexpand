@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GUI no longer reports a matching daemon as an unverified build. Since
+  1.3.6 it parsed the daemon status in the form it keeps for display, which
+  hides every field, so the build check always failed. The same flaw also
+  disabled permission health, portal reconnection, next-step advice and the
+  recent-expansion diagnosis.
+- Snippet badges and the editor preview no longer say "too long" for the
+  app-scoped evdev companion when terminal paste is on. The daemon reports
+  the keystroke limit whenever an app it does not serve has focus, but it
+  pastes in every app it serves.
+
 - The GUI menu now opens Quick Picker in copy-only mode when clipboard use is
   allowed, so users can reopen it without first configuring a desktop shortcut.
 - `scripts/wlroots-live-certification.sh` guides a reviewer through live
