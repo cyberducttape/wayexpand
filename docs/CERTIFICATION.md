@@ -807,8 +807,10 @@ user's active desktop.
 The workflow's backend column identifies the path a runner driver exercises;
 it does not mean that path is eligible for production certification. Both
 evdev paths lack sensitive-field awareness and atomic replacement. IBus
-verifies surrounding text but is non-atomic and lacks exact window identity
-and composition awareness. KWin and Mutter do not advertise
+verifies surrounding text. On GNOME, its input context is bound to the
+authenticated Shell window tracker for exact app identity. The route remains
+non-atomic and does not report composition awareness. KWin and Mutter do not
+advertise
 `zwp_input_method_manager_v2`, so input-method-v2 is not a valid target for
 either desktop ([protocol support matrix](https://wayland.app/protocols/input-method-unstable-v2)). Sway and Hyprland are now declared as additional
 input-method-v2 test targets because their compositor stacks can expose that
@@ -833,15 +835,15 @@ itself satisfy the atomic replacement requirement.
 | Environment | Current workflow candidate | Certification eligibility |
 | --- | --- | --- |
 | KDE Plasma / KWin | IBus compatibility path is run when its labeled real-session runner is online | No eligible production route; input-method-v2 manager unavailable |
-| GNOME | IBus compatibility path is run when its labeled real-session runner is online | No eligible production route; IBus replacement is non-atomic and has no window tracker |
+| GNOME | IBus compatibility path is run when its labeled real-session runner is online | No eligible production route; IBus replacement is non-atomic and does not report composition awareness |
 | Sway | input-method-v2 is the current compatibility workflow candidate; evdev plus wlroots remains a declared fallback path | Not production eligible; release workflow requires production evidence for any target marked required |
 | Hyprland | input-method-v2 is the current compatibility workflow candidate; evdev plus wlroots remains a declared fallback path | Not production eligible; release workflow requires production evidence for any target marked required |
 
 The scenario contract still requires GTK and Qt clients, relevant password
 fields, and focus isolation on each desktop. Application-filter scenarios
-must verify KWin tracking on KDE; on GNOME, Sway, and Hyprland filters must
-remain visibly unavailable. This coverage exercises candidate behavior and
-does not override a route's missing capabilities.
+must verify KWin tracking on KDE, Shell-tracker binding on GNOME, and
+compositor IPC tracking on Sway and Hyprland. This coverage exercises
+candidate behavior and does not override a route's missing capabilities.
 
 Each environment must cover printable press/release, auto-repeat, modifiers,
 Unicode and combining text, multiline replacement, password fields, focus

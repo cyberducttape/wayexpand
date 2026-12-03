@@ -4,6 +4,18 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Browsers and other apps in `raw_capture_apps` now receive replacements
+  through the clipboard with Ctrl+V whenever `terminal_paste` is enabled,
+  instead of synthetic typing. No extra setup is needed; if the clipboard is
+  unusable, short replacements are typed as before.
+- With `terminal_paste_allow_clipboard_loss = true`, terminal paste no longer
+  refuses when a clipboard manager such as Klipper re-announces the selection
+  while it is read, and plain-text clipboard contents are still restored
+  after each paste instead of being cleared.
+- The GNOME window tracker reports focus changes immediately instead of after
+  the title debounce, so an IBus context is not briefly matched against the
+  previously focused app.
+
 - The GUI menu now opens Quick Picker in copy-only mode when clipboard use is
   allowed, so users can reopen it without first configuring a desktop shortcut.
 - `scripts/wlroots-live-certification.sh` guides a reviewer through live

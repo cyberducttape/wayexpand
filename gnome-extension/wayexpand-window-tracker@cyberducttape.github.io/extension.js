@@ -569,7 +569,11 @@ export default class WayExpandWindowTracker extends Extension {
     _focusChanged() {
         this._focused = global.display.get_focus_window();
         this._watchTitle(this._focused);
-        this._notify();
+        // App identity is used for app-scoped matching, so do not apply the
+        // title-notification debounce to focus changes. A delayed snapshot can
+        // otherwise leave an IBus context temporarily bound to the window
+        // that was focused before this one.
+        this._notify(true);
     }
 
     _watchTitle(window) {
@@ -590,10 +594,18 @@ export default class WayExpandWindowTracker extends Extension {
         this._titleChangedId = cleared.signalId;
     }
 
-    _notify() {
+    _notify(immediate = false) {
         if (!this._subscribers || this._subscribers.size === 0)
             return;
         this._latestNotification = true;
+        if (immediate) {
+            if (this._notifySource) {
+                GLib.source_remove(this._notifySource);
+                this._notifySource = 0;
+            }
+            this._flushNotifications();
+            return;
+        }
         if (this._notifySource)
             return;
         this._notifySource = GLib.timeout_add(GLib.PRIORITY_DEFAULT,
