@@ -452,16 +452,11 @@ impl PasteInjector {
                             wayexpand_core::keystroke_max_chars()
                         )
                     };
-                    return Err(annotate_failure(
-                        InjectorError {
-                            backend: name,
-                            message: format!(
-                                "{} {reason}; {fallback_reason}; no replacement output was sent",
-                                InjectorError::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION
-                            ),
-                            retryable: false,
-                        },
-                        failure_code(failure),
+                    return Err(clipboard_preparation_refusal(
+                        name,
+                        failure,
+                        reason,
+                        &fallback_reason,
                     ));
                 }
                 FALLBACKS.fetch_add(1, Ordering::Relaxed);
@@ -508,8 +503,33 @@ impl PasteInjector {
     }
 }
 
+/// Build the refusal for a clipboard that could not be prepared. Nothing was
+/// erased or pressed, so the message must keep
+/// `REFUSAL_TERMINAL_CLIPBOARD_PREPARATION` as its prefix: the core
+/// classifies the transaction as not applied only from that prefix. The
+/// diagnostic code therefore follows the prefix instead of preceding it, as
+/// `annotate_failure` would.
+fn clipboard_preparation_refusal(
+    backend: &'static str,
+    failure: u8,
+    reason: &str,
+    fallback_reason: &str,
+) -> InjectorError {
+    let tag = failure_code(failure)
+        .map(|code| format!(" [terminal-paste:{code}]"))
+        .unwrap_or_default();
+    InjectorError {
+        backend,
+        message: format!(
+            "{}{tag} {reason}; {fallback_reason}; no replacement output was sent",
+            InjectorError::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION
+        ),
+        retryable: false,
+    }
+}
+
 fn clipboard_preparation_failure_code(reason: &str) -> u8 {
-    if reason.contains("sensitive data") {
+    if reason.contains("sensitive") {
         17
     } else if reason.contains("too many MIME types") {
         18
@@ -866,6 +886,54 @@ mod tests {
         };
 
         assert!(error.is_pre_output_refusal());
+    }
+
+    #[test]
+    fn tagged_clipboard_preparation_refusal_is_not_applied_and_keeps_its_code() {
+        for (reason, code) in [
+            (
+                "the clipboard contains sensitive data whose privacy metadata cannot be preserved",
+                "clipboard_sensitive_metadata",
+            ),
+            (
+                "the clipboard's current selection is marked sensitive",
+                "clipboard_sensitive_metadata",
+            ),
+            (
+                "the clipboard contains rich or non-text data that temporary paste cannot preserve",
+                "clipboard_rich_content",
+            ),
+        ] {
+            let error = clipboard_preparation_refusal(
+                "test",
+                clipboard_preparation_failure_code(reason),
+                reason,
+                "fallback",
+            );
+            assert!(error.is_pre_output_refusal(), "{}", error.message);
+            assert_eq!(
+                crate::failure_trace::terminal_paste_failure(&error),
+                Some(code)
+            );
+        }
+    }
+
+    #[test]
+    fn leading_paste_tags_stay_uncertain_but_still_report_their_code() {
+        let error = annotate_failure(
+            InjectorError {
+                backend: "test",
+                message: InjectorError::REFUSAL_FOCUS_CHANGED.into(),
+                retryable: false,
+            },
+            failure_code(10),
+        );
+        // A focus refusal after the trigger erase must not read as no-effect.
+        assert!(!error.is_pre_output_refusal());
+        assert_eq!(
+            crate::failure_trace::terminal_paste_failure(&error),
+            Some("focus_changed")
+        );
     }
 
     #[test]

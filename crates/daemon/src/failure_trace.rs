@@ -180,6 +180,19 @@ pub(crate) struct TracedInjector<'a> {
     expected_insert_units: usize,
 }
 
+/// The content-free terminal-paste diagnostic code PasteInjector put in an
+/// output error. Most failures carry it as a leading tag; a clipboard
+/// preparation refusal carries it after the refusal prefix, which the core
+/// needs to recognize a not-applied transaction. Only the fixed codes below
+/// are returned, never message text.
+pub(crate) fn terminal_paste_failure(
+    error: &wayexpand_core::InjectorError,
+) -> Option<&'static str> {
+    let (_, tagged) = error.message.split_once("[terminal-paste:")?;
+    let (code, _) = tagged.split_once(']')?;
+    terminal_paste_failure_code(code)
+}
+
 fn terminal_paste_failure_code(code: &str) -> Option<&'static str> {
     Some(match code {
         "trigger_erase_focus_changed" => "trigger_erase_focus_changed",
@@ -246,16 +259,11 @@ impl<'a> TracedInjector<'a> {
             TransactionOutcome::UnknownApplicationOutcome { .. } => "application outcome unknown",
             TransactionOutcome::UnknownPartialFailure { .. } => "partial_write",
         };
-        // PasteInjector prefixes its own fixed diagnostic code onto the
-        // transaction error. Capture it here, while this outcome is still
+        // PasteInjector tags the transaction error with its own fixed
+        // diagnostic code. Capture it here, while this outcome is still
         // correlated with the transaction, instead of making `why` guess
         // from a process-wide last-failure counter.
-        let terminal_paste_failure = outcome
-            .source()
-            .and_then(|source| source.message.strip_prefix("[terminal-paste:"))
-            .and_then(|message| message.split_once(']'))
-            .map(|(code, _)| code)
-            .and_then(terminal_paste_failure_code);
+        let terminal_paste_failure = outcome.source().and_then(terminal_paste_failure);
         let erase_acknowledged = if self.stages.erase.is_empty() {
             if self.inner.capabilities().has_atomic_replacement_contract() {
                 "atomic replacement not acknowledged"
