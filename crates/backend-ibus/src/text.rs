@@ -2,17 +2,44 @@
 
 use wayexpand_core::limits::MAX_TRIGGER_CHARS;
 use wayexpand_core::{ExpansionResult, SensitiveText};
+use zeroize::Zeroize;
 
 use super::IbusAction;
 
 /// The client's text around the cursor as last reported through
 /// `SetSurroundingText`, advanced locally by the edits this engine emits.
 /// Positions are in Unicode scalar values, as IBus reports them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The text is the user's document: it is never printed, every character an
+/// edit discards is wiped, the window is allocated once so appends never
+/// leave an unwiped copy behind, and the rest is wiped on drop.
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct SurroundingText {
     text: Vec<char>,
     cursor: usize,
     anchor: usize,
+}
+
+impl std::fmt::Debug for SurroundingText {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SurroundingText")
+            .field("chars", &self.text.len())
+            .field("cursor", &self.cursor)
+            .field("anchor", &self.anchor)
+            .finish()
+    }
+}
+
+impl Drop for SurroundingText {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
+/// A buffer that holds the whole window without reallocating.
+fn window_buffer() -> Vec<char> {
+    Vec::with_capacity(SURROUNDING_WINDOW_CHARS * 2)
 }
 
 // The longest possible delivered text is a 128-scalar trigger plus one
@@ -34,10 +61,11 @@ impl SurroundingText {
         // IBus positions count Unicode scalar values, while Rust strings use
         // UTF-8 byte offsets. Small contexts use one simple pass; large ones
         // locate the cursor byte and collect only the bounded Unicode tail.
-        let mut preceding: Vec<char>;
+        let mut preceding = window_buffer();
         if cursor <= SURROUNDING_WINDOW_CHARS {
-            preceding = text.chars().take(cursor).collect();
+            preceding.extend(text.chars().take(cursor));
             if preceding.len() != cursor {
+                preceding.zeroize();
                 return None;
             }
         } else {
@@ -53,11 +81,12 @@ impl SurroundingText {
             if scalar_cursor != cursor {
                 return None;
             }
-            preceding = text[..byte_cursor]
-                .chars()
-                .rev()
-                .take(SURROUNDING_WINDOW_CHARS)
-                .collect();
+            preceding.extend(
+                text[..byte_cursor]
+                    .chars()
+                    .rev()
+                    .take(SURROUNDING_WINDOW_CHARS),
+            );
             preceding.reverse();
         }
         let cursor = preceding.len();
@@ -89,6 +118,7 @@ impl SurroundingText {
                 let Some(start) = self.cursor.checked_sub(count) else {
                     return false;
                 };
+                self.text[start..self.cursor].zeroize();
                 self.text.drain(start..self.cursor);
                 self.cursor = start;
             }
@@ -98,9 +128,12 @@ impl SurroundingText {
                 inserted.reverse();
                 let keep = SURROUNDING_WINDOW_CHARS.saturating_sub(inserted.len());
                 let discard = self.cursor.saturating_sub(keep);
+                self.text[self.cursor..].zeroize();
                 self.text.truncate(self.cursor);
+                self.text[..discard].zeroize();
                 self.text.drain(..discard);
-                self.text.extend(inserted);
+                self.text.extend(inserted.iter().copied());
+                inserted.zeroize();
                 self.cursor = self.text.len();
             }
         }
