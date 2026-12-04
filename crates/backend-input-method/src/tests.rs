@@ -2192,3 +2192,95 @@ fn trigger_mismatch_is_a_pre_output_refusal_not_a_transport_failure() {
         wayexpand_core::InjectorErrorKind::ExpansionRejected
     );
 }
+
+#[test]
+fn held_text_key_repeats_at_the_compositor_rate_until_release() {
+    let mut state = normal_grab_state();
+    state.repeat_rate = 10;
+    state.repeat_delay = 300;
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    protocol::handle_grab_key(&mut state, &output, 30, wl_keyboard::KeyState::Pressed);
+    deliver_queued(&mut state, &mut injector);
+    let armed = state.key_repeat.expect("a committed letter repeats");
+    assert!(!protocol::fire_key_repeat(
+        &mut state,
+        &output,
+        armed.next_at - Duration::from_millis(1)
+    ));
+    assert!(protocol::fire_key_repeat(
+        &mut state,
+        &output,
+        armed.next_at
+    ));
+    // The next repeat waits until the matcher has taken this one.
+    assert!(!protocol::fire_key_repeat(
+        &mut state,
+        &output,
+        armed.next_at + Duration::from_millis(100)
+    ));
+    let mut events = deliver_queued(&mut state, &mut injector);
+    assert!(protocol::fire_key_repeat(
+        &mut state,
+        &output,
+        armed.next_at + Duration::from_millis(100)
+    ));
+    events.extend(deliver_queued(&mut state, &mut injector));
+    assert_eq!(
+        events,
+        vec![InputEvent::TextChar('a'), InputEvent::TextChar('a')]
+    );
+    protocol::handle_grab_key(&mut state, &output, 30, wl_keyboard::KeyState::Released);
+    assert!(state.key_repeat.is_none());
+    assert_eq!(output.commits.borrow().len(), 3);
+}
+
+#[test]
+fn held_backspace_repeats_through_the_model_and_stops_when_unverifiable() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("aé€");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    protocol::handle_grab_key(&mut state, &output, 14, wl_keyboard::KeyState::Pressed);
+    deliver_queued(&mut state, &mut injector);
+    let mut at = state.key_repeat.unwrap().next_at;
+    assert!(protocol::fire_key_repeat(&mut state, &output, at));
+    deliver_queued(&mut state, &mut injector);
+    at = state.key_repeat.unwrap().next_at;
+    assert!(protocol::fire_key_repeat(&mut state, &output, at));
+    assert_eq!(*output.deletes.borrow(), vec![(3, 0), (2, 0), (1, 0)]);
+    assert_eq!(state.surrounding_text.as_ref().unwrap().text.as_str(), "");
+
+    // Once the model is gone the repeat cannot verify a deletion: it stops
+    // instead of deleting blindly.
+    deliver_queued(&mut state, &mut injector);
+    state.surrounding_text = None;
+    at = state.key_repeat.unwrap().next_at;
+    assert!(!protocol::fire_key_repeat(&mut state, &output, at));
+    assert!(state.key_repeat.is_none());
+}
+
+#[test]
+fn modifiers_and_passed_through_keys_are_not_repeated_locally() {
+    let mut state = normal_grab_state();
+    let output = RecordingGrabOutput::default();
+    protocol::handle_grab_key(&mut state, &output, 42, wl_keyboard::KeyState::Pressed);
+    assert!(state.key_repeat.is_none());
+    // Enter reaches the client as a held key; the client repeats it.
+    protocol::handle_grab_key(&mut state, &output, 28, wl_keyboard::KeyState::Pressed);
+    assert!(state.key_repeat.is_none());
+
+    // Another press replaces a repeating key.
+    let mut state = normal_grab_state();
+    protocol::handle_grab_key(&mut state, &output, 30, wl_keyboard::KeyState::Pressed);
+    assert_eq!(state.key_repeat.map(|repeat| repeat.key), Some(30));
+    protocol::handle_grab_key(&mut state, &output, 48, wl_keyboard::KeyState::Pressed);
+    assert_eq!(state.key_repeat.map(|repeat| repeat.key), Some(48));
+    // Releasing the earlier key does not stop the current one.
+    protocol::handle_grab_key(&mut state, &output, 30, wl_keyboard::KeyState::Released);
+    assert_eq!(state.key_repeat.map(|repeat| repeat.key), Some(48));
+    state.deactivate();
+    assert!(state.key_repeat.is_none());
+}

@@ -336,6 +336,19 @@ struct StateData {
     virtual_held_keys: Vec<u32>,
     /// Held pass-through keys whose release is not a matcher boundary.
     quiet_release_keys: Vec<u32>,
+    /// The grab's `repeat_info`: characters a second (0 disables) and the
+    /// delay before the first repeat, in milliseconds.
+    repeat_rate: i32,
+    repeat_delay: i32,
+    /// A held key this input method commits or deletes itself. Keys passed
+    /// through the virtual keyboard are repeated by the client instead.
+    key_repeat: Option<KeyRepeat>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyRepeat {
+    key: u32,
+    next_at: Instant,
 }
 
 impl StateData {
@@ -365,6 +378,9 @@ impl StateData {
             pending_key_pass_through: VecDeque::new(),
             virtual_held_keys: Vec::new(),
             quiet_release_keys: Vec::new(),
+            repeat_rate: 25,
+            repeat_delay: 600,
+            key_repeat: None,
         }
     }
 
@@ -422,6 +438,7 @@ impl StateData {
     }
 
     fn activate(&mut self) {
+        self.key_repeat = None;
         self.keyboard_state = None;
         clear_surrounding_text(&mut self.surrounding_text);
         clear_surrounding_text(&mut self.pending_surrounding_text);
@@ -434,6 +451,7 @@ impl StateData {
     }
 
     fn deactivate(&mut self) {
+        self.key_repeat = None;
         self.keyboard_state = None;
         clear_surrounding_text(&mut self.surrounding_text);
         clear_surrounding_text(&mut self.pending_surrounding_text);
@@ -677,29 +695,78 @@ fn apply_compose_update(state: &mut StateData, update: ComposeUpdate) -> Compose
 }
 
 fn forward_commit(state: &mut StateData, connection: &Connection, text: &str) {
+    forward_commit_via(
+        state,
+        || connection.flush().map_err(|error| error.to_string()),
+        text,
+    );
+}
+
+fn forward_commit_via(
+    state: &mut StateData,
+    flush: impl FnOnce() -> Result<(), String>,
+    text: &str,
+) {
     if let Some(input_method) = state.input_method.as_ref() {
         input_method.commit_string(text.to_owned());
         input_method.commit(state.commit_serial);
-        match connection.flush() {
+        match flush() {
             Ok(()) => optimistic_commit(&mut state.surrounding_text, text),
             Err(error) => {
-                state.error = Some(InputMethodError::Transport(error.to_string()));
+                state.error = Some(InputMethodError::Transport(error));
             }
         }
     }
 }
 
 fn forward_delete(state: &mut StateData, connection: &Connection, before: u32, after: u32) {
+    forward_delete_via(
+        state,
+        || connection.flush().map_err(|error| error.to_string()),
+        before,
+        after,
+    );
+}
+
+fn forward_delete_via(
+    state: &mut StateData,
+    flush: impl FnOnce() -> Result<(), String>,
+    before: u32,
+    after: u32,
+) {
     if let Some(input_method) = state.input_method.as_ref() {
         input_method.delete_surrounding_text(before, after);
         input_method.commit(state.commit_serial);
-        match connection.flush() {
+        match flush() {
             Ok(()) => optimistic_delete(&mut state.surrounding_text, before, after),
             Err(error) => {
                 clear_surrounding_text(&mut state.surrounding_text);
-                state.error = Some(InputMethodError::Transport(error.to_string()));
+                state.error = Some(InputMethodError::Transport(error));
             }
         }
+    }
+}
+
+/// Grab output through the source's transport, for key repeats fired
+/// outside a dispatch callback.
+struct TransportOutput<'a>(&'a dyn WaylandEventTransport);
+
+impl protocol::GrabOutput for TransportOutput<'_> {
+    fn commit(&self, state: &mut StateData, text: &str) {
+        forward_commit_via(
+            state,
+            || self.0.flush().map_err(|error| error.to_string()),
+            text,
+        );
+    }
+
+    fn delete(&self, state: &mut StateData, before: u32, after: u32) {
+        forward_delete_via(
+            state,
+            || self.0.flush().map_err(|error| error.to_string()),
+            before,
+            after,
+        );
     }
 }
 
@@ -1221,6 +1288,25 @@ impl InputMethodSource {
                 return Ok(Some(event));
             }
         }
+        if protocol::fire_key_repeat(
+            &mut self.state,
+            &TransportOutput(self.transport.as_ref()),
+            Instant::now(),
+        ) {
+            if let Some(error) = self.state.error.take() {
+                self.release_virtual_keys();
+                return Err(source_error(error));
+            }
+            while let Some(event) = self.state.events.pop_front() {
+                if let Some(event) = self.deliver_event(event)? {
+                    return Ok(Some(event));
+                }
+            }
+        }
+        // Wake in time for the next repeat of a held key.
+        let timeout = self.state.key_repeat.map_or(timeout, |repeat| {
+            timeout.min(repeat.next_at.saturating_duration_since(Instant::now()))
+        });
         if let Err(error) = self.transport.flush() {
             self.release_virtual_keys();
             return Err(source_error(error));

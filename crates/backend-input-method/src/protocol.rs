@@ -253,6 +253,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                 }
                 match decode_keymap(fd, size) {
                     Ok((keymap, text)) => {
+                        state.key_repeat = None;
                         reset_local_composition(state);
                         state.keyboard_state = Some(State::new(keymap));
                         if let Some(keyboard) = state.virtual_keyboard.as_ref() {
@@ -297,6 +298,13 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                 state: WEnum::Value(key_state),
                 ..
             } => handle_grab_key(state, connection, key, key_state),
+            Event::RepeatInfo { rate, delay } => {
+                state.repeat_rate = rate.max(0);
+                state.repeat_delay = delay.max(0);
+                if rate <= 0 {
+                    state.key_repeat = None;
+                }
+            }
             Event::Key {
                 state: WEnum::Unknown(_),
                 ..
@@ -337,6 +345,12 @@ pub(super) fn handle_grab_key(
     key: u32,
     key_state: wl_keyboard::KeyState,
 ) {
+    // Any press replaces the repeating key; its release ends the repeat.
+    if key_state == wl_keyboard::KeyState::Pressed
+        || state.key_repeat.is_some_and(|repeat| repeat.key == key)
+    {
+        state.key_repeat = None;
+    }
     if state.sensitive_content {
         pass_sensitive_key_through(state, key, key_state);
         return;
@@ -483,6 +497,7 @@ pub(super) fn handle_grab_key(
                 Some((before, after)) if !behind_pass_through => {
                     output.delete(state, before, after);
                     state.queue_event(matcher_event_for_deletion(before, after, selected));
+                    arm_key_repeat(state, key);
                 }
                 // Without a trustworthy view of the field, let
                 // the client handle its own Backspace and end the
@@ -517,6 +532,7 @@ pub(super) fn handle_grab_key(
             finish_local_composition(state);
             output.commit(state, &text);
             state.queue_event(InputEvent::Text(text));
+            arm_key_repeat(state, key);
         }
         Some(KeyAction::Character(character)) if behind_pass_through => {
             finish_local_composition(state);
@@ -532,6 +548,7 @@ pub(super) fn handle_grab_key(
             let text = character.encode_utf8(&mut encoded);
             output.commit(state, text);
             state.queue_event(InputEvent::TextChar(character));
+            arm_key_repeat(state, key);
         }
         Some(KeyAction::Ignore) => {}
         Some(KeyAction::Unsupported) => {
@@ -568,4 +585,77 @@ fn pass_sensitive_key_through(state: &mut StateData, key: u32, key_state: wl_key
         PassThroughMatcher::Quiet,
         PassThroughSurrounding::Keep,
     );
+}
+
+/// Start repeating a key this input method just committed or deleted
+/// itself, if the keymap marks it as repeating and repeat is enabled.
+fn arm_key_repeat(state: &mut StateData, key: u32) {
+    let repeats = state.keyboard_state.as_ref().is_some_and(|keyboard_state| {
+        key.checked_add(8)
+            .is_some_and(|keycode| keyboard_state.get_keymap().key_repeats(keycode))
+    });
+    if repeats && state.repeat_rate > 0 {
+        state.key_repeat = Some(KeyRepeat {
+            key,
+            next_at: Instant::now() + Duration::from_millis(state.repeat_delay as u64),
+        });
+    }
+}
+
+/// Repeat the held key if it is due. Returns whether anything was emitted.
+/// A repeat waits while earlier events are queued, and stops when the key
+/// no longer resolves to text or a verifiable deletion.
+pub(super) fn fire_key_repeat(
+    state: &mut StateData,
+    output: &impl GrabOutput,
+    now: Instant,
+) -> bool {
+    let Some(repeat) = state.key_repeat else {
+        return false;
+    };
+    if now < repeat.next_at
+        || !state.events.is_empty()
+        || !state.pending_key_pass_through.is_empty()
+    {
+        return false;
+    }
+    if state.sensitive_content || state.repeat_rate <= 0 {
+        state.key_repeat = None;
+        return false;
+    }
+    let interval = Duration::from_millis((1000 / state.repeat_rate.max(1)) as u64);
+    let next_at = (repeat.next_at + interval).max(now);
+    let action = state
+        .keyboard_state
+        .as_ref()
+        .and_then(|keyboard_state| key_action(keyboard_state, repeat.key));
+    match action {
+        Some(KeyAction::Character(character)) => {
+            let mut encoded = [0; 4];
+            output.commit(state, character.encode_utf8(&mut encoded));
+            state.queue_event(InputEvent::TextChar(character));
+        }
+        Some(KeyAction::Text(text)) => {
+            output.commit(state, &text);
+            state.queue_event(InputEvent::Text(text));
+        }
+        Some(KeyAction::Delete) => {
+            let selected = surrounding_has_selection(state.surrounding_text.as_ref());
+            let Some((before, after)) = backspace_delete_lengths(state.surrounding_text.as_ref())
+            else {
+                state.key_repeat = None;
+                return false;
+            };
+            output.delete(state, before, after);
+            state.queue_event(matcher_event_for_deletion(before, after, selected));
+        }
+        _ => {
+            state.key_repeat = None;
+            return false;
+        }
+    }
+    if let Some(repeat) = state.key_repeat.as_mut() {
+        repeat.next_at = next_at;
+    }
+    true
 }

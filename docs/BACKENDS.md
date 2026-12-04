@@ -313,6 +313,10 @@ not-yet-classified field, keys are not decoded into text at all: each physical
 key is passed through unchanged. A replacement whose trigger no longer ends at
 the cursor is refused without reconnecting the input method. Repeated
 content-type updates end a trigger only when the field's sensitivity changes.
+A held key that the input method commits or deletes itself repeats at the
+grab's `repeat_info` rate and delay (passed-through keys are repeated by the
+application); a held Backspace stops repeating once the retained text can no
+longer verify the deletion.
 
 **Key pass-through for unsupported keys:** Escape, arrows, F-keys, and
 shortcut-like modified keys require a secondary libei injector. The daemon now
