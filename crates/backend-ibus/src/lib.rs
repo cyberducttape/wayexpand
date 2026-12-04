@@ -2051,9 +2051,11 @@ replacement = "世界 🌍"
             adapter.output_succeeded();
         }
         adapter.set_surrounding_text(";", 1, 1);
-        assert!(!adapter
-            .process_key_event(xkeysym::key::Shift_L, 0, 0)
-            .handled);
+        assert!(
+            !adapter
+                .process_key_event(xkeysym::key::Shift_L, 0, 0)
+                .handled
+        );
         let result = adapter.process_key_event('H' as u32, 0, 1);
 
         assert!(result
@@ -2064,8 +2066,7 @@ replacement = "世界 🌍"
     #[test]
     fn repeated_content_type_keeps_a_partial_trigger() {
         let config =
-            Config::parse("[[expansion]]\ntrigger = ':sig'\nreplacement = 'Regards'\n")
-                .unwrap();
+            Config::parse("[[expansion]]\ntrigger = ':sig'\nreplacement = 'Regards'\n").unwrap();
         let mut adapter = focused(IbusEngineAdapter::new(
             ExpansionEngine::new(config).unwrap(),
         ));
@@ -2079,8 +2080,7 @@ replacement = "世界 🌍"
     #[test]
     fn sensitive_fields_do_not_retain_surrounding_text() {
         let config =
-            Config::parse("[[expansion]]\ntrigger = ':sig'\nreplacement = 'Regards'\n")
-                .unwrap();
+            Config::parse("[[expansion]]\ntrigger = ':sig'\nreplacement = 'Regards'\n").unwrap();
         let mut adapter = focused(IbusEngineAdapter::new(
             ExpansionEngine::new(config).unwrap(),
         ));
