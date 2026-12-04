@@ -568,23 +568,37 @@ fn emit_actions(
 /// Deliver asynchronous command results. Expansion workers wake this loop
 /// with the owning engine's path; it blocks on the channel rather than
 /// polling. Each result is validated and emitted under the engine's adapter
-/// lock (the same lock `ProcessKeyEvent` holds), and recorded as applied only
-/// after its signals were emitted; that is not a client-document receipt.
+/// lock, and recorded as applied only after its signals were emitted; that is
+/// not a client-document receipt. `ProcessKeyEvent` emits its own signals
+/// after releasing that lock, so a completion for an engine whose key output
+/// is still in flight is deferred and retried until it has finished.
 fn run_completion_pump(
     wakeups: mpsc::Receiver<OwnedObjectPath>,
     instances: Instances,
     connection: Arc<Mutex<Option<Connection>>>,
 ) {
     let mut next_cache_maintenance = Instant::now() + Duration::from_millis(250);
+    let mut deferred: Vec<OwnedObjectPath> = Vec::new();
     loop {
-        let wait = next_cache_maintenance.saturating_duration_since(Instant::now());
+        let mut wait = next_cache_maintenance.saturating_duration_since(Instant::now());
+        if !deferred.is_empty() {
+            wait = wait.min(DEFERRED_COMPLETION_RETRY);
+        }
         let path = match wakeups.recv_timeout(wait) {
             Ok(path) => Some(path),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
+        let mut retry = std::mem::take(&mut deferred);
         if let Some(path) = path {
-            dispatch_completion(path, &instances, &connection);
+            if !retry.contains(&path) {
+                retry.push(path);
+            }
+        }
+        for path in retry {
+            if dispatch_completion(&path, &instances, &connection) == CompletionDispatch::Deferred {
+                deferred.push(path);
+            }
         }
         // Maintenance runs on its own cadence after any queued completion
         // has been handled. It only takes opportunistic locks, so cache
@@ -596,23 +610,38 @@ fn run_completion_pump(
     }
 }
 
+/// Whether a completion was handled or must be retried after a key's
+/// output finishes.
+#[derive(Debug, PartialEq, Eq)]
+enum CompletionDispatch {
+    Done,
+    Deferred,
+}
+
 fn dispatch_completion(
-    path: OwnedObjectPath,
+    path: &OwnedObjectPath,
     instances: &Instances,
     connection: &Arc<Mutex<Option<Connection>>>,
-) {
+) -> CompletionDispatch {
     let adapter = match instances.lock() {
         Ok(instances) => instances
-            .get(&path)
+            .get(path)
             .map(|instance| Arc::clone(&instance.adapter)),
-        Err(_) => return,
+        Err(_) => return CompletionDispatch::Done,
     };
     // A destroyed engine's late completion has nowhere to go.
-    let Some(adapter) = adapter else { return };
+    let Some(adapter) = adapter else {
+        return CompletionDispatch::Done;
+    };
     let connection = connection.lock().ok().and_then(|slot| slot.clone());
     let Ok(mut adapter) = adapter.lock() else {
-        return;
+        return CompletionDispatch::Done;
     };
+    if adapter.key_output_in_flight() {
+        // A key's delete/commit signals are still being emitted. Emitting
+        // this result now could interleave the two edits; retry shortly.
+        return CompletionDispatch::Deferred;
+    }
     let Some(connection) = connection else {
         // Without a bus nothing can be emitted; drop the results so the
         // engine does not later apply them at a moved cursor.
@@ -621,14 +650,18 @@ fn dispatch_completion(
                 "IBus connection unavailable".into(),
             ))
         });
-        return;
+        return CompletionDispatch::Done;
     };
     if let Err(error) =
-        adapter.drain_completed_commands_with(|actions| emit_actions(&connection, &path, actions))
+        adapter.drain_completed_commands_with(|actions| emit_actions(&connection, path, actions))
     {
         warn!(error = %error, "IBus could not emit an asynchronous expansion; engine reset");
     }
+    CompletionDispatch::Done
 }
+
+/// Retry interval for completions deferred behind a key's output.
+const DEFERRED_COMPLETION_RETRY: Duration = Duration::from_millis(5);
 
 fn run_context_reaper(
     instances: Instances,
@@ -757,7 +790,13 @@ impl EngineObject {
             Ok(mut adapter) => {
                 let focus = self.gnome_focus.lock().ok().and_then(|focus| focus.clone());
                 adapter.update_gnome_focus(focus.as_ref());
-                adapter.process_key_event(keyval, keycode, state)
+                let result = adapter.process_key_event(keyval, keycode, state);
+                if !result.actions.is_empty() {
+                    // The signals below are emitted after this lock is
+                    // released; completions must not interleave with them.
+                    adapter.begin_key_output();
+                }
+                result
             }
             Err(_) => return false,
         };
@@ -1358,10 +1397,43 @@ mod tests {
 
         let started = Instant::now();
         expire_instance_command_caches(&instances);
-        dispatch_completion(target_path, &instances, &connection);
+        dispatch_completion(&target_path, &instances, &connection);
         assert!(started.elapsed() < Duration::from_millis(100));
 
         drop(unrelated_guard);
+    }
+
+    #[test]
+    fn completions_wait_while_a_key_output_is_being_emitted() {
+        let config = Config::parse("[[expansion]]\ntrigger = ':x'\nreplacement = 'y'\n").unwrap();
+        let adapter = Arc::new(Mutex::new(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        )));
+        let path = engine_path(1);
+        let instances: Instances = Arc::new(Mutex::new(HashMap::from([(
+            path.clone(),
+            EngineInstance {
+                adapter: Arc::clone(&adapter),
+                config_generation: AtomicU64::new(1),
+                owner: None,
+            },
+        )])));
+        let connection = Arc::new(Mutex::new(None));
+
+        adapter.lock().unwrap().begin_key_output();
+        assert_eq!(
+            dispatch_completion(&path, &instances, &connection),
+            CompletionDispatch::Deferred
+        );
+        adapter.lock().unwrap().output_succeeded_after(None);
+        assert_eq!(
+            dispatch_completion(&path, &instances, &connection),
+            CompletionDispatch::Done
+        );
+
+        adapter.lock().unwrap().begin_key_output();
+        adapter.lock().unwrap().output_failed_after(None);
+        assert!(!adapter.lock().unwrap().key_output_in_flight());
     }
 
     #[test]
