@@ -3,7 +3,7 @@
 use super::*;
 use wayexpand_backend_input_method::{key_action, key_action_and_update, key_chord, KeyAction};
 use wayland_client::protocol::wl_keyboard::KeyState;
-use xkbcommon_rs::{xkb_keymap::RuleNames, Context, Keymap, State};
+use xkbcommon_rs::{xkb_keymap::RuleNames, Context, Keymap, KeymapFormat, State};
 
 impl EvdevSource {
     /// Translates one raw evdev event into zero or more `InputEvent`s,
@@ -131,17 +131,7 @@ impl EvdevSource {
                     .mark_device_layout_unavailable(device_index, Some(snapshot_generation));
             }
         };
-        let keymap = match Keymap::new_from_names(
-            context,
-            Some(RuleNames {
-                rules: snapshot.rules,
-                model: snapshot.model,
-                layout: snapshot.layout,
-                variant: snapshot.variant,
-                options: snapshot.options,
-            }),
-            0,
-        ) {
+        let keymap = match compile_snapshot_keymap(context, &snapshot) {
             Ok(keymap) => keymap,
             Err(error) => {
                 tracing::warn!(%error, device = %device_name, "cannot load device-specific compositor keyboard layout");
@@ -225,17 +215,7 @@ impl EvdevSource {
                 return false;
             }
         };
-        let keymap = match Keymap::new_from_names(
-            context,
-            Some(RuleNames {
-                rules: snapshot.rules,
-                model: snapshot.model,
-                layout: snapshot.layout,
-                variant: snapshot.variant,
-                options: snapshot.options,
-            }),
-            0,
-        ) {
+        let keymap = match compile_snapshot_keymap(context, &snapshot) {
             Ok(keymap) => keymap,
             Err(error) => {
                 tracing::warn!(%error, "cannot load compositor keyboard layout; disabling evdev matching");
@@ -284,4 +264,27 @@ impl EvdevSource {
             self.queue_event(event);
         }
     }
+}
+
+/// Compile a snapshot's keymap: the compositor's own keymap text when it
+/// supplied one, otherwise its RMLVO names.
+fn compile_snapshot_keymap(
+    context: Context,
+    snapshot: &KeyboardLayoutSnapshot,
+) -> Result<Keymap, String> {
+    match snapshot.keymap.as_deref() {
+        Some(text) => Keymap::new_from_string(context, text, KeymapFormat::TextV1, 0),
+        None => Keymap::new_from_names(
+            context,
+            Some(RuleNames {
+                rules: snapshot.rules.clone(),
+                model: snapshot.model.clone(),
+                layout: snapshot.layout.clone(),
+                variant: snapshot.variant.clone(),
+                options: snapshot.options.clone(),
+            }),
+            0,
+        ),
+    }
+    .map_err(|error| error.to_string())
 }

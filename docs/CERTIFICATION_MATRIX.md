@@ -480,9 +480,11 @@ certification. The CI-installed Sway version is recorded in its job artifacts;
 the project does not currently declare a supported Sway version range.
 
 **Route limitations:**
-- Sway's `GET_INPUTS` response exposes active layout names but not the complete
-  effective XKB rules, model, variant, and options. WayExpand therefore keeps
-  evdev layout-dependent matching unavailable on Sway rather than guessing.
+- Sway's `GET_INPUTS` response exposes layout names and the active index but
+  not the effective XKB rules, model, variant, and options. Evdev matching on
+  Sway uses the compiled keymap the compositor sends over `wl_keyboard`,
+  matched to each physical keyboard by layout names (see `BACKENDS.md`). This
+  is unit-tested only; no headless gate drives physical evdev capture on Sway.
 - input-method-v2 availability depends on the compositor build and the seat;
   probe the live route instead of assuming it is present.
 - The evdev + wlroots virtual-keyboard compatibility route is non-atomic and

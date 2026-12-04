@@ -26,7 +26,11 @@ impl LibeiSession {
         }
         let fcitx5_direct_commit = options.fcitx5_direct_commit;
         let active_layout_provider = options.active_layout_provider.take();
-        let (stream, portal) = if let Some(socket) = std::env::var_os("LIBEI_SOCKET") {
+        // An explicitly configured socket is used even if it looks stale:
+        // the connection error then names the real problem. An empty
+        // variable configures nothing.
+        let configured = std::env::var_os("LIBEI_SOCKET").filter(|value| !value.is_empty());
+        let (stream, portal) = if let Some(socket) = configured {
             let socket = PathBuf::from(socket);
             let socket = if socket.is_relative() {
                 let runtime = std::env::var_os("XDG_RUNTIME_DIR")

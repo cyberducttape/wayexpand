@@ -675,7 +675,7 @@ jobs:
         run: |
           # qt6-wayland provides the xdg-shell integration Konsole needs.
           sudo apt-get install -y --no-install-recommends konsole qt6-wayland
-          bash scripts/test-kwin-e2e.sh --keep terminal-paste-multiline
+          bash scripts/test-kwin-e2e.sh --keep terminal-paste-multiline terminal-paste-over-secret
       - name: Test isolated doctor certification report
         run: bash scripts/test-doctor-certify.sh target/debug/wayexpand
       - name: Upload headless KWin diagnostics
@@ -1167,7 +1167,7 @@ jobs:
             "$deb_root/usr/share/polkit-1/actions/org.wayexpand.action.policy"
           grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=input-method' \
             "$deb_root/usr/lib/systemd/user/wayexpand-input-method.service"
-          grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=evdev --backend=libei --allow-evdev-sensitive-fields' \
+          grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=evdev --allow-evdev-sensitive-fields' \
             "$deb_root/usr/lib/systemd/user/wayexpand-evdev.service"
           grep -Fx 'ExecStart=/usr/bin/wayexpand-action-broker --config %h/.config/wayexpand/broker.toml --socket %t/wayexpand-broker.sock' \
             "$deb_root/usr/lib/systemd/user/wayexpand-action-broker.service"
@@ -1177,7 +1177,7 @@ jobs:
             "$rpm_root/usr/share/polkit-1/actions/org.wayexpand.action.policy"
           grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=input-method' \
             "$rpm_root/usr/lib/systemd/user/wayexpand-input-method.service"
-          grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=evdev --backend=libei --allow-evdev-sensitive-fields' \
+          grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=evdev --allow-evdev-sensitive-fields' \
             "$rpm_root/usr/lib/systemd/user/wayexpand-evdev.service"
           grep -Fx 'ExecStart=/usr/bin/wayexpand-action-broker --config %h/.config/wayexpand/broker.toml --socket %t/wayexpand-broker.sock' \
             "$rpm_root/usr/lib/systemd/user/wayexpand-action-broker.service"
