@@ -32,6 +32,10 @@ path = "src/bin/gnome_tracker.rs"
 name = "wx-e2e-layer-surface"
 path = "src/bin/layer_surface.rs"
 
+[[bin]]
+name = "wx-e2e-secret-clip"
+path = "src/bin/secret_clip.rs"
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -39,7 +43,7 @@ serde_json.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net"] }
 signal-hook.workspace = true
 wayland-client.workspace = true
-wayland-protocols = { workspace = true, features = ["client"] }
+wayland-protocols = { workspace = true, features = ["client", "staging"] }
 wayland-protocols-wlr = { workspace = true, features = ["client"] }
 xkbcommon.workspace = true
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

@@ -604,15 +604,28 @@ pub(crate) fn finish_expansion_with_retry_allowed(
             engine.restore_deferred_result(&result);
         } else {
             engine.discard_deferred_result(&result);
+            let terminal_paste_failure = outcome
+                .source()
+                .and_then(failure_trace::terminal_paste_failure)
+                .unwrap_or("none");
             match &outcome {
                 wayexpand_core::TransactionOutcome::UnknownApplicationOutcome { .. } => {
-                    warn!("expansion replacement outcome is unknown; refusing automatic retry");
+                    warn!(
+                        terminal_paste_failure,
+                        "expansion replacement outcome is unknown; refusing automatic retry"
+                    );
                 }
                 wayexpand_core::TransactionOutcome::UnknownPartialFailure { .. } => {
-                    warn!("expansion transaction may have partially applied; refusing automatic retry");
+                    warn!(
+                        terminal_paste_failure,
+                        "expansion transaction may have partially applied; refusing automatic retry"
+                    );
                 }
                 wayexpand_core::TransactionOutcome::NotApplied { .. } => {
-                    warn!("expansion context changed before retry; dropping stale trigger");
+                    warn!(
+                        terminal_paste_failure,
+                        "expansion context changed before retry; dropping stale trigger"
+                    );
                 }
                 _ => unreachable!("acknowledged outcomes were handled before retry policy"),
             }
