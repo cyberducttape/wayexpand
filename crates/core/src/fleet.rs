@@ -215,6 +215,7 @@ fn setting_fields_from_non_defaults(settings: &crate::Settings) -> BTreeSet<Stri
         usage_stats,
         compatibility_mode,
         keystroke_max_chars,
+        ibus_commit_max_chars,
         terminal_apps,
         raw_capture_apps,
         raw_capture_fallback_enabled,
@@ -313,6 +314,7 @@ fn resolve_setting_candidates(
         )
     });
     resolve_field!(keystroke_max_chars, all_sources);
+    resolve_field!(ibus_commit_max_chars, all_sources);
     resolve_field!(terminal_apps, all_sources);
     // A signed content pack cannot opt a machine into globally observed
     // raw-keyboard matching or redirect applications to it.
@@ -337,6 +339,7 @@ fn resolve_setting_candidates(
         "usage_stats",
         "compatibility_mode",
         "keystroke_max_chars",
+        "ibus_commit_max_chars",
         "terminal_apps",
         "raw_capture_apps",
         "raw_capture_fallback_enabled",

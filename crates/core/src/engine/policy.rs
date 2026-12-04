@@ -53,6 +53,10 @@ impl ExpansionEngine {
         self.config.settings.keystroke_max_chars
     }
 
+    pub fn ibus_commit_max_chars(&self) -> usize {
+        self.config.settings.ibus_commit_max_chars
+    }
+
     /// When replacements in terminal apps are pasted instead of typed.
     pub fn terminal_paste(&self) -> crate::TerminalPaste {
         self.config.settings.terminal_paste

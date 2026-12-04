@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- IBus replacements are limited by the new `ibus_commit_max_chars` setting
+  (default 4096) instead of `keystroke_max_chars` (default 8). IBus commits a
+  replacement in one request, so the keystroke typing budget refused every
+  bundled sample snippet on a fresh install even after consent. Synchronous
+  and asynchronously completed replacements now share one admission check.
+
 ## [1.3.7] - 2026-12-03
 
 - `wayexpand upgrade --apply` and `--rollback` reload the user units before

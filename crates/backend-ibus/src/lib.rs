@@ -396,6 +396,30 @@ impl IbusEngineAdapter {
         actions
     }
 
+    /// Output admission shared by synchronous and completed replacements, so
+    /// a snippet is treated the same whether its text was static, cached or
+    /// produced by a command.
+    fn output_admitted(&mut self, result: &wayexpand_core::ExpansionResult) -> bool {
+        let replacement_chars =
+            result.insert.chars().count() + usize::from(result.reinsert_after.is_some());
+        let limit = self.engine.ibus_commit_max_chars();
+        if replacement_chars > limit {
+            self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
+            warn!(
+                replacement_chars,
+                limit, "IBus replacement refused by ibus_commit_max_chars"
+            );
+            return false;
+        }
+        if injector_capabilities().replacement_admission(self.engine.compatibility_mode())
+            == ReplacementAdmission::Refused
+        {
+            self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
+            return false;
+        }
+        true
+    }
+
     /// Drain completed asynchronous commands, emitting each replacement
     /// through `emit` and recording it as applied only after `emit`
     /// succeeds. On an emit failure the engine is reset (the client may hold
@@ -406,11 +430,7 @@ impl IbusEngineAdapter {
     ) -> Result<usize, E> {
         let mut emitted = 0;
         for result in self.engine.drain_completed_commands() {
-            if !self.enabled
-                || self.capability_block.is_some()
-                || injector_capabilities().replacement_admission(self.engine.compatibility_mode())
-                    == ReplacementAdmission::Refused
-            {
+            if !self.enabled || self.capability_block.is_some() || !self.output_admitted(&result) {
                 self.engine.restore_deferred_match(&result.matched_text);
                 continue;
             }
@@ -881,25 +901,7 @@ impl IbusEngineAdapter {
                         policy_blocked = true;
                         continue;
                     }
-                    let replacement_chars = result.insert.chars().count()
-                        + usize::from(result.reinsert_after.is_some());
-                    let replacement_limit = self.engine.keystroke_max_chars();
-                    if replacement_chars > replacement_limit {
-                        self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
-                        warn!(
-                            replacement_chars,
-                            limit = replacement_limit,
-                            "IBus non-atomic replacement refused by the configured output limit"
-                        );
-                        self.engine.restore_deferred_match(&result.matched_text);
-                        policy_blocked = true;
-                        continue;
-                    }
-                    if injector_capabilities()
-                        .replacement_admission(self.engine.compatibility_mode())
-                        == ReplacementAdmission::Refused
-                    {
-                        self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
+                    if !self.output_admitted(&result) {
                         self.engine.restore_deferred_match(&result.matched_text);
                         policy_blocked = true;
                         continue;
@@ -1560,9 +1562,11 @@ replacement = "sigtext"
 
     #[test]
     fn long_nonatomic_replacement_is_refused_before_deleting_the_trigger() {
-        let config =
-            Config::parse("[[expansion]]\ntrigger = \":sig\"\nreplacement = \"123456789\"\n")
-                .unwrap();
+        let config = Config::parse(
+            "[settings]\nibus_commit_max_chars = 8\n\n\
+                 [[expansion]]\ntrigger = \":sig\"\nreplacement = \"123456789\"\n",
+        )
+        .unwrap();
         let mut adapter = focused(IbusEngineAdapter::new(
             ExpansionEngine::new(config).unwrap(),
         ));
@@ -2005,6 +2009,42 @@ replacement = "世界 🌍"
             .engine()
             .prepare_undo(&wayexpand_core::KeyChord::parse("Ctrl+Z").unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn bundled_sample_snippets_expand_with_default_ibus_limits() {
+        // A fresh install with compatibility consent: the shipped examples
+        // are longer than the keystroke limit but must still expand here.
+        let config = Config::parse(include_str!("../../../expansions.toml")).unwrap();
+        assert_eq!(
+            config.settings.keystroke_max_chars,
+            wayexpand_core::DEFAULT_KEYSTROKE_MAX_CHARS
+        );
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        let mut client = Client::default();
+        client.type_text(&mut adapter, ";;hello");
+        assert_eq!(client.text(), "Hello from Wayland!");
+    }
+
+    #[test]
+    fn replacements_over_the_ibus_commit_limit_are_refused() {
+        let config = Config::parse(
+            "[settings]\nibus_commit_max_chars = 5\n\n\
+             [[expansion]]\ntrigger = ':long'\nreplacement = 'too long'\n\n\
+             [[expansion]]\ntrigger = ':ok'\nreplacement = 'fine'\n",
+        )
+        .unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        let mut client = Client::default();
+
+        client.type_text(&mut adapter, ":long");
+        assert_eq!(client.text(), ":long");
+        client.type_text(&mut adapter, " :ok");
+        assert_eq!(client.text(), ":long fine");
     }
 
     #[test]
