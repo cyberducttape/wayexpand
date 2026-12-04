@@ -295,11 +295,24 @@ remain fail-closed.
 WayExpand now contains an isolated `wayexpand-backend-input-method` source. It
 binds the input-method manager and seat, creates an input-method object, grabs
 the keyboard on activation, decodes the compositor keymap with xkbcommon, and
-normalizes pressed keys into `InputEvent`s. It forwards printable text, Return,
-and Tab with `commit_string` and the required commit serial. Backspace uses
-the compositor's surrounding-text byte offsets, including selections and
-multibyte UTF-8 characters; if that state is unavailable or invalid, it fails
-closed rather than deleting a corrupt byte range.
+normalizes pressed keys into `InputEvent`s. It forwards printable text with
+`commit_string` and the required commit serial. Return and Tab are passed
+through as keys, so the application still submits, completes, indents or moves
+focus; the matcher sees them as delimiters, and the retained surrounding text
+waits for the client's next report. Backspace uses the compositor's
+surrounding-text byte offsets, including selections and multibyte UTF-8
+characters, and updates the retained text to match; if that state is
+unavailable or invalid, the physical Backspace is passed through and the
+trigger in progress ends, rather than deleting a guessed byte range.
+
+Modifier keys, including AltGr and the other XKB level selectors, are passed
+through without ending a trigger. Printable keys typed while a pass-through
+key is still waiting for the daemon follow it through the same keyboard, so
+the application receives keys and text in typing order. In a sensitive or
+not-yet-classified field, keys are not decoded into text at all: each physical
+key is passed through unchanged. A replacement whose trigger no longer ends at
+the cursor is refused without reconnecting the input method. Repeated
+content-type updates end a trigger only when the field's sensitivity changes.
 
 **Key pass-through for unsupported keys:** Escape, arrows, F-keys, and
 shortcut-like modified keys require a secondary libei injector. The daemon now
