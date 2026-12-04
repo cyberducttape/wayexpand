@@ -1020,6 +1020,42 @@ pub enum InjectorErrorKind {
     FatalBackendFailure,
 }
 
+/// The direct EIS socket named by `LIBEI_SOCKET`, resolved like libei does
+/// (relative to `XDG_RUNTIME_DIR`). An unset or empty variable, or a
+/// relative path without a runtime directory, names nothing.
+pub fn configured_libei_socket() -> Option<std::path::PathBuf> {
+    resolve_libei_socket(
+        std::env::var_os("LIBEI_SOCKET"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
+}
+
+fn resolve_libei_socket(
+    socket: Option<std::ffi::OsString>,
+    runtime: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    let socket = std::path::PathBuf::from(socket.filter(|value| !value.is_empty())?);
+    if socket.is_relative() {
+        let runtime = runtime.filter(|value| !value.is_empty())?;
+        Some(std::path::PathBuf::from(runtime).join(socket))
+    } else {
+        Some(socket)
+    }
+}
+
+fn is_socket(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+}
+
+/// Whether `LIBEI_SOCKET` names a socket that exists now. This is
+/// discovery, not reachability: a stale variable left in the environment
+/// must not count as an EIS server, nor stop a compositor without one from
+/// using its own pass-through path.
+pub fn direct_libei_socket_discovered() -> bool {
+    configured_libei_socket().is_some_and(|path| is_socket(&path))
+}
+
 impl InjectorError {
     const INPUT_INTERRUPTED_MESSAGE: &'static str =
         "non-atomic output interrupted by new input; target text may be partial";
@@ -1216,7 +1252,7 @@ pub fn discover_backends() -> Vec<BackendStatus> {
         BackendStatus {
             kind: BackendKind::Libei,
             state: BackendState::Implemented,
-            detail: if std::env::var_os("LIBEI_SOCKET").is_some() {
+            detail: if direct_libei_socket_discovered() {
                 "implemented; direct EIS socket configured (explicit backend only); prefers ei_text and reports live fallback mode in daemon status"
             } else if wayland {
                 "implemented; portal connection requires explicit opt-in; prefers ei_text and reports live fallback mode in daemon status"
@@ -1386,6 +1422,36 @@ fn discover_uinput() -> (BackendState, String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn libei_socket_counts_only_when_it_names_an_existing_socket() {
+        use super::{is_socket, resolve_libei_socket};
+        use std::ffi::OsString;
+        assert_eq!(resolve_libei_socket(None, None), None);
+        assert_eq!(resolve_libei_socket(Some(OsString::new()), None), None);
+        assert_eq!(
+            resolve_libei_socket(Some("eis-0".into()), None),
+            None,
+            "a relative socket needs XDG_RUNTIME_DIR"
+        );
+        assert_eq!(
+            resolve_libei_socket(Some("eis-0".into()), Some("/run/user/1".into())),
+            Some(std::path::PathBuf::from("/run/user/1/eis-0"))
+        );
+
+        let directory = std::env::temp_dir().join(format!("wx-eis-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let socket = directory.join("eis-0");
+        let _ = std::fs::remove_file(&socket);
+        assert!(!is_socket(&socket), "a stale path is not a socket");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(is_socket(&socket));
+        drop(listener);
+        let plain = directory.join("plain");
+        std::fs::write(&plain, b"").unwrap();
+        assert!(!is_socket(&plain));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     use super::*;
 
     #[test]

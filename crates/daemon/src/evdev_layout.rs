@@ -94,8 +94,18 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
         Box::new(NoLayoutProvider)
     } else if is_gnome_session() {
         Box::new(GnomeKeyboardLayoutProvider::new())
-    } else {
+    } else if wayexpand_backend_selection::Compositor::detect()
+        == wayexpand_backend_selection::Compositor::KdePlasma
+    {
         Box::new(KwinKeyboardLayoutProvider::new())
+    } else {
+        // No provider is known for this desktop. Keys stay untranslated
+        // (fail closed) rather than being read through another desktop's
+        // interface or an assumed layout.
+        tracing::info!(
+            "no keyboard layout provider for this desktop; evdev matching is unavailable"
+        );
+        Box::new(NoLayoutProvider)
     }
 }
 
