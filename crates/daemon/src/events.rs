@@ -337,47 +337,21 @@ pub(crate) fn apply_evdev_gating(
             }
         };
 
-        // If other input arrived, handle delimiter preservation or drop expansion
+        // If other input arrived, fold plain typing into the transaction or
+        // drop the expansion.
         if !input_quiet {
             follow_up = source.take_pending_events();
-            if follow_up.len() == 1 {
-                if let InputEvent::Delimiter(character) = &follow_up[0] {
-                    // A single delimiter belongs after the complete batch of
-                    // results, not after every result in it. Absorb it into
-                    // the final erase/reinsert transaction so it is removed
-                    // and restored exactly once.
-                    absorb_evdev_delimiter(&mut results, *character);
-                    // The delimiter is represented in the adjusted result and
-                    // must not be replayed a second time through the matcher.
-                    follow_up[0].zeroize_sensitive_data();
-                    follow_up.clear();
-                } else {
-                    // Other input arrived: don't inject (avoid cursor misplacement)
-                    warn!(
-                        "input arrived while waiting for key release; dropping expansion to avoid cursor misplacement"
-                    );
-                    record_abandoned_expansions(
-                        active_backend,
-                        results.len(),
-                        "input arrived before output",
-                    );
-                    let abandoned = results.clone();
-                    results.clear();
-                    return EvdevGatingOutcome {
-                        results,
-                        follow_up,
-                        abandoned,
-                    };
-                }
-            } else if follow_up.len() > 1 {
-                // Multiple inputs arrived: don't inject
+            if !fold_evdev_follow_up_text(&mut results, &mut follow_up) {
+                // Navigation, editing keys, or too much text: the cursor may
+                // no longer sit after the trigger, so don't inject.
                 warn!(
-                    "multiple inputs arrived while waiting for key release; dropping expansion to avoid cursor misplacement"
+                    events = follow_up.len(),
+                    "input arrived while waiting for key release; dropping expansion to avoid cursor misplacement"
                 );
                 record_abandoned_expansions(
                     active_backend,
                     results.len(),
-                    "multiple inputs arrived before output",
+                    "input arrived before output",
                 );
                 let abandoned = results.clone();
                 results.clear();
@@ -400,6 +374,40 @@ fn record_abandoned_expansions(backend: &str, count: usize, reason: &'static str
     for _ in 0..count {
         failure_trace::record_blocked_expansion(backend, reason);
     }
+}
+
+/// Most characters typed during the post-trigger wait that are folded into
+/// the replacement. They are erased with the trigger and typed again after
+/// it; more than this suggests the user moved on, so the expansion is dropped.
+pub(crate) const MAX_FOLDED_FOLLOW_UP_CHARS: usize = 8;
+
+/// Fold characters the user kept typing while evdev waited for the trigger
+/// key's release. Non-exclusive capture already delivered them to the
+/// application right after the trigger, so the cursor is still after them:
+/// the transaction erases trigger plus characters and types replacement plus
+/// characters. Returns false, changing nothing, when any event is not plain
+/// text (navigation, Backspace, shortcuts, focus) or there are too many.
+pub(crate) fn fold_evdev_follow_up_text(
+    results: &mut [ExpansionResult],
+    follow_up: &mut Vec<InputEvent>,
+) -> bool {
+    if results.is_empty()
+        || follow_up.len() > MAX_FOLDED_FOLLOW_UP_CHARS
+        || !follow_up
+            .iter()
+            .all(|event| matches!(event, InputEvent::TextChar(_) | InputEvent::Delimiter(_)))
+    {
+        return false;
+    }
+    for event in follow_up.iter_mut() {
+        if let InputEvent::TextChar(character) | InputEvent::Delimiter(character) = event {
+            absorb_evdev_delimiter(results, *character);
+        }
+        // Represented in the adjusted result; must not reach the matcher again.
+        event.zeroize_sensitive_data();
+    }
+    follow_up.clear();
+    true
 }
 
 pub(crate) fn absorb_evdev_delimiter(results: &mut [ExpansionResult], character: char) {
