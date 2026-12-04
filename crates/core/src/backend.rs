@@ -1067,6 +1067,11 @@ impl InjectorError {
         "refused: no window tracker confirmed the focused window and compatibility_mode is tracked-focus";
     pub const REFUSAL_TERMINAL_CLIPBOARD_PREPARATION: &'static str =
         "refused: terminal clipboard preparation unavailable:";
+    /// An atomic route compared the target's text with the trigger before
+    /// sending anything and they differ: the cursor moved, more text was
+    /// typed, or the application's report is stale. The connection is fine.
+    pub const REFUSAL_TARGET_TEXT_MISMATCH: &'static str =
+        "refused: the target text no longer ends with the trigger";
 
     /// Build the content-free failure used when user input overlaps a
     /// non-atomic replacement. This is an uncertain output result, not a
@@ -1110,6 +1115,7 @@ impl InjectorError {
                 Self::REFUSAL_COMPATIBILITY_MODE_OFF
                     | Self::REFUSAL_FOCUS_CHANGED
                     | Self::REFUSAL_FOCUS_UNCONFIRMED
+                    | Self::REFUSAL_TARGET_TEXT_MISMATCH
             ) || self
                 .message
                 .starts_with(Self::REFUSAL_TERMINAL_CLIPBOARD_PREPARATION))
@@ -1123,7 +1129,9 @@ impl InjectorError {
         !self.retryable
             && matches!(
                 self.message.as_str(),
-                Self::REFUSAL_FOCUS_CHANGED | Self::REFUSAL_FOCUS_UNCONFIRMED
+                Self::REFUSAL_FOCUS_CHANGED
+                    | Self::REFUSAL_FOCUS_UNCONFIRMED
+                    | Self::REFUSAL_TARGET_TEXT_MISMATCH
             )
     }
 }
