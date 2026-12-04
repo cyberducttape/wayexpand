@@ -1253,7 +1253,10 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   restoring, but the protocol has no atomic conditional restore, so a user
   copy racing that final check can still be overwritten. Paste mode needs
   `ext-data-control-v1`; it refuses selections advertising rich or non-text
-  representations that cannot be preserved, and falls back to typing when
+  representations that cannot be preserved. A selection carrying
+  `x-kde-passwordManagerHint`, such as a password copied from a password
+  manager, is never read or restored: paste replaces it and leaves the
+  clipboard empty afterwards. It falls back to typing when
   WayExpand's temporary selection is confirmed inactive. A content
 - A content pack cannot set `Settings::terminal_paste`. Older readers that
   reject unknown fields will not load a config that sets it.
@@ -1261,8 +1264,9 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   omitted when false) explicitly permits terminal paste to replace and later
   clear a clipboard selection whose rich or unreadable contents cannot be
   snapshotted, or that changed while it was read. Plain-text and HTML
-  selections that can be read are still restored. It does not bypass sensitive metadata or incomplete MIME-list
-  checks. The GUI warns that enabling it may discard existing clipboard data.
+  selections that can be read are still restored. It does not bypass incomplete MIME-list
+  checks. Selections marked sensitive are cleared rather than restored
+  whether or not this is set. The GUI warns that enabling it may discard existing clipboard data.
   A complete clipboard transfer during key dispatch or after the ordering
   barrier is recorded as an acknowledged, non-retryable transfer observation;
   neither phase verifies which client consumed the bytes.

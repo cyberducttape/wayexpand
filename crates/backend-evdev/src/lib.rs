@@ -109,6 +109,10 @@ pub struct KeyboardLayoutSnapshot {
     pub layout: Option<String>,
     pub variant: Option<String>,
     pub options: Option<String>,
+    /// The compositor's compiled keymap (XKB text format v1). When present it
+    /// is used instead of the RMLVO names above, which some compositors
+    /// (Sway) do not report.
+    pub keymap: Option<std::sync::Arc<str>>,
 }
 
 /// Supplies the active compositor keymap to raw evdev capture. Returning
