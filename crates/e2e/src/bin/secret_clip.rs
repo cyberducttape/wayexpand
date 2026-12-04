@@ -6,7 +6,6 @@
 //! which is how an e2e scenario observes that WayExpand took it over.
 
 use std::io::Write;
-use std::os::fd::OwnedFd;
 
 use anyhow::{bail, Context, Result};
 use wayland_client::{
@@ -73,7 +72,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for State {
                 } else {
                     state.text.as_bytes()
                 };
-                let mut file = std::fs::File::from(OwnedFd::from(fd));
+                let mut file = std::fs::File::from(fd);
                 let _ = file.write_all(payload);
             }
             ext_data_control_source_v1::Event::Cancelled => state.cancelled = true,
