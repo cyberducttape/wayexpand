@@ -2,7 +2,7 @@
 # Verify that all units capable of using libei have the necessary token storage
 # configuration (Environment and ReadWritePaths) to securely persist portal
 # restoration tokens. This prevents silent failures where libei setup succeeds
-# but token storage is denied by systemd hardening. Both evdev (explicit --backend=libei)
+# but token storage is denied by systemd hardening. Both evdev (libei output when an EIS server is found)
 # and input-method (can use libei via pass-through) sources must have this configured.
 set -eu
 

@@ -214,7 +214,7 @@ pub fn connect_input_method_session(
 pub fn uses_virtual_keyboard_pass_through() -> bool {
     wayexpand_backend_selection::input_method_uses_virtual_keyboard_pass_through(
         wayexpand_backend_selection::Compositor::detect(),
-        std::env::var_os("LIBEI_SOCKET").is_some(),
+        wayexpand_core::direct_libei_socket_discovered(),
     )
 }
 

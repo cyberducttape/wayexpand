@@ -93,8 +93,18 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
         Box::new(sway_layout::SwayKeyboardLayoutProvider::new())
     } else if is_gnome_session() {
         Box::new(GnomeKeyboardLayoutProvider::new())
-    } else {
+    } else if wayexpand_backend_selection::Compositor::detect()
+        == wayexpand_backend_selection::Compositor::KdePlasma
+    {
         Box::new(KwinKeyboardLayoutProvider::new())
+    } else {
+        // No provider is known for this desktop. Keys stay untranslated
+        // (fail closed) rather than being read through another desktop's
+        // interface or an assumed layout.
+        tracing::info!(
+            "no keyboard layout provider for this desktop; evdev matching is unavailable"
+        );
+        Box::new(NoLayoutProvider)
     }
 }
 
@@ -104,6 +114,16 @@ fn is_gnome_session() -> bool {
             .split(':')
             .any(|part| part.eq_ignore_ascii_case("gnome"))
     })
+}
+
+/// Used where no compositor-backed layout source is known: every key stays
+/// untranslated, so evdev matching fails closed.
+struct NoLayoutProvider;
+
+impl KeyboardLayoutProvider for NoLayoutProvider {
+    fn snapshot(&mut self) -> Option<KeyboardLayoutSnapshot> {
+        None
+    }
 }
 
 #[path = "evdev_layout_sway.rs"]
