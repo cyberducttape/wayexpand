@@ -2150,9 +2150,12 @@ fn enter_and_tab_are_passed_through_as_keys_and_seen_as_delimiters() {
             (28, KeyEventState::Released),
         ]
     );
-    // The client decides what Tab and Enter did, so the model waits for
-    // its next report.
-    assert!(state.surrounding_text.is_none());
+    // The client decides what Tab and Enter did, so only text committed
+    // after them is known until its next report.
+    assert!(state
+        .surrounding_text
+        .as_ref()
+        .is_some_and(|model| model.text.is_empty() && model.cursor == 0));
 }
 
 #[test]

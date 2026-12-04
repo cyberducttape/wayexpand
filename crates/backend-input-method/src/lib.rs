@@ -883,7 +883,19 @@ fn after_pass_through(
     };
     match delivered.surrounding {
         PassThroughSurrounding::Keep => {}
-        PassThroughSurrounding::Invalidate => clear_surrounding_text(surrounding),
+        PassThroughSurrounding::Invalidate => {
+            // The client decides the key's effect, so nothing before the
+            // cursor is known any more. Text committed from here on lands
+            // directly before the cursor, so track only that suffix until
+            // the client reports again: a trigger typed right after a cursor
+            // move still matches without waiting for that report.
+            clear_surrounding_text(surrounding);
+            *surrounding = Some(SurroundingText {
+                text: Zeroizing::new(String::new()),
+                cursor: 0,
+                anchor: 0,
+            });
+        }
         PassThroughSurrounding::Insert(character) => {
             let mut encoded = [0; 4];
             optimistic_commit(surrounding, character.encode_utf8(&mut encoded));
