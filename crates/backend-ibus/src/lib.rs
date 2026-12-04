@@ -167,6 +167,10 @@ pub struct IbusEngineAdapter {
     /// (for example `require_atomic_replace`). Expansion is then disabled.
     capability_block: Option<String>,
     pending_output: Option<ExpansionResult>,
+    /// A key's output signals are being emitted outside the adapter lock.
+    /// Completed commands wait until they finish so two edits never
+    /// interleave on the bus.
+    key_output_in_flight: bool,
     last_expansion_outcome: Option<IbusExpansionOutcome>,
     last_replacement_state: Option<IbusReplacementState>,
     /// GNOME window identity observed when this IBus input context received
@@ -257,6 +261,7 @@ impl IbusEngineAdapter {
             field_text_seen: false,
             capability_block,
             pending_output: None,
+            key_output_in_flight: false,
             last_expansion_outcome: None,
             last_replacement_state: None,
             gnome_focus_binding: None,
@@ -622,7 +627,20 @@ impl IbusEngineAdapter {
         self.output_failed_after(None);
     }
 
+    /// Mark that the host is about to emit a key's output actions. Cleared
+    /// by [`Self::output_succeeded_after`] or [`Self::output_failed_after`].
+    pub fn begin_key_output(&mut self) {
+        self.key_output_in_flight = true;
+    }
+
+    /// Whether a key's output is still being emitted; completed commands
+    /// must wait.
+    pub fn key_output_in_flight(&self) -> bool {
+        self.key_output_in_flight
+    }
+
     pub fn output_failed_after(&mut self, duration_us: Option<u64>) {
+        self.key_output_in_flight = false;
         self.note(|telemetry, field| telemetry.output_failure(field));
         if let Some(result) = self.pending_output.take() {
             self.last_replacement_state = Some(IbusReplacementState::PartialUnknown);
@@ -651,6 +669,7 @@ impl IbusEngineAdapter {
     }
 
     pub fn output_succeeded_after(&mut self, duration_us: Option<u64>) {
+        self.key_output_in_flight = false;
         if let Some(result) = self.pending_output.take() {
             self.last_replacement_state = Some(IbusReplacementState::Emitted);
             let target_identity_state = self.target_identity_state();
