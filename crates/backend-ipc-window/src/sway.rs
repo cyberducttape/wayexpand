@@ -27,10 +27,13 @@ const MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
 const SUBSCRIBE: u32 = 2;
 const GET_TREE: u32 = 4;
 const GET_VERSION: u32 = 7;
+const GET_INPUTS: u32 = 100;
 const EVENT_BIT: u32 = 0x8000_0000;
 const EVENT_WORKSPACE: u32 = EVENT_BIT;
 const EVENT_WINDOW: u32 = EVENT_BIT | 3;
-const EVENT_SHUTDOWN: u32 = EVENT_BIT | 0x10;
+// Values from sway/include/ipc.h: shutdown is i3 event 6, input is Sway event 21.
+const EVENT_SHUTDOWN: u32 = EVENT_BIT | 6;
+const EVENT_INPUT: u32 = EVENT_BIT | 0x15;
 const TREE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The socket path Sway advertises to its clients.
@@ -125,6 +128,70 @@ fn request_with_timeout(
 
 fn request(socket: &Path, kind: u32) -> Result<Value, IpcWindowError> {
     request_with_timeout(socket, kind, crate::REQUEST_TIMEOUT)
+}
+
+/// Sway's `GET_INPUTS` reply: every input device with its XKB layout names
+/// and active layout index. Used to establish the active keyboard layout for
+/// raw evdev capture.
+pub fn query_inputs(timeout: Duration) -> Result<Value, IpcWindowError> {
+    request_with_timeout(&socket_path()?, GET_INPUTS, timeout)
+}
+
+/// A subscription to Sway `input` events (devices added or removed, layout
+/// switched, keymap changed).
+pub struct SwayInputEvents {
+    stream: UnixStream,
+    buffer: Vec<u8>,
+}
+
+/// What [`SwayInputEvents::next`] observed before its deadline.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SwayInputEvent {
+    /// Keyboard devices or their layouts may have changed.
+    Changed,
+    /// Nothing arrived before the deadline.
+    Idle,
+}
+
+impl SwayInputEvents {
+    pub fn subscribe(timeout: Duration) -> Result<Self, IpcWindowError> {
+        let deadline = Instant::now() + timeout;
+        let mut stream = connect_until(&socket_path()?, deadline)?;
+        let reply = exchange_until(&mut stream, SUBSCRIBE, br#"["input","shutdown"]"#, deadline)?;
+        if reply.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err(IpcWindowError::SubscriptionRefused);
+        }
+        Ok(Self {
+            stream,
+            buffer: Vec::new(),
+        })
+    }
+
+    /// Wait until `deadline` for the next input event. Any input event counts
+    /// as a change; the caller re-reads `GET_INPUTS` instead of trusting the
+    /// event payload. A shutdown or closed socket is an error.
+    pub fn next(&mut self, deadline: Instant) -> Result<SwayInputEvent, IpcWindowError> {
+        loop {
+            let mut changed = false;
+            while let Some((kind, _)) = take_message(&mut self.buffer)? {
+                match kind {
+                    EVENT_SHUTDOWN => {
+                        return Err(IpcWindowError::Protocol("Sway is shutting down".into()))
+                    }
+                    EVENT_INPUT => changed = true,
+                    _ => {}
+                }
+            }
+            if changed {
+                return Ok(SwayInputEvent::Changed);
+            }
+            if let Filled::TimedOut =
+                fill_until(&mut self.stream, &mut self.buffer, deadline, MESSAGE_LIMIT)?
+            {
+                return Ok(SwayInputEvent::Idle);
+            }
+        }
+    }
 }
 
 /// A focused application window, reduced to what the engine may use.

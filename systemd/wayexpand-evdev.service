@@ -17,12 +17,11 @@ Environment=WAYEXPAND_PROCESS_CGROUP=required
 Delegate=yes
 Environment=WAYEXPAND_PORTAL_TOKEN_PATH=%h/.config/wayexpand/libei-portal-token
 ExecStartPre=%h/.local/lib/wayexpand/current/bin/wayexpand validate
-# --backend=libei is the default pairing: it goes through the desktop portal,
-# which is broadly available even on compositors (e.g. KWin) that do not
-# advertise zwp_input_method_manager_v2 or a wlroots virtual-keyboard
-# protocol. Edit this line to --backend=wlroots if your compositor supports
-# the wlroots virtual-keyboard protocol instead.
-ExecStart=%h/.local/lib/wayexpand/current/bin/wayexpand-daemon --source=evdev --backend=libei --allow-evdev-sensitive-fields
+# The daemon pairs evdev with an output for the session: the wlroots virtual
+# keyboard on Sway and Hyprland (which have no EIS server), libei through a
+# direct socket or the desktop portal everywhere else. Add --backend=libei or
+# --backend=wlroots to force one.
+ExecStart=%h/.local/lib/wayexpand/current/bin/wayexpand-daemon --source=evdev --allow-evdev-sensitive-fields
 # Restart=on-failure enables auto-restart: the evdev+libei backend now
 # persists portal consent tokens, so daemon reconnections skip the consent
 # dialog after the first connection. The daemon's internal backoff

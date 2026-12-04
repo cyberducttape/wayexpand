@@ -297,11 +297,28 @@ remain fail-closed.
 WayExpand now contains an isolated `wayexpand-backend-input-method` source. It
 binds the input-method manager and seat, creates an input-method object, grabs
 the keyboard on activation, decodes the compositor keymap with xkbcommon, and
-normalizes pressed keys into `InputEvent`s. It forwards printable text, Return,
-and Tab with `commit_string` and the required commit serial. Backspace uses
-the compositor's surrounding-text byte offsets, including selections and
-multibyte UTF-8 characters; if that state is unavailable or invalid, it fails
-closed rather than deleting a corrupt byte range.
+normalizes pressed keys into `InputEvent`s. It forwards printable text with
+`commit_string` and the required commit serial. Return and Tab are passed
+through as keys, so the application still submits, completes, indents or moves
+focus; the matcher sees them as delimiters, and the retained surrounding text
+waits for the client's next report. Backspace uses the compositor's
+surrounding-text byte offsets, including selections and multibyte UTF-8
+characters, and updates the retained text to match; if that state is
+unavailable or invalid, the physical Backspace is passed through and the
+trigger in progress ends, rather than deleting a guessed byte range.
+
+Modifier keys, including AltGr and the other XKB level selectors, are passed
+through without ending a trigger. Printable keys typed while a pass-through
+key is still waiting for the daemon follow it through the same keyboard, so
+the application receives keys and text in typing order. In a sensitive or
+not-yet-classified field, keys are not decoded into text at all: each physical
+key is passed through unchanged. A replacement whose trigger no longer ends at
+the cursor is refused without reconnecting the input method. Repeated
+content-type updates end a trigger only when the field's sensitivity changes.
+A held key that the input method commits or deletes itself repeats at the
+grab's `repeat_info` rate and delay (passed-through keys are repeated by the
+application); a held Backspace stops repeating once the retained text can no
+longer verify the deletion.
 
 **Key pass-through for unsupported keys:** Escape, arrows, F-keys, and
 shortcut-like modified keys require a secondary libei injector. The daemon now
@@ -557,9 +574,18 @@ name, and that name uniquely matches the compiled XKB keymap. Layout changes
 rebuild XKB state, reset the matcher, and replay held modifiers. Both providers
 report `capture_layout_state=tracked` only while this contract is available;
 missing or inconsistent state disables layout-dependent matching and hotkeys.
-Sway currently remains unavailable: its input query reports active layout
-display names but not the effective XKB rules/model/variant/options, so WayExpand
-does not infer them from local configuration or system defaults.
+Sway's input query reports layout names and the active index but not the
+effective XKB rules/model/variant/options, so WayExpand does not infer them
+from local configuration. It takes the compiled keymap from the compositor
+instead: wlroots sends the seat keyboard's keymap to every `wl_keyboard` and
+again whenever the seat switches keyboards. Each physical keyboard (a
+`GET_INPUTS` entry with a `libinput` section) uses the received keymap whose
+layout names equal its own, in its reported active group. Virtual keyboards,
+including WayExpand's output keyboard, upload unnamed generated keymaps and are
+never used. A keyboard whose keymap has not been received yet (for example,
+one not typed on since the daemon started) fails closed until the compositor
+sends it, and a keymap change that keeps the same layout names applies once
+the compositor re-sends that keyboard's keymap.
 
 **Non-exclusive capture and rapid typing:**
 The focused application receives evdev key events independently of WayExpand.
