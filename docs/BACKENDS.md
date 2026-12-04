@@ -243,8 +243,10 @@ cannot be restored, or when the selection changes while it is read (as KDE's
 Klipper can cause). In that case the previous selection may be discarded and
 the clipboard may be cleared after paste; readable plain text is still
 restored. This setting is off by default; it
-does not bypass sensitive-data metadata checks or offers whose MIME lists are
-incomplete. The GUI labels this option as potentially discarding the clipboard.
+does not bypass offers whose MIME lists are incomplete. The GUI labels this
+option as potentially discarding the clipboard. A selection a password manager
+marked sensitive (`x-kde-passwordManagerHint`) is never read or restored,
+whatever this setting says: paste replaces it and leaves the clipboard empty.
 Terminal replacements containing Enter or Tab are never sent as synthetic
 keys by default, even when terminal paste mode is off. Set
 `terminal_paste_allow_multiline_typing = true` only if you accept that Enter
