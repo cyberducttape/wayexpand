@@ -289,7 +289,19 @@ def main():
             return observed_title["value"] == TITLE
 
         try:
-            wait_for(acceptance_title_loaded, "the acceptance page title")
+            try:
+                wait_for(acceptance_title_loaded, "the acceptance page title", timeout=10)
+            except SystemExit:
+                # Chromium can lose the first navigation when its network
+                # service crashes during startup (seen in headless CI), which
+                # leaves a blank document in the acceptance tab. Reload that
+                # same tab once; the title check below still gates activation.
+                print(
+                    f"acceptance page title was {observed_title['value']!r}; reloading once",
+                    flush=True,
+                )
+                evaluate("setTimeout(() => location.reload(), 0); true")
+                wait_for(acceptance_title_loaded, "the acceptance page title")
         except SystemExit:
             fail(
                 "unexpected browser title "

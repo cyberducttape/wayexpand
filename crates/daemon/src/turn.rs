@@ -621,6 +621,11 @@ impl Daemon {
                 outcome = error.diagnostic_category(),
                 trigger_chars = error.result.trigger.chars().count(),
                 insert_bytes = error.result.insert.len(),
+                terminal_paste_failure = error
+                    .source
+                    .source()
+                    .and_then(failure_trace::terminal_paste_failure)
+                    .unwrap_or("none"),
                 "output backend rejected expansion; continuing"
             );
             if self.route_state_went_stale(&error) {

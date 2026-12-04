@@ -4,6 +4,17 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The evdev service no longer hardcodes `--backend=libei`. Without a
+  `--backend`, evdev capture uses the wlroots virtual keyboard on Sway and
+  Hyprland (which have no EIS server) and libei elsewhere; maximum
+  compatibility setup accepts that path too.
+- `LIBEI_SOCKET` counts as a direct EIS socket only when it names a socket
+  that exists. An empty or stale variable no longer suppresses the
+  Sway/Hyprland virtual-keyboard path.
+- The KWin keyboard-layout provider is used only on KDE Plasma. Other
+  unrecognized desktops get no provider, and evdev matching reports the
+  layout as unavailable.
+
 ## [1.3.7] - 2026-12-03
 
 - `wayexpand upgrade --apply` and `--rollback` reload the user units before

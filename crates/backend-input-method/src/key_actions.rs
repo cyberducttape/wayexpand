@@ -50,6 +50,16 @@ pub fn is_modifier_keysym(raw_keysym: u32) -> bool {
             | xkeysym::key::Super_R
             | xkeysym::key::Caps_Lock
             | xkeysym::key::Num_Lock
+            // Level selectors (AltGr and friends) choose the character the
+            // next key types, like Shift.
+            | xkeysym::key::Shift_Lock
+            | xkeysym::key::ISO_Level2_Latch
+            | xkeysym::key::ISO_Level3_Shift
+            | xkeysym::key::ISO_Level3_Latch
+            | xkeysym::key::ISO_Level3_Lock
+            | xkeysym::key::ISO_Level5_Shift
+            | xkeysym::key::ISO_Level5_Latch
+            | xkeysym::key::ISO_Level5_Lock
     )
 }
 
