@@ -9,6 +9,9 @@ All notable changes to WayExpand are documented here.
   replacement in one request, so the keystroke typing budget refused every
   bundled sample snippet on a fresh install even after consent. Synchronous
   and asynchronously completed replacements now share one admission check.
+- The IBus route refuses a snippet whose `{{cursor}}` needs the cursor
+  moved back into the replacement, as the other routes without cursor
+  placement do. It inserted the text and left the cursor at the end.
 
 ## [1.3.7] - 2026-12-03
 

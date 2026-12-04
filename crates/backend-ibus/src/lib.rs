@@ -417,6 +417,23 @@ impl IbusEngineAdapter {
             self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
             return false;
         }
+        // IBus can delete before the cursor and commit text, but cannot move
+        // the cursor back into committed text. Refuse a `{{cursor}}` snippet
+        // the same way the other routes do, instead of inserting it with the
+        // cursor in the wrong place.
+        if matches!(
+            wayexpand_core::route_limit(
+                &injector_capabilities(),
+                &result.insert,
+                result.reinsert_after,
+                result.cursor_offset,
+            ),
+            Some(wayexpand_core::RouteLimit::CursorMove)
+        ) {
+            self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
+            warn!("IBus cannot place the cursor inside a replacement; {{cursor}} snippet refused");
+            return false;
+        }
         true
     }
 
@@ -2045,6 +2062,24 @@ replacement = "世界 🌍"
         assert_eq!(client.text(), ":long");
         client.type_text(&mut adapter, " :ok");
         assert_eq!(client.text(), ":long fine");
+    }
+
+    #[test]
+    fn cursor_placeholder_snippets_are_refused_not_misplaced() {
+        let config = Config::parse(
+            "[[expansion]]\ntrigger = ':ssh'\nreplacement = 'ssh {{cursor}} -p 2222'\n\n\
+             [[expansion]]\ntrigger = ':end'\nreplacement = 'done{{cursor}}'\n",
+        )
+        .unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        let mut client = Client::default();
+        client.type_text(&mut adapter, ":ssh");
+        assert_eq!(client.text(), ":ssh");
+        // A cursor at the end needs no movement and still expands.
+        client.type_text(&mut adapter, " :end");
+        assert_eq!(client.text(), ":ssh done");
     }
 
     #[test]
