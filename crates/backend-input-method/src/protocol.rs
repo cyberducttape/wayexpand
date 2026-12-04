@@ -216,15 +216,17 @@ impl Dispatch<ZwpInputMethodV2, ()> for StateData {
 impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
     fn event(
         state: &mut Self,
-        _: &ZwpInputMethodKeyboardGrabV2,
+        grab: &ZwpInputMethodKeyboardGrabV2,
         event: wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::Event,
         _: &(),
         connection: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Deactivation can race with events already queued by the compositor.
-        // Do not commit or delete anything from a stale exclusive grab.
-        if state.keyboard.is_none() {
+        // Deactivation can race with events already queued by the compositor,
+        // and a reactivation replaces the grab while the old one's events may
+        // still be in flight. Only the current grab may install a keymap,
+        // change modifiers or edit the focused field.
+        if state.keyboard.as_ref() != Some(grab) {
             return;
         }
         use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::Event;
@@ -251,6 +253,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                 }
                 match decode_keymap(fd, size) {
                     Ok((keymap, text)) => {
+                        state.key_repeat = None;
                         reset_local_composition(state);
                         state.keyboard_state = Some(State::new(keymap));
                         if let Some(keyboard) = state.virtual_keyboard.as_ref() {
@@ -294,164 +297,12 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                 key,
                 state: WEnum::Value(key_state),
                 ..
-            } => {
-                let composition_key = key_is_composition(state.keyboard_state.as_ref(), key);
-                let raw_keysym = state
-                    .keyboard_state
-                    .as_ref()
-                    .and_then(|keyboard_state| {
-                        key.checked_add(8)
-                            .and_then(|code| keyboard_state.key_get_one_sym(code))
-                    })
-                    .map(|keysym| keysym.raw());
-                let is_modifier = state
-                    .keyboard_state
-                    .as_ref()
-                    .is_some_and(|keyboard_state| key_is_modifier(keyboard_state, key));
-                let modifiers = state
-                    .keyboard_state
-                    .as_ref()
-                    .map(active_modifiers)
-                    .unwrap_or_default();
-                if key_state == wl_keyboard::KeyState::Pressed {
-                    if let Some(keyboard_state) = state.keyboard_state.as_ref() {
-                        if let Some(chord) = key_chord(keyboard_state, key) {
-                            state.queue_event(InputEvent::Key(chord));
-                        }
-                    }
-                }
-                let was_held = state.virtual_held_keys.contains(&key);
-                let action = state
-                    .keyboard_state
-                    .as_mut()
-                    .map_or(Some(KeyAction::Unsupported), |keyboard_state| {
-                        key_action_and_update(keyboard_state, key, key_state)
-                    });
-                let mut character_text = [0; 4];
-                let fallback_text = match action.as_ref() {
-                    Some(KeyAction::Text(text)) => Some(text.as_str()),
-                    Some(KeyAction::Commit(text)) => Some(*text),
-                    Some(KeyAction::Character(character)) => {
-                        Some(&*character.encode_utf8(&mut character_text))
-                    }
-                    _ => None,
-                };
-                let safe_compose_modifier = raw_keysym.is_some_and(|keysym| {
-                    matches!(keysym, xkeysym::key::Shift_L | xkeysym::key::Shift_R)
-                });
-                let compose_active = state
-                    .local_compose
-                    .as_ref()
-                    .is_some_and(LocalCompose::is_composing);
-                let compose_update = if key_state == wl_keyboard::KeyState::Pressed && !is_modifier
-                {
-                    raw_keysym.and_then(|keysym| {
-                        state
-                            .local_compose
-                            .as_mut()
-                            .map(|compose| compose.feed(keysym, fallback_text))
-                    })
-                } else {
-                    None
-                };
-                let compose_update = if is_modifier && !safe_compose_modifier && compose_active {
-                    state
-                        .local_compose
-                        .as_mut()
-                        .map(|compose| ComposeUpdate::Cancelled(compose.cancel()))
-                } else {
-                    compose_update
-                };
-                match compose_update.map(|update| apply_compose_update(state, update)) {
-                    Some(ComposeUpdate::Pending) => {
-                        return;
-                    }
-                    Some(ComposeUpdate::Composed(text)) => {
-                        if !text.is_empty() {
-                            forward_commit(state, connection, &text);
-                            state.queue_event(InputEvent::Text(text));
-                        }
-                        return;
-                    }
-                    Some(ComposeUpdate::Cancelled(fallback)) => {
-                        if !fallback.is_empty() {
-                            forward_commit(state, connection, &fallback);
-                            state.queue_event(InputEvent::Text(fallback));
-                        }
-                        if matches!(
-                            action,
-                            Some(
-                                KeyAction::Character(_) | KeyAction::Text(_) | KeyAction::Commit(_)
-                            )
-                        ) {
-                            return;
-                        }
-                    }
-                    Some(ComposeUpdate::Inactive) | None => {
-                        if key_state == wl_keyboard::KeyState::Pressed && composition_key {
-                            begin_local_composition(state);
-                        }
-                    }
-                }
-                if is_modifier && compose_active && safe_compose_modifier {
-                    return;
-                }
-                if is_modifier
-                    || matches!(action, Some(KeyAction::Unsupported))
-                    || (key_state == wl_keyboard::KeyState::Released && was_held)
-                {
-                    state.queue_virtual_key_event(
-                        key,
-                        modifiers,
-                        match key_state {
-                            wl_keyboard::KeyState::Pressed => KeyEventState::Pressed,
-                            wl_keyboard::KeyState::Released => KeyEventState::Released,
-                            _ => unreachable!("unknown key state is handled by a separate arm"),
-                        },
-                    );
-                    return;
-                }
-                match action {
-                    Some(KeyAction::Delete) => {
-                        let selected = surrounding_has_selection(state.surrounding_text.as_ref());
-                        if let Some((before, after)) =
-                            backspace_delete_lengths(state.surrounding_text.as_ref())
-                        {
-                            forward_delete(state, connection, before, after);
-                            state
-                                .events
-                                .push_back(matcher_event_for_deletion(before, after, selected));
-                        } else {
-                            state.error = Some(InputMethodError::Protocol(
-                                "cannot safely forward Backspace without valid surrounding text"
-                                    .into(),
-                            ));
-                        }
-                    }
-                    Some(KeyAction::Commit(text)) => {
-                        finish_local_composition(state);
-                        forward_commit(state, connection, text);
-                        state.queue_event(InputEvent::Delimiter(
-                            text.chars().next().unwrap_or('\n'),
-                        ));
-                    }
-                    Some(KeyAction::Text(text)) => {
-                        finish_local_composition(state);
-                        forward_commit(state, connection, &text);
-                        state.queue_event(InputEvent::Text(text));
-                    }
-                    Some(KeyAction::Character(character)) => {
-                        finish_local_composition(state);
-                        let mut encoded = [0; 4];
-                        let text = character.encode_utf8(&mut encoded);
-                        forward_commit(state, connection, text);
-                        state.queue_event(InputEvent::TextChar(character));
-                    }
-                    Some(KeyAction::Ignore) => {}
-                    Some(KeyAction::Unsupported) => {
-                        unreachable!("unsupported keys are handled above")
-                    }
-                    None => {}
+            } => handle_grab_key(state, connection, key, key_state),
+            Event::RepeatInfo { rate, delay } => {
+                state.repeat_rate = rate.max(0);
+                state.repeat_delay = delay.max(0);
+                if rate <= 0 {
+                    state.key_repeat = None;
                 }
             }
             Event::Key {
@@ -466,4 +317,345 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
             _ => {}
         }
     }
+}
+
+/// Where a grabbed key's text and deletions go. The live implementation
+/// writes to the input method; tests record the requests.
+pub(super) trait GrabOutput {
+    fn commit(&self, state: &mut StateData, text: &str);
+    fn delete(&self, state: &mut StateData, before: u32, after: u32);
+}
+
+impl GrabOutput for Connection {
+    fn commit(&self, state: &mut StateData, text: &str) {
+        forward_commit(state, self, text);
+    }
+
+    fn delete(&self, state: &mut StateData, before: u32, after: u32) {
+        forward_delete(state, self, before, after);
+    }
+}
+
+/// Route one key from the current keyboard grab: commit text, delete via
+/// surrounding text, or pass the physical key through, and queue what the
+/// matcher should see.
+pub(super) fn handle_grab_key(
+    state: &mut StateData,
+    output: &impl GrabOutput,
+    key: u32,
+    key_state: wl_keyboard::KeyState,
+) {
+    // Any press replaces the repeating key; its release ends the repeat.
+    if key_state == wl_keyboard::KeyState::Pressed
+        || state.key_repeat.is_some_and(|repeat| repeat.key == key)
+    {
+        state.key_repeat = None;
+    }
+    if state.sensitive_content {
+        pass_sensitive_key_through(state, key, key_state);
+        return;
+    }
+    let composition_key = key_is_composition(state.keyboard_state.as_ref(), key);
+    let raw_keysym = state
+        .keyboard_state
+        .as_ref()
+        .and_then(|keyboard_state| {
+            key.checked_add(8)
+                .and_then(|code| keyboard_state.key_get_one_sym(code))
+        })
+        .map(|keysym| keysym.raw());
+    let is_modifier = state
+        .keyboard_state
+        .as_ref()
+        .is_some_and(|keyboard_state| key_is_modifier(keyboard_state, key));
+    let modifiers = state
+        .keyboard_state
+        .as_ref()
+        .map(active_modifiers)
+        .unwrap_or_default();
+    if key_state == wl_keyboard::KeyState::Pressed {
+        if let Some(keyboard_state) = state.keyboard_state.as_ref() {
+            if let Some(chord) = key_chord(keyboard_state, key) {
+                state.queue_event(InputEvent::Key(chord));
+            }
+        }
+    }
+    let was_held = state.virtual_held_keys.contains(&key);
+    let action = state
+        .keyboard_state
+        .as_mut()
+        .map_or(Some(KeyAction::Unsupported), |keyboard_state| {
+            key_action_and_update(keyboard_state, key, key_state)
+        });
+    let mut character_text = [0; 4];
+    let fallback_text = match action.as_ref() {
+        Some(KeyAction::Text(text)) => Some(text.as_str()),
+        Some(KeyAction::Commit(text)) => Some(*text),
+        Some(KeyAction::Character(character)) => Some(&*character.encode_utf8(&mut character_text)),
+        _ => None,
+    };
+    let safe_compose_modifier = raw_keysym
+        .is_some_and(|keysym| matches!(keysym, xkeysym::key::Shift_L | xkeysym::key::Shift_R));
+    let compose_active = state
+        .local_compose
+        .as_ref()
+        .is_some_and(LocalCompose::is_composing);
+    let compose_update = if key_state == wl_keyboard::KeyState::Pressed && !is_modifier {
+        raw_keysym.and_then(|keysym| {
+            state
+                .local_compose
+                .as_mut()
+                .map(|compose| compose.feed(keysym, fallback_text))
+        })
+    } else {
+        None
+    };
+    let compose_update = if is_modifier && !safe_compose_modifier && compose_active {
+        state
+            .local_compose
+            .as_mut()
+            .map(|compose| ComposeUpdate::Cancelled(compose.cancel()))
+    } else {
+        compose_update
+    };
+    match compose_update.map(|update| apply_compose_update(state, update)) {
+        Some(ComposeUpdate::Pending) => {
+            return;
+        }
+        Some(ComposeUpdate::Composed(text)) => {
+            if !text.is_empty() {
+                output.commit(state, &text);
+                state.queue_event(InputEvent::Text(text));
+            }
+            return;
+        }
+        Some(ComposeUpdate::Cancelled(fallback)) => {
+            if !fallback.is_empty() {
+                output.commit(state, &fallback);
+                state.queue_event(InputEvent::Text(fallback));
+            }
+            if matches!(
+                action,
+                Some(KeyAction::Character(_) | KeyAction::Text(_) | KeyAction::Commit(_))
+            ) {
+                return;
+            }
+        }
+        Some(ComposeUpdate::Inactive) | None => {
+            if key_state == wl_keyboard::KeyState::Pressed && composition_key {
+                begin_local_composition(state);
+            }
+        }
+    }
+    if is_modifier && compose_active && safe_compose_modifier {
+        return;
+    }
+    let event_state = match key_state {
+        wl_keyboard::KeyState::Pressed => KeyEventState::Pressed,
+        wl_keyboard::KeyState::Released => KeyEventState::Released,
+        _ => unreachable!("unknown key state is handled by a separate arm"),
+    };
+    if is_modifier {
+        // Shift, AltGr and the like only select what the next key
+        // types; they must not end a trigger being typed.
+        state.queue_virtual_key_event_as(
+            key,
+            modifiers,
+            event_state,
+            PassThroughMatcher::Quiet,
+            PassThroughSurrounding::Keep,
+        );
+        return;
+    }
+    if matches!(action, Some(KeyAction::Unsupported))
+        || (key_state == wl_keyboard::KeyState::Released && was_held)
+    {
+        state.queue_virtual_key_event_as(
+            key,
+            modifiers,
+            event_state,
+            PassThroughMatcher::Reset,
+            // A navigation or shortcut key's effect is the
+            // client's to decide.
+            PassThroughSurrounding::Invalidate,
+        );
+        return;
+    }
+    // A pass-through key is delivered only when the daemon takes
+    // its event. Keys typed before then follow it through the
+    // same keyboard instead of being committed ahead of it.
+    let behind_pass_through = !state.pending_key_pass_through.is_empty();
+    let pass_through = |state: &mut StateData,
+                        matcher: PassThroughMatcher,
+                        surrounding: PassThroughSurrounding| {
+        state.queue_virtual_key_event_as(key, modifiers, event_state, matcher, surrounding);
+    };
+    match action {
+        Some(KeyAction::Delete) => {
+            let selected = surrounding_has_selection(state.surrounding_text.as_ref());
+            match backspace_delete_lengths(state.surrounding_text.as_ref()) {
+                Some((before, after)) if !behind_pass_through => {
+                    output.delete(state, before, after);
+                    state.queue_event(matcher_event_for_deletion(before, after, selected));
+                    arm_key_repeat(state, key);
+                }
+                // Without a trustworthy view of the field, let
+                // the client handle its own Backspace and end the
+                // trigger: the deleted text is unknown.
+                _ => pass_through(
+                    state,
+                    PassThroughMatcher::Reset,
+                    PassThroughSurrounding::Invalidate,
+                ),
+            }
+        }
+        Some(KeyAction::Commit(text)) => {
+            // Tab and Enter keep their meaning to the client
+            // (focus changes, submission, completion,
+            // indentation), so the key itself is passed through.
+            finish_local_composition(state);
+            pass_through(
+                state,
+                PassThroughMatcher::Delimiter(text.chars().next().unwrap_or('\n')),
+                PassThroughSurrounding::Invalidate,
+            );
+        }
+        Some(KeyAction::Text(_)) if behind_pass_through => {
+            finish_local_composition(state);
+            pass_through(
+                state,
+                PassThroughMatcher::Reset,
+                PassThroughSurrounding::Invalidate,
+            );
+        }
+        Some(KeyAction::Text(text)) => {
+            finish_local_composition(state);
+            output.commit(state, &text);
+            state.queue_event(InputEvent::Text(text));
+            arm_key_repeat(state, key);
+        }
+        Some(KeyAction::Character(character)) if behind_pass_through => {
+            finish_local_composition(state);
+            pass_through(
+                state,
+                PassThroughMatcher::Text(character),
+                PassThroughSurrounding::Insert(character),
+            );
+        }
+        Some(KeyAction::Character(character)) => {
+            finish_local_composition(state);
+            let mut encoded = [0; 4];
+            let text = character.encode_utf8(&mut encoded);
+            output.commit(state, text);
+            state.queue_event(InputEvent::TextChar(character));
+            arm_key_repeat(state, key);
+        }
+        Some(KeyAction::Ignore) => {}
+        Some(KeyAction::Unsupported) => {
+            unreachable!("unsupported keys are handled above")
+        }
+        None => {}
+    }
+}
+
+/// In a sensitive (or not yet classified) field, keys are never decoded into
+/// text, chords or composition state: the physical key goes to the client
+/// unchanged, and only the XKB state advances so modifiers stay correct.
+fn pass_sensitive_key_through(state: &mut StateData, key: u32, key_state: wl_keyboard::KeyState) {
+    let (event_state, direction) = match key_state {
+        wl_keyboard::KeyState::Pressed => (KeyEventState::Pressed, KeyDirection::Down),
+        wl_keyboard::KeyState::Released => (KeyEventState::Released, KeyDirection::Up),
+        _ => return,
+    };
+    reset_local_composition(state);
+    let modifiers = state
+        .keyboard_state
+        .as_ref()
+        .map(active_modifiers)
+        .unwrap_or_default();
+    if let (Some(keyboard_state), Some(keycode)) =
+        (state.keyboard_state.as_mut(), key.checked_add(8))
+    {
+        keyboard_state.update_key(keycode, direction);
+    }
+    state.queue_virtual_key_event_as(
+        key,
+        modifiers,
+        event_state,
+        PassThroughMatcher::Quiet,
+        PassThroughSurrounding::Keep,
+    );
+}
+
+/// Start repeating a key this input method just committed or deleted
+/// itself, if the keymap marks it as repeating and repeat is enabled.
+fn arm_key_repeat(state: &mut StateData, key: u32) {
+    let repeats = state.keyboard_state.as_ref().is_some_and(|keyboard_state| {
+        key.checked_add(8)
+            .is_some_and(|keycode| keyboard_state.get_keymap().key_repeats(keycode))
+    });
+    if repeats && state.repeat_rate > 0 {
+        state.key_repeat = Some(KeyRepeat {
+            key,
+            next_at: Instant::now() + Duration::from_millis(state.repeat_delay as u64),
+        });
+    }
+}
+
+/// Repeat the held key if it is due. Returns whether anything was emitted.
+/// A repeat waits while earlier events are queued, and stops when the key
+/// no longer resolves to text or a verifiable deletion.
+pub(super) fn fire_key_repeat(
+    state: &mut StateData,
+    output: &impl GrabOutput,
+    now: Instant,
+) -> bool {
+    let Some(repeat) = state.key_repeat else {
+        return false;
+    };
+    if now < repeat.next_at
+        || !state.events.is_empty()
+        || !state.pending_key_pass_through.is_empty()
+    {
+        return false;
+    }
+    if state.sensitive_content || state.repeat_rate <= 0 {
+        state.key_repeat = None;
+        return false;
+    }
+    let interval = Duration::from_millis((1000 / state.repeat_rate.max(1)) as u64);
+    let next_at = (repeat.next_at + interval).max(now);
+    let action = state
+        .keyboard_state
+        .as_ref()
+        .and_then(|keyboard_state| key_action(keyboard_state, repeat.key));
+    match action {
+        Some(KeyAction::Character(character)) => {
+            let mut encoded = [0; 4];
+            output.commit(state, character.encode_utf8(&mut encoded));
+            state.queue_event(InputEvent::TextChar(character));
+        }
+        Some(KeyAction::Text(text)) => {
+            output.commit(state, &text);
+            state.queue_event(InputEvent::Text(text));
+        }
+        Some(KeyAction::Delete) => {
+            let selected = surrounding_has_selection(state.surrounding_text.as_ref());
+            let Some((before, after)) = backspace_delete_lengths(state.surrounding_text.as_ref())
+            else {
+                state.key_repeat = None;
+                return false;
+            };
+            output.delete(state, before, after);
+            state.queue_event(matcher_event_for_deletion(before, after, selected));
+        }
+        _ => {
+            state.key_repeat = None;
+            return false;
+        }
+    }
+    if let Some(repeat) = state.key_repeat.as_mut() {
+        repeat.next_at = next_at;
+    }
+    true
 }

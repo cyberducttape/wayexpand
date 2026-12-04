@@ -7,9 +7,26 @@
 use super::{ConnectCancellation, LibeiError, LibeiOptions, LibeiSession, BACKEND_NAME};
 use std::{
     io,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     thread::{self, JoinHandle},
+    time::Duration,
 };
+
+/// Fixed allowance for one worker request: EIS round trips, keymap and
+/// device checks, and scheduling.
+const WORKER_BASE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a request may take before the worker is presumed stuck. Paced
+/// output takes `KEY_EVENT_INTERVAL` a key; four times that covers modifier
+/// presses and releases around each character.
+fn worker_deadline(keys: usize) -> Duration {
+    let keys = u32::try_from(keys).unwrap_or(u32::MAX);
+    WORKER_BASE_DEADLINE.saturating_add(
+        super::KEY_EVENT_INTERVAL
+            .saturating_mul(4)
+            .saturating_mul(keys),
+    )
+}
 use wayexpand_core::{
     InjectorCapabilities, InjectorError, KeyEventState, Modifiers, OutputCheckpoint, TextInjector,
 };
@@ -82,7 +99,24 @@ impl LibeiInjector {
         })
     }
 
-    fn call(&self, request: impl FnOnce(Reply) -> SessionCommand) -> Result<(), InjectorError> {
+    fn call(
+        &mut self,
+        keys: usize,
+        request: impl FnOnce(Reply) -> SessionCommand,
+    ) -> Result<(), InjectorError> {
+        self.call_with_deadline(worker_deadline(keys), request)
+    }
+
+    /// Send one request and wait at most `deadline` for its answer. A worker
+    /// that is alive but stuck must not block the daemon: the request then
+    /// fails as a transport failure with an uncertain outcome (the caller
+    /// discards the expansion and never replays it), and this handle stops
+    /// using the worker.
+    fn call_with_deadline(
+        &mut self,
+        deadline: Duration,
+        request: impl FnOnce(Reply) -> SessionCommand,
+    ) -> Result<(), InjectorError> {
         let (reply, response) = mpsc::sync_channel(1);
         let Some(sender) = self.sender.as_ref() else {
             return Err(worker_unavailable());
@@ -90,9 +124,24 @@ impl LibeiInjector {
         sender
             .send(request(reply))
             .map_err(|_| worker_unavailable())?;
-        response
-            .recv()
-            .unwrap_or_else(|_| Err(worker_unavailable()))
+        match response.recv_timeout(deadline) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Disconnected) => Err(worker_unavailable()),
+            Err(RecvTimeoutError::Timeout) => {
+                // Closing the channel lets the worker exit once it is free;
+                // later requests fail at once instead of queueing behind it.
+                self.sender = None;
+                self.worker = None;
+                Err(InjectorError {
+                    backend: BACKEND_NAME,
+                    message: format!(
+                        "the libei session did not answer within {} s; output may be partial",
+                        deadline.as_secs()
+                    ),
+                    retryable: true,
+                })
+            }
+        }
     }
 }
 
@@ -138,7 +187,7 @@ impl TextInjector for LibeiInjector {
     }
 
     fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
-        self.call(|reply| SessionCommand::Preflight(text.to_owned(), reply))
+        self.call(0, |reply| SessionCommand::Preflight(text.to_owned(), reply))
     }
 
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
@@ -157,23 +206,30 @@ impl TextInjector for LibeiInjector {
     }
 
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {
-        self.call(|reply| SessionCommand::Erase(trigger.to_owned(), reply))
+        let keys = trigger.chars().count();
+        self.call(keys, |reply| {
+            SessionCommand::Erase(trigger.to_owned(), reply)
+        })
     }
 
     fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
-        self.call(|reply| SessionCommand::Insert(text.to_owned(), reply))
+        let keys = text.chars().count();
+        self.call(keys, |reply| SessionCommand::Insert(text.to_owned(), reply))
     }
 
     fn replace(&mut self, trigger: &str, text: &str) -> Result<(), InjectorError> {
-        self.call(|reply| SessionCommand::Replace(trigger.to_owned(), text.to_owned(), reply))
+        let keys = trigger.chars().count() + text.chars().count();
+        self.call(keys, |reply| {
+            SessionCommand::Replace(trigger.to_owned(), text.to_owned(), reply)
+        })
     }
 
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {
-        self.call(|reply| SessionCommand::MoveCursor(count, reply))
+        self.call(count, |reply| SessionCommand::MoveCursor(count, reply))
     }
 
     fn inject_key(&mut self, keycode: u32) -> Result<(), InjectorError> {
-        self.call(|reply| SessionCommand::InjectKey(keycode, reply))
+        self.call(1, |reply| SessionCommand::InjectKey(keycode, reply))
     }
 
     fn inject_key_with_modifiers(
@@ -181,7 +237,9 @@ impl TextInjector for LibeiInjector {
         keycode: u32,
         modifiers: Modifiers,
     ) -> Result<(), InjectorError> {
-        self.call(|reply| SessionCommand::InjectKeyWithModifiers(keycode, modifiers, reply))
+        self.call(1, |reply| {
+            SessionCommand::InjectKeyWithModifiers(keycode, modifiers, reply)
+        })
     }
 
     fn inject_key_event(
@@ -190,7 +248,9 @@ impl TextInjector for LibeiInjector {
         modifiers: Modifiers,
         state: KeyEventState,
     ) -> Result<(), InjectorError> {
-        self.call(|reply| SessionCommand::InjectKeyEvent(keycode, modifiers, state, reply))
+        self.call(1, |reply| {
+            SessionCommand::InjectKeyEvent(keycode, modifiers, state, reply)
+        })
     }
 }
 
@@ -319,6 +379,52 @@ mod tests {
         os::unix::net::UnixListener,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn a_stuck_worker_times_out_without_blocking_later_calls() {
+        let (sender, receiver) = mpsc::sync_channel::<SessionCommand>(1);
+        // Alive but stuck: takes the request and never answers.
+        let stuck = thread::spawn(move || {
+            let held = receiver.recv();
+            thread::sleep(Duration::from_millis(500));
+            drop(held);
+        });
+        let mut injector = LibeiInjector {
+            sender: Some(sender),
+            worker: None,
+            capabilities: InjectorCapabilities::default(),
+            status_detail: "test",
+            output_checkpoint: OutputCheckpoint::default(),
+        };
+
+        let started = Instant::now();
+        let error = injector
+            .call_with_deadline(Duration::from_millis(50), |reply| {
+                SessionCommand::Insert("x".into(), reply)
+            })
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert!(error.retryable);
+        assert!(error.message.contains("output may be partial"));
+
+        let started = Instant::now();
+        let error = injector
+            .call_with_deadline(Duration::from_secs(5), |reply| {
+                SessionCommand::Insert("y".into(), reply)
+            })
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(error.retryable);
+        stuck.join().unwrap();
+    }
+
+    #[test]
+    fn deadlines_cover_the_longest_paced_output() {
+        assert_eq!(worker_deadline(0), WORKER_BASE_DEADLINE);
+        // 5000 characters at the 12 ms pace take 60 s; the deadline allows
+        // four key events per character on top of the base.
+        assert!(worker_deadline(5_000) >= Duration::from_secs(60) * 4);
+    }
 
     struct EnvVarGuard {
         name: &'static str,

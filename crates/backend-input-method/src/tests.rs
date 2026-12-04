@@ -656,6 +656,7 @@ fn pending_pass_through_preserves_modifiers() {
             ..Modifiers::default()
         },
         state: KeyEventState::Pressed,
+        ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
     }]);
     let mut injector = RecordingInjector {
         calls: Vec::new(),
@@ -686,11 +687,13 @@ fn failed_pass_through_keeps_held_press_until_injector_recovers() {
             keycode: 29,
             modifiers: Modifiers::default(),
             state: KeyEventState::Pressed,
+            ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
         },
         PendingKeyPassThrough {
             keycode: 29,
             modifiers: Modifiers::default(),
             state: KeyEventState::Released,
+            ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
         },
     ]);
     let mut injector = RecordingInjector {
@@ -722,6 +725,7 @@ fn missing_pass_through_does_not_consume_held_key_events() {
             ..Modifiers::default()
         },
         state: KeyEventState::Pressed,
+        ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
     }]);
 
     let error = pass_through_pending_key(&mut pending, None).unwrap_err();
@@ -1035,6 +1039,7 @@ fn missing_pass_through_injector_is_reported_not_silent() {
         keycode: 1,
         modifiers: Modifiers::default(),
         state: KeyEventState::Pressed,
+        ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
     }]);
 
     let error = pass_through_pending_keys(&mut pending, None).unwrap_err();
@@ -1050,6 +1055,7 @@ fn pass_through_injector_failure_is_reported_not_silent() {
         keycode: 1,
         modifiers: Modifiers::default(),
         state: KeyEventState::Pressed,
+        ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
     }]);
     let mut injector = RecordingInjector {
         calls: Vec::new(),
@@ -1135,14 +1141,23 @@ fn content_purpose_updates_apply_only_at_done_and_only_once() {
     assert_eq!(state.commit_serial, 2);
     assert!(state.events.is_empty());
 
-    for purpose in [ContentPurpose::Password, ContentPurpose::Pin] {
-        state.set_content_type(WEnum::Value(ContentHint::None), WEnum::Value(purpose));
-        state.finish_protocol_batch();
-        assert_eq!(
-            state.events.pop_front(),
-            Some(InputEvent::FocusChanged { sensitive: true })
-        );
-    }
+    state.set_content_type(
+        WEnum::Value(ContentHint::None),
+        WEnum::Value(ContentPurpose::Password),
+    );
+    state.finish_protocol_batch();
+    assert_eq!(
+        state.events.pop_front(),
+        Some(InputEvent::FocusChanged { sensitive: true })
+    );
+    // Still sensitive: no new transition, but the field stays fail-closed.
+    state.set_content_type(
+        WEnum::Value(ContentHint::None),
+        WEnum::Value(ContentPurpose::Pin),
+    );
+    state.finish_protocol_batch();
+    assert!(state.events.is_empty());
+    assert!(state.sensitive_content);
 }
 
 #[test]
@@ -1589,6 +1604,7 @@ fn pass_through_queue_is_bounded_and_overflow_is_reported() {
                 keycode: (i % 256) as u32,
                 modifiers: Modifiers::default(),
                 state: KeyEventState::Pressed,
+                ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
             });
     }
 
@@ -1603,6 +1619,7 @@ fn pass_through_queue_is_bounded_and_overflow_is_reported() {
             keycode: 1,
             modifiers: Modifiers::default(),
             state: KeyEventState::Pressed,
+            ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
         });
 
     assert_eq!(
@@ -1623,6 +1640,7 @@ fn dropped_key_up_at_queue_capacity_remains_tracked_for_teardown() {
                 keycode: index as u32,
                 modifiers: Modifiers::default(),
                 state: KeyEventState::Pressed,
+                ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
             });
     }
 
@@ -1723,6 +1741,7 @@ fn multiple_queued_keys_are_passed_through_in_order() {
                 ..Modifiers::default()
             },
             state: KeyEventState::Pressed,
+            ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
         },
         PendingKeyPassThrough {
             keycode: 62,
@@ -1731,6 +1750,7 @@ fn multiple_queued_keys_are_passed_through_in_order() {
                 ..Modifiers::default()
             },
             state: KeyEventState::Pressed,
+            ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
         },
         PendingKeyPassThrough {
             keycode: 203,
@@ -1739,6 +1759,7 @@ fn multiple_queued_keys_are_passed_through_in_order() {
                 ..Modifiers::default()
             },
             state: KeyEventState::Pressed,
+            ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
         },
     ]);
     let mut injector = RecordingInjector {
@@ -1790,11 +1811,13 @@ fn injector_error_stops_pass_through_and_preserves_remaining_keys() {
             keycode: 105,
             modifiers: Modifiers::default(),
             state: KeyEventState::Pressed,
+            ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
         },
         PendingKeyPassThrough {
             keycode: 106,
             modifiers: Modifiers::default(),
             state: KeyEventState::Released,
+            ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
         },
     ]);
     let mut injector = RecordingInjector {
@@ -1825,6 +1848,7 @@ fn focus_change_clears_pending_keys() {
             keycode: 203,
             modifiers: Modifiers::default(),
             state: KeyEventState::Pressed,
+            ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
         });
 
     assert_eq!(state_data.pending_key_pass_through.len(), 1);
@@ -1873,4 +1897,393 @@ fn surrounding_range_replacement_grows_and_shrinks_in_place() {
     replace_surrounding_range(&mut text, 0..0, &long);
     assert!(text.ends_with("hello ok!"));
     assert_eq!(text.len(), capacity + "hello ok!".len());
+}
+
+#[derive(Default)]
+struct RecordingGrabOutput {
+    commits: std::cell::RefCell<Vec<String>>,
+    deletes: std::cell::RefCell<Vec<(u32, u32)>>,
+}
+
+impl protocol::GrabOutput for RecordingGrabOutput {
+    fn commit(&self, state: &mut StateData, text: &str) {
+        self.commits.borrow_mut().push(text.to_owned());
+        optimistic_commit(&mut state.surrounding_text, text);
+    }
+
+    fn delete(&self, state: &mut StateData, before: u32, after: u32) {
+        self.deletes.borrow_mut().push((before, after));
+        optimistic_delete(&mut state.surrounding_text, before, after);
+    }
+}
+
+fn grab_state() -> StateData {
+    let mut state = StateData::new();
+    state.keyboard_state = Some(default_state());
+    state
+}
+
+fn normal_grab_state() -> StateData {
+    let mut state = grab_state();
+    state.sensitive_content = false;
+    state
+}
+
+fn tap(state: &mut StateData, output: &RecordingGrabOutput, key: u32) {
+    protocol::handle_grab_key(state, output, key, wl_keyboard::KeyState::Pressed);
+    protocol::handle_grab_key(state, output, key, wl_keyboard::KeyState::Released);
+}
+
+/// Deliver queued events the way `InputMethodSource::deliver_event` does,
+/// returning what the matcher receives (chords omitted).
+fn deliver_queued(state: &mut StateData, injector: &mut RecordingInjector) -> Vec<InputEvent> {
+    let mut delivered = Vec::new();
+    while let Some(event) = state.events.pop_front() {
+        let event = if matches!(event, InputEvent::Reset) {
+            let key =
+                pass_through_pending_key(&mut state.pending_key_pass_through, Some(&mut *injector))
+                    .unwrap();
+            after_pass_through(&mut state.surrounding_text, key)
+        } else {
+            Some(event)
+        };
+        if let Some(event) = event.filter(|event| !matches!(event, InputEvent::Key(_))) {
+            delivered.push(event);
+        }
+    }
+    delivered
+}
+
+fn recording_injector() -> RecordingInjector {
+    RecordingInjector {
+        calls: Vec::new(),
+        events: Vec::new(),
+        fail: false,
+    }
+}
+
+fn surrounding(text: &str) -> Option<SurroundingText> {
+    let cursor = u32::try_from(text.len()).unwrap();
+    Some(SurroundingText {
+        text: Zeroizing::new(text.to_owned()),
+        cursor,
+        anchor: cursor,
+    })
+}
+
+#[test]
+fn shift_inside_a_trigger_does_not_end_it() {
+    let mut state = normal_grab_state();
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    tap(&mut state, &output, 39); // ;
+    let mut events = deliver_queued(&mut state, &mut injector);
+    protocol::handle_grab_key(&mut state, &output, 42, wl_keyboard::KeyState::Pressed);
+    events.extend(deliver_queued(&mut state, &mut injector));
+    tap(&mut state, &output, 35); // H
+    events.extend(deliver_queued(&mut state, &mut injector));
+    protocol::handle_grab_key(&mut state, &output, 42, wl_keyboard::KeyState::Released);
+    events.extend(deliver_queued(&mut state, &mut injector));
+    tap(&mut state, &output, 18); // e
+    events.extend(deliver_queued(&mut state, &mut injector));
+
+    assert_eq!(
+        events,
+        vec![
+            InputEvent::TextChar(';'),
+            InputEvent::TextChar('H'),
+            InputEvent::TextChar('e'),
+        ]
+    );
+    // Shift itself still reaches the client.
+    assert_eq!(
+        injector.events,
+        vec![(42, KeyEventState::Pressed), (42, KeyEventState::Released)]
+    );
+}
+
+#[test]
+fn backspace_without_surrounding_text_is_passed_through_not_fatal() {
+    let mut state = normal_grab_state();
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    tap(&mut state, &output, 14);
+
+    assert!(state.error.is_none());
+    assert!(output.deletes.borrow().is_empty());
+    // The press ends the trigger (the deleted text is unknown); the release
+    // is an unsupported-key release and stays a boundary too.
+    assert_eq!(
+        deliver_queued(&mut state, &mut injector),
+        vec![InputEvent::Reset, InputEvent::Reset]
+    );
+    assert_eq!(
+        injector.events,
+        vec![(14, KeyEventState::Pressed), (14, KeyEventState::Released)]
+    );
+}
+
+#[test]
+fn sensitive_fields_pass_raw_keys_without_decoding_text() {
+    let mut state = grab_state();
+    assert!(state.sensitive_content);
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    for key in [42, 30, 31] {
+        protocol::handle_grab_key(&mut state, &output, key, wl_keyboard::KeyState::Pressed);
+    }
+    // Nothing decoded is queued: only content-free pass-through markers.
+    assert!(state
+        .events
+        .iter()
+        .all(|event| matches!(event, InputEvent::Reset)));
+    for key in [31, 30, 42] {
+        protocol::handle_grab_key(&mut state, &output, key, wl_keyboard::KeyState::Released);
+    }
+
+    assert!(deliver_queued(&mut state, &mut injector).is_empty());
+    assert!(output.commits.borrow().is_empty());
+    assert_eq!(injector.events.len(), 6);
+    // XKB state still tracked Shift's press and release.
+    assert!(!active_modifiers(state.keyboard_state.as_ref().unwrap()).shift);
+}
+
+#[test]
+fn repeated_content_type_does_not_reset_matching() {
+    use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+        ContentHint, ContentPurpose,
+    };
+    let mut state = StateData::new();
+    state.activate();
+    state.events.clear();
+    let normal = |state: &mut StateData| {
+        state.set_content_type(
+            WEnum::Value(ContentHint::None),
+            WEnum::Value(ContentPurpose::Normal),
+        );
+        state.finish_protocol_batch();
+    };
+
+    normal(&mut state);
+    assert_eq!(
+        state.events.pop_front(),
+        Some(InputEvent::FocusChanged { sensitive: false })
+    );
+    normal(&mut state);
+    assert!(state.events.is_empty());
+
+    state.set_content_type(
+        WEnum::Value(ContentHint::None),
+        WEnum::Value(ContentPurpose::Password),
+    );
+    state.finish_protocol_batch();
+    assert_eq!(
+        state.events.pop_front(),
+        Some(InputEvent::FocusChanged { sensitive: true })
+    );
+}
+
+#[test]
+fn backspace_keeps_the_surrounding_model_in_step() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding(";hellx");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    tap(&mut state, &output, 14); // Backspace
+    tap(&mut state, &output, 24); // o
+    let events = deliver_queued(&mut state, &mut injector);
+
+    assert_eq!(
+        events,
+        vec![InputEvent::Backspace, InputEvent::TextChar('o')]
+    );
+    let model = state.surrounding_text.as_ref().unwrap();
+    assert_eq!(model.text.as_str(), ";hello");
+    assert_eq!((model.cursor, model.anchor), (6, 6));
+    assert!(surrounding_ends_with_trigger(
+        state.surrounding_text.as_ref(),
+        ";hello"
+    ));
+}
+
+#[test]
+fn optimistic_delete_follows_utf8_boundaries_and_rejects_stale_offsets() {
+    let mut model = surrounding("aé€");
+    // Delete "€" (3 bytes), then "é" (2 bytes).
+    optimistic_delete(&mut model, 3, 0);
+    optimistic_delete(&mut model, 2, 0);
+    assert_eq!(model.as_ref().unwrap().text.as_str(), "a");
+    assert_eq!(model.as_ref().unwrap().cursor, 1);
+
+    // A request that splits a character means the model is stale.
+    let mut model = surrounding("aé");
+    optimistic_delete(&mut model, 1, 0);
+    assert!(model.is_none());
+}
+
+#[test]
+fn enter_and_tab_are_passed_through_as_keys_and_seen_as_delimiters() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("ls");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    tap(&mut state, &output, 15); // Tab
+    tap(&mut state, &output, 28); // Enter
+    let events = deliver_queued(&mut state, &mut injector);
+
+    assert!(output.commits.borrow().is_empty());
+    assert_eq!(
+        events,
+        vec![InputEvent::Delimiter('\t'), InputEvent::Delimiter('\n')]
+    );
+    assert_eq!(
+        injector.events,
+        vec![
+            (15, KeyEventState::Pressed),
+            (15, KeyEventState::Released),
+            (28, KeyEventState::Pressed),
+            (28, KeyEventState::Released),
+        ]
+    );
+    // The client decides what Tab and Enter did, so only text committed
+    // after them is known until its next report.
+    assert!(state
+        .surrounding_text
+        .as_ref()
+        .is_some_and(|model| model.text.is_empty() && model.cursor == 0));
+}
+
+#[test]
+fn text_typed_behind_an_undelivered_key_keeps_its_order() {
+    let mut state = normal_grab_state();
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    // One dispatch batch: Enter, then "a", before the daemon takes any event.
+    tap(&mut state, &output, 28);
+    tap(&mut state, &output, 30);
+    let events = deliver_queued(&mut state, &mut injector);
+
+    assert!(output.commits.borrow().is_empty());
+    assert_eq!(
+        injector.events,
+        vec![
+            (28, KeyEventState::Pressed),
+            (28, KeyEventState::Released),
+            (30, KeyEventState::Pressed),
+            (30, KeyEventState::Released),
+        ]
+    );
+    assert_eq!(
+        events,
+        vec![InputEvent::Delimiter('\n'), InputEvent::TextChar('a')]
+    );
+}
+
+#[test]
+fn trigger_mismatch_is_a_pre_output_refusal_not_a_transport_failure() {
+    let error = trigger_delete_length(surrounding(";hellx").as_ref(), ";hello").unwrap_err();
+    assert!(!error.retryable);
+    assert!(error.is_pre_output_refusal());
+    assert_eq!(
+        error.kind(),
+        wayexpand_core::InjectorErrorKind::ExpansionRejected
+    );
+}
+
+#[test]
+fn held_text_key_repeats_at_the_compositor_rate_until_release() {
+    let mut state = normal_grab_state();
+    state.repeat_rate = 10;
+    state.repeat_delay = 300;
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    protocol::handle_grab_key(&mut state, &output, 30, wl_keyboard::KeyState::Pressed);
+    deliver_queued(&mut state, &mut injector);
+    let armed = state.key_repeat.expect("a committed letter repeats");
+    assert!(!protocol::fire_key_repeat(
+        &mut state,
+        &output,
+        armed.next_at - Duration::from_millis(1)
+    ));
+    assert!(protocol::fire_key_repeat(
+        &mut state,
+        &output,
+        armed.next_at
+    ));
+    // The next repeat waits until the matcher has taken this one.
+    assert!(!protocol::fire_key_repeat(
+        &mut state,
+        &output,
+        armed.next_at + Duration::from_millis(100)
+    ));
+    let mut events = deliver_queued(&mut state, &mut injector);
+    assert!(protocol::fire_key_repeat(
+        &mut state,
+        &output,
+        armed.next_at + Duration::from_millis(100)
+    ));
+    events.extend(deliver_queued(&mut state, &mut injector));
+    assert_eq!(
+        events,
+        vec![InputEvent::TextChar('a'), InputEvent::TextChar('a')]
+    );
+    protocol::handle_grab_key(&mut state, &output, 30, wl_keyboard::KeyState::Released);
+    assert!(state.key_repeat.is_none());
+    assert_eq!(output.commits.borrow().len(), 3);
+}
+
+#[test]
+fn held_backspace_repeats_through_the_model_and_stops_when_unverifiable() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("aé€");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    protocol::handle_grab_key(&mut state, &output, 14, wl_keyboard::KeyState::Pressed);
+    deliver_queued(&mut state, &mut injector);
+    let mut at = state.key_repeat.unwrap().next_at;
+    assert!(protocol::fire_key_repeat(&mut state, &output, at));
+    deliver_queued(&mut state, &mut injector);
+    at = state.key_repeat.unwrap().next_at;
+    assert!(protocol::fire_key_repeat(&mut state, &output, at));
+    assert_eq!(*output.deletes.borrow(), vec![(3, 0), (2, 0), (1, 0)]);
+    assert_eq!(state.surrounding_text.as_ref().unwrap().text.as_str(), "");
+
+    // Once the model is gone the repeat cannot verify a deletion: it stops
+    // instead of deleting blindly.
+    deliver_queued(&mut state, &mut injector);
+    state.surrounding_text = None;
+    at = state.key_repeat.unwrap().next_at;
+    assert!(!protocol::fire_key_repeat(&mut state, &output, at));
+    assert!(state.key_repeat.is_none());
+}
+
+#[test]
+fn modifiers_and_passed_through_keys_are_not_repeated_locally() {
+    let mut state = normal_grab_state();
+    let output = RecordingGrabOutput::default();
+    protocol::handle_grab_key(&mut state, &output, 42, wl_keyboard::KeyState::Pressed);
+    assert!(state.key_repeat.is_none());
+    // Enter reaches the client as a held key; the client repeats it.
+    protocol::handle_grab_key(&mut state, &output, 28, wl_keyboard::KeyState::Pressed);
+    assert!(state.key_repeat.is_none());
+
+    // Another press replaces a repeating key.
+    let mut state = normal_grab_state();
+    protocol::handle_grab_key(&mut state, &output, 30, wl_keyboard::KeyState::Pressed);
+    assert_eq!(state.key_repeat.map(|repeat| repeat.key), Some(30));
+    protocol::handle_grab_key(&mut state, &output, 48, wl_keyboard::KeyState::Pressed);
+    assert_eq!(state.key_repeat.map(|repeat| repeat.key), Some(48));
+    // Releasing the earlier key does not stop the current one.
+    protocol::handle_grab_key(&mut state, &output, 30, wl_keyboard::KeyState::Released);
+    assert_eq!(state.key_repeat.map(|repeat| repeat.key), Some(48));
+    state.deactivate();
+    assert!(state.key_repeat.is_none());
 }

@@ -150,9 +150,15 @@ pub(crate) fn setup_backend_for_mode(
             if !capabilities.has_dev_input {
                 bail!("Maximum compatibility requires a readable /dev/input keyboard")
             }
-            if !capabilities.has_direct_libei_socket && !libei_portal_candidate() {
+            let virtual_keyboard_output =
+                wayexpand_backend_selection::default_evdev_output(capabilities)
+                    == wayexpand_backend_selection::InjectorBackend::Wlroots;
+            if !virtual_keyboard_output
+                && !capabilities.has_direct_libei_socket
+                && !libei_portal_candidate()
+            {
                 bail!(
-                    "Maximum compatibility needs a direct EIS socket or a desktop provider candidate; a candidate is not proof that the portal is installed, available, or authorized"
+                    "Maximum compatibility needs a direct EIS socket, a desktop provider candidate, or (on Sway and Hyprland) the wlroots virtual keyboard; a candidate is not proof that the portal is installed, available, or authorized"
                 )
             }
             if !setup_backend_allowed(policy, "evdev") {
@@ -199,7 +205,7 @@ pub(crate) fn setup_backend_for_mode(
 }
 
 pub(crate) fn libei_portal_candidate() -> bool {
-    if std::env::var_os("LIBEI_SOCKET").is_some() {
+    if wayexpand_core::direct_libei_socket_discovered() {
         return false;
     }
     // This is a discovery hint only. It allows an explicit setup flow to
@@ -247,7 +253,7 @@ pub(crate) fn configure_setup_backend(
         "ibus" => crate::setup_ibus::configure_ibus(options)?,
         "input-method" => {
             println!("Input Method v2 setup: protocol discovery does not establish portal availability, authorization, EIS connection, or verified injection.");
-            if libei_portal_candidate() && std::env::var_os("LIBEI_SOCKET").is_none() {
+            if libei_portal_candidate() {
                 println!("A desktop portal may request authorization when the service connects.");
             }
             enable_user_service("wayexpand-input-method.service")?

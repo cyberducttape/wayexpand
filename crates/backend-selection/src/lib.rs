@@ -274,6 +274,23 @@ pub fn input_method_uses_virtual_keyboard_pass_through(
     matches!(compositor, Compositor::Sway | Compositor::Hyprland) && !has_direct_libei_socket
 }
 
+/// The output paired with raw evdev capture when none is named. Sway and
+/// Hyprland have no EIS server, so the wlroots virtual keyboard is the only
+/// output there; everywhere else libei (direct socket or portal) is used. A
+/// discovered EIS socket keeps libei, as for input-method pass-through.
+pub fn default_evdev_output(capabilities: &Capabilities) -> InjectorBackend {
+    if capabilities.has_virtual_keyboard
+        && input_method_uses_virtual_keyboard_pass_through(
+            capabilities.compositor,
+            capabilities.has_direct_libei_socket,
+        )
+    {
+        InjectorBackend::Wlroots
+    } else {
+        InjectorBackend::Libei
+    }
+}
+
 /// Probe for actual capabilities available in the session.
 pub fn probe_capabilities() -> Capabilities {
     let is_wayland =
@@ -284,7 +301,7 @@ pub fn probe_capabilities() -> Capabilities {
     // Portal probing would show a consent dialog. An existing direct EIS
     // socket is safe to recognize; portal availability remains an explicit
     // startup decision and is reported by doctor.
-    let has_direct_libei_socket = env::var_os("LIBEI_SOCKET").is_some();
+    let has_direct_libei_socket = wayexpand_core::direct_libei_socket_discovered();
     // Focused-window tracking needs a desktop-specific bridge: KWin's
     // scripting interface on Plasma, the WayExpand GNOME Shell extension on
     // GNOME, the compositor IPC socket on Sway and Hyprland. All probes are bounded and side-effect free, so the CLI and
@@ -353,7 +370,7 @@ pub fn select_backend(
                 });
             }
             "evdev" if capabilities.has_dev_input => {
-                ResolvedBackendPair::Evdev(InjectorBackend::Libei)
+                ResolvedBackendPair::Evdev(default_evdev_output(capabilities))
             }
             "evdev" => {
                 return Err(BackendSelectionError::UnavailableSource {
@@ -639,6 +656,37 @@ mod tests {
             result,
             Err(BackendSelectionError::Incompatible { .. })
         ));
+    }
+
+    #[test]
+    fn evdev_without_a_named_output_uses_the_compositors_keyboard_path() {
+        let mut sway = capabilities(false, true, false);
+        sway.compositor = Compositor::Sway;
+        assert_eq!(
+            select_backend(&sway, Some("evdev"), None).unwrap().pair,
+            ResolvedBackendPair::Evdev(InjectorBackend::Wlroots)
+        );
+        // A discovered EIS socket keeps libei.
+        sway.has_direct_libei_socket = true;
+        assert_eq!(
+            select_backend(&sway, Some("evdev"), None).unwrap().pair,
+            ResolvedBackendPair::Evdev(InjectorBackend::Libei)
+        );
+        let mut hyprland_without_keyboard = capabilities(false, true, false);
+        hyprland_without_keyboard.compositor = Compositor::Hyprland;
+        hyprland_without_keyboard.has_virtual_keyboard = false;
+        assert_eq!(
+            select_backend(&hyprland_without_keyboard, Some("evdev"), None)
+                .unwrap()
+                .pair,
+            ResolvedBackendPair::Evdev(InjectorBackend::Libei)
+        );
+        let mut kde = capabilities(false, true, false);
+        kde.compositor = Compositor::KdePlasma;
+        assert_eq!(
+            select_backend(&kde, Some("evdev"), None).unwrap().pair,
+            ResolvedBackendPair::Evdev(InjectorBackend::Libei)
+        );
     }
 
     #[test]
