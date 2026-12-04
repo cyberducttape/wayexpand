@@ -50,6 +50,7 @@ impl KeyboardLayoutProvider for BenchLayoutProvider {
             layout: None,
             variant: None,
             options: None,
+            keymap: None,
         })
     }
 }

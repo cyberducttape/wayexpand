@@ -555,9 +555,18 @@ name, and that name uniquely matches the compiled XKB keymap. Layout changes
 rebuild XKB state, reset the matcher, and replay held modifiers. Both providers
 report `capture_layout_state=tracked` only while this contract is available;
 missing or inconsistent state disables layout-dependent matching and hotkeys.
-Sway currently remains unavailable: its input query reports active layout
-display names but not the effective XKB rules/model/variant/options, so WayExpand
-does not infer them from local configuration or system defaults.
+Sway's input query reports layout names and the active index but not the
+effective XKB rules/model/variant/options, so WayExpand does not infer them
+from local configuration. It takes the compiled keymap from the compositor
+instead: wlroots sends the seat keyboard's keymap to every `wl_keyboard` and
+again whenever the seat switches keyboards. Each physical keyboard (a
+`GET_INPUTS` entry with a `libinput` section) uses the received keymap whose
+layout names equal its own, in its reported active group. Virtual keyboards,
+including WayExpand's output keyboard, upload unnamed generated keymaps and are
+never used. A keyboard whose keymap has not been received yet (for example,
+one not typed on since the daemon started) fails closed until the compositor
+sends it, and a keymap change that keeps the same layout names applies once
+the compositor re-sends that keyboard's keymap.
 
 **Non-exclusive capture and rapid typing:**
 The focused application receives evdev key events independently of WayExpand.
