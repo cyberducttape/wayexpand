@@ -87,11 +87,10 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
     if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         Box::new(HyprlandKeyboardLayoutProvider::new())
     } else if env::var_os("SWAYSOCK").is_some() {
-        // Sway's get_inputs reports localized layout names, not the effective
-        // XKB rules/model/variant/options. Do not infer those from localed or
-        // a config file: includes, device overrides and runtime changes make
-        // that an unverifiable approximation.
-        Box::new(NoLayoutProvider)
+        // Sway's get_inputs reports layout names, not the effective XKB
+        // rules/model/variant/options, so the keymap itself is taken from
+        // the compositor over Wayland and matched to each keyboard by name.
+        Box::new(sway_layout::SwayKeyboardLayoutProvider::new())
     } else if is_gnome_session() {
         Box::new(GnomeKeyboardLayoutProvider::new())
     } else if wayexpand_backend_selection::Compositor::detect()
@@ -117,6 +116,8 @@ fn is_gnome_session() -> bool {
     })
 }
 
+/// Used where no compositor-backed layout source is known: every key stays
+/// untranslated, so evdev matching fails closed.
 struct NoLayoutProvider;
 
 impl KeyboardLayoutProvider for NoLayoutProvider {
@@ -124,6 +125,9 @@ impl KeyboardLayoutProvider for NoLayoutProvider {
         None
     }
 }
+
+#[path = "evdev_layout_sway.rs"]
+mod sway_layout;
 
 /// Tracks Hyprland's per-keyboard keymaps from compositor-owned device data.
 pub(crate) struct HyprlandKeyboardLayoutProvider {
@@ -368,6 +372,7 @@ fn snapshot_for_gnome_source(
         layout: Some(layout.into()),
         variant: Some(variant.into()),
         options: config.options,
+        keymap: None,
     })
 }
 
@@ -666,6 +671,7 @@ fn snapshot_for_hyprland_keyboard(
         layout: Some(keyboard.layout.clone()),
         variant: Some(keyboard.variant.clone()),
         options: Some(keyboard.options.clone()),
+        keymap: None,
     })
 }
 
@@ -1152,6 +1158,7 @@ fn snapshot_for_config(
         layout: Some(config.layouts.join(",")),
         variant: Some(config.variants.join(",")),
         options: config.options,
+        keymap: None,
     })
 }
 

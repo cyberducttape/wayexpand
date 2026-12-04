@@ -243,8 +243,10 @@ cannot be restored, or when the selection changes while it is read (as KDE's
 Klipper can cause). In that case the previous selection may be discarded and
 the clipboard may be cleared after paste; readable plain text is still
 restored. This setting is off by default; it
-does not bypass sensitive-data metadata checks or offers whose MIME lists are
-incomplete. The GUI labels this option as potentially discarding the clipboard.
+does not bypass offers whose MIME lists are incomplete. The GUI labels this
+option as potentially discarding the clipboard. A selection a password manager
+marked sensitive (`x-kde-passwordManagerHint`) is never read or restored,
+whatever this setting says: paste replaces it and leaves the clipboard empty.
 Terminal replacements containing Enter or Tab are never sent as synthetic
 keys by default, even when terminal paste mode is off. Set
 `terminal_paste_allow_multiline_typing = true` only if you accept that Enter
@@ -555,9 +557,18 @@ name, and that name uniquely matches the compiled XKB keymap. Layout changes
 rebuild XKB state, reset the matcher, and replay held modifiers. Both providers
 report `capture_layout_state=tracked` only while this contract is available;
 missing or inconsistent state disables layout-dependent matching and hotkeys.
-Sway currently remains unavailable: its input query reports active layout
-display names but not the effective XKB rules/model/variant/options, so WayExpand
-does not infer them from local configuration or system defaults.
+Sway's input query reports layout names and the active index but not the
+effective XKB rules/model/variant/options, so WayExpand does not infer them
+from local configuration. It takes the compiled keymap from the compositor
+instead: wlroots sends the seat keyboard's keymap to every `wl_keyboard` and
+again whenever the seat switches keyboards. Each physical keyboard (a
+`GET_INPUTS` entry with a `libinput` section) uses the received keymap whose
+layout names equal its own, in its reported active group. Virtual keyboards,
+including WayExpand's output keyboard, upload unnamed generated keymaps and are
+never used. A keyboard whose keymap has not been received yet (for example,
+one not typed on since the daemon started) fails closed until the compositor
+sends it, and a keymap change that keeps the same layout names applies once
+the compositor re-sends that keyboard's keymap.
 
 **Non-exclusive capture and rapid typing:**
 The focused application receives evdev key events independently of WayExpand.
