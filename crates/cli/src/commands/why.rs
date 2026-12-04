@@ -1139,8 +1139,8 @@ fn verdict_text(
                 Some("Keep the safe default and copy plain text first, or add `terminal_paste_allow_clipboard_loss = true` under `[settings]` in config.toml. That option can discard the existing clipboard; it still refuses sensitive metadata and incomplete MIME offers.".into()),
             ),
             Some("clipboard_sensitive_metadata") => return (
-                "WayExpand left the trigger in place because the clipboard marks its contents as sensitive, and that privacy metadata cannot be preserved.".into(),
-                Some("Leave the protected selection untouched. Clear or replace it yourself, then type the trigger again; the clipboard-loss option does not bypass sensitive-data protection.".into()),
+                "WayExpand left the trigger in place because a secret marked sensitive was copied to the clipboard while the paste was being prepared.".into(),
+                Some("Type the trigger again. A secret already on the clipboard is cleared, not restored, when WayExpand pastes over it.".into()),
             ),
             Some("clipboard_mime_limit") => return (
                 "WayExpand left the trigger in place because the clipboard advertises more formats than it can inspect safely.".into(),

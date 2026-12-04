@@ -831,21 +831,29 @@ pub(super) fn paste_session(
             "the clipboard advertises too many MIME types to verify that it can be safely restored",
         );
     }
-    if selected_offer_has_sensitive_metadata(&state) {
-        return unavailable(
-            "the clipboard contains sensitive data whose privacy metadata cannot be preserved",
+    // The pipe reads below do not dispatch Wayland events. Save the observed
+    // generation so that ownership changes queued while the owner serves the
+    // bytes are noticed before we publish our temporary selection.
+    let snapshot_generation = state.selection_generation;
+    // A selection a password manager marked sensitive is never read,
+    // snapshotted or restored. Paste replaces it and then leaves the
+    // clipboard empty, so a password left on the clipboard cannot block
+    // expansion and is not kept around afterwards.
+    let sensitive_selection = selected_offer_has_sensitive_metadata(&state);
+    if sensitive_selection {
+        tracing::info!(
+            "the clipboard holds a selection marked sensitive; it will be cleared, not restored, after paste"
         );
     }
-    let unsupported_representation = selected_offer_has_unsupported_representation(&state);
+    // A sensitive selection is dropped rather than restored, so its
+    // representations (including the hint itself) need not be preservable.
+    let unsupported_representation =
+        !sensitive_selection && selected_offer_has_unsupported_representation(&state);
     if unsupported_representation && !allow_clipboard_loss {
         return unavailable(
             "the clipboard contains rich or non-text data that temporary paste cannot preserve",
         );
     }
-    // The pipe reads below do not dispatch Wayland events. Save the observed
-    // generation so that ownership changes queued while the owner serves the
-    // bytes are noticed before we publish our temporary selection.
-    let snapshot_generation = state.selection_generation;
     // With clipboard loss allowed, preservation is best effort: a short read
     // budget leaves time to revalidate, and any failure (unreadable data, a
     // timeout, or a clipboard manager such as Klipper re-announcing the
@@ -858,6 +866,8 @@ pub(super) fn paste_session(
     };
     let mut previous = match state.selection.as_ref() {
         Some(None) => None,
+        // A secret is never read; the clipboard is left empty instead.
+        Some(Some(_)) if sensitive_selection => None,
         // Only reachable with loss allowed; rich data cannot be rebuilt.
         Some(Some(_)) if unsupported_representation => None,
         Some(Some(_)) => match snapshot_selection(&connection, &state, snapshot_deadline) {
@@ -880,7 +890,11 @@ pub(super) fn paste_session(
     if selected_offer_metadata_is_incomplete(&state) {
         return unavailable("the clipboard's current privacy metadata is incomplete");
     }
-    if selected_offer_has_sensitive_metadata(&state) {
+    // Only the sensitive selection accepted above may be dropped; a newer
+    // one was copied after that decision.
+    if selected_offer_has_sensitive_metadata(&state)
+        && !(sensitive_selection && snapshot_is_current(&state, snapshot_generation))
+    {
         return unavailable("the clipboard's current selection is marked sensitive");
     }
     if !snapshot_is_current(&state, snapshot_generation) {
@@ -1945,7 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_clipboard_metadata_blocks_temporary_replacement() {
+    fn password_manager_hint_marks_a_selection_sensitive() {
         assert!(has_sensitive_privacy_metadata(&[
             "text/plain;charset=utf-8".to_owned(),
             SECRET_HINT_TYPE.to_owned(),
