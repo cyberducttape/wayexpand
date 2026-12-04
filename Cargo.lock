@@ -4468,6 +4468,7 @@ dependencies = [
  "wayexpand-process-supervisor",
  "xkeysym",
  "zbus 5.19.0",
+ "zeroize",
 ]
 
 [[package]]
