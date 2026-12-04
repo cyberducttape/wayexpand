@@ -1253,3 +1253,58 @@ fn text_typed_while_a_command_runs_discards_its_output() {
     assert!(engine.drain_completed_commands().is_empty());
     assert!(injector.calls.is_empty());
 }
+
+fn folded_follow_up_result() -> ExpansionResult {
+    ExpansionResult {
+        snippet_id: String::new().into(),
+        trigger: ":x".into(),
+        matched_text: ":x".into(),
+        insert: "AB".into(),
+        cursor_offset: None,
+        reinsert_after: Some(' '),
+        command_backed: false,
+        undoable: false,
+        folded_suffix_chars: 0,
+    }
+}
+
+#[test]
+fn evdev_folds_fast_follow_up_typing_into_the_replacement() {
+    let mut results = vec![folded_follow_up_result()];
+    let mut follow_up = vec![
+        InputEvent::TextChar('h'),
+        InputEvent::TextChar('i'),
+        InputEvent::Delimiter(' '),
+    ];
+
+    assert!(crate::events::fold_evdev_follow_up_text(
+        &mut results,
+        &mut follow_up
+    ));
+
+    assert!(follow_up.is_empty());
+    assert_eq!(results[0].matched_text, ":x hi ");
+    assert_eq!(results[0].insert, "AB hi ");
+    assert_eq!(results[0].replacement_text(), "AB");
+    assert_eq!(results[0].folded_suffix_chars, 4);
+}
+
+#[test]
+fn evdev_drops_follow_up_with_editing_keys_or_too_much_text() {
+    let mut results = vec![folded_follow_up_result()];
+    let mut follow_up = vec![InputEvent::TextChar('h'), InputEvent::Backspace];
+    assert!(!crate::events::fold_evdev_follow_up_text(
+        &mut results,
+        &mut follow_up
+    ));
+    assert_eq!(follow_up.len(), 2, "unfolded input is kept for replay");
+    assert_eq!(results[0].matched_text, ":x");
+
+    let mut follow_up =
+        vec![InputEvent::TextChar('a'); crate::events::MAX_FOLDED_FOLLOW_UP_CHARS + 1];
+    assert!(!crate::events::fold_evdev_follow_up_text(
+        &mut results,
+        &mut follow_up
+    ));
+    assert_eq!(results[0].insert, "AB");
+}
