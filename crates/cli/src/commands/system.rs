@@ -61,10 +61,10 @@ fn setup_plan_actions(
 
 fn setup_backend_label(backend: &str) -> &'static str {
     match backend {
-        "ibus" => "Desktop input method (IBus)",
-        "input-method" => "Compositor-controlled typing (experimental)",
-        "evdev" => "Raw keyboard compatibility mode",
-        "uinput" => "Linux virtual keyboard (uinput)",
+        "ibus" => "Desktop keyboard integration",
+        "input-method" => "Desktop-controlled typing (experimental)",
+        "evdev" => "Advanced raw keyboard mode",
+        "uinput" => "Linux virtual-keyboard mode (experimental)",
         "unavailable" => "No safe automatic route found",
         _ => "Configured typing route",
     }
@@ -289,8 +289,14 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         && std::env::var("XDG_SESSION_TYPE")
             .is_ok_and(|session| session.eq_ignore_ascii_case("wayland"));
     if is_gnome_wayland {
-        println!("GNOME Wayland detected. Existing keyboard sources and layout will be preserved.");
-        println!("WayExpand will be added as an IBus source; its engine uses the system keyboard layout.");
+        println!(
+            "GNOME Wayland detected. Your existing keyboard sources and layout will be preserved."
+        );
+        if details {
+            println!("Technical route: WayExpand is added as an IBus source and uses the system keyboard layout.");
+        } else {
+            println!("WayExpand will appear in your keyboard list.");
+        }
     }
     println!();
     let config_path = default_config_path();
@@ -301,9 +307,14 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     );
     let resume_marker_exists = wayexpand_core::gnome_ibus_setup_resume_marker_present(&config_path);
     if resume_pending {
-        println!("Resuming the GNOME IBus setup prepared before the previous logout.");
+        println!("Resuming setup after the required desktop restart.");
     } else if resume_marker_exists {
-        println!("{}", runnable_cli_text("A GNOME IBus setup continuation is stale, unsupported, or belongs to another session; it will not affect backend selection. Use `wayexpand setup --cancel-resume` to discard it."));
+        let message = if details {
+            "A GNOME IBus setup continuation is stale, unsupported, or belongs to another session; it will not affect backend selection. Use `wayexpand setup --cancel-resume` to discard it."
+        } else {
+            "An old setup reminder will be ignored. Use `wayexpand setup --cancel-resume` to clear it."
+        };
+        println!("{}", runnable_cli_text(message));
     }
     let capabilities = probe_capabilities();
     let policy = load_policy()?;
@@ -322,7 +333,11 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             route_allowed_by_policy(&policy, route)
         });
     if automatic.backend == "ibus" && !ibus_route_ready && ibus_setup_available {
-        println!("IBus is ready to configure, but its component is not registered in the running session yet. Setup will register it and refresh IBus; no IBus shell commands are needed.");
+        if details {
+            println!("IBus is ready to configure, but its component is not registered in the running session yet. Setup will register it and refresh IBus; no IBus shell commands are needed.");
+        } else {
+            println!("The desktop keyboard integration is ready. Setup will connect WayExpand automatically; no terminal commands are needed.");
+        }
     }
     println!();
     if details {
@@ -456,7 +471,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         );
         match backend.as_str() {
             "ibus" => {
-                println!("  Setup: check IBus and register WayExpand if needed.");
+                println!("  Setup: connect WayExpand to the desktop keyboard if needed.");
                 if is_gnome_wayland {
                     println!("  GNOME: keep existing keyboard sources and layout.");
                 }
@@ -1269,10 +1284,21 @@ pub(crate) fn live_explain_build_gate(
 #[cfg(test)]
 mod policy_check_tests {
     use super::{
-        ensure_setup_configuration, policy_check_findings, setup_can_apply_without_prompt,
-        setup_plan_actions, setup_test_trigger,
+        ensure_setup_configuration, policy_check_findings, setup_backend_label,
+        setup_can_apply_without_prompt, setup_plan_actions, setup_test_trigger,
     };
     use wayexpand_core::{Config, OrganizationPolicy};
+
+    #[test]
+    fn concise_setup_route_labels_describe_capabilities_not_protocol_names() {
+        assert_eq!(setup_backend_label("ibus"), "Desktop keyboard integration");
+        assert_eq!(
+            setup_backend_label("input-method"),
+            "Desktop-controlled typing (experimental)"
+        );
+        assert!(!setup_backend_label("ibus").contains("IBus"));
+        assert!(!setup_backend_label("input-method").contains("compositor"));
+    }
 
     #[test]
     fn cli_setup_seeds_a_missing_config_and_preserves_an_existing_library() {
