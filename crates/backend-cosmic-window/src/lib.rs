@@ -517,8 +517,10 @@ impl CosmicWindowTracker {
             .map_err(|error| CosmicWindowError::Connect(error.to_string()))?;
         let mut queue = connection.new_event_queue();
         let qh = queue.handle();
-        let mut state = State::default();
-        state.include_titles = include_titles;
+        let mut state = State {
+            include_titles,
+            ..State::default()
+        };
         let registry = connection.display().get_registry(&qh, ());
         roundtrip(&connection, &mut queue, &mut state, deadline, cancelled)?;
 
