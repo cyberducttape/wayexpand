@@ -19,6 +19,16 @@ All notable changes to WayExpand are documented here.
   route assessment reports `supported: requires_action` instead of claiming
   it is registered. The GUI used to offer IBus only once the running IBus
   had registered the engine, which on a fresh per-user install it had not.
+- Fast typing no longer makes input-method-v2 expansions fail. One Wayland
+  dispatch can carry several keys, and each printable key was committed to
+  the application as it was read, so a trigger and the key typed after it
+  could both reach the application before the matcher saw the trigger; the
+  replacement then found the field ending in the later key and was refused
+  as a target-text mismatch. Keyboard input that arrives while the matcher
+  has an earlier event to process is now held back and handled one item at
+  a time, so each key reaches the application after the expansion before it
+  (Sway, Hyprland, COSMIC, niri, labwc, Wayfire). The surrounding-text check
+  is unchanged.
 - Experimental X11 support. An X11 session is now detected before any
   desktop name, so X11 GNOME or Plasma no longer selects Wayland routes.
   Setup recommends IBus there, with app filters following the focused
