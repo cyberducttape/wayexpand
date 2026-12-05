@@ -363,6 +363,26 @@ the input method's keyboard grab. Password and PIN fields are refused.
 
 ---
 
+### niri — experimental
+
+On niri, setup recommends input-method-v2, with other keys passed through
+the input method's own virtual keyboard, as on Sway and Hyprland. Password
+and PIN fields are refused.
+
+**Current status:**
+- ✅ input-method-v2 capture and output, tested in a nested niri
+  (`scripts/test-niri-e2e.sh`); not certified on a physical niri desktop
+- ✅ Window tracking (app_filter) over niri's IPC socket (`$NIRI_SOCKET`).
+  `niri-session` exports it to user services; if you start niri another
+  way, add `spawn-sh-at-startup "systemctl --user import-environment
+  NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"` to its config. A
+  launcher or other layer surface with keyboard focus, and the overview,
+  report no window, so app filters fail closed there.
+- ⏳ evdev capture is not offered: WayExpand has no niri keyboard layout
+  source yet, so raw keys could not be translated
+
+---
+
 ### GNOME Shell Wayland — limited/uncertified
 
 Limited, uncertified support. GNOME does not expose the window-tracking

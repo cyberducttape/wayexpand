@@ -533,6 +533,12 @@ fn ipc_window_tracker_environment_finding(
             "Hyprland",
             "exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_CURRENT_DESKTOP",
         ),
+        // niri-session exports this itself; the line is for other launchers.
+        Compositor::Niri => (
+            "NIRI_SOCKET",
+            "niri",
+            "spawn-sh-at-startup \"systemctl --user import-environment NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP\"",
+        ),
         _ => return None,
     };
     // Unknown (no systemd user manager answer) is not evidence of a problem.
@@ -742,6 +748,10 @@ mod tests {
                 .expect("Hyprland without its signature");
         assert!(hyprland.suggested_actions[0].contains("HYPRLAND_INSTANCE_SIGNATURE"));
         assert!(ipc_window_tracker_environment_finding(Compositor::Hyprland, None).is_none());
+        let niri =
+            ipc_window_tracker_environment_finding(Compositor::Niri, Some("PATH=/usr/bin\n"))
+                .expect("niri without its socket");
+        assert!(niri.suggested_actions[0].contains("NIRI_SOCKET"));
         assert!(ipc_window_tracker_environment_finding(Compositor::KdePlasma, Some("")).is_none());
     }
 

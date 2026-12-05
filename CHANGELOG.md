@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- niri support. Setup recommends input-method-v2 with key pass-through on
+  the input method's own virtual keyboard. A new niri tracker makes
+  `app_filter` work over `$NIRI_SOCKET`; a launcher or other layer surface
+  with keyboard focus, and the overview, report no window. Raw evdev
+  capture is not offered on niri yet (no keyboard layout source). A nested
+  developer test, `scripts/test-niri-e2e.sh`, covers both routes.
 - COSMIC (cosmic-comp) support. Setup recommends input-method-v2, which
   passes other keys through the input method's own virtual keyboard as on
   Sway and Hyprland. A new COSMIC window tracker makes `app_filter` work

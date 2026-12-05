@@ -125,6 +125,7 @@ fn doctor_protocol_probe_report_distinguishes_available_and_missing_globals() {
     for compositor in [
         wayexpand_backend_selection::Compositor::Sway,
         wayexpand_backend_selection::Compositor::Hyprland,
+        wayexpand_backend_selection::Compositor::Niri,
     ] {
         let tracked = wayexpand_backend_selection::Capabilities {
             has_window_tracker: true,
@@ -138,7 +139,7 @@ fn doctor_protocol_probe_report_distinguishes_available_and_missing_globals() {
         );
         assert_eq!(
             probes["kwin_window_tracker"]["status"], "not_applicable",
-            "a Sway or Hyprland tracker is not the KWin bridge"
+            "a Sway, Hyprland or niri tracker is not the KWin bridge"
         );
         let untracked = wayexpand_backend_selection::Capabilities {
             compositor,

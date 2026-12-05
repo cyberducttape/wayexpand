@@ -452,6 +452,14 @@ keyboard-interactive layer surface (launcher, app library, applet popup)
 activated, so the tracker cannot see focus move to one; see the
 [certification matrix](CERTIFICATION_MATRIX.md) for this limitation.
 
+On niri, `crates/backend-ipc-window` reads the newline-delimited JSON event
+stream on `$NIRI_SOCKET` (implemented directly; the `niri-ipc` crate is
+GPL-licensed). The stream begins with a replay of the window list, the
+overview state and the configuration status, which marks the end of the
+initial snapshot. niri reports no focused window while a layer-shell
+surface has keyboard focus, and the tracker reports none while the overview
+is open, so app filters fail closed in both cases.
+
 Wlroots compositor support via `wlr-foreign-toplevel-management-unstable-v1`
 is not currently shipped. A previous prototype was removed from the production
 workspace because its constructor was disabled and its event-loop/lifetime

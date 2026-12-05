@@ -73,6 +73,7 @@ real-session evidence with `certification_scope: production` exists.
 | `sway` | Sway / wlroots (wayland) | evdev+wlroots, input-method-v2 | Sway IPC window events (headless runtime gate: Sway e2e) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `hyprland` | Hyprland / wlroots (wayland) | evdev+wlroots, input-method-v2 | Hyprland IPC event socket (nested runtime gate: Hyprland e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `cosmic` | COSMIC / cosmic-comp (wayland) | input-method-v2 | COSMIC toplevel info over ext-foreign-toplevel-list (nested runtime gate: COSMIC e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
+| `niri` | niri (wayland) | input-method-v2 | niri IPC event stream (nested runtime gate: niri e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 <!-- generated:desktop-certification-matrix:end -->
 
 ## Initial desktop and distribution validation plan

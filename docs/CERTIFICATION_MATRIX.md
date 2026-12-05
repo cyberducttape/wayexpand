@@ -34,6 +34,7 @@ availability claims, and no target is certified without reviewed evidence.
 | `sway` | Sway / wlroots (wayland) | evdev+wlroots, input-method-v2 | Sway IPC window events (headless runtime gate: Sway e2e) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `hyprland` | Hyprland / wlroots (wayland) | evdev+wlroots, input-method-v2 | Hyprland IPC event socket (nested runtime gate: Hyprland e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `cosmic` | COSMIC / cosmic-comp (wayland) | input-method-v2 | COSMIC toplevel info over ext-foreign-toplevel-list (nested runtime gate: COSMIC e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
+| `niri` | niri (wayland) | input-method-v2 | niri IPC event stream (nested runtime gate: niri e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 <!-- generated:desktop-certification-matrix:end -->
 
 ## Release certification record — revision 2026-11-19.1
@@ -554,6 +555,30 @@ interval.
   keyboard, which cosmic-comp exempts from the grab. COSMIC's EIS server is
   reserved for its portal and on-screen keyboard.
 - No raw evdev route: WayExpand has no COSMIC keyboard layout source.
+- No physical keyboard, application matrix, lock/unlock, hotplug, or
+  multi-seat session has been certified.
+
+### ⚠️ niri — EXPERIMENTAL; no certified version range
+
+The developer-run nested E2E scenario (`scripts/test-niri-e2e.sh`) has
+passed on niri 26.04 (commit 531038d, built without default features): the
+16 simulated-capture scenarios with wlroots virtual-keyboard output,
+including layer-surface focus handling, and the 5 input-method-v2 scenarios
+(expansion, key pass-through, password and PIN refusal, layer focus). It
+uses simulated keyboards and does not certify physical keyboards, real
+applications or a full niri session. niri has no CI job.
+
+Focused-window tracking reads niri's JSON event stream on `$NIRI_SOCKET`.
+niri reports no focused window while a layer-shell surface has keyboard
+focus; the tracker also reports none while the overview is open, since keys
+go to the overview. The check just before non-atomic output asks niri for
+the overview state and focused window on a fresh connection.
+
+**Route limitations:**
+- `app_filter` requires `NIRI_SOCKET` in the WayExpand service environment
+  (`niri-session` exports it) and fails closed when focus cannot be
+  established.
+- No raw evdev route: WayExpand has no niri keyboard layout source.
 - No physical keyboard, application matrix, lock/unlock, hotplug, or
   multi-seat session has been certified.
 
