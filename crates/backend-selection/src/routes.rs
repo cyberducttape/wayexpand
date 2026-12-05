@@ -887,6 +887,11 @@ pub fn recommended_route(
 }
 
 #[cfg(test)]
+pub(super) fn catalog_for_tests() -> &'static [RouteContract] {
+    &route_catalog().routes
+}
+
+#[cfg(test)]
 mod resolved_route_tests {
     use super::injection_policy_name;
 
@@ -895,9 +900,4 @@ mod resolved_route_tests {
         assert_eq!(injection_policy_name("libei"), "libei");
         assert_eq!(injection_policy_name("future-output"), "future-output");
     }
-}
-
-#[cfg(test)]
-pub(super) fn catalog_for_tests() -> &'static [RouteContract] {
-    &route_catalog().routes
 }
