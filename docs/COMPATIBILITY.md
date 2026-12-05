@@ -1206,6 +1206,15 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   requires the same consent and focus checks. The active route limit is
   reported as `inject_max_text_chars`. Older
   readers that reject unknown fields will not load a config that sets it.
+  The IBus route does not use it (see `ibus_commit_max_chars`).
+- `Settings::ibus_commit_max_chars` (integer 1–65536, default 4096, omitted
+  from saved TOML at the default) — the longest replacement the IBus route
+  commits. IBus delivers the replacement in one `CommitText`, so this is not
+  a typing-time budget; replacement still requires compatibility consent,
+  surrounding-text confirmation and any organization size limit. Static,
+  cached and command-produced replacements are admitted by the same check.
+  Older readers that reject unknown fields will not load a config that sets
+  it.
 - `Settings::terminal_apps` (array of scope filters, default empty, omitted
   from saved TOML when empty) — terminal apps may use `app_id_exact:` (the
   default for a bare value), `app_id_glob:`, `process_executable_exact:`, or
