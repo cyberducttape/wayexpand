@@ -50,10 +50,11 @@ may only include the detailed sections; check `wayexpand --version` if the
 `first_step` field is missing. Component names and states are included, while
 installation paths are omitted. Inspect the report before sending it to anyone.
 
-For more detailed, content-free diagnostics, use:
+For the single leading finding and next step, use `wayexpand debug`. To expand
+all content-free installation, input, output, and route details, use:
 
 ```sh
-wayexpand debug
+wayexpand debug --details
 wayexpand debug --json
 wayexpand debug --trigger ';http503'
 wayexpand debug --test

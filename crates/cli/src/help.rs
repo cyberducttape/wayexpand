@@ -96,13 +96,15 @@ use Group::*;
 pub(crate) const COMMANDS: &[Command] = &[
     // Start here
     command("setup", Start, "Check or configure how WayExpand reads and types text", &[
-        "setup [--check [--json]]",
-        "setup --apply [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration]",
+        "setup [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--details]",
+        "setup --check [--json]",
+        "setup --apply [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--details]",
     ])
-    .details("Without options, setup shows the compatibility modes, its recommendation and the ranked input routes, then asks before applying the plan. --check reports installed components, desktop integration, runtime readiness, and target insertion separately without changing anything; it never claims that text was verified in an application. --apply configures the chosen route; --mode picks how much compatibility to trade for safety, and --backend picks the input route directly. --terminals or --evdev-apps limit raw keyboard capture to the apps listed in settings. Setup never grants raw keyboard access or portal consent without asking.")
+    .details("Without options, setup keeps the current route or selects one recommendation, shows the actions, and asks once before applying them. Use --mode or --backend to choose a different route. --details shows the full ranked route assessment. --check reports installed components, desktop integration, runtime readiness, and target insertion separately without changing anything; it never claims that text was verified in an application. --apply configures the chosen route; --mode picks how much compatibility to trade for safety, and --backend picks the input route directly. --terminals or --evdev-apps limit raw keyboard capture to the apps listed in settings. Setup never grants raw keyboard access or portal consent without asking.")
     .examples(&[
+        ("wayexpand setup", "Review and apply the detected route with one confirmation"),
         ("wayexpand setup --check", "Check setup prerequisites and integration"),
-        ("wayexpand setup --apply", "Configure the recommended route"),
+        ("wayexpand setup --apply", "Apply the detected route without plan confirmation"),
         ("wayexpand setup --apply --backend ibus --terminals", "IBus for apps, evdev only in terminals"),
     ]),
     command("doctor", Start, "Diagnose your configuration, desktop and service", &[
@@ -219,14 +221,15 @@ pub(crate) const COMMANDS: &[Command] = &[
     command("explain", Troubleshoot, "Explain why text would or would not expand", &["explain <text> [--json] [--offline] [--app ID] [config]"])
         .details("Runs the text through the same matcher the service uses and reports each check: trigger, word boundary, app filter, policy. --app tests it as if that application had focus; --offline skips the running service.")
         .examples(&[("wayexpand explain 'Thanks ;sig'", "Why ;sig does or does not expand here")]),
-    command("debug", Troubleshoot, "Explain live readiness, or guide a harmless insertion test", &[
-        "debug [--json] [--trigger TEXT] [--live [--seconds 1..300]]",
+    command("debug", Troubleshoot, "Top issue, next step, or insertion test", &[
+        "debug [--json] [--details] [--trigger TEXT] [--live [--seconds 1..300]]",
         "debug --focused-app-id [--json]",
         "debug --test [TRIGGER] [--controlled-client] [--application-class CLASS --focus-confirmed [--observe-only]]",
         "debug --gnome --interactive",
     ])
-    .details("--live watches the service for up to 300 seconds and reports counts only, never typed text. --focused-app-id prints the app ID snippet filters see for the focused window. --test without a trigger uses only a known harmless tutorial snippet; otherwise preview a snippet and pass its trigger explicitly. --controlled-client opens an isolated GTK 3 field that checks the exact test result without logging its contents; it verifies that field only.")
+    .details("The default report gives the most important finding and one next step. --details prints the full installation, input, output and findings report; --json emits the complete machine-readable report. --live watches the service for up to 300 seconds and reports counts only, never typed text. --focused-app-id prints the app ID snippet filters see for the focused window. --test without a trigger uses only a known harmless tutorial snippet; otherwise preview a snippet and pass its trigger explicitly. --controlled-client opens an isolated GTK 3 field that checks the exact test result without logging its contents; it verifies that field only.")
     .examples(&[
+        ("wayexpand debug", "Get the most useful finding and next step"),
         ("wayexpand debug --focused-app-id", "Which app ID does this window have?"),
         ("wayexpand debug --live --seconds 30", "Watch the service while you type"),
     ]),

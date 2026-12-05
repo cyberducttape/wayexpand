@@ -21,6 +21,19 @@ input setup. If organization policy blocks copying, follow the direct-route
 guidance in the guide or ask your administrator. The sections below explain
 each step.
 
+Prefer the terminal? The short path is:
+
+```sh
+wayexpand setup
+```
+
+Setup keeps your current route or recommends one, shows the changes, and asks
+once before applying them. It then offers a harmless tutorial-snippet test in
+a disposable text field. Confirm what appeared there. If setup or the test
+does not work, run `wayexpand debug` for the single most useful finding and
+next step; add `--details` for the full report. Run `wayexpand debug --test`
+later when you want to repeat the insertion test.
+
 ## Graphical first run
 
 ### 1. Install and open WayExpand
@@ -312,8 +325,11 @@ IPC socket, so `app_filter` works there; river has no window tracking yet.
   interactivity through the Lua REPL, keyboard-interactive layers temporarily
   clear tracked window identity while ordinary panels and wallpapers do not.
   Older Hyprland setups use a conservative fallback that treats any mapped
-  layer as potentially interactive. Explicit `untracked-focus` consent keeps
-  its separately documented behavior.
+  layer as potentially interactive. When that suppresses app-scoped
+  matching, `wayexpand debug --focused-app-id` reports the layer-specific
+  refusal and suggests closing the overlay or using Quick Picker copy.
+  Explicit `untracked-focus` consent keeps its separately documented
+  behavior.
   Sway's tracker is exercised by a headless CI session, Hyprland's by a nested
   developer-run session (`scripts/test-hyprland-e2e.sh`).
 - ⏳ river: no window tracking; app filters fail closed
@@ -351,13 +367,11 @@ the input method's keyboard grab. Password and PIN fields are refused.
 **Current status:**
 - ✅ input-method-v2 capture and output, tested in a nested cosmic-comp
   (`scripts/test-cosmic-e2e.sh`); not certified on a physical COSMIC desktop
-- ✅ Window tracking (app_filter) through COSMIC's own Wayland protocols
-  (`ext-foreign-toplevel-list-v1` with `zcosmic_toplevel_info_v1`); no
-  environment variable needs importing
-- ⚠️ The launcher, app library and panel popups take keyboard focus without
-  COSMIC deactivating the window beneath them, and no protocol tells
-  WayExpand that focus moved. While one is open, `app_filter` still reports
-  that window, so a snippet scoped to it can expand there.
+- ⚠️ COSMIC reports activated top-level windows but does not identify which
+  surface owns keyboard focus. WayExpand therefore withholds application
+  identity on this route and refuses `app_filter`-scoped snippets rather
+  than risk matching the window under a launcher or panel popup. Unscoped
+  snippets remain available; use Quick Picker copy and paste for scoped text.
 - ⏳ evdev capture is not offered: WayExpand has no COSMIC keyboard layout
   source yet, so raw keys could not be translated
 

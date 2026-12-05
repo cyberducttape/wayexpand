@@ -101,14 +101,18 @@ Use `wayexpand health --json` for live operational health and
 known harmless tutorial snippet. If none is configured, create one in the GUI
 or review a snippet and pass its trigger explicitly.
 
-For the first-run path, use `wayexpand setup --check` to inspect the detected
-desktop, installation identity, PATH resolution, and setup recommendation.
-An absent user configuration is reported as `not_configured`, not as a broken
-installation; the read-only check leaves it untouched, and `setup --apply`
-creates it from the bundled starter template. The starter includes a harmless
-greeting for the first-run test. A present but invalid configuration remains a
-failure and is not overwritten. Then run
-`wayexpand setup --apply`. Interactive setup offers a real-app test
+For the simplest first run, run `wayexpand setup`. It selects the current
+route or one recommendation, displays the planned changes, and asks once
+before applying them. An absent user configuration is created from the
+bundled starter template, which includes a harmless greeting for the first-run
+test; a present but invalid configuration is not overwritten. Use
+`wayexpand setup --check` for a read-only inspection of the detected desktop,
+installation identity, PATH resolution, and recommendation. Use
+`wayexpand setup --apply` when you explicitly want to skip confirmation of the
+plan. It preserves an existing route; add `--mode recommended` to switch to
+the current recommendation. Separate permission and optional insertion-test
+prompts may still appear.
+Interactive setup offers a real-app test
 using an enabled static snippet. The harmless tutorial snippet is preferred,
 then `;;hello`, then another eligible static snippet; the sample is not
 required. Setup asks you to confirm the exact replacement in a focused text

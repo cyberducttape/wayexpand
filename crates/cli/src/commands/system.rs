@@ -59,6 +59,17 @@ fn setup_plan_actions(
     actions
 }
 
+fn setup_backend_label(backend: &str) -> &'static str {
+    match backend {
+        "ibus" => "Desktop input method (IBus)",
+        "input-method" => "Compositor-controlled typing (experimental)",
+        "evdev" => "Raw keyboard compatibility mode",
+        "uinput" => "Linux virtual keyboard (uinput)",
+        "unavailable" => "No safe automatic route found",
+        _ => "Configured typing route",
+    }
+}
+
 fn setup_can_apply_without_prompt(
     assume_yes: bool,
     apply_requested: bool,
@@ -176,12 +187,14 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut check_only = false;
     let mut apply_requested = false;
     let mut json = false;
+    let mut details = false;
     let mut cancel_resume = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--check" => check_only = true,
             "--apply" => apply_requested = true,
             "--json" => json = true,
+            "--details" => details = true,
             "--cancel-resume" => cancel_resume = true,
             "--terminals" => terminals = true,
             "--evdev-apps" => evdev_apps = true,
@@ -225,6 +238,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             || evdev_apps
             || accept_non_atomic_replacement
             || install_system_integration
+            || details
         {
             usage_bail!("`wayexpand setup --cancel-resume` cannot be combined with other options");
         }
@@ -244,6 +258,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             || assume_yes
             || accept_non_atomic_replacement
             || install_system_integration
+            || details
         {
             usage_bail!("usage: wayexpand setup --check [--json]");
         }
@@ -311,30 +326,38 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         println!("IBus is ready to configure, but its component is not registered in the running session yet. Setup will register it and refresh IBus; no IBus shell commands are needed.");
     }
     println!();
-    println!("Automatic recommendation: {}", automatic.label);
-    println!("  {}", automatic.detail);
-    if let Some(existing) = existing_backend {
-        println!("Existing configured typing route: {existing}.");
-        if existing != automatic.backend {
-            println!("Setup keeps this route by default. To switch to the automatic recommendation, pass `--mode recommended`.");
-        }
+    if details {
+        println!("Automatic recommendation: {}", automatic.label);
+        println!("  {}", automatic.detail);
     }
-    println!("\nRanked routes (current session and policy):");
-    for planned in &route_plan.routes {
-        println!(
-            "  {:<24} {:<18} {}",
-            planned.contract.label,
-            planned.standing.as_str(),
-            planned.reason
-        );
-        // A first-time user is asked about one route. Show its full
-        // assessment and keep the alternatives to one line each; every
-        // route's detail stays available from `explain-backend`.
-        if planned.contract.label != automatic.label {
-            continue;
+    if let Some(existing) = existing_backend {
+        println!("Current typing route: {}.", setup_backend_label(existing));
+        if existing != automatic.backend {
+            println!("Setup keeps this route. Use `--mode recommended` to switch to the recommendation ({}).", setup_backend_label(&automatic.backend));
         }
-        let assessment = &planned.assessment;
+    } else {
         println!(
+            "Recommended typing route: {}.",
+            setup_backend_label(&automatic.backend)
+        );
+    }
+    if details {
+        println!("\nRanked routes (current session and policy):");
+        for planned in &route_plan.routes {
+            println!(
+                "  {:<24} {:<18} {}",
+                planned.contract.label,
+                planned.standing.as_str(),
+                planned.reason
+            );
+            // A first-time user is asked about one route. Show its full
+            // assessment and keep the alternatives to one line each; every
+            // route's detail stays available from `explain-backend`.
+            if planned.contract.label != automatic.label {
+                continue;
+            }
+            let assessment = &planned.assessment;
+            println!(
             "    Installed: {} · Supported: {} · Authorized: {} · Connected: {} · Policy allowed: {} · Certified: {}",
             assessment.installed.as_str(),
             assessment.supported.as_str(),
@@ -343,12 +366,12 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             assessment.policy_allowed,
             assessment.certified,
         );
-        for limitation in &assessment.limitations {
-            println!("    Limitation: {}", limitation.description());
-        }
-        if let Some(portal) = &assessment.portal {
-            if portal.provider_candidate || portal.direct_eis_socket_configured {
-                println!(
+            for limitation in &assessment.limitations {
+                println!("    Limitation: {}", limitation.description());
+            }
+            if let Some(portal) = &assessment.portal {
+                if portal.provider_candidate || portal.direct_eis_socket_configured {
+                    println!(
                     "    Portal/EIS: candidate={} · implementation={} · interface={} · authorization={} · direct socket={} · EIS={} · injection={} · verified={}",
                     portal.provider_candidate,
                     portal.implementation_discovered.as_str(),
@@ -359,13 +382,14 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                     portal.injection_negotiated.as_str(),
                     portal.injection_verified.as_str(),
                 );
+                }
             }
         }
+    } else {
+        println!(
+            "\nFor route details, run `wayexpand setup --details` or `wayexpand explain-backend`."
+        );
     }
-    println!(
-        "  {}",
-        runnable_cli_text("Details for every route: `wayexpand explain-backend`")
-    );
     let backend = if let Some(backend) = requested_backend {
         backend
     } else if let Some(mode) = requested_mode {
@@ -373,26 +397,11 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     } else if resume_pending {
         "ibus".to_owned()
     } else if let Some(existing) = existing_backend {
-        if assume_yes
-            || apply_requested
-            || crate::prompt_yes_no(
-                &format!("Keep the existing {existing} typing route? [Y/n] "),
-                true,
-            )?
-        {
-            existing.to_owned()
-        } else {
-            prompt_mode_choice(&capabilities, &policy)?
-        }
-    } else if assume_yes || apply_requested {
+        existing.to_owned()
+    } else if automatic.backend != "unavailable" || assume_yes || apply_requested {
         automatic.backend
     } else {
-        let prompt = format!("Use Recommended mode ({})? [Y/n] ", automatic.label);
-        if prompt_yes_no(&prompt, true)? {
-            automatic.backend
-        } else {
-            prompt_mode_choice(&capabilities, &policy)?
-        }
+        prompt_mode_choice(&capabilities, &policy)?
     };
     if backend == "unavailable" {
         eprintln!("SETUP RESULT: ACTION REQUIRED");
@@ -416,25 +425,58 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     if install_system_integration && backend != "ibus" {
         usage_bail!("--install-system-integration applies only to the IBus backend");
     }
-    println!("\nSelected setup plan (read-only):");
-    println!("  Backend: {backend}");
-    println!(
-        "  Configuration: {}",
-        if default_config_path().exists() {
-            "validate existing configuration"
-        } else {
-            "create bundled starter configuration"
+    println!("\nSetup plan (read-only):");
+    if details {
+        println!("  Backend: {backend}");
+        println!(
+            "  Configuration: {}",
+            if default_config_path().exists() {
+                "validate existing configuration"
+            } else {
+                "create bundled starter configuration"
+            }
+        );
+        for action in setup_plan_actions(
+            &backend,
+            is_gnome_wayland && backend == "ibus",
+            accept_non_atomic_replacement,
+            install_system_integration,
+            terminals,
+            evdev_apps,
+        ) {
+            println!("  - {action}");
         }
-    );
-    for action in setup_plan_actions(
-        &backend,
-        is_gnome_wayland && backend == "ibus",
-        accept_non_atomic_replacement,
-        install_system_integration,
-        terminals,
-        evdev_apps,
-    ) {
-        println!("  - {action}");
+    } else {
+        println!(
+            "  Snippets: {}",
+            if default_config_path().exists() {
+                "keep your existing library and settings"
+            } else {
+                "create a starter library"
+            }
+        );
+        match backend.as_str() {
+            "ibus" => {
+                println!("  Setup: check IBus and register WayExpand if needed.");
+                if is_gnome_wayland {
+                    println!("  GNOME: keep existing keyboard sources and layout.");
+                }
+                if !accept_non_atomic_replacement {
+                    println!("  Safety: if replacement consent is missing, setup keeps automatic typing off. Accept this only with `--accept-non-atomic-replacement`; otherwise use Quick Picker to copy and paste snippets.");
+                }
+            }
+            "input-method" => {
+                println!(
+                    "  Setup: enable the desktop typing service; a permission prompt may appear."
+                );
+            }
+            "evdev" => {
+                println!(
+                    "  Safety: raw keyboard capture requires separate permission and consent."
+                );
+            }
+            _ => {}
+        }
     }
     if !setup_can_apply_without_prompt(assume_yes, apply_requested, std::io::stdin().is_terminal())
     {

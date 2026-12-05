@@ -85,6 +85,13 @@ fn focused_app_matching_status(
     if daemon_schema_compatible == Some(false) {
         return "daemon_status_incompatible";
     }
+    if app_id.is_none() || app_id == Some("unavailable") {
+        match identity_source {
+            Some("layer-may-own-keyboard-focus") => return "hyprland_layer_focus_ambiguous",
+            Some("toplevel-may-not-own-keyboard-focus") => return "cosmic_target_unverified",
+            _ => {}
+        }
+    }
     match terminal_apps_only {
         Some(false) => "unrestricted",
         Some(true)
@@ -168,6 +175,24 @@ fn focused_app_diagnostic(
             };
             Some(("WX-EVDEV-FOCUS-001", action))
         }
+        "hyprland_layer_focus_ambiguous"
+            if focus.window_tracker_identity_source.as_deref()
+                == Some("layer-may-own-keyboard-focus") =>
+        {
+            Some((
+                "WX-HYPRLAND-LAYER-001",
+                "Hyprland has a mapped layer surface, and WayExpand cannot confirm that it is non-interactive. App-scoped matching is being refused to avoid typing into the wrong surface. Close the launcher, panel popup, or overlay and retry. On older Hyprland configurations this conservative check may also suppress matching while ordinary panels are open; use Quick Picker copy and paste manually if it persists.",
+            ))
+        }
+        "cosmic_target_unverified"
+            if focus.window_tracker_identity_source.as_deref()
+                == Some("toplevel-may-not-own-keyboard-focus") =>
+        {
+            Some((
+                "WX-COSMIC-TARGET-001",
+                "COSMIC reports an active application window but cannot confirm that it owns keyboard focus; a launcher or panel popup may be above it. App-scoped matching is disabled on this route to avoid authorizing the wrong application. Use an unscoped snippet only when appropriate, or Quick Picker copy and paste manually.",
+            ))
+        }
         "suppressed_outside_allowlist"
             if focus.window_tracker_identity_source.as_deref() == Some("process-executable") =>
         {
@@ -218,6 +243,7 @@ fn runnable_cli_suggestion(suggestion: &str) -> String {
 pub(crate) fn debug_command(args: Args) -> Result<()> {
     let mut live = false;
     let mut json = false;
+    let mut details = false;
     let mut seconds = 60_u64;
     let mut trigger: Option<String> = None;
     let mut desktop_test_requested = false;
@@ -239,6 +265,10 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
             }
             "--json" => {
                 json = true;
+                values.remove(index);
+            }
+            "--details" => {
+                details = true;
                 values.remove(index);
             }
             "--gnome" => {
@@ -307,6 +337,7 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
     }
     if focused_app_id {
         if live
+            || details
             || trigger.is_some()
             || desktop_test_requested
             || test_application_class.is_some()
@@ -451,8 +482,17 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
                     println!("The focus tracker sees a window, but KWin supplied no stable application ID.");
                 }
             }
-            if matching_status == "suppressed_unknown_focus" {
-                println!("Terminal-scoped matching is suppressed because the focused application could not be identified.");
+            if matches!(
+                matching_status,
+                "suppressed_unknown_focus"
+                    | "hyprland_layer_focus_ambiguous"
+                    | "cosmic_target_unverified"
+            ) {
+                if matching_status == "suppressed_unknown_focus" {
+                    println!("Terminal-scoped matching is suppressed because the focused application could not be identified.");
+                } else {
+                    println!("Application-scoped matching is suppressed because keyboard focus cannot be tied to this window.");
+                }
                 if let Some((problem_id, suggested_action)) = diagnostic {
                     println!("Problem: {problem_id}");
                     println!("Next: {suggested_action}");
@@ -480,6 +520,7 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
         if !gnome
             || !gnome_interactive
             || live
+            || details
             || json
             || trigger.is_some()
             || desktop_test_requested
@@ -492,8 +533,8 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
         }
         return gnome_interactive_test();
     }
-    if desktop_test_requested && (live || json || trigger.is_some()) {
-        bail!("--test cannot be combined with --json, --trigger, or --live");
+    if desktop_test_requested && (live || json || trigger.is_some() || details) {
+        bail!("--test cannot be combined with --json, --details, --trigger, or --live");
     }
     validate_desktop_test_options(
         desktop_test_requested,
@@ -531,7 +572,7 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
     if json && live {
         println!("{}", serde_json::to_string(&report)?);
     } else {
-        crate::diagnostics::print(&report, json)?;
+        crate::diagnostics::print(&report, json, details)?;
     }
     if live {
         run_live(seconds, json)?;
@@ -1234,6 +1275,37 @@ mod focused_app_scope_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn compositor_focus_limitations_have_specific_remediation() {
+        for (source, problem, expected) in [
+            (
+                "layer-may-own-keyboard-focus",
+                "WX-HYPRLAND-LAYER-001",
+                "mapped layer surface",
+            ),
+            (
+                "toplevel-may-not-own-keyboard-focus",
+                "WX-COSMIC-TARGET-001",
+                "cannot confirm that it owns keyboard focus",
+            ),
+        ] {
+            let focus = focused_app_scope_from_status(Some(&format!(
+                "running\nterminal_apps_only=true\ncapture_app_scope_state=unknown\nwindow_tracker_identity_source={source}\n"
+            )));
+            let matching_status = focused_app_matching_status(
+                None,
+                focus.scope_state.as_deref(),
+                focus.terminal_apps_only,
+                focus.window_tracker_identity_source.as_deref(),
+                focus.daemon_schema_compatible,
+            );
+            let (actual_problem, action) = focused_app_diagnostic(matching_status, &focus)
+                .expect("compositor limitation should not become generic missing identity");
+            assert_eq!(actual_problem, problem);
+            assert!(action.contains(expected));
+        }
     }
 
     #[test]
