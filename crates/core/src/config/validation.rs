@@ -29,6 +29,13 @@ impl Config {
                 maximum: crate::config::MAX_KEYSTROKE_MAX_CHARS,
             });
         }
+        if !(1..=crate::config::MAX_IBUS_COMMIT_MAX_CHARS)
+            .contains(&self.settings.ibus_commit_max_chars)
+        {
+            return Err(ConfigError::InvalidIbusCommitLimit {
+                maximum: crate::config::MAX_IBUS_COMMIT_MAX_CHARS,
+            });
+        }
         Ok(())
     }
 

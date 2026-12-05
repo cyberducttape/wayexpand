@@ -66,8 +66,8 @@ pub use config::{
     CommandEnvironment, CompatibilityMode, Config, ConfigError, ConfigMutation, ConfigRevision,
     ExpansionConfig, ExpansionDelivery, FontScale, HotkeyConfig, LoadedConfig, MatchMode,
     OrganizationPolicy, SettingKey, Settings, TerminalPaste, ValidatedConfig,
-    DEFAULT_KEYSTROKE_MAX_CHARS, MAX_KEYSTROKE_MAX_CHARS, PROCESS_EXECUTABLE_APP_ID_PREFIX,
-    PROCESS_NAME_APP_ID_PREFIX,
+    DEFAULT_IBUS_COMMIT_MAX_CHARS, DEFAULT_KEYSTROKE_MAX_CHARS, MAX_IBUS_COMMIT_MAX_CHARS,
+    MAX_KEYSTROKE_MAX_CHARS, PROCESS_EXECUTABLE_APP_ID_PREFIX, PROCESS_NAME_APP_ID_PREFIX,
 };
 pub use daemon_client::{
     parse_insert_scheduled_id, DaemonClient, DaemonClientError, DaemonFocus, DaemonOperation,
