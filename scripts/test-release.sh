@@ -248,7 +248,7 @@ HOME="$fresh_home" \
 XDG_CONFIG_HOME="$fresh_config_home" \
 PATH="$fresh_bin:/usr/bin:/bin" \
     wayexpand validate >/dev/null
-grep -F -- '--user enable --now wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
+grep -F -- '--user enable wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
 grep -F -- '--user restart wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
 
 printf '%s\n' "release smoke test passed"
