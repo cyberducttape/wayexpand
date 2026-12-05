@@ -310,6 +310,10 @@ struct StateData {
     virtual_keyboard: Option<ZwpVirtualKeyboardV1>,
     virtual_keyboard_keymap_ready: Arc<AtomicBool>,
     events: VecDeque<InputEvent>,
+    /// Keyboard-grab input that arrived while the matcher had not yet seen
+    /// an earlier event, in arrival order. See
+    /// [`protocol::receive_grab_input`].
+    deferred_grab: VecDeque<protocol::GrabInput>,
     keyboard_state: Option<State>,
     surrounding_text: Option<SurroundingText>,
     /// Surrounding text of the batch in progress. The protocol applies a
@@ -365,6 +369,7 @@ impl StateData {
             virtual_keyboard: None,
             virtual_keyboard_keymap_ready: Arc::new(AtomicBool::new(false)),
             events: VecDeque::new(),
+            deferred_grab: VecDeque::new(),
             keyboard_state: None,
             surrounding_text: None,
             pending_surrounding_text: None,
@@ -1296,28 +1301,16 @@ impl InputMethodSource {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<InputEvent>, InputSourceError> {
-        if let Some(error) = self.state.error.take() {
-            self.release_virtual_keys();
-            return Err(source_error(error));
-        }
-        while let Some(event) = self.state.events.pop_front() {
-            if let Some(event) = self.deliver_event(event)? {
-                return Ok(Some(event));
-            }
+        if let Some(event) = self.next_ready_event()? {
+            return Ok(Some(event));
         }
         if protocol::fire_key_repeat(
             &mut self.state,
             &TransportOutput(self.transport.as_ref()),
             Instant::now(),
         ) {
-            if let Some(error) = self.state.error.take() {
-                self.release_virtual_keys();
-                return Err(source_error(error));
-            }
-            while let Some(event) = self.state.events.pop_front() {
-                if let Some(event) = self.deliver_event(event)? {
-                    return Ok(Some(event));
-                }
+            if let Some(event) = self.next_ready_event()? {
+                return Ok(Some(event));
             }
         }
         // Wake in time for the next repeat of a held key.
@@ -1351,16 +1344,33 @@ impl InputMethodSource {
             self.release_virtual_keys();
             return Err(source_error(error));
         }
-        if let Some(error) = self.state.error.take() {
-            self.release_virtual_keys();
-            return Err(source_error(error));
-        }
-        while let Some(event) = self.state.events.pop_front() {
-            if let Some(event) = self.deliver_event(event)? {
-                return Ok(Some(event));
+        self.next_ready_event()
+    }
+
+    /// The next event for the matcher from what has already arrived: queued
+    /// events first, then held-back keyboard input, handled one item at a
+    /// time so that each key reaches the client only after the matcher has
+    /// acted on the one before it.
+    fn next_ready_event(&mut self) -> Result<Option<InputEvent>, InputSourceError> {
+        loop {
+            if let Some(error) = self.state.error.take() {
+                self.release_virtual_keys();
+                return Err(source_error(error));
             }
+            if let Some(event) = self.state.events.pop_front() {
+                if let Some(event) = self.deliver_event(event)? {
+                    return Ok(Some(event));
+                }
+                continue;
+            }
+            if self.state.deferred_grab.is_empty() {
+                return Ok(None);
+            }
+            protocol::replay_deferred_grab_input(
+                &mut self.state,
+                &TransportOutput(self.transport.as_ref()),
+            );
         }
-        Ok(None)
     }
 
     /// Hand a queued event to the caller. A `Reset` marks a pass-through
@@ -1389,6 +1399,7 @@ impl Drop for InputMethodSource {
     fn drop(&mut self) {
         self.release_virtual_keys();
         clear_input_events(&mut self.state.events);
+        self.state.deferred_grab.clear();
         clear_surrounding_text(&mut self.state.surrounding_text);
         clear_surrounding_text(&mut self.state.pending_surrounding_text);
     }
@@ -1822,15 +1833,8 @@ impl InputSource for InputMethodSource {
 
     fn next_event(&mut self) -> Result<InputEvent, InputSourceError> {
         loop {
-            if let Some(error) = self.state.error.take() {
-                self.release_virtual_keys();
-                return Err(source_error(error));
-            }
-            if let Some(event) = self.state.events.pop_front() {
-                if let Some(event) = self.deliver_event(event)? {
-                    return Ok(event);
-                }
-                continue;
+            if let Some(event) = self.next_ready_event()? {
+                return Ok(event);
             }
             if let Err(error) = self.transport.dispatch(&mut self.state) {
                 self.release_virtual_keys();
