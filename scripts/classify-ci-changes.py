@@ -10,7 +10,7 @@ from pathlib import PurePosixPath
 from typing import Iterable
 
 
-OUTPUT_NAMES = ("integration", "kwin", "sway", "ibus", "gnome_extension")
+OUTPUT_NAMES = ("integration", "kwin", "sway", "ibus", "gnome_extension", "x11")
 
 
 def under(path: str, *roots: str) -> bool:
@@ -70,7 +70,7 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         for path in changed
     )
     ibus = any(
-        under(path, *shared_desktop, "crates/backend-ibus", "crates/backend-gnome-window", "crates/backend-ipc-window", "crates/backend-cosmic-window", "crates/backend-toplevel-window", "crates/cli", "crates/gui", "gnome-extension")
+        under(path, *shared_desktop, "crates/backend-ibus", "crates/backend-gnome-window", "crates/backend-ipc-window", "crates/backend-cosmic-window", "crates/backend-toplevel-window", "crates/backend-x11", "crates/cli", "crates/gui", "gnome-extension")
         or under(path, "tests/certification")
         or path == "desktop/wayexpand-ibus.xml"
         or path.startswith("scripts/test-ibus")
@@ -82,12 +82,18 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         or path.startswith("scripts/test-gnome")
         for path in changed
     )
+    x11 = any(
+        under(path, *shared_desktop, "crates/backend-x11", "crates/e2e")
+        or path in {"scripts/e2e-lib.sh", "scripts/test-x11-e2e.sh", "scripts/x11-e2e-session.sh"}
+        for path in changed
+    )
     return {
         "integration": integration,
         "kwin": kwin,
         "sway": sway,
         "ibus": ibus,
         "gnome_extension": gnome_extension,
+        "x11": x11,
     }
 
 

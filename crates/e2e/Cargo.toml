@@ -44,6 +44,14 @@ path = "src/bin/cosmic_activate.rs"
 name = "wx-e2e-wlr-activate"
 path = "src/bin/wlr_activate.rs"
 
+[[bin]]
+name = "wx-e2e-x11-sink"
+path = "src/bin/x11_sink.rs"
+
+[[bin]]
+name = "wx-e2e-x11-focus"
+path = "src/bin/x11_focus.rs"
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -55,10 +63,13 @@ wayland-protocols = { workspace = true, features = ["client", "staging"] }
 wayland-protocols-wlr = { workspace = true, features = ["client"] }
 wayland-scanner.workspace = true
 xkbcommon.workspace = true
+x11rb = "0.13"
+xkeysym = "0.2.1"
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 wayexpand-backend-ibus = { path = "../backend-ibus" }
 wayexpand-backend-cosmic-window = { path = "../backend-cosmic-window" }
 wayexpand-backend-gnome-window = { path = "../backend-gnome-window" }
 wayexpand-backend-libei = { path = "../backend-libei" }
 wayexpand-backend-wlroots = { path = "../backend-wlroots" }
+wayexpand-backend-x11 = { path = "../backend-x11" }
 wayexpand-core = { path = "../core" }

@@ -417,6 +417,15 @@ pub(crate) fn protocol_probe_report(
     } else {
         "unavailable"
     };
+    // An X11 session has no Wayland display, so this one is not gated on it.
+    let x11_window_tracker =
+        if capabilities.compositor != wayexpand_backend_selection::Compositor::X11 {
+            "not_applicable"
+        } else if capabilities.has_window_tracker {
+            "available"
+        } else {
+            "unavailable"
+        };
     let cosmic_window_tracker =
         if !wayland || capabilities.compositor != wayexpand_backend_selection::Compositor::Cosmic {
             "not_applicable"
@@ -449,6 +458,10 @@ pub(crate) fn protocol_probe_report(
         "wlr_toplevel_window_tracker": {
             "status": wlr_toplevel_window_tracker,
             "detail": "wlr-foreign-toplevel-management probe",
+        },
+        "x11_window_tracker": {
+            "status": x11_window_tracker,
+            "detail": "X11 EWMH _NET_ACTIVE_WINDOW probe",
         },
     })
 }

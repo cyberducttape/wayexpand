@@ -78,6 +78,11 @@ real-session evidence with `certification_scope: production` exists.
 | `wayfire` | Wayfire (wayland) | input-method-v2 | wlr-foreign-toplevel-management (nested runtime gate: Wayfire e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 <!-- generated:desktop-certification-matrix:end -->
 
+X11 sessions are outside this Wayland certification contract. The
+`x11-evdev-xtest` route and the IBus route on X11 are experimental; their
+only automated gate is the Xvfb harness (`scripts/test-x11-e2e.sh`, CI's
+`x11-e2e`). See the X11 section of `docs/CERTIFICATION_MATRIX.md`.
+
 ## Initial desktop and distribution validation plan
 
 This execution matrix tracks the end-to-end checks needed for the launch
@@ -111,6 +116,7 @@ Evdev remains explicit opt-in because it has no sensitive-field signal.
 | `kde-evdev-libei` (Maximum compatibility) | evdev | libei | focus_checked_with_compatibility_consent | separate_delete_and_key_events | unobservable | yes / not verified | yes / not verified | no | available | not implemented | none | unavailable | not certified | no | kwin | experimental |
 | `sway-evdev-wlroots` (Evdev + wlroots) | evdev | wlroots-virtual-keyboard | focus_checked_with_compatibility_consent | separate_delete_and_key_events | unobservable | yes / not verified | yes / not verified | no | available | not implemented | none | unavailable | not certified | no | sway-ipc, hyprland-ipc | experimental |
 | `input-method-v2` (Input Method v2) | input-method-v2 | input-method-v2 | surrounding_text_matches_trigger | atomic_protocol_batch | unobservable | yes / not verified | no / not verified | no | unavailable | implemented | input-method-v2 content purpose | compositor-dependent | not certified | yes | none | experimental |
+| `x11-evdev-xtest` (Evdev + XTest) | evdev | xtest | focus_checked_with_compatibility_consent | separate_delete_and_key_events | unobservable | yes / not verified | yes / not verified | no | available | not implemented | none | unavailable | not certified | no | x11-ewmh | experimental |
 <!-- generated:route-contract:end -->
 
 The route table separates `trigger_precondition`, `output_transaction`, and
