@@ -21,6 +21,7 @@ use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, Swa
 use wayexpand_backend_kwin_window::KwinWindowTracker;
 use wayexpand_backend_selection::WindowTrackerKind;
 use wayexpand_backend_toplevel_window::ToplevelWindowTracker;
+use wayexpand_backend_x11::X11WindowTracker;
 use wayexpand_core::{
     window_update_channel, FocusStamp, ProcessIdentityState, WindowContext, WindowIdentitySource,
     WindowTracker, WindowUpdateReceiver, WindowUpdateSender,
@@ -393,6 +394,18 @@ pub fn spawn_window_tracker(
                 kind.label(),
                 HyprlandWindowTracker::probe,
                 HyprlandWindowTracker::new_with_titles,
+                supervisor_requirements,
+                TrackerConnectionState {
+                    connected: supervisor_connected,
+                    diagnostics: supervisor_diagnostics,
+                },
+            ),
+            WindowTrackerKind::X11 => supervise_window_tracker(
+                sender,
+                supervisor_stop,
+                kind.label(),
+                X11WindowTracker::probe,
+                X11WindowTracker::new_with_titles,
                 supervisor_requirements,
                 TrackerConnectionState {
                     connected: supervisor_connected,

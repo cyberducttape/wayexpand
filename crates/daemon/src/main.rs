@@ -541,7 +541,7 @@ fn main() -> Result<()> {
     } else {
         match backend_name {
             "none" => None,
-            backend @ ("wlroots" | "libei" | "uinput") => {
+            backend @ ("wlroots" | "libei" | "uinput" | "xtest") => {
                 let Some(injector) = connect_output_with_retry(
                     &control,
                     active_source,
@@ -573,7 +573,9 @@ fn main() -> Result<()> {
                 }
             }
             other => {
-                anyhow::bail!("unknown backend {other:?}; expected none, wlroots, libei, or uinput")
+                anyhow::bail!(
+                    "unknown backend {other:?}; expected none, wlroots, libei, uinput, or xtest"
+                )
             }
         }
     };
