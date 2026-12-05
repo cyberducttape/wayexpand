@@ -204,6 +204,14 @@ assert checks["ibus_engine_executable"]["status"] == "pass", checks["ibus_engine
 assert checks["xdg_config_home"]["status"] == "pass", checks["xdg_config_home"]
 '
 [ -f "$test_root/home/.local/share/applications/wayexpand.desktop" ]
+# The launcher and its picker action must start the installed GUI even when
+# the graphical session's PATH lacks ~/.local/bin.
+env PATH=/usr/bin:/bin "$project_dir/scripts/check-desktop-launcher.sh" "$test_root/home/.local/share/applications/wayexpand.desktop"
+if [ ! -e /usr/bin/wayexpand-gui ] && env PATH=/usr/bin:/bin \
+    "$project_dir/scripts/check-desktop-launcher.sh" "$project_dir/desktop/wayexpand.desktop" 2>/dev/null; then
+    printf '%s\n' 'error: the launcher check accepted a bare wayexpand-gui without it on PATH' >&2
+    exit 1
+fi
 [ -f "$test_root/home/.local/share/metainfo/io.github.cyberducttape.WayExpand.metainfo.xml" ]
 [ -f "$test_root/home/.local/share/man/man1/wayexpand.1" ]
 [ -f "$test_root/config/systemd/user/wayexpand-input-method.service" ]
