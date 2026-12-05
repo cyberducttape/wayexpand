@@ -11,7 +11,7 @@
 | `wayexpand` is not found in this terminal | For a per-user install, run `"$HOME/.local/bin/wayexpand"` directly; if that works, add `~/.local/bin` to `PATH`. For a distro package, verify the package installed. |
 | The installer failed or its CLI file is missing | Repeat the selected method from [Install](../README.md#install). Per-user installs place the CLI in `~/.local/bin`; distro packages provide `wayexpand` on `PATH`. `install-check` needs an installed CLI. |
 | Installed components are missing or an update failed | Run `wayexpand install-check` to see which files need repair. |
-| Desktop integration or route is not ready | Run `wayexpand setup --check` for the desktop checks and next action; it does not change setup. |
+| Desktop integration or route is not ready | Run `wayexpand setup --check` for the next action; add `--details` to inspect the desktop checks. It does not change setup. |
 | WayExpand opens, but a trigger does not expand | Type the trigger once in the affected field, then run `wayexpand why`. |
 | You need help from someone else | Open **Diagnostics → Export support report**, preview it, then save and review the redacted report before sharing. |
 

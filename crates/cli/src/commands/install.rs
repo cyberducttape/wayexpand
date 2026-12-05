@@ -1201,7 +1201,7 @@ pub(crate) fn make_cli_command_runnable(command: String) -> String {
     )
 }
 
-pub(crate) fn setup_check(json: bool) -> Result<()> {
+pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     let rows = checks();
     let caps = wayexpand_backend_selection::probe_capabilities();
     let policy = crate::doctor::policy::load_policy()?;
@@ -1347,6 +1347,11 @@ pub(crate) fn setup_check(json: bool) -> Result<()> {
                 // configuring a route for proving application insertion.
                 "first_run_test":{"command":manual_test_command,"manual_command":manual_test_command,"preview_command":test_preview_command,"selection":"enabled global static snippet selected by first-run order; the command and preview identify the exact trigger","available":first_run_test_available,"real_application_confirmation_required":true,"verified":false}
             })
+        );
+    } else if !details {
+        println!(
+            "{}",
+            concise_setup_check(&next_action, &next_action_reason, ready)
         );
     } else {
         println!("WayExpand Setup Check\n\nNext action: {next_action}");
@@ -1505,9 +1510,25 @@ pub(crate) fn setup_check(json: bool) -> Result<()> {
         );
     }
     if !ready {
-        bail!("setup prerequisites are incomplete; see the failed checks")
+        if details || json {
+            bail!("setup prerequisites are incomplete; see the failed checks")
+        } else {
+            bail!("setup prerequisites are incomplete; run `wayexpand setup --check --details` for the failed check")
+        }
     }
     Ok(())
+}
+
+fn concise_setup_check(next_action: &str, reason: &str, ready: bool) -> String {
+    let state = if ready {
+        "Ready to configure"
+    } else {
+        "Needs attention"
+    };
+    format!(
+        "WayExpand setup check\n\n{state}\nNext: {next_action}\n{}\n\nThis check did not insert text into an application.\nFor the full report, run `wayexpand setup --check --details` (or `--json`).\n",
+        crate::help::wrap(reason, 6, crate::help::WIDTH)
+    )
 }
 
 /// Width of the status column in `setup --check` rows, including
@@ -1840,6 +1861,20 @@ mod tests {
             assert!(line.starts_with(&" ".repeat(13)), "{line:?}");
         }
         assert!(row.starts_with("Recommended: word"));
+    }
+
+    #[test]
+    fn concise_setup_check_reports_one_action_and_keeps_runtime_test_separate() {
+        let summary = super::concise_setup_check(
+            "wayexpand upgrade --check",
+            "The running daemon has a different build.",
+            false,
+        );
+        assert!(summary.contains("Needs attention"));
+        assert!(summary.contains("Next: wayexpand upgrade --check"));
+        assert!(summary.contains("did not insert text"));
+        assert!(summary.contains("setup --check --details"));
+        assert!(!summary.contains("Evidence: installed artifacts"));
     }
 
     use super::*;

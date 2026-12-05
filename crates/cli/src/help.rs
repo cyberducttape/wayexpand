@@ -97,13 +97,13 @@ pub(crate) const COMMANDS: &[Command] = &[
     // Start here
     command("setup", Start, "Check or configure how WayExpand reads and types text", &[
         "setup [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--details]",
-        "setup --check [--json]",
+        "setup --check [--details] [--json]",
         "setup --apply [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--details]",
     ])
-    .details("Without options, setup keeps the current route or selects one recommendation, shows the actions, and asks once before applying them. Use --mode or --backend to choose a different route. --details shows the full ranked route assessment. --check reports installed components, desktop integration, runtime readiness, and target insertion separately without changing anything; it never claims that text was verified in an application. --apply configures the chosen route; --mode picks how much compatibility to trade for safety, and --backend picks the input route directly. --terminals or --evdev-apps limit raw keyboard capture to the apps listed in settings. Setup never grants raw keyboard access or portal consent without asking.")
+    .details("Without options, setup keeps the current route or selects one recommendation, shows the actions, and asks once before applying them. Use --mode or --backend to choose a different route. --details shows the full ranked route assessment. --check prints one next action by default; add --details or --json for installed components, desktop integration, runtime readiness, and target insertion separately. It never claims that text was verified in an application. --apply configures the chosen route; --mode picks how much compatibility to trade for safety, and --backend picks the input route directly. --terminals or --evdev-apps limit raw keyboard capture to the apps listed in settings. Setup never grants raw keyboard access or portal consent without asking.")
     .examples(&[
         ("wayexpand setup", "Review and apply the detected route with one confirmation"),
-        ("wayexpand setup --check", "Check setup prerequisites and integration"),
+        ("wayexpand setup --check", "Get the next setup action"),
         ("wayexpand setup --apply", "Apply the detected route without plan confirmation"),
         ("wayexpand setup --apply --backend ibus --terminals", "IBus for apps, evdev only in terminals"),
     ]),
@@ -460,7 +460,7 @@ fn main_help(style: &Style, version: &str, all: bool) -> String {
     }
     help.push_str(&format!("\n{}\n", style.heading("Examples:")));
     for (example, meaning) in [
-        ("wayexpand setup --check", "Is everything ready?"),
+        ("wayexpand setup --check", "What should I do next?"),
         ("wayexpand why", "Why didn't my last trigger expand?"),
     ] {
         help.push_str(&format!("  {example:<34}{meaning}\n"));

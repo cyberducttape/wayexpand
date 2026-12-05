@@ -258,11 +258,10 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             || assume_yes
             || accept_non_atomic_replacement
             || install_system_integration
-            || details
         {
-            usage_bail!("usage: wayexpand setup --check [--json]");
+            usage_bail!("usage: wayexpand setup --check [--details] [--json]");
         }
-        return crate::commands::install::setup_check(json);
+        return crate::commands::install::setup_check(json, details);
     }
     if requested_backend.is_some() && requested_mode.is_some() {
         usage_bail!("setup accepts either --mode or expert --backend, not both");

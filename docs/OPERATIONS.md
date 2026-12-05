@@ -106,8 +106,9 @@ route or one recommendation, displays the planned changes, and asks once
 before applying them. An absent user configuration is created from the
 bundled starter template, which includes a harmless greeting for the first-run
 test; a present but invalid configuration is not overwritten. Use
-`wayexpand setup --check` for a read-only inspection of the detected desktop,
-installation identity, PATH resolution, and recommendation. Use
+`wayexpand setup --check` for one read-only next action. Add `--details` to
+inspect the detected desktop, installation identity, PATH resolution, and
+readiness evidence. Use
 `wayexpand setup --apply` when you explicitly want to skip confirmation of the
 plan. It preserves an existing route; add `--mode recommended` to switch to
 the current recommendation. Separate permission and optional insertion-test
