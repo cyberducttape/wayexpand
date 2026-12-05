@@ -11,6 +11,7 @@ mod help;
 mod services;
 mod setup;
 mod setup_ibus;
+mod setup_service;
 mod sync;
 
 use anyhow::{bail, Context, Error, Result};

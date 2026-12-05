@@ -4,6 +4,26 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Setup checks that the service it starts actually works. After enabling
+  `wayexpand-input-method.service` or `wayexpand-evdev.service`, setup
+  restarts it and waits up to 20 seconds for the daemon to report this build,
+  the requested capture source, a connected capture, an output route, no
+  policy block and a loaded configuration. Otherwise it reports `SETUP
+  RESULT: ACTION REQUIRED` with `WX-SETUP-SERVICE-001` and the reason (for
+  example another input method holding the compositor interface), instead of
+  "Enabled and started". The real-application test remains the step that
+  verifies insertion.
+- Setup gives the systemd user service this session's environment. Run
+  inside a Wayland session, it imports `WAYLAND_DISPLAY`,
+  `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, the compositor IPC variables and
+  `WAYEXPAND_SEAT` where the user manager lacks them or has other values,
+  removes compositor IPC variables this session does not set (left from
+  another session, they would select the wrong window tracker), prints what
+  it changed, and on Sway, Hyprland, niri, labwc and Wayfire prints the
+  startup line that keeps them across logins. Before, setup could recommend
+  input-method-v2 from its own environment while the service could not reach
+  the same display.
+
 - miracle-wm and other Mir compositors are no longer taken for Sway.
   miracle-wm exports `SWAYSOCK` for its Sway-compatible IPC, so setup
   recommended input-method-v2 with key pass-through on the input method's

@@ -215,20 +215,32 @@ fresh_bin="$fresh_root/bin"
 fresh_systemctl_log="$fresh_root/systemctl.log"
 mkdir -p "$fresh_home" "$fresh_config_home" "$fresh_bin"
 chmod 0700 "$fresh_home" "$fresh_config_home"
+# This systemctl starts nothing: the unit reports itself failed, as one whose
+# daemon exits during startup does.
 cat >"$fresh_bin/systemctl" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"${WAYEXPAND_TEST_SYSTEMCTL_LOG:?}"
+if [ "${2:-}" = is-failed ]; then
+    printf '%s\n' failed
+fi
 exit 0
 EOF
 chmod 0755 "$fresh_bin/systemctl"
 install -m 0755 "$target_dir/release/wayexpand" "$fresh_bin/wayexpand"
 install -m 0755 "$target_dir/release/wayexpand-daemon" "$fresh_bin/wayexpand-daemon"
 : >"$fresh_systemctl_log"
-HOME="$fresh_home" \
-XDG_CONFIG_HOME="$fresh_config_home" \
-WAYEXPAND_TEST_SYSTEMCTL_LOG="$fresh_systemctl_log" \
-PATH="$fresh_bin:/usr/bin:/bin" \
-    wayexpand setup --backend=input-method --yes >/dev/null
+# A started unit is not a ready route: setup must say the service failed
+# instead of reporting success.
+if HOME="$fresh_home" \
+    XDG_CONFIG_HOME="$fresh_config_home" \
+    WAYEXPAND_TEST_SYSTEMCTL_LOG="$fresh_systemctl_log" \
+    PATH="$fresh_bin:/usr/bin:/bin" \
+    wayexpand setup --backend=input-method --yes >"$fresh_root/setup.out" 2>&1; then
+    printf '%s\n' 'setup reported success although the service never became ready' >&2
+    exit 1
+fi
+grep -F 'WX-SETUP-SERVICE-001' "$fresh_root/setup.out" >/dev/null
+grep -F 'SETUP RESULT: ACTION REQUIRED' "$fresh_root/setup.out" >/dev/null
 fresh_config="$fresh_config_home/wayexpand/expansions.toml"
 [ -f "$fresh_config" ]
 [ "$(stat -c '%a' "$fresh_config")" = 600 ]
@@ -237,5 +249,6 @@ XDG_CONFIG_HOME="$fresh_config_home" \
 PATH="$fresh_bin:/usr/bin:/bin" \
     wayexpand validate >/dev/null
 grep -F -- '--user enable --now wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
+grep -F -- '--user restart wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
 
 printf '%s\n' "release smoke test passed"
