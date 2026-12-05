@@ -158,6 +158,22 @@ impl Strings {
         }
     }
 
+    pub fn focus_target_limitation(&self, identity_source: &str) -> Option<&'static str> {
+        match (self.lang, identity_source) {
+            (_, "layer-may-own-keyboard-focus") => Some(match self.lang {
+                Language::English => "Hyprland has a mapped layer surface whose keyboard interactivity cannot be confirmed. App-scoped matching is paused to avoid typing into the wrong surface. Close the launcher or popup and retry; older configurations may also suppress matching while ordinary panels are open.",
+                Language::Indonesian => "Hyprland memiliki permukaan layer yang interaktivitas papan ketiknya tidak dapat dipastikan. Pencocokan khusus aplikasi dijeda agar teks tidak dikirim ke permukaan yang salah. Tutup peluncur atau popup lalu coba lagi; konfigurasi lama juga dapat menahan pencocokan saat panel biasa terbuka.",
+                Language::German => "Hyprland hat eine Layer-Oberfläche, deren Tastaturinteraktivität nicht bestätigt werden kann. Anwendungsspezifische Zuordnungen sind pausiert, damit Text nicht im falschen Fenster landet. Schließen Sie den Starter oder das Popup und versuchen Sie es erneut; ältere Konfigurationen können auch bei normalen Panels pausieren.",
+            }),
+            (_, "toplevel-may-not-own-keyboard-focus") => Some(match self.lang {
+                Language::English => "COSMIC cannot confirm that the active application owns keyboard focus. App-scoped snippets are disabled on this route; unscoped snippets remain available. Use Quick Picker copy and paste for scoped text.",
+                Language::Indonesian => "COSMIC tidak dapat memastikan aplikasi aktif memiliki fokus papan ketik. Snippet khusus aplikasi dinonaktifkan pada rute ini; snippet tanpa cakupan tetap tersedia. Gunakan salin-tempel Quick Picker untuk teks dengan cakupan.",
+                Language::German => "COSMIC kann nicht bestätigen, dass die aktive Anwendung den Tastaturfokus besitzt. Anwendungsspezifische Snippets sind auf dieser Route deaktiviert; Snippets ohne App-Filter bleiben verfügbar. Verwenden Sie für gefilterten Text den Quick Picker zum Kopieren und Einfügen.",
+            }),
+            _ => None,
+        }
+    }
+
     pub fn insertion_unicode_limited(&self) -> &'static str {
         match self.lang {
             Language::English => "Some Unicode text may not be supported by this route.",
@@ -878,6 +894,12 @@ mod tests {
             assert!(message.contains("WX-EVDEV-FOCUS-006"));
             assert!(message.contains("kwin_wayland"));
             assert!(!message.contains("2720"));
+            assert!(Strings::new(language)
+                .focus_target_limitation("layer-may-own-keyboard-focus")
+                .is_some());
+            assert!(Strings::new(language)
+                .focus_target_limitation("toplevel-may-not-own-keyboard-focus")
+                .is_some());
         }
     }
 
