@@ -167,6 +167,10 @@ pub struct IbusEngineAdapter {
     /// (for example `require_atomic_replace`). Expansion is then disabled.
     capability_block: Option<String>,
     pending_output: Option<ExpansionResult>,
+    /// A key's output signals are being emitted outside the adapter lock.
+    /// Completed commands wait until they finish so two edits never
+    /// interleave on the bus.
+    key_output_in_flight: bool,
     last_expansion_outcome: Option<IbusExpansionOutcome>,
     last_replacement_state: Option<IbusReplacementState>,
     /// GNOME window identity observed when this IBus input context received
@@ -257,6 +261,7 @@ impl IbusEngineAdapter {
             field_text_seen: false,
             capability_block,
             pending_output: None,
+            key_output_in_flight: false,
             last_expansion_outcome: None,
             last_replacement_state: None,
             gnome_focus_binding: None,
@@ -310,19 +315,26 @@ impl IbusEngineAdapter {
     /// only way capture is enabled for a field.
     pub fn set_content_type(&mut self, purpose: u32, hints: u32) {
         self.content_type = Some((purpose, hints));
-        self.apply_content_type();
+        self.apply_content_type(false);
     }
 
     /// Re-derive field sensitivity from the last content type IBus set.
-    /// Without one, capture stays off.
-    fn apply_content_type(&mut self) {
+    /// Without one, capture stays off. Clients repeat their content type;
+    /// unless `focus_changed`, only a change of sensitivity resets matching.
+    fn apply_content_type(&mut self, focus_changed: bool) {
         let sensitive = self
             .content_type
             .is_none_or(|(purpose, hints)| content_type_is_sensitive(purpose, hints));
         if self.content_type.is_some() {
             self.note(|telemetry, field| telemetry.content_type(field, sensitive));
         }
-        self.engine.process(InputEvent::FocusChanged { sensitive });
+        if sensitive {
+            // Never keep a sensitive field's text.
+            self.surrounding = None;
+        }
+        if focus_changed || sensitive != self.engine.is_sensitive_focus() {
+            self.engine.process(InputEvent::FocusChanged { sensitive });
+        }
     }
 
     /// Apply an IBus `SetCapabilities`.
@@ -342,7 +354,9 @@ impl IbusEngineAdapter {
         self.field_text_seen |= !text.is_empty();
         self.note(|telemetry, field| telemetry.surrounding_text(field, !text.is_empty()));
         let (cursor, anchor) = (cursor as usize, anchor as usize);
-        self.surrounding = if self.client_capabilities & IBUS_CAP_SURROUNDING_TEXT != 0 {
+        self.surrounding = if self.client_capabilities & IBUS_CAP_SURROUNDING_TEXT != 0
+            && !self.engine.is_sensitive_focus()
+        {
             SurroundingText::new(text, cursor, anchor)
         } else {
             None
@@ -583,7 +597,7 @@ impl IbusEngineAdapter {
         self.engine.process(InputEvent::WindowChanged(identity));
         self.engine
             .process(InputEvent::FocusChanged { sensitive: true });
-        self.apply_content_type();
+        self.apply_content_type(true);
     }
 
     pub fn focus_out(&mut self) {
@@ -659,7 +673,20 @@ impl IbusEngineAdapter {
         self.output_failed_after(None);
     }
 
+    /// Mark that the host is about to emit a key's output actions. Cleared
+    /// by [`Self::output_succeeded_after`] or [`Self::output_failed_after`].
+    pub fn begin_key_output(&mut self) {
+        self.key_output_in_flight = true;
+    }
+
+    /// Whether a key's output is still being emitted; completed commands
+    /// must wait.
+    pub fn key_output_in_flight(&self) -> bool {
+        self.key_output_in_flight
+    }
+
     pub fn output_failed_after(&mut self, duration_us: Option<u64>) {
+        self.key_output_in_flight = false;
         self.note(|telemetry, field| telemetry.output_failure(field));
         if let Some(result) = self.pending_output.take() {
             self.last_replacement_state = Some(IbusReplacementState::PartialUnknown);
@@ -688,6 +715,7 @@ impl IbusEngineAdapter {
     }
 
     pub fn output_succeeded_after(&mut self, duration_us: Option<u64>) {
+        self.key_output_in_flight = false;
         if let Some(result) = self.pending_output.take() {
             self.last_replacement_state = Some(IbusReplacementState::Emitted);
             let target_identity_state = self.target_identity_state();
@@ -743,9 +771,10 @@ impl IbusEngineAdapter {
         if state & IBUS_RELEASE_MASK == 0 {
             if result.handled {
                 self.record_emitted(&result.actions);
-            } else {
+            } else if !is_modifier_only_key(keyval) {
                 // The client applies this key itself; the model cannot know
                 // its effect until the client reports surrounding text again.
+                // A bare modifier changes neither the text nor the cursor.
                 self.surrounding = None;
             }
         }
@@ -965,6 +994,27 @@ impl IbusEngineAdapter {
             actions,
         }
     }
+}
+
+/// Keys that only change modifier or level state. The client receives them
+/// unchanged, and they cannot edit the document or move the cursor.
+fn is_modifier_only_key(keysym: u32) -> bool {
+    is_character_level_modifier(keysym)
+        || matches!(
+            keysym,
+            xkeysym::key::Control_L
+                | xkeysym::key::Control_R
+                | xkeysym::key::Alt_L
+                | xkeysym::key::Alt_R
+                | xkeysym::key::Meta_L
+                | xkeysym::key::Meta_R
+                | xkeysym::key::Super_L
+                | xkeysym::key::Super_R
+                | xkeysym::key::Hyper_L
+                | xkeysym::key::Hyper_R
+                | xkeysym::key::Caps_Lock
+                | xkeysym::key::Num_Lock
+        )
 }
 
 fn is_character_level_modifier(keysym: u32) -> bool {
@@ -2080,6 +2130,62 @@ replacement = "世界 🌍"
         // A cursor at the end needs no movement and still expands.
         client.type_text(&mut adapter, " :end");
         assert_eq!(client.text(), ":ssh done");
+    }
+
+    #[test]
+    fn shift_inside_a_trigger_keeps_the_surrounding_text_model() {
+        let config =
+            Config::parse("[[expansion]]\ntrigger = ';H'\nreplacement = 'Hello'\n").unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        // The client reports its text once, before Shift; it sends nothing
+        // more until the replacement.
+        if adapter.process_key_event(';' as u32, 0, 0).handled {
+            adapter.output_succeeded();
+        }
+        adapter.set_surrounding_text(";", 1, 1);
+        assert!(
+            !adapter
+                .process_key_event(xkeysym::key::Shift_L, 0, 0)
+                .handled
+        );
+        let result = adapter.process_key_event('H' as u32, 0, 1);
+
+        assert!(result
+            .actions
+            .contains(&IbusAction::CommitText("Hello".into())));
+    }
+
+    #[test]
+    fn repeated_content_type_keeps_a_partial_trigger() {
+        let config =
+            Config::parse("[[expansion]]\ntrigger = ':sig'\nreplacement = 'Regards'\n").unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        let mut client = Client::default();
+        client.type_text(&mut adapter, ":si");
+        adapter.set_content_type(0, 0);
+        client.type_text(&mut adapter, "g");
+        assert_eq!(client.text(), "Regards");
+    }
+
+    #[test]
+    fn sensitive_fields_do_not_retain_surrounding_text() {
+        let config =
+            Config::parse("[[expansion]]\ntrigger = ':sig'\nreplacement = 'Regards'\n").unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        adapter.set_surrounding_text("hunter2", 7, 7);
+        assert!(adapter.surrounding.is_some());
+        // Password purpose.
+        adapter.set_content_type(8, 0);
+        assert!(adapter.surrounding.is_none());
+        adapter.set_surrounding_text("hunter2", 7, 7);
+        assert!(adapter.surrounding.is_none());
+        assert!(!format!("{:?}", SurroundingText::new("hunter2", 7, 7)).contains("hunter"));
     }
 
     #[test]

@@ -419,6 +419,93 @@ second line ünïcode"
     printf 'pasted=%s bytes; clipboard restored' "$(wc -c <"$case_dir/got.txt")"
 }
 
+session_clipboard_types_include() {
+    wl-paste --list-types 2>/dev/null | grep -Fxq "$1"
+}
+
+session_clipboard_is_empty() {
+    [ -z "$(wl-paste --list-types 2>/dev/null)" ]
+}
+
+scenario_terminal_paste_over_secret() {
+    # Opt-in: needs Konsole. A password manager left a secret on the
+    # clipboard, flagged with x-kde-passwordManagerHint. Paste must still
+    # deliver the replacement, and the clipboard must end up empty rather
+    # than holding the secret again.
+    if ! command -v konsole >/dev/null 2>&1 || ! command -v wl-copy >/dev/null 2>&1; then
+        printf 'konsole or wl-copy is not installed'
+        return 2
+    fi
+    [ -x "$bin/wx-e2e-secret-clip" ] || {
+        printf 'wx-e2e-secret-clip is not available'
+        return 2
+    }
+    e2e_extra_settings='terminal_apps = ["org.kde.konsole"]
+terminal_paste = "multiline"'
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";ml"
+replacement = "first line\nsecond line"
+EOF
+    e2e_extra_settings=''
+    out="$case_dir/terminal.bin"
+    : >"$out"
+    recorder="$case_dir/record.sh"
+    printf '#!/bin/sh\nstty -icanon -echo min 1\nexec cat > "%s"\n' "$out" >"$recorder"
+    chmod +x "$recorder"
+    QT_QPA_PLATFORM=wayland konsole --nofork --separate -e "$recorder" \
+        >>"$case_dir/konsole.log" 2>&1 &
+    konsole_pid=$!
+    sink_pids="$sink_pids $konsole_pid"
+    sleep 4
+    kill -0 "$konsole_pid" 2>/dev/null || {
+        printf 'Konsole did not start: %s' "$(tail -n 1 "$case_dir/konsole.log" | cut -c 1-200)"
+        return 2
+    }
+    "$bin/wx-e2e-secret-clip" "not-a-real-secret" >>"$case_dir/secret-clip.log" 2>&1 &
+    secret_pid=$!
+    sink_pids="$sink_pids $secret_pid"
+    wait_until 30 session_clipboard_types_include x-kde-passwordManagerHint || {
+        printf 'could not seed a password-manager clipboard selection'
+        return 2
+    }
+    activate org.kde.konsole || :
+    start_daemon || return 2
+    if ! wait_until 50 terminal_paste_active; then
+        printf 'WayExpand did not confirm Konsole paste mode before input'
+        return 2
+    fi
+    "$bin/wx-e2e-type" text ";ml" >>"$case_dir/type.log" 2>&1 || return 2
+    sleep 0.3
+    daemon_sees ";ml"
+    expected="first line
+second line"
+    expected_len=$(( $(printf '%s' "$expected" | wc -c) + 6 ))
+    wait_until 50 file_has_at_least "$out" "$expected_len"
+    sleep 0.5
+    tail -c +7 "$out" >"$case_dir/got.txt"
+    printf '%s' "$expected" >"$case_dir/expected.txt"
+    status=$(daemon_status 2>/dev/null || true)
+    printf '%s\n' "$status" >"$case_dir/status-after-input.txt"
+    if ! cmp -s "$case_dir/expected.txt" "$case_dir/got.txt"; then
+        failure=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_failure=//p')
+        printf 'pasted bytes differ: expected=%s got=%s (terminal_paste_last_failure=%s)' \
+            "$(wc -c <"$case_dir/expected.txt")" "$(wc -c <"$case_dir/got.txt")" \
+            "${failure:-unknown}"
+        return 1
+    fi
+    wait_until 30 session_clipboard_is_empty || {
+        printf 'the clipboard was not left empty after pasting over the secret: %s' \
+            "$(wl-paste --list-types 2>/dev/null | tr '\n' ' ')"
+        return 1
+    }
+    if kill -0 "$secret_pid" 2>/dev/null; then
+        printf 'the secret selection was never replaced'
+        return 1
+    fi
+    printf 'pasted=%s bytes; secret replaced and clipboard left empty' "$(wc -c <"$case_dir/got.txt")"
+}
+
 scenario_output_latency() {
     status=''
     profiles=''

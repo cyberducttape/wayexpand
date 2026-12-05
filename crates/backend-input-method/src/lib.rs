@@ -193,6 +193,48 @@ struct PendingKeyPassThrough {
     keycode: u32,
     modifiers: Modifiers,
     state: KeyEventState,
+    /// What the key means to the matcher once it has reached the client.
+    matcher: PassThroughMatcher,
+    /// What the key does to the retained surrounding-text model.
+    surrounding: PassThroughSurrounding,
+}
+
+impl PendingKeyPassThrough {
+    fn new(keycode: u32, modifiers: Modifiers, state: KeyEventState) -> Self {
+        Self {
+            keycode,
+            modifiers,
+            state,
+            matcher: PassThroughMatcher::Reset,
+            surrounding: PassThroughSurrounding::Keep,
+        }
+    }
+}
+
+/// The matcher event delivered after a passed-through key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassThroughMatcher {
+    /// An unknown effect on the document: end the current trigger.
+    Reset,
+    /// No effect on typed text (modifiers, and key releases that only
+    /// complete an earlier press).
+    Quiet,
+    /// Tab or Enter: a word boundary the client also acts on itself.
+    Delimiter(char),
+    /// A printable key passed through to keep it in order behind an
+    /// earlier pass-through key.
+    Text(char),
+}
+
+/// How a passed-through key changes the retained surrounding text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassThroughSurrounding {
+    Keep,
+    /// The client decides the key's effect (a cursor move, a submitted
+    /// form, auto-indentation): wait for its next report.
+    Invalidate,
+    /// The key inserts exactly this character at the cursor.
+    Insert(char),
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +334,21 @@ struct StateData {
     /// release is queued; teardown also inspects pending transitions because
     /// transport errors make delivery of the last event ambiguous.
     virtual_held_keys: Vec<u32>,
+    /// Held pass-through keys whose release is not a matcher boundary.
+    quiet_release_keys: Vec<u32>,
+    /// The grab's `repeat_info`: characters a second (0 disables) and the
+    /// delay before the first repeat, in milliseconds.
+    repeat_rate: i32,
+    repeat_delay: i32,
+    /// A held key this input method commits or deletes itself. Keys passed
+    /// through the virtual keyboard are repeated by the client instead.
+    key_repeat: Option<KeyRepeat>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyRepeat {
+    key: u32,
+    next_at: Instant,
 }
 
 impl StateData {
@@ -320,6 +377,10 @@ impl StateData {
             error: None,
             pending_key_pass_through: VecDeque::new(),
             virtual_held_keys: Vec::new(),
+            quiet_release_keys: Vec::new(),
+            repeat_rate: 25,
+            repeat_delay: 600,
+            key_repeat: None,
         }
     }
 
@@ -335,7 +396,13 @@ impl StateData {
 
     fn finish_protocol_batch(&mut self) {
         self.commit_serial = self.commit_serial.wrapping_add(1);
-        let focus_change = self.pending_sensitive.take();
+        // Clients re-send their content type with every state update. Only
+        // a change of sensitivity is a policy transition; repeating the
+        // same classification must not end a trigger being typed.
+        let focus_change = self
+            .pending_sensitive
+            .take()
+            .filter(|sensitive| *sensitive != self.sensitive_content);
         if let Some(sensitive) = focus_change {
             self.sensitive_content = sensitive;
         }
@@ -371,6 +438,7 @@ impl StateData {
     }
 
     fn activate(&mut self) {
+        self.key_repeat = None;
         self.keyboard_state = None;
         clear_surrounding_text(&mut self.surrounding_text);
         clear_surrounding_text(&mut self.pending_surrounding_text);
@@ -383,6 +451,7 @@ impl StateData {
     }
 
     fn deactivate(&mut self) {
+        self.key_repeat = None;
         self.keyboard_state = None;
         clear_surrounding_text(&mut self.surrounding_text);
         clear_surrounding_text(&mut self.pending_surrounding_text);
@@ -413,13 +482,14 @@ impl StateData {
                 .copied()
                 .collect::<Vec<_>>();
             self.virtual_held_keys.clear();
+            self.quiet_release_keys.clear();
             for keycode in held {
                 self.pending_key_pass_through
-                    .push_back(PendingKeyPassThrough {
+                    .push_back(PendingKeyPassThrough::new(
                         keycode,
-                        modifiers: Modifiers::default(),
-                        state: KeyEventState::Released,
-                    });
+                        Modifiers::default(),
+                        KeyEventState::Released,
+                    ));
                 self.events.push_back(InputEvent::Reset);
             }
             self.events.push_back(event);
@@ -443,11 +513,32 @@ impl StateData {
         self.events.push_back(event);
     }
 
+    #[cfg(test)]
     fn queue_virtual_key_event(
         &mut self,
         keycode: u32,
         modifiers: Modifiers,
         key_state: KeyEventState,
+    ) {
+        self.queue_virtual_key_event_as(
+            keycode,
+            modifiers,
+            key_state,
+            PassThroughMatcher::Reset,
+            PassThroughSurrounding::Keep,
+        );
+    }
+
+    /// Queue a physical key for the pass-through keyboard. `matcher` and
+    /// `surrounding` take effect when the key is delivered, after every
+    /// earlier event, so the client and the matcher see one order.
+    fn queue_virtual_key_event_as(
+        &mut self,
+        keycode: u32,
+        modifiers: Modifiers,
+        key_state: KeyEventState,
+        matcher: PassThroughMatcher,
+        surrounding: PassThroughSurrounding,
     ) {
         let held_index = self
             .virtual_held_keys
@@ -486,24 +577,52 @@ impl StateData {
             return;
         }
 
-        if should_queue {
-            match key_state {
-                KeyEventState::Pressed => self.virtual_held_keys.push(keycode),
-                KeyEventState::Released => {
-                    if let Some(index) = held_index {
-                        self.virtual_held_keys.remove(index);
+        if !should_queue {
+            // Nothing reaches the client. Unsupported keys still end the
+            // trigger, including repeat notifications that are represented
+            // by the held virtual key; quiet keys change nothing.
+            if matcher == PassThroughMatcher::Reset {
+                self.queue_event(InputEvent::Reset);
+            }
+            return;
+        }
+        let (matcher, surrounding) = match key_state {
+            KeyEventState::Pressed => {
+                self.virtual_held_keys.push(keycode);
+                if matcher != PassThroughMatcher::Reset {
+                    self.quiet_release_keys.push(keycode);
+                }
+                (matcher, surrounding)
+            }
+            KeyEventState::Released => {
+                if let Some(index) = held_index {
+                    self.virtual_held_keys.remove(index);
+                }
+                // Releasing a key that typed text, a delimiter or a
+                // modifier completes it; it does not end the trigger.
+                match self
+                    .quiet_release_keys
+                    .iter()
+                    .position(|held| *held == keycode)
+                {
+                    Some(index) => {
+                        self.quiet_release_keys.remove(index);
+                        (PassThroughMatcher::Quiet, PassThroughSurrounding::Keep)
                     }
+                    None => (matcher, PassThroughSurrounding::Keep),
                 }
             }
-            self.pending_key_pass_through
-                .push_back(PendingKeyPassThrough {
-                    keycode,
-                    modifiers,
-                    state: key_state,
-                });
-        }
-        // Unsupported keys are always a matcher boundary, including repeat
-        // notifications that are represented by the held virtual key.
+        };
+        self.pending_key_pass_through
+            .push_back(PendingKeyPassThrough {
+                keycode,
+                modifiers,
+                state: key_state,
+                matcher,
+                surrounding,
+            });
+        // The marker that delivers this key; `deliver_event` turns it into
+        // the key's matcher event.
         self.queue_event(InputEvent::Reset);
     }
 }
@@ -576,25 +695,78 @@ fn apply_compose_update(state: &mut StateData, update: ComposeUpdate) -> Compose
 }
 
 fn forward_commit(state: &mut StateData, connection: &Connection, text: &str) {
+    forward_commit_via(
+        state,
+        || connection.flush().map_err(|error| error.to_string()),
+        text,
+    );
+}
+
+fn forward_commit_via(
+    state: &mut StateData,
+    flush: impl FnOnce() -> Result<(), String>,
+    text: &str,
+) {
     if let Some(input_method) = state.input_method.as_ref() {
         input_method.commit_string(text.to_owned());
         input_method.commit(state.commit_serial);
-        match connection.flush() {
+        match flush() {
             Ok(()) => optimistic_commit(&mut state.surrounding_text, text),
             Err(error) => {
-                state.error = Some(InputMethodError::Transport(error.to_string()));
+                state.error = Some(InputMethodError::Transport(error));
             }
         }
     }
 }
 
 fn forward_delete(state: &mut StateData, connection: &Connection, before: u32, after: u32) {
+    forward_delete_via(
+        state,
+        || connection.flush().map_err(|error| error.to_string()),
+        before,
+        after,
+    );
+}
+
+fn forward_delete_via(
+    state: &mut StateData,
+    flush: impl FnOnce() -> Result<(), String>,
+    before: u32,
+    after: u32,
+) {
     if let Some(input_method) = state.input_method.as_ref() {
         input_method.delete_surrounding_text(before, after);
         input_method.commit(state.commit_serial);
-        if let Err(error) = connection.flush() {
-            state.error = Some(InputMethodError::Transport(error.to_string()));
+        match flush() {
+            Ok(()) => optimistic_delete(&mut state.surrounding_text, before, after),
+            Err(error) => {
+                clear_surrounding_text(&mut state.surrounding_text);
+                state.error = Some(InputMethodError::Transport(error));
+            }
         }
+    }
+}
+
+/// Grab output through the source's transport, for key repeats fired
+/// outside a dispatch callback.
+struct TransportOutput<'a>(&'a dyn WaylandEventTransport);
+
+impl protocol::GrabOutput for TransportOutput<'_> {
+    fn commit(&self, state: &mut StateData, text: &str) {
+        forward_commit_via(
+            state,
+            || self.0.flush().map_err(|error| error.to_string()),
+            text,
+        );
+    }
+
+    fn delete(&self, state: &mut StateData, before: u32, after: u32) {
+        forward_delete_via(
+            state,
+            || self.0.flush().map_err(|error| error.to_string()),
+            before,
+            after,
+        );
     }
 }
 
@@ -675,9 +847,9 @@ fn pass_through_pending_keys(
 fn pass_through_pending_key(
     pending_keys: &mut VecDeque<PendingKeyPassThrough>,
     injector: Option<&mut dyn TextInjector>,
-) -> Result<(), InputSourceError> {
+) -> Result<Option<PendingKeyPassThrough>, InputSourceError> {
     let Some(pending) = pending_keys.front().copied() else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(injector) = injector else {
         return Err(source_error(InputMethodError::PassThrough {
@@ -697,11 +869,49 @@ fn pass_through_pending_key(
             })
         })?;
     pending_keys.pop_front();
-    Ok(())
+    Ok(Some(pending))
+}
+
+/// Apply a delivered pass-through key's effects and return the matcher
+/// event it stands for, or `None` for a key the matcher ignores.
+fn after_pass_through(
+    surrounding: &mut Option<SurroundingText>,
+    delivered: Option<PendingKeyPassThrough>,
+) -> Option<InputEvent> {
+    let Some(delivered) = delivered else {
+        return Some(InputEvent::Reset);
+    };
+    match delivered.surrounding {
+        PassThroughSurrounding::Keep => {}
+        PassThroughSurrounding::Invalidate => {
+            // The client decides the key's effect, so nothing before the
+            // cursor is known any more. Text committed from here on lands
+            // directly before the cursor, so track only that suffix until
+            // the client reports again: a trigger typed right after a cursor
+            // move still matches without waiting for that report.
+            clear_surrounding_text(surrounding);
+            *surrounding = Some(SurroundingText {
+                text: Zeroizing::new(String::new()),
+                cursor: 0,
+                anchor: 0,
+            });
+        }
+        PassThroughSurrounding::Insert(character) => {
+            let mut encoded = [0; 4];
+            optimistic_commit(surrounding, character.encode_utf8(&mut encoded));
+        }
+    }
+    match delivered.matcher {
+        PassThroughMatcher::Reset => Some(InputEvent::Reset),
+        PassThroughMatcher::Quiet => None,
+        PassThroughMatcher::Delimiter(character) => Some(InputEvent::Delimiter(character)),
+        PassThroughMatcher::Text(character) => Some(InputEvent::TextChar(character)),
+    }
 }
 
 fn release_virtual_keys_from_state(state: &mut StateData, injector: Option<&mut dyn TextInjector>) {
     let held = std::mem::take(&mut state.virtual_held_keys);
+    state.quiet_release_keys.clear();
     if let Some(injector) = injector {
         let pending_flush_failed =
             pass_through_pending_keys(&mut state.pending_key_pass_through, Some(&mut *injector))
@@ -1085,9 +1295,30 @@ impl InputMethodSource {
             self.release_virtual_keys();
             return Err(source_error(error));
         }
-        if let Some(event) = self.state.events.pop_front() {
-            return self.deliver_event(event);
+        while let Some(event) = self.state.events.pop_front() {
+            if let Some(event) = self.deliver_event(event)? {
+                return Ok(Some(event));
+            }
         }
+        if protocol::fire_key_repeat(
+            &mut self.state,
+            &TransportOutput(self.transport.as_ref()),
+            Instant::now(),
+        ) {
+            if let Some(error) = self.state.error.take() {
+                self.release_virtual_keys();
+                return Err(source_error(error));
+            }
+            while let Some(event) = self.state.events.pop_front() {
+                if let Some(event) = self.deliver_event(event)? {
+                    return Ok(Some(event));
+                }
+            }
+        }
+        // Wake in time for the next repeat of a held key.
+        let timeout = self.state.key_repeat.map_or(timeout, |repeat| {
+            timeout.min(repeat.next_at.saturating_duration_since(Instant::now()))
+        });
         if let Err(error) = self.transport.flush() {
             self.release_virtual_keys();
             return Err(source_error(error));
@@ -1119,28 +1350,33 @@ impl InputMethodSource {
             self.release_virtual_keys();
             return Err(source_error(error));
         }
-        match self.state.events.pop_front() {
-            Some(event) => self.deliver_event(event),
-            None => Ok(None),
+        while let Some(event) = self.state.events.pop_front() {
+            if let Some(event) = self.deliver_event(event)? {
+                return Ok(Some(event));
+            }
         }
+        Ok(None)
     }
 
-    /// Hand a queued event to the caller. A `Reset` marks an unsupported key,
-    /// which is passed through before the matcher sees the boundary.
+    /// Hand a queued event to the caller. A `Reset` marks a pass-through
+    /// key, which reaches the client before the matcher sees what it means;
+    /// `None` is a key the matcher ignores.
     fn deliver_event(&mut self, event: InputEvent) -> Result<Option<InputEvent>, InputSourceError> {
-        if matches!(event, InputEvent::Reset) {
-            let injector = self
-                .key_pass_through
-                .as_mut()
-                .map(|injector| injector.as_mut() as &mut dyn TextInjector);
-            let result =
-                pass_through_pending_key(&mut self.state.pending_key_pass_through, injector);
-            if result.is_err() {
-                self.release_virtual_keys();
-            }
-            result?;
+        if !matches!(event, InputEvent::Reset) {
+            return Ok(Some(event));
         }
-        Ok(Some(event))
+        let injector = self
+            .key_pass_through
+            .as_mut()
+            .map(|injector| injector.as_mut() as &mut dyn TextInjector);
+        let result = pass_through_pending_key(&mut self.state.pending_key_pass_through, injector);
+        if result.is_err() {
+            self.release_virtual_keys();
+        }
+        Ok(after_pass_through(
+            &mut self.state.surrounding_text,
+            result?,
+        ))
     }
 }
 
@@ -1433,6 +1669,37 @@ fn optimistic_commit(surrounding: &mut Option<SurroundingText>, text: &str) {
     surrounding.anchor = new_cursor;
 }
 
+/// Mirror a forwarded `delete_surrounding_text(before, after)` in the
+/// retained model. A request that does not fit the model on UTF-8
+/// boundaries makes the model unusable until the client reports again.
+fn optimistic_delete(surrounding: &mut Option<SurroundingText>, before: u32, after: u32) {
+    let Some(model) = surrounding.as_mut() else {
+        return;
+    };
+    let range = (|| {
+        // The protocol counts bytes before and after the cursor; a
+        // selection is deleted by spanning it from the cursor.
+        let cursor = usize::try_from(model.cursor).ok()?;
+        let start = cursor.checked_sub(usize::try_from(before).ok()?)?;
+        let end = cursor.checked_add(usize::try_from(after).ok()?)?;
+        (end <= model.text.len()
+            && model.text.is_char_boundary(start)
+            && model.text.is_char_boundary(end))
+        .then_some(start..end)
+    })();
+    let Some(range) = range else {
+        clear_surrounding_text(surrounding);
+        return;
+    };
+    let Ok(cursor) = u32::try_from(range.start) else {
+        clear_surrounding_text(surrounding);
+        return;
+    };
+    replace_surrounding_range(&mut model.text, range, "");
+    model.cursor = cursor;
+    model.anchor = cursor;
+}
+
 fn optimistic_replace(
     surrounding: &mut Option<SurroundingText>,
     trigger: &str,
@@ -1474,13 +1741,13 @@ fn trigger_delete_length(
     trigger: &str,
 ) -> Result<u32, InjectorError> {
     if !surrounding_ends_with_trigger(surrounding, trigger) {
+        // The cursor moved, more text arrived, or the client's report is
+        // missing or stale. Nothing has been sent, and the connection is
+        // healthy: refuse this expansion without reconnecting.
         return Err(InjectorError {
             backend: SOURCE_NAME,
-            message: "surrounding text no longer matches the expansion trigger".into(),
-            // A fresh input-method session may receive current surrounding
-            // text, so this is safe to recover by reconnecting. Crucially, no
-            // delete or commit is sent before this validation succeeds.
-            retryable: true,
+            message: InjectorError::REFUSAL_TARGET_TEXT_MISMATCH.into(),
+            retryable: false,
         });
     }
     u32::try_from(trigger.len()).map_err(|_| InjectorError {
@@ -1555,21 +1822,10 @@ impl InputSource for InputMethodSource {
                 return Err(source_error(error));
             }
             if let Some(event) = self.state.events.pop_front() {
-                if matches!(event, InputEvent::Reset) {
-                    let injector = self
-                        .key_pass_through
-                        .as_mut()
-                        .map(|injector| injector.as_mut() as &mut dyn TextInjector);
-                    let result = pass_through_pending_key(
-                        &mut self.state.pending_key_pass_through,
-                        injector,
-                    );
-                    if result.is_err() {
-                        self.release_virtual_keys();
-                    }
-                    result?;
+                if let Some(event) = self.deliver_event(event)? {
+                    return Ok(event);
                 }
-                return Ok(event);
+                continue;
             }
             if let Err(error) = self.transport.dispatch(&mut self.state) {
                 self.release_virtual_keys();

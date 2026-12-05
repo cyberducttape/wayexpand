@@ -297,7 +297,7 @@ grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=input-method' \
     printf '%s\n' 'staged IBus unit does not use /usr/bin/wayexpand-daemon' >&2
     exit 1
 }
-grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=evdev --backend=libei --allow-evdev-sensitive-fields' \
+grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=evdev --allow-evdev-sensitive-fields' \
     "$staged_units/wayexpand-evdev.service" >/dev/null || {
     printf '%s\n' 'staged evdev unit does not use /usr/bin/wayexpand-daemon' >&2
     exit 1

@@ -612,8 +612,11 @@ pass-through path, because an exclusive keyboard grab without pass-through
 would swallow non-text keys. On Sway and Hyprland, WayExpand uses a
 same-client `zwp_virtual_keyboard_v1` for that path; those compositors exempt
 the input method's own virtual keyboard from its grab. Other supported
-compositors use libei/EIS. An explicitly configured `LIBEI_SOCKET` selects the
-libei path even on Sway or Hyprland. The headless Sway input-method lane in CI
+compositors use libei/EIS. A `LIBEI_SOCKET` that names an existing socket
+selects the libei path even on Sway or Hyprland; an empty variable, or one
+naming a socket that no longer exists, does not. Raw evdev capture follows
+the same rule when no `--backend` is given: the wlroots virtual keyboard on
+Sway and Hyprland, libei elsewhere. The headless Sway input-method lane in CI
 and the nested Hyprland lane exercise the virtual-keyboard path, but neither
 substitutes for physical-session and real-client certification.
 

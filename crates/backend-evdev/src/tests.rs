@@ -67,6 +67,7 @@ impl KeyboardLayoutProvider for TestLayoutProvider {
             layout: None,
             variant: None,
             options: None,
+            keymap: None,
         })
     }
 }
@@ -96,6 +97,7 @@ impl KeyboardLayoutProvider for DeviceSpecificLayoutProvider {
             layout: Some(layout.into()),
             variant: None,
             options: None,
+            keymap: None,
         })
     }
 }
@@ -222,6 +224,7 @@ fn layout_generation_change_resets_matcher_and_replays_held_modifiers() {
         layout: Some("us,de".into()),
         variant: None,
         options: None,
+        keymap: None,
     })));
     let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::clone(&snapshot))));
     source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 42, 1));
@@ -234,6 +237,7 @@ fn layout_generation_change_resets_matcher_and_replays_held_modifiers() {
         layout: Some("us,de".into()),
         variant: None,
         options: None,
+        keymap: None,
     });
     source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 1));
     let events = source.take_pending_events();
@@ -255,6 +259,7 @@ fn keyboard_disconnect_reloads_same_non_default_layout_before_matching() {
         layout: Some("de".into()),
         variant: None,
         options: None,
+        keymap: None,
     })));
     let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::clone(&snapshot))));
     let (reader_a, _writer_a) = UnixStream::pair().unwrap();
@@ -301,6 +306,7 @@ fn layout_change_preserves_locked_caps_state() {
         layout: Some("us,de".into()),
         variant: Some(",".into()),
         options: None,
+        keymap: None,
     })));
     let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::clone(&snapshot))));
     source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 58, 1));
@@ -316,6 +322,7 @@ fn layout_change_preserves_locked_caps_state() {
         layout: Some("us,de".into()),
         variant: Some(",".into()),
         options: None,
+        keymap: None,
     });
     source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 1));
     let events = source.take_pending_events();
@@ -1422,4 +1429,52 @@ fn pending_event_overflow_resets_the_queue_and_accepts_fresh_input() {
         source.pending,
         VecDeque::from([InputEvent::Reset, InputEvent::Text("recovered".into())])
     );
+}
+
+#[test]
+fn compositor_keymap_text_is_used_with_its_active_group() {
+    // Sway supplies a compiled keymap instead of RMLVO names. Group 1 of a
+    // "us,de" keymap is German, where the physical Y key types `z`.
+    let text = Keymap::new_from_names(
+        Context::new(0).unwrap(),
+        Some(xkbcommon_rs::xkb_keymap::RuleNames {
+            rules: Some("evdev".into()),
+            model: Some("pc105".into()),
+            layout: Some("us,de".into()),
+            variant: Some(",".into()),
+            options: None,
+        }),
+        0,
+    )
+    .unwrap()
+    .get_as_string(xkbcommon_rs::KeymapFormat::TextV1)
+    .unwrap();
+    let snapshot = Arc::new(Mutex::new(Some(KeyboardLayoutSnapshot {
+        generation: 7,
+        group: 1,
+        rules: None,
+        model: None,
+        layout: None,
+        variant: None,
+        options: None,
+        keymap: Some(Arc::from(text)),
+    })));
+    let mut source = source_with_provider(Box::new(MutableLayoutProvider(Arc::clone(&snapshot))));
+
+    source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 1));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('z')));
+    source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 0));
+    source.take_pending_events();
+
+    // Switching to group 0 (a new generation) types `y` again.
+    if let Some(current) = snapshot.lock().unwrap().as_mut() {
+        current.generation = 8;
+        current.group = 0;
+    }
+    source.translate(evdev::InputEvent::new(evdev::EventType::KEY.0, 21, 1));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('y')));
 }

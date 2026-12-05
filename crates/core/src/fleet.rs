@@ -601,6 +601,13 @@ impl FleetConfig {
                 toml::to_string(policy)
                     .unwrap_or_default()
                     .hash(&mut hasher);
+                // Metadata cannot tell apart two same-length writes within
+                // one coarse filesystem timestamp tick. The signer list is
+                // small trust material, so a revocation must never hide
+                // behind that: include its content.
+                if policy.require_signed_packs {
+                    signer_file_content(Path::new(&policy.pack_signers_file)).hash(&mut hasher);
+                }
                 hasher.finish()
             }
             Err(error) => {
@@ -977,6 +984,22 @@ impl FleetConfig {
 struct FailurePathSnapshot {
     paths: Vec<PathBuf>,
     truncated: bool,
+}
+
+/// Largest signer file whose content is hashed into the policy signature. A
+/// larger one is still covered by its metadata.
+const MAX_SIGNER_FILE_SIGNATURE_BYTES: u64 = 1024 * 1024;
+
+/// The pack signer file's bytes for the fleet signature, or `None` when it
+/// is missing, unreadable, or too large to read on every poll.
+fn signer_file_content(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SIGNER_FILE_SIGNATURE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_SIGNER_FILE_SIGNATURE_BYTES).then_some(bytes)
 }
 
 fn best_effort_failure_paths(roots: impl IntoIterator<Item = PathBuf>) -> FailurePathSnapshot {
