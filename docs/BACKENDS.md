@@ -171,13 +171,14 @@ keystroke_max_chars = 1000   # explicit opt-in to longer paced output
 ```
 
 Automatic non-atomic trigger replacement requires compatibility consent and is
-bounded by `keystroke_max_chars` (8 characters by default). The IBus route
-commits a replacement in one request and uses `ibus_commit_max_chars`
-(4096 by default) instead. Raising this value
-allows longer replacement output on routes that support it, but does not make
-that output atomic or reversible. The planner previews a route-native,
-manual-paste, or paced-key strategy from active daemon capabilities and
-compatibility consent.
+bounded by `keystroke_max_chars` (8 characters by default). IBus uses
+`ibus_commit_max_chars` (4096 by default) to bound the replacement text in its
+`CommitText` signal. Trigger deletion and text commitment are separate D-Bus
+signals, so this limit is not a typing-time budget and does not make IBus
+replacement atomic or reversible. Raising it allows longer replacement output
+only where the route and compatibility policy permit it. The planner previews
+a route-native, manual-paste, or paced-key strategy from active daemon
+capabilities and compatibility consent.
 The GUI estimates the whole transaction, including trigger erasure,
 replacement text, delimiter handling, and a conservative cursor-travel bound.
 These estimates use advertised throughput; they are not certified latency
@@ -440,6 +441,26 @@ allows the match once a `WindowChanged` event has reported a window matching
 the selected operator. Unfiltered
 expansions are entirely unaffected.
 
+On COSMIC, `wayexpand-backend-cosmic-window` reads the compositor's own
+Wayland protocols, available to every unsandboxed client:
+`ext_foreign_toplevel_list_v1` names each window (app ID, title, stable
+identifier) and `zcosmic_toplevel_info_v1` (version 2 or later, bindings
+generated from the vendored, permissively licensed protocol XML) reports each
+window's state. The single window whose state is `activated` is the focused
+one; no activated window (the desktop) or more than one reports no window,
+so app filters fail closed. cosmic-comp keeps the window beneath a
+keyboard-interactive layer surface (launcher, app library, applet popup)
+activated, so the tracker cannot see focus move to one; see the
+[certification matrix](CERTIFICATION_MATRIX.md) for this limitation.
+
+On niri, `crates/backend-ipc-window` reads the newline-delimited JSON event
+stream on `$NIRI_SOCKET` (implemented directly; the `niri-ipc` crate is
+GPL-licensed). The stream begins with a replay of the window list, the
+overview state and the configuration status, which marks the end of the
+initial snapshot. niri reports no focused window while a layer-shell
+surface has keyboard focus, and the tracker reports none while the overview
+is open, so app filters fail closed in both cases.
+
 Wlroots compositor support via `wlr-foreign-toplevel-management-unstable-v1`
 is not currently shipped. A previous prototype was removed from the production
 workspace because its constructor was disabled and its event-loop/lifetime
@@ -473,12 +494,32 @@ Wayland loads a newly installed extension at the next login, which setup and
 `gnome-e2e`) runs the extension and tracker in a private, headless GNOME
 Shell.
 
-## wlroots virtual keyboard and uinput
+## uinput output (opt-in)
+
+WayExpand can use Linux `/dev/uinput` as an output-only virtual keyboard by
+selecting `--backend=uinput`. It translates text using the current compositor
+XKB layout and fails closed when that layout is unavailable or a character
+cannot be represented. The evdev capture source excludes WayExpand's own
+virtual device to prevent feedback.
+
+On GNOME, an explicitly opted-in compatibility setup is `--source=evdev
+--backend=uinput`. This is **not** a GNOME input-method integration: evdev
+observes raw keyboard events globally and cannot detect password fields, while
+uinput key events are not an atomic text-commit operation. The route therefore
+retains the existing sensitive-field acknowledgment and explicit compatibility
+mode requirements. Do not enable it as a workaround for focus verification or
+use it where raw capture is unacceptable. No udev permission is installed or
+granted automatically; `/dev/uinput` must already be writable by the daemon.
+
+Other users may select the same output backend when their system grants access
+to `/dev/uinput`. The default backend selection is unchanged.
+
+## wlroots virtual keyboard
 
 These are fallback or compositor-specific mechanisms. Virtual-keyboard support
 does not automatically provide global input capture. uinput requires explicit
-permissions and layout-aware key event handling, so it must not be described as
-Unicode-safe text insertion without further translation logic.
+permissions and is limited to characters represented by the active layout; it
+refuses unsupported text rather than guessing a key sequence.
 
 WayExpand now contains a real `wayexpand-backend-wlroots` output crate. It
 connects through `wayland-client`, discovers `wl_seat` and

@@ -489,7 +489,8 @@ Diagnostic output suitable for health checks and monitoring systems.
     "input_method_v2": {"status": "unavailable", "detail": "input-method-v2 manager and Wayland seat probe"},
     "wlroots_virtual_keyboard": {"status": "available", "detail": "zwp_virtual_keyboard_manager_v1 probe"},
     "kwin_window_tracker": {"status": "available", "detail": "KWin scripting D-Bus probe"},
-    "compositor_ipc_window_tracker": {"status": "not_applicable", "detail": "Sway or Hyprland IPC socket probe"}
+    "compositor_ipc_window_tracker": {"status": "not_applicable", "detail": "Sway, Hyprland or niri IPC socket probe"},
+    "cosmic_window_tracker": {"status": "not_applicable", "detail": "COSMIC toplevel-info and ext-foreign-toplevel-list probe"}
   },
   "automatic_selection": {
     "source": "stdin",

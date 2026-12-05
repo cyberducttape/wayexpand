@@ -966,8 +966,11 @@ impl GuiApp {
             // bounded D-Bus calls and a total readiness deadline,
             // but a slow session bus can still consume several
             // seconds. The receiver is polled below on every frame.
+            use wayexpand_backend_cosmic_window::CosmicWindowTracker;
             use wayexpand_backend_gnome_window::GnomeWindowTracker;
-            use wayexpand_backend_ipc_window::{HyprlandWindowTracker, SwayWindowTracker};
+            use wayexpand_backend_ipc_window::{
+                HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker,
+            };
             use wayexpand_backend_kwin_window::KwinWindowTracker;
             use wayexpand_backend_selection::WindowTrackerKind;
             use wayexpand_core::WindowTracker;
@@ -1002,8 +1005,9 @@ impl GuiApp {
             let spawned = thread::Builder::new()
                 .name("wayexpand-app-detection".into())
                 .spawn(move || {
-                    // KWin on Plasma, the WayExpand extension on GNOME, and the
-                    // compositor's IPC socket on Sway and Hyprland.
+                    // KWin on Plasma, the WayExpand extension on GNOME, the
+                    // compositor's IPC socket on Sway, Hyprland and niri, and
+                    // COSMIC's toplevel protocols on COSMIC.
                     let detection = match WindowTrackerKind::for_session() {
                         Some(WindowTrackerKind::Kwin) => detect_with(
                             KwinWindowTracker::new_cancellable(Some(&worker_cancel)),
@@ -1019,6 +1023,17 @@ impl GuiApp {
                         ),
                         Some(WindowTrackerKind::Hyprland) => detect_with(
                             HyprlandWindowTracker::new_cancellable(Some(&worker_cancel)),
+                            &worker_cancel,
+                        ),
+                        Some(WindowTrackerKind::Niri) => detect_with(
+                            NiriWindowTracker::new_cancellable(Some(&worker_cancel)),
+                            &worker_cancel,
+                        ),
+                        Some(WindowTrackerKind::Cosmic) => detect_with(
+                            CosmicWindowTracker::new_cancellable_with_titles(
+                                Some(&worker_cancel),
+                                false,
+                            ),
                             &worker_cancel,
                         ),
                         None => AppDetection::Unavailable,

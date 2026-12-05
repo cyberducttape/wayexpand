@@ -1191,7 +1191,8 @@ impl BackendKind {
             Self::InputMethodV2 => Some("input-method-v2"),
             Self::Libei => Some("libei"),
             Self::WlrootsVirtualKeyboard => Some("wlroots"),
-            Self::Evdev | Self::Uinput | Self::Clipboard | Self::WindowTracker => None,
+            Self::Uinput => Some("uinput"),
+            Self::Evdev | Self::Clipboard | Self::WindowTracker => None,
         }
     }
 }
@@ -1413,10 +1414,7 @@ fn discover_evdev() -> (BackendState, String) {
 fn discover_uinput() -> (BackendState, String) {
     let path = Path::new("/dev/uinput");
     match OpenOptions::new().write(true).open(path) {
-        Ok(_) => (
-            BackendState::NotImplemented,
-            "/dev/uinput is writable, but the uinput backend is not implemented".into(),
-        ),
+        Ok(_) => (BackendState::Available, "/dev/uinput is writable; select --backend=uinput explicitly. This is output only and raw evdev capture still requires separate consent.".into()),
         Err(error) if path.exists() => (
             BackendState::RequiresPermission,
             format!("/dev/uinput exists but is not writable: {error}"),
@@ -1848,7 +1846,7 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_backends_are_not_reported_as_available() {
+    fn uinput_availability_reflects_device_permissions() {
         let statuses = discover_backends();
         let uinput = statuses
             .iter()
@@ -1859,7 +1857,8 @@ mod tests {
             .find(|status| status.kind == BackendKind::Clipboard)
             .expect("clipboard status is always reported");
 
-        assert_ne!(uinput.state, BackendState::Available);
+        let uinput_writable = OpenOptions::new().write(true).open("/dev/uinput").is_ok();
+        assert_eq!(uinput.state == BackendState::Available, uinput_writable);
         assert_eq!(clipboard.state, BackendState::NotImplemented);
     }
 

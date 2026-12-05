@@ -4,6 +4,20 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- niri support. Setup recommends input-method-v2 with key pass-through on
+  the input method's own virtual keyboard. A new niri tracker makes
+  `app_filter` work over `$NIRI_SOCKET`; a launcher or other layer surface
+  with keyboard focus, and the overview, report no window. Raw evdev
+  capture is not offered on niri yet (no keyboard layout source). A nested
+  developer test, `scripts/test-niri-e2e.sh`, covers both routes.
+- COSMIC (cosmic-comp) support. Setup recommends input-method-v2, which
+  passes other keys through the input method's own virtual keyboard as on
+  Sway and Hyprland. A new COSMIC window tracker makes `app_filter` work
+  through `ext-foreign-toplevel-list-v1` and COSMIC's toplevel-info protocol.
+  The launcher, app library and panel popups are not seen as focus changes,
+  because COSMIC keeps the window beneath them activated. Raw evdev capture
+  is not offered on COSMIC yet (no keyboard layout source). A nested
+  developer test, `scripts/test-cosmic-e2e.sh`, covers both routes.
 - IBus no longer drops its surrounding-text model after a key the client
   applies itself. Space and punctuation are passed through to the client,
   so the first character of a trigger such as `;sig` or `:date` discarded

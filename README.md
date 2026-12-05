@@ -87,7 +87,7 @@ Check the likely setup path for your desktop before choosing an integration:
 | GNOME Shell 49 | GNOME extension support is not declared | German and French layout switching has not been verified in a real GNOME 49 session. Do not treat the extension route as working; Quick Picker can copy snippets for manual paste when policy permits. |
 | Another GNOME Shell major | GNOME extension support is not declared | Compatibility is unknown. Check the setup guide before enabling an integration; Quick Picker can copy snippets for manual paste when policy permits. |
 | KDE Plasma / Wayland | Guided IBus setup; KWin tracking where available | Setup checks this session, but no route is production-certified. Verify in each target application. |
-| Sway, Hyprland, or another Wayland desktop | Session-dependent or experimental route | Setup checks live capabilities. Use Quick Picker copy-and-paste if no route is available and policy permits copying. |
+| Sway, Hyprland, COSMIC, niri, or another Wayland desktop | Session-dependent or experimental route | Setup checks live capabilities. Use Quick Picker copy-and-paste if no route is available and policy permits copying. |
 
 On GNOME, check the installed Shell version with `gnome-shell --version` and
 match it to the table before starting setup. Per-application GNOME results
@@ -292,7 +292,7 @@ written as `{{{{ … }}}}`. See [Templates](docs/TEMPLATES.md).
   `compatibility_mode`. Recommended mode configures the highest-ranked route
   that is available and allowed by policy: certified routes first, then
   input-method-v2 (when key pass-through is available: libei, or the input
-  method's own virtual keyboard on Sway and Hyprland), then IBus; it
+  method's own virtual keyboard on Sway, Hyprland, COSMIC and niri), then IBus; it
   never automatically selects evdev or another globally observing path. See
   [Insertion guarantees](SECURITY.md#insertion-guarantees).
 

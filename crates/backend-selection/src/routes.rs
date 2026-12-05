@@ -448,6 +448,16 @@ fn route_availability(
         _ if route.requires_raw_input() && !capabilities.has_dev_input => {
             Err("no readable /dev/input keyboard")
         }
+        // The daemon has no keyboard layout source for these desktops, so raw
+        // keys would stay untranslated and nothing would ever match.
+        _ if route.requires_raw_input()
+            && matches!(
+                capabilities.compositor,
+                Compositor::Cosmic | Compositor::Niri
+            ) =>
+        {
+            Err("raw evdev capture has no keyboard layout source for this desktop yet")
+        }
         "kde-evdev-libei"
             if !libei_reachable
                 && !matches!(

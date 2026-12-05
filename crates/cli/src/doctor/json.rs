@@ -397,6 +397,7 @@ pub(crate) fn protocol_probe_report(
         capabilities.compositor,
         wayexpand_backend_selection::Compositor::Sway
             | wayexpand_backend_selection::Compositor::Hyprland
+            | wayexpand_backend_selection::Compositor::Niri
     );
     let ipc_window_tracker = if !wayland || !ipc_desktop {
         "not_applicable"
@@ -405,6 +406,14 @@ pub(crate) fn protocol_probe_report(
     } else {
         "unavailable"
     };
+    let cosmic_window_tracker =
+        if !wayland || capabilities.compositor != wayexpand_backend_selection::Compositor::Cosmic {
+            "not_applicable"
+        } else if capabilities.has_window_tracker {
+            "available"
+        } else {
+            "unavailable"
+        };
     serde_json::json!({
         "input_method_v2": {
             "status": wayland_probe(capabilities.has_input_method_v2),
@@ -420,7 +429,11 @@ pub(crate) fn protocol_probe_report(
         },
         "compositor_ipc_window_tracker": {
             "status": ipc_window_tracker,
-            "detail": "Sway or Hyprland IPC socket probe",
+            "detail": "Sway, Hyprland or niri IPC socket probe",
+        },
+        "cosmic_window_tracker": {
+            "status": cosmic_window_tracker,
+            "detail": "COSMIC toplevel-info and ext-foreign-toplevel-list probe",
         },
     })
 }

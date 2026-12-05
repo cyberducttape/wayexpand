@@ -125,6 +125,7 @@ fn doctor_protocol_probe_report_distinguishes_available_and_missing_globals() {
     for compositor in [
         wayexpand_backend_selection::Compositor::Sway,
         wayexpand_backend_selection::Compositor::Hyprland,
+        wayexpand_backend_selection::Compositor::Niri,
     ] {
         let tracked = wayexpand_backend_selection::Capabilities {
             has_window_tracker: true,
@@ -138,7 +139,7 @@ fn doctor_protocol_probe_report_distinguishes_available_and_missing_globals() {
         );
         assert_eq!(
             probes["kwin_window_tracker"]["status"], "not_applicable",
-            "a Sway or Hyprland tracker is not the KWin bridge"
+            "a Sway, Hyprland or niri tracker is not the KWin bridge"
         );
         let untracked = wayexpand_backend_selection::Capabilities {
             compositor,
@@ -149,7 +150,24 @@ fn doctor_protocol_probe_report_distinguishes_available_and_missing_globals() {
             probes["compositor_ipc_window_tracker"]["status"],
             "unavailable"
         );
+        assert_eq!(probes["cosmic_window_tracker"]["status"], "not_applicable");
     }
+
+    let cosmic = wayexpand_backend_selection::Capabilities {
+        has_window_tracker: true,
+        compositor: wayexpand_backend_selection::Compositor::Cosmic,
+        ..Default::default()
+    };
+    let probes = protocol_probe_report(&cosmic, true);
+    assert_eq!(probes["cosmic_window_tracker"]["status"], "available");
+    assert_eq!(
+        probes["compositor_ipc_window_tracker"]["status"], "not_applicable",
+        "COSMIC's tracker is a Wayland protocol, not an IPC socket"
+    );
+    assert_eq!(
+        protocol_probe_report(&cosmic, false)["cosmic_window_tracker"]["status"],
+        "not_applicable"
+    );
 }
 
 #[test]

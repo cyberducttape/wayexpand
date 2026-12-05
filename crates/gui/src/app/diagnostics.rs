@@ -1721,6 +1721,8 @@ impl GuiApp {
                     wayexpand_backend_selection::Compositor::Gnome => Some("gnome-wayland"),
                     wayexpand_backend_selection::Compositor::Sway => Some("sway"),
                     wayexpand_backend_selection::Compositor::Hyprland => Some("hyprland"),
+                    wayexpand_backend_selection::Compositor::Cosmic => Some("cosmic"),
+                    wayexpand_backend_selection::Compositor::Niri => Some("niri"),
                     _ => None,
                 });
             if let Some(profile) =

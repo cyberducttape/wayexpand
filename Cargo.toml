@@ -13,6 +13,7 @@ members = [
     "crates/backend-kwin-window",
     "crates/backend-gnome-window",
     "crates/backend-ipc-window",
+    "crates/backend-cosmic-window",
     "crates/backend-selection",
     "crates/backend-ibus",
     "crates/action-broker",
@@ -53,6 +54,7 @@ sha2 = "0.11"
 notify = "9.0"
 unicode-width = "0.2"
 wayland-client = "0.31"
+wayland-scanner = "0.31"
 wayland-protocols = "0.32.13"
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }

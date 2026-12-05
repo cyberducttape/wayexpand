@@ -15,8 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tracing::{info, warn};
+use wayexpand_backend_cosmic_window::CosmicWindowTracker;
 use wayexpand_backend_gnome_window::GnomeWindowTracker;
-use wayexpand_backend_ipc_window::{HyprlandWindowTracker, SwayWindowTracker};
+use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker};
 use wayexpand_backend_kwin_window::KwinWindowTracker;
 use wayexpand_backend_selection::WindowTrackerKind;
 use wayexpand_core::{
@@ -306,6 +307,18 @@ pub fn spawn_window_tracker(
     } else if kind == WindowTrackerKind::Hyprland {
         receiver
             .set_focus_verifier(|| HyprlandWindowTracker::query_focused_window().ok().flatten());
+    } else if kind == WindowTrackerKind::Niri {
+        receiver.set_focus_verifier(move || {
+            NiriWindowTracker::query_focused_window(requires_titles)
+                .ok()
+                .flatten()
+        });
+    } else if kind == WindowTrackerKind::Cosmic {
+        receiver.set_focus_verifier(move || {
+            CosmicWindowTracker::query_focused_window(requires_titles)
+                .ok()
+                .flatten()
+        });
     }
     let connected = Arc::new(AtomicBool::new(false));
     let supervisor_connected = Arc::clone(&connected);
@@ -379,6 +392,30 @@ pub fn spawn_window_tracker(
                 kind.label(),
                 HyprlandWindowTracker::probe,
                 HyprlandWindowTracker::new_with_titles,
+                supervisor_requirements,
+                TrackerConnectionState {
+                    connected: supervisor_connected,
+                    diagnostics: supervisor_diagnostics,
+                },
+            ),
+            WindowTrackerKind::Niri => supervise_window_tracker(
+                sender,
+                supervisor_stop,
+                kind.label(),
+                NiriWindowTracker::probe,
+                NiriWindowTracker::new_with_titles,
+                supervisor_requirements,
+                TrackerConnectionState {
+                    connected: supervisor_connected,
+                    diagnostics: supervisor_diagnostics,
+                },
+            ),
+            WindowTrackerKind::Cosmic => supervise_window_tracker(
+                sender,
+                supervisor_stop,
+                kind.label(),
+                CosmicWindowTracker::probe,
+                CosmicWindowTracker::new_with_titles,
                 supervisor_requirements,
                 TrackerConnectionState {
                     connected: supervisor_connected,

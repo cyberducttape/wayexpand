@@ -26,6 +26,7 @@ serde_json.workspace = true
 wayexpand-process-supervisor = { path = "../process-supervisor" }
 wayexpand-backend-gnome-window = { path = "../backend-gnome-window" }
 wayexpand-backend-ipc-window = { path = "../backend-ipc-window" }
+wayexpand-backend-cosmic-window = { path = "../backend-cosmic-window" }
 wayexpand-backend-kwin-window = { path = "../backend-kwin-window" }
 
 [dev-dependencies]
