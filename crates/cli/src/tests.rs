@@ -1599,14 +1599,29 @@ fn setup_modes_respect_runtime_backend_policy_names() {
         has_dev_input: true,
         ..Default::default()
     };
+    // Input-method-v2 cannot run without its key pass-through (libei
+    // here), so allowing it alone does not allow the route.
     let input_method_only = OrganizationPolicy {
         safe_mode: true,
         allowed_backends: vec!["input-method-v2".into()],
         ..Default::default()
     };
+    assert!(setup_backend_for_mode("experimental", &capabilities, &input_method_only).is_err());
+    let input_method_with_pass_through = OrganizationPolicy {
+        allowed_backends: vec!["input-method-v2".into(), "libei".into()],
+        ..input_method_only.clone()
+    };
     assert_eq!(
-        setup_backend_for_mode("experimental", &capabilities, &input_method_only).unwrap(),
+        setup_backend_for_mode(
+            "experimental",
+            &capabilities,
+            &input_method_with_pass_through
+        )
+        .unwrap(),
         "input-method"
+    );
+    assert!(
+        setup_backend_for_mode("maximum", &capabilities, &input_method_with_pass_through).is_ok()
     );
     assert!(setup_backend_for_mode("maximum", &capabilities, &input_method_only).is_err());
     let exclusive_only = OrganizationPolicy {
