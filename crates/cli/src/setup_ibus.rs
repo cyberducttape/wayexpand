@@ -2635,7 +2635,6 @@ pub(crate) fn configure_evdev_apps_only() -> Result<()> {
             }
             wait_for_ibus_evdev_handoff(ibus_generation_before, config_changed)?;
         }
-        enable_user_service(UserService::Evdev.unit())?;
         start_companion(UserService::Evdev)
     });
     if let Err(error) = applied {
