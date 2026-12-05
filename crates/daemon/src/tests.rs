@@ -1289,6 +1289,66 @@ fn evdev_folds_fast_follow_up_typing_into_the_replacement() {
     assert_eq!(results[0].folded_suffix_chars, 4);
 }
 
+fn evdev_key(name: &str, shift: bool, ctrl: bool) -> InputEvent {
+    InputEvent::Key(wayexpand_core::KeyChord {
+        modifiers: wayexpand_core::Modifiers {
+            shift,
+            ctrl,
+            ..Default::default()
+        },
+        key: name.into(),
+    })
+}
+
+#[test]
+fn evdev_folds_follow_up_typing_as_the_evdev_source_reports_it() {
+    // Evdev queues a chord before each key's text: "Hi " typed with Shift.
+    let mut results = vec![folded_follow_up_result()];
+    let mut follow_up = vec![
+        evdev_key("SHIFT_L", false, false),
+        evdev_key("H", true, false),
+        InputEvent::TextChar('H'),
+        evdev_key("I", false, false),
+        InputEvent::TextChar('i'),
+        evdev_key("SPACE", false, false),
+        InputEvent::Delimiter(' '),
+    ];
+
+    assert!(crate::events::fold_evdev_follow_up_text(
+        &mut results,
+        &mut follow_up
+    ));
+    assert!(follow_up.is_empty());
+    assert_eq!(results[0].insert, "AB Hi ");
+}
+
+#[test]
+fn evdev_does_not_fold_shortcuts_or_editing_keys_after_a_trigger() {
+    let mut results = vec![folded_follow_up_result()];
+    let mut follow_up = vec![
+        evdev_key("H", false, false),
+        InputEvent::TextChar('h'),
+        evdev_key("C", false, true),
+    ];
+    assert!(!crate::events::fold_evdev_follow_up_text(
+        &mut results,
+        &mut follow_up
+    ));
+    assert_eq!(follow_up.len(), 3, "unfolded input is kept for replay");
+
+    let mut follow_up = vec![evdev_key("BACKSPACE", false, false), InputEvent::Backspace];
+    assert!(!crate::events::fold_evdev_follow_up_text(
+        &mut results,
+        &mut follow_up
+    ));
+    let mut follow_up = vec![evdev_key("LEFT", false, false), InputEvent::Reset];
+    assert!(!crate::events::fold_evdev_follow_up_text(
+        &mut results,
+        &mut follow_up
+    ));
+    assert_eq!(results[0].insert, "AB");
+}
+
 #[test]
 fn evdev_drops_follow_up_with_editing_keys_or_too_much_text() {
     let mut results = vec![folded_follow_up_result()];

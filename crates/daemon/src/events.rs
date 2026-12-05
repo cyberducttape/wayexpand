@@ -391,11 +391,24 @@ pub(crate) fn fold_evdev_follow_up_text(
     results: &mut [ExpansionResult],
     follow_up: &mut Vec<InputEvent>,
 ) -> bool {
+    // Evdev reports every key press as a chord followed by the text it
+    // typed. Chords without Ctrl, Alt or Super only accompany that text (or
+    // a key whose effect arrives as its own Backspace or Reset event, which
+    // still refuses the fold), so they carry nothing to replay.
+    let plain_chord = |event: &InputEvent| {
+        matches!(event, InputEvent::Key(chord)
+            if !chord.modifiers.ctrl && !chord.modifiers.alt && !chord.modifiers.super_key)
+    };
+    let typed = follow_up
+        .iter()
+        .filter(|event| matches!(event, InputEvent::TextChar(_) | InputEvent::Delimiter(_)))
+        .count();
     if results.is_empty()
-        || follow_up.len() > MAX_FOLDED_FOLLOW_UP_CHARS
-        || !follow_up
-            .iter()
-            .all(|event| matches!(event, InputEvent::TextChar(_) | InputEvent::Delimiter(_)))
+        || typed > MAX_FOLDED_FOLLOW_UP_CHARS
+        || !follow_up.iter().all(|event| {
+            matches!(event, InputEvent::TextChar(_) | InputEvent::Delimiter(_))
+                || plain_chord(event)
+        })
     {
         return false;
     }
