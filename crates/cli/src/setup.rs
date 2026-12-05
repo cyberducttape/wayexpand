@@ -343,17 +343,13 @@ pub(crate) fn evdev_consent_marker() -> Option<PathBuf> {
 
 pub(crate) fn enable_user_service(service: &str) -> Result<()> {
     // `systemctl cat` prints the whole unit; only its exit status matters.
-    let installed = {
-        let mut command = Command::new("systemctl");
-        command
-            .args(["--user", "cat", service])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        command
-            .status()
-            .map_err(|error| anyhow::anyhow!("could not start systemctl: {error}"))?
-    };
+    let (installed, _) =
+        crate::setup_ibus::command_output_with_status("systemctl", &["--user", "cat", service])
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+            "could not check user service {service}: systemctl did not respond within 5 seconds"
+        )
+            })?;
     if !installed.success() {
         bail!("user service {service} is not installed; run the WayExpand installer first")
     }
