@@ -51,6 +51,17 @@ fn finding(
     }
 }
 
+fn ibus_field_cannot_replace_finding() -> DiagnosticFinding {
+    finding(
+        "WX-IBUS-008",
+        Severity::Warning,
+        Component::Ibus,
+        "This text field does not let WayExpand safely replace the trigger",
+        ["WayExpand can hear typing here, but cannot safely change the field's text."],
+        ["Try the same trigger in another text field. To use this field, open Quick Picker and copy a snippet to paste yourself."],
+    )
+}
+
 /// Explain a terminal-only capture refusal without publishing application
 /// identity. The focus CLI can provide more detail on request, but the normal
 /// debug report must remain safe to attach to support tickets.
@@ -392,14 +403,7 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
         && !plasma_environment_blocked
         && !ibus_input_path_blocked
     {
-        findings.push(finding(
-            "WX-IBUS-008",
-            Severity::Warning,
-            Component::Ibus,
-            "IBus received normal-field input but no usable surrounding text",
-            ["The client cannot confirm which text would be replaced; automatic trigger replacement remains disabled for this field."],
-            ["Use a text field that reports surrounding text, or open Quick Picker and copy a plain-text snippet for manual paste. Run `wayexpand ibus status --json` to retest."],
-        ));
+        findings.push(ibus_field_cannot_replace_finding());
     }
     if let Some(daemon) = &daemon {
         if let Some(scope_finding) = focused_scope_finding(daemon) {
@@ -939,8 +943,9 @@ pub(crate) fn print(report: &serde_json::Value, json: bool, details: bool) -> an
 mod tests {
     use super::{
         compositor_focus_finding, concise_summary, focused_scope_finding,
-        ipc_window_tracker_environment_finding, kwin_bridge_finding, wayfire_input_method_finding,
-        wayfire_layer_focus_finding, Component, Severity,
+        ibus_field_cannot_replace_finding, ipc_window_tracker_environment_finding,
+        kwin_bridge_finding, wayfire_input_method_finding, wayfire_layer_focus_finding, Component,
+        Severity,
     };
     use wayexpand_backend_ibus::chain::{IbusCheck, IbusCheckState};
 
@@ -1103,6 +1108,17 @@ mod tests {
         assert!(summary.contains("Next: Run setup"));
         assert!(!summary.contains("Low priority"));
         assert!(!summary.contains("Other action"));
+    }
+
+    #[test]
+    fn ibus_field_diagnostic_uses_plain_language_and_a_manual_fallback() {
+        let finding = ibus_field_cannot_replace_finding();
+        assert!(finding.summary.contains("text field"));
+        assert!(!finding.summary.contains("IBus"));
+        assert!(!finding.summary.contains("surrounding"));
+        assert!(finding.suggested_actions[0].contains("Quick Picker"));
+        assert!(!finding.suggested_actions[0].contains("IBus"));
+        assert!(!finding.suggested_actions[0].contains("surrounding"));
     }
 
     #[test]
