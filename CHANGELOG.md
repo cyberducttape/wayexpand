@@ -12,6 +12,21 @@ All notable changes to WayExpand are documented here.
   because COSMIC keeps the window beneath them activated. Raw evdev capture
   is not offered on COSMIC yet (no keyboard layout source). A nested
   developer test, `scripts/test-cosmic-e2e.sh`, covers both routes.
+- IBus no longer drops its surrounding-text model after a key the client
+  applies itself. Space and punctuation are passed through to the client,
+  so the first character of a trigger such as `;sig` or `:date` discarded
+  the model, and the replacement was refused ("no surrounding text") unless
+  the client reported its text again in time. The model now inserts passed
+  through characters, and restarts empty after navigation and editing keys,
+  but only for a client that has reported non-empty text in the field.
+  Terminal-like clients that only report empty text are still refused.
+- Input-method pass-through keys keep an empty known-suffix model only for
+  clients that have reported surrounding text.
+- Evdev keeps an expansion when typing continues before the replacement is
+  injected. Evdev reports each key press as a key event followed by its
+  text, and the fold of follow-up typing rejected those key events, so a
+  single character typed after a trigger dropped the expansion. Shortcuts
+  and editing keys after a trigger still drop it.
 - The evdev service no longer hardcodes `--backend=libei`. Without a
   `--backend`, evdev capture uses the wlroots virtual keyboard on Sway and
   Hyprland (which have no EIS server) and libei elsewhere; maximum

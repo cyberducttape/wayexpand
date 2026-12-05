@@ -2287,3 +2287,25 @@ fn modifiers_and_passed_through_keys_are_not_repeated_locally() {
     state.deactivate();
     assert!(state.key_repeat.is_none());
 }
+
+#[test]
+fn invalidating_keys_keep_a_known_suffix_only_for_reporting_clients() {
+    let invalidating = PendingKeyPassThrough {
+        surrounding: PassThroughSurrounding::Invalidate,
+        ..PendingKeyPassThrough::new(105, Modifiers::default(), KeyEventState::Pressed)
+    };
+
+    // A client that reported its text: the model restarts empty, so text
+    // committed after the key is known to sit right before the cursor.
+    let mut reported = surrounding("abc");
+    after_pass_through(&mut reported, Some(invalidating));
+    let model = reported.as_ref().expect("a reporting client keeps a model");
+    assert!(model.text.is_empty() && model.cursor == 0 && model.anchor == 0);
+    optimistic_commit(&mut reported, "sig");
+    assert!(surrounding_ends_with_trigger(reported.as_ref(), "sig"));
+
+    // A client that never reported text gets no model at all.
+    let mut silent = None;
+    after_pass_through(&mut silent, Some(invalidating));
+    assert!(silent.is_none());
+}
