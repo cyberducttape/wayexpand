@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- IBus no longer drops its surrounding-text model after a key the client
+  applies itself. Space and punctuation are passed through to the client,
+  so the first character of a trigger such as `;sig` or `:date` discarded
+  the model, and the replacement was refused ("no surrounding text") unless
+  the client reported its text again in time. The model now inserts passed
+  through characters, and restarts empty after navigation and editing keys,
+  but only for a client that has reported non-empty text in the field.
+  Terminal-like clients that only report empty text are still refused.
+- Input-method pass-through keys keep an empty known-suffix model only for
+  clients that have reported surrounding text.
 - Evdev keeps an expansion when typing continues before the replacement is
   injected. Evdev reports each key press as a key event followed by its
   text, and the fold of follow-up typing rejected those key events, so a
