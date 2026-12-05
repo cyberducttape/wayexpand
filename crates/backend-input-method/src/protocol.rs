@@ -356,7 +356,24 @@ pub(super) fn receive_grab_input(
     output: &impl GrabOutput,
     input: GrabInput,
 ) {
+    // Once an overflow is recorded, the source is going to be retired by
+    // next_ready_event(). Do not keep retaining more input while the rest of
+    // the current Wayland dispatch batch is delivered.
+    if state.error.is_some() {
+        return;
+    }
     if !state.events.is_empty() || !state.deferred_grab.is_empty() {
+        if state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
+            state.deferred_grab.clear();
+            state.error = Some(super::InputMethodError::PassThrough {
+                message: format!(
+                    "deferred keyboard event queue overflow (max {} events)",
+                    super::MAX_QUEUED_EVENTS
+                ),
+                retryable: true,
+            });
+            return;
+        }
         state.deferred_grab.push_back(input);
         return;
     }

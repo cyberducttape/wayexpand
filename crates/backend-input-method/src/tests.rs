@@ -2403,6 +2403,26 @@ fn a_trigger_and_the_next_key_in_one_dispatch_expand_in_order() {
 }
 
 #[test]
+fn deferred_grab_input_overflow_retires_the_source_without_unbounded_growth() {
+    let mut state = normal_grab_state();
+    state.queue_event(InputEvent::TextChar('a'));
+    let output = RecordingGrabOutput::default();
+
+    for _ in 0..=MAX_QUEUED_EVENTS {
+        protocol::receive_grab_input(&mut state, &output, protocol::GrabInput::MalformedKey);
+    }
+
+    assert!(state.deferred_grab.is_empty());
+    assert!(matches!(
+        state.error,
+        Some(InputMethodError::PassThrough {
+            retryable: true,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn handling_a_whole_dispatch_at_once_would_refuse_the_expansion() {
     // The behaviour the deferral prevents: every key of the batch committed
     // before the matcher reaches the end of the trigger.
