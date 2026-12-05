@@ -277,12 +277,16 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             ""
         }
     );
-    println!(
-        "WayExpand {} (commit {})",
-        build_info::VERSION,
-        build_info::COMMIT
-    );
-    println!("Session: {}", session_description());
+    if details {
+        println!(
+            "WayExpand {} (commit {})",
+            build_info::VERSION,
+            build_info::COMMIT
+        );
+        println!("Session: {}", session_description());
+    } else {
+        println!("Preparing setup for this desktop.");
+    }
     let is_gnome = wayexpand_backend_selection::Compositor::detect()
         == wayexpand_backend_selection::Compositor::Gnome;
     let is_gnome_wayland = is_gnome
@@ -476,7 +480,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                     println!("  GNOME: keep existing keyboard sources and layout.");
                 }
                 if !accept_non_atomic_replacement {
-                    println!("  Safety: if replacement consent is missing, setup keeps automatic typing off. Accept this only with `--accept-non-atomic-replacement`; otherwise use Quick Picker to copy and paste snippets.");
+                    println!("  Safety: automatic typing stays off until you accept the replacement risk. Quick Picker remains available to copy and paste snippets.");
                 }
             }
             "input-method" => {
