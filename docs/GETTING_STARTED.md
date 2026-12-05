@@ -437,6 +437,17 @@ PIN fields are refused.
 
 ---
 
+### Mir (miracle-wm) — not supported
+
+WayExpand has no capture route on Mir yet, and setup offers none. Mir's
+input-method keyboard grab takes every key, including those from the input
+method's own virtual keyboard, and Mir has no EIS server, so the input
+method could not pass keys on to applications. Raw evdev capture would
+need a keyboard layout source WayExpand does not have for Mir. Use Quick
+Picker copy-and-paste if policy permits.
+
+---
+
 ### GNOME Shell Wayland — limited/uncertified
 
 Limited, uncertified support. GNOME does not expose the window-tracking

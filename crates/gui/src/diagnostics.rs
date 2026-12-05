@@ -139,6 +139,9 @@ pub(crate) fn assess_route(
 pub(crate) fn compositor_info() -> String {
     let (name, command, args) = if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         ("Hyprland", Some("Hyprland"), vec!["--version"])
+    } else if env::var_os("MIRACLESOCK").is_some() {
+        // miracle-wm sets SWAYSOCK too.
+        ("miracle-wm", Some("miracle-wm"), vec!["--version"])
     } else if env::var_os("SWAYSOCK").is_some() {
         ("Sway", Some("sway"), vec!["--version"])
     } else if env::var_os("WAYFIRE_SOCKET").is_some() {

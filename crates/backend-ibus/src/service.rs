@@ -112,6 +112,10 @@ fn connect_session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
             .map_err(|error| error.to_string());
     }
+    // miracle-wm also sets SWAYSOCK; its IPC is not a verified focus source.
+    if set("MIRACLESOCK") {
+        return Err("no window tracker is available for Mir".into());
+    }
     if set("SWAYSOCK") {
         return SwayWindowTracker::probe()
             .and_then(|()| SwayWindowTracker::new())
