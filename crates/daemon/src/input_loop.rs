@@ -247,7 +247,12 @@ pub fn connect_virtual_keyboard_input_method(
 /// pass-through backend (libei, or the wlroots virtual keyboard on Sway and
 /// Hyprland).
 pub fn check_input_method_policy(policy: &OrganizationPolicy) -> Result<(), InputMethodError> {
-    if uses_virtual_keyboard_pass_through() {
+    // The same resolution setup, doctor and the route planner use.
+    let pass_through = wayexpand_backend_selection::input_method_pass_through_backend(
+        wayexpand_backend_selection::Compositor::detect(),
+        wayexpand_core::direct_libei_socket_discovered(),
+    );
+    if pass_through == "wlroots" {
         if policy.safe_mode && !policy.backend_allowed("wlroots") {
             let violation = format!(
                 "backend 'wlroots' is not in allowed list: {:?}",

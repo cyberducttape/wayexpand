@@ -4,6 +4,17 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Organization policy now judges a whole route, as the daemon does. Setup,
+  the route planner, doctor and the GUI checked raw evdev capture against
+  `libei` even where its output is the wlroots virtual keyboard (Sway,
+  Hyprland and the other compositors without an EIS server), and allowed
+  input-method-v2 without its mandatory key pass-through backend (`wlroots`
+  there, `libei` elsewhere). So an allowed evdev + wlroots route was refused,
+  a disallowed one offered, and setup could recommend an input method the
+  daemon then refused to start. Each route now resolves to its capture,
+  output and pass-through backends for the session, and every one must be
+  allowed.
+
 - miracle-wm and other Mir compositors are no longer taken for Sway.
   miracle-wm exports `SWAYSOCK` for its Sway-compatible IPC, so setup
   recommended input-method-v2 with key pass-through on the input method's

@@ -174,8 +174,13 @@ pub(crate) fn setup_backend_for_mode(
                     "Maximum compatibility needs a direct EIS socket, a desktop provider candidate, or (on Sway and Hyprland) the wlroots virtual keyboard; a candidate is not proof that the portal is installed, available, or authorized"
                 )
             }
-            if !setup_backend_allowed(policy, "evdev") {
-                bail!("Maximum compatibility is disallowed by organization policy")
+            if !wayexpand_backend_selection::setup_backend_allowed_in(
+                policy,
+                "evdev",
+                capabilities.compositor,
+                capabilities.has_direct_libei_socket,
+            ) {
+                bail!("Maximum compatibility is disallowed by organization policy (it needs its output backend allowed)")
             }
             Ok("evdev".into())
         }
@@ -190,11 +195,26 @@ pub(crate) fn setup_backend_for_mode(
                     "Experimental mode requires an available input-method-v2 compositor interface"
                 )
             }
-            if !setup_backend_allowed(policy, "input-method") {
-                bail!("Experimental input-method-v2 mode is disallowed by organization policy")
+            if !wayexpand_backend_selection::setup_backend_allowed_in(
+                policy,
+                "input-method",
+                capabilities.compositor,
+                capabilities.has_direct_libei_socket,
+            ) {
+                let pass_through = wayexpand_backend_selection::input_method_pass_through_backend(
+                    capabilities.compositor,
+                    capabilities.has_direct_libei_socket,
+                );
+                bail!("Experimental input-method-v2 mode is disallowed by organization policy (it needs input-method-v2 and its key pass-through backend, {pass_through:?}, allowed)")
             }
             let plan = wayexpand_backend_selection::plan_routes(capabilities, false, |route| {
-                route.id == "input-method-v2" && route_allowed_by_policy(policy, route)
+                route.id == "input-method-v2"
+                    && wayexpand_backend_selection::route_allowed_by_policy_in(
+                        policy,
+                        route,
+                        capabilities.compositor,
+                        capabilities.has_direct_libei_socket,
+                    )
             });
             let Some(route) = plan
                 .routes
