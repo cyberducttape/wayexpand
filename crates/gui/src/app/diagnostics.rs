@@ -1061,6 +1061,15 @@ impl GuiApp {
                     }
                 });
             }
+            if let Some(message) = capabilities
+                .window_tracker_identity_source
+                .as_deref()
+                .and_then(|source| self.strings.focus_target_limitation(source))
+            {
+                theme::card(ui, palette, |ui| {
+                    ui.colored_label(palette.warning, message);
+                });
+            }
             if capabilities.inject_atomic_replace != Some(true) {
                 theme::card(ui, palette, |ui| {
                     ui.colored_label(palette.warning, self.strings.uncertain_output_warning());

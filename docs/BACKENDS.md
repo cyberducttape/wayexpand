@@ -446,12 +446,11 @@ Wayland protocols, available to every unsandboxed client:
 `ext_foreign_toplevel_list_v1` names each window (app ID, title, stable
 identifier) and `zcosmic_toplevel_info_v1` (version 2 or later, bindings
 generated from the vendored, permissively licensed protocol XML) reports each
-window's state. The single window whose state is `activated` is the focused
-one; no activated window (the desktop) or more than one reports no window,
-so app filters fail closed. cosmic-comp keeps the window beneath a
-keyboard-interactive layer surface (launcher, app library, applet popup)
-activated, so the tracker cannot see focus move to one; see the
-[certification matrix](CERTIFICATION_MATRIX.md) for this limitation.
+window's state. That protocol does not establish which surface owns keyboard
+focus: cosmic-comp can keep a window activated beneath a launcher, app library
+or applet popup. The tracker therefore withholds the application context and
+app-filtered snippets fail closed on COSMIC. Unfiltered snippets remain
+available. See the [certification matrix](CERTIFICATION_MATRIX.md).
 
 On niri, `crates/backend-ipc-window` reads the newline-delimited JSON event
 stream on `$NIRI_SOCKET` (implemented directly; the `niri-ipc` crate is
@@ -569,6 +568,13 @@ wlroots output, the configured name must identify both the compositor's
 `wl_seat.name` and the devices' udev `ID_SEAT`; if those names do not agree,
 the route fails closed and needs an explicit seat mapping or another capture
 backend.
+
+The virtual-keyboard pass-through route is enabled only for compositor
+families where same-client keys are known to bypass the input-method grab.
+Discovering `zwp_virtual_keyboard_v1` on River or an unrecognized compositor
+does not establish that property, so WayExpand does not select that route
+there. Do not add a compositor to the pass-through list based on protocol
+availability alone; it needs a controlled self-injection and recursion test.
 
 It can be exercised manually in a wlroots session with:
 

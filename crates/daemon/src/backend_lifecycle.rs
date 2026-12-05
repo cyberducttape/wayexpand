@@ -573,11 +573,12 @@ fn supervise_window_tracker<T, Probe, Connect, ProbeError, ConnectError>(
             }
             match tracker.next_window_timeout(TRACKER_POLL_INTERVAL) {
                 Ok(Some(window)) => {
-                    let identity_source = if window.is_none() {
-                        WindowIdentitySource::Unavailable
-                    } else {
-                        tracker.identity_source()
-                    };
+                    // Some trackers can explain why they deliberately
+                    // withheld a window (for example, a mapped Hyprland
+                    // layer or COSMIC's unverified keyboard target). Preserve
+                    // that content-free state even when no WindowContext is
+                    // published, so diagnostics can explain the refusal.
+                    let identity_source = tracker.identity_source();
                     lifecycle
                         .diagnostics
                         .identity_source
@@ -685,6 +686,33 @@ mod tests {
         first_poll: bool,
     }
 
+    struct SuppressedFocusTracker {
+        first_poll: bool,
+    }
+
+    impl WindowTracker for SuppressedFocusTracker {
+        fn name(&self) -> &'static str {
+            "suppressed-focus-tracker"
+        }
+
+        fn identity_source(&self) -> WindowIdentitySource {
+            WindowIdentitySource::LayerMayOwnKeyboardFocus
+        }
+
+        fn next_window_timeout(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<Option<WindowContext>>, wayexpand_core::WindowTrackerError> {
+            if self.first_poll {
+                self.first_poll = false;
+                Ok(Some(None))
+            } else {
+                thread::sleep(timeout);
+                Ok(None)
+            }
+        }
+    }
+
     impl WindowTracker for GatedTracker {
         fn name(&self) -> &'static str {
             "gated-window-tracker"
@@ -780,6 +808,43 @@ mod tests {
             diagnostics.snapshot().last_failure_reason,
             "supervisor_start_failed"
         );
+    }
+
+    #[test]
+    fn withheld_focus_reason_survives_without_a_window_context() {
+        let (sender, receiver) = window_update_channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let supervisor_connected = Arc::clone(&connected);
+        let stop = Arc::new(AtomicBool::new(false));
+        let supervisor_stop = Arc::clone(&stop);
+        let diagnostics = Arc::new(WindowTrackerDiagnostics::default());
+        let supervisor_diagnostics = Arc::clone(&diagnostics);
+        let supervisor = thread::spawn(move || {
+            supervise_window_tracker(
+                sender,
+                supervisor_stop,
+                "test tracker",
+                || Ok::<_, &'static str>(()),
+                |_| Ok::<_, &'static str>(SuppressedFocusTracker { first_poll: true }),
+                TrackerRequirements::default(),
+                TrackerConnectionState {
+                    connected: supervisor_connected,
+                    diagnostics: supervisor_diagnostics,
+                },
+            );
+        });
+
+        // The supervisor clears stale focus once on connect, then publishes
+        // the tracker's initial (also empty) focus snapshot.
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), None);
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), None);
+        assert_eq!(
+            diagnostics.snapshot().identity_source,
+            "layer-may-own-keyboard-focus"
+        );
+        stop.store(true, Ordering::Release);
+        drop(receiver);
+        supervisor.join().unwrap();
     }
 
     #[test]
