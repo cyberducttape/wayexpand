@@ -735,13 +735,41 @@ impl IbusEngineAdapter {
             if result.handled {
                 self.record_emitted(&result.actions);
             } else if !is_modifier_only_key(keyval) {
-                // The client applies this key itself; the model cannot know
-                // its effect until the client reports surrounding text again.
-                // A bare modifier changes neither the text nor the cursor.
-                self.surrounding = None;
+                if self.field_text_seen && self.surrounding.is_some() {
+                    self.follow_unhandled_key(keyval, state);
+                } else {
+                    // A client that has only ever reported empty text (a
+                    // terminal-like client) has not shown that it applies
+                    // deletions, so nothing is assumed until it reports.
+                    self.surrounding = None;
+                }
             }
         }
         result
+    }
+
+    /// Advance the surrounding-text model over a key the client applies
+    /// itself, for a client that has reported non-empty text in this field.
+    /// A plain printable key (a space or punctuation delimiter) is
+    /// inserted at the cursor, so the model inserts it too: triggers that
+    /// start with punctuation keep a verifiable model even when the client
+    /// does not report its text after every key. Any other key (navigation,
+    /// editing, Enter, Tab, shortcuts) has an effect only the client knows,
+    /// so the model restarts empty: text this engine commits from then on
+    /// lands directly before the cursor and is all that is known.
+    fn follow_unhandled_key(&mut self, keyval: u32, state: u32) {
+        const SHORTCUT_MASKS: u32 = (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 26);
+        let inserted = (state & SHORTCUT_MASKS == 0)
+            .then(|| keysym_to_char(keyval))
+            .flatten()
+            .filter(|character| !character.is_control());
+        if let (Some(character), Some(surrounding)) = (inserted, self.surrounding.as_mut()) {
+            let action = IbusAction::CommitText(character.to_string().into());
+            if surrounding.apply(&action) {
+                return;
+            }
+        }
+        self.surrounding = SurroundingText::new("", 0, 0);
     }
 
     pub(crate) fn expire_cached_command_output(&mut self) {
@@ -2541,6 +2569,66 @@ timeout_ms = 1000
 
         assert!(result.handled);
         assert_eq!(result.actions, vec![IbusAction::CommitText("x".into())]);
+    }
+
+    #[test]
+    fn a_trigger_typed_right_after_an_unhandled_key_still_expands() {
+        let config =
+            Config::parse("[[expansion]]\ntrigger = ':sig'\nreplacement = 'Regards'\n").unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        // The client reports its text once, then sends nothing more after
+        // Left moves the cursor.
+        adapter.set_surrounding_text("abc", 3, 3);
+        assert!(!adapter.process_key_event(xkeysym::key::Left, 0, 0).handled);
+        let mut actions = Vec::new();
+        for character in ":sig".chars() {
+            // ':' is a delimiter the client inserts itself; the letters are
+            // committed by the engine.
+            let result = adapter.process_key_event(character as u32, 0, 0);
+            if result.handled {
+                adapter.output_succeeded();
+            }
+            actions.extend(result.actions);
+        }
+        assert!(actions.contains(&IbusAction::DeleteSurroundingText { nchars: 3 }));
+        assert!(actions.contains(&IbusAction::CommitText("Regards".into())));
+    }
+
+    #[test]
+    fn punctuation_triggers_expand_without_a_report_after_each_key() {
+        let config =
+            Config::parse("[[expansion]]\ntrigger = ';;hi'\nreplacement = 'Hello'\n").unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        // One report before typing; the client stays silent afterwards.
+        adapter.set_surrounding_text("x ", 2, 2);
+        let mut actions = Vec::new();
+        for character in ";;hi".chars() {
+            let result = adapter.process_key_event(character as u32, 0, 0);
+            if result.handled {
+                adapter.output_succeeded();
+            }
+            actions.extend(result.actions);
+        }
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, IbusAction::DeleteSurroundingText { .. })));
+        assert!(actions.contains(&IbusAction::CommitText("Hello".into())));
+    }
+
+    #[test]
+    fn a_client_that_never_reported_text_gets_no_model_after_a_key() {
+        let config =
+            Config::parse("[[expansion]]\ntrigger = ':sig'\nreplacement = 'Regards'\n").unwrap();
+        let mut adapter = focused(IbusEngineAdapter::new(
+            ExpansionEngine::new(config).unwrap(),
+        ));
+        adapter.clear_surrounding_text();
+        assert!(!adapter.process_key_event(xkeysym::key::Left, 0, 0).handled);
+        assert!(adapter.surrounding.is_none());
     }
 
     #[test]

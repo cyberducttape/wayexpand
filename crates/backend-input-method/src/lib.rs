@@ -888,13 +888,18 @@ fn after_pass_through(
             // cursor is known any more. Text committed from here on lands
             // directly before the cursor, so track only that suffix until
             // the client reports again: a trigger typed right after a cursor
-            // move still matches without waiting for that report.
+            // move still matches without waiting for that report. Only a
+            // client that has reported surrounding text gets this; one that
+            // never did has shown no support for deleting it.
+            let reported = surrounding.is_some();
             clear_surrounding_text(surrounding);
-            *surrounding = Some(SurroundingText {
-                text: Zeroizing::new(String::new()),
-                cursor: 0,
-                anchor: 0,
-            });
+            if reported {
+                *surrounding = Some(SurroundingText {
+                    text: Zeroizing::new(String::new()),
+                    cursor: 0,
+                    anchor: 0,
+                });
+            }
         }
         PassThroughSurrounding::Insert(character) => {
             let mut encoded = [0; 4];
