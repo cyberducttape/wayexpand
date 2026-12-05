@@ -1,0 +1,22 @@
+[package]
+name = "wayexpand-backend-x11"
+description = "X11 backends for WayExpand: EWMH focused-window tracking, the server's XKB layout, and XTest output"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+wayexpand-core = { path = "../core" }
+thiserror.workspace = true
+tracing.workspace = true
+rustix = { workspace = true, features = ["event"] }
+unicode-segmentation.workspace = true
+x11rb = { version = "0.13", features = ["xkb", "xtest"] }
+xkbcommon-rs.workspace = true
+xkeysym = "0.2.1"

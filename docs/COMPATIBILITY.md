@@ -491,7 +491,8 @@ Diagnostic output suitable for health checks and monitoring systems.
     "kwin_window_tracker": {"status": "available", "detail": "KWin scripting D-Bus probe"},
     "compositor_ipc_window_tracker": {"status": "not_applicable", "detail": "Sway, Hyprland or niri IPC socket probe"},
     "cosmic_window_tracker": {"status": "not_applicable", "detail": "COSMIC toplevel-info and ext-foreign-toplevel-list probe"},
-    "wlr_toplevel_window_tracker": {"status": "not_applicable", "detail": "wlr-foreign-toplevel-management probe"}
+    "wlr_toplevel_window_tracker": {"status": "not_applicable", "detail": "wlr-foreign-toplevel-management probe"},
+    "x11_window_tracker": {"status": "not_applicable", "detail": "X11 EWMH _NET_ACTIVE_WINDOW probe"}
   },
   "automatic_selection": {
     "source": "stdin",
@@ -554,7 +555,7 @@ Diagnostic output suitable for health checks and monitoring systems.
 - `policy.policy.require_verified_insert_target` (bool): Whether explicit inserts must name the exact focused window (`insert --verified` or the picker); enforced only when `safe_mode` is true
 - `policy.policy.disable_control_socket_mutations` (bool): Whether the daemon refuses all state-changing control-socket commands; enforced regardless of `safe_mode`
 - `backends` (array): Available backends
-  - `kind` (string): One of "input-method-v2", "evdev", "libei", "wlroots-virtual-keyboard", "uinput", "clipboard", "window-tracker"
+  - `kind` (string): One of "input-method-v2", "evdev", "libei", "wlroots-virtual-keyboard", "uinput", "xtest", "clipboard", "window-tracker"
   - `state` (string): One of "Implemented", "Available", "Unavailable", "NotImplemented", "RequiresPermission", or "ActionRequired" (the `BackendState` enum in `crates/core/src/backend.rs`). `RequiresPermission` means an operating-system or portal grant is needed. `ActionRequired` means a setup/configuration step remains; it does not imply a permission grant. Consumers should use the separate fields when present.
   - `implementation` (string): One of "Implemented" or "NotImplemented".
   - `availability` (string): One of "Detected", "Unavailable", or "Unknown". An `ActionRequired` state leaves availability `Unknown` until setup is completed.

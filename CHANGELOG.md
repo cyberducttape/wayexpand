@@ -14,6 +14,17 @@ All notable changes to WayExpand are documented here.
   a time, so each key reaches the application after the expansion before it
   (Sway, Hyprland, COSMIC, niri, labwc, Wayfire). The surrounding-text check
   is unchanged.
+- Experimental X11 support. An X11 session is now detected before any
+  desktop name, so X11 GNOME or Plasma no longer selects Wayland routes.
+  Setup recommends IBus there, with app filters following the focused
+  window over EWMH (`_NET_ACTIVE_WINDOW`; `_GTK_APPLICATION_ID`, then
+  `_KDE_NET_WM_DESKTOP_FILE`, then `WM_CLASS`). A raw-capture route,
+  `x11-evdev-xtest`, types through a new XTEST output backend
+  (`--backend=xtest`) whose keyboard layout comes from the X server and is
+  refused when it disagrees with the server's key mapping. `wayexpand doctor`
+  probes the X11 tracker. A headless harness, `scripts/test-x11-e2e.sh`
+  (CI's `x11-e2e`), runs the shared scenarios in Xvfb. No physical X11
+  session has been tested; `{clipboard}` fails closed on X11.
 
 - miracle-wm and other Mir compositors are no longer taken for Sway.
   miracle-wm exports `SWAYSOCK` for its Sway-compatible IPC, so setup

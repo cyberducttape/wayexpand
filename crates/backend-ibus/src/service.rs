@@ -19,6 +19,7 @@ use wayexpand_backend_gnome_window::GnomeWindowTracker;
 use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker};
 use wayexpand_backend_kwin_window::KwinWindowTracker;
 use wayexpand_backend_toplevel_window::ToplevelWindowTracker;
+use wayexpand_backend_x11::X11WindowTracker;
 use wayexpand_core::{
     default_config_path, Config, ConfigError, ConfigSnapshot, ConfigStore, FleetConfig,
     OrganizationPolicy, ValidatedConfig, WindowContext, WindowTracker,
@@ -99,6 +100,15 @@ fn spawn_session_focus_tracker(
 /// COSMIC by its desktop name and toplevel protocols; otherwise the KWin probe (side-effect free) decides between KWin and the
 /// GNOME Shell extension. `new()` is called only after a probe succeeds.
 fn connect_session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
+    // An X11 session's window manager reports focus through EWMH; its
+    // desktop name (GNOME, KDE...) does not mean that desktop's Wayland
+    // bridge is there.
+    if wayexpand_backend_x11::is_x11_session() {
+        return X11WindowTracker::probe()
+            .and_then(|()| X11WindowTracker::new())
+            .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
+            .map_err(|error| error.to_string());
+    }
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
     if set("HYPRLAND_INSTANCE_SIGNATURE") {
         return HyprlandWindowTracker::probe()

@@ -9,7 +9,9 @@
 //!   `WAYLAND_DISPLAY`, separate from the daemon's. It types `text` and
 //!   `keys` the same way (each character as its own keysym, which an input
 //!   method's keyboard grab decodes too) and supports only `key Left`, the
-//!   one named key that injector can send.
+//!   one named key that injector can send;
+//! - `xtest` (for X11) sends XTEST key events on `DISPLAY`, through the same
+//!   injector the daemon's `--backend=xtest` uses.
 //!
 //! With several layouts configured, the libei typist refuses (as the
 //! product does) unless `WX_E2E_ACTIVE_LAYOUT=GROUP:LAYOUTS:VARIANTS`
@@ -121,7 +123,15 @@ fn connect() -> Result<Box<dyn TextInjector>> {
         Ok("wlroots") => Ok(Box::new(
             WlrootsInjector::connect().context("creating a wlroots virtual keyboard")?,
         )),
-        _ => bail!("WX_E2E_TYPIST must be libei or wlroots"),
+        Ok("xtest") => {
+            let layout = wayexpand_backend_x11::X11KeyboardLayout::start()
+                .context("reading the X server's keyboard layout")?;
+            Ok(Box::new(
+                wayexpand_backend_x11::XTestInjector::connect(Box::new(move || layout.snapshot()))
+                    .context("connecting to the X server's XTEST extension")?,
+            ))
+        }
+        _ => bail!("WX_E2E_TYPIST must be libei, wlroots or xtest"),
     }
 }
 

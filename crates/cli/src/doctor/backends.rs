@@ -191,16 +191,7 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
     // session. Explain the session limitation; the caller still reports an
     // unhealthy result when no usable path can be established.
     if !display_session_available() {
-        if std::env::var_os("DISPLAY").is_some() {
-            println!(
-                "X11 session: no native X11 global-capture backend is implemented; evdev + libei "
-            );
-            println!(
-                "is the available cross-session route and requires explicit input permission."
-            );
-        } else {
-            println!("No active Wayland or X11 display detected; backend probes were skipped.");
-        }
+        println!("No active Wayland or X11 display detected; backend probes were skipped.");
         return false;
     }
     let live_capabilities = probe_capabilities();

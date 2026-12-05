@@ -528,6 +528,21 @@ granted automatically; `/dev/uinput` must already be writable by the daemon.
 Other users may select the same output backend when their system grants access
 to `/dev/uinput`. The default backend selection is unchanged.
 
+## XTest output (X11, experimental)
+
+`--backend=xtest` types through the X server's XTEST extension and is used
+only in an X11 session, where it is the output for the `x11-evdev-xtest`
+route. Keys are chosen from the keymap compiled from `_XKB_RULES_NAMES` and
+the current XKB group; when that keymap disagrees with the server's core key
+mapping, output refuses rather than guessing. Characters not on the layout
+are typed through up to eight spare keycodes that are remapped for the
+character and cleared afterwards; without spare keycodes such text is
+refused. Replacement is best effort: deleting the trigger and typing the
+text are separate key events, and X11 lets any client observe them.
+
+Focus on X11 comes from `crates/backend-x11`'s EWMH tracker, which needs a
+window manager that lists `_NET_ACTIVE_WINDOW` in `_NET_SUPPORTED`.
+
 ## wlroots virtual keyboard
 
 These are fallback or compositor-specific mechanisms. Virtual-keyboard support
