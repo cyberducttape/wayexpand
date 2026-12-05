@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Evdev keeps an expansion when typing continues before the replacement is
+  injected. Evdev reports each key press as a key event followed by its
+  text, and the fold of follow-up typing rejected those key events, so a
+  single character typed after a trigger dropped the expansion. Shortcuts
+  and editing keys after a trigger still drop it.
 - The evdev service no longer hardcodes `--backend=libei`. Without a
   `--backend`, evdev capture uses the wlroots virtual keyboard on Sway and
   Hyprland (which have no EIS server) and libei elsewhere; maximum
