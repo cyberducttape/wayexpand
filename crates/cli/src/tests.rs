@@ -184,6 +184,25 @@ fn doctor_protocol_probe_report_distinguishes_available_and_missing_globals() {
         probes["compositor_ipc_window_tracker"]["status"],
         "not_applicable"
     );
+    assert_eq!(probes["x11_window_tracker"]["status"], "not_applicable");
+
+    // X11 has no Wayland display; its EWMH tracker is still probed.
+    let x11 = wayexpand_backend_selection::Capabilities {
+        has_window_tracker: true,
+        compositor: wayexpand_backend_selection::Compositor::X11,
+        ..Default::default()
+    };
+    let probes = protocol_probe_report(&x11, false);
+    assert_eq!(probes["x11_window_tracker"]["status"], "available");
+    assert_eq!(probes["input_method_v2"]["status"], "not_applicable");
+    let untracked = wayexpand_backend_selection::Capabilities {
+        compositor: wayexpand_backend_selection::Compositor::X11,
+        ..Default::default()
+    };
+    assert_eq!(
+        protocol_probe_report(&untracked, false)["x11_window_tracker"]["status"],
+        "unavailable"
+    );
 }
 
 #[test]

@@ -227,19 +227,22 @@ impl Strings {
                 Language::English,
                 wayexpand_core::BackendKind::Libei
                 | wayexpand_core::BackendKind::WlrootsVirtualKeyboard
-                | wayexpand_core::BackendKind::Uinput,
+                | wayexpand_core::BackendKind::Uinput
+                | wayexpand_core::BackendKind::Xtest,
             ) => "Text injection",
             (
                 Language::Indonesian,
                 wayexpand_core::BackendKind::Libei
                 | wayexpand_core::BackendKind::WlrootsVirtualKeyboard
-                | wayexpand_core::BackendKind::Uinput,
+                | wayexpand_core::BackendKind::Uinput
+                | wayexpand_core::BackendKind::Xtest,
             ) => "Injeksi teks",
             (
                 Language::German,
                 wayexpand_core::BackendKind::Libei
                 | wayexpand_core::BackendKind::WlrootsVirtualKeyboard
-                | wayexpand_core::BackendKind::Uinput,
+                | wayexpand_core::BackendKind::Uinput
+                | wayexpand_core::BackendKind::Xtest,
             ) => "Texteingabe",
             (Language::English, wayexpand_core::BackendKind::WindowTracker) => {
                 "Application detection"

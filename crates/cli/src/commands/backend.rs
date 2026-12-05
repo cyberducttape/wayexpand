@@ -184,6 +184,7 @@ fn backend_profile_command(arguments: Vec<String>) -> Result<()> {
             wayexpand_backend_selection::Compositor::Labwc => Some("labwc"),
             wayexpand_backend_selection::Compositor::Wayfire => Some("wayfire"),
             wayexpand_backend_selection::Compositor::Mir => Some("mir"),
+            wayexpand_backend_selection::Compositor::X11 => Some("x11"),
             _ => None,
         };
         id.and_then(wayexpand_backend_selection::desktop_integration_profile)

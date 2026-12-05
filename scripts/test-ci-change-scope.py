@@ -21,6 +21,7 @@ class ChangeScopeTests(unittest.TestCase):
             "sway": False,
             "ibus": False,
             "gnome_extension": False,
+            "x11": False,
         })
 
     def test_shared_core_change_runs_all_desktop_regressions(self):
@@ -29,6 +30,7 @@ class ChangeScopeTests(unittest.TestCase):
         self.assertTrue(result["kwin"])
         self.assertTrue(result["sway"])
         self.assertTrue(result["ibus"])
+        self.assertTrue(result["x11"])
         self.assertFalse(result["gnome_extension"])
 
     def test_backend_changes_run_affected_desktop_suites(self):
@@ -41,6 +43,12 @@ class ChangeScopeTests(unittest.TestCase):
         kwin = classifier.classify(["crates/backend-kwin-window/src/lib.rs"])
         self.assertTrue(kwin["kwin"])
         self.assertFalse(kwin["ibus"])
+
+        x11 = classifier.classify(["crates/backend-x11/src/xtest.rs"])
+        self.assertTrue(x11["x11"])
+        self.assertTrue(x11["ibus"], "the IBus engine tracks X11 focus with it")
+        self.assertFalse(x11["kwin"])
+        self.assertFalse(x11["sway"])
 
         extension = classifier.classify(["gnome-extension/example/extension.js"])
         self.assertTrue(extension["gnome_extension"])

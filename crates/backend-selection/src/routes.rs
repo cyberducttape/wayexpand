@@ -12,6 +12,7 @@ pub enum RouteBackend {
     Libei,
     WlrootsVirtualKeyboard,
     InputMethodV2,
+    Xtest,
 }
 
 impl RouteBackend {
@@ -22,6 +23,7 @@ impl RouteBackend {
             "libei" => Self::Libei,
             "wlroots-virtual-keyboard" => Self::WlrootsVirtualKeyboard,
             "input-method-v2" => Self::InputMethodV2,
+            "xtest" => Self::Xtest,
             _ => return None,
         })
     }
@@ -462,6 +464,14 @@ fn route_availability(
         {
             Err("raw evdev capture has no keyboard layout source for this desktop yet")
         }
+        // XTEST exists only in an X11 session; there, no Wayland route does.
+        "x11-evdev-xtest" if capabilities.compositor != Compositor::X11 => {
+            Err("XTEST output is only used in an X11 session")
+        }
+        "x11-evdev-xtest" => Ok(()),
+        "kde-evdev-libei" | "sway-evdev-wlroots" if capabilities.compositor == Compositor::X11 => {
+            Err("a Wayland route; this is an X11 session")
+        }
         "kde-evdev-libei"
             if !libei_reachable
                 && !matches!(
@@ -722,6 +732,7 @@ fn injection_policy_name(injection: &str) -> &'static str {
         "input-method-v2" => "input-method-v2",
         "wlroots-virtual-keyboard" | "wlroots" => "wlroots",
         "uinput" => "uinput",
+        "xtest" => "xtest",
         // Unknown outputs are named as themselves, so a policy can only
         // allow them explicitly.
         _ => "libei",
@@ -783,6 +794,7 @@ fn setup_route_for(
     let id = match backend {
         "ibus" => "ibus",
         "input-method" => "input-method-v2",
+        "evdev" if compositor == Compositor::X11 => "x11-evdev-xtest",
         "evdev" => match input_method_pass_through_backend(compositor, has_direct_libei_socket) {
             "wlroots" => "sway-evdev-wlroots",
             _ => "kde-evdev-libei",
