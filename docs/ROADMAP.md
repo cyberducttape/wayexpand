@@ -101,7 +101,7 @@ safe to recommend for everyday desktop use.
       the compositor's `wl_keyboard` keymap, matched by layout names.
 - [ ] Certify on a physical niri desktop with real applications.
 
-### 3c. labwc support
+### 3c. labwc and Wayfire support
 
 - [x] Focused-window tracking over `wlr-foreign-toplevel-management`
       (`crates/backend-toplevel-window`). Nested labwc E2E
@@ -113,10 +113,24 @@ safe to recommend for everyday desktop use.
       `app_filter` cannot fail closed there. Needs an upstream signal.
 - [ ] Keyboard layout source for raw evdev capture (the compositor's
       `wl_keyboard` keymap, as on Sway).
-- [ ] Wayfire and river also offer `wlr-foreign-toplevel-management`;
-      each needs its own input-method and focus checks before it is
-      selected.
+- [x] Wayfire on the same tracker (nested E2E
+      `scripts/test-wayfire-e2e.sh`). Its layer-focus behavior is a setting,
+      `workarounds/keep_last_toplevel_activated`, which `wayexpand debug`
+      checks.
+- [ ] river also offers `wlr-foreign-toplevel-management`; it needs its own
+      input-method and focus checks before it is selected.
 - [ ] Certify on a physical labwc desktop with real applications.
+
+### 3d. Mir (miracle-wm)
+
+- [x] Detect Mir so it is not mistaken for Sway (miracle-wm exports
+      `SWAYSOCK`), and offer no route that needs key pass-through.
+- [ ] A capture route. Either Mir exempts the input method's own virtual
+      keyboard from its grab (upstream change), or raw evdev capture gets a
+      layout source (the compositor's `wl_keyboard` keymap; miracle-wm's
+      IPC has no `get_inputs`).
+- [ ] Window tracking, once a route exists: miracle-wm's Sway-compatible
+      IPC or `wlr-foreign-toplevel-management`, each to be verified.
 
 ### 4. Keyboard-layout and input correctness
 
@@ -394,8 +408,8 @@ Still open:
       (`crates/backend-ipc-window`; Sway runs in the headless CI session,
       Hyprland in the developer-run nested `scripts/test-hyprland-e2e.sh`).
       labwc uses `wlr-foreign-toplevel-management`
-      (`crates/backend-toplevel-window`). Open: other wlroots compositors
-      (Wayfire, river) on that tracker, and a Hyprland CI gate (Hyprland
+      (`crates/backend-toplevel-window`), as does Wayfire. Open: river on
+      that tracker, and a Hyprland CI gate (Hyprland
       needs a DRM device to run headless). Missing identity must keep
       failing closed.
 - [x] Publish a canonical `route_id` in daemon status (schema 11); the GUI

@@ -375,7 +375,7 @@ boundary. This needs to know which window is focused, and unlike
 text capture and injection there is no Wayland protocol for that which
 works across compositors: `wlr-foreign-toplevel-management-unstable-v1`
 is implemented by many wlroots compositors, and WayExpand uses it on labwc
-(see below). KDE Plasma's KWin implements
+and Wayfire (see below). KDE Plasma's KWin implements
 neither it nor the newer `ext-foreign-toplevel-list-v1` staging protocol.
 KWin's authenticated window tracker can use the focused process's exact
 same-user executable path when no desktop application ID is available. In
@@ -460,9 +460,10 @@ initial snapshot. niri reports no focused window while a layer-shell
 surface has keyboard focus, and the tracker reports none while the overview
 is open, so app filters fail closed in both cases.
 
-On labwc, `crates/backend-toplevel-window` reads
+On labwc and Wayfire, `crates/backend-toplevel-window` reads
 `wlr-foreign-toplevel-management-unstable-v1`. It is selected only when
-the session is labwc (`LABWC_PID`, or `XDG_CURRENT_DESKTOP` naming labwc);
+the session is one of them (`LABWC_PID`, or `XDG_CURRENT_DESKTOP` naming
+labwc or Wayfire);
 Sway, Hyprland, niri and COSMIC keep their own trackers. Each toplevel's
 app ID and `activated` state take effect at its `done` event; the focused
 window is the single activated toplevel, and none or more than one reports
@@ -476,7 +477,8 @@ snapshot from a fresh connection, so there is no pre-output re-query: as
 with KWin and GNOME, focus changes arrive through the event stream, and a
 reconnect counts as a change. labwc keeps the window under a
 keyboard-interactive layer surface (launcher, panel menu) activated, so the
-tracker cannot see focus move to one; see the
+tracker cannot see focus move to one; Wayfire does the same unless
+`workarounds/keep_last_toplevel_activated` is off. See the
 [certification matrix](CERTIFICATION_MATRIX.md).
 
 GNOME (Mutter) exposes no Wayland protocol or public D-Bus API for the focused

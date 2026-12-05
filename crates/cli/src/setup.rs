@@ -155,6 +155,8 @@ pub(crate) fn setup_backend_for_mode(
                 wayexpand_backend_selection::Compositor::Cosmic
                     | wayexpand_backend_selection::Compositor::Niri
                     | wayexpand_backend_selection::Compositor::Labwc
+                    | wayexpand_backend_selection::Compositor::Wayfire
+                    | wayexpand_backend_selection::Compositor::Mir
             ) {
                 bail!(
                     "Maximum compatibility (raw evdev capture) is unavailable on {}: WayExpand has no keyboard layout source for it yet; use the recommended input-method route",
@@ -179,6 +181,11 @@ pub(crate) fn setup_backend_for_mode(
         }
         "experimental" => {
             if !capabilities.has_input_method_v2 {
+                if capabilities.compositor == wayexpand_backend_selection::Compositor::Wayfire {
+                    bail!(
+                        "Experimental mode requires input-method-v2, which Wayfire turns off by default: add `enable_input_method_v2 = true` under [workarounds] in wayfire.ini and restart Wayfire"
+                    )
+                }
                 bail!(
                     "Experimental mode requires an available input-method-v2 compositor interface"
                 )

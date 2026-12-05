@@ -403,6 +403,51 @@ and PIN fields are refused.
 
 ---
 
+### Wayfire — experimental
+
+Wayfire turns input-method-v2 off by default. Turn it on, and have
+launchers take focus away from the window underneath, in `wayfire.ini`,
+then restart Wayfire:
+
+```ini
+[workarounds]
+enable_input_method_v2 = true
+keep_last_toplevel_activated = false
+```
+
+Setup then recommends input-method-v2, with other keys passed through the
+input method's own virtual keyboard, as on Sway and Hyprland. Password and
+PIN fields are refused.
+
+**Current status:**
+- ✅ input-method-v2 capture and output, tested in a nested Wayfire
+  (`scripts/test-wayfire-e2e.sh`); not certified on a physical Wayfire
+  desktop
+- ✅ Window tracking (app_filter) over `wlr-foreign-toplevel-management`
+  (the `foreign-toplevel` plugin, loaded by default). Wayfire exports
+  nothing to user services, so add
+  `env = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP`
+  under `[autostart]`.
+- ⚠️ With `keep_last_toplevel_activated` on (Wayfire's default), a launcher
+  leaves the window under it activated, and app-filtered snippets for that
+  window can expand in the launcher. `wayexpand debug` reports this as
+  `WX-WAYFIRE-FOCUS-001`.
+- ⏳ evdev capture is not offered: WayExpand has no Wayfire keyboard layout
+  source yet, so raw keys could not be translated
+
+---
+
+### Mir (miracle-wm) — not supported
+
+WayExpand has no capture route on Mir yet, and setup offers none. Mir's
+input-method keyboard grab takes every key, including those from the input
+method's own virtual keyboard, and Mir has no EIS server, so the input
+method could not pass keys on to applications. Raw evdev capture would
+need a keyboard layout source WayExpand does not have for Mir. Use Quick
+Picker copy-and-paste if policy permits.
+
+---
+
 ### GNOME Shell Wayland — limited/uncertified
 
 Limited, uncertified support. GNOME does not expose the window-tracking

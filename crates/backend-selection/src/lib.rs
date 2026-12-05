@@ -161,7 +161,7 @@ pub enum WindowTrackerKind {
     Cosmic,
     /// niri: the JSON event stream on `$NIRI_SOCKET`.
     Niri,
-    /// labwc and other wlroots compositors without a focus IPC:
+    /// labwc and Wayfire, wlroots compositors without a default focus IPC:
     /// `wlr-foreign-toplevel-management-unstable-v1`.
     WlrToplevel,
 }
@@ -169,14 +169,20 @@ pub enum WindowTrackerKind {
 impl WindowTrackerKind {
     /// The bridge for this session's desktop, if WayExpand has one.
     pub fn for_session() -> Option<Self> {
-        match Compositor::detect() {
+        Self::for_compositor(Compositor::detect())
+    }
+
+    /// The bridge for `compositor`. Mir has none yet: miracle-wm's
+    /// Sway-compatible IPC has not been verified as a focus source.
+    pub fn for_compositor(compositor: Compositor) -> Option<Self> {
+        match compositor {
             Compositor::KdePlasma => Some(Self::Kwin),
             Compositor::Gnome => Some(Self::GnomeShell),
             Compositor::Sway => Some(Self::Sway),
             Compositor::Hyprland => Some(Self::Hyprland),
             Compositor::Cosmic => Some(Self::Cosmic),
             Compositor::Niri => Some(Self::Niri),
-            Compositor::Labwc => Some(Self::WlrToplevel),
+            Compositor::Labwc | Compositor::Wayfire => Some(Self::WlrToplevel),
             _ => None,
         }
     }
@@ -217,6 +223,12 @@ pub enum Compositor {
     Cosmic,
     Niri,
     Labwc,
+    Wayfire,
+    /// Mir-based compositors such as miracle-wm. Mir's input-method keyboard
+    /// grab also captures keys from the input method's own virtual keyboard,
+    /// and Mir has no EIS server, so no capture route has safe key
+    /// pass-through there yet.
+    Mir,
     X11,
     #[default]
     Unknown,
@@ -233,20 +245,29 @@ impl Compositor {
             Self::Cosmic => "COSMIC",
             Self::Niri => "niri",
             Self::Labwc => "labwc/wlroots",
+            Self::Wayfire => "Wayfire/wlroots",
+            Self::Mir => "Mir",
             Self::X11 => "X11",
             Self::Unknown => "unknown",
         }
     }
 
     pub fn detect() -> Self {
+        Self::detect_from(|name| env::var_os(name))
+    }
+
+    /// [`Self::detect`] over an arbitrary environment, for tests.
+    fn detect_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
         // labwc exports its PID to its clients and to user services, and
         // removes it on exit. Desktops built on labwc (LXQt, Budgie, Xfce,
         // Raspberry Pi OS) set their own XDG_CURRENT_DESKTOP, which may name
         // another desktop (Budgie's includes "GNOME"), so this comes first.
-        if env::var_os("LABWC_PID").is_some_and(|value| !value.is_empty()) {
+        if set("LABWC_PID") {
             return Self::Labwc;
         }
-        if let Ok(desktop) = env::var("XDG_CURRENT_DESKTOP") {
+        if let Some(desktop) = var("XDG_CURRENT_DESKTOP").and_then(|value| value.into_string().ok())
+        {
             let desktop_lower = desktop.to_lowercase();
             if desktop_lower.contains("kde") {
                 return Self::KdePlasma;
@@ -263,6 +284,12 @@ impl Compositor {
             if desktop_lower.contains("labwc") {
                 return Self::Labwc;
             }
+            // Wayfire sets "wayfire" when nothing else has; its session file
+            // says "Wayfire:wlroots", and older Raspberry Pi OS releases use
+            // "LXDE-pi-wayfire".
+            if desktop_lower.contains("wayfire") {
+                return Self::Wayfire;
+            }
             if desktop_lower.contains("hypr") {
                 return Self::Hyprland;
             }
@@ -272,26 +299,39 @@ impl Compositor {
             if desktop_lower.contains("sway") {
                 return Self::Sway;
             }
+            // miracle-wm's session says "mir:miracle-wm" (its desktop file
+            // "miracle-wm;mir"). Whole names only: "mir" is part of other
+            // words.
+            if desktop_lower
+                .split([':', ';'])
+                .any(|name| name == "mir" || name == "miracle-wm")
+            {
+                return Self::Mir;
+            }
         }
 
         // Sway, Hyprland and niri set these for their own clients (Sway
         // often leaves XDG_CURRENT_DESKTOP unset). Each names a live IPC
         // socket of that exact compositor, so it is direct evidence, not a
-        // guess.
-        if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|value| !value.is_empty()) {
+        // guess. miracle-wm also sets SWAYSOCK for its Sway-compatible IPC,
+        // so its own MIRACLESOCK is checked first.
+        if set("HYPRLAND_INSTANCE_SIGNATURE") {
             return Self::Hyprland;
         }
-        if env::var_os("NIRI_SOCKET").is_some_and(|value| !value.is_empty()) {
+        if set("NIRI_SOCKET") {
             return Self::Niri;
         }
-        if env::var_os("SWAYSOCK").is_some_and(|value| !value.is_empty()) {
+        if set("MIRACLESOCK") {
+            return Self::Mir;
+        }
+        if set("SWAYSOCK") {
             return Self::Sway;
         }
 
         // Check for Wayland before X11. Modern Wayland sessions often have
         // both WAYLAND_DISPLAY and DISPLAY set (XWayland), so checking DISPLAY
         // first would incorrectly label Wayland+XWayland as pure X11.
-        if env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("WAYLAND_SOCKET").is_some() {
+        if var("WAYLAND_DISPLAY").is_some() || var("WAYLAND_SOCKET").is_some() {
             return Self::Unknown;
         }
 
@@ -300,7 +340,7 @@ impl Compositor {
         // unrecognized compositor into Sway/wlroots based on environment
         // variables alone; protocol probes and explicit desktop identifiers
         // are the only evidence used for a concrete classification.
-        if env::var_os("DISPLAY").is_some() {
+        if var("DISPLAY").is_some() {
             return Self::X11;
         }
         Self::Unknown
@@ -309,7 +349,7 @@ impl Compositor {
 
 /// Whether input-method-v2 passes unsupported keys through a virtual keyboard
 /// on its own Wayland connection instead of libei. Sway, Hyprland, COSMIC,
-/// niri and labwc give a non-sandboxed client no EIS server (COSMIC's is reserved for
+/// niri, labwc and Wayfire give a non-sandboxed client no EIS server (COSMIC's is reserved for
 /// its portal and on-screen keyboard) but exempt an input method's own
 /// virtual keyboard from its grab; an explicitly configured EIS socket keeps the
 /// libei path.
@@ -324,11 +364,12 @@ pub fn input_method_uses_virtual_keyboard_pass_through(
             | Compositor::Cosmic
             | Compositor::Niri
             | Compositor::Labwc
+            | Compositor::Wayfire
     ) && !has_direct_libei_socket
 }
 
 /// The output paired with raw evdev capture when none is named. Sway,
-/// Hyprland, COSMIC, niri and labwc offer no EIS server to ordinary clients, so the wlroots virtual keyboard is the only
+/// Hyprland, COSMIC, niri, labwc and Wayfire offer no EIS server to ordinary clients, so the wlroots virtual keyboard is the only
 /// output there; everywhere else libei (direct socket or portal) is used. A
 /// discovered EIS socket keeps libei, as for input-method pass-through.
 pub fn default_evdev_output(capabilities: &Capabilities) -> InjectorBackend {
@@ -594,7 +635,7 @@ impl BackendSelection {
             ResolvedBackendPair::InputMethod => {
                 writeln!(
                     output,
-                    "  experimental opt-in only: key pass-through (libei, or the input method's own virtual keyboard on Sway, Hyprland, COSMIC, niri and labwc) exists but still requires compositor certification"
+                    "  experimental opt-in only: key pass-through (libei, or the input method's own virtual keyboard on Sway, Hyprland, COSMIC, niri, labwc and Wayfire) exists but still requires compositor certification"
                 )
                 .unwrap();
                 writeln!(
@@ -852,6 +893,7 @@ mod tests {
             Compositor::Cosmic,
             Compositor::Niri,
             Compositor::Labwc,
+            Compositor::Wayfire,
         ] {
             let mut wlroots = capabilities(true, false, false);
             wlroots.compositor = compositor;
@@ -861,9 +903,77 @@ mod tests {
         }
     }
 
+    fn detect_in(pairs: &[(&str, &str)]) -> Compositor {
+        Compositor::detect_from(|name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).into())
+        })
+    }
+
+    #[test]
+    fn miracle_wm_is_mir_although_it_exports_swaysock() {
+        let socket = "/run/user/1000/miracle-wm-ipc.1000.42.sock";
+        // What a miracle-wm session gives its clients.
+        assert_eq!(
+            detect_in(&[
+                ("XDG_CURRENT_DESKTOP", "mir:miracle-wm"),
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("SWAYSOCK", socket),
+                ("I3SOCK", socket),
+                ("MIRACLESOCK", socket),
+            ]),
+            Compositor::Mir
+        );
+        // The same without a desktop name, as a bare `miracle-wm` launch.
+        assert_eq!(
+            detect_in(&[("SWAYSOCK", socket), ("MIRACLESOCK", socket)]),
+            Compositor::Mir
+        );
+        assert_eq!(
+            detect_in(&[("XDG_CURRENT_DESKTOP", "miracle-wm;mir")]),
+            Compositor::Mir
+        );
+        // "mir" only as a whole name, and real Sway is still Sway.
+        assert_eq!(
+            detect_in(&[("XDG_CURRENT_DESKTOP", "admiral"), ("WAYLAND_DISPLAY", "w")]),
+            Compositor::Unknown
+        );
+        assert_eq!(
+            detect_in(&[("SWAYSOCK", "/run/user/1000/sway-ipc.sock")]),
+            Compositor::Sway
+        );
+    }
+
+    #[test]
+    fn mir_offers_no_route_that_needs_key_pass_through() {
+        assert!(!input_method_uses_virtual_keyboard_pass_through(
+            Compositor::Mir,
+            false
+        ));
+        let mut mir = capabilities(true, true, false);
+        mir.compositor = Compositor::Mir;
+        let plan = plan_routes(&mir, false, allow_all);
+        for id in ["input-method-v2", "sway-evdev-wlroots", "kde-evdev-libei"] {
+            let route = plan
+                .routes
+                .iter()
+                .find(|route| route.contract.id == id)
+                .expect("route in catalog");
+            assert_eq!(route.standing, RouteStanding::Unavailable, "{id}");
+        }
+        assert_eq!(WindowTrackerKind::for_compositor(Compositor::Mir), None);
+    }
+
     #[test]
     fn desktops_without_a_layout_source_offer_no_raw_input_route() {
-        for compositor in [Compositor::Cosmic, Compositor::Niri, Compositor::Labwc] {
+        for compositor in [
+            Compositor::Cosmic,
+            Compositor::Niri,
+            Compositor::Labwc,
+            Compositor::Wayfire,
+        ] {
             let mut session = capabilities(true, true, false);
             session.compositor = compositor;
             let plan = plan_routes(&session, false, allow_all);
