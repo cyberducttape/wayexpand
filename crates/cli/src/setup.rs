@@ -156,6 +156,7 @@ pub(crate) fn setup_backend_for_mode(
                     | wayexpand_backend_selection::Compositor::Niri
                     | wayexpand_backend_selection::Compositor::Labwc
                     | wayexpand_backend_selection::Compositor::Wayfire
+                    | wayexpand_backend_selection::Compositor::Mir
             ) {
                 bail!(
                     "Maximum compatibility (raw evdev capture) is unavailable on {}: WayExpand has no keyboard layout source for it yet; use the recommended input-method route",

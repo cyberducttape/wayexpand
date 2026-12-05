@@ -631,6 +631,20 @@ before non-atomic output.
 - No physical keyboard, application matrix, lock/unlock, hotplug, or
   multi-seat session has been certified.
 
+### ❌ Mir (miracle-wm) — no capture route
+
+Mir's `zwp_input_method_keyboard_grab_v2` is an input event filter that
+consumes every key event, including events from virtual keyboards, and Mir
+offers no EIS server, so an input method there has no key pass-through. In
+a nested Mir 2.25 (`miral-shell`) with input-method-v2 enabled, running
+WayExpand's input method with own-virtual-keyboard pass-through (what
+setup chose before Mir was detected, because miracle-wm exports
+`SWAYSOCK`) left the focused application receiving no keys at all. With Mir
+detected, the daemon refuses the input-method route for lack of libei
+pass-through and never takes the grab. Raw evdev capture has no layout
+source on Mir (miracle-wm's IPC has no `get_inputs`), and no window tracker
+is selected.
+
 ### ❌ X11 - UNSUPPORTED
 
 WayExpand requires Wayland and will not be actively supported on X11. Reasons:

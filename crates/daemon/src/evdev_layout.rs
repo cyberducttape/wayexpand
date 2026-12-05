@@ -84,7 +84,13 @@ impl KeyboardLayoutProvider for SharedLayoutProvider {
 }
 
 fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
-    if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+    let compositor = wayexpand_backend_selection::Compositor::detect();
+    if compositor == wayexpand_backend_selection::Compositor::Mir {
+        // miracle-wm sets SWAYSOCK, but its IPC has no get_inputs; the Sway
+        // provider below must not be used there.
+        tracing::info!("no keyboard layout provider for Mir; evdev matching is unavailable");
+        Box::new(NoLayoutProvider)
+    } else if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         Box::new(HyprlandKeyboardLayoutProvider::new())
     } else if env::var_os("SWAYSOCK").is_some() {
         // Sway's get_inputs reports layout names, not the effective XKB
@@ -93,9 +99,7 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
         Box::new(sway_layout::SwayKeyboardLayoutProvider::new())
     } else if is_gnome_session() {
         Box::new(GnomeKeyboardLayoutProvider::new())
-    } else if wayexpand_backend_selection::Compositor::detect()
-        == wayexpand_backend_selection::Compositor::KdePlasma
-    {
+    } else if compositor == wayexpand_backend_selection::Compositor::KdePlasma {
         Box::new(KwinKeyboardLayoutProvider::new())
     } else {
         // No provider is known for this desktop. Keys stay untranslated
