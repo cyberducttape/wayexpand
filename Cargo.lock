@@ -4478,6 +4478,7 @@ dependencies = [
  "wayexpand-backend-ipc-window",
  "wayexpand-backend-kwin-window",
  "wayexpand-backend-toplevel-window",
+ "wayexpand-backend-x11",
  "wayexpand-core",
  "wayexpand-process-supervisor",
  "xkeysym",
@@ -4561,6 +4562,7 @@ dependencies = [
  "wayexpand-backend-kwin-window",
  "wayexpand-backend-toplevel-window",
  "wayexpand-backend-wlroots",
+ "wayexpand-backend-x11",
  "wayexpand-core",
 ]
 
@@ -4587,6 +4589,20 @@ dependencies = [
  "wayland-client",
  "wayland-protocols-misc",
  "xkbcommon-rs",
+]
+
+[[package]]
+name = "wayexpand-backend-x11"
+version = "1.3.7"
+dependencies = [
+ "rustix 1.1.6",
+ "thiserror 2.0.21",
+ "tracing",
+ "unicode-segmentation",
+ "wayexpand-core",
+ "x11rb",
+ "xkbcommon-rs",
+ "xkeysym",
 ]
 
 [[package]]
@@ -4669,6 +4685,7 @@ dependencies = [
  "wayexpand-backend-selection",
  "wayexpand-backend-toplevel-window",
  "wayexpand-backend-wlroots",
+ "wayexpand-backend-x11",
  "wayexpand-build-info",
  "wayexpand-core",
  "wayexpand-process-supervisor",
@@ -4693,12 +4710,15 @@ dependencies = [
  "wayexpand-backend-ibus",
  "wayexpand-backend-libei",
  "wayexpand-backend-wlroots",
+ "wayexpand-backend-x11",
  "wayexpand-core",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
  "wayland-scanner",
+ "x11rb",
  "xkbcommon",
+ "xkeysym",
  "zbus 5.19.0",
 ]
 
@@ -4726,6 +4746,7 @@ dependencies = [
  "wayexpand-backend-selection",
  "wayexpand-backend-toplevel-window",
  "wayexpand-backend-wlroots",
+ "wayexpand-backend-x11",
  "wayexpand-build-info",
  "wayexpand-core",
  "wayexpand-process-supervisor",

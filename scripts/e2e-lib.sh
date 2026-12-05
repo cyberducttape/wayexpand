@@ -12,6 +12,7 @@
 #
 # The session script must define, before calling run_scenarios:
 #   e2e_output_backend      --backend= value for the daemon
+# and may set e2e_sink to another sink helper (wx-e2e-x11-sink on X11).
 #   e2e_compatibility_mode  [settings] compatibility_mode for the config
 #   activate APP_ID         focus the sink window APP_ID
 #   route_ready STATUS      true once the daemon status shows its route up
@@ -136,7 +137,7 @@ start_sink() {
     if [ "$e2e_input_source" = input-method ]; then
         "$bin/wx-e2e-sink" "$1" "$case_dir/$1.json" --text-input >>"$case_dir/$1.log" 2>&1 &
     else
-        "$bin/wx-e2e-sink" "$1" "$case_dir/$1.json" >>"$case_dir/$1.log" 2>&1 &
+        "$bin/${e2e_sink:-wx-e2e-sink}" "$1" "$case_dir/$1.json" >>"$case_dir/$1.log" 2>&1 &
     fi
     sink_pids="$sink_pids $!"
     eval "pid_$(printf '%s' "$1" | tr -c 'a-z0-9\n' _)=$!"

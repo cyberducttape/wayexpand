@@ -132,6 +132,17 @@ safe to recommend for everyday desktop use.
 - [ ] Window tracking, once a route exists: miracle-wm's Sway-compatible
       IPC or `wlr-foreign-toplevel-management`, each to be verified.
 
+### 3e. X11
+
+- [x] Detect X11 sessions before desktop names; EWMH window tracker,
+      XTEST output with a verified XKB layout source, and an Xvfb CI gate
+      (`x11-e2e`).
+- [ ] Run the IBus route in a real X11 session (GNOME on Xorg, Xfce,
+      Cinnamon, MATE) and record the result.
+- [ ] Exercise real evdev capture with XTest output on a physical X11
+      desktop.
+- [ ] An X11 clipboard source for `{clipboard}`, which now fails closed.
+
 ### 4. Keyboard-layout and input correctness
 
 - [ ] Validate US, German, French, AltGr, dead keys, Compose, non-Latin

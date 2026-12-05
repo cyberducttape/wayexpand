@@ -15,6 +15,7 @@ use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, Swa
 use wayexpand_backend_kwin_window::KwinWindowTracker;
 use wayexpand_backend_toplevel_window::ToplevelWindowTracker;
 use wayexpand_backend_wlroots::WlrootsInjector;
+use wayexpand_backend_x11::X11WindowTracker;
 
 mod routes;
 
@@ -35,6 +36,8 @@ pub enum InjectorBackend {
     Libei,
     Wlroots,
     Uinput,
+    /// The X server's XTEST extension, in an X11 session.
+    Xtest,
 }
 
 impl InjectorBackend {
@@ -44,6 +47,7 @@ impl InjectorBackend {
             Self::Libei => "libei",
             Self::Wlroots => "wlroots",
             Self::Uinput => "uinput",
+            Self::Xtest => "xtest",
         }
     }
 }
@@ -109,7 +113,7 @@ impl fmt::Display for BackendSelectionError {
             ),
             Self::UnknownBackend(backend) => write!(
                 formatter,
-                "unknown backend {backend:?}; expected none, wlroots, libei, or uinput"
+                "unknown backend {backend:?}; expected none, wlroots, libei, uinput, or xtest"
             ),
             Self::Incompatible { source, backend } => write!(
                 formatter,
@@ -166,6 +170,8 @@ pub enum WindowTrackerKind {
     /// labwc and Wayfire, wlroots compositors without a default focus IPC:
     /// `wlr-foreign-toplevel-management-unstable-v1`.
     WlrToplevel,
+    /// X11: the window manager's EWMH `_NET_ACTIVE_WINDOW`.
+    X11,
 }
 
 impl WindowTrackerKind {
@@ -185,6 +191,7 @@ impl WindowTrackerKind {
             Compositor::Cosmic => Some(Self::Cosmic),
             Compositor::Niri => Some(Self::Niri),
             Compositor::Labwc | Compositor::Wayfire => Some(Self::WlrToplevel),
+            Compositor::X11 => Some(Self::X11),
             _ => None,
         }
     }
@@ -198,6 +205,7 @@ impl WindowTrackerKind {
             Self::Cosmic => "COSMIC toplevel info",
             Self::Niri => "niri IPC",
             Self::WlrToplevel => "wlr foreign toplevel",
+            Self::X11 => "X11 EWMH",
         }
     }
 
@@ -211,6 +219,7 @@ impl WindowTrackerKind {
             Self::Cosmic => CosmicWindowTracker::probe().map_err(|error| error.to_string()),
             Self::Niri => NiriWindowTracker::probe().map_err(|error| error.to_string()),
             Self::WlrToplevel => ToplevelWindowTracker::probe().map_err(|error| error.to_string()),
+            Self::X11 => X11WindowTracker::probe().map_err(|error| error.to_string()),
         }
     }
 }
@@ -261,6 +270,18 @@ impl Compositor {
     /// [`Self::detect`] over an arbitrary environment, for tests.
     fn detect_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
         let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
+        // An X11 session: an X display and no Wayland one. Its desktop name
+        // (GNOME, KDE, Xfce...) names the desktop, not a Wayland compositor,
+        // so it must not select that compositor's Wayland routes. Xwayland
+        // sets DISPLAY inside Wayland sessions, which also set
+        // WAYLAND_DISPLAY.
+        if set("DISPLAY")
+            && !set("WAYLAND_DISPLAY")
+            && !set("WAYLAND_SOCKET")
+            && !var("XDG_SESSION_TYPE").is_some_and(|kind| kind.eq_ignore_ascii_case("wayland"))
+        {
+            return Self::X11;
+        }
         // labwc exports its PID to its clients and to user services, and
         // removes it on exit. Desktops built on labwc (LXQt, Budgie, Xfce,
         // Raspberry Pi OS) set their own XDG_CURRENT_DESKTOP, which may name
@@ -370,12 +391,15 @@ pub fn input_method_uses_virtual_keyboard_pass_through(
     ) && !has_direct_libei_socket
 }
 
-/// The output paired with raw evdev capture when none is named. Sway,
+/// The output paired with raw evdev capture when none is named. In an X11
+/// session it is XTEST. Sway,
 /// Hyprland, COSMIC, niri, labwc and Wayfire offer no EIS server to ordinary clients, so the wlroots virtual keyboard is the only
 /// output there; everywhere else libei (direct socket or portal) is used. A
 /// discovered EIS socket keeps libei, as for input-method pass-through.
 pub fn default_evdev_output(capabilities: &Capabilities) -> InjectorBackend {
-    if capabilities.has_virtual_keyboard
+    if capabilities.compositor == Compositor::X11 {
+        InjectorBackend::Xtest
+    } else if capabilities.has_virtual_keyboard
         && input_method_uses_virtual_keyboard_pass_through(
             capabilities.compositor,
             capabilities.has_direct_libei_socket,
@@ -484,9 +508,10 @@ pub fn select_backend(
             // Choosing an output backend does not acknowledge global raw
             // keyboard capture. Keep the complementary source on stdin
             // unless the user explicitly requested --source=evdev.
-            InjectorBackend::Libei | InjectorBackend::Wlroots | InjectorBackend::Uinput => {
-                ResolvedBackendPair::Stdin(backend)
-            }
+            InjectorBackend::Libei
+            | InjectorBackend::Wlroots
+            | InjectorBackend::Uinput
+            | InjectorBackend::Xtest => ResolvedBackendPair::Stdin(backend),
         }
     } else {
         if capabilities.has_dev_input {
@@ -558,6 +583,7 @@ fn parse_backend(backend: &str) -> Result<InjectorBackend, BackendSelectionError
         "libei" => Ok(InjectorBackend::Libei),
         "wlroots" => Ok(InjectorBackend::Wlroots),
         "uinput" => Ok(InjectorBackend::Uinput),
+        "xtest" => Ok(InjectorBackend::Xtest),
         other => Err(BackendSelectionError::UnknownBackend(other.to_string())),
     }
 }
@@ -913,6 +939,78 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| (*value).into())
         })
+    }
+
+    #[test]
+    fn an_x11_session_is_x11_whatever_its_desktop_name() {
+        for desktop in ["GNOME", "KDE", "XFCE", "X-Cinnamon", "ubuntu:GNOME"] {
+            assert_eq!(
+                detect_in(&[("XDG_CURRENT_DESKTOP", desktop), ("DISPLAY", ":0")]),
+                Compositor::X11,
+                "{desktop}"
+            );
+        }
+        assert_eq!(
+            detect_in(&[("DISPLAY", ":0"), ("XDG_SESSION_TYPE", "x11")]),
+            Compositor::X11
+        );
+        // Xwayland's DISPLAY inside a Wayland session.
+        assert_eq!(
+            detect_in(&[
+                ("XDG_CURRENT_DESKTOP", "KDE"),
+                ("DISPLAY", ":0"),
+                ("WAYLAND_DISPLAY", "wayland-0"),
+            ]),
+            Compositor::KdePlasma
+        );
+        // A Wayland session whose WAYLAND_DISPLAY did not reach this process
+        // is still not X11.
+        assert_eq!(
+            detect_in(&[
+                ("XDG_CURRENT_DESKTOP", "GNOME"),
+                ("DISPLAY", ":0"),
+                ("XDG_SESSION_TYPE", "wayland"),
+            ]),
+            Compositor::Gnome
+        );
+    }
+
+    #[test]
+    fn x11_pairs_raw_capture_with_xtest_and_tracks_focus_over_ewmh() {
+        let mut x11 = capabilities(false, false, false);
+        x11.compositor = Compositor::X11;
+        x11.has_dev_input = true;
+        assert_eq!(default_evdev_output(&x11), InjectorBackend::Xtest);
+        assert_eq!(
+            WindowTrackerKind::for_compositor(Compositor::X11),
+            Some(WindowTrackerKind::X11)
+        );
+        let plan = plan_routes(&x11, true, allow_all);
+        let standing = |id: &str| {
+            plan.routes
+                .iter()
+                .find(|route| route.contract.id == id)
+                .expect("route in catalog")
+                .standing
+        };
+        assert_eq!(standing("x11-evdev-xtest"), RouteStanding::RequiresConsent);
+        assert_eq!(standing("ibus"), RouteStanding::Recommended);
+        for id in ["input-method-v2", "sway-evdev-wlroots", "kde-evdev-libei"] {
+            assert_eq!(standing(id), RouteStanding::Unavailable, "{id}");
+        }
+        // Never offered in a Wayland session.
+        let mut kde = capabilities(true, true, false);
+        kde.compositor = Compositor::KdePlasma;
+        kde.has_dev_input = true;
+        let plan = plan_routes(&kde, false, allow_all);
+        let route = plan
+            .routes
+            .iter()
+            .find(|route| route.contract.id == "x11-evdev-xtest")
+            .unwrap();
+        assert_eq!(route.standing, RouteStanding::Unavailable);
+        assert_eq!(parse_backend("xtest"), Ok(InjectorBackend::Xtest));
+        assert_eq!(route_id_for("evdev", "xtest"), "x11-evdev-xtest");
     }
 
     #[test]

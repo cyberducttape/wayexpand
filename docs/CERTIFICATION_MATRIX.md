@@ -309,6 +309,7 @@ each route so a missing guarantee has a concrete explanation.
 | `kde-evdev-libei` (Maximum compatibility) | evdev | libei | focus_checked_with_compatibility_consent | separate_delete_and_key_events | unobservable | yes / not verified | yes / not verified | no | available | not implemented | none | unavailable | not certified | no | kwin | experimental |
 | `sway-evdev-wlroots` (Evdev + wlroots) | evdev | wlroots-virtual-keyboard | focus_checked_with_compatibility_consent | separate_delete_and_key_events | unobservable | yes / not verified | yes / not verified | no | available | not implemented | none | unavailable | not certified | no | sway-ipc, hyprland-ipc | experimental |
 | `input-method-v2` (Input Method v2) | input-method-v2 | input-method-v2 | surrounding_text_matches_trigger | atomic_protocol_batch | unobservable | yes / not verified | no / not verified | no | unavailable | implemented | input-method-v2 content purpose | compositor-dependent | not certified | yes | none | experimental |
+| `x11-evdev-xtest` (Evdev + XTest) | evdev | xtest | focus_checked_with_compatibility_consent | separate_delete_and_key_events | unobservable | yes / not verified | yes / not verified | no | available | not implemented | none | unavailable | not certified | no | x11-ewmh | experimental |
 <!-- generated:route-contract:end -->
 
 ### Output prevention and recovery
@@ -645,14 +646,39 @@ pass-through and never takes the grab. Raw evdev capture has no layout
 source on Mir (miracle-wm's IPC has no `get_inputs`), and no window tracker
 is selected.
 
-### ❌ X11 - UNSUPPORTED
+### 🔬 X11 - EXPERIMENTAL (not a certification target)
 
-WayExpand requires Wayland and will not be actively supported on X11. Reasons:
-- X11's input model doesn't align with WayExpand's architecture
-- No maintained Wayland migration path for X11-only desktops
-- Modern desktops have transitioned to Wayland
+An X11 session (`DISPLAY` set, no Wayland display, `XDG_SESSION_TYPE` not
+`wayland`) is detected before any desktop name, so an X11 GNOME or Plasma
+session never selects that desktop's Wayland routes. Two routes exist:
 
-**Workaround:** Use traditional text expansion tools (espanso, AutoKey) for X11.
+- **IBus** (recommended): the IBus engine, with focus from the X11 EWMH
+  tracker. Not yet exercised against a real X11 session.
+- **evdev + XTest** (`x11-evdev-xtest`): raw evdev capture and XTEST output,
+  behind the same compatibility consent as the other raw-capture routes.
+
+Window identity comes from `_NET_ACTIVE_WINDOW`, read as the window's
+`_GTK_APPLICATION_ID`, then `_KDE_NET_WM_DESKTOP_FILE`, then the `WM_CLASS`
+class. The tracker needs a window manager that lists `_NET_ACTIVE_WINDOW` in
+`_NET_SUPPORTED`; without one it does not connect and app-filtered snippets
+fail closed. The keyboard layout comes from `_XKB_RULES_NAMES` and the XKB
+group, and is used only when the compiled keymap agrees with the server's
+core key mapping; otherwise XTest output refuses.
+
+**Evidence:** `scripts/test-x11-e2e.sh` (CI's `x11-e2e`) runs 13 of the
+shared scenarios in a private Xvfb with a stand-in window manager: XTEST
+output, EWMH focus and the X11 layout source are production code; capture is
+simulated on stdin. No physical X11 session has been tested.
+
+**Limitations:**
+- X11 does not isolate clients: any X client can read keys and inject them,
+  so the route offers none of the protections a Wayland input method has.
+- `{clipboard}` reads the Wayland clipboard and fails closed on X11.
+- XTest output is not atomic (`best_effort` replacement). Characters missing
+  from the layout are typed through spare keycodes, which other X clients
+  briefly see in the key mapping.
+- X11 is outside the Wayland certification contract in
+  `compositor-matrix.json` and is not a certification target.
 
 ## Testing Procedures
 
