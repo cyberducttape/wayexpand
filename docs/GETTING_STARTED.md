@@ -304,9 +304,10 @@ IPC socket, so `app_filter` works there; river has no window tracking yet.
 - ✅ Window tracking (app_filter) on Sway (`$SWAYSOCK`) and Hyprland
   (`$HYPRLAND_INSTANCE_SIGNATURE`). The WayExpand service must see that
   variable: Sway's packaged `config.d/50-systemd-user.conf` and Hyprland's
-  systemd integration (for example uwsm) export it. Otherwise run
-  `systemctl --user import-environment SWAYSOCK` (or
-  `HYPRLAND_INSTANCE_SIGNATURE`) from the compositor's startup config.
+  systemd integration (for example uwsm) export it. Setup, run inside the
+  session, imports it for the current login and prints the line that keeps
+  it: `systemctl --user import-environment SWAYSOCK` (or
+  `HYPRLAND_INSTANCE_SIGNATURE`) in the compositor's startup config.
   Tracking is experimental and best-effort, not proof of the actual keyboard
   destination. On Hyprland versions/configurations exposing layer keyboard
   interactivity through the Lua REPL, keyboard-interactive layers temporarily

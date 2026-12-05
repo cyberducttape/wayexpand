@@ -277,7 +277,7 @@ pub(crate) fn configure_setup_backend(
             if libei_portal_candidate() {
                 println!("A desktop portal may request authorization when the service connects.");
             }
-            enable_user_service("wayexpand-input-method.service")?
+            start_route_service("wayexpand-input-method.service", "input-method")?
         }
         "evdev" => {
             println!("Compatibility mode: Maximum");
@@ -311,7 +311,7 @@ pub(crate) fn configure_setup_backend(
             if options.evdev_apps {
                 crate::setup_ibus::configure_evdev_apps_only()?;
             } else {
-                enable_user_service("wayexpand-evdev.service")?;
+                start_route_service("wayexpand-evdev.service", "evdev")?;
             }
         }
         _ => bail!("unknown setup backend {backend:?}; choose ibus, input-method, or evdev"),
@@ -343,20 +343,19 @@ pub(crate) fn evdev_consent_marker() -> Option<PathBuf> {
 
 pub(crate) fn enable_user_service(service: &str) -> Result<()> {
     // `systemctl cat` prints the whole unit; only its exit status matters.
-    let installed = {
-        let mut command = Command::new("systemctl");
-        command
-            .args(["--user", "cat", service])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        command
-            .status()
-            .map_err(|error| anyhow::anyhow!("could not start systemctl: {error}"))?
-    };
+    let (installed, _) =
+        crate::setup_ibus::command_output_with_status("systemctl", &["--user", "cat", service])
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+            "could not check user service {service}: systemctl did not respond within 5 seconds"
+        )
+            })?;
     if !installed.success() {
         bail!("user service {service} is not installed; run the WayExpand installer first")
     }
+    // The service must reach this session's display and compositor, which
+    // setup's own probes used.
+    crate::setup_service::sync_session_environment()?;
     let reload_arguments = ["--user", "daemon-reload"];
     let enable_arguments = ["--user", "enable", "--now", service];
     for arguments in [&reload_arguments[..], &enable_arguments[..]] {
@@ -368,6 +367,17 @@ pub(crate) fn enable_user_service(service: &str) -> Result<()> {
     println!("Enabled and started {service}.");
     println!("Run `wayexpand status` and `wayexpand doctor` to verify the live integration.");
     Ok(())
+}
+
+/// Enable `service`, restart it so it runs this build with the environment
+/// just given to the manager, and wait until the daemon serves
+/// `expected_source` with an output route.
+fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
+    enable_user_service(service)?;
+    if !run_setup_command("systemctl", &["--user", "restart", service])?.success() {
+        bail!("systemd could not restart {service}; no further setup actions were taken")
+    }
+    crate::setup_service::wait_for_route_ready(service, expected_source)
 }
 
 #[cfg(test)]
