@@ -4,6 +4,17 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fast typing no longer makes input-method-v2 expansions fail. One Wayland
+  dispatch can carry several keys, and each printable key was committed to
+  the application as it was read, so a trigger and the key typed after it
+  could both reach the application before the matcher saw the trigger; the
+  replacement then found the field ending in the later key and was refused
+  as a target-text mismatch. Keyboard input that arrives while the matcher
+  has an earlier event to process is now held back and handled one item at
+  a time, so each key reaches the application after the expansion before it
+  (Sway, Hyprland, COSMIC, niri, labwc, Wayfire). The surrounding-text check
+  is unchanged.
+
 - miracle-wm and other Mir compositors are no longer taken for Sway.
   miracle-wm exports `SWAYSOCK` for its Sway-compatible IPC, so setup
   recommended input-method-v2 with key pass-through on the input method's
