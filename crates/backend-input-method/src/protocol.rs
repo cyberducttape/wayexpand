@@ -175,6 +175,9 @@ impl Dispatch<ZwpInputMethodV2, ()> for StateData {
     ) {
         match event {
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event::Activate => {
+                // Keys held back for the matcher were typed into the field
+                // that is losing focus: handle them there first.
+                flush_deferred_grab_input(state, connection);
                 // The compositor may activate without an intervening
                 // Deactivate; release the outgoing grab object so it does not
                 // leak on the compositor side.
@@ -186,6 +189,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for StateData {
                 state.activate();
             }
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event::Deactivate => {
+                flush_deferred_grab_input(state, connection);
                 if let Some(previous) = state.keyboard.take() {
                     previous.release();
                     let _ = connection.flush();
@@ -203,6 +207,14 @@ impl Dispatch<ZwpInputMethodV2, ()> for StateData {
                 state.set_surrounding_text(text, cursor, anchor);
             }
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event::Done => {
+                // Keys held back were typed before a change of sensitivity
+                // takes effect; handle them under the old classification.
+                if state
+                    .pending_sensitive
+                    .is_some_and(|sensitive| sensitive != state.sensitive_content)
+                {
+                    flush_deferred_grab_input(state, connection);
+                }
                 state.finish_protocol_batch();
             }
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event::Unavailable => {
@@ -251,6 +263,8 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                     )));
                     return;
                 }
+                // Keys held back were decoded with the outgoing keymap.
+                flush_deferred_grab_input(state, connection);
                 match decode_keymap(fd, size) {
                     Ok((keymap, text)) => {
                         state.key_repeat = None;
@@ -274,30 +288,21 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                 mods_locked,
                 group,
                 ..
-            } => {
-                if let Some(keyboard_state) = state.keyboard_state.as_mut() {
-                    keyboard_state.update_mask(
-                        mods_depressed,
-                        mods_latched,
-                        mods_locked,
-                        0,
-                        0,
-                        group as usize,
-                    );
-                }
-                // Keep the pass-through keyboard's modifier and layout-group
-                // state equal to the physical keyboard's.
-                if let Some(keyboard) = state.virtual_keyboard.as_ref() {
-                    if state.virtual_keyboard_keymap_ready.load(Ordering::Acquire) {
-                        keyboard.modifiers(mods_depressed, mods_latched, mods_locked, group);
-                    }
-                }
-            }
+            } => receive_grab_input(
+                state,
+                connection,
+                GrabInput::Modifiers {
+                    depressed: mods_depressed,
+                    latched: mods_latched,
+                    locked: mods_locked,
+                    group,
+                },
+            ),
             Event::Key {
                 key,
                 state: WEnum::Value(key_state),
                 ..
-            } => handle_grab_key(state, connection, key, key_state),
+            } => receive_grab_input(state, connection, GrabInput::Key { key, key_state }),
             Event::RepeatInfo { rate, delay } => {
                 state.repeat_rate = rate.max(0);
                 state.repeat_delay = delay.max(0);
@@ -312,10 +317,109 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                 // An unrecognized key-state enum is a single malformed event,
                 // not a reason to tear down the whole source: discard it the
                 // same way an unsupported key is discarded.
-                state.queue_event(matcher_event_for_unsupported_key());
+                receive_grab_input(state, connection, GrabInput::MalformedKey);
             }
             _ => {}
         }
+    }
+}
+
+/// Keyboard-grab input whose handling depends on what the matcher has seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GrabInput {
+    Key {
+        key: u32,
+        key_state: wl_keyboard::KeyState,
+    },
+    Modifiers {
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    },
+    MalformedKey,
+}
+
+/// Take keyboard-grab input, or hold it back while the matcher has not yet
+/// seen an earlier event.
+///
+/// One Wayland dispatch can carry several keys. A printable key is
+/// committed to the client as it is handled, so handling the rest of a
+/// batch at once would put text after a completed trigger before the
+/// matcher saw the trigger; the replacement would then find the field
+/// ending in that text and be refused. Holding later input back until the
+/// queue is empty means each key reaches the client only after the
+/// expansion its predecessor completed. Modifiers and malformed keys keep
+/// their place in that order, since they change how later keys decode.
+pub(super) fn receive_grab_input(
+    state: &mut StateData,
+    output: &impl GrabOutput,
+    input: GrabInput,
+) {
+    // Once an overflow is recorded, the source is going to be retired by
+    // next_ready_event(). Do not keep retaining more input while the rest of
+    // the current Wayland dispatch batch is delivered.
+    if state.error.is_some() {
+        return;
+    }
+    if !state.events.is_empty() || !state.deferred_grab.is_empty() {
+        if state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
+            state.deferred_grab.clear();
+            state.error = Some(super::InputMethodError::PassThrough {
+                message: format!(
+                    "deferred keyboard event queue overflow (max {} events)",
+                    super::MAX_QUEUED_EVENTS
+                ),
+                retryable: true,
+            });
+            return;
+        }
+        state.deferred_grab.push_back(input);
+        return;
+    }
+    apply_grab_input(state, output, input);
+}
+
+/// Handle held-back input, in order, until one item queues an event for the
+/// matcher (or none is left).
+pub(super) fn replay_deferred_grab_input(state: &mut StateData, output: &impl GrabOutput) {
+    while state.events.is_empty() && state.error.is_none() {
+        let Some(input) = state.deferred_grab.pop_front() else {
+            return;
+        };
+        apply_grab_input(state, output, input);
+    }
+}
+
+/// Handle all held-back input now, before a focus, sensitivity or keymap
+/// change that it predates.
+pub(super) fn flush_deferred_grab_input(state: &mut StateData, output: &impl GrabOutput) {
+    while let Some(input) = state.deferred_grab.pop_front() {
+        apply_grab_input(state, output, input);
+    }
+}
+
+fn apply_grab_input(state: &mut StateData, output: &impl GrabOutput, input: GrabInput) {
+    match input {
+        GrabInput::Key { key, key_state } => handle_grab_key(state, output, key, key_state),
+        GrabInput::Modifiers {
+            depressed,
+            latched,
+            locked,
+            group,
+        } => {
+            if let Some(keyboard_state) = state.keyboard_state.as_mut() {
+                keyboard_state.update_mask(depressed, latched, locked, 0, 0, group as usize);
+            }
+            // Keep the pass-through keyboard's modifier and layout-group
+            // state equal to the physical keyboard's.
+            if let Some(keyboard) = state.virtual_keyboard.as_ref() {
+                if state.virtual_keyboard_keymap_ready.load(Ordering::Acquire) {
+                    keyboard.modifiers(depressed, latched, locked, group);
+                }
+            }
+        }
+        GrabInput::MalformedKey => state.queue_event(matcher_event_for_unsupported_key()),
     }
 }
 
@@ -615,6 +719,7 @@ pub(super) fn fire_key_repeat(
     };
     if now < repeat.next_at
         || !state.events.is_empty()
+        || !state.deferred_grab.is_empty()
         || !state.pending_key_pass_through.is_empty()
     {
         return false;
