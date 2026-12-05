@@ -15,6 +15,7 @@ members = [
     "crates/backend-ipc-window",
     "crates/backend-cosmic-window",
     "crates/backend-toplevel-window",
+    "crates/backend-x11",
     "crates/backend-selection",
     "crates/backend-ibus",
     "crates/action-broker",

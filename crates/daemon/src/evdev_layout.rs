@@ -90,6 +90,16 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
         // provider below must not be used there.
         tracing::info!("no keyboard layout provider for Mir; evdev matching is unavailable");
         Box::new(NoLayoutProvider)
+    } else if compositor == wayexpand_backend_selection::Compositor::X11 {
+        // The X server's own layout; never another desktop's interface,
+        // whose name an X11 session may also carry.
+        match wayexpand_backend_x11::X11KeyboardLayout::start() {
+            Ok(layout) => Box::new(X11LayoutProvider(layout)),
+            Err(error) => {
+                tracing::warn!(%error, "cannot read the X server's keyboard layout; evdev matching is unavailable");
+                Box::new(NoLayoutProvider)
+            }
+        }
     } else if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         Box::new(HyprlandKeyboardLayoutProvider::new())
     } else if env::var_os("SWAYSOCK").is_some() {
@@ -117,6 +127,43 @@ fn is_gnome_session() -> bool {
         desktop
             .split(':')
             .any(|part| part.eq_ignore_ascii_case("gnome"))
+    })
+}
+
+/// The X server's layout in an X11 session.
+struct X11LayoutProvider(wayexpand_backend_x11::X11KeyboardLayout);
+
+impl KeyboardLayoutProvider for X11LayoutProvider {
+    fn snapshot(&mut self) -> Option<KeyboardLayoutSnapshot> {
+        self.0.snapshot().map(|snapshot| KeyboardLayoutSnapshot {
+            generation: snapshot.generation,
+            group: snapshot.group,
+            rules: snapshot.rules,
+            model: snapshot.model,
+            layout: snapshot.layout,
+            variant: snapshot.variant,
+            options: snapshot.options,
+            keymap: None,
+        })
+    }
+}
+
+/// The shared layout as XTEST output reads it, so output and raw capture
+/// always agree on the layout and its generation.
+pub(crate) fn x11_layout_source() -> wayexpand_backend_x11::LayoutSource {
+    let mut provider = provider();
+    Box::new(move || {
+        provider
+            .snapshot()
+            .map(|snapshot| wayexpand_backend_x11::X11LayoutSnapshot {
+                generation: snapshot.generation,
+                group: snapshot.group,
+                rules: snapshot.rules,
+                model: snapshot.model,
+                layout: snapshot.layout,
+                variant: snapshot.variant,
+                options: snapshot.options,
+            })
     })
 }
 

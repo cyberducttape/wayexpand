@@ -810,6 +810,14 @@ fn connect_unguarded_output_backend(
                 retryable: error.retryable,
                 message: error.to_string(),
             }),
+        "xtest" => {
+            wayexpand_backend_x11::XTestInjector::connect(crate::evdev_layout::x11_layout_source())
+                .map(|injector| Box::new(injector) as Box<dyn TextInjector>)
+                .map_err(|error| OutputConnectError {
+                    retryable: matches!(error, wayexpand_backend_x11::X11Error::Connect(_)),
+                    message: format!("connecting XTEST output backend: {error}"),
+                })
+        }
         "wlroots" => WlrootsInjector::connect()
             .map(|injector| Box::new(injector) as Box<dyn TextInjector>)
             .map_err(|error| OutputConnectError {

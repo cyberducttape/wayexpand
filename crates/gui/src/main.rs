@@ -115,6 +115,7 @@ fn route_recommendation(
         RouteBackend::Evdev => wayexpand_core::BackendKind::Evdev,
         RouteBackend::Libei => wayexpand_core::BackendKind::Libei,
         RouteBackend::WlrootsVirtualKeyboard => wayexpand_core::BackendKind::WlrootsVirtualKeyboard,
+        RouteBackend::Xtest => wayexpand_core::BackendKind::Xtest,
     };
     let planned = route_plan.and_then(|plan| {
         plan.routes
@@ -363,6 +364,20 @@ fn route_component_state(
             },
         ),
         RouteBackend::WlrootsVirtualKeyboard => BackendState::NotImplemented,
+        RouteBackend::Xtest if !capture => capabilities.map_or_else(
+            || {
+                probed_state(wayexpand_core::BackendKind::Xtest)
+                    .unwrap_or(BackendState::Implemented)
+            },
+            |capabilities| {
+                if capabilities.compositor == wayexpand_backend_selection::Compositor::X11 {
+                    BackendState::Available
+                } else {
+                    BackendState::Unavailable
+                }
+            },
+        ),
+        RouteBackend::Xtest => BackendState::NotImplemented,
     }
 }
 /// Template variables offered as insert buttons, by group. Group names and

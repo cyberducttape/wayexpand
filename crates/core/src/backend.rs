@@ -1151,6 +1151,8 @@ pub enum BackendKind {
     Libei,
     WlrootsVirtualKeyboard,
     Uinput,
+    /// The X server's XTEST extension (X11 sessions only).
+    Xtest,
     Clipboard,
     WindowTracker,
 }
@@ -1175,6 +1177,7 @@ impl fmt::Display for BackendKind {
             Self::Libei => "libei",
             Self::WlrootsVirtualKeyboard => "wlroots-virtual-keyboard",
             Self::Uinput => "uinput",
+            Self::Xtest => "xtest",
             Self::Clipboard => "clipboard",
             Self::WindowTracker => "window-tracker",
         };
@@ -1192,6 +1195,7 @@ impl BackendKind {
             Self::Libei => Some("libei"),
             Self::WlrootsVirtualKeyboard => Some("wlroots"),
             Self::Uinput => Some("uinput"),
+            Self::Xtest => Some("xtest"),
             Self::Evdev | Self::Clipboard | Self::WindowTracker => None,
         }
     }
@@ -1287,6 +1291,16 @@ pub fn discover_backends() -> Vec<BackendStatus> {
             kind: BackendKind::Uinput,
             state: uinput_state,
             detail: uinput_detail,
+        },
+        BackendStatus {
+            kind: BackendKind::Xtest,
+            state: BackendState::Implemented,
+            detail: if x11_session() {
+                "X11 session: XTEST output paired with evdev capture; requires the X server's XTEST extension"
+            } else {
+                "X11 session not detected"
+            }
+            .into(),
         },
         BackendStatus {
             kind: BackendKind::Clipboard,
@@ -1409,6 +1423,13 @@ fn discover_evdev() -> (BackendState, String) {
             format!("{readable}/{total} input device(s) readable; evdev will verify keyboard capability at connection time"),
         )
     }
+}
+
+/// An X display and no Wayland one (Xwayland sets DISPLAY inside Wayland
+/// sessions too).
+fn x11_session() -> bool {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    set("DISPLAY") && !set("WAYLAND_DISPLAY") && !set("WAYLAND_SOCKET")
 }
 
 fn discover_uinput() -> (BackendState, String) {

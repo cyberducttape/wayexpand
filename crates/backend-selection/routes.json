@@ -193,6 +193,33 @@
       ],
       "verified_applications": [],
       "last_certification_result": "Not certified; nested Wayfire e2e only, no physical-desktop evidence"
+    },
+    {
+      "id": "x11",
+      "desktop": "X11 (any desktop)",
+      "recommended_route_id": "ibus",
+      "supported_injection_backends": [
+        "ibus",
+        "xtest"
+      ],
+      "required_permissions": [
+        "IBus as the session's input method (GTK_IM_MODULE=ibus, QT_IM_MODULE=ibus, XMODIFIERS=@im=ibus) for the IBus route",
+        "Keyboard event device access and the raw-capture consent marker for the evdev + XTest route"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use the live capability and policy recommendation",
+        "Make sure DISPLAY and XAUTHORITY reach the systemd user manager (desktop sessions import them at login)"
+      ],
+      "known_limitations": [
+        "app_filter needs an EWMH window manager that publishes _NET_ACTIVE_WINDOW; without one, app-scoped snippets fail closed",
+        "X11 lets every client of the display read keys and synthesize input; WayExpand's output is no more isolated than any other X client's",
+        "The {clipboard} variable reads the Wayland clipboard and is unavailable on X11",
+        "evdev matching needs the X server's _XKB_RULES_NAMES to describe its keymap; a keymap loaded with xkbcomp or xmodmap leaves them stale and matching fails closed",
+        "Not certified; no physical-desktop evidence"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; Xvfb e2e only, no physical-desktop evidence"
     }
   ],
   "routes": [
@@ -325,6 +352,35 @@
       "destination_identity_available": true,
       "destination_identity_verified": false,
       "physical_input_interruption_observable": false,
+      "physical_input_interruption_verified": false,
+      "recovery_outcome_known": false
+    },
+    {
+      "id": "x11-evdev-xtest",
+      "label": "Evdev + XTest",
+      "path": "evdev+xtest",
+      "capture": "evdev",
+      "injection": "xtest",
+      "sensitive_fields": false,
+      "sensitive_field_support": {
+        "implemented": false,
+        "protocol_signal": "none",
+        "compositor_observation": "unavailable",
+        "certified": false
+      },
+      "atomic_replace": false,
+      "app_identity": "x11-ewmh",
+      "focus_tracking": true,
+      "status": "experimental",
+      "setup_backend": "evdev",
+      "certification_targets": [],
+      "setup_detail": "explicit evdev compatibility route for X11 sessions with XTEST output; observes global keyboard input and has no password-field awareness",
+      "trigger_precondition": "focus_checked_with_compatibility_consent",
+      "output_transaction": "separate_delete_and_key_events",
+      "application_result": "unobservable",
+      "destination_identity_available": true,
+      "destination_identity_verified": false,
+      "physical_input_interruption_observable": true,
       "physical_input_interruption_verified": false,
       "recovery_outcome_known": false
     }
