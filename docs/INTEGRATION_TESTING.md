@@ -307,6 +307,19 @@ with `niri msg action focus-window`. `NIRI=` names a niri built from source
 (`cargo build --release --no-default-features` is enough); `niri msg` is
 run from the same binary. CI does not run this harness.
 
+## Xvfb X11 test
+
+```sh
+scripts/test-x11-e2e.sh [--keep] [SCENARIO...]
+```
+
+Runs the shared scenarios in a private Xvfb (`XVFB=` names the binary),
+with output from the production XTEST backend, focus from the production
+EWMH tracker and the layout from the production X11 layout source.
+`wx-e2e-x11-focus` stands in for the window manager and `wx-e2e-x11-sink`
+decodes keys as a core-protocol client does. Capture is simulated on stdin;
+the clipboard scenarios are not run. CI runs this as `x11-e2e`.
+
 ## Nested labwc test
 
 ```sh

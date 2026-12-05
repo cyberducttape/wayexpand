@@ -163,15 +163,18 @@ pub(crate) fn setup_backend_for_mode(
                     capabilities.compositor.name()
                 )
             }
-            let virtual_keyboard_output =
-                wayexpand_backend_selection::default_evdev_output(capabilities)
-                    == wayexpand_backend_selection::InjectorBackend::Wlroots;
+            // The wlroots virtual keyboard and X11's XTEST need no portal.
+            let virtual_keyboard_output = matches!(
+                wayexpand_backend_selection::default_evdev_output(capabilities),
+                wayexpand_backend_selection::InjectorBackend::Wlroots
+                    | wayexpand_backend_selection::InjectorBackend::Xtest
+            );
             if !virtual_keyboard_output
                 && !capabilities.has_direct_libei_socket
                 && !libei_portal_candidate()
             {
                 bail!(
-                    "Maximum compatibility needs a direct EIS socket, a desktop provider candidate, or (on Sway and Hyprland) the wlroots virtual keyboard; a candidate is not proof that the portal is installed, available, or authorized"
+                    "Maximum compatibility needs a direct EIS socket, a desktop provider candidate, the wlroots virtual keyboard (Sway, Hyprland) or an X11 session; a candidate is not proof that the portal is installed, available, or authorized"
                 )
             }
             if !setup_backend_allowed(policy, "evdev") {

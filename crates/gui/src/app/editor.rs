@@ -974,6 +974,7 @@ impl GuiApp {
             use wayexpand_backend_kwin_window::KwinWindowTracker;
             use wayexpand_backend_selection::WindowTrackerKind;
             use wayexpand_backend_toplevel_window::ToplevelWindowTracker;
+            use wayexpand_backend_x11::X11WindowTracker;
             use wayexpand_core::WindowTracker;
             fn detect_with<T: WindowTracker>(
                 tracker: Result<T, impl std::fmt::Display>,
@@ -1025,6 +1026,10 @@ impl GuiApp {
                         ),
                         Some(WindowTrackerKind::Hyprland) => detect_with(
                             HyprlandWindowTracker::new_cancellable(Some(&worker_cancel)),
+                            &worker_cancel,
+                        ),
+                        Some(WindowTrackerKind::X11) => detect_with(
+                            X11WindowTracker::new_cancellable(Some(&worker_cancel)),
                             &worker_cancel,
                         ),
                         Some(WindowTrackerKind::WlrToplevel) => detect_with(

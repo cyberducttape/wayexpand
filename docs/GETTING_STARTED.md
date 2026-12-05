@@ -449,6 +449,27 @@ Picker copy-and-paste if policy permits.
 
 ---
 
+### X11 — experimental
+
+An X11 session is detected from `DISPLAY` without a Wayland display, whatever
+the desktop is called. `wayexpand setup` recommends IBus there: install
+`ibus`, select the WayExpand engine, and make sure applications use IBus
+(`GTK_IM_MODULE=ibus`, `QT_IM_MODULE=ibus`, `XMODIFIERS=@im=ibus`). App
+filters follow the focused window through EWMH, which needs a window manager
+that publishes `_NET_ACTIVE_WINDOW` (all mainstream ones do).
+
+The alternative is evdev capture with XTest output
+(`wayexpand setup --backend evdev`, which picks XTest output on X11),
+behind the same consent as raw capture elsewhere. The daemon runs as a systemd user service, so it
+needs `DISPLAY` (and `XAUTHORITY` if your display manager uses one) in the
+systemd user environment. Most display managers export them; if
+`wayexpand status` shows no window tracker, run
+`systemctl --user import-environment DISPLAY XAUTHORITY` from your session
+startup and restart the service. `{clipboard}` is not available on X11.
+Neither route has been tested on a physical X11 desktop yet.
+
+---
+
 ### GNOME Shell Wayland — limited/uncertified
 
 Limited, uncertified support. GNOME does not expose the window-tracking
