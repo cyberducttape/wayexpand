@@ -12,6 +12,16 @@ All notable changes to WayExpand are documented here.
   could not find: WayExpand showed in the menu and opened nothing. System
   packages keep the unchanged entry. The install tests now check both
   actions with `~/.local/bin` off PATH.
+- Organization policy now judges a whole route, as the daemon does. Setup,
+  the route planner, doctor and the GUI checked raw evdev capture against
+  `libei` even where its output is the wlroots virtual keyboard (Sway,
+  Hyprland and the other compositors without an EIS server), and allowed
+  input-method-v2 without its mandatory key pass-through backend (`wlroots`
+  there, `libei` elsewhere). So an allowed evdev + wlroots route was refused,
+  a disallowed one offered, and setup could recommend an input method the
+  daemon then refused to start. Each route now resolves to its capture,
+  output and pass-through backends for the session, and every one must be
+  allowed.
 - Fast typing no longer makes input-method-v2 expansions fail. One Wayland
   dispatch can carry several keys, and each printable key was committed to
   the application as it was read, so a trigger and the key typed after it
