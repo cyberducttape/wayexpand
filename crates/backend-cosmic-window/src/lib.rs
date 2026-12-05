@@ -112,17 +112,25 @@ struct Toplevel {
     identifier: Option<String>,
     app_id: Option<String>,
     title: Option<String>,
+    pending_identifier: Option<String>,
+    pending_app_id: Option<String>,
+    pending_title: Option<String>,
     activated: bool,
     /// cosmic-comp sends a new COSMIC handle's first `state` on its next
     /// refresh, not in reply to the request; until then `activated` is
     /// unknown.
     state_known: bool,
+    /// Version 2 and later of the info protocol batches updates across all
+    /// toplevels and terminates the batch with the info object's `done`
+    /// event. Keep the received value staged until that atomic boundary.
+    pending_activated: Option<bool>,
     cosmic: Option<cosmic_handle::ZcosmicToplevelHandleV1>,
 }
 
 #[derive(Default)]
 struct State {
     globals: Vec<(u32, String, u32)>,
+    include_titles: bool,
     /// Registry names of the two globals this tracker depends on.
     bound: Vec<u32>,
     /// Keyed by protocol object ID, unique among live objects of this
@@ -157,10 +165,9 @@ impl State {
             // ambiguous answer: report no window so filters fail closed.
             return Focused::default();
         };
-        let app_id = toplevel
-            .app_id
-            .as_deref()
-            .filter(|value| !value.trim().is_empty());
+        let app_id = toplevel.app_id.as_deref().filter(|value| {
+            !value.trim().is_empty() && !wayexpand_core::is_reserved_process_app_id(value)
+        });
         let title = include_titles
             .then_some(toplevel.title.as_deref())
             .flatten()
@@ -289,18 +296,33 @@ impl Dispatch<ext_handle::ExtForeignToplevelHandleV1, ()> for State {
                 handle.destroy();
             }
             ext_handle::Event::Title { title } => {
-                if let Some(toplevel) = state.toplevels.get_mut(&id) {
-                    toplevel.title = Some(title);
+                if state.include_titles {
+                    if let Some(toplevel) = state.toplevels.get_mut(&id) {
+                        toplevel.pending_title = Some(title);
+                    }
                 }
             }
             ext_handle::Event::AppId { app_id } => {
                 if let Some(toplevel) = state.toplevels.get_mut(&id) {
-                    toplevel.app_id = Some(app_id);
+                    toplevel.pending_app_id = Some(app_id);
                 }
             }
             ext_handle::Event::Identifier { identifier } => {
                 if let Some(toplevel) = state.toplevels.get_mut(&id) {
-                    toplevel.identifier = Some(identifier);
+                    toplevel.pending_identifier = Some(identifier);
+                }
+            }
+            ext_handle::Event::Done => {
+                if let Some(toplevel) = state.toplevels.get_mut(&id) {
+                    if let Some(identifier) = toplevel.pending_identifier.take() {
+                        toplevel.identifier = Some(identifier);
+                    }
+                    if let Some(app_id) = toplevel.pending_app_id.take() {
+                        toplevel.app_id = Some(app_id);
+                    }
+                    if let Some(title) = toplevel.pending_title.take() {
+                        toplevel.title = Some(title);
+                    }
                 }
             }
             _ => {}
@@ -317,8 +339,19 @@ impl Dispatch<cosmic_info::ZcosmicToplevelInfoV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let cosmic_info::Event::Finished = event {
-            state.lost = Some("the compositor stopped sending toplevel state");
+        match event {
+            cosmic_info::Event::Done => {
+                for toplevel in state.toplevels.values_mut() {
+                    if let Some(activated) = toplevel.pending_activated.take() {
+                        toplevel.activated = activated;
+                        toplevel.state_known = true;
+                    }
+                }
+            }
+            cosmic_info::Event::Finished => {
+                state.lost = Some("the compositor stopped sending toplevel state");
+            }
+            _ => {}
         }
     }
 
@@ -341,8 +374,7 @@ impl Dispatch<cosmic_handle::ZcosmicToplevelHandleV1, ()> for State {
         if let cosmic_handle::Event::State { state: raw } = event {
             let owner = state.cosmic_owner.get(&handle.id().protocol_id()).copied();
             if let Some(toplevel) = owner.and_then(|owner| state.toplevels.get_mut(&owner)) {
-                toplevel.activated = is_activated(&raw);
-                toplevel.state_known = true;
+                toplevel.pending_activated = Some(is_activated(&raw));
             }
         }
     }
@@ -486,6 +518,7 @@ impl CosmicWindowTracker {
         let mut queue = connection.new_event_queue();
         let qh = queue.handle();
         let mut state = State::default();
+        state.include_titles = include_titles;
         let registry = connection.display().get_registry(&qh, ());
         roundtrip(&connection, &mut queue, &mut state, deadline, cancelled)?;
 
@@ -611,8 +644,12 @@ mod tests {
             identifier: Some(identifier.into()),
             app_id: Some(app_id.into()),
             title: Some(title.into()),
+            pending_identifier: None,
+            pending_app_id: None,
+            pending_title: None,
             activated,
             state_known: true,
+            pending_activated: None,
             cosmic: None,
         }
     }

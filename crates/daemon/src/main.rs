@@ -27,6 +27,7 @@ mod source_steps;
 mod status;
 mod status_publisher;
 mod turn;
+mod uinput;
 mod usage;
 mod waker;
 
@@ -539,7 +540,7 @@ fn main() -> Result<()> {
     } else {
         match backend_name {
             "none" => None,
-            backend @ ("wlroots" | "libei") => {
+            backend @ ("wlroots" | "libei" | "uinput") => {
                 let Some(injector) = connect_output_with_retry(
                     &control,
                     active_source,
@@ -555,7 +556,7 @@ fn main() -> Result<()> {
                 else {
                     anyhow::bail!("output backend startup cancelled while stopping")
                 };
-                if (evdev_mode && backend == "libei") || active_source == "stdin" {
+                if evdev_mode || active_source == "stdin" {
                     let (injector, failures, worker_state) =
                         output_loop::spawn_async_injector_with_stdin_monitor(
                             injector,
@@ -571,7 +572,7 @@ fn main() -> Result<()> {
                 }
             }
             other => {
-                anyhow::bail!("unknown backend {other:?}; expected none, wlroots, or libei")
+                anyhow::bail!("unknown backend {other:?}; expected none, wlroots, libei, or uinput")
             }
         }
     };

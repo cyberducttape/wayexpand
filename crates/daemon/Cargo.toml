@@ -27,6 +27,8 @@ wayexpand-backend-wlroots = { path = "../backend-wlroots" }
 wayexpand-backend-libei = { path = "../backend-libei" }
 wayexpand-backend-input-method = { path = "../backend-input-method" }
 wayexpand-backend-evdev = { path = "../backend-evdev" }
+evdev = "0.13"
+unicode-segmentation.workspace = true
 wayexpand-backend-kwin-window = { path = "../backend-kwin-window" }
 wayexpand-backend-gnome-window = { path = "../backend-gnome-window" }
 wayexpand-backend-ipc-window = { path = "../backend-ipc-window" }

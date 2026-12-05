@@ -408,10 +408,11 @@ pub struct Settings {
         skip_serializing_if = "is_default_keystroke_max_chars"
     )]
     pub keystroke_max_chars: usize,
-    /// Longest replacement, in characters, the IBus route commits in one
-    /// `CommitText`. IBus delivers the text in one request, so this is not a
-    /// typing-time budget like `keystroke_max_chars`; replacement still
-    /// needs compatibility consent and surrounding-text confirmation.
+    /// Longest replacement, in characters, carried by the IBus route's
+    /// `CommitText` signal. Trigger deletion is a separate D-Bus signal, so
+    /// this is not a typing-time budget like `keystroke_max_chars` and does
+    /// not make replacement atomic; compatibility consent and
+    /// surrounding-text confirmation are still required.
     /// Omitted when default so saved configs still load in older readers.
     #[serde(
         default = "default_ibus_commit_max_chars",

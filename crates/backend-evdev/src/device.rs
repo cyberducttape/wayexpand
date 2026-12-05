@@ -64,6 +64,14 @@ impl KeyboardDeviceAccess for KeyboardDevice {
 /// power/lid switches, and other `EV_KEY`-capable but non-keyboard devices
 /// that would otherwise be swept up by a bare "supports EV_KEY" check.
 fn is_keyboard(device: &Device) -> bool {
+    // Never feed WayExpand's own uinput output back into the raw capture
+    // matcher; it would otherwise recursively trigger expansions.
+    if device
+        .name()
+        .is_some_and(|name| name.starts_with("WayExpand virtual keyboard"))
+    {
+        return false;
+    }
     let Some(keys) = device.supported_keys() else {
         return false;
     };

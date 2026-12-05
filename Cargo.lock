@@ -4634,6 +4634,7 @@ version = "1.3.7"
 dependencies = [
  "anyhow",
  "async-io",
+ "evdev",
  "futures-lite",
  "libc",
  "loom",
@@ -4644,6 +4645,7 @@ dependencies = [
  "signal-hook 0.4.6",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "wayexpand-backend-cosmic-window",
  "wayexpand-backend-evdev",
  "wayexpand-backend-gnome-window",

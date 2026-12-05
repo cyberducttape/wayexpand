@@ -19,8 +19,9 @@ Environment=WAYEXPAND_PORTAL_TOKEN_PATH=%h/.config/wayexpand/libei-portal-token
 ExecStartPre=%h/.local/lib/wayexpand/current/bin/wayexpand validate
 # The daemon pairs evdev with an output for the session: the wlroots virtual
 # keyboard on Sway and Hyprland (which have no EIS server), libei through a
-# direct socket or the desktop portal everywhere else. Add --backend=libei or
-# --backend=wlroots to force one.
+# direct socket or the desktop portal everywhere else. Add --backend=libei,
+# --backend=wlroots, or (with separately granted /dev/uinput access)
+# --backend=uinput to force one. uinput is experimental and never automatic.
 ExecStart=%h/.local/lib/wayexpand/current/bin/wayexpand-daemon --source=evdev --allow-evdev-sensitive-fields
 # Restart=on-failure enables auto-restart: the evdev+libei backend now
 # persists portal consent tokens, so daemon reconnections skip the consent

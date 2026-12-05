@@ -33,6 +33,7 @@ pub enum InjectorBackend {
     None,
     Libei,
     Wlroots,
+    Uinput,
 }
 
 impl InjectorBackend {
@@ -41,6 +42,7 @@ impl InjectorBackend {
             Self::None => "none",
             Self::Libei => "libei",
             Self::Wlroots => "wlroots",
+            Self::Uinput => "uinput",
         }
     }
 }
@@ -106,7 +108,7 @@ impl fmt::Display for BackendSelectionError {
             ),
             Self::UnknownBackend(backend) => write!(
                 formatter,
-                "unknown backend {backend:?}; expected none, wlroots, or libei"
+                "unknown backend {backend:?}; expected none, wlroots, libei, or uinput"
             ),
             Self::Incompatible { source, backend } => write!(
                 formatter,
@@ -404,7 +406,7 @@ pub fn select_backend(
             // Choosing an output backend does not acknowledge global raw
             // keyboard capture. Keep the complementary source on stdin
             // unless the user explicitly requested --source=evdev.
-            InjectorBackend::Libei | InjectorBackend::Wlroots => {
+            InjectorBackend::Libei | InjectorBackend::Wlroots | InjectorBackend::Uinput => {
                 ResolvedBackendPair::Stdin(backend)
             }
         }
@@ -477,6 +479,7 @@ fn parse_backend(backend: &str) -> Result<InjectorBackend, BackendSelectionError
         "none" => Ok(InjectorBackend::None),
         "libei" => Ok(InjectorBackend::Libei),
         "wlroots" => Ok(InjectorBackend::Wlroots),
+        "uinput" => Ok(InjectorBackend::Uinput),
         other => Err(BackendSelectionError::UnknownBackend(other.to_string())),
     }
 }

@@ -171,13 +171,14 @@ keystroke_max_chars = 1000   # explicit opt-in to longer paced output
 ```
 
 Automatic non-atomic trigger replacement requires compatibility consent and is
-bounded by `keystroke_max_chars` (8 characters by default). The IBus route
-commits a replacement in one request and uses `ibus_commit_max_chars`
-(4096 by default) instead. Raising this value
-allows longer replacement output on routes that support it, but does not make
-that output atomic or reversible. The planner previews a route-native,
-manual-paste, or paced-key strategy from active daemon capabilities and
-compatibility consent.
+bounded by `keystroke_max_chars` (8 characters by default). IBus uses
+`ibus_commit_max_chars` (4096 by default) to bound the replacement text in its
+`CommitText` signal. Trigger deletion and text commitment are separate D-Bus
+signals, so this limit is not a typing-time budget and does not make IBus
+replacement atomic or reversible. Raising it allows longer replacement output
+only where the route and compatibility policy permit it. The planner previews
+a route-native, manual-paste, or paced-key strategy from active daemon
+capabilities and compatibility consent.
 The GUI estimates the whole transaction, including trigger erasure,
 replacement text, delimiter handling, and a conservative cursor-travel bound.
 These estimates use advertised throughput; they are not certified latency
@@ -485,12 +486,32 @@ Wayland loads a newly installed extension at the next login, which setup and
 `gnome-e2e`) runs the extension and tracker in a private, headless GNOME
 Shell.
 
-## wlroots virtual keyboard and uinput
+## uinput output (opt-in)
+
+WayExpand can use Linux `/dev/uinput` as an output-only virtual keyboard by
+selecting `--backend=uinput`. It translates text using the current compositor
+XKB layout and fails closed when that layout is unavailable or a character
+cannot be represented. The evdev capture source excludes WayExpand's own
+virtual device to prevent feedback.
+
+On GNOME, an explicitly opted-in compatibility setup is `--source=evdev
+--backend=uinput`. This is **not** a GNOME input-method integration: evdev
+observes raw keyboard events globally and cannot detect password fields, while
+uinput key events are not an atomic text-commit operation. The route therefore
+retains the existing sensitive-field acknowledgment and explicit compatibility
+mode requirements. Do not enable it as a workaround for focus verification or
+use it where raw capture is unacceptable. No udev permission is installed or
+granted automatically; `/dev/uinput` must already be writable by the daemon.
+
+Other users may select the same output backend when their system grants access
+to `/dev/uinput`. The default backend selection is unchanged.
+
+## wlroots virtual keyboard
 
 These are fallback or compositor-specific mechanisms. Virtual-keyboard support
 does not automatically provide global input capture. uinput requires explicit
-permissions and layout-aware key event handling, so it must not be described as
-Unicode-safe text insertion without further translation logic.
+permissions and is limited to characters represented by the active layout; it
+refuses unsupported text rather than guessing a key sequence.
 
 WayExpand now contains a real `wayexpand-backend-wlroots` output crate. It
 connects through `wayland-client`, discovers `wl_seat` and
