@@ -19,6 +19,7 @@ mod config;
 mod daemon_client;
 mod daemon_status;
 mod engine;
+mod executables;
 mod expansion_diagnosis;
 mod fleet;
 #[cfg(any(test, feature = "fuzzing"))]
@@ -84,6 +85,10 @@ pub use engine::{
     ProcessWaitFailure, ProcessWaitOperation, RouteFit, RouteLimit, SensitiveText,
     TransactionOutcome, TransactionPhase, TransactionReport, WindowContext,
     MAX_WINDOW_INSTANCE_ID_BYTES,
+};
+pub use executables::{
+    find_wayexpand_executable, in_system_bin_dir, user_installation_bin_dir,
+    wayexpand_executable_candidates, SYSTEM_BIN_DIRS,
 };
 pub use expansion_diagnosis::{
     ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict, RECENT_OUTCOME_SECS,

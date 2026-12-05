@@ -56,7 +56,8 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
             })
         })
         .collect();
-    let ibus_installed = ibus_engine_available();
+    let ibus = wayexpand_backend_ibus::readiness();
+    let ibus_installed = ibus.registered();
     let policy_json = print_policy_diagnostics_json(&policy_result);
     let capabilities = print_capabilities_diagnostics_json();
     let live_capabilities = probe_capabilities();
@@ -65,12 +66,10 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
     let protocol_probes = protocol_probe_report(&live_capabilities, wayland_session);
     let (capture_state, capture_detail) =
         capture_readiness(&live_capabilities, ibus_installed, &policy);
-    let recommendation =
-        recommended_setup_backend_with_ibus(&live_capabilities, ibus_installed, &policy);
-    let route_plan =
-        wayexpand_backend_selection::plan_routes(&live_capabilities, ibus_installed, |route| {
-            wayexpand_backend_selection::route_allowed_by_policy(&policy, route)
-        });
+    let recommendation = recommended_setup_backend_with_ibus(&live_capabilities, ibus, &policy);
+    let route_plan = wayexpand_backend_selection::plan_routes(&live_capabilities, ibus, |route| {
+        wayexpand_backend_selection::route_allowed_by_policy(&policy, route)
+    });
     let ranked_routes: Vec<_> = route_plan.routes.iter().map(route_plan_entry).collect();
     let setup_recommendation = serde_json::json!({
         "mode": if recommendation.backend == "unavailable" { "none" } else if recommendation.backend == "evdev" { "maximum" } else { "recommended" },

@@ -67,7 +67,9 @@ const IBUS_INPUT_HINT_HIDDEN_TEXT: u32 = 1 << 12;
 mod availability;
 #[cfg(test)]
 use availability::component_file_present_in;
-pub use availability::{engine_available, engine_installed, global_engine_selected};
+pub use availability::{
+    engine_available, engine_installed, global_engine_selected, readiness, IbusReadiness,
+};
 pub mod chain;
 pub mod gnome_input_sources;
 pub mod restart;

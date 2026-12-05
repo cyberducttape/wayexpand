@@ -60,6 +60,77 @@ fn drain_registry_output(
     Ok(result)
 }
 
+/// How far the WayExpand IBus integration is from use, as far as files and the
+/// IBus registry show. Setup can take every state but [`Unavailable`] the
+/// rest of the way, so a front end must keep IBus selectable in all of them;
+/// only [`Registered`] means IBus can select the engine now. Whether the
+/// daemon has connected and an expansion has been verified are runtime
+/// facts the daemon reports, not part of this.
+///
+/// [`Unavailable`]: IbusReadiness::Unavailable
+/// [`Registered`]: IbusReadiness::Registered
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IbusReadiness {
+    /// The `ibus` client or the `wayexpand-ibus` engine is not installed.
+    Unavailable,
+    /// Both programs are installed; setup installs the component where
+    /// ibus-daemon reads it.
+    Installable,
+    /// The component is installed where ibus-daemon reads it, but the
+    /// running daemon has not registered the engine (IBus needs a restart).
+    NeedsRegistration,
+    /// The running ibus-daemon has registered the engine.
+    Registered,
+}
+
+impl IbusReadiness {
+    /// Whether setup can provide the IBus route from here.
+    pub fn setup_can_provide(self) -> bool {
+        self != Self::Unavailable
+    }
+
+    /// Whether IBus can select the engine now.
+    pub fn registered(self) -> bool {
+        self == Self::Registered
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Installable => "installable",
+            Self::NeedsRegistration => "needs_registration",
+            Self::Registered => "registered",
+        }
+    }
+}
+
+/// `true` is a registered engine and `false` an unavailable one, for callers
+/// and tests that know only that much.
+impl From<bool> for IbusReadiness {
+    fn from(registered: bool) -> Self {
+        if registered {
+            Self::Registered
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
+/// Probe [`IbusReadiness`]. File checks come first; the IBus registry is
+/// queried (a bounded `ibus` call) only once the component is installed
+/// where ibus-daemon reads it, since only then can the engine be registered.
+pub fn readiness() -> IbusReadiness {
+    if !runtime_executables_present() {
+        IbusReadiness::Unavailable
+    } else if !component_file_present_in(&ibus_component_directories()) {
+        IbusReadiness::Installable
+    } else if ibus_registry_contains_engine() {
+        IbusReadiness::Registered
+    } else {
+        IbusReadiness::NeedsRegistration
+    }
+}
+
 /// Return whether the running IBus daemon has registered the WayExpand engine.
 ///
 /// A component file alone is not enough: ibus-daemon reads only its built-in
@@ -93,7 +164,10 @@ pub fn global_engine_selected() -> bool {
 }
 
 fn runtime_executables_present() -> bool {
-    executable_in_path("ibus") && executable_in_path("wayexpand-ibus")
+    // The engine is WayExpand's own program: a per-user installation need
+    // not be on PATH. `ibus` is the distribution's client.
+    executable_in_path("ibus")
+        && wayexpand_core::find_wayexpand_executable("wayexpand-ibus").is_some()
 }
 
 pub(crate) fn ibus_registry_contains_engine() -> bool {
