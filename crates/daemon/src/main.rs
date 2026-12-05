@@ -523,7 +523,7 @@ fn main() -> Result<()> {
     if input_method_mode {
         info!(
             "input-method-v2 backend selected; key pass-through (libei, or the input \
-            method's own virtual keyboard on Sway and Hyprland) is mandatory for unsupported \
+            method's own virtual keyboard on Sway, Hyprland and COSMIC) is mandatory for unsupported \
             keys (Escape, arrows, F-keys, shortcuts, etc.) to be re-injected"
         );
     }

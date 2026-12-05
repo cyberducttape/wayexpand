@@ -71,6 +71,24 @@ safe to recommend for everyday desktop use.
       changes, and reconnect behavior.
 - [ ] Record compositor-specific limitations in the support matrix.
 
+### 3a. COSMIC support
+
+- [x] Focused-window tracking through `ext-foreign-toplevel-list-v1` and
+      `zcosmic_toplevel_info_v1`, with a fresh snapshot before non-atomic
+      output. Nested cosmic-comp E2E (`scripts/test-cosmic-e2e.sh`) is
+      developer-run only.
+- [x] input-method-v2 with key pass-through on its own virtual keyboard,
+      recommended by setup.
+- [ ] Keyboard-interactive layer surfaces (launcher, app library, applet
+      popups) leave the window beneath them activated, so `app_filter`
+      cannot fail closed while one has focus. Needs a compositor signal for
+      keyboard focus, proposed upstream or found in a later COSMIC protocol.
+- [ ] Keyboard layout source for raw evdev capture (the compositor's
+      `wl_keyboard` keymap, ignoring generated virtual-keyboard keymaps, plus
+      the active group from `zcosmic_keyboard_layout_manager_v1`). Until
+      then evdev routes are unavailable on COSMIC.
+- [ ] Certify on a physical COSMIC desktop with real applications.
+
 ### 4. Keyboard-layout and input correctness
 
 - [ ] Validate US, German, French, AltGr, dead keys, Compose, non-Latin

@@ -179,6 +179,7 @@ fn backend_profile_command(arguments: Vec<String>) -> Result<()> {
             wayexpand_backend_selection::Compositor::Gnome => Some("gnome-wayland"),
             wayexpand_backend_selection::Compositor::Sway => Some("sway"),
             wayexpand_backend_selection::Compositor::Hyprland => Some("hyprland"),
+            wayexpand_backend_selection::Compositor::Cosmic => Some("cosmic"),
             _ => None,
         };
         id.and_then(wayexpand_backend_selection::desktop_integration_profile)

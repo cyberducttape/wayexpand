@@ -268,6 +268,30 @@ Hyprland activates an input method only when a field enables text input,
 so its input-method cases start the daemon before the window, as at login.
 CI does not run this harness (no GPU, no parent compositor).
 
+## Nested COSMIC test
+
+```sh
+scripts/test-cosmic-e2e.sh [--keep] [SCENARIO...]
+E2E_INPUT_SOURCE=input-method scripts/test-cosmic-e2e.sh [--keep]
+```
+
+Like Hyprland, cosmic-comp runs here *nested* in your Wayland session (one
+window appears) with a private runtime directory and home. The scenarios are
+the Hyprland set, with focus from the production COSMIC toplevel tracker;
+the harness focuses windows through COSMIC's toplevel-management protocol
+with `wx-e2e-cosmic-activate`. `layer-shell-focus-identity` is not run:
+cosmic-comp keeps the window beneath a keyboard-interactive layer activated,
+a documented limitation rather than a pass. To test a cosmic-comp built from
+source without installing it:
+
+```sh
+COSMIC_COMP=/path/to/cosmic-comp/target/release/cosmic-comp \
+    scripts/test-cosmic-e2e.sh
+```
+
+Set `LD_LIBRARY_PATH` if its libraries (for example libseat) are unpacked
+rather than installed. CI does not run this harness.
+
 ## Real ibus-daemon engine test
 
 ```sh
@@ -609,16 +633,18 @@ replacement contents in reports.
 
 The daemon starts input-method capture only after it has connected a key
 pass-through path, because an exclusive keyboard grab without pass-through
-would swallow non-text keys. On Sway and Hyprland, WayExpand uses a
+would swallow non-text keys. On Sway, Hyprland and COSMIC, WayExpand uses a
 same-client `zwp_virtual_keyboard_v1` for that path; those compositors exempt
-the input method's own virtual keyboard from its grab. Other supported
+the input method's own virtual keyboard from its grab. (COSMIC's EIS server
+is reserved for its portal and on-screen keyboard.) Other supported
 compositors use libei/EIS. A `LIBEI_SOCKET` that names an existing socket
-selects the libei path even on Sway or Hyprland; an empty variable, or one
-naming a socket that no longer exists, does not. Raw evdev capture follows
-the same rule when no `--backend` is given: the wlroots virtual keyboard on
-Sway and Hyprland, libei elsewhere. The headless Sway input-method lane in CI
-and the nested Hyprland lane exercise the virtual-keyboard path, but neither
-substitutes for physical-session and real-client certification.
+selects the libei path even on Sway, Hyprland or COSMIC; an empty variable,
+or one naming a socket that no longer exists, does not. Raw evdev capture
+follows the same rule when no `--backend` is given: the wlroots virtual
+keyboard on Sway and Hyprland, libei elsewhere (COSMIC offers no raw evdev
+route yet). The headless Sway input-method lane in CI and the nested Hyprland
+and COSMIC lanes exercise the virtual-keyboard path, but none substitutes for
+physical-session and real-client certification.
 
 Do not substitute a GNOME or KDE session for this prerequisite. The protocol
 is experimental and current compositor support is not uniform; a failed probe

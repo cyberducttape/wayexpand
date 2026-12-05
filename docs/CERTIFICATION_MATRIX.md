@@ -33,6 +33,7 @@ availability claims, and no target is certified without reviewed evidence.
 | `gnome` | GNOME Shell / Mutter (wayland) | ibus, evdev+libei | WayExpand GNOME Shell extension (headless runtime gates: GNOME 46, 48, 50, 51) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `sway` | Sway / wlroots (wayland) | evdev+wlroots, input-method-v2 | Sway IPC window events (headless runtime gate: Sway e2e) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `hyprland` | Hyprland / wlroots (wayland) | evdev+wlroots, input-method-v2 | Hyprland IPC event socket (nested runtime gate: Hyprland e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
+| `cosmic` | COSMIC / cosmic-comp (wayland) | input-method-v2 | COSMIC toplevel info over ext-foreign-toplevel-list (nested runtime gate: COSMIC e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 <!-- generated:desktop-certification-matrix:end -->
 
 ## Release certification record — revision 2026-11-19.1
@@ -524,6 +525,35 @@ is best-effort, not a verified insertion destination.
   best-effort route.
 - `app_filter` requires `HYPRLAND_INSTANCE_SIGNATURE` in the WayExpand service
   environment and fails closed when focus cannot be established.
+- No physical keyboard, application matrix, lock/unlock, hotplug, or
+  multi-seat session has been certified.
+
+### ⚠️ COSMIC / cosmic-comp — EXPERIMENTAL; no certified version range
+
+The developer-run nested E2E scenario (`scripts/test-cosmic-e2e.sh`) has
+passed on cosmic-comp built from commit c911861 (2026-12-04): the 15
+simulated-capture scenarios with wlroots virtual-keyboard output, and the 4
+input-method-v2 scenarios (expansion, key pass-through, password and PIN
+refusal). It uses simulated keyboards and does not certify physical
+keyboards, real applications or a full COSMIC session. COSMIC has no CI job.
+
+Focused-window tracking binds `ext_foreign_toplevel_list_v1` for app IDs,
+titles and stable identifiers, and `zcosmic_toplevel_info_v1` (version 2 or
+later) for each window's state. The focused window is the single window
+whose state is `activated`; none or several report no window. The check just
+before non-atomic output takes a fresh snapshot and waits until every
+window's state has arrived, which takes up to cosmic-comp's 150 ms refresh
+interval.
+
+**Route limitations:**
+- cosmic-comp keeps a window `activated` while a layer surface (launcher,
+  app library, applet popup) holds keyboard focus, and offers ordinary
+  clients no way to observe that focus. `app_filter` therefore cannot fail
+  closed there; the nested `layer-shell-focus-identity` scenario is not run.
+- input-method-v2 key pass-through uses the input method's own virtual
+  keyboard, which cosmic-comp exempts from the grab. COSMIC's EIS server is
+  reserved for its portal and on-screen keyboard.
+- No raw evdev route: WayExpand has no COSMIC keyboard layout source.
 - No physical keyboard, application matrix, lock/unlock, hotplug, or
   multi-seat session has been certified.
 

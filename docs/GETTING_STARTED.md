@@ -341,6 +341,28 @@ testing an experimental route should follow
 
 ---
 
+### COSMIC — experimental
+
+On COSMIC (cosmic-comp), setup recommends input-method-v2. WayExpand types
+into the focused text field through the input-method protocol and passes
+other keys through its own virtual keyboard, which cosmic-comp exempts from
+the input method's keyboard grab. Password and PIN fields are refused.
+
+**Current status:**
+- ✅ input-method-v2 capture and output, tested in a nested cosmic-comp
+  (`scripts/test-cosmic-e2e.sh`); not certified on a physical COSMIC desktop
+- ✅ Window tracking (app_filter) through COSMIC's own Wayland protocols
+  (`ext-foreign-toplevel-list-v1` with `zcosmic_toplevel_info_v1`); no
+  environment variable needs importing
+- ⚠️ The launcher, app library and panel popups take keyboard focus without
+  COSMIC deactivating the window beneath them, and no protocol tells
+  WayExpand that focus moved. While one is open, `app_filter` still reports
+  that window, so a snippet scoped to it can expand there.
+- ⏳ evdev capture is not offered: WayExpand has no COSMIC keyboard layout
+  source yet, so raw keys could not be translated
+
+---
+
 ### GNOME Shell Wayland — limited/uncertified
 
 Limited, uncertified support. GNOME does not expose the window-tracking

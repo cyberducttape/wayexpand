@@ -150,6 +150,11 @@ pub(crate) fn setup_backend_for_mode(
             if !capabilities.has_dev_input {
                 bail!("Maximum compatibility requires a readable /dev/input keyboard")
             }
+            if capabilities.compositor == wayexpand_backend_selection::Compositor::Cosmic {
+                bail!(
+                    "Maximum compatibility (raw evdev capture) is unavailable on COSMIC: WayExpand has no COSMIC keyboard layout source yet; use the recommended input-method route"
+                )
+            }
             let virtual_keyboard_output =
                 wayexpand_backend_selection::default_evdev_output(capabilities)
                     == wayexpand_backend_selection::InjectorBackend::Wlroots;

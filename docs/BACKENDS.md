@@ -440,6 +440,18 @@ allows the match once a `WindowChanged` event has reported a window matching
 the selected operator. Unfiltered
 expansions are entirely unaffected.
 
+On COSMIC, `wayexpand-backend-cosmic-window` reads the compositor's own
+Wayland protocols, available to every unsandboxed client:
+`ext_foreign_toplevel_list_v1` names each window (app ID, title, stable
+identifier) and `zcosmic_toplevel_info_v1` (version 2 or later, bindings
+generated from the vendored, permissively licensed protocol XML) reports each
+window's state. The single window whose state is `activated` is the focused
+one; no activated window (the desktop) or more than one reports no window,
+so app filters fail closed. cosmic-comp keeps the window beneath a
+keyboard-interactive layer surface (launcher, app library, applet popup)
+activated, so the tracker cannot see focus move to one; see the
+[certification matrix](CERTIFICATION_MATRIX.md) for this limitation.
+
 Wlroots compositor support via `wlr-foreign-toplevel-management-unstable-v1`
 is not currently shipped. A previous prototype was removed from the production
 workspace because its constructor was disabled and its event-loop/lifetime

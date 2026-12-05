@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- COSMIC (cosmic-comp) support. Setup recommends input-method-v2, which
+  passes other keys through the input method's own virtual keyboard as on
+  Sway and Hyprland. A new COSMIC window tracker makes `app_filter` work
+  through `ext-foreign-toplevel-list-v1` and COSMIC's toplevel-info protocol.
+  The launcher, app library and panel popups are not seen as focus changes,
+  because COSMIC keeps the window beneath them activated. Raw evdev capture
+  is not offered on COSMIC yet (no keyboard layout source). A nested
+  developer test, `scripts/test-cosmic-e2e.sh`, covers both routes.
 - The evdev service no longer hardcodes `--backend=libei`. Without a
   `--backend`, evdev capture uses the wlroots virtual keyboard on Sway and
   Hyprland (which have no EIS server) and libei elsewhere; maximum

@@ -646,6 +646,7 @@ pub(crate) fn summarize_reports(
         "wlroots_virtual_keyboard",
         "kwin_window_tracker",
         "compositor_ipc_window_tracker",
+        "cosmic_window_tracker",
     ]
     .into_iter()
     .filter_map(|name| {

@@ -1,5 +1,5 @@
 {
-  "recommended_description": "Recommended mode configures the highest-ranked route that is available and allowed by policy: certified routes first, then input-method-v2 (when key pass-through is available: libei, or the input method's own virtual keyboard on Sway and Hyprland), then IBus; it never automatically selects evdev or another globally observing path.",
+  "recommended_description": "Recommended mode configures the highest-ranked route that is available and allowed by policy: certified routes first, then input-method-v2 (when key pass-through is available: libei, or the input method's own virtual keyboard on Sway, Hyprland and COSMIC), then IBus; it never automatically selects evdev or another globally observing path.",
   "desktop_profiles": [
     {
       "id": "gnome-wayland",
@@ -98,6 +98,29 @@
       ],
       "verified_applications": [],
       "last_certification_result": "Not certified; no accepted Hyprland physical-desktop evidence"
+    },
+    {
+      "id": "cosmic",
+      "desktop": "COSMIC / Wayland",
+      "recommended_route_id": "input-method-v2",
+      "supported_injection_backends": [
+        "input-method-v2"
+      ],
+      "required_permissions": [
+        "Compositor support and activation for input-method-v2"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use the live capability and policy recommendation",
+        "Run real-client tests after compositor upgrades"
+      ],
+      "known_limitations": [
+        "Input-method-v2 application behavior is not certified",
+        "app_filter cannot see keyboard focus on the launcher, app library or panel popups; COSMIC keeps the window beneath them activated",
+        "evdev capture is unavailable: WayExpand has no COSMIC keyboard layout source yet"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; nested cosmic-comp e2e only, no physical-desktop evidence"
     }
   ],
   "routes": [
@@ -217,7 +240,8 @@
       "setup_backend": "input-method",
       "certification_targets": [
         "sway",
-        "hyprland"
+        "hyprland",
+        "cosmic"
       ],
       "setup_detail": "exclusive text capture; unsupported-key pass-through and compositor behavior require certification",
       "trigger_precondition": "surrounding_text_matches_trigger",

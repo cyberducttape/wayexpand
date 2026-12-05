@@ -21,5 +21,6 @@ wayexpand-backend-input-method = { path = "../backend-input-method" }
 wayexpand-backend-kwin-window = { path = "../backend-kwin-window" }
 wayexpand-backend-gnome-window = { path = "../backend-gnome-window" }
 wayexpand-backend-ipc-window = { path = "../backend-ipc-window" }
+wayexpand-backend-cosmic-window = { path = "../backend-cosmic-window" }
 wayexpand-backend-wlroots = { path = "../backend-wlroots" }
 wayexpand-backend-evdev = { path = "../backend-evdev" }
