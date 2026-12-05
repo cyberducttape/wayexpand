@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- labwc support. Setup recommends input-method-v2 with key pass-through on
+  the input method's own virtual keyboard. A new tracker over
+  `wlr-foreign-toplevel-management` makes `app_filter` work on labwc. labwc
+  keeps the window under a launcher or panel menu activated, so app filters
+  cannot fail closed while one has keyboard focus. Raw evdev capture is not
+  offered on labwc yet (no keyboard layout source). A nested developer
+  test, `scripts/test-labwc-e2e.sh`, covers both routes.
 - niri support. Setup recommends input-method-v2 with key pass-through on
   the input method's own virtual keyboard. A new niri tracker makes
   `app_filter` work over `$NIRI_SOCKET`; a launcher or other layer surface

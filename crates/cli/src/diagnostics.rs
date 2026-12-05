@@ -513,9 +513,10 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     })
 }
 
-/// Sway and Hyprland focus tracking reads the compositor's IPC socket, which
-/// the WayExpand user service finds only through a variable the session must
-/// export to systemd. A missing variable silently turns every `app_filter`
+/// Sway, Hyprland and niri focus tracking reads the compositor's IPC socket,
+/// and the service recognizes labwc by its PID or desktop name; the WayExpand
+/// user service finds these only through variables the session must export
+/// to systemd. A missing variable silently turns every `app_filter`
 /// snippet off (they fail closed), so say so.
 fn ipc_window_tracker_environment_finding(
     compositor: wayexpand_backend_selection::Compositor,
@@ -539,10 +540,26 @@ fn ipc_window_tracker_environment_finding(
             "niri",
             "spawn-sh-at-startup \"systemctl --user import-environment NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP\"",
         ),
+        // labwc exports this on a DRM session; the line is for nested or
+        // unusual launches. The tracker itself needs only WAYLAND_DISPLAY,
+        // but the service picks it by desktop.
+        Compositor::Labwc => (
+            "LABWC_PID",
+            "labwc",
+            "systemctl --user import-environment LABWC_PID WAYLAND_DISPLAY XDG_CURRENT_DESKTOP (in ~/.config/labwc/autostart)",
+        ),
         _ => return None,
     };
     // Unknown (no systemd user manager answer) is not evidence of a problem.
     let environment = manager_environment?;
+    if compositor == Compositor::Labwc
+        && environment.lines().any(|line| {
+            line.strip_prefix("XDG_CURRENT_DESKTOP=")
+                .is_some_and(|value| value.to_ascii_lowercase().contains("labwc"))
+        })
+    {
+        return None;
+    }
     let prefix = format!("{variable}=");
     if environment
         .lines()
@@ -752,6 +769,17 @@ mod tests {
             ipc_window_tracker_environment_finding(Compositor::Niri, Some("PATH=/usr/bin\n"))
                 .expect("niri without its socket");
         assert!(niri.suggested_actions[0].contains("NIRI_SOCKET"));
+        let labwc = ipc_window_tracker_environment_finding(
+            Compositor::Labwc,
+            Some("XDG_CURRENT_DESKTOP=LXQt\n"),
+        )
+        .expect("labwc without its PID");
+        assert!(labwc.suggested_actions[0].contains("LABWC_PID"));
+        assert!(ipc_window_tracker_environment_finding(
+            Compositor::Labwc,
+            Some("XDG_CURRENT_DESKTOP=labwc:wlroots\n"),
+        )
+        .is_none());
         assert!(ipc_window_tracker_environment_finding(Compositor::KdePlasma, Some("")).is_none());
     }
 

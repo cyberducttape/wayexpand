@@ -40,6 +40,10 @@ path = "src/bin/secret_clip.rs"
 name = "wx-e2e-cosmic-activate"
 path = "src/bin/cosmic_activate.rs"
 
+[[bin]]
+name = "wx-e2e-wlr-activate"
+path = "src/bin/wlr_activate.rs"
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
