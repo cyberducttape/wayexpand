@@ -357,14 +357,19 @@ pub(crate) fn enable_user_service(service: &str) -> Result<()> {
     // setup's own probes used.
     crate::setup_service::sync_session_environment()?;
     let reload_arguments = ["--user", "daemon-reload"];
-    let enable_arguments = ["--user", "enable", "--now", service];
+    // Do not start the unit here. The setup callers restart it after all
+    // session environment and drop-in changes have been applied. Using
+    // `enable --now` would briefly start a fresh unit, then immediately
+    // restart it; portal-backed routes can prompt during that discarded
+    // startup and make readiness appear flaky.
+    let enable_arguments = ["--user", "enable", service];
     for arguments in [&reload_arguments[..], &enable_arguments[..]] {
         let status = run_setup_command("systemctl", arguments)?;
         if !status.success() {
             bail!("systemd could not apply {service}; no further setup actions were taken")
         }
     }
-    println!("Enabled and started {service}.");
+    println!("Enabled {service}.");
     println!("Run `wayexpand status` and `wayexpand doctor` to verify the live integration.");
     Ok(())
 }
