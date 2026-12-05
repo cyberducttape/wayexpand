@@ -286,7 +286,10 @@ for binary in wayexpand-daemon wayexpand-action-broker wayexpand wayexpand-ui wa
     install -m 0755 "$target_dir/release/$binary" "$stage_dir/bin/$binary"
 done
 install -m 0644 "$project_dir"/systemd/*.service "$stage_dir/systemd/"
-install -m 0644 "$project_dir/desktop/wayexpand.desktop" "$stage_dir/desktop/wayexpand.desktop"
+# The launcher names the installed GUI by absolute path: a graphical
+# session's PATH need not include ~/.local/bin.
+"$project_dir/scripts/write-user-desktop-entry.sh" "$project_dir/desktop/wayexpand.desktop" \
+    "$stage_dir/desktop/wayexpand.desktop" "$library_dir/current/bin/wayexpand-gui"
 install -m 0644 "$project_dir/desktop/wayexpand-ibus.xml" "$stage_dir/ibus/wayexpand.xml"
 install -m 0644 "$project_dir/installer-components.toml" "$stage_dir/share/wayexpand/installer-components.toml"
 install -m 0644 "$project_dir/expansions.toml" "$stage_dir/expansions.toml"
