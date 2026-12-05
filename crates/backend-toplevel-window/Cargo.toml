@@ -1,0 +1,19 @@
+[package]
+name = "wayexpand-backend-toplevel-window"
+description = "wlr-foreign-toplevel focused-window tracker for WayExpand (app_filter support on labwc and other wlroots compositors)"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+wayexpand-core = { path = "../core" }
+thiserror.workspace = true
+rustix = { workspace = true, features = ["event"] }
+wayland-client.workspace = true
+wayland-protocols-wlr.workspace = true

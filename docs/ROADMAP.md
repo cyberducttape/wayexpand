@@ -101,6 +101,23 @@ safe to recommend for everyday desktop use.
       the compositor's `wl_keyboard` keymap, matched by layout names.
 - [ ] Certify on a physical niri desktop with real applications.
 
+### 3c. labwc support
+
+- [x] Focused-window tracking over `wlr-foreign-toplevel-management`
+      (`crates/backend-toplevel-window`). Nested labwc E2E
+      (`scripts/test-labwc-e2e.sh`) is developer-run only.
+- [x] input-method-v2 with key pass-through on its own virtual keyboard,
+      recommended by setup.
+- [ ] Layer-surface focus: labwc keeps the window under a launcher
+      activated and offers clients no keyboard-focus signal, so
+      `app_filter` cannot fail closed there. Needs an upstream signal.
+- [ ] Keyboard layout source for raw evdev capture (the compositor's
+      `wl_keyboard` keymap, as on Sway).
+- [ ] Wayfire and river also offer `wlr-foreign-toplevel-management`;
+      each needs its own input-method and focus checks before it is
+      selected.
+- [ ] Certify on a physical labwc desktop with real applications.
+
 ### 4. Keyboard-layout and input correctness
 
 - [ ] Validate US, German, French, AltGr, dead keys, Compose, non-Latin
@@ -376,8 +393,9 @@ Still open:
       compositor IPC adapters for Sway and Hyprland
       (`crates/backend-ipc-window`; Sway runs in the headless CI session,
       Hyprland in the developer-run nested `scripts/test-hyprland-e2e.sh`).
-      Open: other wlroots compositors (river) through
-      `wlr-foreign-toplevel-management`, and a Hyprland CI gate (Hyprland
+      labwc uses `wlr-foreign-toplevel-management`
+      (`crates/backend-toplevel-window`). Open: other wlroots compositors
+      (Wayfire, river) on that tracker, and a Hyprland CI gate (Hyprland
       needs a DRM device to run headless). Missing identity must keep
       failing closed.
 - [x] Publish a canonical `route_id` in daemon status (schema 11); the GUI

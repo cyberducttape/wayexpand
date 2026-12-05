@@ -168,6 +168,22 @@ fn doctor_protocol_probe_report_distinguishes_available_and_missing_globals() {
         protocol_probe_report(&cosmic, false)["cosmic_window_tracker"]["status"],
         "not_applicable"
     );
+    assert_eq!(
+        probes["wlr_toplevel_window_tracker"]["status"],
+        "not_applicable"
+    );
+
+    let labwc = wayexpand_backend_selection::Capabilities {
+        has_window_tracker: true,
+        compositor: wayexpand_backend_selection::Compositor::Labwc,
+        ..Default::default()
+    };
+    let probes = protocol_probe_report(&labwc, true);
+    assert_eq!(probes["wlr_toplevel_window_tracker"]["status"], "available");
+    assert_eq!(
+        probes["compositor_ipc_window_tracker"]["status"],
+        "not_applicable"
+    );
 }
 
 #[test]

@@ -383,6 +383,26 @@ and PIN fields are refused.
 
 ---
 
+### labwc — experimental
+
+On labwc, setup recommends input-method-v2, with other keys passed through
+the input method's own virtual keyboard, as on Sway and Hyprland. Password
+and PIN fields are refused.
+
+**Current status:**
+- ✅ input-method-v2 capture and output, tested in a nested labwc
+  (`scripts/test-labwc-e2e.sh`); not certified on a physical labwc desktop
+- ✅ Window tracking (app_filter) over `wlr-foreign-toplevel-management`.
+  The service recognizes labwc by `LABWC_PID` or `XDG_CURRENT_DESKTOP`,
+  which labwc exports to user services when it runs on a real display.
+- ⚠️ labwc keeps the window under a launcher or panel menu activated, so
+  app-filtered snippets for that window can still expand while you type in
+  the launcher
+- ⏳ evdev capture is not offered: WayExpand has no labwc keyboard layout
+  source yet, so raw keys could not be translated
+
+---
+
 ### GNOME Shell Wayland — limited/uncertified
 
 Limited, uncertified support. GNOME does not expose the window-tracking

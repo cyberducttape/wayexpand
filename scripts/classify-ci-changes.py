@@ -70,7 +70,7 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         for path in changed
     )
     ibus = any(
-        under(path, *shared_desktop, "crates/backend-ibus", "crates/backend-gnome-window", "crates/backend-ipc-window", "crates/backend-cosmic-window", "crates/cli", "crates/gui", "gnome-extension")
+        under(path, *shared_desktop, "crates/backend-ibus", "crates/backend-gnome-window", "crates/backend-ipc-window", "crates/backend-cosmic-window", "crates/backend-toplevel-window", "crates/cli", "crates/gui", "gnome-extension")
         or under(path, "tests/certification")
         or path == "desktop/wayexpand-ibus.xml"
         or path.startswith("scripts/test-ibus")

@@ -4477,6 +4477,7 @@ dependencies = [
  "wayexpand-backend-gnome-window",
  "wayexpand-backend-ipc-window",
  "wayexpand-backend-kwin-window",
+ "wayexpand-backend-toplevel-window",
  "wayexpand-core",
  "wayexpand-process-supervisor",
  "xkeysym",
@@ -4558,8 +4559,20 @@ dependencies = [
  "wayexpand-backend-input-method",
  "wayexpand-backend-ipc-window",
  "wayexpand-backend-kwin-window",
+ "wayexpand-backend-toplevel-window",
  "wayexpand-backend-wlroots",
  "wayexpand-core",
+]
+
+[[package]]
+name = "wayexpand-backend-toplevel-window"
+version = "1.3.7"
+dependencies = [
+ "rustix 1.1.6",
+ "thiserror 2.0.21",
+ "wayexpand-core",
+ "wayland-client",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
@@ -4654,6 +4667,7 @@ dependencies = [
  "wayexpand-backend-kwin-window",
  "wayexpand-backend-libei",
  "wayexpand-backend-selection",
+ "wayexpand-backend-toplevel-window",
  "wayexpand-backend-wlroots",
  "wayexpand-build-info",
  "wayexpand-core",
@@ -4710,6 +4724,7 @@ dependencies = [
  "wayexpand-backend-ipc-window",
  "wayexpand-backend-kwin-window",
  "wayexpand-backend-selection",
+ "wayexpand-backend-toplevel-window",
  "wayexpand-backend-wlroots",
  "wayexpand-build-info",
  "wayexpand-core",

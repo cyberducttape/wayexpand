@@ -1723,6 +1723,7 @@ impl GuiApp {
                     wayexpand_backend_selection::Compositor::Hyprland => Some("hyprland"),
                     wayexpand_backend_selection::Compositor::Cosmic => Some("cosmic"),
                     wayexpand_backend_selection::Compositor::Niri => Some("niri"),
+                    wayexpand_backend_selection::Compositor::Labwc => Some("labwc"),
                     _ => None,
                 });
             if let Some(profile) =

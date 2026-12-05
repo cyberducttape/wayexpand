@@ -973,6 +973,7 @@ impl GuiApp {
             };
             use wayexpand_backend_kwin_window::KwinWindowTracker;
             use wayexpand_backend_selection::WindowTrackerKind;
+            use wayexpand_backend_toplevel_window::ToplevelWindowTracker;
             use wayexpand_core::WindowTracker;
             fn detect_with<T: WindowTracker>(
                 tracker: Result<T, impl std::fmt::Display>,
@@ -1007,7 +1008,8 @@ impl GuiApp {
                 .spawn(move || {
                     // KWin on Plasma, the WayExpand extension on GNOME, the
                     // compositor's IPC socket on Sway, Hyprland and niri, and
-                    // COSMIC's toplevel protocols on COSMIC.
+                    // COSMIC's toplevel protocols on COSMIC, and the wlr
+                    // foreign-toplevel protocol on labwc.
                     let detection = match WindowTrackerKind::for_session() {
                         Some(WindowTrackerKind::Kwin) => detect_with(
                             KwinWindowTracker::new_cancellable(Some(&worker_cancel)),
@@ -1023,6 +1025,10 @@ impl GuiApp {
                         ),
                         Some(WindowTrackerKind::Hyprland) => detect_with(
                             HyprlandWindowTracker::new_cancellable(Some(&worker_cancel)),
+                            &worker_cancel,
+                        ),
+                        Some(WindowTrackerKind::WlrToplevel) => detect_with(
+                            ToplevelWindowTracker::new_cancellable(Some(&worker_cancel)),
                             &worker_cancel,
                         ),
                         Some(WindowTrackerKind::Niri) => detect_with(
