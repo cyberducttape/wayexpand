@@ -35,6 +35,8 @@ availability claims, and no target is certified without reviewed evidence.
 | `hyprland` | Hyprland / wlroots (wayland) | evdev+wlroots, input-method-v2 | Hyprland IPC event socket (nested runtime gate: Hyprland e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `cosmic` | COSMIC / cosmic-comp (wayland) | input-method-v2 | COSMIC toplevel info over ext-foreign-toplevel-list (nested runtime gate: COSMIC e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `niri` | niri (wayland) | input-method-v2 | niri IPC event stream (nested runtime gate: niri e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
+| `labwc` | labwc (wayland) | input-method-v2 | wlr-foreign-toplevel-management (nested runtime gate: labwc e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
+| `wayfire` | Wayfire (wayland) | input-method-v2 | wlr-foreign-toplevel-management (nested runtime gate: Wayfire e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 <!-- generated:desktop-certification-matrix:end -->
 
 ## Release certification record — revision 2026-11-19.1
@@ -581,6 +583,67 @@ the overview state and focused window on a fresh connection.
 - No raw evdev route: WayExpand has no niri keyboard layout source.
 - No physical keyboard, application matrix, lock/unlock, hotplug, or
   multi-seat session has been certified.
+
+### ⚠️ labwc — EXPERIMENTAL; no certified version range
+
+The developer-run nested E2E scenario (`scripts/test-labwc-e2e.sh`) has
+passed on labwc 0.9.3 (wlroots 0.19, Ubuntu package): the 15
+simulated-capture scenarios with wlroots virtual-keyboard output and the 4
+input-method-v2 scenarios (expansion, key pass-through, password and PIN
+refusal). It uses simulated keyboards and does not certify physical
+keyboards, real applications or a full labwc session. labwc has no CI job.
+
+Focused-window tracking reads `wlr-foreign-toplevel-management`. Instance
+IDs are numbered per process, so there is no fresh-connection check just
+before non-atomic output; focus changes arrive through the event stream.
+
+**Route limitations:**
+- labwc keeps the window under a keyboard-interactive layer surface
+  (launcher, panel menu) activated, and no client protocol reports the real
+  keyboard focus, so `app_filter` cannot fail closed while one has focus.
+  The `layer-shell-focus-identity` scenario fails on labwc and is not run.
+- No raw evdev route: WayExpand has no labwc keyboard layout source.
+- No physical keyboard, application matrix, lock/unlock, hotplug, or
+  multi-seat session has been certified.
+
+### ⚠️ Wayfire — EXPERIMENTAL; no certified version range
+
+The developer-run nested E2E scenario (`scripts/test-wayfire-e2e.sh`) has
+passed on Wayfire 0.10.0 (wlroots 0.19, Ubuntu package) with
+`enable_input_method_v2 = true` and `keep_last_toplevel_activated = false`:
+the 16 simulated-capture scenarios with wlroots virtual-keyboard output,
+including layer-surface focus handling, and the 5 input-method-v2
+scenarios (expansion, key pass-through, password and PIN refusal, layer
+focus). With Wayfire's default `keep_last_toplevel_activated = true`,
+`layer-shell-focus-identity` fails, as expected. It uses simulated keyboards
+and does not certify physical keyboards, real applications or a full
+Wayfire session. Wayfire has no CI job.
+
+Focused-window tracking reads `wlr-foreign-toplevel-management`, as on
+labwc, with the same per-process instance IDs and no fresh-connection check
+before non-atomic output.
+
+**Route limitations:**
+- input-method-v2 is off in Wayfire by default (`WX-WAYFIRE-IM-001`).
+- With `keep_last_toplevel_activated` on (the default), `app_filter` cannot
+  fail closed while a launcher has keyboard focus (`WX-WAYFIRE-FOCUS-001`).
+- No raw evdev route: WayExpand has no Wayfire keyboard layout source.
+- No physical keyboard, application matrix, lock/unlock, hotplug, or
+  multi-seat session has been certified.
+
+### ❌ Mir (miracle-wm) — no capture route
+
+Mir's `zwp_input_method_keyboard_grab_v2` is an input event filter that
+consumes every key event, including events from virtual keyboards, and Mir
+offers no EIS server, so an input method there has no key pass-through. In
+a nested Mir 2.25 (`miral-shell`) with input-method-v2 enabled, running
+WayExpand's input method with own-virtual-keyboard pass-through (what
+setup chose before Mir was detected, because miracle-wm exports
+`SWAYSOCK`) left the focused application receiving no keys at all. With Mir
+detected, the daemon refuses the input-method route for lack of libei
+pass-through and never takes the grab. Raw evdev capture has no layout
+source on Mir (miracle-wm's IPC has no `get_inputs`), and no window tracker
+is selected.
 
 ### ❌ X11 - UNSUPPORTED
 

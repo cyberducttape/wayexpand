@@ -74,6 +74,8 @@ real-session evidence with `certification_scope: production` exists.
 | `hyprland` | Hyprland / wlroots (wayland) | evdev+wlroots, input-method-v2 | Hyprland IPC event socket (nested runtime gate: Hyprland e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `cosmic` | COSMIC / cosmic-comp (wayland) | input-method-v2 | COSMIC toplevel info over ext-foreign-toplevel-list (nested runtime gate: COSMIC e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `niri` | niri (wayland) | input-method-v2 | niri IPC event stream (nested runtime gate: niri e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
+| `labwc` | labwc (wayland) | input-method-v2 | wlr-foreign-toplevel-management (nested runtime gate: labwc e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
+| `wayfire` | Wayfire (wayland) | input-method-v2 | wlr-foreign-toplevel-management (nested runtime gate: Wayfire e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 <!-- generated:desktop-certification-matrix:end -->
 
 ## Initial desktop and distribution validation plan

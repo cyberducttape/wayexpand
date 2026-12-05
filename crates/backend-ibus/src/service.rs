@@ -18,6 +18,7 @@ use wayexpand_backend_cosmic_window::CosmicWindowTracker;
 use wayexpand_backend_gnome_window::GnomeWindowTracker;
 use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker};
 use wayexpand_backend_kwin_window::KwinWindowTracker;
+use wayexpand_backend_toplevel_window::ToplevelWindowTracker;
 use wayexpand_core::{
     default_config_path, Config, ConfigError, ConfigSnapshot, ConfigStore, FleetConfig,
     OrganizationPolicy, ValidatedConfig, WindowContext, WindowTracker,
@@ -111,15 +112,26 @@ fn connect_session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
             .map_err(|error| error.to_string());
     }
+    // miracle-wm also sets SWAYSOCK; its IPC is not a verified focus source.
+    if set("MIRACLESOCK") {
+        return Err("no window tracker is available for Mir".into());
+    }
     if set("SWAYSOCK") {
         return SwayWindowTracker::probe()
             .and_then(|()| SwayWindowTracker::new())
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
             .map_err(|error| error.to_string());
     }
-    let cosmic = std::env::var("XDG_CURRENT_DESKTOP")
-        .is_ok_and(|desktop| desktop.to_ascii_lowercase().contains("cosmic"));
-    if cosmic {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if set("LABWC_PID") || desktop.contains("labwc") || desktop.contains("wayfire") {
+        return ToplevelWindowTracker::probe()
+            .and_then(|()| ToplevelWindowTracker::new())
+            .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
+            .map_err(|error| error.to_string());
+    }
+    if desktop.contains("cosmic") {
         return CosmicWindowTracker::probe()
             .and_then(|()| CosmicWindowTracker::new())
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)

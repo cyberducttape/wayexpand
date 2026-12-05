@@ -158,7 +158,8 @@ proof of insertion by themselves.
 
 Finding IDs such as `WX-CONFIG-001`, `WX-GNOME-IM-001`, `WX-IBUS-002`,
 `WX-IBUS-RELOAD-001`, `WX-INPUT-001`, `WX-OUTPUT-001`, `WX-POLICY-001`,
-`WX-SERVICE-002`, `WX-VERSION-001`, and `WX-WINDOW-ENV-001` are stable references
+`WX-SERVICE-002`, `WX-VERSION-001`, `WX-WAYFIRE-FOCUS-001`, `WX-WAYFIRE-IM-001`,
+and `WX-WINDOW-ENV-001` are stable references
 for support reports and automation.
 
 ### Browser text fields do not expand
@@ -570,14 +571,16 @@ ls "$XDG_RUNTIME_DIR"/wayexpand-window-tracker-*.js 2>/dev/null || echo "None fo
 # Stop the WayExpand service before removing stale tracker scripts.
 ```
 
-### Wlroots Compositors (Sway, Hyprland, river)
+### Wlroots Compositors (Sway, Hyprland, labwc, Wayfire, river) and niri
 
-#### App_filter never matches on Sway or Hyprland
+#### App_filter never matches on a wlroots or niri desktop
 
 **Why:** WayExpand reads the focused window from the compositor's IPC socket,
-found through `SWAYSOCK` (Sway) or `HYPRLAND_INSTANCE_SIGNATURE` (Hyprland).
-A systemd user service only sees those variables if the session exported
-them. Check with `wayexpand doctor`, or:
+found through `SWAYSOCK` (Sway), `HYPRLAND_INSTANCE_SIGNATURE` (Hyprland) or
+`NIRI_SOCKET` (niri). On labwc and Wayfire it reads a Wayland protocol, but
+recognizes the desktop by `LABWC_PID` or `XDG_CURRENT_DESKTOP`. A systemd
+user service only sees those variables if the session exported them
+(`WX-WINDOW-ENV-001`). Check with `wayexpand doctor`, or:
 
 On Hyprland, a keyboard-interactive layer makes the focused application
 unavailable when the compositor exposes layer keyboard interactivity through
@@ -587,7 +590,7 @@ resume after a fresh snapshot confirms a usable window context. This tracking
 remains best-effort; it does not prove which surface receives keyboard input.
 
 ```sh
-systemctl --user show-environment | grep -E 'SWAYSOCK|HYPRLAND_INSTANCE_SIGNATURE|WAYEXPAND_SEAT'
+systemctl --user show-environment | grep -E 'SWAYSOCK|HYPRLAND_INSTANCE_SIGNATURE|NIRI_SOCKET|LABWC_PID|XDG_CURRENT_DESKTOP|WAYEXPAND_SEAT'
 ```
 
 **Fix:** add one line to the compositor config, then log in again:
@@ -597,6 +600,12 @@ systemctl --user show-environment | grep -E 'SWAYSOCK|HYPRLAND_INSTANCE_SIGNATUR
 exec systemctl --user import-environment SWAYSOCK WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
 # Hyprland (~/.config/hypr/hyprland.conf)
 exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+# niri (config.kdl); niri-session already does this
+spawn-sh-at-startup "systemctl --user import-environment NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"
+# labwc (~/.config/labwc/autostart); labwc does this itself on a real display
+systemctl --user import-environment LABWC_PID WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
+# Wayfire (wayfire.ini, under [autostart])
+env = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP
 ```
 
 For a non-default multi-seat setup, also export the intended seat name to the
@@ -610,6 +619,30 @@ Then `systemctl --user restart wayexpand`. Use the app ID that
 windows) or `hyprctl activewindow` (`class`) reports.
 
 river has no window tracking; app filters fail closed (never match) there.
+
+#### WX-WAYFIRE-IM-001
+
+Wayfire turns input-method-v2 off by default, so the recommended route is
+unavailable. Add this to `wayfire.ini` and restart Wayfire (the protocol is
+set up only at startup), then run `wayexpand setup --check`:
+
+```ini
+[workarounds]
+enable_input_method_v2 = true
+```
+
+#### WX-WAYFIRE-FOCUS-001
+
+With `keep_last_toplevel_activated` on, Wayfire's default, a launcher or
+other layer-shell surface with keyboard focus leaves the window under it
+activated. WayExpand cannot tell that you are typing in the launcher, so
+snippets filtered to that window can expand there. Turn it off in
+`wayfire.ini`; Wayfire applies the change without a restart:
+
+```ini
+[workarounds]
+keep_last_toplevel_activated = false
+```
 
 #### Hyprland: the focused field stops expanding after WayExpand restarts
 
@@ -957,9 +990,9 @@ Test the unfiltered snippet first. Then check the current support boundary:
 
 - KDE/KWin: run `wayexpand doctor`; window tracking is implemented but still
   best-effort and awaiting broader independent certification.
-- Sway and Hyprland: window tracking reads the compositor IPC socket and
-  needs `SWAYSOCK` or `HYPRLAND_INSTANCE_SIGNATURE` in the service
-  environment (see "App_filter never matches on Sway or Hyprland").
+- Sway, Hyprland, niri, labwc and Wayfire: the service needs the
+  variable that identifies the desktop (see "App_filter never matches on a
+  wlroots or niri desktop").
 - river: window tracking is not shipped; filters fail closed and therefore
   do not match.
 - GNOME/Mutter: the WayExpand Shell extension provides focus tracking to the

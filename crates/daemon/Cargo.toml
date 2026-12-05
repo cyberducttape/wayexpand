@@ -33,6 +33,7 @@ wayexpand-backend-kwin-window = { path = "../backend-kwin-window" }
 wayexpand-backend-gnome-window = { path = "../backend-gnome-window" }
 wayexpand-backend-ipc-window = { path = "../backend-ipc-window" }
 wayexpand-backend-cosmic-window = { path = "../backend-cosmic-window" }
+wayexpand-backend-toplevel-window = { path = "../backend-toplevel-window" }
 wayexpand-backend-selection = { path = "../backend-selection" }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 notify.workspace = true

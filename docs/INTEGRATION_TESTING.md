@@ -307,6 +307,36 @@ with `niri msg action focus-window`. `NIRI=` names a niri built from source
 (`cargo build --release --no-default-features` is enough); `niri msg` is
 run from the same binary. CI does not run this harness.
 
+## Nested labwc test
+
+```sh
+LABWC=/path/to/labwc scripts/test-labwc-e2e.sh [--keep] [SCENARIO...]
+E2E_INPUT_SOURCE=input-method scripts/test-labwc-e2e.sh [--keep]
+```
+
+The same harness for labwc, with focus from the production
+`wlr-foreign-toplevel-management` tracker and windows focused through that
+protocol's `activate` request (`wx-e2e-wlr-activate`), since labwc has no
+focus command. `layer-shell-focus-identity` is not run: labwc keeps the
+window under a layer surface activated. A nested labwc does not export its
+environment to systemd or D-Bus. CI does not run this harness.
+
+## Nested Wayfire test
+
+```sh
+WAYFIRE=/path/to/wayfire scripts/test-wayfire-e2e.sh [--keep] [SCENARIO...]
+E2E_INPUT_SOURCE=input-method scripts/test-wayfire-e2e.sh [--keep]
+```
+
+The labwc harness for Wayfire, with a private `wayfire.ini` that loads only
+the `foreign-toplevel` plugin, turns input-method-v2 on and turns
+`keep_last_toplevel_activated` off, so `layer-shell-focus-identity` runs.
+`E2E_WAYFIRE_KEEP_LAST_TOPLEVEL_ACTIVATED=true` runs Wayfire's default, under
+which that scenario fails. For a Wayfire that is unpacked rather than
+installed, also set `WAYFIRE_PLUGIN_PATH`, `WAYFIRE_PLUGIN_XML_PATH` and
+`WAYFIRE_DEFAULT_CONFIG_BACKEND` (the full path of
+`libdefault-config-backend.so`). CI does not run this harness.
+
 ## Real ibus-daemon engine test
 
 ```sh
@@ -648,7 +678,7 @@ replacement contents in reports.
 
 The daemon starts input-method capture only after it has connected a key
 pass-through path, because an exclusive keyboard grab without pass-through
-would swallow non-text keys. On Sway, Hyprland, COSMIC and niri, WayExpand uses a
+would swallow non-text keys. On Sway, Hyprland, COSMIC, niri, labwc and Wayfire, WayExpand uses a
 same-client `zwp_virtual_keyboard_v1` for that path; those compositors exempt
 the input method's own virtual keyboard from its grab. (COSMIC's EIS server
 is reserved for its portal and on-screen keyboard.) Other supported
@@ -656,9 +686,10 @@ compositors use libei/EIS. A `LIBEI_SOCKET` that names an existing socket
 selects the libei path even on these compositors; an empty variable,
 or one naming a socket that no longer exists, does not. Raw evdev capture
 follows the same rule when no `--backend` is given: the wlroots virtual
-keyboard on Sway and Hyprland, libei elsewhere (COSMIC and niri offer no raw
-evdev route yet). The headless Sway input-method lane in CI and the nested
-Hyprland, COSMIC and niri lanes exercise the virtual-keyboard path, but none
+keyboard on Sway and Hyprland, libei elsewhere (COSMIC, niri, labwc and
+Wayfire offer no raw evdev route yet). The headless Sway input-method lane
+in CI and the nested Hyprland, COSMIC, niri, labwc and Wayfire lanes
+exercise the virtual-keyboard path, but none
 substitutes for physical-session and real-client certification.
 
 Do not substitute a GNOME or KDE session for this prerequisite. The protocol

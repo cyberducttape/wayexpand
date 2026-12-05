@@ -1,5 +1,5 @@
 {
-  "recommended_description": "Recommended mode configures the highest-ranked route that is available and allowed by policy: certified routes first, then input-method-v2 (when key pass-through is available: libei, or the input method's own virtual keyboard on Sway, Hyprland, COSMIC and niri), then IBus; it never automatically selects evdev or another globally observing path.",
+  "recommended_description": "Recommended mode configures the highest-ranked route that is available and allowed by policy: certified routes first, then input-method-v2 (when key pass-through is available: libei, or the input method's own virtual keyboard on Sway, Hyprland, COSMIC, niri, labwc and Wayfire), then IBus; it never automatically selects evdev or another globally observing path.",
   "desktop_profiles": [
     {
       "id": "gnome-wayland",
@@ -144,6 +144,55 @@
       ],
       "verified_applications": [],
       "last_certification_result": "Not certified; nested niri e2e only, no physical-desktop evidence"
+    },
+    {
+      "id": "labwc",
+      "desktop": "labwc / Wayland",
+      "recommended_route_id": "input-method-v2",
+      "supported_injection_backends": [
+        "input-method-v2"
+      ],
+      "required_permissions": [
+        "Compositor support and activation for input-method-v2"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use the live capability and policy recommendation",
+        "Run real-client tests after compositor upgrades"
+      ],
+      "known_limitations": [
+        "Input-method-v2 application behavior is not certified",
+        "labwc keeps the window under a launcher or panel menu activated, so app_filter cannot fail closed while one has keyboard focus",
+        "app_filter and focus checks need LABWC_PID or XDG_CURRENT_DESKTOP in the daemon's environment (labwc exports both on a DRM session)",
+        "evdev capture is unavailable: WayExpand has no labwc keyboard layout source yet"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; nested labwc e2e only, no physical-desktop evidence"
+    },
+    {
+      "id": "wayfire",
+      "desktop": "Wayfire / Wayland",
+      "recommended_route_id": "input-method-v2",
+      "supported_injection_backends": [
+        "input-method-v2"
+      ],
+      "required_permissions": [
+        "workarounds/enable_input_method_v2 = true in wayfire.ini (off by default)",
+        "The foreign-toplevel plugin (loaded by default) for app_filter"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use the live capability and policy recommendation",
+        "Run real-client tests after compositor upgrades"
+      ],
+      "known_limitations": [
+        "Input-method-v2 application behavior is not certified",
+        "Unless workarounds/keep_last_toplevel_activated is false, Wayfire keeps the window under a launcher activated, so app_filter cannot fail closed while one has keyboard focus",
+        "app_filter and focus checks need XDG_CURRENT_DESKTOP in the daemon's environment; Wayfire exports nothing to systemd itself",
+        "evdev capture is unavailable: WayExpand has no Wayfire keyboard layout source yet"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; nested Wayfire e2e only, no physical-desktop evidence"
     }
   ],
   "routes": [
@@ -265,7 +314,9 @@
         "sway",
         "hyprland",
         "cosmic",
-        "niri"
+        "niri",
+        "labwc",
+        "wayfire"
       ],
       "setup_detail": "exclusive text capture; unsupported-key pass-through and compositor behavior require certification",
       "trigger_precondition": "surrounding_text_matches_trigger",

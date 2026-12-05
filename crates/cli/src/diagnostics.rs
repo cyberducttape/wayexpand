@@ -184,6 +184,23 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     let services = crate::services::ServiceInventory::probe();
 
     let mut findings = Vec::new();
+    if let Some(finding) = wayfire_input_method_finding(
+        &capabilities,
+        // Without a Wayland connection (for example over SSH) the probe
+        // proves nothing.
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()),
+    ) {
+        findings.push(finding);
+    }
+    if capabilities.compositor == wayexpand_backend_selection::Compositor::Wayfire {
+        // Wayfire exports the path of the configuration it loaded.
+        let config = std::env::var_os("WAYFIRE_CONFIG_FILE")
+            .filter(|path| !path.is_empty())
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        if let Some(finding) = config.as_deref().and_then(wayfire_layer_focus_finding) {
+            findings.push(finding);
+        }
+    }
     if let Some(finding) = ipc_window_tracker_environment_finding(
         capabilities.compositor,
         crate::setup_ibus::command_output("systemctl", &["--user", "show-environment"]).as_deref(),
@@ -513,9 +530,10 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     })
 }
 
-/// Sway and Hyprland focus tracking reads the compositor's IPC socket, which
-/// the WayExpand user service finds only through a variable the session must
-/// export to systemd. A missing variable silently turns every `app_filter`
+/// Sway, Hyprland and niri focus tracking reads the compositor's IPC socket,
+/// and the service recognizes labwc by its PID or desktop name and Wayfire by
+/// its desktop name; the WayExpand user service finds these only through
+/// variables the session must export to systemd. A missing variable silently turns every `app_filter`
 /// snippet off (they fail closed), so say so.
 fn ipc_window_tracker_environment_finding(
     compositor: wayexpand_backend_selection::Compositor,
@@ -539,14 +557,43 @@ fn ipc_window_tracker_environment_finding(
             "niri",
             "spawn-sh-at-startup \"systemctl --user import-environment NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP\"",
         ),
+        // labwc exports this on a DRM session; the line is for nested or
+        // unusual launches. The tracker itself needs only WAYLAND_DISPLAY,
+        // but the service picks it by desktop.
+        Compositor::Labwc => (
+            "LABWC_PID",
+            "labwc",
+            "systemctl --user import-environment LABWC_PID WAYLAND_DISPLAY XDG_CURRENT_DESKTOP (in ~/.config/labwc/autostart)",
+        ),
+        // Wayfire exports nothing to systemd itself.
+        Compositor::Wayfire => (
+            "XDG_CURRENT_DESKTOP",
+            "Wayfire",
+            "under [autostart] in wayfire.ini: env = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP",
+        ),
         _ => return None,
     };
     // Unknown (no systemd user manager answer) is not evidence of a problem.
     let environment = manager_environment?;
+    let desktop_names = |name: &str| {
+        environment.lines().any(|line| {
+            line.strip_prefix("XDG_CURRENT_DESKTOP=")
+                .is_some_and(|value| value.to_ascii_lowercase().contains(name))
+        })
+    };
+    match compositor {
+        Compositor::Labwc if desktop_names("labwc") => return None,
+        // Present but naming another desktop is still a problem here.
+        Compositor::Wayfire if desktop_names("wayfire") => return None,
+        Compositor::Wayfire => {}
+        _ => {}
+    }
+    let wayfire_without_name = compositor == Compositor::Wayfire;
     let prefix = format!("{variable}=");
-    if environment
-        .lines()
-        .any(|line| line.len() > prefix.len() && line.starts_with(&prefix))
+    if !wayfire_without_name
+        && environment
+            .lines()
+            .any(|line| line.len() > prefix.len() && line.starts_with(&prefix))
     {
         return None;
     }
@@ -563,6 +610,66 @@ fn ipc_window_tracker_environment_finding(
             "Then run `systemctl --user restart wayexpand`.".to_owned(),
         ],
     ))
+}
+
+/// Wayfire ships input-method-v2 turned off, which leaves setup without its
+/// recommended route; the cause is one configuration option.
+fn wayfire_input_method_finding(
+    capabilities: &wayexpand_backend_selection::Capabilities,
+    wayland: bool,
+) -> Option<DiagnosticFinding> {
+    if capabilities.compositor != wayexpand_backend_selection::Compositor::Wayfire
+        || !wayland
+        || capabilities.has_input_method_v2
+    {
+        return None;
+    }
+    Some(finding(
+        "WX-WAYFIRE-IM-001",
+        Severity::Warning,
+        Component::Service,
+        "Wayfire has input-method-v2 turned off, so WayExpand's recommended route is unavailable",
+        ["zwp_input_method_manager_v2 is not offered by the compositor".to_owned()],
+        [
+            "Add `enable_input_method_v2 = true` under [workarounds] in wayfire.ini, then restart Wayfire.".to_owned(),
+            "Then run `wayexpand setup --check`.".to_owned(),
+        ],
+    ))
+}
+
+/// Wayfire keeps the last window activated while a launcher or other
+/// layer-shell surface has keyboard focus unless
+/// `workarounds/keep_last_toplevel_activated` is off. While it is on, the
+/// window tracker cannot see focus leave the window, so `app_filter` cannot
+/// fail closed under a launcher.
+fn wayfire_layer_focus_finding(config: &str) -> Option<DiagnosticFinding> {
+    let mut section = "";
+    let mut keep_last_activated = true;
+    for line in config.lines() {
+        let line = line.trim();
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            section = name.trim();
+        } else if section == "workarounds" {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "keep_last_toplevel_activated" {
+                    keep_last_activated = !value.trim().eq_ignore_ascii_case("false");
+                }
+            }
+        }
+    }
+    keep_last_activated.then(|| {
+        finding(
+            "WX-WAYFIRE-FOCUS-001",
+            Severity::Warning,
+            Component::Service,
+            "Wayfire keeps the last window activated while a launcher has keyboard focus, so app-filtered snippets for that window can expand in the launcher",
+            ["workarounds/keep_last_toplevel_activated is not false in the loaded wayfire.ini".to_owned()],
+            ["Add `keep_last_toplevel_activated = false` under [workarounds] in wayfire.ini; Wayfire applies it without a restart.".to_owned()],
+        )
+    })
 }
 
 fn kwin_bridge_finding(
@@ -701,7 +808,7 @@ pub(crate) fn print(report: &serde_json::Value, json: bool) -> anyhow::Result<()
 mod tests {
     use super::{
         focused_scope_finding, ipc_window_tracker_environment_finding, kwin_bridge_finding,
-        Component, Severity,
+        wayfire_input_method_finding, wayfire_layer_focus_finding, Component, Severity,
     };
     use wayexpand_backend_ibus::chain::{IbusCheck, IbusCheckState};
 
@@ -752,7 +859,69 @@ mod tests {
             ipc_window_tracker_environment_finding(Compositor::Niri, Some("PATH=/usr/bin\n"))
                 .expect("niri without its socket");
         assert!(niri.suggested_actions[0].contains("NIRI_SOCKET"));
+        let labwc = ipc_window_tracker_environment_finding(
+            Compositor::Labwc,
+            Some("XDG_CURRENT_DESKTOP=LXQt\n"),
+        )
+        .expect("labwc without its PID");
+        assert!(labwc.suggested_actions[0].contains("LABWC_PID"));
+        assert!(ipc_window_tracker_environment_finding(
+            Compositor::Labwc,
+            Some("XDG_CURRENT_DESKTOP=labwc:wlroots\n"),
+        )
+        .is_none());
+        let wayfire = ipc_window_tracker_environment_finding(
+            Compositor::Wayfire,
+            Some("XDG_CURRENT_DESKTOP=GNOME\n"),
+        )
+        .expect("Wayfire under another desktop name");
+        assert!(wayfire.suggested_actions[0].contains("[autostart]"));
+        assert!(ipc_window_tracker_environment_finding(
+            Compositor::Wayfire,
+            Some("XDG_CURRENT_DESKTOP=Wayfire:wlroots\n"),
+        )
+        .is_none());
         assert!(ipc_window_tracker_environment_finding(Compositor::KdePlasma, Some("")).is_none());
+    }
+
+    #[test]
+    fn wayfire_layer_focus_finding_reads_only_the_workarounds_option() {
+        assert!(
+            wayfire_layer_focus_finding("").is_some(),
+            "the default is on"
+        );
+        assert!(wayfire_layer_focus_finding(
+            "[core]\nplugins = foreign-toplevel\n[workarounds]\nkeep_last_toplevel_activated = false\n"
+        )
+        .is_none());
+        assert!(wayfire_layer_focus_finding(
+            "[workarounds]\nkeep_last_toplevel_activated = true\n"
+        )
+        .is_some());
+        assert!(
+            wayfire_layer_focus_finding("[other]\nkeep_last_toplevel_activated = false\n")
+                .is_some(),
+            "the key counts only in [workarounds]"
+        );
+    }
+
+    #[test]
+    fn wayfire_without_input_method_v2_names_its_option() {
+        use wayexpand_backend_selection::{Capabilities, Compositor};
+        let mut wayfire = Capabilities {
+            compositor: Compositor::Wayfire,
+            ..Default::default()
+        };
+        let finding = wayfire_input_method_finding(&wayfire, true).expect("finding");
+        assert!(finding.suggested_actions[0].contains("enable_input_method_v2"));
+        assert!(wayfire_input_method_finding(&wayfire, false).is_none());
+        wayfire.has_input_method_v2 = true;
+        assert!(wayfire_input_method_finding(&wayfire, true).is_none());
+        let sway = Capabilities {
+            compositor: Compositor::Sway,
+            ..Default::default()
+        };
+        assert!(wayfire_input_method_finding(&sway, true).is_none());
     }
 
     #[test]

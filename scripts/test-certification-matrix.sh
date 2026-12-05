@@ -11,14 +11,14 @@ jq -e '
   .schema == 1 and
   (.outcome_types == ["pass", "fail", "unsupported-by-design", "UNVERIFIED"]) and
   ([.out_of_scope_capabilities[] | select(.id == "active-ime-preedit" and .status == "unsupported-by-design")] | length == 1) and
-  ([.targets[].id] | sort == ["cosmic", "gnome", "hyprland", "kde", "niri", "sway"]) and
-  ([.targets[] | select((.input_paths | length) > 0 and (.toolkits | sort == ["GTK", "Qt"]) and (.requires_password_field_check == true))] | length == 6) and
-  ([.targets[] | select(.certification_session == "wayland")] | length == 6) and
-  ([.targets[] | select(.id != "gnome" and (.required_client_markers | sort == ["browser", "editor", "electron", "gtk", "password", "qt", "terminal"]))] | length == 5) and
+  ([.targets[].id] | sort == ["cosmic", "gnome", "hyprland", "kde", "labwc", "niri", "sway", "wayfire"]) and
+  ([.targets[] | select((.input_paths | length) > 0 and (.toolkits | sort == ["GTK", "Qt"]) and (.requires_password_field_check == true))] | length == 8) and
+  ([.targets[] | select(.certification_session == "wayland")] | length == 8) and
+  ([.targets[] | select(.id != "gnome" and (.required_client_markers | sort == ["browser", "editor", "electron", "gtk", "password", "qt", "terminal"]))] | length == 7) and
   ([.targets[] | select(.id == "gnome" and (.required_client_markers | sort == ["browser", "editor", "electron", "gtk3", "gtk4", "password", "qt", "terminal"]))] | length == 1) and
   ([.targets[] | select((.id == "kde" or .id == "gnome") and (.input_paths | index("ibus")) and (.input_paths | index("evdev+libei")))] | length == 2) and
-  ([.targets[] | select((.certification_status == "certified" and (.certification_evidence | type == "string")) or (.certification_status == "not-certified" and .certification_evidence == null))] | length == 6) and
-  ([.targets[] | select((.certification_backend as $backend | (.input_paths | index($backend)) != null) and (.production_certification_required != true or .certification_backend == "input-method-v2"))] | length == 6) and
+  ([.targets[] | select((.certification_status == "certified" and (.certification_evidence | type == "string")) or (.certification_status == "not-certified" and .certification_evidence == null))] | length == 8) and
+  ([.targets[] | select((.certification_backend as $backend | (.input_paths | index($backend)) != null) and (.production_certification_required != true or .certification_backend == "input-method-v2"))] | length == 8) and
   ([.targets[] | select((.id == "sway" or .id == "hyprland") and (.input_paths | index("evdev+wlroots")))] | length == 2) and
   ([.targets[] | select((.id == "sway" or .id == "hyprland") and (.input_paths | index("input-method-v2")))] | length == 2) and
   ([.targets[] | select((.id == "sway" or .id == "hyprland") and .certification_backend == "input-method-v2" and .production_certification_required == false)] | length == 2) and
@@ -30,6 +30,10 @@ jq -e '
   ([.targets[] | select(.id == "cosmic" and .application_filter == "implemented" and (.window_tracker | startswith("COSMIC toplevel info")))] | length == 1) and
   ([.targets[] | select(.id == "niri" and .input_paths == ["input-method-v2"] and .certification_backend == "input-method-v2" and .production_certification_required == false)] | length == 1) and
   ([.targets[] | select(.id == "niri" and .application_filter == "implemented" and (.window_tracker | startswith("niri IPC")))] | length == 1) and
+  ([.targets[] | select(.id == "labwc" and .input_paths == ["input-method-v2"] and .certification_backend == "input-method-v2" and .production_certification_required == false)] | length == 1) and
+  ([.targets[] | select(.id == "labwc" and .application_filter == "implemented" and (.window_tracker | startswith("wlr-foreign-toplevel")))] | length == 1) and
+  ([.targets[] | select(.id == "wayfire" and .input_paths == ["input-method-v2"] and .certification_backend == "input-method-v2" and .production_certification_required == false)] | length == 1) and
+  ([.targets[] | select(.id == "wayfire" and .application_filter == "implemented" and (.window_tracker | startswith("wlr-foreign-toplevel")))] | length == 1) and
   ([.required_scenarios | length] | all(. == 49)) and
   ([.required_scenarios[]] | unique | length == 49) and
   ([.required_scenarios[]] | index("backspace") != null and index("escape") != null and index("arrow-navigation") != null and index("function-keys") != null and index("held-modifiers") != null and index("repeated-keys") != null and index("ctrl-alt-super-chords") != null and index("application-shortcuts") != null and index("compositor-shortcuts") != null and index("media-keys") != null and index("held-modifier-unsupported-key") != null and index("caps-lock") != null and index("fast-typing") != null and index("second-trigger-during-nonatomic-replacement") != null and index("modifier-during-nonatomic-replacement") != null and index("focus-change-during-expansion") != null and index("target-closes-during-expansion") != null and index("bluetooth-keyboard-reconnect") != null and index("key-pass-through-injector-failure") != null and index("key-pass-through-reconnect") != null and index("key-pass-through-cancellation") != null and index("key-pass-through-daemon-crash") != null and index("key-pass-through-compositor-restart") != null and index("dead-key-committed-text") != null and index("compose-committed-text") != null and index("expansion-after-committed-composition") != null and index("multiple-keyboards") != null and index("suspend-resume") != null and index("daemon-restart-during-typing") != null and index("command-timeout") != null and index("expansion-cancellation") != null and index("keyboard-hotplug") != null and index("keyboard-hotplug-during-nonatomic-replacement") != null and index("portal-revocation") != null and index("picker-same-app-title-focus-isolation") != null and index("picker-focus-return-and-clipboard-lifetime") != null and index("ime-preedit") == null) and
@@ -125,7 +129,7 @@ for target in matrix["targets"]:
         )
     if not expected and target["id"] in ("kde", "gnome") and backend != "ibus":
         raise SystemExit(f"{target['id']} compatibility job must use the IBus route")
-    if target["id"] in ("sway", "hyprland", "cosmic", "niri") and backend != "input-method-v2":
+    if target["id"] in ("sway", "hyprland", "cosmic", "niri", "labwc", "wayfire") and backend != "input-method-v2":
         raise SystemExit(f"{target['id']} compatibility job must exercise input-method-v2")
 
 generator_path = Path(matrix_path).resolve().parents[2] / "scripts/generate-desktop-matrix.py"

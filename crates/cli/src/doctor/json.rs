@@ -406,6 +406,18 @@ pub(crate) fn protocol_probe_report(
     } else {
         "unavailable"
     };
+    let wlr_toplevel_window_tracker = if !wayland
+        || !matches!(
+            capabilities.compositor,
+            wayexpand_backend_selection::Compositor::Labwc
+                | wayexpand_backend_selection::Compositor::Wayfire
+        ) {
+        "not_applicable"
+    } else if capabilities.has_window_tracker {
+        "available"
+    } else {
+        "unavailable"
+    };
     let cosmic_window_tracker =
         if !wayland || capabilities.compositor != wayexpand_backend_selection::Compositor::Cosmic {
             "not_applicable"
@@ -434,6 +446,10 @@ pub(crate) fn protocol_probe_report(
         "cosmic_window_tracker": {
             "status": cosmic_window_tracker,
             "detail": "COSMIC toplevel-info and ext-foreign-toplevel-list probe",
+        },
+        "wlr_toplevel_window_tracker": {
+            "status": wlr_toplevel_window_tracker,
+            "detail": "wlr-foreign-toplevel-management probe",
         },
     })
 }

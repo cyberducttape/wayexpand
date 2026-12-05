@@ -110,6 +110,40 @@
       "certification_evidence": null,
       "application_filter": "implemented",
       "window_tracker": "niri IPC event stream (nested runtime gate: niri e2e, developer-run)"
+    },
+    {
+      "id": "labwc",
+      "display": "labwc",
+      "detected_desktop": "labwc/wlroots",
+      "certification_session": "wayland",
+      "input_paths": ["input-method-v2"],
+      "certification_backend": "input-method-v2",
+      "toolkits": ["GTK", "Qt"],
+      "required_client_markers": ["gtk", "qt", "browser", "terminal", "password", "electron", "editor"],
+      "requires_password_field_check": true,
+      "sensitive_field_observation": "not-observed",
+      "production_certification_required": false,
+      "certification_status": "not-certified",
+      "certification_evidence": null,
+      "application_filter": "implemented",
+      "window_tracker": "wlr-foreign-toplevel-management (nested runtime gate: labwc e2e, developer-run)"
+    },
+    {
+      "id": "wayfire",
+      "display": "Wayfire",
+      "detected_desktop": "Wayfire/wlroots",
+      "certification_session": "wayland",
+      "input_paths": ["input-method-v2"],
+      "certification_backend": "input-method-v2",
+      "toolkits": ["GTK", "Qt"],
+      "required_client_markers": ["gtk", "qt", "browser", "terminal", "password", "electron", "editor"],
+      "requires_password_field_check": true,
+      "sensitive_field_observation": "not-observed",
+      "production_certification_required": false,
+      "certification_status": "not-certified",
+      "certification_evidence": null,
+      "application_filter": "implemented",
+      "window_tracker": "wlr-foreign-toplevel-management (nested runtime gate: Wayfire e2e, developer-run)"
     }
   ],
   "required_scenarios": [
