@@ -121,6 +121,17 @@ safe to recommend for everyday desktop use.
       input-method and focus checks before it is selected.
 - [ ] Certify on a physical labwc desktop with real applications.
 
+### 3d. Mir (miracle-wm)
+
+- [x] Detect Mir so it is not mistaken for Sway (miracle-wm exports
+      `SWAYSOCK`), and offer no route that needs key pass-through.
+- [ ] A capture route. Either Mir exempts the input method's own virtual
+      keyboard from its grab (upstream change), or raw evdev capture gets a
+      layout source (the compositor's `wl_keyboard` keymap; miracle-wm's
+      IPC has no `get_inputs`).
+- [ ] Window tracking, once a route exists: miracle-wm's Sway-compatible
+      IPC or `wlr-foreign-toplevel-management`, each to be verified.
+
 ### 4. Keyboard-layout and input correctness
 
 - [ ] Validate US, German, French, AltGr, dead keys, Compose, non-Latin
