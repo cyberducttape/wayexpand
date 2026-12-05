@@ -19,6 +19,14 @@ All notable changes to WayExpand are documented here.
   route assessment reports `supported: requires_action` instead of claiming
   it is registered. The GUI used to offer IBus only once the running IBus
   had registered the engine, which on a fresh per-user install it had not.
+- The per-user installers (`scripts/install-user.sh` and the release
+  archive's `install-release.sh`) now write the application-menu entry with
+  the installed GUI's absolute path, for the main entry and the Quick Insert
+  action. The entry used to run `wayexpand-gui` by name, which a graphical
+  session whose PATH lacks `~/.local/bin` (a shell profile does not set it)
+  could not find: WayExpand showed in the menu and opened nothing. System
+  packages keep the unchanged entry. The install tests now check both
+  actions with `~/.local/bin` off PATH.
 - Organization policy now judges a whole route, as the daemon does. Setup,
   the route planner, doctor and the GUI checked raw evdev capture against
   `libei` even where its output is the wlroots virtual keyboard (Sway,
