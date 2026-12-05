@@ -771,11 +771,11 @@ fn concise_summary(report: &serde_json::Value) -> String {
     // warning rather than an error.
     let primary = findings
         .iter()
-        .find(|finding| finding["id"] == "WX-VERSION-001")
+        .find(|finding| finding["severity"] == "error")
         .or_else(|| {
             findings
                 .iter()
-                .find(|finding| finding["severity"] == "error")
+                .find(|finding| finding["id"] == "WX-VERSION-001")
         })
         .or_else(|| findings.first());
     if let Some(primary) = primary {
