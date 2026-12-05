@@ -16,7 +16,7 @@ use std::{
 use tracing::{info, warn};
 use wayexpand_backend_cosmic_window::CosmicWindowTracker;
 use wayexpand_backend_gnome_window::GnomeWindowTracker;
-use wayexpand_backend_ipc_window::{HyprlandWindowTracker, SwayWindowTracker};
+use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker};
 use wayexpand_backend_kwin_window::KwinWindowTracker;
 use wayexpand_core::{
     default_config_path, Config, ConfigError, ConfigSnapshot, ConfigStore, FleetConfig,
@@ -93,8 +93,8 @@ fn spawn_session_focus_tracker(
     Ok(())
 }
 
-/// Select a compositor bridge by probing its real endpoint. Sway and
-/// Hyprland are recognized by the IPC socket they hand their own clients,
+/// Select a compositor bridge by probing its real endpoint. Sway, Hyprland
+/// and niri are recognized by the IPC socket they hand their own clients,
 /// COSMIC by its desktop name and toplevel protocols; otherwise the KWin probe (side-effect free) decides between KWin and the
 /// GNOME Shell extension. `new()` is called only after a probe succeeds.
 fn connect_session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
@@ -102,6 +102,12 @@ fn connect_session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
     if set("HYPRLAND_INSTANCE_SIGNATURE") {
         return HyprlandWindowTracker::probe()
             .and_then(|()| HyprlandWindowTracker::new())
+            .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
+            .map_err(|error| error.to_string());
+    }
+    if set("NIRI_SOCKET") {
+        return NiriWindowTracker::probe()
+            .and_then(|()| NiriWindowTracker::new())
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
             .map_err(|error| error.to_string());
     }

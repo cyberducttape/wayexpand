@@ -89,6 +89,18 @@ safe to recommend for everyday desktop use.
       then evdev routes are unavailable on COSMIC.
 - [ ] Certify on a physical COSMIC desktop with real applications.
 
+### 3b. niri support
+
+- [x] Focused-window tracking over niri's IPC event stream (layer-surface
+      focus and the overview fail closed). Nested niri E2E
+      (`scripts/test-niri-e2e.sh`) is developer-run only.
+- [x] input-method-v2 with key pass-through on its own virtual keyboard,
+      recommended by setup.
+- [ ] Keyboard layout source for raw evdev capture. niri's IPC reports only
+      layout names and the active index, so this needs the Sway approach:
+      the compositor's `wl_keyboard` keymap, matched by layout names.
+- [ ] Certify on a physical niri desktop with real applications.
+
 ### 4. Keyboard-layout and input correctness
 
 - [ ] Validate US, German, French, AltGr, dead keys, Compose, non-Latin

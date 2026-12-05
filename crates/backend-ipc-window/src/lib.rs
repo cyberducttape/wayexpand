@@ -1,13 +1,14 @@
 //! Focused-window trackers for compositors that publish focus over their own
-//! IPC socket: Sway (i3-compatible IPC on `$SWAYSOCK`) and Hyprland (the
-//! line-based event socket under `$XDG_RUNTIME_DIR/hypr`).
+//! IPC socket: Sway (i3-compatible IPC on `$SWAYSOCK`), Hyprland (the
+//! line-based event socket under `$XDG_RUNTIME_DIR/hypr`) and niri (JSON
+//! lines on `$NIRI_SOCKET`).
 //!
 //! Both trackers follow the same contract as the KWin and GNOME bridges:
 //! they send an initial snapshot on connect, then one update per focus
 //! change; `Some(None)` means focus left every application window (an empty
 //! workspace, for example). Window titles are read only when the caller asks
 //! for them, because ordinary `app_filter` matching needs only the app ID.
-//! Neither tracker ever reports a title or app ID in an error message.
+//! No tracker ever reports a title or app ID in an error message.
 
 use std::io::{self, Read};
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
@@ -19,9 +20,11 @@ use thiserror::Error;
 use wayexpand_core::{WindowContext, WindowTrackerError};
 
 pub mod hyprland;
+pub mod niri;
 pub mod sway;
 
 pub use hyprland::HyprlandWindowTracker;
+pub use niri::NiriWindowTracker;
 pub use sway::SwayWindowTracker;
 
 /// Bound on every request/reply exchange used for probes and snapshots.

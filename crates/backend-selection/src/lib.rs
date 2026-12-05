@@ -11,7 +11,7 @@ use wayexpand_backend_cosmic_window::CosmicWindowTracker;
 use wayexpand_backend_evdev::readable_keyboard_available;
 use wayexpand_backend_gnome_window::GnomeWindowTracker;
 use wayexpand_backend_input_method::InputMethodSource;
-use wayexpand_backend_ipc_window::{HyprlandWindowTracker, SwayWindowTracker};
+use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker};
 use wayexpand_backend_kwin_window::KwinWindowTracker;
 use wayexpand_backend_wlroots::WlrootsInjector;
 
@@ -160,6 +160,8 @@ pub enum WindowTrackerKind {
     Hyprland,
     /// COSMIC: `ext_foreign_toplevel_list_v1` with COSMIC's toplevel state.
     Cosmic,
+    /// niri: the JSON event stream on `$NIRI_SOCKET`.
+    Niri,
 }
 
 impl WindowTrackerKind {
@@ -171,6 +173,7 @@ impl WindowTrackerKind {
             Compositor::Sway => Some(Self::Sway),
             Compositor::Hyprland => Some(Self::Hyprland),
             Compositor::Cosmic => Some(Self::Cosmic),
+            Compositor::Niri => Some(Self::Niri),
             _ => None,
         }
     }
@@ -182,6 +185,7 @@ impl WindowTrackerKind {
             Self::Sway => "Sway IPC",
             Self::Hyprland => "Hyprland IPC",
             Self::Cosmic => "COSMIC toplevel info",
+            Self::Niri => "niri IPC",
         }
     }
 
@@ -193,6 +197,7 @@ impl WindowTrackerKind {
             Self::Sway => SwayWindowTracker::probe().map_err(|error| error.to_string()),
             Self::Hyprland => HyprlandWindowTracker::probe().map_err(|error| error.to_string()),
             Self::Cosmic => CosmicWindowTracker::probe().map_err(|error| error.to_string()),
+            Self::Niri => NiriWindowTracker::probe().map_err(|error| error.to_string()),
         }
     }
 }
@@ -205,6 +210,7 @@ pub enum Compositor {
     River,
     Gnome,
     Cosmic,
+    Niri,
     X11,
     #[default]
     Unknown,
@@ -219,6 +225,7 @@ impl Compositor {
             Self::River => "river/wlroots",
             Self::Gnome => "GNOME",
             Self::Cosmic => "COSMIC",
+            Self::Niri => "niri",
             Self::X11 => "X11",
             Self::Unknown => "unknown",
         }
@@ -236,6 +243,9 @@ impl Compositor {
             if desktop_lower.contains("cosmic") {
                 return Self::Cosmic;
             }
+            if desktop_lower.contains("niri") {
+                return Self::Niri;
+            }
             if desktop_lower.contains("hypr") {
                 return Self::Hyprland;
             }
@@ -247,11 +257,15 @@ impl Compositor {
             }
         }
 
-        // Sway and Hyprland set these for their own clients (Sway often
-        // leaves XDG_CURRENT_DESKTOP unset). Each names a live IPC socket of
-        // that exact compositor, so it is direct evidence, not a guess.
+        // Sway, Hyprland and niri set these for their own clients (Sway
+        // often leaves XDG_CURRENT_DESKTOP unset). Each names a live IPC
+        // socket of that exact compositor, so it is direct evidence, not a
+        // guess.
         if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|value| !value.is_empty()) {
             return Self::Hyprland;
+        }
+        if env::var_os("NIRI_SOCKET").is_some_and(|value| !value.is_empty()) {
+            return Self::Niri;
         }
         if env::var_os("SWAYSOCK").is_some_and(|value| !value.is_empty()) {
             return Self::Sway;
@@ -277,10 +291,10 @@ impl Compositor {
 }
 
 /// Whether input-method-v2 passes unsupported keys through a virtual keyboard
-/// on its own Wayland connection instead of libei. Sway, Hyprland and COSMIC
-/// give a non-sandboxed client no EIS server (COSMIC's is reserved for its
-/// portal and on-screen keyboard) but exempt an input method's own virtual
-/// keyboard from its grab; an explicitly configured EIS socket keeps the
+/// on its own Wayland connection instead of libei. Sway, Hyprland, COSMIC and
+/// niri give a non-sandboxed client no EIS server (COSMIC's is reserved for
+/// its portal and on-screen keyboard) but exempt an input method's own
+/// virtual keyboard from its grab; an explicitly configured EIS socket keeps the
 /// libei path.
 pub fn input_method_uses_virtual_keyboard_pass_through(
     compositor: Compositor,
@@ -288,12 +302,12 @@ pub fn input_method_uses_virtual_keyboard_pass_through(
 ) -> bool {
     matches!(
         compositor,
-        Compositor::Sway | Compositor::Hyprland | Compositor::Cosmic
+        Compositor::Sway | Compositor::Hyprland | Compositor::Cosmic | Compositor::Niri
     ) && !has_direct_libei_socket
 }
 
 /// The output paired with raw evdev capture when none is named. Sway,
-/// Hyprland and COSMIC offer no EIS server to ordinary clients, so the wlroots virtual keyboard is the only
+/// Hyprland, COSMIC and niri offer no EIS server to ordinary clients, so the wlroots virtual keyboard is the only
 /// output there; everywhere else libei (direct socket or portal) is used. A
 /// discovered EIS socket keeps libei, as for input-method pass-through.
 pub fn default_evdev_output(capabilities: &Capabilities) -> InjectorBackend {
@@ -560,7 +574,7 @@ impl BackendSelection {
             ResolvedBackendPair::InputMethod => {
                 writeln!(
                     output,
-                    "  experimental opt-in only: key pass-through (libei, or the input method's own virtual keyboard on Sway, Hyprland and COSMIC) exists but still requires compositor certification"
+                    "  experimental opt-in only: key pass-through (libei, or the input method's own virtual keyboard on Sway, Hyprland, COSMIC and niri) exists but still requires compositor certification"
                 )
                 .unwrap();
                 writeln!(
@@ -810,9 +824,14 @@ mod tests {
         assert_eq!(plan.recommended().map(RecommendedRoute::id), Some("ibus"));
         assert_eq!(standing(&river), RouteStanding::Unavailable);
 
-        // Sway, Hyprland and COSMIC pass keys through the input method's
-        // own virtual keyboard, which needs that protocol.
-        for compositor in [Compositor::Sway, Compositor::Hyprland, Compositor::Cosmic] {
+        // Sway, Hyprland, COSMIC and niri pass keys through the input
+        // method's own virtual keyboard, which needs that protocol.
+        for compositor in [
+            Compositor::Sway,
+            Compositor::Hyprland,
+            Compositor::Cosmic,
+            Compositor::Niri,
+        ] {
             let mut wlroots = capabilities(true, false, false);
             wlroots.compositor = compositor;
             assert_ne!(standing(&wlroots), RouteStanding::Unavailable);
@@ -822,25 +841,27 @@ mod tests {
     }
 
     #[test]
-    fn cosmic_offers_input_method_but_no_raw_input_route() {
-        let mut cosmic = capabilities(true, true, false);
-        cosmic.compositor = Compositor::Cosmic;
-        let plan = plan_routes(&cosmic, false, allow_all);
-        assert_eq!(
-            plan.recommended().map(RecommendedRoute::id),
-            Some("input-method-v2")
-        );
-        for route in &plan.routes {
-            if route.contract.requires_raw_input() {
-                assert_eq!(
-                    route.standing,
-                    RouteStanding::Unavailable,
-                    "{} has no COSMIC keyboard layout source",
-                    route.contract.id
-                );
+    fn cosmic_and_niri_offer_input_method_but_no_raw_input_route() {
+        for compositor in [Compositor::Cosmic, Compositor::Niri] {
+            let mut session = capabilities(true, true, false);
+            session.compositor = compositor;
+            let plan = plan_routes(&session, false, allow_all);
+            assert_eq!(
+                plan.recommended().map(RecommendedRoute::id),
+                Some("input-method-v2")
+            );
+            for route in &plan.routes {
+                if route.contract.requires_raw_input() {
+                    assert_eq!(
+                        route.standing,
+                        RouteStanding::Unavailable,
+                        "{} has no keyboard layout source on {compositor:?}",
+                        route.contract.id
+                    );
+                }
             }
+            assert_eq!(default_evdev_output(&session), InjectorBackend::Wlroots);
         }
-        assert_eq!(default_evdev_output(&cosmic), InjectorBackend::Wlroots);
     }
 
     #[test]
