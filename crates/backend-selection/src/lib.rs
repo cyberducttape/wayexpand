@@ -22,12 +22,13 @@ mod routes;
 #[cfg(test)]
 use routes::{catalog_for_tests, route_rank};
 pub use routes::{
-    desktop_integration_profile, desktop_integration_profiles, injection_status_label, plan_routes,
-    recommended_mode_description, recommended_route, route_allowed_by_policy, route_contract_by_id,
-    route_contract_for, route_id_for, setup_backend_allowed, AssessmentEvidence, BackendAssessment,
-    BackendLimitation, DesktopIntegrationProfile, PlannedRoute, PortalAuthorization,
-    PortalProgress, RecommendedRoute, RouteBackend, RouteContract, RoutePlan, RouteStanding,
-    SensitiveFieldSupport,
+    desktop_integration_profile, desktop_integration_profiles, injection_status_label,
+    input_method_pass_through_backend, plan_routes, recommended_mode_description,
+    recommended_route, resolve_route, route_allowed_by_policy, route_allowed_by_policy_in,
+    route_contract_by_id, route_contract_for, route_id_for, setup_backend_allowed,
+    setup_backend_allowed_in, AssessmentEvidence, BackendAssessment, BackendLimitation,
+    DesktopIntegrationProfile, PlannedRoute, PortalAuthorization, PortalProgress, RecommendedRoute,
+    ResolvedRoute, RouteBackend, RouteContract, RoutePlan, RouteStanding, SensitiveFieldSupport,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1173,6 +1174,98 @@ mod tests {
         // A certified IBus would outrank an experimental input-method.
         let certified_ibus = (false, false, 1u8);
         assert!(certified_ibus < route_rank(input_method));
+    }
+
+    #[test]
+    fn route_policy_covers_output_and_mandatory_pass_through() {
+        let policy = |allowed: &[&str]| wayexpand_core::OrganizationPolicy {
+            safe_mode: true,
+            allowed_backends: allowed.iter().map(|name| (*name).to_owned()).collect(),
+            ..wayexpand_core::OrganizationPolicy::default()
+        };
+        let route = |id: &str| route_contract_by_id(id).unwrap();
+        // Sway: evdev pairs with the wlroots virtual keyboard, and so does
+        // input-method-v2's key pass-through.
+        let sway = |policy: &wayexpand_core::OrganizationPolicy, id: &str| {
+            route_allowed_by_policy_in(policy, route(id), Compositor::Sway, false)
+        };
+        // wlroots allowed, libei denied: evdev + wlroots is valid.
+        assert!(sway(&policy(&["wlroots"]), "sway-evdev-wlroots"));
+        assert!(setup_backend_allowed_in(
+            &policy(&["wlroots"]),
+            "evdev",
+            Compositor::Sway,
+            false
+        ));
+        // libei allowed, wlroots denied: the wlroots route is not offered.
+        assert!(!sway(&policy(&["libei"]), "sway-evdev-wlroots"));
+        assert!(!setup_backend_allowed_in(
+            &policy(&["libei"]),
+            "evdev",
+            Compositor::Sway,
+            false
+        ));
+        // input-method-v2 allowed, wlroots denied: its pass-through is.
+        assert!(!sway(&policy(&["input-method-v2"]), "input-method-v2"));
+        assert!(sway(
+            &policy(&["input-method-v2", "wlroots"]),
+            "input-method-v2"
+        ));
+        // input-method-v2 allowed, libei denied, where pass-through is libei.
+        let kde = |policy: &wayexpand_core::OrganizationPolicy| {
+            route_allowed_by_policy_in(
+                policy,
+                route("input-method-v2"),
+                Compositor::KdePlasma,
+                true,
+            )
+        };
+        assert!(!kde(&policy(&["input-method-v2"])));
+        assert!(kde(&policy(&["input-method-v2", "libei"])));
+        // The planner reports such a route blocked, never recommended.
+        let plan = plan_routes(
+            &Capabilities {
+                compositor: Compositor::Sway,
+                has_input_method_v2: true,
+                has_virtual_keyboard: true,
+                ..Capabilities::default()
+            },
+            false,
+            |contract| {
+                route_allowed_by_policy_in(
+                    &policy(&["input-method-v2"]),
+                    contract,
+                    Compositor::Sway,
+                    false,
+                )
+            },
+        );
+        assert_eq!(plan.recommended(), None);
+        // X11: raw capture types through XTEST.
+        assert!(setup_backend_allowed_in(
+            &policy(&["xtest"]),
+            "evdev",
+            Compositor::X11,
+            false
+        ));
+        assert!(!setup_backend_allowed_in(
+            &policy(&["libei"]),
+            "evdev",
+            Compositor::X11,
+            false
+        ));
+        // Audit mode reports but does not block.
+        let audit = wayexpand_core::OrganizationPolicy {
+            safe_mode: false,
+            ..policy(&["input-method-v2"])
+        };
+        assert!(sway(&audit, "input-method-v2"));
+        assert_eq!(
+            resolve_route(route("input-method-v2"), Compositor::Sway, false)
+                .policy_backends()
+                .collect::<Vec<_>>(),
+            ["input-method-v2", "input-method-v2", "wlroots"]
+        );
     }
 
     #[test]

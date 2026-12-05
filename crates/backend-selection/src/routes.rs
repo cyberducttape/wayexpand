@@ -692,19 +692,154 @@ fn uses_libei_passthrough(contract: &RouteContract, capabilities: &Capabilities)
             ))
 }
 
+/// The backends a route needs at runtime, by organization-policy name.
+/// Input-method-v2 cannot run without key pass-through, so its pass-through
+/// backend is as much a part of the route as its capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedRoute<'a> {
+    pub capture: Option<&'static str>,
+    pub injection: &'a str,
+    pub pass_through: Option<&'static str>,
+}
+
+impl ResolvedRoute<'_> {
+    /// Every policy backend name the route uses.
+    pub fn policy_backends(&self) -> impl Iterator<Item = &str> + '_ {
+        self.capture
+            .into_iter()
+            .chain(std::iter::once(self.injection))
+            .chain(self.pass_through)
+    }
+}
+
+/// The pass-through backend input-method-v2 uses in a session: the wlroots
+/// virtual keyboard where the compositor offers clients no EIS server, libei
+/// elsewhere. The daemon decides the same way.
+pub fn input_method_pass_through_backend(
+    compositor: Compositor,
+    has_direct_libei_socket: bool,
+) -> &'static str {
+    if crate::input_method_uses_virtual_keyboard_pass_through(compositor, has_direct_libei_socket) {
+        "wlroots"
+    } else {
+        "libei"
+    }
+}
+
+fn injection_policy_name(injection: &str) -> &str {
+    match injection {
+        "ibus" => wayexpand_backend_ibus::IBUS_BACKEND_NAME,
+        "input-method-v2" => "input-method-v2",
+        "wlroots-virtual-keyboard" | "wlroots" => "wlroots",
+        "uinput" => "uinput",
+        "xtest" => "xtest",
+        // Preserve unknown outputs so policy evaluates the actual backend
+        // name. Treating one as libei would silently grant it whenever libei
+        // is allowed and could also hide a newly added backend from admins.
+        other => other,
+    }
+}
+
+/// Resolve `route` for a session on `compositor`.
+pub fn resolve_route<'a>(
+    route: &'a RouteContract,
+    compositor: Compositor,
+    has_direct_libei_socket: bool,
+) -> ResolvedRoute<'a> {
+    match route.id.as_str() {
+        "input-method-v2" => ResolvedRoute {
+            capture: Some("input-method-v2"),
+            injection: "input-method-v2",
+            pass_through: Some(input_method_pass_through_backend(
+                compositor,
+                has_direct_libei_socket,
+            )),
+        },
+        "ibus" => ResolvedRoute {
+            capture: Some(wayexpand_backend_ibus::IBUS_BACKEND_NAME),
+            injection: wayexpand_backend_ibus::IBUS_BACKEND_NAME,
+            pass_through: None,
+        },
+        // Raw evdev capture has no policy name of its own; the daemon checks
+        // the output it is paired with.
+        _ => ResolvedRoute {
+            capture: None,
+            injection: injection_policy_name(&route.injection),
+            pass_through: None,
+        },
+    }
+}
+
+/// Whether policy allows every backend `route` needs in a session on
+/// `compositor`, and the route's capture and output capabilities. The
+/// planner, setup, doctor and GUI all decide through this.
+pub fn route_allowed_by_policy_in(
+    policy: &wayexpand_core::OrganizationPolicy,
+    route: &RouteContract,
+    compositor: Compositor,
+    has_direct_libei_socket: bool,
+) -> bool {
+    let enforcement = policy.effective_enforcement_policy();
+    resolve_route(route, compositor, has_direct_libei_socket)
+        .policy_backends()
+        .all(|backend| enforcement.backend_allowed(backend))
+        && setup_capabilities_allowed(policy, &route.setup_backend)
+}
+
+/// The route setup starts for `backend` in a session on `compositor`.
+fn setup_route_for(
+    backend: &str,
+    compositor: Compositor,
+    has_direct_libei_socket: bool,
+) -> Option<&'static RouteContract> {
+    let id = match backend {
+        "ibus" => "ibus",
+        "input-method" => "input-method-v2",
+        "evdev" if compositor == Compositor::X11 => "x11-evdev-xtest",
+        "evdev" => match input_method_pass_through_backend(compositor, has_direct_libei_socket) {
+            "wlroots" => "sway-evdev-wlroots",
+            _ => "kde-evdev-libei",
+        },
+        _ => return None,
+    };
+    route_contract_by_id(id)
+}
+
+/// [`setup_backend_allowed`] for a session on `compositor`.
+pub fn setup_backend_allowed_in(
+    policy: &wayexpand_core::OrganizationPolicy,
+    backend: &str,
+    compositor: Compositor,
+    has_direct_libei_socket: bool,
+) -> bool {
+    setup_route_for(backend, compositor, has_direct_libei_socket).is_some_and(|route| {
+        route_allowed_by_policy_in(policy, route, compositor, has_direct_libei_socket)
+    })
+}
+
+/// Whether policy allows the route `wayexpand setup --backend <backend>`
+/// would start in this session, with every backend it needs.
 pub fn setup_backend_allowed(policy: &wayexpand_core::OrganizationPolicy, backend: &str) -> bool {
+    setup_backend_allowed_in(
+        policy,
+        backend,
+        Compositor::detect(),
+        wayexpand_core::direct_libei_socket_discovered(),
+    )
+}
+
+/// The capture and output capability requirements of policy, for the
+/// route setup starts as `backend`.
+fn setup_capabilities_allowed(policy: &wayexpand_core::OrganizationPolicy, backend: &str) -> bool {
     use wayexpand_core::{InjectorCapabilities, InputSourceCapabilities, ReplacementGuarantee};
     let enforcement = policy.effective_enforcement_policy();
     match backend {
-        "ibus" => {
-            enforcement.backend_allowed(wayexpand_backend_ibus::IBUS_BACKEND_NAME)
-                && enforcement
-                    .capability_violation_for_source(
-                        wayexpand_backend_ibus::injector_capabilities(),
-                        wayexpand_backend_ibus::source_capabilities(),
-                    )
-                    .is_none()
-        }
+        "ibus" => enforcement
+            .capability_violation_for_source(
+                wayexpand_backend_ibus::injector_capabilities(),
+                wayexpand_backend_ibus::source_capabilities(),
+            )
+            .is_none(),
         "input-method" => {
             let injector = InjectorCapabilities {
                 atomic_replace: true,
@@ -712,39 +847,35 @@ pub fn setup_backend_allowed(policy: &wayexpand_core::OrganizationPolicy, backen
                 full_unicode: true,
                 ..InjectorCapabilities::default()
             };
-            enforcement.backend_allowed("input-method-v2")
-                && enforcement
-                    .capability_violation_for_source(
-                        injector,
-                        InputSourceCapabilities::INPUT_METHOD_V2,
-                    )
-                    .is_none()
+            enforcement
+                .capability_violation_for_source(injector, InputSourceCapabilities::INPUT_METHOD_V2)
+                .is_none()
         }
         "evdev" => {
             let injector = InjectorCapabilities {
                 replacement_guarantee: ReplacementGuarantee::BestEffort,
                 ..InjectorCapabilities::default()
             };
-            // The output raw capture is paired with in this session.
-            let output = if Compositor::detect() == Compositor::X11 {
-                "xtest"
-            } else {
-                "libei"
-            };
-            enforcement.backend_allowed(output)
-                && enforcement
-                    .capability_violation_for_source(injector, InputSourceCapabilities::EVDEV)
-                    .is_none()
+            enforcement
+                .capability_violation_for_source(injector, InputSourceCapabilities::EVDEV)
+                .is_none()
         }
         _ => false,
     }
 }
 
+/// [`route_allowed_by_policy_in`] for this session, resolved from the same
+/// environment the daemon reads.
 pub fn route_allowed_by_policy(
     policy: &wayexpand_core::OrganizationPolicy,
     route: &RouteContract,
 ) -> bool {
-    setup_backend_allowed(policy, &route.setup_backend)
+    route_allowed_by_policy_in(
+        policy,
+        route,
+        Compositor::detect(),
+        wayexpand_core::direct_libei_socket_discovered(),
+    )
 }
 
 pub fn recommended_route(
@@ -758,4 +889,15 @@ pub fn recommended_route(
 #[cfg(test)]
 pub(super) fn catalog_for_tests() -> &'static [RouteContract] {
     &route_catalog().routes
+}
+
+#[cfg(test)]
+mod resolved_route_tests {
+    use super::injection_policy_name;
+
+    #[test]
+    fn unknown_injection_backend_keeps_its_policy_identity() {
+        assert_eq!(injection_policy_name("libei"), "libei");
+        assert_eq!(injection_policy_name("future-output"), "future-output");
+    }
 }
