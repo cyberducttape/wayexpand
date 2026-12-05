@@ -696,15 +696,15 @@ fn uses_libei_passthrough(contract: &RouteContract, capabilities: &Capabilities)
 /// Input-method-v2 cannot run without key pass-through, so its pass-through
 /// backend is as much a part of the route as its capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolvedRoute {
+pub struct ResolvedRoute<'a> {
     pub capture: Option<&'static str>,
-    pub injection: &'static str,
+    pub injection: &'a str,
     pub pass_through: Option<&'static str>,
 }
 
-impl ResolvedRoute {
+impl ResolvedRoute<'_> {
     /// Every policy backend name the route uses.
-    pub fn policy_backends(&self) -> impl Iterator<Item = &'static str> {
+    pub fn policy_backends(&self) -> impl Iterator<Item = &str> + '_ {
         self.capture
             .into_iter()
             .chain(std::iter::once(self.injection))
@@ -726,25 +726,26 @@ pub fn input_method_pass_through_backend(
     }
 }
 
-fn injection_policy_name(injection: &str) -> &'static str {
+fn injection_policy_name(injection: &str) -> &str {
     match injection {
         "ibus" => wayexpand_backend_ibus::IBUS_BACKEND_NAME,
         "input-method-v2" => "input-method-v2",
         "wlroots-virtual-keyboard" | "wlroots" => "wlroots",
         "uinput" => "uinput",
         "xtest" => "xtest",
-        // Unknown outputs are named as themselves, so a policy can only
-        // allow them explicitly.
-        _ => "libei",
+        // Preserve unknown outputs so policy evaluates the actual backend
+        // name. Treating one as libei would silently grant it whenever libei
+        // is allowed and could also hide a newly added backend from admins.
+        other => other,
     }
 }
 
 /// Resolve `route` for a session on `compositor`.
-pub fn resolve_route(
-    route: &RouteContract,
+pub fn resolve_route<'a>(
+    route: &'a RouteContract,
     compositor: Compositor,
     has_direct_libei_socket: bool,
-) -> ResolvedRoute {
+) -> ResolvedRoute<'a> {
     match route.id.as_str() {
         "input-method-v2" => ResolvedRoute {
             capture: Some("input-method-v2"),
@@ -883,6 +884,17 @@ pub fn recommended_route(
     allowed: impl Fn(&RouteContract) -> bool,
 ) -> Option<RecommendedRoute> {
     plan_routes(capabilities, ibus_available, allowed).recommended()
+}
+
+#[cfg(test)]
+mod resolved_route_tests {
+    use super::injection_policy_name;
+
+    #[test]
+    fn unknown_injection_backend_keeps_its_policy_identity() {
+        assert_eq!(injection_policy_name("libei"), "libei");
+        assert_eq!(injection_policy_name("future-output"), "future-output");
+    }
 }
 
 #[cfg(test)]
