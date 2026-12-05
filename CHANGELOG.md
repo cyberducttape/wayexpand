@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The per-user installers (`scripts/install-user.sh` and the release
+  archive's `install-release.sh`) now write the application-menu entry with
+  the installed GUI's absolute path, for the main entry and the Quick Insert
+  action. The entry used to run `wayexpand-gui` by name, which a graphical
+  session whose PATH lacks `~/.local/bin` (a shell profile does not set it)
+  could not find: WayExpand showed in the menu and opened nothing. System
+  packages keep the unchanged entry. The install tests now check both
+  actions with `~/.local/bin` off PATH.
 - Fast typing no longer makes input-method-v2 expansions fail. One Wayland
   dispatch can carry several keys, and each printable key was committed to
   the application as it was read, so a trigger and the key typed after it
