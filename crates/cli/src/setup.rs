@@ -104,21 +104,18 @@ pub(crate) fn recommended_setup_backend(
     capabilities: &wayexpand_backend_selection::Capabilities,
     policy: &OrganizationPolicy,
 ) -> SetupRecommendation {
-    // Setup can install the component and refresh IBus, so the executable
-    // client/engine pair is enough to offer IBus as the setup route. Live
-    // registration remains a separate readiness check.
-    let ibus_ready = crate::setup_ibus::setup_route_available()
-        || ibus_engine_available()
-        || ibus_engine_installed();
-    recommended_setup_backend_with_ibus(capabilities, ibus_ready, policy)
+    // Setup can install the component and refresh IBus, so an installable
+    // engine is enough to offer IBus as the setup route. Live registration
+    // remains a separate readiness check.
+    recommended_setup_backend_with_ibus(capabilities, wayexpand_backend_ibus::readiness(), policy)
 }
 
 pub(crate) fn recommended_setup_backend_with_ibus(
     capabilities: &wayexpand_backend_selection::Capabilities,
-    ibus_available: bool,
+    ibus: impl Into<wayexpand_backend_selection::IbusReadiness>,
     policy: &OrganizationPolicy,
 ) -> SetupRecommendation {
-    match recommended_route(capabilities, ibus_available, |route| {
+    match recommended_route(capabilities, ibus, |route| {
         route_allowed_by_policy(policy, route)
     }) {
         Some(route) => {

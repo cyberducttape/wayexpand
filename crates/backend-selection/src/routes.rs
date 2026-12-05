@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 use super::{Capabilities, Compositor};
+pub use wayexpand_backend_ibus::IbusReadiness;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteBackend {
@@ -418,7 +419,7 @@ pub(super) fn route_rank(route: &RouteContract) -> (bool, bool, u8) {
 fn route_availability(
     route: &RouteContract,
     capabilities: &Capabilities,
-    ibus_available: bool,
+    ibus: IbusReadiness,
 ) -> Result<(), &'static str> {
     let libei_reachable = capabilities.has_direct_libei_socket;
     let virtual_keyboard_pass_through = crate::input_method_uses_virtual_keyboard_pass_through(
@@ -426,7 +427,9 @@ fn route_availability(
         capabilities.has_direct_libei_socket,
     );
     match route.id.as_str() {
-        "ibus" if ibus_available => Ok(()),
+        // Setup installs and registers the component, so an installable
+        // engine keeps the route available; the assessment says what is left.
+        "ibus" if ibus.setup_can_provide() => Ok(()),
         "ibus" => Err("the WayExpand IBus engine is not installed or IBus is unavailable"),
         "input-method-v2" if !capabilities.has_input_method_v2 => {
             Err("the compositor does not offer zwp_input_method_manager_v2")
@@ -489,18 +492,22 @@ fn route_availability(
     }
 }
 
+/// Rank every catalog route for this session. `ibus` is the IBus
+/// integration's [`IbusReadiness`]; a plain `bool` means registered (`true`)
+/// or unavailable (`false`).
 pub fn plan_routes(
     capabilities: &Capabilities,
-    ibus_available: bool,
+    ibus: impl Into<IbusReadiness>,
     allowed: impl Fn(&RouteContract) -> bool,
 ) -> RoutePlan {
+    let ibus = ibus.into();
     let mut routes: Vec<PlannedRoute> = route_catalog()
         .routes
         .iter()
         .map(|contract| {
             let policy_allowed = allowed(contract);
             let (standing, reason) =
-                match route_availability(contract, capabilities, ibus_available) {
+                match route_availability(contract, capabilities, ibus) {
                     Err(reason) => (RouteStanding::Unavailable, reason),
                     Ok(()) if !policy_allowed => (
                         RouteStanding::BlockedByPolicy,
@@ -531,7 +538,7 @@ pub fn plan_routes(
             let assessment = assess_route(
                 contract,
                 capabilities,
-                ibus_available,
+                ibus,
                 policy_allowed,
                 standing,
             );
@@ -567,7 +574,7 @@ pub fn plan_routes(
 fn assess_route(
     contract: &'static RouteContract,
     capabilities: &Capabilities,
-    ibus_available: bool,
+    ibus: IbusReadiness,
     policy_allowed: bool,
     standing: RouteStanding,
 ) -> BackendAssessment {
@@ -575,11 +582,11 @@ fn assess_route(
         capabilities.compositor,
         Compositor::KdePlasma | Compositor::Gnome
     );
-    let ibus = contract.id == "ibus";
     let input_method = contract.id == "input-method-v2";
     let evdev = contract.requires_raw_input();
-    let installed = if ibus {
-        if ibus_available {
+    let ibus_route = contract.id == "ibus";
+    let installed = if ibus_route {
+        if ibus.setup_can_provide() {
             AssessmentEvidence::Yes
         } else {
             AssessmentEvidence::No
@@ -589,11 +596,13 @@ fn assess_route(
         // availability is represented independently in `supported`.
         AssessmentEvidence::Yes
     };
-    let supported = if ibus {
-        if ibus_available {
-            AssessmentEvidence::Yes
-        } else {
-            AssessmentEvidence::No
+    let supported = if ibus_route {
+        match ibus {
+            IbusReadiness::Registered => AssessmentEvidence::Yes,
+            IbusReadiness::Installable | IbusReadiness::NeedsRegistration => {
+                AssessmentEvidence::RequiresAction
+            }
+            IbusReadiness::Unavailable => AssessmentEvidence::No,
         }
     } else if input_method {
         if !capabilities.has_input_method_v2 {
@@ -674,6 +683,7 @@ fn assess_route(
         policy_allowed,
         certified: contract.is_certified(),
         requires_user_action: evdev
+            || (ibus_route && !ibus.registered())
             || standing == RouteStanding::RequiresConsent
             || portal
                 .as_ref()
@@ -749,10 +759,10 @@ pub fn route_allowed_by_policy(
 
 pub fn recommended_route(
     capabilities: &Capabilities,
-    ibus_available: bool,
+    ibus: impl Into<IbusReadiness>,
     allowed: impl Fn(&RouteContract) -> bool,
 ) -> Option<RecommendedRoute> {
-    plan_routes(capabilities, ibus_available, allowed).recommended()
+    plan_routes(capabilities, ibus, allowed).recommended()
 }
 
 #[cfg(test)]

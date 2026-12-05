@@ -4,6 +4,21 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Setup and the GUI find WayExpand's own programs without relying on PATH.
+  `wayexpand-ibus`, the CLI the GUI runs and the GUI the GNOME picker
+  shortcut starts are now looked for beside the running program first, then
+  in the per-user installation (`~/.local/lib/wayexpand/current/bin`), in
+  `/usr/bin` and `/usr/local/bin`, and only then on PATH. A graphical session
+  need not have `~/.local/bin` on PATH, so setup started from the GUI
+  reported the IBus engine missing on a per-user install. The GNOME picker
+  shortcut now names a per-user GUI by absolute path.
+- The GUI and CLI now agree on whether IBus can be set up. IBus readiness is
+  one of `unavailable`, `installable`, `needs_registration` or `registered`,
+  and every route plan uses it: an engine that is installed but not yet
+  registered stays the recommended setup route (setup registers it), and its
+  route assessment reports `supported: requires_action` instead of claiming
+  it is registered. The GUI used to offer IBus only once the running IBus
+  had registered the engine, which on a fresh per-user install it had not.
 - Fast typing no longer makes input-method-v2 expansions fail. One Wayland
   dispatch can carry several keys, and each printable key was committed to
   the application as it was read, so a trigger and the key typed after it
