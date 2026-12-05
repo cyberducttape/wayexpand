@@ -765,9 +765,18 @@ fn concise_summary(report: &serde_json::Value) -> String {
             output.push_str("Trigger preview: match checks passed; see the readiness finding before relying on insertion.\n");
         }
     }
+    // Runtime readings from a mismatched or unverified daemon may be stale.
+    // Resolve that installation identity problem before interpreting backend
+    // findings gathered from it, even though the identity finding is a
+    // warning rather than an error.
     let primary = findings
         .iter()
-        .find(|finding| finding["severity"] == "error")
+        .find(|finding| finding["id"] == "WX-VERSION-001")
+        .or_else(|| {
+            findings
+                .iter()
+                .find(|finding| finding["severity"] == "error")
+        })
         .or_else(|| findings.first());
     if let Some(primary) = primary {
         let heading = match primary["severity"].as_str() {
@@ -827,7 +836,7 @@ pub(crate) fn print(report: &serde_json::Value, json: bool, details: bool) -> an
         report["desktop"]["session"].as_str().unwrap_or("unknown")
     );
     println!(
-        "Configuration: {} valid, {} enabled of {}",
+        "Configuration: {}, {} enabled of {}",
         if report["configuration"]["valid"] == true {
             "valid"
         } else {
@@ -840,13 +849,21 @@ pub(crate) fn print(report: &serde_json::Value, json: bool, details: bool) -> an
     );
     println!("\nINSTALLATION");
     for check in report["installation"].as_array().into_iter().flatten() {
-        let marker = if check["status"] == "pass" {
-            "✓"
-        } else {
-            "✗"
+        let (marker, state) = match check["status"].as_str().unwrap_or("unknown") {
+            "pass" => ("✓", ""),
+            "fail" => ("✗", ""),
+            "optional" => ("·", " (not required)"),
+            status => (
+                "?",
+                if status == "unknown" {
+                    " (unknown)"
+                } else {
+                    ""
+                },
+            ),
         };
         println!(
-            "  {marker} {}",
+            "  {marker} {}{state}",
             check["component"].as_str().unwrap_or("component")
         );
     }
@@ -1086,6 +1103,22 @@ mod tests {
         assert!(summary.contains("Next: Run setup"));
         assert!(!summary.contains("Low priority"));
         assert!(!summary.contains("Other action"));
+    }
+
+    #[test]
+    fn concise_debug_prioritizes_daemon_version_before_runtime_findings() {
+        let summary = concise_summary(&serde_json::json!({
+            "configuration": {"valid": true},
+            "input": {"daemon": {"route_available": true}},
+            "output": {"insertion_mode": "clipboard"},
+            "findings": [
+                {"id": "WX-IBUS-008", "severity": "warning", "summary": "Stale field reading", "suggested_actions": ["Try another field"]},
+                {"id": "WX-VERSION-001", "severity": "warning", "summary": "Daemon and CLI differ", "suggested_actions": ["Update the daemon"]}
+            ]
+        }));
+        assert!(summary.contains("Daemon and CLI differ"));
+        assert!(summary.contains("Next: Update the daemon"));
+        assert!(!summary.contains("Stale field reading"));
     }
 
     #[test]
