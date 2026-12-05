@@ -490,7 +490,8 @@ Diagnostic output suitable for health checks and monitoring systems.
     "wlroots_virtual_keyboard": {"status": "available", "detail": "zwp_virtual_keyboard_manager_v1 probe"},
     "kwin_window_tracker": {"status": "available", "detail": "KWin scripting D-Bus probe"},
     "compositor_ipc_window_tracker": {"status": "not_applicable", "detail": "Sway, Hyprland or niri IPC socket probe"},
-    "cosmic_window_tracker": {"status": "not_applicable", "detail": "COSMIC toplevel-info and ext-foreign-toplevel-list probe"}
+    "cosmic_window_tracker": {"status": "not_applicable", "detail": "COSMIC toplevel-info and ext-foreign-toplevel-list probe"},
+    "wlr_toplevel_window_tracker": {"status": "not_applicable", "detail": "wlr-foreign-toplevel-management probe"}
   },
   "automatic_selection": {
     "source": "stdin",

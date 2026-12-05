@@ -20,6 +20,7 @@ use wayexpand_backend_gnome_window::GnomeWindowTracker;
 use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker};
 use wayexpand_backend_kwin_window::KwinWindowTracker;
 use wayexpand_backend_selection::WindowTrackerKind;
+use wayexpand_backend_toplevel_window::ToplevelWindowTracker;
 use wayexpand_core::{
     window_update_channel, FocusStamp, ProcessIdentityState, WindowContext, WindowIdentitySource,
     WindowTracker, WindowUpdateReceiver, WindowUpdateSender,
@@ -285,9 +286,9 @@ impl ReconnectBackoff {
 /// unavailable; the supervisor keeps probing and reconnects with bounded
 /// exponential backoff. Until it sends a fresh focused-window snapshot,
 /// app-filtered expansions remain fail-closed. Desktops without a bridge get
-/// no tracker. The wlroots toplevel prototype is deliberately not part of the
-/// production daemon until its event-loop, ownership, and compositor test
-/// coverage are complete.
+/// no tracker. The wlr-foreign-toplevel tracker numbers windows per process,
+/// so it has no fresh cross-connection check and relies on its event stream,
+/// as the KDE and GNOME trackers do.
 pub fn spawn_window_tracker(
     requires_titles: bool,
     requires_process_identity: bool,
@@ -392,6 +393,18 @@ pub fn spawn_window_tracker(
                 kind.label(),
                 HyprlandWindowTracker::probe,
                 HyprlandWindowTracker::new_with_titles,
+                supervisor_requirements,
+                TrackerConnectionState {
+                    connected: supervisor_connected,
+                    diagnostics: supervisor_diagnostics,
+                },
+            ),
+            WindowTrackerKind::WlrToplevel => supervise_window_tracker(
+                sender,
+                supervisor_stop,
+                kind.label(),
+                ToplevelWindowTracker::probe,
+                ToplevelWindowTracker::new_with_titles,
                 supervisor_requirements,
                 TrackerConnectionState {
                     connected: supervisor_connected,

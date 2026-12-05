@@ -35,6 +35,7 @@ availability claims, and no target is certified without reviewed evidence.
 | `hyprland` | Hyprland / wlroots (wayland) | evdev+wlroots, input-method-v2 | Hyprland IPC event socket (nested runtime gate: Hyprland e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `cosmic` | COSMIC / cosmic-comp (wayland) | input-method-v2 | COSMIC toplevel info over ext-foreign-toplevel-list (nested runtime gate: COSMIC e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 | `niri` | niri (wayland) | input-method-v2 | niri IPC event stream (nested runtime gate: niri e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
+| `labwc` | labwc (wayland) | input-method-v2 | wlr-foreign-toplevel-management (nested runtime gate: labwc e2e, developer-run) | Implemented; awaiting real-session evidence | Not observed | **Not certified** |
 <!-- generated:desktop-certification-matrix:end -->
 
 ## Release certification record — revision 2026-11-19.1
@@ -579,6 +580,28 @@ the overview state and focused window on a fresh connection.
   (`niri-session` exports it) and fails closed when focus cannot be
   established.
 - No raw evdev route: WayExpand has no niri keyboard layout source.
+- No physical keyboard, application matrix, lock/unlock, hotplug, or
+  multi-seat session has been certified.
+
+### ⚠️ labwc — EXPERIMENTAL; no certified version range
+
+The developer-run nested E2E scenario (`scripts/test-labwc-e2e.sh`) has
+passed on labwc 0.9.3 (wlroots 0.19, Ubuntu package): the 15
+simulated-capture scenarios with wlroots virtual-keyboard output and the 4
+input-method-v2 scenarios (expansion, key pass-through, password and PIN
+refusal). It uses simulated keyboards and does not certify physical
+keyboards, real applications or a full labwc session. labwc has no CI job.
+
+Focused-window tracking reads `wlr-foreign-toplevel-management`. Instance
+IDs are numbered per process, so there is no fresh-connection check just
+before non-atomic output; focus changes arrive through the event stream.
+
+**Route limitations:**
+- labwc keeps the window under a keyboard-interactive layer surface
+  (launcher, panel menu) activated, and no client protocol reports the real
+  keyboard focus, so `app_filter` cannot fail closed while one has focus.
+  The `layer-shell-focus-identity` scenario fails on labwc and is not run.
+- No raw evdev route: WayExpand has no labwc keyboard layout source.
 - No physical keyboard, application matrix, lock/unlock, hotplug, or
   multi-seat session has been certified.
 

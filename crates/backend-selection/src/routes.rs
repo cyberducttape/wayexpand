@@ -453,7 +453,7 @@ fn route_availability(
         _ if route.requires_raw_input()
             && matches!(
                 capabilities.compositor,
-                Compositor::Cosmic | Compositor::Niri
+                Compositor::Cosmic | Compositor::Niri | Compositor::Labwc
             ) =>
         {
             Err("raw evdev capture has no keyboard layout source for this desktop yet")
