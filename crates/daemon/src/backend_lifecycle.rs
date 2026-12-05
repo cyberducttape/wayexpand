@@ -834,10 +834,19 @@ mod tests {
             );
         });
 
-        // The supervisor clears stale focus once on connect, then publishes
-        // the tracker's initial (also empty) focus snapshot.
-        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), None);
-        assert_eq!(receiver.recv_timeout(Duration::from_secs(1)).unwrap(), None);
+        // The supervisor clears stale focus on connect, then publishes the
+        // tracker's initial (also empty) focus snapshot. The channel keeps
+        // only the latest snapshot, so these two updates may be coalesced
+        // before the receiver wakes; don't require two separate messages.
+        assert_eq!(receiver.recv_timeout(Duration::from_secs(5)).unwrap(), None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while diagnostics.snapshot().identity_source != "layer-may-own-keyboard-focus" {
+            assert!(
+                Instant::now() < deadline,
+                "tracker focus reason was not published"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         assert_eq!(
             diagnostics.snapshot().identity_source,
             "layer-may-own-keyboard-focus"
