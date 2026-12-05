@@ -224,6 +224,7 @@ pub enum SettingKey {
     UsageStats,
     CompatibilityMode,
     KeystrokeMaxChars,
+    IbusCommitMaxChars,
     TerminalApps,
     RawCaptureApps,
     RawCaptureFallbackEnabled,
@@ -247,6 +248,7 @@ impl SettingKey {
             Self::UsageStats => "usage_stats",
             Self::CompatibilityMode => "compatibility_mode",
             Self::KeystrokeMaxChars => "keystroke_max_chars",
+            Self::IbusCommitMaxChars => "ibus_commit_max_chars",
             Self::TerminalApps => "terminal_apps",
             Self::RawCaptureApps => "raw_capture_apps",
             Self::RawCaptureFallbackEnabled => "raw_capture_fallback_enabled",
@@ -406,6 +408,16 @@ pub struct Settings {
         skip_serializing_if = "is_default_keystroke_max_chars"
     )]
     pub keystroke_max_chars: usize,
+    /// Longest replacement, in characters, the IBus route commits in one
+    /// `CommitText`. IBus delivers the text in one request, so this is not a
+    /// typing-time budget like `keystroke_max_chars`; replacement still
+    /// needs compatibility consent and surrounding-text confirmation.
+    /// Omitted when default so saved configs still load in older readers.
+    #[serde(
+        default = "default_ibus_commit_max_chars",
+        skip_serializing_if = "is_default_ibus_commit_max_chars"
+    )]
+    pub ibus_commit_max_chars: usize,
     /// Terminal apps, as app IDs (`app_id_exact:` by default,
     /// `app_id_glob:`), compositor-verified executable paths
     /// (`process_executable_exact:`), or explicitly accepted Linux process
@@ -510,6 +522,18 @@ fn default_keystroke_max_chars() -> usize {
 
 fn is_default_keystroke_max_chars(value: &usize) -> bool {
     *value == DEFAULT_KEYSTROKE_MAX_CHARS
+}
+
+/// Covers multi-paragraph templates and configuration snippets.
+pub const DEFAULT_IBUS_COMMIT_MAX_CHARS: usize = 4_096;
+pub const MAX_IBUS_COMMIT_MAX_CHARS: usize = 65_536;
+
+fn default_ibus_commit_max_chars() -> usize {
+    DEFAULT_IBUS_COMMIT_MAX_CHARS
+}
+
+fn is_default_ibus_commit_max_chars(value: &usize) -> bool {
+    *value == DEFAULT_IBUS_COMMIT_MAX_CHARS
 }
 
 /// Explicit consent for automatic replacement on non-atomic routes, including
@@ -631,6 +655,7 @@ impl Default for Settings {
             usage_stats: true,
             compatibility_mode: CompatibilityMode::Off,
             keystroke_max_chars: DEFAULT_KEYSTROKE_MAX_CHARS,
+            ibus_commit_max_chars: DEFAULT_IBUS_COMMIT_MAX_CHARS,
             terminal_apps: Vec::new(),
             raw_capture_apps: Vec::new(),
             raw_capture_fallback_enabled: false,

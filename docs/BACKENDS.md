@@ -171,7 +171,9 @@ keystroke_max_chars = 1000   # explicit opt-in to longer paced output
 ```
 
 Automatic non-atomic trigger replacement requires compatibility consent and is
-bounded by `keystroke_max_chars` (8 characters by default). Raising this value
+bounded by `keystroke_max_chars` (8 characters by default). The IBus route
+commits a replacement in one request and uses `ibus_commit_max_chars`
+(4096 by default) instead. Raising this value
 allows longer replacement output on routes that support it, but does not make
 that output atomic or reversible. The planner previews a route-native,
 manual-paste, or paced-key strategy from active daemon capabilities and

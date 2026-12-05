@@ -93,6 +93,8 @@ pub enum ConfigError {
     InvalidBufferLimit,
     #[error("keystroke_max_chars must be between 1 and {maximum}")]
     InvalidKeystrokeLimit { maximum: usize },
+    #[error("ibus_commit_max_chars must be between 1 and {maximum}")]
+    InvalidIbusCommitLimit { maximum: usize },
     #[error("settings.terminal_apps entry {index} must be an app ID, exact executable path (`process_executable_exact:`), or explicit process name (`process_name_exact:`); at most {maximum} entries")]
     InvalidTerminalApp { index: usize, maximum: usize },
     #[error("settings.raw_capture_apps entry {index} must be an app ID, exact executable path (`process_executable_exact:`), or explicit process name (`process_name_exact:`); at most {maximum} entries")]
@@ -240,6 +242,9 @@ impl ConfigError {
             Self::InvalidBufferLimit => "max_buffer_chars is outside the allowed range".into(),
             Self::InvalidKeystrokeLimit { maximum } => {
                 format!("keystroke_max_chars must be between 1 and {maximum}")
+            }
+            Self::InvalidIbusCommitLimit { maximum } => {
+                format!("ibus_commit_max_chars must be between 1 and {maximum}")
             }
             Self::InvalidTerminalApp { index, maximum } => format!(
                 "settings.terminal_apps entry {index} must be an app ID, exact executable path (process_executable_exact:), or explicit process name (process_name_exact:); at most {maximum} entries"

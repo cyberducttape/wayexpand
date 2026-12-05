@@ -4,6 +4,21 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- IBus no longer drops its surrounding-text model after a key the client
+  applies itself. Space and punctuation are passed through to the client,
+  so the first character of a trigger such as `;sig` or `:date` discarded
+  the model, and the replacement was refused ("no surrounding text") unless
+  the client reported its text again in time. The model now inserts passed
+  through characters, and restarts empty after navigation and editing keys,
+  but only for a client that has reported non-empty text in the field.
+  Terminal-like clients that only report empty text are still refused.
+- Input-method pass-through keys keep an empty known-suffix model only for
+  clients that have reported surrounding text.
+- Evdev keeps an expansion when typing continues before the replacement is
+  injected. Evdev reports each key press as a key event followed by its
+  text, and the fold of follow-up typing rejected those key events, so a
+  single character typed after a trigger dropped the expansion. Shortcuts
+  and editing keys after a trigger still drop it.
 - The evdev service no longer hardcodes `--backend=libei`. Without a
   `--backend`, evdev capture uses the wlroots virtual keyboard on Sway and
   Hyprland (which have no EIS server) and libei elsewhere; maximum
@@ -14,6 +29,14 @@ All notable changes to WayExpand are documented here.
 - The KWin keyboard-layout provider is used only on KDE Plasma. Other
   unrecognized desktops get no provider, and evdev matching reports the
   layout as unavailable.
+- IBus replacements are limited by the new `ibus_commit_max_chars` setting
+  (default 4096) instead of `keystroke_max_chars` (default 8). IBus commits a
+  replacement in one request, so the keystroke typing budget refused every
+  bundled sample snippet on a fresh install even after consent. Synchronous
+  and asynchronously completed replacements now share one admission check.
+- The IBus route refuses a snippet whose `{{cursor}}` needs the cursor
+  moved back into the replacement, as the other routes without cursor
+  placement do. It inserted the text and left the cursor at the end.
 
 ## [1.3.7] - 2026-12-03
 
