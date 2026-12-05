@@ -72,6 +72,7 @@ install -m 0600 "$project_dir/broker.toml.example" "$release_dir/broker.toml.exa
 install -m 0755 "$project_dir/scripts/install-release.sh" "$release_dir/scripts/"
 install -m 0644 "$project_dir/scripts/desktop-compatibility.sh" "$release_dir/scripts/"
 install -m 0755 "$project_dir/scripts/install-xdg-systemd-dropins.sh" "$release_dir/scripts/"
+install -m 0755 "$project_dir/scripts/write-user-desktop-entry.sh" "$release_dir/scripts/"
 install -m 0755 "$project_dir/scripts/hash-install-payload.sh" "$release_dir/scripts/"
 install -m 0755 "$project_dir/scripts/uninstall-user.sh" "$release_dir/scripts/"
 install -m 0755 "$project_dir/scripts/install-evdev-permissions.sh" "$release_dir/scripts/"
@@ -276,6 +277,14 @@ esac
 [ -f "$test_root/config/wayexpand/expansions.toml" ]
 [ "$(stat -c '%a' "$test_root/config/wayexpand")" = 700 ]
 [ -L "$test_root/custom-data/applications/wayexpand.desktop" ]
+# The launcher and its picker action must start the installed GUI even when
+# the graphical session's PATH lacks ~/.local/bin.
+env PATH=/usr/bin:/bin "$project_dir/scripts/check-desktop-launcher.sh" "$test_root/custom-data/applications/wayexpand.desktop"
+if [ ! -e /usr/bin/wayexpand-gui ] && env PATH=/usr/bin:/bin \
+    "$project_dir/scripts/check-desktop-launcher.sh" "$project_dir/desktop/wayexpand.desktop" 2>/dev/null; then
+    printf '%s\n' 'error: the launcher check accepted a bare wayexpand-gui without it on PATH' >&2
+    exit 1
+fi
 [ -f "$test_root/custom-data/metainfo/io.github.cyberducttape.WayExpand.metainfo.xml" ]
 [ -f "$test_root/custom-data/man/man1/wayexpand.1" ]
 [ -f "$test_root/config/systemd/user/wayexpand-input-method.service" ]

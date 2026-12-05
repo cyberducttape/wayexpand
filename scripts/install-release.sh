@@ -179,7 +179,10 @@ install -m 0644 "$release_dir/libexec/wayexpand-certification/e2e-lib.sh" \
     "$release_dir/libexec/wayexpand-certification/kwin-e2e-report.sh" \
     "$stage_dir/libexec/wayexpand-certification/"
 install -m 0644 "$release_dir/systemd"/*.service "$stage_dir/systemd/"
-install -m 0644 "$release_dir/desktop/wayexpand.desktop" "$stage_dir/desktop/wayexpand.desktop"
+# The launcher names the installed GUI by absolute path: a graphical
+# session's PATH need not include ~/.local/bin.
+"$release_dir/scripts/write-user-desktop-entry.sh" "$release_dir/desktop/wayexpand.desktop" \
+    "$stage_dir/desktop/wayexpand.desktop" "$library_dir/current/bin/wayexpand-gui"
 install -m 0644 "$release_dir/ibus/component/wayexpand-ibus.xml" "$stage_dir/ibus/wayexpand.xml"
 install -m 0644 "$release_dir/installer-components.toml" "$stage_dir/share/wayexpand/installer-components.toml"
 install -m 0644 "$release_dir/expansions.toml" "$stage_dir/expansions.toml"
