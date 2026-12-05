@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Wayfire support, on the same `wlr-foreign-toplevel-management` tracker as
+  labwc and with input-method-v2 key pass-through on the input method's own
+  virtual keyboard. Wayfire turns input-method-v2 off by default;
+  `wayexpand debug` now reports that (`WX-WAYFIRE-IM-001`) and names the
+  option. It also reports `WX-WAYFIRE-FOCUS-001` while
+  `workarounds/keep_last_toplevel_activated` is on, Wayfire's default, which
+  keeps the window under a launcher activated so app filters cannot fail
+  closed there. A nested developer test, `scripts/test-wayfire-e2e.sh`,
+  covers both routes. The `WX-WINDOW-ENV-001` explanation now covers niri,
+  labwc and Wayfire.
 - labwc support. Setup recommends input-method-v2 with key pass-through on
   the input method's own virtual keyboard. A new tracker over
   `wlr-foreign-toplevel-management` makes `app_filter` work on labwc. labwc

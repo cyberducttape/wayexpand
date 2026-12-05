@@ -1724,6 +1724,7 @@ impl GuiApp {
                     wayexpand_backend_selection::Compositor::Cosmic => Some("cosmic"),
                     wayexpand_backend_selection::Compositor::Niri => Some("niri"),
                     wayexpand_backend_selection::Compositor::Labwc => Some("labwc"),
+                    wayexpand_backend_selection::Compositor::Wayfire => Some("wayfire"),
                     _ => None,
                 });
             if let Some(profile) =

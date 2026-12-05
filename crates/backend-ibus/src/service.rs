@@ -121,7 +121,7 @@ fn connect_session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if set("LABWC_PID") || desktop.contains("labwc") {
+    if set("LABWC_PID") || desktop.contains("labwc") || desktop.contains("wayfire") {
         return ToplevelWindowTracker::probe()
             .and_then(|()| ToplevelWindowTracker::new())
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)

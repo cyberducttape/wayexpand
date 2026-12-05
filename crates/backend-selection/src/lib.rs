@@ -163,7 +163,7 @@ pub enum WindowTrackerKind {
     Cosmic,
     /// niri: the JSON event stream on `$NIRI_SOCKET`.
     Niri,
-    /// labwc and other wlroots compositors without a focus IPC:
+    /// labwc and Wayfire, wlroots compositors without a default focus IPC:
     /// `wlr-foreign-toplevel-management-unstable-v1`.
     WlrToplevel,
 }
@@ -178,7 +178,7 @@ impl WindowTrackerKind {
             Compositor::Hyprland => Some(Self::Hyprland),
             Compositor::Cosmic => Some(Self::Cosmic),
             Compositor::Niri => Some(Self::Niri),
-            Compositor::Labwc => Some(Self::WlrToplevel),
+            Compositor::Labwc | Compositor::Wayfire => Some(Self::WlrToplevel),
             _ => None,
         }
     }
@@ -219,6 +219,7 @@ pub enum Compositor {
     Cosmic,
     Niri,
     Labwc,
+    Wayfire,
     X11,
     #[default]
     Unknown,
@@ -235,6 +236,7 @@ impl Compositor {
             Self::Cosmic => "COSMIC",
             Self::Niri => "niri",
             Self::Labwc => "labwc/wlroots",
+            Self::Wayfire => "Wayfire/wlroots",
             Self::X11 => "X11",
             Self::Unknown => "unknown",
         }
@@ -264,6 +266,12 @@ impl Compositor {
             }
             if desktop_lower.contains("labwc") {
                 return Self::Labwc;
+            }
+            // Wayfire sets "wayfire" when nothing else has; its session file
+            // says "Wayfire:wlroots", and older Raspberry Pi OS releases use
+            // "LXDE-pi-wayfire".
+            if desktop_lower.contains("wayfire") {
+                return Self::Wayfire;
             }
             if desktop_lower.contains("hypr") {
                 return Self::Hyprland;
@@ -311,7 +319,7 @@ impl Compositor {
 
 /// Whether input-method-v2 passes unsupported keys through a virtual keyboard
 /// on its own Wayland connection instead of libei. Sway, Hyprland, COSMIC,
-/// niri and labwc give a non-sandboxed client no EIS server (COSMIC's is reserved for
+/// niri, labwc and Wayfire give a non-sandboxed client no EIS server (COSMIC's is reserved for
 /// its portal and on-screen keyboard) but exempt an input method's own
 /// virtual keyboard from its grab; an explicitly configured EIS socket keeps the
 /// libei path.
@@ -326,11 +334,12 @@ pub fn input_method_uses_virtual_keyboard_pass_through(
             | Compositor::Cosmic
             | Compositor::Niri
             | Compositor::Labwc
+            | Compositor::Wayfire
     ) && !has_direct_libei_socket
 }
 
 /// The output paired with raw evdev capture when none is named. Sway,
-/// Hyprland, COSMIC, niri and labwc offer no EIS server to ordinary clients, so the wlroots virtual keyboard is the only
+/// Hyprland, COSMIC, niri, labwc and Wayfire offer no EIS server to ordinary clients, so the wlroots virtual keyboard is the only
 /// output there; everywhere else libei (direct socket or portal) is used. A
 /// discovered EIS socket keeps libei, as for input-method pass-through.
 pub fn default_evdev_output(capabilities: &Capabilities) -> InjectorBackend {
@@ -597,7 +606,7 @@ impl BackendSelection {
             ResolvedBackendPair::InputMethod => {
                 writeln!(
                     output,
-                    "  experimental opt-in only: key pass-through (libei, or the input method's own virtual keyboard on Sway, Hyprland, COSMIC, niri and labwc) exists but still requires compositor certification"
+                    "  experimental opt-in only: key pass-through (libei, or the input method's own virtual keyboard on Sway, Hyprland, COSMIC, niri, labwc and Wayfire) exists but still requires compositor certification"
                 )
                 .unwrap();
                 writeln!(
@@ -855,6 +864,7 @@ mod tests {
             Compositor::Cosmic,
             Compositor::Niri,
             Compositor::Labwc,
+            Compositor::Wayfire,
         ] {
             let mut wlroots = capabilities(true, false, false);
             wlroots.compositor = compositor;
@@ -866,7 +876,12 @@ mod tests {
 
     #[test]
     fn desktops_without_a_layout_source_offer_no_raw_input_route() {
-        for compositor in [Compositor::Cosmic, Compositor::Niri, Compositor::Labwc] {
+        for compositor in [
+            Compositor::Cosmic,
+            Compositor::Niri,
+            Compositor::Labwc,
+            Compositor::Wayfire,
+        ] {
             let mut session = capabilities(true, true, false);
             session.compositor = compositor;
             let plan = plan_routes(&session, false, allow_all);
