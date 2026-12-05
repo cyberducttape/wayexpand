@@ -2309,3 +2309,178 @@ fn invalidating_keys_keep_a_known_suffix_only_for_reporting_clients() {
     after_pass_through(&mut silent, Some(invalidating));
     assert!(silent.is_none());
 }
+
+/// What `InputMethodSource::next_ready_event` hands the matcher next: a
+/// queued event, else held-back grab input handled until one queues an event.
+fn next_matcher_event(
+    state: &mut StateData,
+    output: &RecordingGrabOutput,
+    injector: &mut RecordingInjector,
+) -> Option<InputEvent> {
+    loop {
+        if let Some(event) = state.events.pop_front() {
+            let event = if matches!(event, InputEvent::Reset) {
+                let key = pass_through_pending_key(
+                    &mut state.pending_key_pass_through,
+                    Some(&mut *injector),
+                )
+                .unwrap();
+                after_pass_through(&mut state.surrounding_text, key)
+            } else {
+                Some(event)
+            };
+            match event {
+                Some(event) => return Some(event),
+                None => continue,
+            }
+        }
+        if state.deferred_grab.is_empty() {
+            return None;
+        }
+        protocol::replay_deferred_grab_input(state, output);
+    }
+}
+
+fn receive_tap(state: &mut StateData, output: &RecordingGrabOutput, key: u32) {
+    for key_state in [
+        wl_keyboard::KeyState::Pressed,
+        wl_keyboard::KeyState::Released,
+    ] {
+        protocol::receive_grab_input(state, output, protocol::GrabInput::Key { key, key_state });
+    }
+}
+
+// ;;hello then x: semicolon, h, e, l, o and x on the evdev US layout.
+const TRIGGER_THEN_X: [u32; 8] = [39, 39, 35, 18, 38, 38, 24, 45];
+
+#[test]
+fn a_trigger_and_the_next_key_in_one_dispatch_expand_in_order() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    // The whole trigger and the key after it arrive in a single dispatch.
+    for key in TRIGGER_THEN_X {
+        receive_tap(&mut state, &output, key);
+    }
+    // Only the first key has reached the client; the rest wait for the
+    // matcher.
+    assert_eq!(output.commits.borrow().as_slice(), [";"]);
+
+    let mut typed = String::new();
+    let mut expanded = false;
+    while let Some(event) = next_matcher_event(&mut state, &output, &mut injector) {
+        let InputEvent::TextChar(character) = event else {
+            continue;
+        };
+        typed.push(character);
+        if typed == ";;hello" {
+            // The matcher completes the trigger here and replaces it. The
+            // field must end with the trigger, not with the x typed after
+            // it.
+            optimistic_replace(
+                &mut state.surrounding_text,
+                ";;hello",
+                "Hello from Wayland!",
+            )
+            .expect("the field still ends with the trigger");
+            expanded = true;
+        }
+    }
+
+    assert!(expanded);
+    assert_eq!(typed, ";;hellox");
+    assert_eq!(
+        state
+            .surrounding_text
+            .as_ref()
+            .map(|text| text.text.as_str()),
+        Some("Hello from Wayland!x")
+    );
+    assert_eq!(output.commits.borrow().concat(), ";;hellox");
+    assert!(state.deferred_grab.is_empty());
+}
+
+#[test]
+fn deferred_grab_input_overflow_retires_the_source_without_unbounded_growth() {
+    let mut state = normal_grab_state();
+    state.queue_event(InputEvent::TextChar('a'));
+    let output = RecordingGrabOutput::default();
+
+    for _ in 0..=MAX_QUEUED_EVENTS {
+        protocol::receive_grab_input(&mut state, &output, protocol::GrabInput::MalformedKey);
+    }
+
+    assert!(state.deferred_grab.is_empty());
+    assert!(matches!(
+        state.error,
+        Some(InputMethodError::PassThrough {
+            retryable: true,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn handling_a_whole_dispatch_at_once_would_refuse_the_expansion() {
+    // The behaviour the deferral prevents: every key of the batch committed
+    // before the matcher reaches the end of the trigger.
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    for key in TRIGGER_THEN_X {
+        tap(&mut state, &output, key);
+    }
+    let error = optimistic_replace(
+        &mut state.surrounding_text,
+        ";;hello",
+        "Hello from Wayland!",
+    )
+    .unwrap_err();
+    assert_eq!(error.message, InjectorError::REFUSAL_TARGET_TEXT_MISMATCH);
+}
+
+#[test]
+fn modifiers_held_back_with_keys_keep_their_place() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    // a, then Shift held (as a modifiers event), then b, then Shift
+    // released: all in one dispatch. b must come out upper case and a
+    // lower case, as typed.
+    receive_tap(&mut state, &output, 30);
+    protocol::receive_grab_input(
+        &mut state,
+        &output,
+        protocol::GrabInput::Modifiers {
+            depressed: 1,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        },
+    );
+    receive_tap(&mut state, &output, 48);
+    protocol::receive_grab_input(
+        &mut state,
+        &output,
+        protocol::GrabInput::Modifiers {
+            depressed: 0,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        },
+    );
+    receive_tap(&mut state, &output, 30);
+
+    let mut typed = String::new();
+    while let Some(event) = next_matcher_event(&mut state, &output, &mut injector) {
+        if let InputEvent::TextChar(character) = event {
+            typed.push(character);
+        }
+    }
+    assert_eq!(typed, "aBa");
+    assert_eq!(output.commits.borrow().concat(), "aBa");
+}
