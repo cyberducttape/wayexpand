@@ -14,6 +14,14 @@ All notable changes to WayExpand are documented here.
 - The KWin keyboard-layout provider is used only on KDE Plasma. Other
   unrecognized desktops get no provider, and evdev matching reports the
   layout as unavailable.
+- IBus replacements are limited by the new `ibus_commit_max_chars` setting
+  (default 4096) instead of `keystroke_max_chars` (default 8). IBus commits a
+  replacement in one request, so the keystroke typing budget refused every
+  bundled sample snippet on a fresh install even after consent. Synchronous
+  and asynchronously completed replacements now share one admission check.
+- The IBus route refuses a snippet whose `{{cursor}}` needs the cursor
+  moved back into the replacement, as the other routes without cursor
+  placement do. It inserted the text and left the cursor at the end.
 
 ## [1.3.7] - 2026-12-03
 

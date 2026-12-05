@@ -171,6 +171,7 @@ fn render_preserving_source_unvalidated(
         usage_stats,
         compatibility_mode,
         keystroke_max_chars,
+        ibus_commit_max_chars,
         terminal_apps,
         raw_capture_apps,
         raw_capture_fallback_enabled,

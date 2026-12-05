@@ -769,7 +769,7 @@ impl IbusFieldVerdict {
                 "the app's reported text did not end with the trigger (cursor moved, selection, or autocorrect), so the replacement was refused"
             }
             Self::Policy => {
-                "organization policy, compatibility consent, or the configured non-atomic output-length limit refused the replacement; see `wayexpand doctor --security` and review `keystroke_max_chars` for longer text"
+                "organization policy, compatibility consent, or `ibus_commit_max_chars` refused the replacement; see `wayexpand doctor --security`"
             }
             Self::Idle => "no keys were seen in this field",
             Self::EvdevRoute => "this app is assigned to the app-scoped evdev route (settings.terminal_apps or raw_capture_apps), which expands here instead of IBus",
