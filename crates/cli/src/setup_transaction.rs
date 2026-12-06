@@ -687,20 +687,24 @@ fn restore_enablement(unit: &str, previous: &str) -> Result<()> {
     // Check the result rather than trusting the exit status.
     let (status, output) = crate::setup_ibus::command_output_with_status(
         "systemctl",
-        &[
-            "--user",
-            "show",
-            unit,
-            "--property=UnitFileState",
-            "--value",
-        ],
+        &["--user", "show", unit, "--property=UnitFileState"],
     )
     .ok_or_else(|| anyhow::anyhow!("could not read {unit}'s enablement after restoring it"))?;
-    let now = output.trim();
-    if !status.success() || now != previous {
+    let now = output
+        .lines()
+        .find_map(|line| line.strip_prefix("UnitFileState="))
+        .unwrap_or_default()
+        .trim();
+    if !status.success() || !enablement_matches(previous, now) {
         bail!("{unit} should be {previous} again, but systemd reports {now:?}");
     }
     Ok(())
+}
+
+/// Whether systemd's reported `now` is the restored `previous` state. A
+/// unit that was not installed before setup reports no state at all.
+fn enablement_matches(previous: &str, now: &str) -> bool {
+    now == previous || (previous == "disabled" && now.is_empty())
 }
 
 fn ensure(arguments: &[&str], message: String) -> Result<()> {
@@ -1095,6 +1099,10 @@ mod tests {
             ["disable", "disable --runtime"]
         );
         assert_eq!(words(unit, "static"), None);
+        assert!(enablement_matches("enabled-runtime", "enabled-runtime"));
+        assert!(!enablement_matches("enabled-runtime", "enabled"));
+        assert!(enablement_matches("disabled", ""));
+        assert!(!enablement_matches("enabled", ""));
         assert!(enablement_commands(unit, "enabled")
             .unwrap()
             .iter()
