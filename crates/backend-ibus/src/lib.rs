@@ -68,8 +68,7 @@ mod availability;
 #[cfg(test)]
 use availability::component_file_present_in;
 pub use availability::{
-    engine_available, engine_executable_path, engine_installed, engine_setup_available,
-    global_engine_selected,
+    engine_available, engine_installed, global_engine_selected, readiness, IbusReadiness,
 };
 pub mod chain;
 pub mod gnome_input_sources;

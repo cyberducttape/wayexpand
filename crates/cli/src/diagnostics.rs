@@ -181,29 +181,24 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     let config_path = wayexpand_core::default_config_path();
     let config_result =
         wayexpand_core::Config::load_read_only(&config_path).map(|loaded| loaded.config);
-    let (config_valid, expansion_count, enabled_count, config_reason, test_snippet_available) =
-        match config_result {
-            Ok(config) => {
-                let count = config.expansion.len();
-                let enabled = config
-                    .expansion
-                    .iter()
-                    .filter(|expansion| expansion.is_keyboard_matchable())
-                    .count();
-                let testable =
-                    crate::commands::debug::safe_default_desktop_test_trigger(&config).is_some();
-                (true, count, enabled, None, testable)
-            }
-            Err(error) => (false, 0, 0, Some(error.safe_summary().to_owned()), false),
-        };
+    let (config_valid, expansion_count, enabled_count, config_reason) = match config_result {
+        Ok(config) => {
+            let count = config.expansion.len();
+            let enabled = config
+                .expansion
+                .iter()
+                .filter(|expansion| expansion.is_keyboard_matchable())
+                .count();
+            (true, count, enabled, None)
+        }
+        Err(error) => (false, 0, 0, Some(error.safe_summary().to_owned())),
+    };
     let policy = crate::doctor::policy::load_policy().ok();
     let capabilities = wayexpand_backend_selection::probe_capabilities();
     let recommendation = policy.as_ref().map(|policy| {
         crate::setup::recommended_setup_backend_with_ibus(
             &capabilities,
-            wayexpand_backend_ibus::engine_available()
-                || wayexpand_backend_ibus::engine_installed()
-                || wayexpand_backend_ibus::engine_setup_available(),
+            wayexpand_backend_ibus::readiness(),
             policy,
         )
     });
@@ -557,7 +552,6 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
         "version":{"version":crate::build_info::VERSION,"commit":crate::build_info::COMMIT},
         "desktop":{"session":crate::doctor::backends::session_description(),"recommendation":recommendation},
         "configuration":{"valid":config_valid,"expansions":expansion_count,"enabled_expansions":enabled_count},
-        "first_run_test":{"available":test_snippet_available},
         "installation":checks,
         "input":{"daemon":daemon,"ibus":ibus.readiness()},
         "output":output,
@@ -575,37 +569,6 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     })
 }
 
-/// The startup line that gives the systemd user manager a compositor's session
-/// variables at every login, for desktops whose sessions do not export them.
-pub(crate) fn persistent_environment_line(
-    compositor: wayexpand_backend_selection::Compositor,
-) -> Option<&'static str> {
-    use wayexpand_backend_selection::Compositor;
-    Some(match compositor {
-        Compositor::Sway => {
-            "exec systemctl --user import-environment SWAYSOCK WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"
-        }
-        Compositor::Hyprland => {
-            "exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"
-        }
-        // niri-session exports this itself; the line is for other launchers.
-        Compositor::Niri => {
-            "spawn-sh-at-startup \"systemctl --user import-environment NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP\""
-        }
-        // labwc exports this on a DRM session; the line is for nested or
-        // unusual launches. The tracker itself needs only WAYLAND_DISPLAY,
-        // but the service picks it by desktop.
-        Compositor::Labwc => {
-            "systemctl --user import-environment LABWC_PID WAYLAND_DISPLAY XDG_CURRENT_DESKTOP (in ~/.config/labwc/autostart)"
-        }
-        // Wayfire exports nothing to systemd itself.
-        Compositor::Wayfire => {
-            "under [autostart] in wayfire.ini: env = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"
-        }
-        _ => return None,
-    })
-}
-
 /// Sway, Hyprland and niri focus tracking reads the compositor's IPC socket,
 /// and the service recognizes labwc by its PID or desktop name and Wayfire by
 /// its desktop name; the WayExpand user service finds these only through
@@ -616,13 +579,37 @@ fn ipc_window_tracker_environment_finding(
     manager_environment: Option<&str>,
 ) -> Option<DiagnosticFinding> {
     use wayexpand_backend_selection::Compositor;
-    let config_line = persistent_environment_line(compositor)?;
-    let (variable, desktop) = match compositor {
-        Compositor::Sway => ("SWAYSOCK", "Sway"),
-        Compositor::Hyprland => ("HYPRLAND_INSTANCE_SIGNATURE", "Hyprland"),
-        Compositor::Niri => ("NIRI_SOCKET", "niri"),
-        Compositor::Labwc => ("LABWC_PID", "labwc"),
-        Compositor::Wayfire => ("XDG_CURRENT_DESKTOP", "Wayfire"),
+    let (variable, desktop, config_line) = match compositor {
+        Compositor::Sway => (
+            "SWAYSOCK",
+            "Sway",
+            "exec systemctl --user import-environment SWAYSOCK WAYLAND_DISPLAY XDG_CURRENT_DESKTOP",
+        ),
+        Compositor::Hyprland => (
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "Hyprland",
+            "exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_CURRENT_DESKTOP",
+        ),
+        // niri-session exports this itself; the line is for other launchers.
+        Compositor::Niri => (
+            "NIRI_SOCKET",
+            "niri",
+            "spawn-sh-at-startup \"systemctl --user import-environment NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP\"",
+        ),
+        // labwc exports this on a DRM session; the line is for nested or
+        // unusual launches. The tracker itself needs only WAYLAND_DISPLAY,
+        // but the service picks it by desktop.
+        Compositor::Labwc => (
+            "LABWC_PID",
+            "labwc",
+            "systemctl --user import-environment LABWC_PID WAYLAND_DISPLAY XDG_CURRENT_DESKTOP (in ~/.config/labwc/autostart)",
+        ),
+        // Wayfire exports nothing to systemd itself.
+        Compositor::Wayfire => (
+            "XDG_CURRENT_DESKTOP",
+            "Wayfire",
+            "under [autostart] in wayfire.ini: env = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP",
+        ),
         _ => return None,
     };
     // Unknown (no systemd user manager answer) is not evidence of a problem.
@@ -823,13 +810,6 @@ fn concise_summary(report: &serde_json::Value) -> String {
     } else if !route_available || insertion_mode == "not available" {
         output.push_str("WayExpand is configured, but the live route is not ready.\n");
         output.push_str("Next: run `wayexpand setup --check` for the exact missing step.\n");
-    } else if report["first_run_test"]["available"] == false {
-        output.push_str(
-            "WayExpand is ready for a real-app test, but no safe tutorial snippet is available.\n",
-        );
-        output.push_str(
-            "Next: create a harmless static snippet in the GUI Test Expansion flow, then rerun `wayexpand debug --test`.\n",
-        );
     } else {
         output
             .push_str("WayExpand is ready for a real-app test; insertion has not been verified.\n");
@@ -1169,21 +1149,6 @@ mod tests {
         assert!(summary.contains("insertion has not been verified"));
         assert!(summary.contains("debug --test"));
         assert!(!summary.contains("inserted successfully"));
-    }
-
-    #[test]
-    fn concise_debug_does_not_recommend_unavailable_tutorial_test() {
-        let summary = concise_summary(&serde_json::json!({
-            "configuration": {"valid": true},
-            "input": {"daemon": {"route_available": true}},
-            "output": {"insertion_mode": "clipboard"},
-            "first_run_test": {"available": false},
-            "findings": []
-        }));
-
-        assert!(summary.contains("no safe tutorial snippet is available"));
-        assert!(summary.contains("create a harmless static snippet"));
-        assert!(!summary.contains("Next: run `wayexpand debug --test`"));
     }
 
     #[test]

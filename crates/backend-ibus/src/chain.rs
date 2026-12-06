@@ -807,7 +807,10 @@ fn ibus_package_install_command(os_release: &str) -> Option<&'static str> {
     }
 }
 
-fn missing_ibus_package_fix() -> String {
+/// A distribution-aware package installation instruction for a missing IBus
+/// dependency. Shared with setup so direct setup failures and diagnostics give
+/// the same next step.
+pub fn missing_ibus_package_fix() -> String {
     let command = fs::read_to_string("/etc/os-release")
         .ok()
         .and_then(|contents| ibus_package_install_command(&contents));
@@ -845,13 +848,13 @@ pub fn diagnose() -> IbusChainReport {
 
     // 1. Programs.
     let ibus_cli = executable_in_path("ibus");
-    let engine_binary = executable_in_path("wayexpand-ibus");
+    let engine_binary = wayexpand_core::find_wayexpand_executable("wayexpand-ibus").is_some();
     checks.push(match (ibus_cli, engine_binary) {
         (true, true) => check(
             "tools",
             "IBus and the WayExpand engine are installed",
             IbusCheckState::Pass,
-            "`ibus` and `wayexpand-ibus` are on PATH",
+            "`ibus` is on PATH and the `wayexpand-ibus` engine is installed",
             None,
         ),
         (false, _) => check(
@@ -865,11 +868,8 @@ pub fn diagnose() -> IbusChainReport {
             "tools",
             "IBus and the WayExpand engine are installed",
             IbusCheckState::Fail,
-            "`wayexpand-ibus` is not on PATH",
-            Some(
-                "reinstall WayExpand, and make sure ~/.local/bin is on PATH for user installs"
-                    .into(),
-            ),
+            "the `wayexpand-ibus` engine was not found beside this program, in the user installation, in /usr/bin or /usr/local/bin, or on PATH",
+            Some("reinstall WayExpand".into()),
         ),
     });
 

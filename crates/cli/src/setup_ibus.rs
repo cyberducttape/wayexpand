@@ -166,13 +166,6 @@ pub(crate) fn command_output(program: &str, arguments: &[&str]) -> Option<String
     status.success().then_some(output)
 }
 
-/// Whether setup has the client and engine binaries needed to provision an
-/// IBus integration. This is intentionally separate from live IBus readiness:
-/// setup can register a missing component and refresh an existing session.
-pub(crate) fn setup_route_available() -> bool {
-    wayexpand_backend_ibus::engine_setup_available()
-}
-
 /// Return bounded stdout and the exit status. Some IBus commands print the
 /// active engine successfully but exit nonzero for default-layout engines.
 pub(crate) fn command_output_with_status(
@@ -803,8 +796,10 @@ fn write_private_staging_file(prefix: &str, bytes: &[u8]) -> Result<PrivateStagi
     Ok(PrivateStagingFile(Some(path)))
 }
 
+/// The installed engine, found as every WayExpand program is found: beside
+/// this CLI first, so setup registers the engine of its own build.
 fn engine_binary() -> Option<PathBuf> {
-    wayexpand_backend_ibus::engine_executable_path()
+    wayexpand_core::find_wayexpand_executable("wayexpand-ibus")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -946,7 +941,7 @@ fn install_component(
         return Ok(());
     }
     let engine = engine_binary().ok_or_else(|| {
-        anyhow::anyhow!("`wayexpand-ibus` is not on PATH; reinstall WayExpand (user installs need ~/.local/bin on PATH)")
+        anyhow::anyhow!("the `wayexpand-ibus` engine is not installed; reinstall WayExpand")
     })?;
     let (uid, gid) = current_uid_gid();
     let original_has_other_owner = journal
@@ -2462,10 +2457,13 @@ enum CompanionService {
 /// Phase 1: everything setup needs, checked before anything changes.
 fn preflight(options: IbusSetupOptions, inventory: &ServiceInventory) -> Result<CompanionService> {
     if command_output("sh", &["-c", "command -v ibus"]).is_none() {
-        bail!("IBus is not installed; install your distribution's `ibus` package and rerun setup");
+        bail!(
+            "IBus is not installed. {} Rerun `wayexpand setup --backend ibus`.",
+            wayexpand_backend_ibus::chain::missing_ibus_package_fix()
+        );
     }
     if engine_binary().is_none() {
-        bail!("`wayexpand-ibus` is not on PATH; reinstall WayExpand (user installs need ~/.local/bin on PATH)");
+        bail!("the `wayexpand-ibus` engine is not installed; reinstall WayExpand");
     }
     let path = default_config_path();
     Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
@@ -2628,6 +2626,7 @@ pub(crate) fn configure_evdev_apps_only() -> Result<()> {
             }
             wait_for_ibus_evdev_handoff(ibus_generation_before, config_changed)?;
         }
+        enable_user_service(UserService::Evdev.unit())?;
         start_companion(UserService::Evdev)
     });
     if let Err(error) = applied {

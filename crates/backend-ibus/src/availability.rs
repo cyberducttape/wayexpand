@@ -60,6 +60,77 @@ fn drain_registry_output(
     Ok(result)
 }
 
+/// How far the WayExpand IBus integration is from use, as far as files and the
+/// IBus registry show. Setup can take every state but [`Unavailable`] the
+/// rest of the way, so a front end must keep IBus selectable in all of them;
+/// only [`Registered`] means IBus can select the engine now. Whether the
+/// daemon has connected and an expansion has been verified are runtime
+/// facts the daemon reports, not part of this.
+///
+/// [`Unavailable`]: IbusReadiness::Unavailable
+/// [`Registered`]: IbusReadiness::Registered
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IbusReadiness {
+    /// The `ibus` client or the `wayexpand-ibus` engine is not installed.
+    Unavailable,
+    /// Both programs are installed; setup installs the component where
+    /// ibus-daemon reads it.
+    Installable,
+    /// The component is installed where ibus-daemon reads it, but the
+    /// running daemon has not registered the engine (IBus needs a restart).
+    NeedsRegistration,
+    /// The running ibus-daemon has registered the engine.
+    Registered,
+}
+
+impl IbusReadiness {
+    /// Whether setup can provide the IBus route from here.
+    pub fn setup_can_provide(self) -> bool {
+        self != Self::Unavailable
+    }
+
+    /// Whether IBus can select the engine now.
+    pub fn registered(self) -> bool {
+        self == Self::Registered
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Installable => "installable",
+            Self::NeedsRegistration => "needs_registration",
+            Self::Registered => "registered",
+        }
+    }
+}
+
+/// `true` is a registered engine and `false` an unavailable one, for callers
+/// and tests that know only that much.
+impl From<bool> for IbusReadiness {
+    fn from(registered: bool) -> Self {
+        if registered {
+            Self::Registered
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
+/// Probe [`IbusReadiness`]. File checks come first; the IBus registry is
+/// queried (a bounded `ibus` call) only once the component is installed
+/// where ibus-daemon reads it, since only then can the engine be registered.
+pub fn readiness() -> IbusReadiness {
+    if !runtime_executables_present() {
+        IbusReadiness::Unavailable
+    } else if !component_file_present_in(&ibus_component_directories()) {
+        IbusReadiness::Installable
+    } else if ibus_registry_contains_engine() {
+        IbusReadiness::Registered
+    } else {
+        IbusReadiness::NeedsRegistration
+    }
+}
+
 /// Return whether the running IBus daemon has registered the WayExpand engine.
 ///
 /// A component file alone is not enough: ibus-daemon reads only its built-in
@@ -69,45 +140,6 @@ fn drain_registry_output(
 /// typing guarantee.
 pub fn engine_available() -> bool {
     runtime_executables_present() && ibus_registry_contains_engine()
-}
-
-/// Return whether the current installation has the executables needed to
-/// provision the IBus component, even when the running IBus registry has not
-/// registered it yet. Setup can install the component manifest and refresh
-/// IBus, so route planning must not treat this state as unsupported.
-pub fn engine_setup_available() -> bool {
-    executable_in_path("ibus") && engine_executable_path().is_some()
-}
-
-/// Locate the IBus engine installed beside this executable, falling back to
-/// PATH for development and package layouts that expose companion tools that
-/// way. Desktop launchers commonly omit `~/.local/bin`, so PATH alone is not
-/// enough for a self-contained per-user installation.
-pub fn engine_executable_path() -> Option<PathBuf> {
-    engine_executable_path_from(
-        env::current_exe().ok().as_deref(),
-        env::var_os("PATH").as_deref(),
-    )
-}
-
-fn engine_executable_path_from(
-    current_executable: Option<&std::path::Path>,
-    path: Option<&std::ffi::OsStr>,
-) -> Option<PathBuf> {
-    let sibling = current_executable
-        .and_then(std::path::Path::parent)
-        .map(|directory| directory.join("wayexpand-ibus"));
-    if let Some(path) = sibling.filter(|path| is_executable(path)) {
-        return Some(path);
-    }
-    env::split_paths(path?)
-        .map(|directory| directory.join("wayexpand-ibus"))
-        .find(|candidate| is_executable(candidate))
-}
-
-fn is_executable(path: &std::path::Path) -> bool {
-    fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 /// Return whether the WayExpand component is installed where ibus-daemon
@@ -132,7 +164,10 @@ pub fn global_engine_selected() -> bool {
 }
 
 fn runtime_executables_present() -> bool {
-    executable_in_path("ibus") && engine_executable_path().is_some()
+    // The engine is WayExpand's own program: a per-user installation need
+    // not be on PATH. `ibus` is the distribution's client.
+    executable_in_path("ibus")
+        && wayexpand_core::find_wayexpand_executable("wayexpand-ibus").is_some()
 }
 
 pub(crate) fn ibus_registry_contains_engine() -> bool {
@@ -275,59 +310,9 @@ mod tests {
     use std::{ffi::OsStr, path::PathBuf};
 
     use super::{
-        component_directories_for, drain_registry_output, engine_executable_path_from,
-        registry_command_contains_engine, registry_output_contains_engine, set_nonblocking,
-        MAX_IBUS_REGISTRY_OUTPUT_BYTES,
+        component_directories_for, drain_registry_output, registry_command_contains_engine,
+        registry_output_contains_engine, set_nonblocking, MAX_IBUS_REGISTRY_OUTPUT_BYTES,
     };
-
-    #[cfg(unix)]
-    fn executable_fixture(directory: &std::path::Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(directory).unwrap();
-        let executable = directory.join("wayexpand-ibus");
-        std::fs::write(&executable, b"test executable").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-        executable
-    }
-
-    #[cfg(unix)]
-    fn fixture_directory(label: &str) -> PathBuf {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "wayexpand-ibus-path-{label}-{}-{nonce}",
-            std::process::id()
-        ))
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn engine_binary_lookup_finds_the_sibling_without_path_setup() {
-        let directory = fixture_directory("sibling");
-        let current = directory.join("wayexpand-gui");
-        let expected = executable_fixture(&directory);
-        assert_eq!(
-            engine_executable_path_from(Some(&current), None),
-            Some(expected)
-        );
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn engine_binary_lookup_falls_back_to_path_when_no_sibling_exists() {
-        let executable_directory = fixture_directory("path");
-        let expected = executable_fixture(&executable_directory);
-        let current_directory = fixture_directory("current");
-        let current = current_directory.join("wayexpand");
-        assert_eq!(
-            engine_executable_path_from(Some(&current), Some(executable_directory.as_os_str())),
-            Some(expected)
-        );
-        std::fs::remove_dir_all(executable_directory).unwrap();
-    }
 
     #[test]
     fn registry_output_is_bounded_and_requires_the_engine_name() {
