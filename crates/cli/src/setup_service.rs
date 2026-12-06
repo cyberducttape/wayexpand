@@ -46,9 +46,7 @@ const SESSION_VARIABLES: [&str; 18] = [
     // discovery and must reach the same backend process setup probed.
     "LIBEI_SOCKET",
     // Explicit single-layout fallback for evdev desktops without a live
-    // compositor layout provider. These are configuration values, not
-    // compositor identity, so they are imported when supplied but are not
-    // removed when absent from a later session.
+    // compositor layout provider. These are synchronized as a complete set.
     "WAYEXPAND_XKB_FALLBACK_LAYOUT",
     "WAYEXPAND_XKB_FALLBACK_VARIANT",
     "WAYEXPAND_XKB_FALLBACK_MODEL",
@@ -72,6 +70,17 @@ const SESSION_SPECIFIC_VARIABLES: [&str; 10] = [
     "NIRI_SOCKET",
     "LABWC_PID",
     "MIRACLESOCK",
+];
+
+// These settings are an all-or-nothing WayExpand configuration. If a later
+// setup session omits one, remove the manager's old value so layout variants,
+// models, options, and experimental consent cannot leak across sessions.
+const REPLACE_ON_ABSENCE_VARIABLES: [&str; 5] = [
+    "WAYEXPAND_XKB_FALLBACK_LAYOUT",
+    "WAYEXPAND_XKB_FALLBACK_VARIANT",
+    "WAYEXPAND_XKB_FALLBACK_MODEL",
+    "WAYEXPAND_XKB_FALLBACK_OPTIONS",
+    "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH",
 ];
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -117,6 +126,14 @@ pub(crate) fn environment_changes(
     }
     for name in SESSION_SPECIFIC_VARIABLES {
         if session(name).is_none_or(|value| value.is_empty()) && manager.contains_key(name) {
+            changes.unset.push(name);
+        }
+    }
+    for name in REPLACE_ON_ABSENCE_VARIABLES {
+        if session(name).is_none_or(|value| value.is_empty())
+            && manager.contains_key(name)
+            && !changes.unset.contains(&name)
+        {
             changes.unset.push(name);
         }
     }
@@ -881,6 +898,26 @@ mod tests {
         .unwrap();
         assert_eq!(changes.import, ["WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH"]);
         assert!(changes.unset.is_empty());
+    }
+
+    #[test]
+    fn omitted_static_layout_and_experimental_opt_in_clear_stale_values() {
+        let manager = parse_manager_environment(concat!(
+            "WAYLAND_DISPLAY=wayland-0\n",
+            "WAYEXPAND_XKB_FALLBACK_LAYOUT=de\n",
+            "WAYEXPAND_XKB_FALLBACK_VARIANT=nodeadkeys\n",
+            "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1\n",
+        ));
+        let changes =
+            environment_changes(session(&[("WAYLAND_DISPLAY", "wayland-0")]), &manager).unwrap();
+        assert_eq!(
+            changes.unset,
+            [
+                "WAYEXPAND_XKB_FALLBACK_LAYOUT",
+                "WAYEXPAND_XKB_FALLBACK_VARIANT",
+                "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH"
+            ]
+        );
     }
 
     #[test]

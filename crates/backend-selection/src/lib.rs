@@ -22,14 +22,14 @@ mod routes;
 #[cfg(test)]
 use routes::{catalog_for_tests, route_rank};
 pub use routes::{
-    desktop_integration_profile, desktop_integration_profiles, injection_status_label,
-    input_method_pass_through_backend, plan_routes, recommended_mode_description,
-    recommended_route, resolve_route, route_allowed_by_policy, route_allowed_by_policy_in,
-    route_contract_by_id, route_contract_for, route_id_for, setup_backend_allowed,
-    setup_backend_allowed_in, AssessmentEvidence, BackendAssessment, BackendLimitation,
-    DesktopIntegrationProfile, IbusReadiness, PlannedRoute, PortalAuthorization, PortalProgress,
-    RecommendedRoute, ResolvedRoute, RouteBackend, RouteContract, RoutePlan, RouteStanding,
-    SensitiveFieldSupport,
+    desktop_integration_profile, desktop_integration_profiles, evdev_setup_allowed_with_output,
+    injection_status_label, input_method_pass_through_backend, plan_routes,
+    recommended_mode_description, recommended_route, resolve_route, route_allowed_by_policy,
+    route_allowed_by_policy_in, route_contract_by_id, route_contract_for, route_id_for,
+    setup_backend_allowed, setup_backend_allowed_in, AssessmentEvidence, BackendAssessment,
+    BackendLimitation, DesktopIntegrationProfile, IbusReadiness, PlannedRoute, PortalAuthorization,
+    PortalProgress, RecommendedRoute, ResolvedRoute, RouteBackend, RouteContract, RoutePlan,
+    RouteStanding, SensitiveFieldSupport,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,24 +436,40 @@ pub fn input_method_uses_virtual_keyboard_pass_through_with_opt_in(
             && matches!(compositor, Compositor::River | Compositor::Unknown)))
 }
 
-/// The output paired with raw evdev capture when none is named. In an X11
-/// session it is XTEST. Sway,
-/// Hyprland, COSMIC, niri, labwc and Wayfire offer no EIS server to ordinary clients, so the wlroots virtual keyboard is the only
-/// output there; everywhere else libei (direct socket or portal) is used. A
-/// discovered EIS socket keeps libei, as for input-method pass-through.
+/// The output paired with raw evdev capture when none is named. X11 uses
+/// XTEST; an explicitly discovered EIS socket prefers libei; otherwise any
+/// advertised virtual-keyboard protocol can serve raw evdev capture. This
+/// protocol choice is independent of the stricter input-method pass-through
+/// policy below.
 pub fn default_evdev_output(capabilities: &Capabilities) -> InjectorBackend {
     if capabilities.compositor == Compositor::X11 {
         InjectorBackend::Xtest
-    } else if capabilities.has_virtual_keyboard
-        && input_method_uses_virtual_keyboard_pass_through(
-            capabilities.compositor,
-            capabilities.has_direct_libei_socket,
-        )
-    {
+    } else if capabilities.has_direct_libei_socket {
+        InjectorBackend::Libei
+    // Raw evdev capture is independent of an input-method keyboard grab.
+    // Same-client virtual-keyboard feedback is a concern only when the
+    // input-method itself owns the grab; evdev observes physical devices.
+    } else if capabilities.has_virtual_keyboard {
         InjectorBackend::Wlroots
     } else {
         InjectorBackend::Libei
     }
+}
+
+/// Whether runtime can obtain a keyboard layout for evdev, either from a
+/// known live provider or an explicitly configured static fallback.
+pub fn raw_evdev_layout_available(
+    compositor: Compositor,
+    configured_layout_fallback: bool,
+) -> bool {
+    matches!(
+        compositor,
+        Compositor::KdePlasma
+            | Compositor::Gnome
+            | Compositor::Sway
+            | Compositor::Hyprland
+            | Compositor::X11
+    ) || configured_layout_fallback
 }
 
 /// Probe for actual capabilities available in the session.
@@ -858,7 +874,7 @@ mod tests {
         kde.compositor = Compositor::KdePlasma;
         assert_eq!(
             select_backend(&kde, Some("evdev"), None).unwrap().pair,
-            ResolvedBackendPair::Evdev(InjectorBackend::Libei)
+            ResolvedBackendPair::Evdev(InjectorBackend::Wlroots)
         );
     }
 
@@ -868,7 +884,7 @@ mod tests {
             select_backend(&capabilities(false, true, false), Some("evdev"), None)
                 .unwrap()
                 .pair,
-            ResolvedBackendPair::Evdev(InjectorBackend::Libei)
+            ResolvedBackendPair::Evdev(InjectorBackend::Wlroots)
         );
         assert_eq!(
             select_backend(&capabilities(false, true, false), None, Some("wlroots"))

@@ -87,9 +87,10 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
     let compositor = wayexpand_backend_selection::Compositor::detect();
     if compositor == wayexpand_backend_selection::Compositor::Mir {
         // miracle-wm sets SWAYSOCK, but its IPC has no get_inputs; the Sway
-        // provider below must not be used there.
-        tracing::info!("no keyboard layout provider for Mir; evdev matching is unavailable");
-        Box::new(NoLayoutProvider)
+        // provider below must not be used there. An explicitly configured
+        // single-layout fallback is still valid for raw evdev capture. This
+        // does not enable Mir's unsafe input-method virtual-keyboard path.
+        configured_static_provider("Mir")
     } else if compositor == wayexpand_backend_selection::Compositor::X11 {
         // The X server's own layout; never another desktop's interface,
         // whose name an X11 session may also carry.
@@ -116,20 +117,26 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
         // group. It does not claim to follow compositor layout switches or
         // device-specific maps; those must remain unavailable unless the
         // operator explicitly supplies the session's known layout.
-        match configured_xkb_fallback_from_env() {
-            Some(snapshot) => {
-                tracing::warn!(
-                    layout = snapshot.layout.as_deref().unwrap_or("unknown"),
-                    "using explicitly configured static XKB fallback; live layout and per-device changes are not tracked"
-                );
-                Box::new(StaticLayoutProvider(Some(snapshot)))
-            }
-            None => {
-                tracing::info!(
-                    "no keyboard layout provider for this desktop; evdev matching is unavailable"
-                );
-                Box::new(NoLayoutProvider)
-            }
+        configured_static_provider("this desktop")
+    }
+}
+
+fn configured_static_provider(desktop: &str) -> Box<dyn KeyboardLayoutProvider> {
+    match configured_xkb_fallback_from_env() {
+        Some(snapshot) => {
+            tracing::warn!(
+                desktop,
+                layout = snapshot.layout.as_deref().unwrap_or("unknown"),
+                "using explicitly configured static XKB fallback; live layout and per-device changes are not tracked"
+            );
+            Box::new(StaticLayoutProvider(Some(snapshot)))
+        }
+        None => {
+            tracing::info!(
+                desktop,
+                "no keyboard layout provider; evdev matching is unavailable"
+            );
+            Box::new(NoLayoutProvider)
         }
     }
 }
@@ -1444,6 +1451,19 @@ mod tests {
 
         assert!(snapshot_for_configured_xkb("us,de", "", "pc105", "").is_err());
         assert!(snapshot_for_configured_xkb("de", "", "pc105", "not an option").is_err());
+    }
+
+    #[test]
+    fn mir_can_use_the_explicit_static_layout_without_enabling_imv2_passthrough() {
+        let snapshot = snapshot_for_configured_xkb("de", "nodeadkeys", "pc105", "").unwrap();
+        let mut provider = StaticLayoutProvider(Some(snapshot));
+        assert!(provider.snapshot().is_some());
+        assert!(
+            !wayexpand_backend_selection::input_method_uses_virtual_keyboard_pass_through(
+                wayexpand_backend_selection::Compositor::Mir,
+                false,
+            )
+        );
     }
 
     #[test]
