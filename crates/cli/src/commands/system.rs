@@ -678,20 +678,27 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         println!("The route is configured and passed service readiness checks. Text insertion has not been verified; test a harmless expansion in an application served by this route before relying on it.");
     }
     if backend == "ibus" {
-        let enable_evdev_scope = if real_insertion_verified
-            && !terminals_requested
-            && !evdev_apps_requested
-            && !assume_yes
-        {
+        let explicit_evdev_scope = terminals_requested || evdev_apps_requested;
+        let prompt_accepted = if should_offer_optional_evdev_prompt(
+            assume_yes,
+            real_insertion_verified,
+            explicit_evdev_scope,
+        ) {
             println!("\nOptional evdev route observes raw keyboard input globally, including password fields. An application-ID allowlist limits matching only; it does not limit keyboard capture. The app list must be configured first; use this for browser applications only when you accept the privacy and non-atomic replacement limits.");
             crate::prompt_yes_no(
                 "Configure the global-observation evdev route with app-scoped matching beside IBus? [y/N] ",
                 false,
             )?
         } else {
-            terminals_requested || evdev_apps_requested
+            false
         };
-        if enable_evdev_scope && real_insertion_verified {
+        let enable_evdev_scope = evdev_companion_requested(
+            explicit_evdev_scope,
+            real_insertion_verified,
+            assume_yes,
+            prompt_accepted,
+        );
+        if enable_evdev_scope {
             let companion_options = optional_companion_setup_options(
                 assume_yes,
                 accept_non_atomic_replacement,
@@ -708,9 +715,8 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                 eprintln!("SETUP RESULT: WORKING (core IBus); optional evdev app fallback: ACTION REQUIRED.");
                 return Err(error);
             }
-        } else if terminals_requested || evdev_apps_requested {
-            println!("The evdev app fallback was not configured because a real IBus insertion was not verified.");
-            println!("{}", runnable_cli_text("After verifying a harmless expansion in a disposable text field, configure settings.raw_capture_apps and rerun `wayexpand setup --backend ibus --evdev-apps`."));
+            println!("SETUP RESULT: CONFIGURED, UNVERIFIED (evdev application fallback)");
+            println!("The IBus route and requested evdev fallback are configured and passed service readiness checks. Test an expansion in each listed application before relying on either route there.");
         }
     }
     Ok(())
@@ -749,6 +755,23 @@ fn setup_should_verify_insertion(
     !assume_yes && stdin_is_tty && harmless_tutorial_available
 }
 
+fn should_offer_optional_evdev_prompt(
+    assume_yes: bool,
+    core_route_verified: bool,
+    explicitly_requested: bool,
+) -> bool {
+    !assume_yes && core_route_verified && !explicitly_requested
+}
+
+fn evdev_companion_requested(
+    explicitly_requested: bool,
+    core_route_verified: bool,
+    assume_yes: bool,
+    prompt_accepted: bool,
+) -> bool {
+    explicitly_requested || (!assume_yes && core_route_verified && prompt_accepted)
+}
+
 fn optional_companion_setup_options(
     assume_yes: bool,
     accept_non_atomic_replacement: bool,
@@ -761,10 +784,11 @@ fn optional_companion_setup_options(
         accept_non_atomic_replacement,
         terminals,
         evdev_apps,
-        // A successful IBus insertion does not verify the newly enabled
-        // companion delivery path. Its own trial is required.
+        // The companion can be configured independently of interactive
+        // insertion. A successful IBus insertion does not certify it, so the
+        // result remains explicitly unverified until tested by the user.
         real_insertion_verified: false,
-        verify_insertion: true,
+        verify_insertion: false,
         install_system_integration,
     }
 }
@@ -1398,10 +1422,10 @@ pub(crate) fn live_explain_build_gate(
 #[cfg(test)]
 mod policy_check_tests {
     use super::{
-        ensure_setup_configuration, optional_companion_setup_options, policy_check_findings,
-        setup_backend_label, setup_can_apply_without_prompt, setup_plan_actions,
-        setup_should_stop_for_no_automatic_route, setup_should_verify_insertion,
-        setup_test_trigger,
+        ensure_setup_configuration, evdev_companion_requested, optional_companion_setup_options,
+        policy_check_findings, setup_backend_label, setup_can_apply_without_prompt,
+        setup_plan_actions, setup_should_stop_for_no_automatic_route,
+        setup_should_verify_insertion, setup_test_trigger, should_offer_optional_evdev_prompt,
     };
     use wayexpand_core::{Config, OrganizationPolicy};
 
@@ -1575,11 +1599,30 @@ replacement = "custom"
     }
 
     #[test]
-    fn optional_companion_requires_its_own_insertion_test() {
+    fn optional_companion_does_not_inherit_or_require_insertion_verification() {
         let options = optional_companion_setup_options(false, true, false, true, false);
         assert!(!options.real_insertion_verified);
-        assert!(options.verify_insertion);
+        assert!(!options.verify_insertion);
         assert!(options.evdev_apps);
+    }
+
+    #[test]
+    fn explicit_unattended_companion_setup_is_configured_without_insertion_verification() {
+        assert!(!should_offer_optional_evdev_prompt(true, false, true));
+        assert!(evdev_companion_requested(true, false, true, false));
+        let options = optional_companion_setup_options(true, true, true, false, false);
+        assert!(options.terminals);
+        assert!(!options.verify_insertion);
+        assert!(!options.real_insertion_verified);
+    }
+
+    #[test]
+    fn optional_companion_prompt_requires_a_verified_core_route() {
+        assert!(!should_offer_optional_evdev_prompt(false, false, false));
+        assert!(should_offer_optional_evdev_prompt(false, true, false));
+        assert!(!should_offer_optional_evdev_prompt(false, true, true));
+        assert!(!evdev_companion_requested(false, false, false, true));
+        assert!(evdev_companion_requested(false, true, false, true));
     }
 
     #[test]
