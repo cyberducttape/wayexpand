@@ -78,6 +78,22 @@ fn setup_can_apply_without_prompt(
     assume_yes || apply_requested || stdin_is_tty
 }
 
+fn setup_should_stop_for_no_automatic_route(
+    automatic_backend: &str,
+    existing_backend: Option<&str>,
+    explicit_route_requested: bool,
+    assume_yes: bool,
+    apply_requested: bool,
+    stdin_is_tty: bool,
+) -> bool {
+    automatic_backend == "unavailable"
+        && existing_backend.is_none()
+        && !explicit_route_requested
+        && !assume_yes
+        && !apply_requested
+        && !stdin_is_tty
+}
+
 /// Initialize the CLI setup path from the same reviewed starter library that
 /// `install-check` verifies. Seed only a configuration this invocation found
 /// missing, and use its exact revision as the save guard so a concurrent GUI
@@ -473,6 +489,21 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         println!(
             "\nFor route details, run `wayexpand setup --details` or `wayexpand explain-backend`."
         );
+    }
+    if setup_should_stop_for_no_automatic_route(
+        &automatic.backend,
+        existing_backend,
+        requested_backend.is_some()
+            || requested_mode.is_some()
+            || terminals
+            || evdev_apps
+            || install_system_integration,
+        assume_yes,
+        apply_requested,
+        std::io::stdin().is_terminal(),
+    ) {
+        println!("No automatic typing route is available in this session. You can still use Quick Picker to copy a snippet and paste it yourself. Run `wayexpand setup --mode experimental` only if you want to review an experimental route.");
+        bail!("WX-SETUP-ROUTE-001: setup did not configure an automatic typing route because none is safely available in this session");
     }
     let backend = if let Some(backend) = requested_backend {
         backend
@@ -1379,7 +1410,8 @@ pub(crate) fn live_explain_build_gate(
 mod policy_check_tests {
     use super::{
         ensure_setup_configuration, policy_check_findings, setup_backend_label,
-        setup_can_apply_without_prompt, setup_plan_actions, setup_test_trigger,
+        setup_can_apply_without_prompt, setup_plan_actions,
+        setup_should_stop_for_no_automatic_route, setup_test_trigger,
     };
     use wayexpand_core::{Config, OrganizationPolicy};
 
@@ -1450,6 +1482,53 @@ mod policy_check_tests {
         assert!(setup_can_apply_without_prompt(false, true, false));
         assert!(setup_can_apply_without_prompt(true, false, false));
         assert!(setup_can_apply_without_prompt(false, false, true));
+    }
+
+    #[test]
+    fn setup_without_a_route_explains_copy_fallback_instead_of_reading_closed_stdin() {
+        assert!(setup_should_stop_for_no_automatic_route(
+            "unavailable",
+            None,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!setup_should_stop_for_no_automatic_route(
+            "unavailable",
+            None,
+            false,
+            false,
+            false,
+            true,
+        ));
+        assert!(!setup_should_stop_for_no_automatic_route(
+            "unavailable",
+            None,
+            true,
+            false,
+            false,
+            false,
+        ));
+        assert!(!setup_should_stop_for_no_automatic_route(
+            "unavailable",
+            None,
+            false,
+            true,
+            false,
+            false,
+        ));
+        assert!(!setup_should_stop_for_no_automatic_route(
+            "ibus", None, false, false, false, false,
+        ));
+        assert!(!setup_should_stop_for_no_automatic_route(
+            "unavailable",
+            Some("ibus"),
+            false,
+            false,
+            false,
+            false,
+        ));
     }
 
     #[test]
