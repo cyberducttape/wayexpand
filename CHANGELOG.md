@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- COSMIC output that types or pastes (the virtual keyboard, uinput and
+  paste routes) works again. Withholding COSMIC's app identity also dropped
+  the window's opaque identifier, so the daemon saw no window at all: it
+  could not confirm the output target and blocked every such expansion, and
+  focus moving between windows went unseen. The tracker now reports that
+  identifier, with no app ID or title. App-filtered snippets still fail
+  closed on COSMIC, and output stops when focus moves. The nested COSMIC
+  e2e checks a snippet scoped to the focused app stays unexpanded in place
+  of the app-filter focus scenario.
 - Setup and the GUI find WayExpand's own programs without relying on PATH.
   `wayexpand-ibus`, the CLI the GUI runs and the GUI the GNOME picker
   shortcut starts are now looked for beside the running program first, then
