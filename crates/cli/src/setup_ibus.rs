@@ -3763,7 +3763,7 @@ mod tests {
                 .into_iter()
                 .map(|id| chain::IbusCheck {
                     id,
-                    title: id.into(),
+                    title: id,
                     state: chain::IbusCheckState::Pass,
                     problem_id: None,
                     detail: "ready".into(),

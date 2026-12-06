@@ -875,16 +875,28 @@ pub(crate) enum RollbackOutcome {
 fn roll_back_journal_at(path: &Path, journal: &RouteJournal) -> Result<RollbackOutcome> {
     let current_session = SessionIdentity::capture();
     let graphical_session = crate::setup_service::in_graphical_session();
-    let (same_session, reversals) = recovery_plan(journal, &current_session, graphical_session);
-    if !same_session && graphical_session {
+    let (same_session, mut reversals) = recovery_plan(journal, &current_session, graphical_session);
+    let must_restart_previous = reversals
+        .iter()
+        .any(|reversal| matches!(reversal, Reversal::StartPrevious(_)));
+    let mut environment_refresh_error = None;
+    if !same_session && graphical_session && must_restart_previous {
         // The values saved in a cross-session journal belong to an obsolete
-        // compositor. Publish the current session's values before restoring
-        // or starting any service, so a later failure cannot leave login
-        // recovery repeatedly targeting stale sockets.
-        crate::setup_service::sync_session_environment().context(
-            "could not refresh the current graphical session environment before recovery",
-        )?;
+        // compositor. Publish the current session's values before starting
+        // the restored service. If that cannot be done (for example, another
+        // graphical session makes the shared manager environment ambiguous),
+        // still restore persistent service selection below. Leave the route
+        // stopped for this session; its next login refresh can start it with
+        // a valid environment. Returning early here used to leave the
+        // attempted route enabled and the previous route disabled forever.
+        if let Err(error) = crate::setup_service::sync_session_environment() {
+            environment_refresh_error = Some(error);
+        }
     }
+    let current_environment_ready = environment_refresh_error.is_none();
+    let deferred_session_restart = !same_session
+        && graphical_session
+        && defer_cross_session_restart(&mut reversals, current_environment_ready);
     if reversals.is_empty() {
         remove_journal_at(path)?;
         println!("WAYEXPAND_SETUP_ROLLBACK=not_needed");
@@ -893,6 +905,14 @@ fn roll_back_journal_at(path: &Path, journal: &RouteJournal) -> Result<RollbackO
     let target = journal.target.as_str();
     let mut failures = Vec::new();
     for reversal in reversals {
+        if deferred_session_restart
+            && matches!(
+                reversal,
+                Reversal::StartPrevious(_) | Reversal::VerifyPrevious
+            )
+        {
+            continue;
+        }
         let result = match &reversal {
             Reversal::StopTarget => ensure(
                 &["--user", "stop", target],
@@ -921,6 +941,11 @@ fn roll_back_journal_at(path: &Path, journal: &RouteJournal) -> Result<RollbackO
             failures.push(format!("{error:#}"));
         }
     }
+    if let Some(error) = environment_refresh_error {
+        failures.push(format!(
+            "the previous route's persistent selection was restored, but its service was not started because this session's environment could not be synchronized ({error:#}); the recovery record is retained"
+        ));
+    }
     if failures.is_empty() {
         remove_journal_at(path)?;
         println!("WAYEXPAND_SETUP_ROLLBACK=restored");
@@ -930,6 +955,12 @@ fn roll_back_journal_at(path: &Path, journal: &RouteJournal) -> Result<RollbackO
         Ok(RollbackOutcome::Restored)
     } else {
         println!("WAYEXPAND_SETUP_ROLLBACK=incomplete");
+        if deferred_session_restart && failures.len() == 1 {
+            bail!(
+                "{}. The previous route is selected for the next login; once the desktop session environment is available, run `wayexpand setup --recover` or `wayexpand setup --sync-session` to start it",
+                failures.join("; ")
+            );
+        }
         bail!(
             "{}. The record of what remains to undo is kept; run `wayexpand setup --recover` to retry",
             failures.join("; ")
@@ -959,6 +990,28 @@ fn recovery_plan(
         });
     }
     (same_session, reversals)
+}
+
+/// Remove service start/verification from an interrupted rollback when the
+/// current session's manager environment cannot be established. Persistent
+/// enablement must still be restored so the failed route switch does not
+/// strand the user without their previous route.
+fn defer_cross_session_restart(reversals: &mut Vec<Reversal>, environment_ready: bool) -> bool {
+    if environment_ready {
+        return false;
+    }
+    let has_restart = reversals
+        .iter()
+        .any(|reversal| matches!(reversal, Reversal::StartPrevious(_)));
+    if has_restart {
+        reversals.retain(|reversal| {
+            !matches!(
+                reversal,
+                Reversal::StartPrevious(_) | Reversal::VerifyPrevious
+            )
+        });
+    }
+    has_restart
 }
 
 /// The systemctl calls that put `unit` back to `previous`. Persistent and
@@ -1200,6 +1253,48 @@ mod tests {
         assert!(!graphical
             .iter()
             .any(|step| matches!(step, Reversal::RestoreEnvironment)));
+    }
+
+    #[test]
+    fn cross_session_recovery_can_restore_persistent_selection_without_stale_restart() {
+        let previous = vec![state("wayexpand-evdev.service", "enabled", true)];
+        let mut transaction = journal(
+            previous,
+            &[
+                Step::EnvironmentChanged,
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        );
+        let mut recorded = transaction.session_identity.clone().unwrap();
+        recorded.boot_id = Some("boot-old".into());
+        recorded.session_id = Some("old-session".into());
+        transaction.session_identity = Some(recorded);
+        let current = SessionIdentity {
+            boot_id: Some("boot-new".into()),
+            session_id: Some("new-session".into()),
+            session_type: Some("wayland".into()),
+            runtime_dir: Some("/run/user/1000".into()),
+            wayland_display: Some("wayland-1".into()),
+            display: None,
+            compositor_signature: None,
+            sockets: BTreeMap::new(),
+        };
+
+        let (_, mut reversals) = recovery_plan(&transaction, &current, true);
+        let deferred = defer_cross_session_restart(&mut reversals, false);
+
+        assert!(deferred);
+        assert!(!reversals.iter().any(|reversal| matches!(
+            reversal,
+            Reversal::RestoreEnvironment | Reversal::StartPrevious(_) | Reversal::VerifyPrevious
+        )));
+        assert!(reversals.contains(&Reversal::RestoreOtherEnablement(
+            "wayexpand-evdev.service".into(),
+            "enabled".into(),
+        )));
+        assert!(reversals.contains(&Reversal::RestoreTargetEnablement(None)));
     }
 
     #[test]
