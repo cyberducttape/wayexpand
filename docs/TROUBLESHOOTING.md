@@ -594,7 +594,12 @@ remains best-effort; it does not prove which surface receives keyboard input.
 systemctl --user show-environment | grep -E 'SWAYSOCK|HYPRLAND_INSTANCE_SIGNATURE|NIRI_SOCKET|LABWC_PID|XDG_CURRENT_DESKTOP|WAYEXPAND_SEAT'
 ```
 
-**Fix:** add one line to the compositor config, then log in again:
+`wayexpand setup --backend input-method` (or `evdev`), run from a terminal
+inside the desktop session, gives the service this session's variables for
+the current login, including `DISPLAY` and `XAUTHORITY` in X11 sessions, and
+removes stale display, desktop-identity and compositor variables from another
+session. It prints what it changed. To keep compositor IPC variables after you log in
+again, add one line to the compositor config:
 
 ```sh
 # Sway (~/.config/sway/config); many distributions ship this already

@@ -697,7 +697,8 @@ run_gtk_ibus_case() {
     fi
     gtk_pid=$!
     if [ -f "$status_file" ]; then
-        cp "$status_file" "$E2E_WORK/ibus-context-before-$case_name.json"
+        snapshot_ibus_status "$status_file" \
+            "$E2E_WORK/ibus-context-before-$case_name.json"
     fi
     input_status=0
     keycode_probe=false
@@ -711,7 +712,8 @@ run_gtk_ibus_case() {
         "$marker" "$ready_marker" "$keycode_probe" "$keycode_layout" || input_status=$?
     if [ "$input_status" -ne 0 ]; then
         if [ -f "$status_file" ]; then
-            cp "$status_file" "$E2E_WORK/ibus-context-after-$case_name.json"
+            snapshot_ibus_status "$status_file" \
+                "$E2E_WORK/ibus-context-after-$case_name.json"
         fi
         kill "$gtk_pid" 2>/dev/null || true
         wait "$gtk_pid" 2>/dev/null || true
@@ -733,7 +735,8 @@ run_gtk_ibus_case() {
         exit 1
     fi
     if [ -f "$status_file" ]; then
-        cp "$status_file" "$E2E_WORK/ibus-context-after-$case_name.json"
+        snapshot_ibus_status "$status_file" \
+            "$E2E_WORK/ibus-context-after-$case_name.json"
     fi
     gtk_status=0
     wait "$gtk_pid" || gtk_status=$?
@@ -788,6 +791,19 @@ PY
         exit 1
     fi
     log "pass gnome-gtk-$case_name $(cat "$test_log")"
+}
+
+# The IBus service atomically replaces its diagnostics file while each GTK
+# case is running. GNU cp may fail if the source inode is replaced during the
+# copy; opening and reading the old inode once gives a consistent snapshot.
+snapshot_ibus_status() {
+    python3 - "$1" "$2" <<'PY'
+import pathlib
+import sys
+
+source, destination = map(pathlib.Path, sys.argv[1:])
+destination.write_bytes(source.read_bytes())
+PY
 }
 
 run_terminal_x11_baseline() {

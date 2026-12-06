@@ -685,7 +685,12 @@ mod tests {
         fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
             for (index, character) in text.chars().enumerate() {
                 if index == self.switch_after {
-                    self.focus_sender.send(window("w2")).unwrap();
+                    self.focus_sender
+                        .send_with_identity(
+                            window("w2"),
+                            wayexpand_core::WindowIdentitySource::ResourceClass,
+                        )
+                        .unwrap();
                     // Model the daemon draining the tracker and advancing
                     // its current-focus baseline while this output remains
                     // in flight. The transaction checkpoint must retain the
@@ -710,7 +715,12 @@ mod tests {
         guard.set_mode(CompatibilityMode::TrackedFocus);
         let (sender, receiver) = window_update_channel();
         guard.set_witness(Some(receiver.focus_witness()));
-        sender.send(window("w1")).unwrap();
+        sender
+            .send_with_identity(
+                window("w1"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
         let typed = Arc::new(Mutex::new(String::new()));
         let mut injector = AssuredInjector::wrap(
@@ -749,7 +759,12 @@ mod tests {
         consent_guard.set_mode(CompatibilityMode::TrackedFocus);
         let (consent_sender, consent_receiver) = window_update_channel();
         consent_guard.set_witness(Some(consent_receiver.focus_witness()));
-        consent_sender.send(window("window-a")).unwrap();
+        consent_sender
+            .send_with_identity(
+                window("window-a"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         consent_guard.set_stamp(consent_receiver.try_recv_stamped().unwrap().1);
         consent_guard.begin_output_transaction();
         let consent_checkpoint = GuardState::focus_checkpoint(Arc::clone(&consent_guard));
@@ -770,7 +785,12 @@ mod tests {
         focus_guard.set_mode(CompatibilityMode::UntrackedFocus);
         let (focus_sender, focus_receiver) = window_update_channel();
         focus_guard.set_witness(Some(focus_receiver.focus_witness()));
-        focus_sender.send(window("window-a")).unwrap();
+        focus_sender
+            .send_with_identity(
+                window("window-a"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         focus_guard.set_stamp(focus_receiver.try_recv_stamped().unwrap().1);
         focus_guard.begin_output_transaction();
         let focus_checkpoint = GuardState::focus_checkpoint(Arc::clone(&focus_guard));
@@ -785,15 +805,30 @@ mod tests {
         guard.set_mode(CompatibilityMode::TrackedFocus);
         let (sender, receiver) = window_update_channel();
         guard.set_witness(Some(receiver.focus_witness()));
-        sender.send(window("window-a")).unwrap();
+        sender
+            .send_with_identity(
+                window("window-a"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
 
         // The reactor queues a transaction for window-a, then focus changes
         // before the serialized worker begins it. Even if focus returns to
         // window-a before the worker runs, the witness sequence records that
         // the queued transaction crossed a target boundary.
-        sender.send(window("window-b")).unwrap();
-        sender.send(window("window-a")).unwrap();
+        sender
+            .send_with_identity(
+                window("window-b"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
+        sender
+            .send_with_identity(
+                window("window-a"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.begin_output_transaction();
 
         let checkpoint = GuardState::focus_checkpoint(guard);
@@ -856,7 +891,12 @@ mod tests {
         guard.set_mode(CompatibilityMode::TrackedFocus);
         let (sender, receiver) = window_update_channel();
         guard.set_witness(Some(receiver.focus_witness()));
-        sender.send(window("window-a")).unwrap();
+        sender
+            .send_with_identity(
+                window("window-a"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
         let (inner, typed) = guarded(&guard, ReplacementGuarantee::BestEffort);
         let mut injector = RevokeConsentAfterPreflight { inner, guard };
@@ -913,7 +953,12 @@ mod tests {
         guard.set_mode(CompatibilityMode::TrackedFocus);
         let (sender, receiver) = window_update_channel();
         guard.set_witness(Some(receiver.focus_witness()));
-        sender.send(window("window-a")).unwrap();
+        sender
+            .send_with_identity(
+                window("window-a"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
         assert!(
             ExpansionEngine::apply(injector.as_mut(), &expansion(":sig")).is_output_acknowledged()
@@ -923,9 +968,52 @@ mod tests {
 
         // The same tracker witness invalidates the old target even before
         // the reactor publishes a new stamp. No second erase may be issued.
-        sender.send(window("window-b")).unwrap();
+        sender
+            .send_with_identity(
+                window("window-b"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         let outcome = ExpansionEngine::apply(injector.as_mut(), &expansion(":sig"));
         assert!(refused_before_typing(&outcome), "{outcome}");
+        assert_eq!(*typed.lock().unwrap(), admitted_output);
+    }
+
+    #[test]
+    fn a_replacement_loses_admission_when_the_same_window_loses_keyboard_confirmation() {
+        let guard = Arc::new(GuardState::default());
+        guard.set_mode(CompatibilityMode::TrackedFocus);
+        let (mut injector, typed) = guarded(&guard, ReplacementGuarantee::BestEffort);
+        let (sender, receiver) = window_update_channel();
+        guard.set_witness(Some(receiver.focus_witness()));
+        sender
+            .send_with_identity(
+                window("w1"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
+        guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
+        assert!(
+            ExpansionEngine::apply(injector.as_mut(), &expansion(":sig")).is_output_acknowledged()
+        );
+        let admitted_output = typed.lock().unwrap().clone();
+
+        // Same app and instance, but the tracker can no longer confirm the
+        // window owns the keyboard (a launcher or layer surface may).
+        sender
+            .send_with_identity(
+                window("w1"),
+                wayexpand_core::WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus,
+            )
+            .unwrap();
+        let outcome = ExpansionEngine::apply(injector.as_mut(), &expansion(":sig"));
+        assert!(refused_before_typing(&outcome), "{outcome}");
+        assert_eq!(guard.last_refusal(), Some(Refusal::FocusChanged));
+        // Re-stamping under the weak identity does not restore admission.
+        guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
+        let outcome = ExpansionEngine::apply(injector.as_mut(), &expansion(":sig"));
+        assert!(refused_before_typing(&outcome), "{outcome}");
+        assert_eq!(guard.last_refusal(), Some(Refusal::FocusUnconfirmed));
         assert_eq!(*typed.lock().unwrap(), admitted_output);
     }
 
@@ -943,7 +1031,12 @@ mod tests {
         // A tracker that confirms the exact window the engine reflects.
         let (sender, receiver) = window_update_channel();
         guard.set_witness(Some(receiver.focus_witness()));
-        sender.send(window("w1")).unwrap();
+        sender
+            .send_with_identity(
+                window("w1"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
         assert!(
             ExpansionEngine::apply(injector.as_mut(), &expansion(":sig")).is_output_acknowledged()
@@ -961,13 +1054,23 @@ mod tests {
             guard.set_mode(mode);
             let (sender, receiver) = window_update_channel();
             guard.set_witness(Some(receiver.focus_witness()));
-            sender.send(window("w1")).unwrap();
+            sender
+                .send_with_identity(
+                    window("w1"),
+                    wayexpand_core::WindowIdentitySource::ResourceClass,
+                )
+                .unwrap();
             guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
             let (mut injector, typed) = guarded(&guard, ReplacementGuarantee::BestEffort);
 
             // Focus moves (for example during the key-release wait) before
             // the reactor has even received the new snapshot.
-            sender.send(window("w2")).unwrap();
+            sender
+                .send_with_identity(
+                    window("w2"),
+                    wayexpand_core::WindowIdentitySource::ResourceClass,
+                )
+                .unwrap();
             let outcome = ExpansionEngine::apply(injector.as_mut(), &expansion(":sig"));
 
             assert!(refused_before_typing(&outcome), "{mode:?}: {outcome}");

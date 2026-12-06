@@ -83,6 +83,11 @@ pub struct XTestInjector {
     pending_xtest: Vec<SequenceNumber>,
     checkpoint: Option<OutputCheckpoint>,
     progress: usize,
+    /// Units (one erased grapheme or one typed character) whose XTEST
+    /// requests were sent but not yet confirmed, each with the end of its
+    /// requests in `pending_xtest`. They count as progress only after a
+    /// sync shows every request they made succeeded.
+    submitted_units: Vec<(OutputUnit, usize)>,
     unsynced: usize,
 }
 
@@ -112,6 +117,7 @@ impl XTestInjector {
             pending_xtest: Vec::new(),
             checkpoint: None,
             progress: 0,
+            submitted_units: Vec::new(),
             unsynced: 0,
         })
     }
@@ -192,14 +198,39 @@ impl XTestInjector {
             .map_err(protocol)?;
         self.unsynced = 0;
         let mut first_error = None;
-        for sequence in self.pending_xtest.drain(..) {
+        for (index, sequence) in self.pending_xtest.drain(..).enumerate() {
             if let Err(error) = self.conn.check_for_error(sequence) {
                 if first_error.is_none() {
-                    first_error = Some(error);
+                    first_error = Some((index, error));
                 }
             }
         }
-        first_error.map_or(Ok(()), |error| Err(protocol(error)))
+        // Confirm, in order, the units whose every request came before the
+        // first failure. Later units are not reported delivered: progress
+        // stays at what the server is known to have accepted.
+        let failed_at = first_error.as_ref().map(|(index, _)| *index);
+        for (unit, end) in std::mem::take(&mut self.submitted_units) {
+            if failed_at.is_some_and(|failed| end > failed) {
+                break;
+            }
+            self.confirm(unit);
+        }
+        first_error.map_or(Ok(()), |(_, error)| Err(protocol(error)))
+    }
+
+    /// Note a unit whose requests were all just sent.
+    fn submit(&mut self, unit: OutputUnit) {
+        self.submitted_units.push((unit, self.pending_xtest.len()));
+    }
+
+    fn confirm(&mut self, unit: OutputUnit) {
+        self.progress += 1;
+        if let Some(checkpoint) = &self.checkpoint {
+            match unit {
+                OutputUnit::Erased => checkpoint.record_erasure(1),
+                OutputUnit::Inserted => checkpoint.record_insertion(1),
+            }
+        }
     }
 
     fn tap(
@@ -223,6 +254,13 @@ impl XTestInjector {
         }
         result?;
         self.unsynced += 1;
+        Ok(())
+    }
+
+    /// Sync once enough taps are outstanding. Called after a tap's unit is
+    /// submitted, never inside `tap`, so a unit the server confirms here is
+    /// always on record to be counted.
+    fn sync_if_due(&mut self) -> Result<(), InjectorError> {
         if self.unsynced >= SYNC_EVERY {
             self.sync()?;
         }
@@ -396,12 +434,36 @@ impl XTestInjector {
                     self.tap(keycode, None, None)?;
                 }
             }
-            self.progress += 1;
-            if let Some(checkpoint) = &self.checkpoint {
-                checkpoint.record_insertion(1);
-            }
+            self.submit(OutputUnit::Inserted);
+            self.sync_if_due()?;
         }
         self.sync()
+    }
+
+    fn erase_graphemes(&mut self, trigger: &str) -> Result<(), InjectorError> {
+        self.ensure_layout()?;
+        let backspace = self.layout().backspace;
+        let count = unicode_segmentation::UnicodeSegmentation::graphemes(trigger, true).count();
+        for _ in 0..count {
+            self.check()?;
+            self.tap(backspace, None, None)?;
+            self.submit(OutputUnit::Erased);
+            self.sync_if_due()?;
+        }
+        self.sync()
+    }
+
+    /// After output stopped early, learn from the server which of the
+    /// units already sent were accepted, so progress is neither lost nor
+    /// overstated; the original error is kept.
+    fn confirm_after_failure(
+        &mut self,
+        result: Result<(), InjectorError>,
+    ) -> Result<(), InjectorError> {
+        if result.is_err() && !self.submitted_units.is_empty() {
+            let _ = self.sync();
+        }
+        result
     }
 
     fn clear_spares(&mut self) {
@@ -637,6 +699,12 @@ fn error(message: impl Into<String>) -> InjectorError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputUnit {
+    Erased,
+    Inserted,
+}
+
 fn protocol(error: impl std::fmt::Display) -> InjectorError {
     InjectorError {
         backend: BACKEND_NAME,
@@ -707,6 +775,7 @@ impl TextInjector for XTestInjector {
 
     fn reset_output_progress(&mut self) {
         self.progress = 0;
+        self.submitted_units.clear();
     }
 
     fn output_progress(&self) -> wayexpand_core::OutputProgress {
@@ -717,22 +786,13 @@ impl TextInjector for XTestInjector {
     }
 
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {
-        self.ensure_layout()?;
-        let backspace = self.layout().backspace;
-        let count = unicode_segmentation::UnicodeSegmentation::graphemes(trigger, true).count();
-        for _ in 0..count {
-            self.check()?;
-            self.tap(backspace, None, None)?;
-            self.progress += 1;
-            if let Some(checkpoint) = &self.checkpoint {
-                checkpoint.record_erasure(1);
-            }
-        }
-        self.sync()
+        let result = self.erase_graphemes(trigger);
+        self.confirm_after_failure(result)
     }
 
     fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
-        self.type_text(text)
+        let result = self.type_text(text);
+        self.confirm_after_failure(result)
     }
 
     /// One tap of a key by Linux evdev code (X keycodes are evdev + 8).
@@ -747,6 +807,7 @@ impl TextInjector for XTestInjector {
         let left = self.layout().left;
         for _ in 0..count {
             self.tap(left, None, None)?;
+            self.sync_if_due()?;
         }
         self.sync()
     }
@@ -911,6 +972,67 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_progress_counts_only_units_confirmed_before_a_failed_request() {
+        let mut injector = xvfb_injector();
+        let checkpoint = OutputCheckpoint::default();
+        injector.set_output_checkpoint(checkpoint.clone());
+        let a = injector.layout().chars[&'a'];
+        // One unit delivered, then a request the server rejects, then a
+        // unit sent after it: only the first may be reported.
+        injector.tap(a.keycode, None, None).unwrap();
+        injector.submit(OutputUnit::Inserted);
+        injector.key(0, true).unwrap();
+        injector.tap(a.keycode, None, None).unwrap();
+        injector.submit(OutputUnit::Inserted);
+        assert_eq!(
+            checkpoint.progress().inserted_units,
+            0,
+            "nothing before a sync"
+        );
+        assert!(injector.sync().is_err());
+        assert_eq!(checkpoint.progress().inserted_units, 1);
+        // A clean batch confirms everything it sent.
+        injector.insert("aa").unwrap();
+        assert_eq!(checkpoint.progress().inserted_units, 3);
+    }
+
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_progress_is_exact_around_the_batch_sync_boundary() {
+        // A rejected request just before, at, and just after the automatic
+        // sync: every unit confirmed before it is counted, none after it.
+        for failed_after in [SYNC_EVERY - 1, SYNC_EVERY, SYNC_EVERY + 1] {
+            let mut injector = xvfb_injector();
+            let checkpoint = OutputCheckpoint::default();
+            injector.set_output_checkpoint(checkpoint.clone());
+            let a = injector.layout().chars[&'a'];
+            let mut result = Ok(());
+            for unit in 0..SYNC_EVERY + 3 {
+                if unit == failed_after {
+                    injector.key(0, true).unwrap();
+                }
+                result = injector
+                    .tap(a.keycode, None, None)
+                    .map(|()| injector.submit(OutputUnit::Inserted))
+                    .and_then(|()| injector.sync_if_due());
+                if result.is_err() {
+                    break;
+                }
+            }
+            if result.is_ok() {
+                result = injector.sync();
+            }
+            assert!(result.is_err(), "failure after {failed_after} units");
+            assert_eq!(
+                checkpoint.progress().inserted_units,
+                failed_after,
+                "failure after {failed_after} units"
+            );
+        }
     }
 
     #[test]
