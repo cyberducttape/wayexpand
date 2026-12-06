@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Quick insert's focus generation now advances whenever the core focus stamp
+  moves, not only when the final window differs. A focus round trip (A → B →
+  A), or a window losing and regaining keyboard confirmation, that the
+  daemon sees as one coalesced update still invalidates insert targets
+  issued before it.
 - The replacement guard counts a focused window as exact only when the
   tracker confirms it owns the keyboard, not merely because it has an
   instance ID. A window that keeps its identity but loses that confirmation
