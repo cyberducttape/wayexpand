@@ -1,0 +1,8 @@
+self-hosted-runner:
+  labels:
+    - wayexpand-certification
+    - kde
+    - gnome
+    - sway
+    - hyprland
+    - ubuntu-26.04

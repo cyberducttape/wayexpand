@@ -1,0 +1,1835 @@
+use super::storage::{parent_mode_is_secure, root_managed_parent_owner_allowed};
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn safe_summary_does_not_echo_trigger_contents() {
+    let error = ConfigError::DuplicateTrigger {
+        trigger: "secret-trigger".into(),
+        first: 1,
+        second: 2,
+    };
+    let summary = error.safe_summary();
+    assert!(summary.contains("1"));
+    assert!(summary.contains("2"));
+    assert!(!summary.contains("secret-trigger"));
+}
+
+#[test]
+fn template_analysis_budget_rejects_generation_independent_of_expansion_order() {
+    const EXPANSIONS: usize = 251;
+    const VARIABLES_PER_EXPANSION: usize = 1_000;
+    let replacement = "{{env:TOKEN}}".repeat(VARIABLES_PER_EXPANSION);
+    let mut source = String::with_capacity(EXPANSIONS * (replacement.len() + 160));
+    source.push_str("[settings]\ntemplate_env = [\"TOKEN\"]\n\n");
+    for index in 0..EXPANSIONS {
+        source.push_str(&format!(
+            "[[expansion]]\nid = \"00000000-0000-4000-8000-{index:012x}\"\ntrigger = \";item{index}\"\nreplacement = {replacement:?}\nenabled = false\n\n"
+        ));
+    }
+    let mut config: Config = toml::from_str(&source).unwrap();
+    let first_error = config
+        .validate_snapshot()
+        .err()
+        .expect("budget is exceeded");
+    assert!(
+        matches!(first_error, ConfigError::TemplateAnalysisLimit),
+        "expected the template-analysis resource limit"
+    );
+
+    config.expansion.reverse();
+    let reordered_error = config
+        .validate_snapshot()
+        .err()
+        .expect("reordered budget is exceeded");
+    assert!(
+        matches!(reordered_error, ConfigError::TemplateAnalysisLimit),
+        "reordering must reach the same template-analysis resource limit"
+    );
+    assert!(
+        first_error.safe_summary() == reordered_error.safe_summary(),
+        "the resource-limit diagnostic should be stable when entries are reordered"
+    );
+}
+
+#[test]
+fn safe_summary_does_not_echo_untrusted_parent_path() {
+    let error = ConfigError::InsecureParentOwner {
+        path: "/home/user/private/secret-configs".into(),
+        uid: 1234,
+    };
+    let summary = error.safe_summary();
+    assert!(summary.contains("1234"));
+    assert!(!summary.contains("secret-configs"));
+}
+
+#[test]
+fn root_owned_world_writable_parent_mode_is_not_trusted() {
+    // Ownership cannot make a directory safe when its mode grants write
+    // access to group/other users; this is the regression behind the
+    // parent-directory validation fix.
+    assert!(!parent_mode_is_secure(0o0777));
+    assert!(parent_mode_is_secure(0o1777));
+    assert!(parent_mode_is_secure(0o0755));
+}
+
+#[test]
+fn root_managed_configuration_requires_root_owned_parents() {
+    assert!(root_managed_parent_owner_allowed(0));
+    assert!(!root_managed_parent_owner_allowed(1000));
+}
+
+#[test]
+fn unrelated_config_edit_preserves_explicit_default_settings_for_fleet_merge() {
+    use crate::{CompatibilityMode, FleetConfig, OrganizationPolicy};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-config-preserve-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("config.toml");
+    let source = r#"
+[settings]
+compatibility_mode = "off"
+allow_clipboard = false
+
+[[expansion]]
+id = "c7a21bf3-4860-4985-b4e2-841b245d4a12"
+trigger = ";hello"
+replacement = "Hello"
+enabled = true
+"#;
+    Config::save_atomic_text(&path, source).unwrap();
+    let loaded = Config::load_versioned(&path).unwrap();
+    let mut updated = loaded.config.clone();
+    updated.expansion[0].enabled = false;
+
+    updated
+        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
+        .unwrap();
+
+    let reloaded = Config::load_versioned(&path).unwrap();
+    assert!(reloaded.source().contains("compatibility_mode = \"off\""));
+    assert!(reloaded.source().contains("allow_clipboard = false"));
+    let fleet = FleetConfig::load_standard_with_base_source_and_policy(
+        reloaded.config.clone(),
+        reloaded.source(),
+        &OrganizationPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        fleet.config.settings.compatibility_mode,
+        CompatibilityMode::Off
+    );
+    assert!(!fleet.config.settings.allow_clipboard);
+    assert!(!fleet.config.expansion[0].enabled);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shared_mutation_api_distinguishes_explicit_default_from_inheritance() {
+    use crate::{ConfigMutation, SettingKey};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-config-mutation-presence-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("config.toml");
+    Config::save_atomic_text(&path, "# source comment\n").unwrap();
+
+    let loaded = Config::load_versioned(&path).unwrap();
+    Config::apply_mutation_if_revision_matches(
+        &path,
+        &loaded.revision,
+        ConfigMutation::SetSetting {
+            key: SettingKey::CompatibilityMode,
+            value: toml::Value::String("off".into()),
+        },
+    )
+    .unwrap();
+    let explicit = Config::load_versioned(&path).unwrap();
+    assert!(explicit.source().contains("compatibility_mode = \"off\""));
+    assert!(explicit.source().contains("# source comment"));
+
+    Config::apply_mutation_if_revision_matches(
+        &path,
+        &explicit.revision,
+        ConfigMutation::InheritSetting {
+            key: SettingKey::CompatibilityMode,
+        },
+    )
+    .unwrap();
+    let inherited = Config::load_versioned(&path).unwrap();
+    assert!(!inherited.source().contains("compatibility_mode"));
+    assert!(inherited.source().contains("# source comment"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn format_preserving_edit_normalizes_inline_settings_when_mutated() {
+    use crate::CompatibilityMode;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-config-inline-settings-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("config.toml");
+    let source = r#"settings = { compatibility_mode = "off", allow_clipboard = false }
+
+[[expansion]]
+id = "c7a21bf3-4860-4985-b4e2-841b245d4a12"
+trigger = ";hello"
+replacement = "Hello"
+"#;
+    Config::save_atomic_text(&path, source).unwrap();
+    let loaded = Config::load_versioned(&path).unwrap();
+    let mut updated = loaded.config.clone();
+    updated.settings.compatibility_mode = CompatibilityMode::TrackedFocus;
+
+    updated
+        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
+        .unwrap();
+
+    let reloaded = Config::load_versioned(&path).unwrap();
+    assert_eq!(
+        reloaded.config.settings.compatibility_mode,
+        CompatibilityMode::TrackedFocus
+    );
+    assert!(!reloaded.config.settings.allow_clipboard);
+    assert!(reloaded.source().contains("allow_clipboard = false"));
+    assert!(reloaded
+        .source()
+        .contains("compatibility_mode = \"tracked-focus\""));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn format_preserving_expansion_edit_keeps_snippet_comments_and_decor() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-config-expansion-comments-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("config.toml");
+    let source = r#"# Customer production procedures: review before editing.
+[[expansion]]
+id = "c7a21bf3-4860-4985-b4e2-841b245d4a12"
+# Keep this trigger documented for the support team.
+trigger = ";hello"
+replacement = "Hello"
+enabled = true # Disable only during the maintenance window.
+
+# This second snippet has environment-specific operational notes.
+[[expansion]]
+id = "bcdb2ea8-90a2-4706-a66f-8c3b8183a7e4"
+trigger = ";restartdb"
+replacement = "systemctl restart customer-db"
+enabled = true
+"#;
+    Config::save_atomic_text(&path, source).unwrap();
+    let loaded = Config::load_versioned(&path).unwrap();
+    let mut updated = loaded.config.clone();
+    updated.expansion[0].enabled = false;
+
+    updated
+        .save_preserving_source_if_revision_matches(&path, &loaded.revision)
+        .unwrap();
+
+    let reloaded = Config::load_versioned(&path).unwrap();
+    assert!(!reloaded.config.expansion[0].enabled);
+    assert_eq!(reloaded.config.expansion[1].trigger, ";restartdb");
+    for comment in [
+        "Customer production procedures: review before editing.",
+        "Keep this trigger documented for the support team.",
+        "Disable only during the maintenance window.",
+        "second snippet has environment-specific operational notes.",
+    ] {
+        assert!(
+            reloaded.source().contains(comment),
+            "missing comment: {comment}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn generic_config_save_requires_admin_for_root_owned_target() {
+    assert!(root_owned_target_requires_admin(0, 1000));
+    assert!(!root_owned_target_requires_admin(0, 0));
+    assert!(!root_owned_target_requires_admin(1000, 1000));
+    assert!(!root_owned_target_requires_admin(1001, 1000));
+}
+
+#[test]
+fn root_owned_config_below_user_owned_directory_is_rejected() {
+    let uid = rustix::process::geteuid().as_raw();
+    let parent = std::env::temp_dir().join(format!(
+        "wayexpand-root-config-parent-{}-{}",
+        std::process::id(),
+        EXPANSION_ID_FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&parent).unwrap();
+    if uid != 0 {
+        assert!(matches!(
+            validate_root_managed_parent_chain(&parent.join("expansions.toml")),
+            Err(ConfigError::InsecureParentOwner { uid: owner, .. }) if owner == uid
+        ));
+    }
+    fs::remove_dir(parent).unwrap();
+}
+
+#[test]
+fn propagate_case_uppercase_variant_colliding_with_another_trigger_is_rejected() {
+    // `:sig` with propagate_case generates the matcher variant `:SIG`,
+    // which collides with the second expansion's literal `:SIG`
+    // trigger even though neither configured `trigger` string is a
+    // literal duplicate of the other.
+    let error = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ":sig"
+        replacement = "regards"
+        propagate_case = true
+
+        [[expansion]]
+        trigger = ":SIG"
+        replacement = "something else"
+        "#,
+    )
+    .unwrap_err();
+    assert!(matches!(error, ConfigError::DuplicateTrigger { .. }));
+}
+
+#[test]
+fn propagate_case_capitalized_variant_colliding_with_another_trigger_is_rejected() {
+    // `:sig` with propagate_case also generates `:Sig` (capitalized).
+    let error = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ":sig"
+        replacement = "regards"
+        propagate_case = true
+
+        [[expansion]]
+        trigger = ":Sig"
+        replacement = "something else"
+        "#,
+    )
+    .unwrap_err();
+    assert!(matches!(error, ConfigError::DuplicateTrigger { .. }));
+}
+
+#[test]
+fn propagate_case_without_collision_is_accepted() {
+    let config = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ":sig"
+        replacement = "regards"
+        propagate_case = true
+
+        [[expansion]]
+        trigger = ":unrelated"
+        replacement = "something else"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(config.expansion.len(), 2);
+}
+
+#[test]
+fn save_atomic_replaces_a_valid_configuration_and_keeps_private_mode() {
+    let path =
+        std::env::temp_dir().join(format!("wayexpand-config-save-{}.toml", std::process::id()));
+    fs::write(
+        &path,
+        "[[expansion]]\ntrigger = \":x\"\nreplacement = \"old\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config = Config::load(&path).unwrap();
+    config.expansion[0].replacement = "new".into();
+    config.save_atomic(&path).unwrap();
+    let reloaded = Config::load(&path).unwrap();
+    assert_eq!(reloaded.expansion[0].replacement, "new");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn versioned_load_uses_one_source_snapshot_and_rejects_stale_save() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-config-revision-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let source =
+        "# retained source snapshot\n[[expansion]]\ntrigger = \":x\"\nreplacement = \"old\"\n";
+    fs::write(&path, source).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let loaded = Config::load_versioned(&path).unwrap();
+    assert_ne!(loaded.source(), source);
+    assert!(loaded.source().contains("id = "));
+    let reloaded = Config::load_versioned(&path).unwrap();
+    assert_eq!(
+        loaded.config.expansion[0].id,
+        reloaded.config.expansion[0].id
+    );
+    let mut stale_candidate = loaded.config.clone();
+    stale_candidate.expansion[0].replacement = "stale edit".into();
+
+    let mut external = loaded.config.clone();
+    external.expansion[0].replacement = "external edit".into();
+    external.save_atomic(&path).unwrap();
+    let error = stale_candidate
+        .save_atomic_if_revision_matches(&path, &loaded.revision)
+        .unwrap_err();
+    assert!(matches!(error, ConfigError::RevisionConflict));
+    assert_eq!(
+        Config::load(&path).unwrap().expansion[0].replacement,
+        "external edit"
+    );
+
+    let filename = path.file_name().unwrap().to_string_lossy();
+    let lock_path = path.with_file_name(format!(".{filename}.wayexpand.lock"));
+    fs::remove_file(path).unwrap();
+    fs::remove_file(lock_path).unwrap();
+}
+
+#[test]
+fn source_revision_check_detects_edits_without_reparsing_them() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-config-source-revision-{}-{}.toml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::write(
+        &path,
+        "[[expansion]]\nid = '00000000-0000-4000-8000-000000000001'\ntrigger = ':x'\nreplacement = 'old'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let loaded = Config::load_versioned(&path).unwrap();
+    assert!(Config::source_matches_revision(&path, &loaded.revision).unwrap());
+
+    fs::write(&path, "this is malformed TOML = [\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!Config::source_matches_revision(&path, &loaded.revision).unwrap());
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn conditional_save_reports_reintroduced_legacy_content_as_conflict() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-config-legacy-conflict-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let legacy = "[[expansion]]\ntrigger = \":x\"\nreplacement = \"old\"\n";
+    fs::write(&path, legacy).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let loaded = Config::load_versioned(&path).unwrap();
+
+    // Another tool writes legacy (ID-less) content back.
+    fs::write(&path, legacy).unwrap();
+    let started = std::time::Instant::now();
+    let error = loaded
+        .config
+        .save_atomic_if_revision_matches(&path, &loaded.revision)
+        .unwrap_err();
+    assert!(matches!(error, ConfigError::RevisionConflict), "{error:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "the save must not wait on its own lock"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn legacy_config_in_unwritable_directory_loads_with_in_memory_ids() {
+    if rustix::process::geteuid().is_root() {
+        return; // root bypasses directory permissions
+    }
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-config-readonly-legacy-{}",
+        std::process::id()
+    ));
+    let _ = fs::set_permissions(&directory, fs::Permissions::from_mode(0o700));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join("expansions.toml");
+    let legacy = "[[expansion]]\ntrigger = \":x\"\nreplacement = \"old\"\n";
+    fs::write(&path, legacy).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let loaded = Config::load_versioned(&path);
+    let reloaded = Config::load_versioned(&path);
+
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let loaded = loaded.unwrap();
+    let reloaded = reloaded.unwrap();
+    assert_eq!(loaded.config.expansion[0].trigger, ":x");
+    assert!(!loaded.config.expansion[0].id.is_empty());
+    assert_eq!(
+        loaded.config.expansion[0].id,
+        reloaded.config.expansion[0].id
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+    fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn legacy_id_migration_only_adds_ids_and_preserves_source_semantics() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-config-legacy-preserve-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("expansions.toml");
+    let original = "[settings]\ncompatibility_mode = \"off\"\nallow_clipboard = false\n\n# My production troubleshooting command\n[[expansion]]\ntrigger = \";health\"\nreplacement = \"systemctl --failed\"\n";
+    fs::write(&path, original).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let loaded = Config::load_versioned(&path).unwrap();
+    let migrated = fs::read_to_string(&path).unwrap();
+
+    assert!(migrated.contains("compatibility_mode = \"off\""));
+    assert!(migrated.contains("allow_clipboard = false"));
+    assert!(migrated.contains("# My production troubleshooting command"));
+    assert!(migrated.contains("trigger = \";health\""));
+    assert!(migrated.contains("replacement = \"systemctl --failed\""));
+    assert!(migrated.contains(&format!("id = \"{}\"", loaded.config.expansion[0].id)));
+    assert!(!migrated.contains("max_buffer_chars"));
+    assert!(!migrated.contains("raw_capture_fallback_enabled"));
+    assert_eq!(loaded.source(), migrated);
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn concurrent_legacy_loaders_converge_on_persisted_ids() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-config-concurrent-legacy-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let filename = path.file_name().unwrap().to_string_lossy().into_owned();
+    let lock_path = path.with_file_name(format!(".{filename}.wayexpand.lock"));
+    let _ = fs::remove_file(&lock_path);
+    fs::write(
+        &path,
+        "[[expansion]]\ntrigger = \":first\"\nreplacement = \"one\"\n\
+         [[expansion]]\ntrigger = \":second\"\nreplacement = \"two\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let first_path = path.clone();
+    let first_barrier = barrier.clone();
+    let first = std::thread::spawn(move || {
+        first_barrier.wait();
+        Config::load_versioned(first_path).unwrap()
+    });
+    let second_path = path.clone();
+    let second_barrier = barrier;
+    let second = std::thread::spawn(move || {
+        second_barrier.wait();
+        Config::load_versioned(second_path).unwrap()
+    });
+
+    let first_ids: Vec<_> = first
+        .join()
+        .unwrap()
+        .config
+        .expansion
+        .into_iter()
+        .map(|expansion| expansion.id)
+        .collect();
+    let second_ids: Vec<_> = second
+        .join()
+        .unwrap()
+        .config
+        .expansion
+        .into_iter()
+        .map(|expansion| expansion.id)
+        .collect();
+    assert_eq!(first_ids, second_ids);
+    assert!(first_ids.iter().all(|id| is_uuid(id)));
+
+    let persisted = Config::load_versioned(&path).unwrap();
+    let persisted_ids: Vec<_> = persisted
+        .config
+        .expansion
+        .into_iter()
+        .map(|expansion| expansion.id)
+        .collect();
+    assert_eq!(first_ids, persisted_ids);
+
+    fs::remove_file(path).unwrap();
+    fs::remove_file(lock_path).unwrap();
+}
+
+#[test]
+fn concurrent_conditional_writers_allow_only_one_revision_winner() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-config-concurrent-revision-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let initial =
+        Config::parse("[[expansion]]\ntrigger = \":x\"\nreplacement = \"initial\"\n").unwrap();
+    initial.save_atomic(&path).unwrap();
+    let loaded = Config::load_versioned(&path).unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+
+    let mut first = loaded.config.clone();
+    first.expansion[0].replacement = "first writer".into();
+    let first_barrier = barrier.clone();
+    let first_path = path.clone();
+    let first_revision = loaded.revision.clone();
+    let first = std::thread::spawn(move || {
+        first_barrier.wait();
+        first
+            .save_atomic_if_revision_matches(first_path, &first_revision)
+            .is_ok()
+    });
+
+    let mut second = loaded.config;
+    second.expansion[0].replacement = "second writer".into();
+    let second_barrier = barrier;
+    let second_path = path.clone();
+    let second_revision = loaded.revision;
+    let second = std::thread::spawn(move || {
+        second_barrier.wait();
+        second
+            .save_atomic_if_revision_matches(second_path, &second_revision)
+            .is_ok()
+    });
+
+    assert_ne!(first.join().unwrap(), second.join().unwrap());
+    let saved = Config::load(&path).unwrap();
+    assert!(matches!(
+        saved.expansion[0].replacement.as_str(),
+        "first writer" | "second writer"
+    ));
+    let filename = path.file_name().unwrap().to_string_lossy();
+    let lock_path = path.with_file_name(format!(".{filename}.wayexpand.lock"));
+    fs::remove_file(path).unwrap();
+    fs::remove_file(lock_path).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stable_config_lock_serializes_writers_across_atomic_inode_replacement() {
+    use std::{
+        os::unix::fs::MetadataExt,
+        sync::mpsc,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-config-lock-replacement-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    Config::parse("[[expansion]]\ntrigger = ':x'\nreplacement = 'initial'\n")
+        .unwrap()
+        .save_atomic(&path)
+        .unwrap();
+
+    let filename = path.file_name().unwrap().to_string_lossy();
+    let lock_path = path.with_file_name(format!(".{filename}.wayexpand.lock"));
+    let lock_inode = fs::metadata(&lock_path).unwrap().ino();
+    let target_inode = fs::metadata(&path).unwrap().ino();
+    let held_lock = storage::ConfigWriteLock::acquire(&path).unwrap();
+
+    // Model the lock holder committing a write. This deliberately calls the
+    // low-level atomic replacement while retaining the lock, so the target
+    // inode changes before the competing writer opens the configuration. A
+    // lock attached to the replaceable target inode would not block it.
+    Config::save_atomic_serialized(
+        &path,
+        b"[[expansion]]\ntrigger = ':x'\nreplacement = 'lock holder'\n",
+    )
+    .unwrap();
+    assert_ne!(fs::metadata(&path).unwrap().ino(), target_inode);
+    assert_eq!(fs::metadata(&lock_path).unwrap().ino(), lock_inode);
+
+    let (attempted_tx, attempted_rx) = mpsc::channel();
+    let (saved_tx, saved_rx) = mpsc::channel();
+    let competing_path = path.clone();
+    let competing_writer = std::thread::spawn(move || {
+        attempted_tx.send(()).unwrap();
+        let result = Config::save_atomic_text(
+            &competing_path,
+            "[[expansion]]\ntrigger = ':x'\nreplacement = 'competing writer'\n",
+        );
+        saved_tx.send(result.is_ok()).unwrap();
+    });
+    attempted_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert!(
+        saved_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "the competing writer must wait on the lock surviving target replacement"
+    );
+
+    drop(held_lock);
+    assert!(saved_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+    competing_writer.join().unwrap();
+    assert_eq!(fs::metadata(&lock_path).unwrap().ino(), lock_inode);
+    assert_eq!(
+        Config::load(&path).unwrap().expansion[0].replacement,
+        "competing writer"
+    );
+
+    fs::remove_file(path).unwrap();
+    fs::remove_file(lock_path).unwrap();
+}
+
+#[test]
+fn pre_category_config_without_new_fields_still_parses() {
+    // A config written before `category`/`app_filter` existed: neither
+    // field is present. `#[serde(default)]` must keep this loadable
+    // indefinitely -- an old config file must never fail to parse just
+    // because the schema grew new optional fields.
+    let config = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ":legacy"
+        replacement = "still works"
+        description = "written before category/app_filter existed"
+        tags = ["old"]
+        match_mode = "immediate"
+        enabled = true
+        "#,
+    )
+    .unwrap();
+    let expansion = &config.expansion[0];
+    assert_eq!(expansion.trigger, ":legacy");
+    assert_eq!(expansion.category, "");
+    assert!(expansion.app_filter.is_empty());
+    assert!(is_uuid(&expansion.id));
+}
+
+#[test]
+fn keystroke_limit_defaults_validates_and_is_omitted_at_its_default() {
+    let config = Config::parse("").unwrap();
+    assert_eq!(
+        config.settings.keystroke_max_chars,
+        DEFAULT_KEYSTROKE_MAX_CHARS
+    );
+    assert!(!toml::to_string(&config)
+        .unwrap()
+        .contains("keystroke_max_chars"));
+
+    let config = Config::parse("[settings]\nkeystroke_max_chars = 1000\n").unwrap();
+    assert_eq!(config.settings.keystroke_max_chars, 1000);
+    assert!(toml::to_string(&config)
+        .unwrap()
+        .contains("keystroke_max_chars = 1000"));
+
+    for value in [0, MAX_KEYSTROKE_MAX_CHARS + 1] {
+        let error =
+            Config::parse(&format!("[settings]\nkeystroke_max_chars = {value}\n")).unwrap_err();
+        assert!(matches!(error, ConfigError::InvalidKeystrokeLimit { .. }));
+        assert!(error.safe_summary().contains("keystroke_max_chars"));
+    }
+}
+
+#[test]
+fn generated_expansion_ids_are_unique_and_round_trip() {
+    let config = Config::parse(
+        "[[expansion]]\ntrigger=':one'\nreplacement='one'\n[[expansion]]\ntrigger=':two'\nreplacement='two'\n",
+    )
+    .unwrap();
+    let first = config.expansion[0].id.clone();
+    let second = config.expansion[1].id.clone();
+    assert!(is_uuid(&first));
+    assert_ne!(first, second);
+
+    let encoded = toml::to_string(&config).unwrap();
+    let decoded = Config::parse(&encoded).unwrap();
+    assert_eq!(decoded.expansion[0].id, first);
+    assert_eq!(decoded.expansion[1].id, second);
+}
+
+#[test]
+fn expansion_ids_must_be_valid_and_unique() {
+    let invalid =
+        Config::parse("[[expansion]]\nid='not-a-uuid'\ntrigger=':one'\nreplacement='one'\n")
+            .unwrap_err();
+    assert!(matches!(
+        invalid,
+        ConfigError::InvalidExpansionId { index: 0 }
+    ));
+
+    let repeated = "[[expansion]]\nid='00000000-0000-4000-8000-000000000001'\ntrigger=':one'\nreplacement='one'\n[[expansion]]\nid='00000000-0000-4000-8000-000000000001'\ntrigger=':two'\nreplacement='two'\n";
+    assert!(matches!(
+        Config::parse(repeated),
+        Err(ConfigError::DuplicateExpansionId {
+            first: 0,
+            second: 1
+        })
+    ));
+}
+
+#[test]
+fn app_filter_rejects_empty_entries_and_excess_count() {
+    let empty_entry = Config::parse(
+        "[[expansion]]\ntrigger = \":x\"\nreplacement = \"y\"\napp_filter = [\"\"]\n",
+    );
+    assert!(matches!(
+        empty_entry,
+        Err(ConfigError::InvalidAppFilter { index: 0 })
+    ));
+
+    let too_many = format!(
+        "[[expansion]]\ntrigger = \":x\"\nreplacement = \"y\"\napp_filter = [{}]\n",
+        (0..MAX_APP_FILTERS + 1)
+            .map(|n| format!("\"app{n}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    assert!(matches!(
+        Config::parse(&too_many),
+        Err(ConfigError::InvalidAppFilter { index: 0 })
+    ));
+}
+
+#[test]
+fn app_filter_operators_and_safe_mode_are_explicit() {
+    let exact = Config::parse(
+        "[[expansion]]\ntrigger = ':x'\nreplacement = 'y'\napp_filter = ['app_id_exact:org.example.Editor']\n",
+    )
+    .unwrap();
+    assert_eq!(
+        exact.expansion[0].app_filter[0],
+        "app_id_exact:org.example.Editor"
+    );
+
+    let weak = Config::parse(
+        "[organization]\nsafe_mode = true\n[[expansion]]\ntrigger = ':x'\nreplacement = 'y'\napp_filter = ['app_id_glob:*editor*']\n",
+    );
+    assert!(matches!(
+        weak,
+        Err(ConfigError::InvalidAppFilter { index: 0 })
+    ));
+
+    let override_config = Config::parse(
+        "[organization]\nsafe_mode = true\nallow_weak_app_filters = true\n[[expansion]]\ntrigger = ':x'\nreplacement = 'y'\napp_filter = ['title_contains:editor']\n",
+    );
+    assert!(override_config.is_ok());
+}
+
+#[test]
+fn executable_path_filters_are_exact_and_reject_unsafe_paths() {
+    let parsed = AppFilter::parse("process_executable_exact:/usr/bin/Konsole").unwrap();
+    assert_eq!(
+        parsed,
+        AppFilter::ProcessExecutableExact("/usr/bin/Konsole".into())
+    );
+    for invalid in [
+        "process_executable_exact:relative/program",
+        "process_executable_exact:/usr/bin/../bin/konsole",
+        "process_executable_exact:/usr/bin/./konsole",
+        "app_id_exact:process-executable:/usr/bin/konsole",
+    ] {
+        assert!(AppFilter::parse(invalid).is_none(), "{invalid}");
+    }
+}
+
+#[test]
+fn process_name_filters_are_explicit_lower_assurance_and_bounded() {
+    assert_eq!(
+        AppFilter::parse("process_name_exact:Konsole"),
+        Some(AppFilter::ProcessNameExact("konsole".into()))
+    );
+    assert!(AppFilter::ProcessNameExact("konsole".into()).is_weak());
+    for invalid in [
+        "process_name_exact:",
+        "process_name_exact:konsole/ssh",
+        "process_name_exact:konsole terminal",
+        "process_name_exact:konsole\nbad",
+        "process_name_exact:konsole😀",
+        "process_name_exact:1234567890123456",
+        "app_id_exact:process-name:konsole",
+    ] {
+        assert!(AppFilter::parse(invalid).is_none(), "{invalid:?}");
+    }
+}
+
+#[test]
+fn safe_mode_applies_weak_identity_policy_to_global_capture_scopes() {
+    let terminal_name = Config::parse(
+        "[organization]\nsafe_mode = true\n[settings]\nterminal_apps = ['process_name_exact:konsole']\n",
+    );
+    assert!(matches!(
+        terminal_name,
+        Err(ConfigError::InvalidTerminalApp { index: 0, .. })
+    ));
+
+    let raw_capture_glob = Config::parse(
+        "[organization]\nsafe_mode = true\n[settings]\nraw_capture_apps = ['app_id_glob:org.example.*']\n",
+    );
+    assert!(matches!(
+        raw_capture_glob,
+        Err(ConfigError::InvalidRawCaptureApp { index: 0, .. })
+    ));
+
+    let explicitly_permitted = Config::parse(
+        "[organization]\nsafe_mode = true\nallow_weak_app_filters = true\n[settings]\nterminal_apps = ['process_name_exact:konsole']\nraw_capture_apps = ['app_id_glob:org.example.*']\n",
+    );
+    assert!(explicitly_permitted.is_ok());
+
+    let mut externally_managed =
+        Config::parse("[settings]\nterminal_apps = ['process_name_exact:konsole']\n").unwrap();
+    let administrator_policy = OrganizationPolicy {
+        safe_mode: true,
+        ..OrganizationPolicy::default()
+    };
+    assert!(matches!(
+        externally_managed.apply_administrator_policy(&administrator_policy),
+        Err(ConfigError::InvalidTerminalApp { index: 0, .. })
+    ));
+}
+
+#[test]
+fn organization_policy_can_require_absolute_command_paths() {
+    let error = Config::parse(
+        r#"
+        [organization]
+        safe_mode = true
+        require_absolute_commands = true
+
+        [[expansion]]
+        trigger = ":git"
+        replacement = ""
+        command = { program = "git", args = ["status"] }
+        "#,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::InvalidCommand { index: 0, .. }
+    ));
+
+    let config = Config::parse(
+        r#"
+        [organization]
+        safe_mode = true
+        require_absolute_commands = true
+
+        [[expansion]]
+        trigger = ":git"
+        replacement = ""
+        command = { program = "/usr/bin/git", args = ["status"] }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        config.expansion[0].command.as_ref().unwrap().program,
+        "/usr/bin/git"
+    );
+}
+
+#[test]
+fn expansion_rejects_empty_named_action_ids() {
+    let error = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ":cluster"
+        replacement = ""
+        command = { action = "" }
+        "#,
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        ConfigError::InvalidCommand { index: 0, .. }
+    ));
+}
+
+#[test]
+fn organization_policy_can_require_absolute_hotkey_command_paths() {
+    let error = Config::parse(
+        r#"
+        [organization]
+        safe_mode = true
+        require_absolute_commands = true
+
+        [[hotkey]]
+        chord = "Ctrl+Alt+T"
+        command = { program = "konsole" }
+        "#,
+    )
+    .unwrap_err();
+    assert!(matches!(error, ConfigError::InvalidHotkey { index: 0, .. }));
+}
+
+#[test]
+fn require_broker_actions_rejects_direct_commands_but_accepts_named_actions() {
+    let direct_expansion = Config::parse(
+        r#"
+        [organization]
+        safe_mode = true
+        require_broker_actions = true
+
+        [[expansion]]
+        trigger = ":cmd"
+        replacement = "unused"
+        command = { program = "/usr/bin/true" }
+        "#,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        direct_expansion,
+        ConfigError::InvalidCommand { index: 0, .. }
+    ));
+
+    let direct_hotkey = Config::parse(
+        r#"
+        [organization]
+        safe_mode = true
+        require_broker_actions = true
+
+        [[hotkey]]
+        chord = "Ctrl+Alt+T"
+        command = { program = "/usr/bin/true" }
+        "#,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        direct_hotkey,
+        ConfigError::InvalidHotkey { index: 0, .. }
+    ));
+
+    let reviewed_action = Config::parse(
+        r#"
+        [organization]
+        safe_mode = true
+        require_broker_actions = true
+
+        [[expansion]]
+        trigger = ":cmd"
+        replacement = "unused"
+        command = { action = "approved-status" }
+
+        [[hotkey]]
+        chord = "Ctrl+Alt+T"
+        command = { action = "approved-status" }
+        "#,
+    );
+    assert!(reviewed_action.is_ok());
+}
+
+#[test]
+fn require_broker_actions_is_audit_only_outside_safe_mode() {
+    let config = Config::parse(
+        r#"
+        [organization]
+        safe_mode = false
+        require_broker_actions = true
+
+        [[expansion]]
+        trigger = ":cmd"
+        replacement = "unused"
+        command = { program = "/usr/bin/true" }
+        "#,
+    );
+    assert!(config.is_ok());
+}
+
+#[test]
+fn undo_chord_cannot_collide_with_an_enabled_hotkey() {
+    let error = Config::parse(
+        r#"
+        [settings]
+        undo_chord = "control + z"
+
+        [[hotkey]]
+        chord = "Ctrl+Z"
+        command = { program = "/bin/true" }
+        "#,
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        ConfigError::UndoHotkeyCollision { index: 0, chord } if chord == "Ctrl+Z"
+    ));
+}
+
+#[test]
+fn disabled_hotkey_may_match_the_undo_chord() {
+    let config = Config::parse(
+        r#"
+        [settings]
+        undo_chord = "Ctrl+Z"
+
+        [[hotkey]]
+        enabled = false
+        chord = "control+z"
+        command = { program = "/bin/true" }
+        "#,
+    )
+    .unwrap();
+
+    assert!(!config.hotkey[0].enabled);
+}
+
+#[test]
+fn audit_policy_allows_relative_command_paths() {
+    let config = Config::parse(
+        r#"
+        [organization]
+        safe_mode = false
+        require_absolute_commands = true
+
+        [[expansion]]
+        trigger = ":git"
+        replacement = ""
+        command = { program = "git", args = ["status"] }
+
+        [[hotkey]]
+        chord = "Ctrl+Alt+T"
+        command = { program = "konsole" }
+        "#,
+    )
+    .unwrap();
+    assert!(config.organization.require_absolute_commands);
+}
+
+#[test]
+fn command_path_violation_blocks_only_in_safe_mode() {
+    let audit = OrganizationPolicy {
+        safe_mode: false,
+        require_absolute_commands: true,
+        ..OrganizationPolicy::default()
+    };
+    assert!(audit.command_path_violation("git").is_some());
+    assert!(!audit.command_path_is_blocked("git"));
+
+    let safe = OrganizationPolicy {
+        safe_mode: true,
+        ..audit.clone()
+    };
+    assert!(safe.command_path_violation("git").is_some());
+    assert!(safe.command_path_is_blocked("git"));
+    assert!(!safe.command_path_is_blocked("/usr/bin/git"));
+}
+
+#[test]
+fn capability_requirements_distinguish_atomic_and_sensitive_guarantees() {
+    let policy = OrganizationPolicy {
+        safe_mode: true,
+        require_atomic_replace: true,
+        require_sensitive_focus: true,
+        ..OrganizationPolicy::default()
+    };
+    let conservative = crate::InjectorCapabilities::default();
+    assert_eq!(
+        policy.capability_violation(conservative, false).as_deref(),
+        Some("selected injector cannot guarantee atomic replacement transactions")
+    );
+
+    let atomic = crate::InjectorCapabilities {
+        atomic_replace: true,
+        replacement_guarantee: crate::ReplacementGuarantee::Atomic,
+        ..crate::InjectorCapabilities::default()
+    };
+    assert_eq!(
+        policy.capability_violation(atomic, false).as_deref(),
+        Some("selected input source cannot report password or sensitive-field focus")
+    );
+    assert!(policy.capability_violation(atomic, true).is_none());
+    assert!(policy
+        .capability_violation_for_source(
+            atomic,
+            crate::InputSourceCapabilities {
+                sensitive_focus: true,
+                exclusive_capture: true,
+                ..crate::InputSourceCapabilities::default()
+            }
+        )
+        .is_none());
+    assert!(policy
+        .capability_violation_for_source(
+            atomic,
+            crate::InputSourceCapabilities {
+                exclusive_capture: true,
+                ..crate::InputSourceCapabilities::default()
+            }
+        )
+        .is_some_and(|violation| violation.contains("sensitive-field focus")));
+
+    let inconsistent_atomic_declaration = crate::InjectorCapabilities {
+        atomic_replace: true,
+        replacement_guarantee: crate::ReplacementGuarantee::VerifiedSurroundingText,
+        ..crate::InjectorCapabilities::default()
+    };
+    assert_eq!(
+        policy
+            .capability_violation(inconsistent_atomic_declaration, true)
+            .as_deref(),
+        Some("selected injector cannot guarantee atomic replacement transactions")
+    );
+}
+
+#[test]
+fn exclusive_capture_requirement_is_independent_and_enforced_only_in_safe_mode() {
+    let policy = OrganizationPolicy {
+        safe_mode: true,
+        require_exclusive_capture: true,
+        ..OrganizationPolicy::default()
+    };
+    let injector = crate::InjectorCapabilities {
+        atomic_replace: true,
+        replacement_guarantee: crate::ReplacementGuarantee::Atomic,
+        ..crate::InjectorCapabilities::default()
+    };
+    assert_eq!(
+        policy
+            .capability_violation_for_source(injector, crate::InputSourceCapabilities::EVDEV)
+            .as_deref(),
+        Some("selected input source cannot capture keyboard input exclusively")
+    );
+    assert!(policy
+        .capability_violation_for_source(injector, crate::InputSourceCapabilities::INPUT_METHOD_V2,)
+        .is_none());
+
+    let audit = OrganizationPolicy {
+        safe_mode: false,
+        ..policy.clone()
+    };
+    assert!(
+        !audit
+            .effective_enforcement_policy()
+            .require_exclusive_capture
+    );
+    assert!(audit.is_active());
+}
+
+#[test]
+fn external_composition_requirement_is_distinct_from_local_compose_and_audit_only() {
+    let policy = OrganizationPolicy {
+        safe_mode: true,
+        require_composition_aware: true,
+        ..OrganizationPolicy::default()
+    };
+    assert_eq!(
+        policy
+            .capability_violation_for_source(
+                crate::InjectorCapabilities::default(),
+                crate::InputSourceCapabilities::INPUT_METHOD_V2,
+            )
+            .as_deref(),
+        Some("selected input source cannot observe active external IME/preedit composition")
+    );
+    assert!(policy
+        .capability_violation_for_source(
+            crate::InjectorCapabilities::default(),
+            crate::InputSourceCapabilities {
+                composition_aware: true,
+                local_compose_aware: false,
+                ..crate::InputSourceCapabilities::default()
+            }
+        )
+        .is_none());
+
+    let audit = OrganizationPolicy {
+        safe_mode: false,
+        ..policy
+    };
+    assert!(audit.is_active());
+    assert!(
+        !audit
+            .effective_enforcement_policy()
+            .require_composition_aware
+    );
+    assert!(audit
+        .effective_enforcement_policy()
+        .capability_violation_for_source(
+            crate::InjectorCapabilities::default(),
+            crate::InputSourceCapabilities::default(),
+        )
+        .is_none());
+
+    let parsed: OrganizationPolicy =
+        toml::from_str("safe_mode = true\nrequire_composition_aware = true\n").unwrap();
+    assert!(parsed.require_composition_aware);
+}
+
+#[test]
+fn minimum_replacement_guarantee_is_ordered_and_enforced_in_safe_mode() {
+    use crate::ReplacementGuarantee::*;
+    assert!(Unsupported < BestEffort && BestEffort < VerifiedSurroundingText);
+    assert!(VerifiedSurroundingText < Atomic);
+    let at = |guarantee| crate::InjectorCapabilities {
+        replacement_guarantee: guarantee,
+        ..crate::InjectorCapabilities::default()
+    };
+    let policy = OrganizationPolicy {
+        safe_mode: true,
+        minimum_replacement_guarantee: Some(VerifiedSurroundingText),
+        ..OrganizationPolicy::default()
+    };
+    assert_eq!(
+        policy.capability_violation(at(BestEffort), false).as_deref(),
+        Some(
+            "selected injector provides best-effort replacement; organization policy requires at least verified"
+        )
+    );
+    assert!(policy
+        .capability_violation(crate::InjectorCapabilities::default(), false)
+        .is_some());
+    assert!(policy
+        .capability_violation(at(VerifiedSurroundingText), false)
+        .is_none());
+    assert!(policy.capability_violation(at(Atomic), false).is_none());
+
+    // Audit mode reports nothing as enforceable.
+    let audit = OrganizationPolicy {
+        safe_mode: false,
+        ..policy.clone()
+    };
+    assert!(audit
+        .effective_enforcement_policy()
+        .capability_violation(at(BestEffort), false)
+        .is_none());
+    assert!(audit.is_active());
+}
+
+#[test]
+fn minimum_replacement_guarantee_parses_documented_values() {
+    for (value, expected) in [
+        ("best-effort", crate::ReplacementGuarantee::BestEffort),
+        (
+            "verified",
+            crate::ReplacementGuarantee::VerifiedSurroundingText,
+        ),
+        ("atomic", crate::ReplacementGuarantee::Atomic),
+    ] {
+        let policy: OrganizationPolicy =
+            toml::from_str(&format!("minimum_replacement_guarantee = \"{value}\"")).unwrap();
+        assert_eq!(policy.minimum_replacement_guarantee, Some(expected));
+        assert_eq!(expected.as_str(), value);
+    }
+    assert!(
+        toml::from_str::<OrganizationPolicy>("minimum_replacement_guarantee = \"strong\"").is_err()
+    );
+}
+
+#[test]
+fn audit_policy_has_no_effective_enforcement_values() {
+    let policy = OrganizationPolicy {
+        safe_mode: false,
+        disable_commands: true,
+        disable_hotkeys: true,
+        require_absolute_commands: true,
+        disable_title_matching: true,
+        max_replacement_size: 256,
+        allowed_backends: vec!["none".into()],
+        allowed_packs: vec!["managed".into()],
+        ..OrganizationPolicy::default()
+    };
+    let effective = policy.effective_enforcement_policy();
+
+    assert!(!effective.disable_commands);
+    assert!(!effective.disable_hotkeys);
+    assert!(!effective.require_absolute_commands);
+    assert!(!effective.disable_title_matching);
+    assert!(!effective.require_atomic_replace);
+    assert!(!effective.require_sensitive_focus);
+    assert!(!effective.require_composition_aware);
+    assert_eq!(effective.max_replacement_size, 0);
+    assert!(effective.allowed_backends.is_empty());
+    assert!(effective.allowed_packs.is_empty());
+    assert!(policy
+        .expansion_policy_violation(512, false, "wayland")
+        .is_some());
+}
+
+#[test]
+fn applying_audit_policy_keeps_engine_limits_unrestricted() {
+    let mut config = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ":ok"
+        replacement = "ok"
+        "#,
+    )
+    .unwrap();
+    let policy = OrganizationPolicy {
+        safe_mode: false,
+        max_replacement_size: 256,
+        ..OrganizationPolicy::default()
+    };
+
+    config.apply_administrator_policy(&policy).unwrap();
+    assert_eq!(config.organization.max_replacement_size, 0);
+}
+
+#[test]
+fn save_atomic_creates_missing_private_file() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-config-create-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let config = Config {
+        expansion: Vec::new(),
+        hotkey: Vec::new(),
+        settings: Settings::default(),
+        organization: OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+    assert_eq!(Config::load(&path).unwrap().expansion.len(), 0);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn command_limit_messages_match_the_published_limits() {
+    let command = |timeout_ms, cache_ms| CommandConfig {
+        action: None,
+        program: "/bin/true".into(),
+        args: Vec::new(),
+        timeout_ms,
+        cache_ms,
+        environment: CommandEnvironment::Minimal,
+        pass_env: Vec::new(),
+    };
+    let limits = crate::COMMAND_LIMITS;
+    assert!(validate_command_config(&command(limits.max_timeout_ms, limits.max_cache_ms)).is_ok());
+    let timeout = validate_command_config(&command(limits.max_timeout_ms + 1, 0)).unwrap_err();
+    assert!(
+        timeout.contains(&limits.max_timeout_ms.to_string()),
+        "{timeout}"
+    );
+    let cache = validate_command_config(&command(1, limits.max_cache_ms + 1)).unwrap_err();
+    assert!(cache.contains(&limits.max_cache_ms.to_string()), "{cache}");
+}
+
+#[test]
+fn backward_date_offsets_and_local_clock_variables_validate() {
+    // Validation once rendered at the Unix epoch, where `{{date-1d}}`
+    // underflowed and was rejected although it always renders at runtime.
+    for replacement in [
+        "{{date-1d}}",
+        "{{datetime-1w}}",
+        "{{time-90m}}",
+        "{{local_date}}",
+        "{{local_time}}",
+        "{{local_datetime}}",
+        "{{local_date-1d}}",
+    ] {
+        Config::parse(&format!(
+            "[[expansion]]\ntrigger = \":t\"\nreplacement = \"{replacement}\""
+        ))
+        .unwrap_or_else(|error| panic!("{replacement} should validate: {error}"));
+    }
+}
+
+#[test]
+fn first_run_setup_creates_every_missing_directory_privately() {
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-ensure-config-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    // A fresh account without ~/.config yet.
+    let path = root.join("home/.config/wayexpand/expansions.toml");
+
+    Config::ensure_user_config(&path).expect("first-run setup loads what it created");
+
+    for directory in ["home", "home/.config", "home/.config/wayexpand"] {
+        let mode = fs::metadata(root.join(directory))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "{directory} was created with mode {mode:o}");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn first_run_initializer_preserves_a_config_created_after_its_initial_read() {
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-ensure-config-race-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("expansions.toml");
+    let first_launch_config =
+        Config::parse("[[expansion]]\ntrigger = ':hello'\nreplacement = 'first launch edit'\n")
+            .unwrap();
+    first_launch_config.save_atomic(&path).unwrap();
+
+    // Model the second process reaching the under-lock recheck after it had
+    // already observed a missing file on its first read.
+    let resolved = resolve_config_target(&path).unwrap();
+    let _lock = ConfigWriteLock::acquire(&resolved).unwrap();
+    Config::create_user_config_if_missing_locked(&resolved).unwrap();
+    drop(_lock);
+
+    let loaded = Config::load(&path).unwrap();
+    assert_eq!(loaded.expansion.len(), 1);
+    assert_eq!(loaded.expansion[0].replacement, "first launch edit");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn output_file_must_stay_below_the_current_directory() {
+    let config_with = |output_file: &str| {
+        format!(
+            "[[expansion]]\ntrigger = \";;file\"\nreplacement = \"x\"\noutput_file = {}\n",
+            toml::Value::String(output_file.to_owned())
+        )
+    };
+    for valid in [
+        "Dockerfile",
+        ".github/workflows/ci.yml",
+        "./site.yml",
+        "roles/web/tasks/main.yml",
+    ] {
+        let config = Config::parse(&config_with(valid)).unwrap();
+        assert_eq!(config.expansion[0].output_file.as_deref(), Some(valid));
+    }
+    for invalid in [
+        "",
+        "/etc/passwd",
+        "../outside",
+        "a/../../b",
+        "dir/",
+        ".",
+        "a\nb",
+    ] {
+        assert!(
+            matches!(
+                Config::parse(&config_with(invalid)),
+                Err(ConfigError::InvalidOutputFile { .. })
+            ),
+            "{invalid:?} must be rejected"
+        );
+    }
+    let command_backed = "[[expansion]]\ntrigger = \";;file\"\nreplacement = \"\"\noutput_file = \"out\"\n[expansion.command]\nprogram = \"date\"\n";
+    assert!(matches!(
+        Config::parse(command_backed),
+        Err(ConfigError::InvalidOutputFile { .. })
+    ));
+    // Absent by default and not written back.
+    let plain = Config::parse("[[expansion]]\ntrigger = \";;x\"\nreplacement = \"x\"\n").unwrap();
+    assert_eq!(plain.expansion[0].output_file, None);
+    assert!(!toml::to_string(&plain).unwrap().contains("output_file"));
+}
+#[test]
+fn validated_snapshot_retains_the_config_and_normalized_ids() {
+    let config = Config::parse(
+        "[[expansion]]\nid = 'A0000000-0000-4000-8000-000000000001'\ntrigger = ':x'\nreplacement = 'value'\n",
+    )
+    .unwrap();
+    let snapshot = config.validate_snapshot().unwrap();
+
+    assert_eq!(snapshot.config(), &config);
+    assert_eq!(snapshot.normalized_ids().len(), config.expansion.len());
+    assert!(snapshot
+        .normalized_ids()
+        .iter()
+        .all(|id| id.bytes().all(|byte| !byte.is_ascii_uppercase())));
+    assert_eq!(
+        snapshot.normalized_ids()[0],
+        "a0000000-0000-4000-8000-000000000001"
+    );
+}
+
+#[test]
+fn control_socket_only_policy_preserves_user_embedded_policy() {
+    let mut config = Config::parse(
+        r#"
+        [organization]
+        disable_clipboard = true
+
+        [[expansion]]
+        trigger = ":ok"
+        replacement = "ok"
+        "#,
+    )
+    .unwrap();
+    // A root policy that only locks down the control socket.
+    let policy = OrganizationPolicy {
+        require_verified_insert_target: true,
+        disable_control_socket_mutations: true,
+        ..OrganizationPolicy::default()
+    };
+
+    config.apply_administrator_policy(&policy).unwrap();
+    assert!(config.organization.disable_clipboard);
+    assert!(config.organization.require_verified_insert_target);
+    assert!(config.organization.disable_control_socket_mutations);
+}
+
+#[test]
+fn terminal_paste_parses_and_decides_which_text_to_paste() {
+    let config = Config::parse("[settings]\nterminal_paste = \"multiline\"\n").unwrap();
+    assert_eq!(config.settings.terminal_paste, TerminalPaste::Multiline);
+    assert_eq!(Settings::default().terminal_paste, TerminalPaste::Off);
+    assert!(Config::parse("[settings]\nterminal_paste = \"sometimes\"\n").is_err());
+    assert!(
+        !toml::to_string(&Settings::default())
+            .unwrap()
+            .contains("terminal_paste"),
+        "the default is omitted so older readers still load saved configs"
+    );
+
+    assert!(!TerminalPaste::Off.pastes("a\nb", 8));
+    assert!(TerminalPaste::Always.pastes("short", 8));
+    assert!(!TerminalPaste::Always.pastes("", 8));
+    assert!(TerminalPaste::Multiline.pastes("line one\nline two", 1000));
+    assert!(TerminalPaste::Multiline.pastes("carriage\rreturn", 1000));
+    assert!(!TerminalPaste::Multiline.pastes("one line", 1000));
+    assert!(
+        TerminalPaste::Multiline.pastes("longer than the typing limit", 8),
+        "text the keystroke route would refuse is pasted instead"
+    );
+}
+
+#[test]
+fn relative_output_paths_are_literal_normalized_and_contained() {
+    use std::path::PathBuf;
+    assert_eq!(
+        crate::relative_output_path("./site.yml").unwrap(),
+        PathBuf::from("site.yml")
+    );
+    assert_eq!(
+        crate::relative_output_path("roles/./web/tasks.yml").unwrap(),
+        PathBuf::from("roles/web/tasks.yml")
+    );
+    assert_eq!(
+        crate::relative_output_path("{{date}}.txt").unwrap(),
+        PathBuf::from("{{date}}.txt")
+    );
+    for unsafe_path in ["/etc/passwd", "../out.yml", "a/../../b", "", "dir/"] {
+        assert!(
+            crate::relative_output_path(unsafe_path).is_err(),
+            "{unsafe_path:?}"
+        );
+    }
+}
+
+#[test]
+fn read_only_loads_and_validation_never_rewrite_legacy_files() {
+    let directory =
+        std::env::temp_dir().join(format!("wayexpand-config-read-only-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(directory.join("snippets.d")).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        directory.join("snippets.d"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    // Legacy (ID-less) snippets with a comment and hand formatting, which a
+    // migration would replace with canonical TOML.
+    let primary_text =
+        "# my snippets\n[[expansion]]\ntrigger   = \":x\"\nreplacement = \"old\" # keep\n";
+    let layer_text = "# a layer\n[[expansion]]\ntrigger = \":y\"\nreplacement = \"layer\"\n";
+    let primary = directory.join("expansions.toml");
+    let layer = directory.join("snippets.d/extra.toml");
+    for (path, text) in [(&primary, primary_text), (&layer, layer_text)] {
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let listing = || {
+        let mut names: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .chain(fs::read_dir(directory.join("snippets.d")).unwrap())
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+
+    let loaded = Config::load_read_only(&primary).unwrap();
+    let reloaded = Config::load_read_only(&primary).unwrap();
+    assert_eq!(loaded.config.expansion.len(), 1);
+    assert!(
+        !loaded.config.expansion[0].id.is_empty(),
+        "legacy snippets still get an in-memory ID"
+    );
+    assert_eq!(
+        loaded.config.expansion[0].id, reloaded.config.expansion[0].id,
+        "read-only loads of the same source must retain the same compatibility identity"
+    );
+    let copied = directory.join("copied.toml");
+    fs::write(&copied, primary_text).unwrap();
+    fs::set_permissions(&copied, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_ne!(
+        loaded.config.expansion[0].id,
+        Config::load_read_only(&copied).unwrap().config.expansion[0].id,
+        "identical legacy text in a different source should have a separate identity"
+    );
+    fs::remove_file(copied).unwrap();
+    Config::validate_library_files(&primary).unwrap();
+    Config::validate_layer_files(&primary).unwrap();
+
+    assert_eq!(fs::read_to_string(&primary).unwrap(), primary_text);
+    assert_eq!(fs::read_to_string(&layer).unwrap(), layer_text);
+    assert_eq!(
+        listing(),
+        before,
+        "no lock or temporary file is left behind"
+    );
+
+    // The adopting loader still migrates the active library.
+    Config::load_versioned(&primary).unwrap();
+    assert_ne!(fs::read_to_string(&primary).unwrap(), primary_text);
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn read_only_loading_revalidates_only_after_assigning_legacy_ids() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-read-only-validation-count-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let persisted = directory.join("persisted.toml");
+    fs::write(
+        &persisted,
+        "[[expansion]]\nid = \"00000000-0000-4000-8000-000000000001\"\ntrigger = \":id\"\nreplacement = \"value\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&persisted, fs::Permissions::from_mode(0o600)).unwrap();
+    super::validation::reset_validation_calls_for_test();
+    Config::load_read_only(&persisted).unwrap();
+    assert_eq!(super::validation::validation_calls_for_test(), 1);
+
+    let legacy = directory.join("legacy.toml");
+    fs::write(
+        &legacy,
+        "[[expansion]]\ntrigger = \":legacy\"\nreplacement = \"value\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+    super::validation::reset_validation_calls_for_test();
+    Config::load_read_only(&legacy).unwrap();
+    assert_eq!(
+        super::validation::validation_calls_for_test(),
+        2,
+        "legacy ID assignment needs one follow-up validation after the parse validation"
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn read_only_legacy_duplicate_triggers_get_distinct_stable_ids() {
+    let directory = std::env::temp_dir().join(format!(
+        "wayexpand-duplicate-legacy-id-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = directory.join("config.toml");
+    let source = r#"[[expansion]]
+trigger = ";hello"
+replacement = "Hello"
+enabled = true
+
+[[expansion]]
+trigger = ";hello"
+replacement = "Alternative greeting"
+enabled = false
+"#;
+    fs::write(&path, source).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let first = Config::load_read_only(&path).unwrap();
+    let second = Config::load_read_only(&path).unwrap();
+    assert_eq!(first.config.expansion.len(), 2);
+    assert_ne!(
+        first.config.expansion[0].id, first.config.expansion[1].id,
+        "duplicate legacy triggers still need distinct snippet identities"
+    );
+    assert_eq!(
+        first
+            .config
+            .expansion
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        second
+            .config
+            .expansion
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        "read-only compatibility identities should be stable for an unchanged source"
+    );
+    assert!(first.config.expansion[0].enabled);
+    assert!(!first.config.expansion[1].enabled);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    fs::remove_dir_all(directory).unwrap();
+}

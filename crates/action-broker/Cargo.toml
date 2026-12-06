@@ -1,0 +1,44 @@
+[package]
+name = "action-broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+wayexpand-broker-protocol = { path = "../broker-protocol" }
+wayexpand-broker-client = { path = "../broker-client" }
+toml = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+tokio = { version = "1", features = ["full"] }
+libc = { workspace = true }
+sha2 = { workspace = true }
+wayexpand-process-supervisor = { path = "../process-supervisor" }
+rustix = { workspace = true, features = ["process", "fs"] }
+shellexpand = "3"
+landlock = "0.4.7"
+zeroize = { workspace = true }
+
+[features]
+loom-tests = []
+
+[[bin]]
+name = "wayexpand-action-broker"
+path = "src/bin/wayexpand-action-broker.rs"
+
+[dev-dependencies]
+loom = "0.7.2"
+
+[build-dependencies]
+wayexpand-build-info = { path = "../build-info" }

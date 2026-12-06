@@ -1,0 +1,1411 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  workflow_call:
+    inputs:
+      checkout_ref:
+        description: "Optional ref to check out for release verification"
+        required: false
+        type: string
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Let active release-blocking integration runs finish when a developer pushes
+  # a follow-up. GitHub retains only the newest pending run for this group.
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: 1
+  # Hosted test jobs do not run inside a delegated systemd cgroup. Select the
+  # compatibility mode explicitly there; dedicated containment integration
+  # tests override this with WAYEXPAND_PROCESS_CGROUP=required.
+  WAYEXPAND_PROCESS_CGROUP: disabled
+  # Several tests exercise process-wide desktop/configuration state and
+  # bounded worker resources. Keep CI deterministic across hosted runners;
+  # coverage is unchanged.
+  RUST_TEST_THREADS: 1
+
+jobs:
+  change-scope:
+    name: Classify pull request validation scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      integration: ${{ steps.classify.outputs.integration }}
+      kwin: ${{ steps.classify.outputs.kwin }}
+      sway: ${{ steps.classify.outputs.sway }}
+      ibus: ${{ steps.classify.outputs.ibus }}
+      gnome_extension: ${{ steps.classify.outputs.gnome_extension }}
+      x11: ${{ steps.classify.outputs.x11 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          fetch-depth: 0
+      - name: Classify changed paths
+        id: classify
+        env:
+          WAYEXPAND_EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: python3 scripts/classify-ci-changes.py "$BASE_SHA"
+
+  versions:
+    name: Version Consistency Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - name: Check version consistency across all files
+        run: |
+          set -e
+
+          # Extract versions from each file
+          cargo_version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          pkgbuild_version=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          debian_version=$(sed -n 's/^wayexpand (\([^ -]*\)-.*/\1/p' debian/changelog | head -n1)
+          spec_version=$(sed -n 's/^Version: *//p' wayexpand.spec)
+          ibus_version=$(sed -n 's/.*<version>\([^<]*\)<\/version>.*/\1/p' desktop/wayexpand-ibus.xml | head -n1)
+          appstream_version=$(sed -n 's/.*<release version="\([^"]*\)".*/\1/p' io.github.cyberducttape.WayExpand.metainfo.xml | head -n1)
+          gnome_metadata=gnome-extension/wayexpand-window-tracker@cyberducttape.github.io/metadata.json
+          gnome_version_name=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version-name"])' "$gnome_metadata")
+          gnome_version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$gnome_metadata")
+          IFS=. read -r major minor patch <<<"$cargo_version"
+          expected_gnome_version=$((major * 10000 + minor * 100 + patch))
+
+          echo "Version check:"
+          echo "  Cargo.toml:            $cargo_version"
+          echo "  PKGBUILD:              $pkgbuild_version"
+          echo "  debian/changelog:      $debian_version"
+          echo "  wayexpand.spec:        $spec_version"
+          echo "  IBus XML:              $ibus_version"
+          echo "  AppStream metadata:    $appstream_version"
+          echo "  GNOME extension:       $gnome_version_name ($gnome_version)"
+
+          # Verify all match
+          test "$cargo_version" = "$pkgbuild_version" || exit 1
+          test "$cargo_version" = "$debian_version" || exit 1
+          test "$cargo_version" = "$spec_version" || exit 1
+          test "$cargo_version" = "$ibus_version" || exit 1
+          test "$cargo_version" = "$appstream_version" || exit 1
+          test "$cargo_version" = "$gnome_version_name" || exit 1
+          test "$expected_gnome_version" = "$gnome_version" || exit 1
+
+          echo "✓ All versions consistent"
+
+  aarch64-build:
+    name: Native aarch64 build
+    needs: change-scope
+    if: needs.change-scope.outputs.integration == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install native dependencies
+        run: |
+          sudo sh scripts/retry-apt-command.sh update
+          sudo sh scripts/retry-apt-command.sh install -y libwayland-dev libxkbcommon-dev pkg-config
+      - name: Build release binaries
+        run: cargo build --locked --release -p wayexpand -p wayexpand-daemon -p wayexpand-ui -p wayexpand-gui -p wayexpand-backend-ibus
+
+  workflow:
+    name: GitHub Actions Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - name: Validate GitHub Actions
+        run: |
+          test -n "$(find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print -quit)"
+          while IFS= read -r workflow_file; do
+            docker run --rm --workdir /repo --volume="$GITHUB_WORKSPACE:/repo" \
+              rhysd/actionlint@sha256:887a259a5a534f3c4f36cb02dca341673c6089431057242cdc931e9f133147e9 \
+              "$workflow_file"
+          done < <(find .github/workflows -type f \( -name '*.yml' -o -name '*.yaml' \) -print)
+      - name: Test pull request validation-scope classifier
+        run: python3 scripts/test-ci-change-scope.py
+      - name: Validate Launchpad synchronization safety
+        run: bash scripts/test-launchpad-sync-workflow.sh
+      - name: Check Copr SRPM versioning
+        run: sh scripts/test-copr-srpm-version.sh
+
+  supply-chain:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_NET_RETRY: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - name: Run cargo audit
+        # Vulnerabilities fail by default; also fail on yanked lockfile entries.
+        # Informational unmaintained advisories are handled by deny.toml.
+        run: cargo install cargo-audit --version 0.22.2 --locked && cargo audit --deny yanked
+      - name: Run cargo deny
+        run: cargo install cargo-deny --version 0.20.2 --locked && cargo deny check
+
+  rust:
+    name: Rust Tests & Linting
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run tests (locked, debug)
+        run: cargo test --locked --workspace
+      - name: Model output cancellation interleavings with Loom
+        run: >-
+          bash scripts/test-loom-target.sh wayexpand-daemon
+          output_loop::loom_models::physical_input_race_bounds_in_flight_output_and_forbids_continuation
+      - name: Model output shutdown and reconnect interleavings with Loom
+        run: >-
+          bash scripts/test-loom-target.sh wayexpand-daemon
+          output_loop::loom_models::retired_backend_blocks_reconnect_until_shutdown_acknowledgement
+      - name: Model stdin interruption and output checkpoints with Loom
+        run: >-
+          bash scripts/test-loom-target.sh wayexpand-daemon
+          input_loop::loom_models::later_stdin_generation_blocks_following_output_checkpoints
+      - name: Model control-request admission and shutdown with Loom
+        run: >-
+          bash scripts/test-loom-target.sh wayexpand-daemon
+          control_admission_loom::shutdown_closes_control_request_admission
+      - name: Model focus and consent invalidation with Loom
+        run: >-
+          bash scripts/test-loom-target.sh wayexpand-daemon
+          assurance::loom_models
+      - name: Model async completion delivery and focus invalidation with Loom
+        run: >-
+          bash scripts/test-loom-target.sh wayexpand-core
+          engine::async_runtime::loom_models
+      - name: Model async worker admission and shutdown with Loom
+        run: >-
+          bash scripts/test-loom-target.sh wayexpand-core
+          engine::async_runtime::active_jobs_loom::shutdown_waits_for_admitted_work_and_refuses_late_workers
+      - name: Model configuration reload and completion epochs with Loom
+        run: >-
+          bash scripts/test-loom-target.sh wayexpand-daemon
+          reload_async_loom
+      - name: Test Action Broker build
+        run: cargo test --locked -p action-broker
+      - name: Model Action Broker shutdown admission with Loom
+        run: >-
+          bash scripts/test-loom-target.sh action-broker
+          executor::shutdown_loom::action_start_requires_authorization_and_linearizes_before_shutdown
+      - name: Action Broker end-to-end test
+        run: bash scripts/test-action-broker-e2e.sh
+      - name: Run tests (locked, release)
+        if: github.event_name != 'pull_request'
+        run: cargo test --locked --release --workspace
+      - name: Clippy (locked, debug)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Clippy (locked, release)
+        if: github.event_name != 'pull_request'
+        run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
+      - name: Measure adversarial matcher construction (10k snippets)
+        if: github.event_name != 'pull_request'
+        run: |
+          cargo bench --locked -p wayexpand-core --bench matcher --no-run
+          bench_binary=$(find target/release/deps -maxdepth 1 -type f -perm -111 \
+            -name 'matcher-*' -printf '%T@ %p\n' | sort -nr | head -n1 | cut -d' ' -f2-)
+          test -n "$bench_binary"
+          test -x "$bench_binary"
+          timeout --signal=TERM --kill-after=10s 90s /usr/bin/time -v \
+            "$bench_binary" --bench matcher_construction_amplified/10000 \
+            --sample-size 10 --warm-up-time 1 --measurement-time 2
+      - name: Verify warmed ASCII input allocates nothing
+        if: github.event_name != 'pull_request'
+        run: |
+          timeout --signal=TERM --kill-after=10s 90s \
+            cargo run --locked --release -p wayexpand-core --example input_path_allocations
+      - name: CLI smoke test
+        run: timeout --signal=TERM --kill-after=30s 15m bash scripts/test-release.sh
+      - name: UI help output
+        run: timeout --signal=TERM --kill-after=30s 2m cargo run --locked -q -p wayexpand-ui -- --help
+      - name: GUI help output
+        run: timeout --signal=TERM --kill-after=30s 2m cargo run --locked -q -p wayexpand-gui -- --help
+      - name: Verify Rust validation left the source checkout clean
+        run: test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+  rust-concurrency:
+    name: Concurrent Rust stress (${{ matrix.package }})
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - action-broker
+          - wayexpand-daemon
+          - wayexpand-gui
+          - wayexpand-core
+          - wayexpand-ui
+          - wayexpand-backend-ibus
+          - wayexpand-backend-input-method
+          - wayexpand-backend-libei
+          - wayexpand-backend-evdev
+          - wayexpand-backend-wlroots
+          - wayexpand-backend-selection
+          - wayexpand
+          - wayexpand-process-supervisor
+    env:
+      # The default lane deliberately serializes tests that share desktop
+      # state. This lane is the complementary race detector: packages here
+      # must tolerate concurrent test execution and repeated worker churn.
+      RUST_TEST_THREADS: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+      - name: Run concurrent tests repeatedly
+        shell: bash
+        run: |
+          set -euo pipefail
+          for iteration in 1 2 3; do
+            echo "Concurrent stress iteration ${iteration}"
+            export WAYEXPAND_STRESS_SEED=$((iteration * 104729))
+            cargo test --locked -p "${{ matrix.package }}" -- --test-threads=8
+          done
+
+  concurrency-fault-regressions:
+    name: Seeded concurrency and fault regressions
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+      - name: Run seeded snapshot races and injected failure cases
+        run: bash scripts/test-concurrency-faults.sh
+
+  daemon-soak:
+    name: Daemon soak (3 min)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+      - name: Soak the daemon with typing, reloads, and control requests
+        env:
+          SOAK_REPORT_DIR: ${{ runner.temp }}/wayexpand-soak
+        run: |
+          expected_source_revision=$(git rev-parse HEAD)
+          SOAK_SECONDS=180 bash scripts/soak-daemon.sh
+          grep -Fx 'result=passed' "$SOAK_REPORT_DIR/summary.txt"
+          grep -Fx "source_revision=$expected_source_revision" "$SOAK_REPORT_DIR/summary.txt"
+          grep -Fx 'source_worktree=clean' "$SOAK_REPORT_DIR/summary.txt"
+      - name: Verify failed daemon soaks preserve evidence
+        run: bash scripts/test-soak-failure-evidence.sh
+      - name: Verify controlled daemon restarts during a soak
+        run: bash scripts/test-soak-restarts.sh
+      - name: Upload daemon soak evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: daemon-soak-${{ github.sha }}
+          path: ${{ runner.temp }}/wayexpand-soak
+          if-no-files-found: warn
+
+  # A pull-request push must not cancel a running release-blocking desktop
+  # run. The workflow concurrency group retains one active and the newest
+  # pending revision; the long stress lane runs on push, schedule, and manual
+  # dispatch, while all functional GNOME checks remain required on PRs.
+
+  msrv:
+    name: MSRV (Rust 1.92)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.92.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+      - name: Verify selected MSRV toolchain
+        run: rustc +1.92.0 --version && cargo +1.92.0 --version
+      - name: Check workspace at MSRV
+        run: cargo +1.92.0 check --locked --workspace
+      - name: Run workspace tests at MSRV
+        run: cargo +1.92.0 test --locked --workspace --release
+
+  clean-source-build:
+    name: Clean Source Build (no cache, no vendor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+      - name: Record the checked-out source identity
+        run: printf 'WAYEXPAND_BUILD_SHA=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Create git archive (simulate release tarball)
+        run: git archive --format=tar "HEAD^{tree}" | gzip -n > wayexpand.tar.gz
+      - name: Extract to clean directory
+        run: |
+          mkdir -p /tmp/clean-build
+          cd /tmp/clean-build
+          tar -xzf "${GITHUB_WORKSPACE}/wayexpand.tar.gz"
+          test ! -d .git
+          test ! -e .cargo/config.toml
+          test ! -d vendor
+      - name: Build with clean CARGO_HOME (no cache, no vendor)
+        env:
+          CARGO_HOME: /tmp/cargo-clean
+        run: cd /tmp/clean-build && cargo build --locked --release
+      - name: Test with clean CARGO_HOME
+        env:
+          CARGO_HOME: /tmp/cargo-clean
+          RUST_TEST_THREADS: 4
+        run: cd /tmp/clean-build && cargo test --locked --release --workspace
+
+  scripts:
+    name: Script Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - name: Install ShellCheck and supported shell interpreters
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fish zsh shellcheck && shellcheck --version
+      - name: ShellCheck scripts
+        run: shellcheck scripts/*.sh crates/cli/integrations/wayexpand.bash
+      - name: Verify daemon soak environment isolation
+        run: bash scripts/test-soak-isolation.sh
+      - name: Verify source cleanliness path filtering
+        run: bash scripts/test-source-tree-state.sh
+      - name: Verify SSH context expires when the command returns
+        run: bash scripts/test-ssh-context-lifecycle.sh
+      - name: Verify isolated screenshot process cleanup
+        run: bash scripts/test-private-home-cleanup.sh
+      - name: Verify compositor scenario failures are recorded
+        run: bash scripts/test-e2e-scenario-results.sh
+      - name: Verify production certification release gate
+        run: sh scripts/test-production-certification-gate.sh
+      - name: Verify package smoke tests refuse host execution
+        run: bash scripts/test-package-smoke-guard.sh
+      - name: Verify transient Ubuntu APT retry behavior
+        run: sh scripts/test-retry-apt-command.sh
+      - name: Verify Ubuntu test mirrors use HTTPS
+        run: sh scripts/test-https-ubuntu-mirrors.sh
+      - name: Verify GNOME extension state parsing
+        run: bash scripts/test-gnome-extension-state.sh
+      - name: Stress-test bounded GNOME notification delivery
+        run: node --test scripts/test-gnome-notification-queue.mjs
+      - name: Verify advertised GNOME Shell versions have runtime integration gates
+        run: |
+          python3 scripts/check-gnome-shell-runtime-matrix.py
+          python3 scripts/test-gnome-shell-runtime-matrix.py
+      - name: Verify GNOME keyboard API compatibility boundary
+        run: node scripts/test-gnome-keyboard-compat.mjs
+      - name: Verify bundled GNOME extension build identity
+        run: python3 scripts/gnome-extension-build-id.py
+      - name: Verify GTK IBus acceptance waits for actual widget focus
+        run: python3 scripts/test_gtk_ibus_e2e_focus.py
+      - name: Verify GNOME extension D-Bus path compatibility
+        run: sh scripts/test-gnome-extension-dbus.sh
+      - name: Check Rust dependency hygiene
+        run: cargo install cargo-machete --version 0.9.2 --locked && cargo machete
+      - name: Test commit identity failure handling
+        run: bash scripts/test-commit-identity.sh
+      - name: Test distribution build identity stamps
+        run: bash scripts/test-build-identity.sh
+      - name: Test release ancestry check
+        run: bash scripts/test-release-ancestry.sh
+      - name: Test Launchpad build check
+        run: python3 scripts/test-launchpad-builds.py
+
+  docs:
+    name: Documentation Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          fetch-depth: 0
+      - name: Reject legacy repository identity
+        run: |
+          legacy_identity=$(printf 'itchy%s' 'itchy123')
+          if git grep -n "$legacy_identity" -- .; then
+            echo "Legacy GitHub username found"
+            exit 1
+          fi
+      - name: Verify commit identity policy
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          # A pull_request run checks out GitHub's synthetic test merge
+          # (refs/pull/N/merge), authored under the owner's noreply address.
+          # It never lands on main, so check the pull request's own commits.
+          head=HEAD
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            base='${{ github.event.before }}'
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base='${{ github.event.pull_request.base.sha }}'
+            head='${{ github.event.pull_request.head.sha }}'
+          else
+            base=''
+          fi
+          if [ -n "$base" ] \
+            && [ "$base" != 0000000000000000000000000000000000000000 ] \
+            && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            if [ "$GITHUB_EVENT_NAME" = pull_request ] \
+              && [ "${PR_AUTHOR:-}" = 'dependabot[bot]' ]; then
+              # The owner may merge the bot branch in GitHub's UI, adding a
+              # web-flow-signed merge commit to the PR's commit range.
+              bash scripts/check-commit-identity.sh --allow-dependabot --allow-web-merges "$base..$head"
+            elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              # Owner PRs can also contain a pinned-key-signed GitHub merge
+              # when one reviewed PR is stacked on another.
+              bash scripts/check-commit-identity.sh --allow-web-merges "$base..$head"
+            elif [ "$GITHUB_EVENT_NAME" = push ]; then
+              # Merging a Dependabot PR in the web UI lands its commits and
+              # the owner's merge commit; both must carry GitHub's pinned
+              # web-flow signature.
+              bash scripts/check-commit-identity.sh --allow-dependabot --allow-web-merges "$base..HEAD"
+            else
+              bash scripts/check-commit-identity.sh "$base..$head"
+            fi
+          else
+            # Dispatched and scheduled runs (releases, experimental builds)
+            # have no push range. History predates this policy and includes
+            # dependency-bot commits, so check the commit being built, which
+            # may be a signed web-UI merge.
+            bash scripts/check-commit-identity.sh --allow-dependabot --allow-web-merges 'HEAD^!'
+          fi
+      - name: Install metadata validators
+        run: sudo apt-get update && sudo apt-get install -y appstream desktop-file-utils libwayland-dev libxkbcommon-dev pkg-config
+      - name: Validate desktop metadata
+        run: |
+          appstreamcli validate --no-net io.github.cyberducttape.WayExpand.metainfo.xml
+          desktop-file-validate desktop/wayexpand.desktop
+      - name: Check local markdown links and anchors
+        run: python3 scripts/check-markdown-links.py
+      - name: Build CLI for executable documentation examples
+        run: cargo build --locked -p wayexpand
+      - name: Check documentation contracts
+        run: |
+          python3 scripts/check-documentation-contracts.py
+          python3 scripts/generate-install-status.py
+
+  integration:
+    name: Integration & System Tests
+    needs: change-scope
+    if: needs.change-scope.outputs.integration == 'true'
+    runs-on: ubuntu-latest
+    # The user-installer test performs a full release build (~8-10 min on a
+    # hosted runner); 15 minutes left no headroom and cancelled CI runs.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+      - name: Install Ansible for generated role regression
+        run: |
+          python3 -m venv "$RUNNER_TEMP/wayexpand-ansible"
+          "$RUNNER_TEMP/wayexpand-ansible/bin/pip" install --disable-pip-version-check ansible-core==2.21.5
+          echo "$RUNNER_TEMP/wayexpand-ansible/bin" >> "$GITHUB_PATH"
+      - name: Build binaries
+        run: cargo build --locked --workspace
+      - name: Ansible role syntax and idempotence regression
+        run: cargo test --locked -p wayexpand ansible_role_builtin_renders_the_conventional_role_tree
+      - name: Run generated Ansible role in a disposable container
+        run: bash scripts/test-ansible-role-container.sh target/debug/wayexpand
+      - name: Daemon smoke test
+        run: bash scripts/smoke-daemon.sh
+      - name: Daemon E2E scenarios
+        run: bash scripts/test-e2e.sh
+      - name: Doctor smoke test
+        run: bash scripts/test-doctor.sh
+      - name: Redacted support bundle test
+        run: bash scripts/test-support-bundle.sh
+      - name: Test read-only configuration commands
+        run: sh scripts/test-config-read-only.sh target/debug/wayexpand
+      - name: Library Git sync test
+        run: bash scripts/test-sync.sh
+      - name: Signed pack test
+        run: bash scripts/test-pack-signing.sh
+      - name: Reviewed pack metadata and generated-output fixtures
+        run: python3 scripts/test-curated-packs.py target/debug/wayexpand
+      - name: Certification JSON contract
+        run: |
+          jq -e '.schema == 1 and ([.targets[].id] | sort == ["cosmic", "gnome", "hyprland", "kde", "labwc", "niri", "sway", "wayfire"]) and (.required_scenarios | type == "array")' tests/certification/compositor-matrix.json
+          bash scripts/test-certification-report.sh target/debug/wayexpand
+          bash scripts/certify-compositor.sh --help
+          bash scripts/run-certification-driver.sh --help
+          bash scripts/test-certification-matrix.sh
+          bash scripts/test-certification.sh
+          bash scripts/test-certification-driver.sh
+          sh scripts/test-certification-processes.sh
+          sh scripts/test-kwin-certification-driver.sh
+          sh scripts/test-live-certification.sh
+          node scripts/test-kwin-window-tracker.js
+          sh scripts/test-check-snippet-repo.sh target/debug/wayexpand
+          WAYEXPAND_CLI=target/debug/wayexpand sh scripts/check-snippet-repo.sh --deny-risks packs
+          bash scripts/test-kwin-e2e-timeout.sh
+      - name: TUI smoke test
+        run: bash scripts/test-ui.sh
+      - name: Installer test (user)
+        run: bash scripts/test-install-user.sh
+      - name: Installer test (release)
+        run: bash scripts/test-install-release.sh
+      - name: Distribution manifest check
+        run: bash scripts/check-distribution-manifest.sh
+      - name: Installer test (evdev permissions)
+        run: bash scripts/test-install-evdev-permissions.sh
+
+  kwin-e2e:
+    name: Headless KWin Output and Focus E2E
+    needs: change-scope
+    if: needs.change-scope.outputs.kwin == 'true'
+    runs-on: ubuntu-latest
+    # Scheduled and manual runs add a 30-minute soak.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 75 || 30 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - name: Record tested revision
+        id: tested_revision
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install headless compositor dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus-daemon jq kwin-common kwin-wayland libglib2.0-bin libwayland-dev libxkbcommon-dev pkg-config wl-clipboard
+      - name: Test production output and KWin focus tracking
+        run: bash scripts/test-kwin-e2e.sh --keep
+      - name: Test keyboard layouts (de, fr, us altgr-intl, us intl, ru, us+de switching)
+        run: |
+          # KWin applies its layout at start-up, so each layout gets its own
+          # private session. ASCII must be typed exactly; text a keystroke
+          # route cannot type exactly must be refused before erasing.
+          for layout in de fr us:altgr-intl us:intl ru 'us,de:,'; do
+            bash scripts/test-kwin-e2e.sh --keep --layout "$layout"
+          done
+      - name: Lifecycle soak against real output (2 min)
+        run: |
+          # Cycles focus changes, reloads, daemon kills, output revocation
+          # and window close/reopen, checking the exact text after each.
+          E2E_SOAK_SECONDS=120 bash scripts/test-kwin-e2e.sh --keep lifecycle-soak
+      - name: Long soak with one daemon throughout (nightly, 30 min)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          # The same cycles without daemon restarts, so one daemon handles
+          # every focus change, reload, revocation and reconnect, and its
+          # memory growth after the first cycle is bounded.
+          E2E_SOAK_SECONDS=1800 E2E_SOAK_RESTART_EVERY=0 \
+            bash scripts/test-kwin-e2e.sh --keep lifecycle-soak
+      - name: Test terminal paste into Konsole
+        run: |
+          # qt6-wayland provides the xdg-shell integration Konsole needs.
+          sudo apt-get install -y --no-install-recommends konsole qt6-wayland
+          bash scripts/test-kwin-e2e.sh --keep terminal-paste-multiline terminal-paste-over-secret
+      - name: Test isolated doctor certification report
+        run: bash scripts/test-doctor-certify.sh target/debug/wayexpand
+      - name: Upload headless KWin diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: headless-kwin-e2e-${{ steps.tested_revision.outputs.commit }}
+          path: target/kwin-e2e.*/**
+          if-no-files-found: ignore
+          retention-days: 30
+
+  sway-e2e:
+    name: Headless Sway Output E2E
+    needs: change-scope
+    if: needs.change-scope.outputs.sway == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - name: Record tested revision
+        id: tested_revision
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install headless compositor dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq sway libwayland-dev libxkbcommon-dev pkg-config wl-clipboard
+      - name: Test production wlroots output under Sway
+        run: bash scripts/test-sway-e2e.sh --keep
+      - name: Run headless Sway input-method tests
+        if: ${{ !cancelled() }}
+        run: E2E_INPUT_SOURCE=input-method bash scripts/test-sway-e2e.sh --keep
+      - name: Lifecycle soak against wlroots output (1 min)
+        if: ${{ !cancelled() }}
+        run: |
+          # Sway has no EIS relay, so the soak skips output revocation.
+          E2E_SOAK_SECONDS=60 bash scripts/test-sway-e2e.sh --keep lifecycle-soak
+      - name: Upload headless Sway diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: headless-sway-e2e-${{ steps.tested_revision.outputs.commit }}
+          path: target/sway-e2e.*/**
+          if-no-files-found: ignore
+          retention-days: 30
+
+  x11-e2e:
+    name: Headless X11 (Xvfb) Output E2E
+    needs: change-scope
+    if: needs.change-scope.outputs.x11 == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - name: Record tested revision
+        id: tested_revision
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install Xvfb
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq xvfb libwayland-dev libxkbcommon-dev pkg-config
+      - name: Test production XTEST output and EWMH focus under Xvfb
+        run: bash scripts/test-x11-e2e.sh --keep
+      - name: Upload headless X11 diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: headless-x11-e2e-${{ steps.tested_revision.outputs.commit }}
+          path: target/x11-e2e.*/**
+          if-no-files-found: ignore
+          retention-days: 30
+
+  ibus-e2e:
+    name: Real ibus-daemon Engine E2E
+    needs: change-scope
+    if: needs.change-scope.outputs.ibus == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install IBus and D-Bus
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ibus dbus-daemon libwayland-dev libxkbcommon-dev pkg-config
+      - name: Record tested revision
+        id: tested_revision
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Test the IBus engine against a private ibus-daemon
+        run: bash scripts/test-ibus-e2e.sh --keep
+      - name: Upload private IBus diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ibus-e2e-diagnostics-${{ steps.tested_revision.outputs.commit }}
+          path: /tmp/wayexpand-ibus-e2e.*/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  gnome-e2e:
+    name: GNOME IBus Acceptance (${{ matrix.os }}, Headless)
+    needs: change-scope
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            shell_major: '46'
+          - os: ubuntu-26.04
+            shell_major: '50'
+    timeout-minutes: 45
+    steps:
+      - name: Explain out-of-scope GNOME acceptance
+        if: needs.change-scope.outputs.ibus != 'true' && needs.change-scope.outputs.gnome_extension != 'true'
+        run: echo "GNOME acceptance is not applicable to the changed paths; required per-OS check is present."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+      - name: Install GNOME Shell, GTK, IBus, browser protocol, and D-Bus dependencies
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+        run: |
+          sudo sh scripts/retry-apt-command.sh update
+          sudo sh scripts/retry-apt-command.sh install -y --no-install-recommends \
+            gnome-shell xwayland xdotool x11-utils xterm ibus ibus-gtk3 ibus-gtk4 \
+            dconf-service dbus-daemon libglib2.0-bin libgl1-mesa-dri \
+            libwayland-dev libxkbcommon-dev pkg-config python3-gi python3-pyqt6 \
+            python3-websocket gir1.2-gtk-3.0 gir1.2-gtk-4.0
+      - name: Verify the hosted browser test runtime
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+        run: google-chrome --version
+      - name: Record tested revision
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+        id: tested_revision
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Verify required GNOME release and client coverage is declared
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+        run: |
+          python3 scripts/check-gnome-acceptance-matrix.py
+          python3 scripts/test-gnome-acceptance-matrix.py
+      - name: Build the IBus engine for system component registration
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+        run: cargo build --locked --quiet -p wayexpand-backend-ibus --bin wayexpand-ibus
+      - name: Register the test engine through the system IBus component path
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+        run: |
+          sudo install -d -m 0755 /usr/share/ibus/component
+          sudo install -D -o root -g root -m 0755 \
+            target/debug/wayexpand-ibus /usr/local/libexec/wayexpand/wayexpand-ibus
+          sed "s|<exec>wayexpand-ibus</exec>|<exec>/usr/local/libexec/wayexpand/wayexpand-ibus</exec>|" \
+            desktop/wayexpand-ibus.xml \
+            | sudo tee /usr/share/ibus/component/wayexpand.xml >/dev/null
+          sudo chmod 0644 /usr/share/ibus/component/wayexpand.xml
+          python3 -c 'import xml.etree.ElementTree as ET; ET.parse("/usr/share/ibus/component/wayexpand.xml")'
+      - name: Accept GNOME IBus activation, GTK insertion, browser safety, and Shell restart lifecycle
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+        env:
+          E2E_IBUS_COMPONENT_PATH: /usr/share/ibus/component
+          WX_GNOME_EXPECTED_SHELL_MAJOR: ${{ matrix.shell_major }}
+        run: bash scripts/test-gnome-e2e.sh --keep
+      - name: Upload isolated GNOME diagnostics
+        if: always() && (needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gnome-e2e-diagnostics-${{ matrix.os }}-${{ steps.tested_revision.outputs.commit }}
+          path: /tmp/wayexpand-gnome-e2e.*/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  gnome51-extension-runtime:
+    name: GNOME Shell 51 Extension Runtime Compatibility
+    needs: change-scope
+    if: needs.change-scope.outputs.gnome_extension == 'true'
+    runs-on: ubuntu-latest
+    # The install alone takes 2 minutes from a fast mirror and timed out at 20
+    # minutes on slow ones; parallel downloads and the fastest mirror shorten
+    # the slow case and the limit leaves room for it.
+    timeout-minutes: 40
+    container:
+      image: fedora:45
+    steps:
+      - name: Install GNOME Shell 51 and isolated-session requirements
+        run: |
+          dnf install -y --setopt=max_parallel_downloads=10 --setopt=fastestmirror=True \
+            curl dbus-daemon dconf glib2 gnome-shell gsettings-desktop-schemas \
+            libxkbcommon-devel mesa-dri-drivers pkgconf-pkg-config python3 systemd \
+            shadow-utils git gcc tar gzip wayland-devel
+          useradd --create-home wayexpand-test
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # This long-running container install can outlive PR auto-merge. GitHub
+          # removes refs/pull/<number>/merge when the PR closes, so pin this
+          # acceptance run to the immutable PR head instead of the ephemeral
+          # merge ref. Push and manual runs retain their normal ref behavior.
+          ref: ${{ inputs.checkout_ref || github.event.pull_request.head.sha || github.ref }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the authenticated GNOME tracker test client
+        run: cargo build --locked -p wayexpand-e2e --bin wx-e2e-gnome-tracker
+      - name: Start the isolated system bus required by GNOME Shell
+        run: |
+          mkdir -p /run/dbus
+          dbus-daemon --system --fork --nopidfile
+          mkdir -p /run/systemd/seats /run/systemd/sessions /run/systemd/users
+          /usr/lib/systemd/systemd-logind &
+          attempt=0
+          until busctl --system status org.freedesktop.login1 >/dev/null 2>&1; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 50 ]; then
+              echo "systemd-logind did not acquire org.freedesktop.login1 after $attempt attempts" >&2
+              exit 1
+            fi
+            sleep 0.1
+          done
+      - name: Load the extension and verify live input-source and layout APIs
+        run: >-
+          runuser -u wayexpand-test -- env
+          WX_GNOME_TRACKER_BIN="$GITHUB_WORKSPACE/target/debug/wx-e2e-gnome-tracker"
+          bash scripts/test-gnome51-extension-runtime.sh
+
+  gnome51-ibus-e2e:
+    name: GNOME IBus Acceptance (Fedora 45 / GNOME 51, Headless)
+    needs: change-scope
+    if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: fedora:45
+    steps:
+      - name: Install Fedora GNOME, IBus, and client test dependencies
+        run: |
+          dnf install -y --setopt=max_parallel_downloads=10 --setopt=fastestmirror=True \
+            chromium dbus-daemon dconf gcc gcc-c++ glib2 gtk3 gtk4 \
+            gnome-shell gsettings-desktop-schemas ibus ibus-gtk3 ibus-gtk4 \
+            libei-devel libinput-devel libudev-devel libxkbcommon-devel \
+            mesa-dri-drivers pkgconf-pkg-config python3 python3-gobject \
+            python3-pyqt6 python3-websocket-client procps-ng shadow-utils systemd \
+            wayland-devel xdotool xprop xdpyinfo xorg-x11-server-Xwayland xterm
+          useradd --create-home wayexpand-test
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build GNOME IBus acceptance clients
+        run: >-
+          cargo build --locked -p wayexpand --bin wayexpand
+          -p wayexpand-backend-ibus --bin wayexpand-ibus
+          -p wayexpand-e2e --bin wx-e2e-sink --bin wx-e2e-gnome-tracker
+          --bin wx-e2e-ibus
+      - name: Register the test engine through Fedora's system IBus component path
+        run: |
+          sed "s|<exec>wayexpand-ibus</exec>|<exec>$GITHUB_WORKSPACE/target/debug/wayexpand-ibus</exec>|" \
+            desktop/wayexpand-ibus.xml \
+            > /usr/share/ibus/component/wayexpand.xml
+          python3 -c 'import xml.etree.ElementTree as ET; ET.parse("/usr/share/ibus/component/wayexpand.xml")'
+          chmod 0644 /usr/share/ibus/component/wayexpand.xml
+      - name: Start the isolated system bus required by GNOME Shell
+        run: |
+          mkdir -p /run/dbus
+          dbus-daemon --system --fork --nopidfile
+          mkdir -p /run/systemd/seats /run/systemd/sessions /run/systemd/users
+          # GNOME Shell asks logind for its user at startup; the state machine
+          # that follows fails without one. A linger entry registers the test
+          # user with this standalone logind (no login session exists here).
+          mkdir -p /var/lib/systemd/linger
+          touch /var/lib/systemd/linger/wayexpand-test
+          /usr/lib/systemd/systemd-logind &
+          attempt=0
+          until busctl --system status org.freedesktop.login1 >/dev/null 2>&1; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 50 ]; then
+              echo "systemd-logind did not acquire org.freedesktop.login1" >&2
+              exit 1
+            fi
+            sleep 0.1
+          done
+      - name: Run GTK, Qt, browser, terminal, layout, privacy, and Shell-restart checks
+        run: |
+          browser=$(command -v chromium || command -v chromium-browser)
+          runuser -u wayexpand-test -- env \
+            E2E_BIN="$GITHUB_WORKSPACE/target/debug" \
+            E2E_SKIP_BUILD=1 E2E_BROWSER_BIN="$browser" E2E_BROWSER_NO_SANDBOX=1 \
+            WX_GNOME_EXPECTED_SHELL_MAJOR=51 \
+            E2E_IBUS_COMPONENT_PATH=/usr/share/ibus/component \
+            bash scripts/test-gnome-e2e.sh --keep
+      - name: Upload Fedora GNOME acceptance diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gnome-e2e-diagnostics-fedora-45-${{ github.sha }}
+          path: /tmp/wayexpand-gnome-e2e.*/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # GNOME Shell majors between the hosted Ubuntu runners and Fedora 45, run
+  # in containers with the same acceptance test. GNOME 47 has no supported
+  # distribution left (RHEL 10.2 moved to GNOME 49), so it is not gated.
+  # GNOME 49 (Fedora 43) passes everything except the German/French layout
+  # cases: its RemoteDesktop virtual keyboard delivers US keysyms after a
+  # layout switch, with keysym and keycode injection alike, so it is not
+  # advertised until layout tracking is confirmed on a real GNOME 49 session.
+  gnome-shell-versions-e2e:
+    name: GNOME IBus Acceptance (${{ matrix.label }}, Headless)
+    needs: change-scope
+    if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:13
+            shell_major: '48'
+            label: Debian 13 / GNOME 48
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.event.pull_request.head.sha || github.sha }}
+      - name: Install GNOME, IBus, and client test dependencies
+        run: sh scripts/install-gnome-e2e-deps.sh
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build GNOME IBus acceptance clients
+        run: >-
+          cargo build --locked -p wayexpand --bin wayexpand
+          -p wayexpand-backend-ibus --bin wayexpand-ibus
+          -p wayexpand-e2e --bin wx-e2e-sink --bin wx-e2e-gnome-tracker
+          --bin wx-e2e-ibus
+      - name: Register the test engine through the system IBus component path
+        run: |
+          mkdir -p /usr/share/ibus/component
+          install -D -o root -g root -m 0755 \
+            target/debug/wayexpand-ibus /usr/local/libexec/wayexpand/wayexpand-ibus
+          sed "s|<exec>wayexpand-ibus</exec>|<exec>/usr/local/libexec/wayexpand/wayexpand-ibus</exec>|" \
+            desktop/wayexpand-ibus.xml > /usr/share/ibus/component/wayexpand.xml
+          python3 -c 'import xml.etree.ElementTree as ET; ET.parse("/usr/share/ibus/component/wayexpand.xml")'
+          chmod 0644 /usr/share/ibus/component/wayexpand.xml
+      - name: Start the isolated system bus required by GNOME Shell
+        run: |
+          mkdir -p /run/dbus
+          dbus-daemon --system --fork --nopidfile
+          mkdir -p /run/systemd/seats /run/systemd/sessions /run/systemd/users /var/lib/systemd/linger
+          touch /var/lib/systemd/linger/wayexpand-test
+          # Mutter starts XWayland in /tmp/.X11-unix, which a minimal image
+          # (Debian) does not create; the Shell exits without it.
+          mkdir -p /tmp/.X11-unix
+          chmod 1777 /tmp/.X11-unix
+          for logind in /usr/lib/systemd/systemd-logind /lib/systemd/systemd-logind; do
+            [ -x "$logind" ] && break
+          done
+          "$logind" &
+          attempt=0
+          until busctl --system status org.freedesktop.login1 >/dev/null 2>&1; do
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 50 ]; then
+              echo "systemd-logind did not acquire org.freedesktop.login1" >&2
+              exit 1
+            fi
+            sleep 0.1
+          done
+      - name: Run GTK, Qt, browser, terminal, layout, privacy, and Shell-restart checks
+        run: |
+          chmod -R a+rX "$GITHUB_WORKSPACE"
+          browser=$(command -v chromium || command -v chromium-browser)
+          runuser -u wayexpand-test -- env \
+            E2E_BIN="$GITHUB_WORKSPACE/target/debug" \
+            E2E_SKIP_BUILD=1 E2E_BROWSER_BIN="$browser" E2E_BROWSER_NO_SANDBOX=1 \
+            WX_GNOME_EXPECTED_SHELL_MAJOR="${{ matrix.shell_major }}" \
+            E2E_IBUS_COMPONENT_PATH=/usr/share/ibus/component \
+            bash scripts/test-gnome-e2e.sh --keep
+      - name: Upload GNOME acceptance diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gnome-e2e-diagnostics-gnome-${{ matrix.shell_major }}-${{ github.sha }}
+          path: /tmp/wayexpand-gnome-e2e.*/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  packaging:
+    name: Debian and RPM Package Artifacts
+    needs: change-scope
+    if: needs.change-scope.outputs.integration == 'true'
+    # Build Linux packages against Ubuntu 24.04's runtime baseline so the
+    # published binaries remain usable on the supported Ubuntu LTS target.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - name: Install packaging dependencies
+        run: |
+          # Do not let a stalled package mirror hold the integration CI queue
+          # for the full job timeout. Bound each network operation and the
+          # whole apt invocation while preserving a clear nonzero failure.
+          sudo timeout --signal=TERM --kill-after=10s 6m env \
+            DEBIAN_FRONTEND=noninteractive apt-get \
+            -o Acquire::Retries=2 \
+            -o Acquire::http::Timeout=30 \
+            -o Acquire::https::Timeout=30 \
+            update
+          sudo timeout --signal=TERM --kill-after=10s 6m env \
+            DEBIAN_FRONTEND=noninteractive apt-get \
+            -o Acquire::Retries=2 \
+            -o Acquire::http::Timeout=30 \
+            -o Acquire::https::Timeout=30 \
+            install -y build-essential debhelper dpkg-dev rpm cpio \
+              libwayland-dev libxkbcommon-dev pkg-config
+          rustc --version
+          cargo --version
+      - name: Vendor dependencies for offline package builds
+        run: |
+          # Keep generated Cargo config and vendor files outside the source
+          # checkout so build identity remains clean and reproducible.
+          cargo_home="$RUNNER_TEMP/wayexpand-cargo-home"
+          mkdir -p "$cargo_home"
+          CARGO_HOME="$cargo_home" cargo vendor --locked "$cargo_home/vendor" > "$cargo_home/config.toml"
+          {
+            echo "CARGO_HOME=$cargo_home"
+            echo "WAYEXPAND_VENDOR_CONFIG=$cargo_home/config.toml"
+            echo "WAYEXPAND_VENDOR_DIR=$cargo_home/vendor"
+          } >> "$GITHUB_ENV"
+      - name: Build Debian package
+        run: |
+          # The pinned rust-toolchain supplies rustc/cargo; -d bypasses the
+          # runner's older Debian package metadata for those tools.
+          dpkg-buildpackage -us -uc -b -d
+          deb=$(find .. -maxdepth 1 -type f -name 'wayexpand_*.deb' -print -quit)
+          test -n "$deb"
+          for path in \
+            '/usr/bin/wayexpand-install-evdev-access' \
+            '/etc/wayexpand/expansions.toml.example' \
+            '/usr/share/man/man1/wayexpand.1' \
+            '/usr/lib/systemd/user/wayexpand-evdev.service' \
+            '/usr/share/wayexpand/udev/71-wayexpand-evdev.rules' \
+            '/usr/share/wayexpand/udev/69-wayexpand-evdev-uaccess.rules'; do
+            dpkg-deb -c "$deb" | grep -F "$path"
+          done
+          # The RPM build below compiles and tests the workspace again; the
+          # Debian build's outputs would otherwise exhaust the runner's disk.
+          rm -rf target debian/wayexpand debian/.debhelper
+          df -h . /tmp
+      - name: Build RPM package and inspect manifest
+        run: |
+          deb=$(find .. -maxdepth 1 -type f -name 'wayexpand_*.deb' -print -quit)
+          test -n "$deb"
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          # /tmp is a small tmpfs on GitHub-hosted Linux runners. rpmbuild's
+          # vendored source tree and full workspace test artifacts can exceed
+          # it and make the linker fail with SIGBUS. RUNNER_TEMP is on the
+          # runner's disk-backed workspace volume.
+          test -n "${RUNNER_TEMP:-}"
+          top=$(mktemp -d "$RUNNER_TEMP/wayexpand-rpmbuild.XXXXXX")
+          source_dir="$top/sources/wayexpand-${version}"
+          mkdir -p "$source_dir" "$top/rpmbuild/SOURCES"
+          git archive --format=tar "HEAD^{tree}" | tar -x -C "$source_dir"
+          test -f "$source_dir/docs/wayexpand.1"
+          test -f "$source_dir/polkit/org.wayexpand.action.policy"
+          source_commit=$(git rev-parse --short=12 HEAD)
+          mkdir -p "$source_dir/debian"
+          printf '%s\n' "$source_commit" > "$source_dir/debian/wayexpand-build-sha"
+          mkdir -p "$source_dir/.cargo"
+          # The source archive must remain relocatable; Cargo's generated
+          # config names the external vendor directory with an absolute path.
+          sed "s|directory = \"$CARGO_HOME/vendor\"|directory = \"vendor\"|" \
+            "$CARGO_HOME/config.toml" > "$source_dir/.cargo/config.toml"
+          grep -F 'directory = "vendor"' "$source_dir/.cargo/config.toml"
+          cp -a "$CARGO_HOME/vendor" "$source_dir/vendor"
+          tar -C "$top/sources" -czf "$top/rpmbuild/SOURCES/wayexpand-${version}-vendored.tar.gz" \
+            "wayexpand-${version}"
+          rm -rf "$top/sources"
+          # Debian packaging above already runs the complete Cargo workspace
+          # suite. Keep this job focused on RPM build/install-manifest
+          # validation instead of compiling and running the same tests again.
+          timeout --signal=TERM --kill-after=60s 20m rpmbuild -bb --nocheck --nodeps \
+            --define "_topdir $top/rpmbuild" \
+            --define "_sourcedir $top/rpmbuild/SOURCES" \
+            wayexpand.spec
+          rpm=$(find "$top/rpmbuild/RPMS" -type f -name 'wayexpand-*.rpm' -print -quit)
+          test -n "$rpm"
+          mkdir -p dist
+          cp "$deb" "$rpm" dist/
+          for path in \
+            '/usr/bin/wayexpand-install-evdev-access' \
+            '/etc/wayexpand/expansions.toml.example' \
+            '/usr/share/polkit-1/actions/org.wayexpand.action.policy' \
+            '/usr/lib/systemd/user/wayexpand-evdev.service' \
+            '/usr/share/wayexpand/udev/71-wayexpand-evdev.rules' \
+            '/usr/share/wayexpand/udev/69-wayexpand-evdev-uaccess.rules'; do
+            rpm -qlp "$rpm" | grep -F "$path"
+          done
+          rpm -qlp "$rpm" | grep -E '^/usr/share/man/man1/wayexpand\.1(\.gz)?$'
+          deb_root=$(mktemp -d)
+          dpkg-deb -x "$deb" "$deb_root"
+          grep -F 'id="org.wayexpand.execute-action"' \
+            "$deb_root/usr/share/polkit-1/actions/org.wayexpand.action.policy"
+          grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=input-method' \
+            "$deb_root/usr/lib/systemd/user/wayexpand-input-method.service"
+          grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=evdev --allow-evdev-sensitive-fields' \
+            "$deb_root/usr/lib/systemd/user/wayexpand-evdev.service"
+          grep -Fx 'ExecStart=/usr/bin/wayexpand-action-broker --config %h/.config/wayexpand/broker.toml --socket %t/wayexpand-broker.sock' \
+            "$deb_root/usr/lib/systemd/user/wayexpand-action-broker.service"
+          rpm_root=$(mktemp -d)
+          (cd "$rpm_root" && rpm2cpio "$rpm" | cpio -idm --quiet)
+          grep -F 'id="org.wayexpand.execute-action"' \
+            "$rpm_root/usr/share/polkit-1/actions/org.wayexpand.action.policy"
+          grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=input-method' \
+            "$rpm_root/usr/lib/systemd/user/wayexpand-input-method.service"
+          grep -Fx 'ExecStart=/usr/bin/wayexpand-daemon --source=evdev --allow-evdev-sensitive-fields' \
+            "$rpm_root/usr/lib/systemd/user/wayexpand-evdev.service"
+          grep -Fx 'ExecStart=/usr/bin/wayexpand-action-broker --config %h/.config/wayexpand/broker.toml --socket %t/wayexpand-broker.sock' \
+            "$rpm_root/usr/lib/systemd/user/wayexpand-action-broker.service"
+      - name: Build previous release packages for upgrade migration tests
+        run: |
+          # Keep this fixture strictly older than the candidate package. The
+          # 1.3.3 release tag is also the current package version on this
+          # branch, so using it would test a same-version reinstall rather
+          # than an upgrade. Pin the source commit for the 1.3.2 release.
+          previous_commit=4fd32abdde4a073ec906e76b24447efda2ac5a60
+          git fetch --depth=1 origin "$previous_commit"
+          previous="$RUNNER_TEMP/wayexpand-previous"
+          git worktree add --detach "$previous" FETCH_HEAD
+          (
+            cd "$previous"
+            # The 1.3.2 spec required `wayland-libs`, which no Fedora package
+            # provides, so its RPM cannot install there. Apply the later fix
+            # (rely on rpmbuild's generated library dependencies) so the
+            # fixture tests an upgrade rather than that known packaging bug.
+            sed -i '/^Requires:[[:space:]]*wayland-libs$/d' wayexpand.spec
+            if grep -q 'wayland-libs' wayexpand.spec; then exit 1; fi
+            mkdir -p .cargo
+            cargo vendor --locked vendor/ > .cargo/config.toml
+            TMPDIR="$RUNNER_TEMP" bash scripts/build-release-packages.sh 1.3.2
+            mkdir -p "$GITHUB_WORKSPACE/dist/previous"
+            deb=wayexpand_1.3.2-1_amd64.deb
+            rpm=$(find . -maxdepth 1 -type f -name 'wayexpand-1.3.2-1.*.rpm' -print -quit)
+            test -f "$deb"
+            test -n "$rpm"
+            test "$(dpkg-deb -f "$deb" Version)" = '1.3.2-1'
+            test "$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$rpm")" = '1.3.2-1'
+            cp "$deb" "$GITHUB_WORKSPACE/dist/previous/"
+            cp "$rpm" "$GITHUB_WORKSPACE/dist/previous/"
+          )
+      - name: Upload packages for install smoke tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-packages
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  package-smoke:
+    name: Package Install Smoke (${{ matrix.image }})
+    needs: [change-scope, packaging]
+    # Each image is a required check. A job skipped at job level reports one
+    # unexpanded "Package Install Smoke (${{ matrix.image }})" instead, which
+    # leaves the three required checks missing and blocks docs-only pull
+    # requests forever. So the matrix always expands and the steps skip when
+    # nothing that affects packages changed. With such changes, a failed
+    # package build still skips this job and keeps the merge blocked.
+    if: ${{ !cancelled() && (needs.change-scope.outputs.integration != 'true' || needs.packaging.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Test the oldest supported Ubuntu LTS baseline and the current LTS.
+          - image: ubuntu:24.04
+            package: deb
+          - image: ubuntu:26.04
+            package: deb
+          # Pin Fedora rather than following a moving `latest` tag so a CI
+          # result names the distro release it actually validated.
+          - image: fedora:45
+            package: rpm
+    steps:
+      - name: Nothing that affects packages changed
+        if: needs.change-scope.outputs.integration != 'true'
+        run: echo 'Skipped because this change does not affect the packages.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.change-scope.outputs.integration == 'true'
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.change-scope.outputs.integration == 'true'
+        with:
+          name: ci-packages
+          path: dist
+      - name: Upgrade, rollback, reinstall, and remove the package
+        if: needs.change-scope.outputs.integration == 'true'
+        env:
+          WAYEXPAND_PACKAGE_SMOKE_DISPOSABLE: "1"
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/workspace:ro" \
+            --volume /etc/ssl/certs/ca-certificates.crt:/tmp/wayexpand-runner-ca.pem:ro \
+            --env WAYEXPAND_APT_CA_FILE=/tmp/wayexpand-runner-ca.pem \
+            --env WAYEXPAND_PACKAGE_SMOKE_DISPOSABLE=1 \
+            --workdir /workspace \
+            "${{ matrix.image }}" \
+            sh -euc '
+              if command -v dnf >/dev/null; then
+                # Slow Fedora mirrors timed this job out; every later dnf call
+                # in the smoke script reads these settings.
+                printf "%s\n" max_parallel_downloads=10 fastestmirror=True >>/etc/dnf/dnf.conf
+                dnf install -y -q glibc-common shadow-utils util-linux python3
+              else
+                sh scripts/use-https-ubuntu-mirrors.sh
+                apt-get update -qq
+                apt-get install -y -qq passwd util-linux python3
+              fi
+              version=$(sed -n '\''s/^version = "\([^"]*\)"/\1/p'\'' Cargo.toml | head -n1)
+              package=$(find dist -maxdepth 1 -type f -name "*.${{ matrix.package }}" -print -quit)
+              previous_package=$(find dist/previous -type f -name "*.${{ matrix.package }}" -print -quit)
+              test -n "$package"
+              test -n "$previous_package"
+              sh scripts/test-package-smoke.sh "$package" "$version" "$previous_package"
+            '
+
+  systemd:
+    name: Systemd Unit Validation
+    needs: change-scope
+    if: needs.change-scope.outputs.integration == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # This lane builds without the workspace-wide vendor step. Hosted
+      # runners occasionally terminate sparse-index HTTP/2 streams while
+      # Cargo resolves the locked workspace; retries plus non-multiplexed HTTP
+      # make the release gate deterministic without weakening --locked.
+      CARGO_NET_RETRY: 10
+      CARGO_HTTP_MULTIPLEXING: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - name: Install broker build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+      - name: Build Action Broker for sandbox test
+        run: cargo build --locked -p action-broker
+      - name: Create dummy binaries for systemd verification
+        run: |
+          mkdir -p ~/.local/bin ~/.local/lib/wayexpand/current/bin
+          touch ~/.local/bin/wayexpand ~/.local/bin/wayexpand-daemon ~/.local/bin/wayexpand-action-broker
+          touch ~/.local/lib/wayexpand/current/bin/wayexpand ~/.local/lib/wayexpand/current/bin/wayexpand-daemon ~/.local/lib/wayexpand/current/bin/wayexpand-action-broker
+          chmod +x ~/.local/bin/wayexpand ~/.local/bin/wayexpand-daemon ~/.local/bin/wayexpand-action-broker
+          chmod +x ~/.local/lib/wayexpand/current/bin/wayexpand ~/.local/lib/wayexpand/current/bin/wayexpand-daemon ~/.local/lib/wayexpand/current/bin/wayexpand-action-broker
+      - name: Verify wayexpand.service
+        run: systemd-analyze verify systemd/wayexpand.service
+      - name: Verify wayexpand-input-method.service
+        run: systemd-analyze verify systemd/wayexpand-input-method.service
+      - name: Verify wayexpand-evdev.service
+        run: systemd-analyze verify systemd/wayexpand-evdev.service
+      - name: Verify wayexpand-action-broker.service
+        run: systemd-analyze verify systemd/wayexpand-action-broker.service
+      - name: Verify backend units are mutually exclusive
+        run: |
+          set -eu
+          grep -Fx 'Conflicts=wayexpand-input-method.service wayexpand-evdev.service wayexpand-control.service' systemd/wayexpand.service
+          grep -Fx 'Conflicts=wayexpand.service wayexpand-evdev.service wayexpand-control.service' systemd/wayexpand-input-method.service
+          grep -Fx 'Conflicts=wayexpand.service wayexpand-input-method.service wayexpand-control.service' systemd/wayexpand-evdev.service
+      - name: Security profile analysis
+        run: systemd-analyze security --offline=yes --no-pager systemd/wayexpand.service systemd/wayexpand-input-method.service systemd/wayexpand-evdev.service systemd/wayexpand-action-broker.service
+      - name: Enforce hardening contract
+        run: bash scripts/check-systemd-hardening.sh
+      - name: Enforce libei token storage contract
+        run: bash scripts/check-libei-token-paths.sh
+      - name: Test denied Action Broker audit under service sandbox
+        run: bash scripts/test-action-broker-systemd-audit.sh
+
+  udev:
+    name: udev Rules Validation
+    needs: change-scope
+    if: needs.change-scope.outputs.integration == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - name: Verify udev rules
+        run: udevadm verify udev/71-wayexpand-evdev.rules udev/69-wayexpand-evdev-uaccess.rules
+
+  policy-docs:
+    name: Documentation Policy Examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+      - name: Test documented policy shape
+        run: cargo test --locked -p wayexpand-daemon policy::tests::load_policy_accepts_published_ansible_shape

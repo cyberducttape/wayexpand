@@ -1,0 +1,388 @@
+{
+  "recommended_description": "Recommended mode configures the highest-ranked route that is available and allowed by policy: certified routes first, then input-method-v2 (when key pass-through is available: libei, or the input method's own virtual keyboard on Sway, Hyprland, COSMIC, niri, labwc and Wayfire), then IBus; it never automatically selects evdev or another globally observing path.",
+  "desktop_profiles": [
+    {
+      "id": "gnome-wayland",
+      "desktop": "GNOME / Wayland",
+      "recommended_route_id": "ibus",
+      "supported_injection_backends": [
+        "ibus"
+      ],
+      "required_permissions": [
+        "Allow WayExpand to add and select its IBus source in GNOME input settings"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check",
+        "Run wayexpand setup --apply to preserve existing sources and add WayExpand",
+        "Verify WayExpand appears in GNOME's input-source menu; reselect it after changing input sources if needed"
+      ],
+      "known_limitations": [
+        "Active preedit/IME composition is unsupported",
+        "Desktop end-to-end certification is pending"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; no accepted GNOME physical-desktop evidence"
+    },
+    {
+      "id": "kde-wayland",
+      "desktop": "KDE Plasma / Wayland",
+      "recommended_route_id": "ibus",
+      "supported_injection_backends": [
+        "ibus",
+        "libei"
+      ],
+      "required_permissions": [
+        "IBus engine selection for the recommended route",
+        "Explicit consent and raw-input access for evdev compatibility mode",
+        "RemoteDesktop portal consent for libei injection when requested"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check",
+        "Prefer the policy-allowed IBus route",
+        "Run wayexpand backend test --capture and --injection separately before evaluating evdev+libei"
+      ],
+      "known_limitations": [
+        "evdev cannot identify sensitive fields",
+        "Multi-layout EIS active-group discovery may be unavailable",
+        "No route is production certified"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; preserved KWin tests are not current physical-input certification"
+    },
+    {
+      "id": "sway",
+      "desktop": "Sway / Wayland",
+      "recommended_route_id": "input-method-v2",
+      "supported_injection_backends": [
+        "input-method-v2",
+        "wlroots-virtual-keyboard"
+      ],
+      "required_permissions": [
+        "Compositor support and activation for input-method-v2",
+        "Explicit raw-input authorization for evdev fallback"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use input-method-v2 only when the live probe and organization policy allow it",
+        "Do not enable evdev when the active layout cannot be determined"
+      ],
+      "known_limitations": [
+        "Sway evdev does not report the effective keyboard XKB layout",
+        "Input-method-v2 application behavior is not certified",
+        "app_filter and focus checks need SWAYSOCK in the daemon's environment"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; no accepted Sway physical-desktop evidence"
+    },
+    {
+      "id": "hyprland",
+      "desktop": "Hyprland / Wayland",
+      "recommended_route_id": "input-method-v2",
+      "supported_injection_backends": [
+        "input-method-v2",
+        "wlroots-virtual-keyboard"
+      ],
+      "required_permissions": [
+        "Compositor support and activation for input-method-v2",
+        "Explicit raw-input authorization for evdev fallback"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use the live capability and policy recommendation",
+        "Run real-client tests after compositor upgrades"
+      ],
+      "known_limitations": [
+        "Input-method-v2 application behavior is not certified",
+        "evdev fallback does not detect sensitive fields",
+        "app_filter and focus checks need HYPRLAND_INSTANCE_SIGNATURE in the daemon's environment"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; no accepted Hyprland physical-desktop evidence"
+    },
+    {
+      "id": "cosmic",
+      "desktop": "COSMIC / Wayland",
+      "recommended_route_id": "input-method-v2",
+      "supported_injection_backends": [
+        "input-method-v2"
+      ],
+      "required_permissions": [
+        "Compositor support and activation for input-method-v2"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use the live capability and policy recommendation",
+        "Run real-client tests after compositor upgrades"
+      ],
+      "known_limitations": [
+        "Input-method-v2 application behavior is not certified",
+        "COSMIC does not expose focused-surface identity; WayExpand withholds the application context and refuses app_filter-scoped snippets to avoid matching the window beneath launchers or panel popups",
+        "evdev capture is unavailable: WayExpand has no COSMIC keyboard layout source yet"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; nested cosmic-comp e2e only, no physical-desktop evidence"
+    },
+    {
+      "id": "niri",
+      "desktop": "niri / Wayland",
+      "recommended_route_id": "input-method-v2",
+      "supported_injection_backends": [
+        "input-method-v2"
+      ],
+      "required_permissions": [
+        "Compositor support and activation for input-method-v2"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use the live capability and policy recommendation",
+        "Run real-client tests after compositor upgrades"
+      ],
+      "known_limitations": [
+        "Input-method-v2 application behavior is not certified",
+        "app_filter and focus checks need NIRI_SOCKET in the daemon's environment (niri-session exports it)",
+        "evdev capture is unavailable: WayExpand has no niri keyboard layout source yet"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; nested niri e2e only, no physical-desktop evidence"
+    },
+    {
+      "id": "labwc",
+      "desktop": "labwc / Wayland",
+      "recommended_route_id": "input-method-v2",
+      "supported_injection_backends": [
+        "input-method-v2"
+      ],
+      "required_permissions": [
+        "Compositor support and activation for input-method-v2"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use the live capability and policy recommendation",
+        "Run real-client tests after compositor upgrades"
+      ],
+      "known_limitations": [
+        "Input-method-v2 application behavior is not certified",
+        "labwc keeps the window under a launcher or panel menu activated, so app_filter cannot fail closed while one has keyboard focus",
+        "app_filter and focus checks need LABWC_PID or XDG_CURRENT_DESKTOP in the daemon's environment (labwc exports both on a DRM session)",
+        "evdev capture is unavailable: WayExpand has no labwc keyboard layout source yet"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; nested labwc e2e only, no physical-desktop evidence"
+    },
+    {
+      "id": "wayfire",
+      "desktop": "Wayfire / Wayland",
+      "recommended_route_id": "input-method-v2",
+      "supported_injection_backends": [
+        "input-method-v2"
+      ],
+      "required_permissions": [
+        "workarounds/enable_input_method_v2 = true in wayfire.ini (off by default)",
+        "The foreign-toplevel plugin (loaded by default) for app_filter"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use the live capability and policy recommendation",
+        "Run real-client tests after compositor upgrades"
+      ],
+      "known_limitations": [
+        "Input-method-v2 application behavior is not certified",
+        "Unless workarounds/keep_last_toplevel_activated is false, Wayfire keeps the window under a launcher activated, so app_filter cannot fail closed while one has keyboard focus",
+        "app_filter and focus checks need XDG_CURRENT_DESKTOP in the daemon's environment; Wayfire exports nothing to systemd itself",
+        "evdev capture is unavailable: WayExpand has no Wayfire keyboard layout source yet"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; nested Wayfire e2e only, no physical-desktop evidence"
+    },
+    {
+      "id": "x11",
+      "desktop": "X11 (any desktop)",
+      "recommended_route_id": "ibus",
+      "supported_injection_backends": [
+        "ibus",
+        "xtest"
+      ],
+      "required_permissions": [
+        "IBus as the session's input method (GTK_IM_MODULE=ibus, QT_IM_MODULE=ibus, XMODIFIERS=@im=ibus) for the IBus route",
+        "Keyboard event device access and the raw-capture consent marker for the evdev + XTest route"
+      ],
+      "setup_instructions": [
+        "Run wayexpand setup --check --json",
+        "Use the live capability and policy recommendation",
+        "Make sure DISPLAY and XAUTHORITY reach the systemd user manager (desktop sessions import them at login)"
+      ],
+      "known_limitations": [
+        "app_filter needs an EWMH window manager that publishes _NET_ACTIVE_WINDOW; without one, app-scoped snippets fail closed",
+        "X11 lets every client of the display read keys and synthesize input; WayExpand's output is no more isolated than any other X client's",
+        "The {clipboard} variable reads the Wayland clipboard and is unavailable on X11",
+        "evdev matching needs the X server's _XKB_RULES_NAMES to describe its keymap; a keymap loaded with xkbcomp or xmodmap leaves them stale and matching fails closed",
+        "Not certified; no physical-desktop evidence"
+      ],
+      "verified_applications": [],
+      "last_certification_result": "Not certified; Xvfb e2e only, no physical-desktop evidence"
+    }
+  ],
+  "routes": [
+    {
+      "id": "ibus",
+      "label": "IBus",
+      "path": "ibus",
+      "capture": "ibus",
+      "injection": "ibus",
+      "sensitive_fields": true,
+      "sensitive_field_support": {
+        "implemented": true,
+        "protocol_signal": "IBus content purpose",
+        "compositor_observation": "session-dependent",
+        "certified": false
+      },
+      "atomic_replace": false,
+      "app_identity": "none",
+      "focus_tracking": false,
+      "status": "experimental",
+      "setup_backend": "ibus",
+      "certification_targets": [
+        "kde",
+        "gnome"
+      ],
+      "setup_detail": "toolkit-aware committed text; capture stays off until the field reports a non-sensitive content type, and replacements require matching surrounding text; no raw keyboard access",
+      "trigger_precondition": "surrounding_text_matches_trigger",
+      "output_transaction": "separate_delete_and_commit",
+      "application_result": "unobservable",
+      "destination_identity_available": false,
+      "destination_identity_verified": false,
+      "physical_input_interruption_observable": false,
+      "physical_input_interruption_verified": false,
+      "recovery_outcome_known": false
+    },
+    {
+      "id": "kde-evdev-libei",
+      "label": "Maximum compatibility",
+      "path": "evdev+libei",
+      "capture": "evdev",
+      "injection": "libei",
+      "sensitive_fields": false,
+      "sensitive_field_support": {
+        "implemented": false,
+        "protocol_signal": "none",
+        "compositor_observation": "unavailable",
+        "certified": false
+      },
+      "atomic_replace": false,
+      "app_identity": "kwin",
+      "focus_tracking": true,
+      "status": "experimental",
+      "setup_backend": "evdev",
+      "certification_targets": [
+        "kde",
+        "gnome"
+      ],
+      "setup_detail": "explicit evdev compatibility fallback with libei output; observes global keyboard input and has no password-field awareness",
+      "trigger_precondition": "focus_checked_with_compatibility_consent",
+      "output_transaction": "separate_delete_and_key_events",
+      "application_result": "unobservable",
+      "destination_identity_available": true,
+      "destination_identity_verified": false,
+      "physical_input_interruption_observable": true,
+      "physical_input_interruption_verified": false,
+      "recovery_outcome_known": false
+    },
+    {
+      "id": "sway-evdev-wlroots",
+      "label": "Evdev + wlroots",
+      "path": "evdev+wlroots",
+      "capture": "evdev",
+      "injection": "wlroots-virtual-keyboard",
+      "sensitive_fields": false,
+      "sensitive_field_support": {
+        "implemented": false,
+        "protocol_signal": "none",
+        "compositor_observation": "unavailable",
+        "certified": false
+      },
+      "atomic_replace": false,
+      "app_identity": "sway-ipc, hyprland-ipc",
+      "focus_tracking": true,
+      "status": "experimental",
+      "setup_backend": "evdev",
+      "certification_targets": [
+        "sway",
+        "hyprland"
+      ],
+      "setup_detail": "explicit evdev compatibility fallback with wlroots virtual-keyboard output; observes global keyboard input and has no password-field awareness",
+      "trigger_precondition": "focus_checked_with_compatibility_consent",
+      "output_transaction": "separate_delete_and_key_events",
+      "application_result": "unobservable",
+      "destination_identity_available": true,
+      "destination_identity_verified": false,
+      "physical_input_interruption_observable": true,
+      "physical_input_interruption_verified": false,
+      "recovery_outcome_known": false
+    },
+    {
+      "id": "input-method-v2",
+      "label": "Input Method v2",
+      "path": "input-method-v2",
+      "capture": "input-method-v2",
+      "injection": "input-method-v2",
+      "sensitive_fields": true,
+      "sensitive_field_support": {
+        "implemented": true,
+        "protocol_signal": "input-method-v2 content purpose",
+        "compositor_observation": "compositor-dependent",
+        "certified": false
+      },
+      "atomic_replace": true,
+      "app_identity": "none",
+      "focus_tracking": false,
+      "status": "experimental",
+      "setup_backend": "input-method",
+      "certification_targets": [
+        "sway",
+        "hyprland",
+        "cosmic",
+        "niri",
+        "labwc",
+        "wayfire"
+      ],
+      "setup_detail": "exclusive text capture; unsupported-key pass-through and compositor behavior require certification",
+      "trigger_precondition": "surrounding_text_matches_trigger",
+      "output_transaction": "atomic_protocol_batch",
+      "application_result": "unobservable",
+      "destination_identity_available": true,
+      "destination_identity_verified": false,
+      "physical_input_interruption_observable": false,
+      "physical_input_interruption_verified": false,
+      "recovery_outcome_known": false
+    },
+    {
+      "id": "x11-evdev-xtest",
+      "label": "Evdev + XTest",
+      "path": "evdev+xtest",
+      "capture": "evdev",
+      "injection": "xtest",
+      "sensitive_fields": false,
+      "sensitive_field_support": {
+        "implemented": false,
+        "protocol_signal": "none",
+        "compositor_observation": "unavailable",
+        "certified": false
+      },
+      "atomic_replace": false,
+      "app_identity": "x11-ewmh",
+      "focus_tracking": true,
+      "status": "experimental",
+      "setup_backend": "evdev",
+      "certification_targets": [],
+      "setup_detail": "explicit evdev compatibility route for X11 sessions with XTEST output; observes global keyboard input and has no password-field awareness",
+      "trigger_precondition": "focus_checked_with_compatibility_consent",
+      "output_transaction": "separate_delete_and_key_events",
+      "application_result": "unobservable",
+      "destination_identity_available": true,
+      "destination_identity_verified": false,
+      "physical_input_interruption_observable": true,
+      "physical_input_interruption_verified": false,
+      "recovery_outcome_known": false
+    }
+  ]
+}

@@ -1,0 +1,670 @@
+//! Side-effect-free explanation of whether typed text would expand, and if
+//! not, which check stops it. Runs the same decisions the matcher and
+//! dispatcher make, against the engine's current state, without executing
+//! commands or changing matcher state. Replacement text is never included,
+//! only its size.
+
+use serde::Serialize;
+use std::time::{Duration, Instant};
+
+use super::{route_limit, ExpansionEngine, RouteLimit};
+use crate::{AppFilter, InjectorCapabilities, MatchMode, ReplacementGuarantee};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Pass,
+    Fail,
+    Warn,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExplainCheck {
+    pub name: &'static str,
+    pub status: CheckStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Explanation {
+    pub typed: String,
+    /// The configured trigger of the snippet the text resolves to, if any.
+    pub snippet: Option<String>,
+    pub checks: Vec<ExplainCheck>,
+}
+
+impl Explanation {
+    pub fn push(&mut self, name: &'static str, status: CheckStatus, detail: impl Into<String>) {
+        self.checks.push(ExplainCheck {
+            name,
+            status,
+            detail: detail.into(),
+        });
+    }
+
+    /// The first failing check, or `None` when the text would expand.
+    pub fn suppressed_by(&self) -> Option<&ExplainCheck> {
+        self.checks
+            .iter()
+            .find(|check| check.status == CheckStatus::Fail)
+    }
+
+    pub fn would_expand(&self) -> bool {
+        self.suppressed_by().is_none()
+    }
+
+    /// A checklist for terminals: one line per check and a result line.
+    pub fn render_text(&self) -> String {
+        let mut text = format!("Typed: {}\n\n", self.typed);
+        for check in &self.checks {
+            let mark = match check.status {
+                CheckStatus::Pass => "✓",
+                CheckStatus::Fail => "✗",
+                CheckStatus::Warn => "!",
+                CheckStatus::Info => "·",
+            };
+            text.push_str(&format!("{mark} {}: {}\n", check.name, check.detail));
+        }
+        text.push('\n');
+        match self.suppressed_by() {
+            Some(check) => text.push_str(&format!("Result: suppressed by {}.\n", check.name)),
+            None => text.push_str("Result: would expand.\n"),
+        }
+        text
+    }
+}
+
+impl ExpansionEngine {
+    const DIAGNOSTIC_BUDGET: Duration = Duration::from_millis(100);
+    /// Explain what would happen if `typed` were typed now. `backend` is the
+    /// policy identity of the active output route (for example `libei` or
+    /// `ibus`), used for the organization backend allowlist.
+    pub fn explain(&self, typed: &str, backend: &str) -> Explanation {
+        self.explain_impl(typed, backend, true, None)
+    }
+
+    /// Explain a control-socket request without rendering the replacement.
+    /// Dynamic template variables can access clipboard/environment state and
+    /// may block, so diagnostics must describe their presence without
+    /// resolving them.
+    pub fn explain_diagnostic(&self, typed: &str, backend: &str) -> Explanation {
+        self.explain_impl(
+            typed,
+            backend,
+            false,
+            Some(Instant::now() + Self::DIAGNOSTIC_BUDGET),
+        )
+    }
+
+    fn explain_impl(
+        &self,
+        typed: &str,
+        backend: &str,
+        render_replacement: bool,
+        deadline: Option<Instant>,
+    ) -> Explanation {
+        let typed = typed.trim_end().to_owned();
+        let mut explanation = Explanation {
+            typed: typed.clone(),
+            snippet: None,
+            checks: Vec::new(),
+        };
+
+        // The snippet whose trigger, alias, or variant the text ends with;
+        // the longest such trigger wins, as it would for the matcher.
+        let mut candidate: Option<(usize, String)> = None;
+        for (index, expansion) in self.config.expansion.iter().enumerate() {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return diagnostic_budget_exceeded(&typed);
+            }
+            for variant in expansion.effective_triggers() {
+                if !typed.ends_with(&variant) {
+                    continue;
+                }
+                let key = (
+                    expansion.is_keyboard_matchable(),
+                    expansion.enabled,
+                    variant.chars().count(),
+                );
+                let replaces = candidate.as_ref().is_none_or(|(previous_index, previous)| {
+                    key >= (
+                        self.config.expansion[*previous_index].is_keyboard_matchable(),
+                        self.config.expansion[*previous_index].enabled,
+                        previous.chars().count(),
+                    )
+                });
+                if replaces {
+                    candidate = Some((index, variant));
+                }
+            }
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return diagnostic_budget_exceeded(&typed);
+        }
+        let Some((index, variant)) = candidate else {
+            let hint = if deadline.is_some() {
+                match self.no_match_hint_until(&typed, deadline) {
+                    Some(hint) => hint,
+                    None => return diagnostic_budget_exceeded(&typed),
+                }
+            } else {
+                self.no_match_hint(&typed)
+            };
+            explanation.push("trigger", CheckStatus::Fail, hint);
+            return explanation;
+        };
+        let expansion = &self.config.expansion[index];
+        explanation.snippet = Some(expansion.trigger.clone());
+        let how = if variant == expansion.trigger {
+            String::new()
+        } else if expansion.aliases.contains(&variant) {
+            format!(" (alias of {})", expansion.trigger)
+        } else {
+            format!(
+                " (case or Unicode-normalization variant of {})",
+                expansion.trigger
+            )
+        };
+        explanation.push(
+            "trigger",
+            CheckStatus::Pass,
+            format!("recognized as {variant}{how}"),
+        );
+
+        if expansion.enabled {
+            explanation.push("enabled", CheckStatus::Pass, "snippet is enabled");
+        } else {
+            explanation.push("enabled", CheckStatus::Fail, "snippet is disabled");
+        }
+
+        if expansion.delivery == crate::ExpansionDelivery::GenerateOnly {
+            explanation.push(
+                "delivery",
+                CheckStatus::Fail,
+                format!(
+                    "generate-only template; render it with `wayexpand new {}`",
+                    expansion.trigger
+                ),
+            );
+            return explanation;
+        }
+
+        match expansion.match_mode {
+            MatchMode::Immediate => {
+                let longer = self
+                    .config
+                    .expansion
+                    .iter()
+                    .take_while(|_| deadline.is_none_or(|deadline| Instant::now() < deadline))
+                    .filter(|other| other.is_keyboard_matchable())
+                    .find_map(|other| {
+                        other.effective_triggers().into_iter().find(|trigger| {
+                            trigger.len() > variant.len() && trigger.starts_with(variant.as_str())
+                        })
+                    });
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return diagnostic_budget_exceeded(&typed);
+                }
+                match longer {
+                    Some(longer) => explanation.push(
+                        "match mode",
+                        CheckStatus::Warn,
+                        format!(
+                            "immediate, but waits for the next key because {longer} starts with {variant}"
+                        ),
+                    ),
+                    None => explanation.push(
+                        "match mode",
+                        CheckStatus::Info,
+                        "immediate: fires as soon as the last character is typed",
+                    ),
+                }
+            }
+            MatchMode::WordBoundary => explanation.push(
+                "match mode",
+                CheckStatus::Info,
+                "word boundary: fires when a space or punctuation follows, and the character \
+                 before the trigger must not be a letter or digit",
+            ),
+        }
+
+        self.explain_app_filter(&mut explanation, index);
+
+        if self.user_paused {
+            explanation.push("paused", CheckStatus::Fail, "WayExpand is paused");
+        } else {
+            explanation.push("paused", CheckStatus::Pass, "not paused");
+        }
+        if self.sensitive_focus {
+            explanation.push(
+                "sensitive field",
+                CheckStatus::Fail,
+                "the focused field is a password or sensitive field, or has not reported \
+                 that it is safe",
+            );
+        } else {
+            explanation.push(
+                "sensitive field",
+                CheckStatus::Info,
+                "no sensitive-field signal is currently active; whether this field is safe is not \
+                 verified by this check",
+            );
+        }
+        if self.form_active {
+            explanation.push(
+                "form",
+                CheckStatus::Fail,
+                "another snippet form is open; capture resumes when it closes",
+            );
+        }
+        if self.composition_active {
+            explanation.push(
+                "composition",
+                CheckStatus::Fail,
+                "an input-method composition (preedit) is active",
+            );
+        } else {
+            explanation.push("composition", CheckStatus::Pass, "no active composition");
+        }
+
+        match &expansion.command {
+            Some(command) => {
+                if self.command_execution_disabled(command) {
+                    explanation.push(
+                        "command",
+                        CheckStatus::Fail,
+                        "command-backed, and command execution is disabled here (organization \
+                         policy, direct programs on this route, or unavailable workers)",
+                    );
+                } else if let Some(action) = &command.action {
+                    explanation.push(
+                        "command",
+                        CheckStatus::Info,
+                        format!(
+                            "runs Action Broker action {action}; the broker must be running and \
+                             finish within {} ms",
+                            command.timeout_ms
+                        ),
+                    );
+                } else {
+                    explanation.push(
+                        "command",
+                        CheckStatus::Info,
+                        format!(
+                            "runs {} and must finish within {} ms",
+                            command.program, command.timeout_ms
+                        ),
+                    );
+                }
+            }
+            None => {
+                let variables = &self.validated.template_variables[index];
+                if variables.iter().any(|name| name == "clipboard") {
+                    explanation.push(
+                        "variables",
+                        CheckStatus::Info,
+                        "reads the clipboard (allowed by settings.allow_clipboard)",
+                    );
+                }
+                let env: Vec<&str> = variables
+                    .iter()
+                    .filter_map(|name| name.strip_prefix("env:"))
+                    .map(str::trim)
+                    .collect();
+                if !env.is_empty() {
+                    explanation.push(
+                        "variables",
+                        CheckStatus::Info,
+                        format!("reads environment variables {}", env.join(", ")),
+                    );
+                }
+                if variables.iter().any(|name| name.starts_with("snippet:")) {
+                    explanation.push("variables", CheckStatus::Info, "includes other snippets");
+                }
+                if let Some(fields) = self
+                    .validated
+                    .form_fields
+                    .get(index)
+                    .and_then(Option::as_ref)
+                {
+                    let labels: Vec<&str> =
+                        fields.iter().map(|field| field.label.as_str()).collect();
+                    let exact_target_identity = self
+                        .normalized_window
+                        .as_ref()
+                        .and_then(|window| window.instance_id.as_ref())
+                        .is_some_and(|identity| {
+                            !identity.is_empty()
+                                && identity.len() <= super::MAX_WINDOW_INSTANCE_ID_BYTES
+                        });
+                    explanation.push(
+                        "replacement",
+                        CheckStatus::Info,
+                        format!("opens a form for {} before typing", labels.join(", ")),
+                    );
+                    let guarantee = self.form_replacement_guarantee();
+                    let route_verifiable = self.form_target_verifiable();
+                    explanation.push(
+                        "replacement assurance",
+                        if route_verifiable {
+                            CheckStatus::Pass
+                        } else {
+                            CheckStatus::Fail
+                        },
+                        match (guarantee, route_verifiable) {
+                            (_, true) => "the active route verifies the trigger at the cursor before opening the form",
+                            (ReplacementGuarantee::Unsupported, false) => "no connected route is known to verify the trigger at the cursor; the form will not open",
+                            (_, false) => "the active route cannot verify the trigger at the cursor; the form will not open",
+                        },
+                    );
+                    explanation.push(
+                        "target identity",
+                        if exact_target_identity {
+                            CheckStatus::Pass
+                        } else {
+                            CheckStatus::Fail
+                        },
+                        if exact_target_identity {
+                            "form output is applied only if focus returns to the exact original input target"
+                        } else {
+                            "backend does not provide a bounded exact input-target identity; the form will not open"
+                        },
+                    );
+                    return explanation_with_policy(self, explanation, expansion, backend);
+                }
+                if !render_replacement {
+                    explanation.push(
+                        "replacement",
+                        CheckStatus::Info,
+                        "not rendered by control-socket diagnostics",
+                    );
+                } else {
+                    match self.render_replacement(index) {
+                        Ok((rendered, _)) => explanation.push(
+                            "replacement",
+                            CheckStatus::Pass,
+                            format!("renders to {} characters", rendered.chars().count()),
+                        ),
+                        Err(error) => explanation.push(
+                            "replacement",
+                            CheckStatus::Fail,
+                            format!("template cannot be rendered: {error}"),
+                        ),
+                    }
+                }
+            }
+        }
+
+        explanation_with_policy(self, explanation, expansion, backend)
+    }
+
+    fn explain_app_filter(&self, explanation: &mut Explanation, index: usize) {
+        let expansion = &self.config.expansion[index];
+        if expansion.app_filter.is_empty() {
+            explanation.push(
+                "app filter",
+                CheckStatus::Pass,
+                "applies in every application",
+            );
+            return;
+        }
+        let filters = expansion.app_filter.join(", ");
+        let Some(window) = &self.normalized_window else {
+            explanation.push(
+                "app filter",
+                CheckStatus::Fail,
+                format!(
+                    "limited to {filters}, but no focused application is known (window tracking \
+                     is unavailable on this route); app-filtered snippets fail closed"
+                ),
+            );
+            return;
+        };
+        let app = window.app_id.as_deref().unwrap_or("(unknown app ID)");
+        let title_disabled = self.runtime_policy.disable_title_matching
+            && self.validated.app_filters[index]
+                .iter()
+                .any(|filter| matches!(filter, AppFilter::TitleContains(_)));
+        if self.app_filter_allows(index, expansion) {
+            explanation.push(
+                "app filter",
+                CheckStatus::Pass,
+                format!("active application {app} matches {filters}"),
+            );
+        } else {
+            let mut detail = format!("active application {app} is not allowed by {filters}");
+            if title_disabled {
+                detail.push_str(" (title filters are disabled by organization policy)");
+            }
+            explanation.push("app filter", CheckStatus::Fail, detail);
+        }
+    }
+
+    fn no_match_hint(&self, typed: &str) -> String {
+        self.no_match_hint_until(typed, None)
+            .unwrap_or_else(|| "diagnostic time budget exceeded; retry".to_owned())
+    }
+
+    fn no_match_hint_until(&self, typed: &str, deadline: Option<Instant>) -> Option<String> {
+        let lowered = typed.to_lowercase();
+        for expansion in &self.config.expansion {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return None;
+            }
+            for trigger in std::iter::once(&expansion.trigger).chain(&expansion.aliases) {
+                if lowered.ends_with(&trigger.to_lowercase()) && !expansion.propagate_case {
+                    return Some(format!(
+                        "no snippet uses this trigger; {trigger} differs only in case (type it \
+                         exactly, or enable case propagation on that snippet)"
+                    ));
+                }
+            }
+        }
+        let mut prefix_of = None;
+        for expansion in &self.config.expansion {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return None;
+            }
+            prefix_of = std::iter::once(&expansion.trigger)
+                .chain(&expansion.aliases)
+                .find(|trigger| trigger.starts_with(typed) && trigger.as_str() != typed);
+            if prefix_of.is_some() {
+                break;
+            }
+        }
+        Some(match prefix_of {
+            Some(trigger) => {
+                format!("no snippet uses this trigger; it is only the start of {trigger}")
+            }
+            None => "no snippet uses this trigger".to_owned(),
+        })
+    }
+}
+
+fn diagnostic_budget_exceeded(typed: &str) -> Explanation {
+    let mut explanation = Explanation {
+        typed: typed.to_owned(),
+        snippet: None,
+        checks: Vec::new(),
+    };
+    explanation.push(
+        "diagnostics",
+        CheckStatus::Fail,
+        "time budget exceeded; retry",
+    );
+    explanation
+}
+
+/// Whether an output route can type a snippet as configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteFit {
+    /// The route can type the replacement as rendered now.
+    Types,
+    /// Non-ASCII text on a layout-checked route: typed only when the active
+    /// keyboard layout produces every character directly.
+    DependsOnLayout,
+    /// The route refuses the replacement before typing.
+    Refused(RouteLimit),
+    /// Command or form output, or a template that cannot be rendered ahead
+    /// of time: the route checks the text when the snippet fires.
+    CheckedWhenUsed,
+}
+
+/// Append the organization-policy check and return the explanation.
+impl ExpansionEngine {
+    /// Whether `capabilities` can type snippet `index` as configured: the
+    /// same check the daemon makes before typing, applied to the replacement
+    /// rendered now. `explain` and the GUI snippet list both use it.
+    pub fn route_fit(&self, index: usize, capabilities: &InjectorCapabilities) -> RouteFit {
+        let Some(expansion) = self.config.expansion.get(index) else {
+            return RouteFit::CheckedWhenUsed;
+        };
+        if expansion.command.is_some()
+            || self
+                .validated
+                .form_fields
+                .get(index)
+                .is_some_and(Option::is_some)
+        {
+            return RouteFit::CheckedWhenUsed;
+        }
+        let Ok((rendered, cursor_offset)) = self.render_replacement(index) else {
+            return RouteFit::CheckedWhenUsed;
+        };
+        match route_limit(capabilities, &rendered, None, cursor_offset) {
+            Some(limit) => RouteFit::Refused(limit),
+            // Whether the active layout reaches every character is checked
+            // when the expansion fires; it cannot be known ahead of time.
+            None if !capabilities.full_unicode
+                && capabilities.layout_checked_text
+                && !rendered.is_ascii() =>
+            {
+                RouteFit::DependsOnLayout
+            }
+            None => RouteFit::Types,
+        }
+    }
+
+    /// Add whether the output route can type the snippet `explanation`
+    /// resolved to exactly as written: the same check the daemon makes
+    /// before typing. Command and form snippets are skipped, since their
+    /// text is not known until they run.
+    pub fn explain_output_route(
+        &self,
+        explanation: &mut Explanation,
+        capabilities: &InjectorCapabilities,
+    ) {
+        let Some(trigger) = explanation.snippet.as_deref() else {
+            return;
+        };
+        let Some(index) = self
+            .config
+            .expansion
+            .iter()
+            .position(|expansion| expansion.answers_to(trigger))
+        else {
+            return;
+        };
+        let mode = capabilities.insertion_mode;
+        match self.route_fit(index, capabilities) {
+            RouteFit::CheckedWhenUsed => {}
+            RouteFit::DependsOnLayout => explanation.push(
+                "output route",
+                CheckStatus::Info,
+                format!(
+                    "{mode} types non-ASCII characters only when the active keyboard \
+                         layout produces them directly; a character it cannot type is \
+                         refused before anything is erased"
+                ),
+            ),
+            RouteFit::Types => explanation.push(
+                "output route",
+                CheckStatus::Pass,
+                format!("{mode} can type the replacement"),
+            ),
+            RouteFit::Refused(RouteLimit::Unicode {
+                character,
+                position,
+            }) => explanation.push(
+                "output route",
+                CheckStatus::Fail,
+                format!(
+                    "{mode} types only ASCII, and the replacement has {} at character \
+                     {position}; {}",
+                    describe_non_ascii(character),
+                    if invisible_name(character).is_some() {
+                        "it was probably pasted in by accident: replace it with a plain \
+                         character"
+                    } else {
+                        "remove it, or use an output route with full Unicode support \
+                         (`wayexpand setup`)"
+                    }
+                ),
+            ),
+            RouteFit::Refused(limit) => {
+                explanation.push("output route", CheckStatus::Fail, limit.message(mode))
+            }
+        }
+    }
+}
+
+/// The name of an easily pasted, invisible or look-alike character.
+fn invisible_name(character: char) -> Option<&'static str> {
+    Some(match character {
+        '\u{00A0}' => "a no-break space",
+        '\u{202F}' => "a narrow no-break space",
+        '\u{2007}' => "a figure space",
+        '\u{2009}' => "a thin space",
+        '\u{200B}' => "a zero-width space",
+        '\u{200C}' => "a zero-width non-joiner",
+        '\u{200D}' => "a zero-width joiner",
+        '\u{2060}' => "a word joiner",
+        '\u{FEFF}' => "a byte-order mark",
+        '\u{00AD}' => "a soft hyphen",
+        '\u{2018}' | '\u{2019}' => "a curly single quote",
+        '\u{201C}' | '\u{201D}' => "a curly double quote",
+        '\u{2013}' => "an en dash",
+        '\u{2014}' => "an em dash",
+        _ => return None,
+    })
+}
+
+/// Name an invisible or look-alike character with its code point; any other
+/// character is described without revealing it, since explanations never
+/// include replacement text.
+fn describe_non_ascii(character: char) -> String {
+    match invisible_name(character) {
+        Some(name) => format!("{name} (U+{:04X})", u32::from(character)),
+        None => "a non-ASCII character".to_owned(),
+    }
+}
+
+fn explanation_with_policy(
+    engine: &ExpansionEngine,
+    mut explanation: Explanation,
+    expansion: &crate::ExpansionConfig,
+    backend: &str,
+) -> Explanation {
+    let size = expansion.replacement.len();
+    match engine.runtime_policy.expansion_policy_violation(
+        size,
+        expansion.command.is_some(),
+        backend,
+    ) {
+        Some(violation) if engine.runtime_policy.safe_mode => {
+            explanation.push("policy", CheckStatus::Fail, violation);
+        }
+        Some(violation) => explanation.push(
+            "policy",
+            CheckStatus::Warn,
+            format!("{violation} (audit mode: reported, not blocked)"),
+        ),
+        None => explanation.push(
+            "policy",
+            CheckStatus::Pass,
+            "allowed by organization policy",
+        ),
+    }
+    explanation
+}

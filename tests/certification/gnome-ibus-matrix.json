@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "purpose": "Coverage plan for GNOME IBus setup and real-client integration; entries are not certification evidence.",
+  "status_vocabulary": ["not-tested", "pass", "fail", "unsupported"],
+  "application_classes": [
+    "gtk3",
+    "gtk4",
+    "qt",
+    "browser-firefox",
+    "browser-chromium",
+    "electron",
+    "terminal"
+  ],
+  "required_lifecycle_scenarios": [
+    "clean-user-install",
+    "component-registration",
+    "gnome-source-registration-and-activation",
+    "real-trigger-replacement",
+    "physical-input-during-replacement",
+    "unicode-replacement",
+    "multiple-layout-switching",
+    "password-field-refusal",
+    "switch-away-and-back",
+    "screen-lock-and-unlock",
+    "logout-login-persistence",
+    "shell-restart-and-extension-reload",
+    "package-upgrade-preserves-input-sources",
+    "uninstall-preserves-original-desktop-settings",
+    "uninstall-removes-wayexpand-components"
+  ],
+  "platforms": [
+    {
+      "id": "fedora-45-gnome51",
+      "distribution": "Fedora",
+      "release": "45",
+      "gnome_shell": "51.x",
+      "automated_extension_runtime_compatibility": "scripts/test-gnome51-extension-runtime.sh; extension API and layout only, not desktop route certification"
+    },
+    {"id": "ubuntu-24.04-gnome", "distribution": "Ubuntu", "release": "24.04 LTS", "gnome_shell": "record exact installed version"},
+    {"id": "ubuntu-26.04-gnome", "distribution": "Ubuntu", "release": "26.04 LTS", "gnome_shell": "record exact installed version"}
+  ],
+  "initial_status": "not-tested",
+  "required_application_scenarios": [
+    "real-trigger-replacement",
+    "physical-input-during-replacement",
+    "unicode-replacement",
+    "multiple-layout-switching",
+    "password-field-refusal",
+    "focus-change-during-replacement"
+  ],
+  "required_keyboard_profiles": ["us", "de", "fr", "altgr", "multi-layout-switching"],
+  "required_evidence_fields": [
+    "wayexpand_commit",
+    "package_identity",
+    "distribution_release",
+    "gnome_shell_version",
+    "application_id",
+    "application_version",
+    "input_route",
+    "keyboard_profile_per_application_result",
+    "session_kind",
+    "physical_keyboard",
+    "test_date",
+    "result",
+    "reviewed_by"
+  ],
+  "real_trigger_observations": [
+    "trigger_captured",
+    "original_trigger_removed",
+    "replacement_occurrences",
+    "intended_field_retained_focus"
+  ],
+  "evidence_requirement": "Every platform × application × required application scenario and every platform × lifecycle scenario requires an independently reviewed result bound to exact package, WayExpand commit, distribution release, GNOME Shell version, application/version where applicable, route, keyboard profiles, and date. Headless IBus protocol tests do not satisfy physical-session evidence. A platform remains not-tested until all required cells have evidence; no result is inferred from another toolkit, browser, package, or distro."
+}

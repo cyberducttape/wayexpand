@@ -1,0 +1,602 @@
+//! niri focused-window tracker over `$NIRI_SOCKET`.
+//!
+//! niri's IPC is newline-delimited JSON: one request line, one reply line
+//! (`{"Ok": ...}` or `{"Err": "..."}`). After an `"EventStream"` request
+//! the socket carries one event per line, starting with a replay of the
+//! full state: the window list, the overview state and, always last, the
+//! configuration status (`ConfigLoaded`), which therefore marks the end of
+//! the initial snapshot.
+//!
+//! niri reports no focused window while a layer-shell surface (a launcher,
+//! a lock screen) has keyboard focus, so those fail closed without extra
+//! handling. The overview takes keyboard input for navigation while the
+//! previously focused window stays flagged focused; it is treated as no
+//! window too.
+//!
+//! The wire format is implemented here, not through the `niri-ipc` crate,
+//! which is GPL-licensed. Unknown events and fields are ignored: niri adds
+//! them in patch releases.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use wayexpand_core::{WindowContext, WindowIdentitySource, WindowTracker, WindowTrackerError};
+
+use crate::{
+    check_cancelled, connect_until, fill_until, lost, window_context, Filled, IpcWindowError,
+};
+
+const BACKEND_NAME: &str = "niri-ipc";
+const SOCKET_ENV: &str = "NIRI_SOCKET";
+/// Bound on one reply or event line; a full window list stays far below it.
+const LINE_LIMIT: usize = 16 * 1024 * 1024;
+/// Bound on the fresh snapshot taken right before non-atomic output.
+const VERIFY_TIMEOUT: Duration = Duration::from_millis(200);
+
+fn socket_path() -> Result<PathBuf, IpcWindowError> {
+    std::env::var_os(SOCKET_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or(IpcWindowError::NotInSession(SOCKET_ENV, "niri"))
+}
+
+/// Remove and return one complete line from `buffer`.
+fn take_line(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let end = buffer.iter().position(|byte| *byte == b'\n')?;
+    let mut line: Vec<u8> = buffer.drain(..=end).collect();
+    line.pop();
+    Some(line)
+}
+
+fn read_line_until(
+    stream: &mut UnixStream,
+    buffer: &mut Vec<u8>,
+    deadline: Instant,
+) -> Result<Vec<u8>, IpcWindowError> {
+    loop {
+        if let Some(line) = take_line(buffer) {
+            return Ok(line);
+        }
+        match fill_until(stream, buffer, deadline, LINE_LIMIT)? {
+            Filled::Data => {}
+            Filled::TimedOut => {
+                return Err(IpcWindowError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "niri did not answer before the deadline",
+                )))
+            }
+        }
+    }
+}
+
+/// Unwrap `{"Ok": {"<variant>": value}}` (or `{"Ok": "<variant>"}` for unit
+/// responses). A compositor error is reported without its text, which could
+/// echo request details.
+fn response(reply: &[u8], variant: &str) -> Result<Value, IpcWindowError> {
+    let reply: Value = serde_json::from_slice(reply)
+        .map_err(|error| IpcWindowError::Protocol(format!("reply is not JSON: {error}")))?;
+    if reply.get("Err").is_some() {
+        return Err(IpcWindowError::Protocol(format!(
+            "niri refused the {variant} request"
+        )));
+    }
+    match reply.get("Ok") {
+        Some(Value::String(unit)) if unit == variant => Ok(Value::Null),
+        Some(Value::Object(object)) => object
+            .get(variant)
+            .cloned()
+            .ok_or_else(|| IpcWindowError::Protocol(format!("reply is not {variant}"))),
+        _ => Err(IpcWindowError::Protocol(format!("reply is not {variant}"))),
+    }
+}
+
+/// Send one request and wait until `deadline` for its reply.
+fn exchange(
+    stream: &mut UnixStream,
+    buffer: &mut Vec<u8>,
+    request: &str,
+    variant: &str,
+    deadline: Instant,
+) -> Result<Value, IpcWindowError> {
+    stream.set_write_timeout(Some(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1)),
+    ))?;
+    stream.write_all(format!("\"{request}\"\n").as_bytes())?;
+    let line = read_line_until(stream, buffer, deadline)?;
+    response(&line, variant)
+}
+
+fn request_until(socket: &Path, request: &str, deadline: Instant) -> Result<Value, IpcWindowError> {
+    let mut stream = connect_until(socket, deadline)?;
+    exchange(&mut stream, &mut Vec::new(), request, request, deadline)
+}
+
+/// A window as niri reports it, reduced to what the tracker may keep.
+#[derive(Debug, Clone, PartialEq)]
+struct Window {
+    app_id: Option<String>,
+    /// Kept only when titles were requested.
+    title: Option<String>,
+    is_focused: bool,
+}
+
+fn parse_window(value: &Value, include_titles: bool) -> Option<(u64, Window)> {
+    let id = value.get("id")?.as_u64()?;
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    Some((
+        id,
+        Window {
+            app_id: text("app_id"),
+            title: include_titles.then(|| text("title")).flatten(),
+            is_focused: value.get("is_focused").and_then(Value::as_bool) == Some(true),
+        },
+    ))
+}
+
+/// What currently holds focus, as reported to the engine.
+#[derive(Debug, Clone, PartialEq)]
+struct Focused {
+    context: Option<WindowContext>,
+    identity: WindowIdentitySource,
+}
+
+impl Focused {
+    fn nothing() -> Self {
+        Self {
+            context: None,
+            identity: WindowIdentitySource::Unavailable,
+        }
+    }
+}
+
+fn describe(id: u64, window: &Window) -> Focused {
+    let context = window_context(
+        window.app_id.as_deref(),
+        window.title.as_deref(),
+        Some(id.to_string()),
+    );
+    let has_app_id = window
+        .app_id
+        .as_deref()
+        .is_some_and(|app_id| !app_id.trim().is_empty());
+    Focused {
+        identity: if context.is_some() && has_app_id {
+            WindowIdentitySource::DesktopFileName
+        } else {
+            WindowIdentitySource::Unavailable
+        },
+        context,
+    }
+}
+
+/// niri's window and overview state, rebuilt from the event stream.
+#[derive(Debug, Default)]
+struct State {
+    windows: HashMap<u64, Window>,
+    focused: Option<u64>,
+    overview_open: bool,
+    /// The initial state replay has ended (`ConfigLoaded` arrived).
+    synced: bool,
+}
+
+impl State {
+    fn apply(&mut self, event: &Value, include_titles: bool) -> Result<(), IpcWindowError> {
+        let Some((kind, body)) = event.as_object().and_then(|object| object.iter().next()) else {
+            return Err(IpcWindowError::Protocol("event is not an object".into()));
+        };
+        match kind.as_str() {
+            "WindowsChanged" => {
+                let windows = body
+                    .get("windows")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| IpcWindowError::Protocol("WindowsChanged has no list".into()))?;
+                self.windows = windows
+                    .iter()
+                    .filter_map(|window| parse_window(window, include_titles))
+                    .collect();
+                self.focused = self
+                    .windows
+                    .iter()
+                    .find_map(|(id, window)| window.is_focused.then_some(*id));
+            }
+            "WindowOpenedOrChanged" => {
+                let (id, window) = body
+                    .get("window")
+                    .and_then(|window| parse_window(window, include_titles))
+                    .ok_or_else(|| {
+                        IpcWindowError::Protocol("WindowOpenedOrChanged has no window".into())
+                    })?;
+                if window.is_focused {
+                    self.focused = Some(id);
+                } else if self.focused == Some(id) {
+                    self.focused = None;
+                }
+                self.windows.insert(id, window);
+            }
+            "WindowClosed" => {
+                if let Some(id) = body.get("id").and_then(Value::as_u64) {
+                    self.windows.remove(&id);
+                    if self.focused == Some(id) {
+                        self.focused = None;
+                    }
+                }
+            }
+            "WindowFocusChanged" => {
+                self.focused = body.get("id").and_then(Value::as_u64);
+            }
+            "OverviewOpenedOrClosed" => {
+                self.overview_open = body.get("is_open").and_then(Value::as_bool) == Some(true);
+            }
+            "ConfigLoaded" => self.synced = true,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn focused(&self) -> Focused {
+        if self.overview_open {
+            return Focused::nothing();
+        }
+        self.focused
+            .and_then(|id| self.windows.get(&id).map(|window| describe(id, window)))
+            .unwrap_or_else(Focused::nothing)
+    }
+}
+
+pub struct NiriWindowTracker {
+    events: UnixStream,
+    buffer: Vec<u8>,
+    include_titles: bool,
+    state: State,
+    current: Focused,
+    pending: Option<Option<WindowContext>>,
+}
+
+impl NiriWindowTracker {
+    /// A bounded, side-effect-free check that niri answers on `$NIRI_SOCKET`.
+    pub fn probe() -> Result<(), IpcWindowError> {
+        let version = request_until(
+            &socket_path()?,
+            "Version",
+            Instant::now() + crate::REQUEST_TIMEOUT,
+        )?;
+        if version.as_str().is_none() {
+            return Err(IpcWindowError::Protocol("Version is not a string".into()));
+        }
+        Ok(())
+    }
+
+    /// Fresh focused-window snapshot for the final safety check immediately
+    /// before non-atomic output. The short deadline keeps compositor trouble
+    /// from holding the output path.
+    pub fn query_focused_window(
+        include_titles: bool,
+    ) -> Result<Option<WindowContext>, IpcWindowError> {
+        let deadline = Instant::now() + VERIFY_TIMEOUT;
+        let mut stream = connect_until(&socket_path()?, deadline)?;
+        let mut buffer = Vec::new();
+        let overview = exchange(
+            &mut stream,
+            &mut buffer,
+            "OverviewState",
+            "OverviewState",
+            deadline,
+        )?;
+        if overview.get("is_open").and_then(Value::as_bool) != Some(false) {
+            return Ok(None);
+        }
+        let window = exchange(
+            &mut stream,
+            &mut buffer,
+            "FocusedWindow",
+            "FocusedWindow",
+            deadline,
+        )?;
+        Ok(parse_window(&window, include_titles)
+            .and_then(|(id, window)| describe(id, &window).context))
+    }
+
+    pub fn new() -> Result<Self, IpcWindowError> {
+        Self::new_cancellable_with_titles(None, false)
+    }
+
+    pub fn new_cancellable(cancelled: Option<&AtomicBool>) -> Result<Self, IpcWindowError> {
+        Self::new_cancellable_with_titles(cancelled, false)
+    }
+
+    /// Titles are kept only when the configuration has a `title_contains`
+    /// filter; app-ID matching needs none.
+    pub fn new_with_titles(include_titles: bool) -> Result<Self, IpcWindowError> {
+        Self::new_cancellable_with_titles(None, include_titles)
+    }
+
+    pub fn new_cancellable_with_titles(
+        cancelled: Option<&AtomicBool>,
+        include_titles: bool,
+    ) -> Result<Self, IpcWindowError> {
+        Self::connect(&socket_path()?, cancelled, include_titles)
+    }
+
+    fn connect(
+        socket: &Path,
+        cancelled: Option<&AtomicBool>,
+        include_titles: bool,
+    ) -> Result<Self, IpcWindowError> {
+        check_cancelled(cancelled)?;
+        let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
+        let mut events = connect_until(socket, deadline)?;
+        let mut buffer = Vec::new();
+        exchange(&mut events, &mut buffer, "EventStream", "Handled", deadline)
+            .map_err(|_| IpcWindowError::SubscriptionRefused)?;
+        let mut state = State::default();
+        while !state.synced {
+            check_cancelled(cancelled)?;
+            let line = read_line_until(&mut events, &mut buffer, deadline)?;
+            let event: Value = serde_json::from_slice(&line)
+                .map_err(|error| IpcWindowError::Protocol(format!("event is not JSON: {error}")))?;
+            state.apply(&event, include_titles)?;
+        }
+        let current = state.focused();
+        Ok(Self {
+            events,
+            buffer,
+            include_titles,
+            pending: Some(current.context.clone()),
+            state,
+            current,
+        })
+    }
+
+    /// Record the current focus and return it if it differs from what was
+    /// last reported.
+    fn refresh(&mut self) -> Option<Option<WindowContext>> {
+        let next = self.state.focused();
+        if next == self.current {
+            return None;
+        }
+        self.current = next;
+        Some(self.current.context.clone())
+    }
+}
+
+impl WindowTracker for NiriWindowTracker {
+    fn name(&self) -> &'static str {
+        BACKEND_NAME
+    }
+
+    fn identity_source(&self) -> WindowIdentitySource {
+        self.current.identity
+    }
+
+    fn next_window_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Option<WindowContext>>, WindowTrackerError> {
+        if let Some(initial) = self.pending.take() {
+            return Ok(Some(initial));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            while let Some(line) = take_line(&mut self.buffer) {
+                let event: Value = serde_json::from_slice(&line)
+                    .map_err(|error| lost(BACKEND_NAME, format!("bad event: {error}")))?;
+                self.state
+                    .apply(&event, self.include_titles)
+                    .map_err(|error| lost(BACKEND_NAME, error.to_string()))?;
+                if let Some(update) = self.refresh() {
+                    return Ok(Some(update));
+                }
+            }
+            match fill_until(&mut self.events, &mut self.buffer, deadline, LINE_LIMIT) {
+                Ok(Filled::Data) => {}
+                Ok(Filled::TimedOut) => return Ok(None),
+                Err(error) => return Err(lost(BACKEND_NAME, error.to_string())),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+    use serde_json::json;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    fn window(id: u64, app_id: &str, title: &str, focused: bool) -> Value {
+        json!({
+            "id": id, "title": title, "app_id": app_id, "pid": 1,
+            "workspace_id": 1, "is_focused": focused, "is_floating": false,
+            "is_urgent": false, "some_future_field": true
+        })
+    }
+
+    fn line(value: Value) -> String {
+        format!("{value}\n")
+    }
+
+    /// A niri that answers one EventStream request with `initial`, then
+    /// sends each of `later` in turn.
+    fn fake_niri(dir: &TempDir, initial: Vec<Value>, later: Vec<Value>) -> PathBuf {
+        let socket = dir.path().join("niri.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            assert_eq!(request, "\"EventStream\"\n");
+            let mut stream = stream;
+            stream
+                .write_all(line(json!({"Ok": "Handled"})).as_bytes())
+                .unwrap();
+            for event in initial {
+                stream.write_all(line(event).as_bytes()).unwrap();
+            }
+            for event in later {
+                std::thread::sleep(Duration::from_millis(20));
+                stream.write_all(line(event).as_bytes()).unwrap();
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        socket
+    }
+
+    fn initial(windows: Vec<Value>) -> Vec<Value> {
+        vec![
+            json!({"WorkspacesChanged": {"workspaces": []}}),
+            json!({"WindowsChanged": {"windows": windows}}),
+            json!({"OverviewOpenedOrClosed": {"is_open": false}}),
+            json!({"ConfigLoaded": {"failed": false}}),
+        ]
+    }
+
+    fn next(tracker: &mut NiriWindowTracker) -> Option<Option<WindowContext>> {
+        tracker.next_window_timeout(Duration::from_secs(2)).unwrap()
+    }
+
+    fn app(update: Option<Option<WindowContext>>) -> Option<String> {
+        update
+            .expect("an update")
+            .and_then(|context| context.app_id)
+    }
+
+    #[test]
+    fn reports_the_initial_window_then_focus_changes() {
+        let dir = TempDir::new();
+        let socket = fake_niri(
+            &dir,
+            initial(vec![
+                window(1, "firefox", "secret", true),
+                window(2, "foot", "shell", false),
+            ]),
+            vec![json!({"WindowFocusChanged": {"id": 2}})],
+        );
+        let mut tracker = NiriWindowTracker::connect(&socket, None, false).unwrap();
+        let first = next(&mut tracker).unwrap().unwrap();
+        assert_eq!(first.app_id.as_deref(), Some("firefox"));
+        assert_eq!(first.instance_id.as_deref(), Some("1"));
+        assert_eq!(first.title, None, "titles are kept only on request");
+        assert_eq!(
+            tracker.identity_source(),
+            WindowIdentitySource::DesktopFileName
+        );
+        assert_eq!(app(next(&mut tracker)).as_deref(), Some("foot"));
+    }
+
+    #[test]
+    fn layer_focus_overview_and_closing_fail_closed() {
+        let dir = TempDir::new();
+        let socket = fake_niri(
+            &dir,
+            initial(vec![window(1, "firefox", "", true)]),
+            vec![
+                // A layer-shell surface took keyboard focus.
+                json!({"WindowFocusChanged": {"id": null}}),
+                json!({"WindowFocusChanged": {"id": 1}}),
+                json!({"OverviewOpenedOrClosed": {"is_open": true}}),
+                json!({"OverviewOpenedOrClosed": {"is_open": false}}),
+                json!({"WindowClosed": {"id": 1}}),
+            ],
+        );
+        let mut tracker = NiriWindowTracker::connect(&socket, None, false).unwrap();
+        assert_eq!(app(next(&mut tracker)).as_deref(), Some("firefox"));
+        assert_eq!(next(&mut tracker), Some(None), "layer focus");
+        assert_eq!(app(next(&mut tracker)).as_deref(), Some("firefox"));
+        assert_eq!(next(&mut tracker), Some(None), "overview");
+        assert_eq!(app(next(&mut tracker)).as_deref(), Some("firefox"));
+        assert_eq!(next(&mut tracker), Some(None), "closed");
+    }
+
+    #[test]
+    fn a_new_focused_window_and_title_changes() {
+        let dir = TempDir::new();
+        let socket = fake_niri(
+            &dir,
+            initial(vec![window(1, "firefox", "one", true)]),
+            vec![
+                json!({"WindowOpenedOrChanged": {"window": window(1, "firefox", "two", true)}}),
+                json!({"WindowOpenedOrChanged": {"window": window(7, "kitty", "", true)}}),
+                json!({"SomeFutureEvent": {"x": 1}}),
+            ],
+        );
+        let mut tracker = NiriWindowTracker::connect(&socket, None, true).unwrap();
+        let first = next(&mut tracker).unwrap().unwrap();
+        assert_eq!(first.title.as_deref(), Some("one"));
+        let renamed = next(&mut tracker).unwrap().unwrap();
+        assert_eq!(renamed.title.as_deref(), Some("two"));
+        assert_eq!(app(next(&mut tracker)).as_deref(), Some("kitty"));
+        assert_eq!(
+            tracker
+                .next_window_timeout(Duration::from_millis(200))
+                .unwrap(),
+            None,
+            "unknown events are ignored"
+        );
+    }
+
+    #[test]
+    fn an_initially_unfocused_session_reports_no_window() {
+        let dir = TempDir::new();
+        let socket = fake_niri(&dir, initial(vec![window(1, "foot", "", false)]), vec![]);
+        let mut tracker = NiriWindowTracker::connect(&socket, None, false).unwrap();
+        assert_eq!(next(&mut tracker), Some(None));
+    }
+
+    #[test]
+    fn a_closed_socket_is_a_retryable_disconnect() {
+        let dir = TempDir::new();
+        let socket = dir.path().join("niri.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut request)
+                .unwrap();
+            stream
+                .write_all(line(json!({"Ok": "Handled"})).as_bytes())
+                .unwrap();
+            for event in initial(vec![]) {
+                stream.write_all(line(event).as_bytes()).unwrap();
+            }
+        });
+        let mut tracker = NiriWindowTracker::connect(&socket, None, false).unwrap();
+        assert_eq!(next(&mut tracker), Some(None));
+        let error = tracker
+            .next_window_timeout(Duration::from_secs(2))
+            .unwrap_err();
+        assert!(error.retryable);
+    }
+
+    #[test]
+    fn replies_are_unwrapped_and_errors_never_echo_text() {
+        assert_eq!(
+            response(br#"{"Ok":{"Version":"26.4.0"}}"#, "Version").unwrap(),
+            json!("26.4.0")
+        );
+        assert_eq!(
+            response(br#"{"Ok":"Handled"}"#, "Handled").unwrap(),
+            Value::Null
+        );
+        let refused = response(br#"{"Err":"window firefox secret"}"#, "FocusedWindow")
+            .unwrap_err()
+            .to_string();
+        assert!(!refused.contains("firefox") && !refused.contains("secret"));
+        assert!(response(br#"{"Ok":{"Windows":[]}}"#, "Version").is_err());
+    }
+
+    #[test]
+    fn a_missing_socket_variable_names_the_session() {
+        let error = IpcWindowError::NotInSession(SOCKET_ENV, "niri").to_string();
+        assert!(error.contains("NIRI_SOCKET"));
+    }
+}

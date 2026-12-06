@@ -1,0 +1,52 @@
+[package]
+name = "wayexpand-gui"
+description = "Native Wayland graphical editor for WayExpand"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+read-fonts = "0.47.0"
+anyhow.workspace = true
+libc.workspace = true
+eframe = { version = "0.35.0", default-features = false, features = ["accesskit", "wayland", "default_fonts", "glow"] }
+egui = { version = "0.35.0", default-features = false, features = ["default_fonts"] }
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+toml_edit = { version = "0.25.15", features = ["serde"] }
+toml.workspace = true
+wayexpand-core = { path = "../core" }
+wayexpand-process-supervisor = { path = "../process-supervisor" }
+wayexpand-backend-ibus = { path = "../backend-ibus" }
+wayexpand-backend-input-method = { path = "../backend-input-method" }
+wayexpand-backend-wlroots = { path = "../backend-wlroots" }
+wayexpand-backend-kwin-window = { path = "../backend-kwin-window" }
+wayexpand-backend-gnome-window = { path = "../backend-gnome-window" }
+wayexpand-backend-ipc-window = { path = "../backend-ipc-window" }
+wayexpand-backend-cosmic-window = { path = "../backend-cosmic-window" }
+wayexpand-backend-toplevel-window = { path = "../backend-toplevel-window" }
+wayexpand-backend-x11 = { path = "../backend-x11" }
+wayexpand-backend-selection = { path = "../backend-selection" }
+
+[dev-dependencies]
+criterion = "0.8"
+tempfile = "3"
+
+[build-dependencies]
+toml.workspace = true
+wayexpand-build-info = { path = "../build-info" }
+
+[package.metadata.cargo-machete]
+# Direct egui use provides widgets and drawing APIs alongside eframe.
+ignored = ["egui"]
+
+[[bench]]
+name = "gui_edit"
+harness = false

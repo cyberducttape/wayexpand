@@ -1,0 +1,254 @@
+name: Compositor Certification
+
+on:
+  workflow_call:
+    inputs:
+      checkout_ref:
+        description: "Exact ref whose compositor behavior is being certified"
+        required: false
+        type: string
+      require_production:
+        description: "Fail unless every production-required route produces certified real-session evidence"
+        required: false
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      require_production:
+        description: "Require production certification (otherwise gather compatibility evidence)"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Runner-provided GTK/Qt drivers remain mandatory; missing drivers fail
+    # closed instead of producing a certification claim.
+    - cron: "30 3 * * 1"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  runner-preflight:
+    name: Certification runner preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      matrix: ${{ steps.runners.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      # Production-required compositors must have an online runner. Optional
+      # ones are certified only when their runner is online: a matrix entry
+      # without any runner would wait in the queue until GitHub cancels it,
+      # holding every release behind an optional platform.
+      - name: Select compositors with online runners
+        id: runners
+        env:
+          CERTIFICATION_RUNNER_TOKEN: ${{ secrets.CERTIFICATION_RUNNER_TOKEN }}
+          # Scheduled compatibility runs have no `inputs` context. Normalize
+          # the optional value to a real boolean so the gate never receives
+          # an empty argument; reusable release calls keep their true default.
+          REQUIRE_PRODUCTION: ${{ inputs.require_production == true }}
+        run: |
+          set -euo pipefail
+          scripts/check-production-certification.sh \
+            "$REQUIRE_PRODUCTION" tests/certification/compositor-matrix.json
+          if [ -z "$CERTIFICATION_RUNNER_TOKEN" ]; then
+            message='Missing CERTIFICATION_RUNNER_TOKEN. Configure a fine-grained token with repository Administration: read permission, then store it as this repository secret.'
+            echo "$message" >&2
+            {
+              echo '## Compositor certification unavailable'
+              echo "$message"
+              echo 'No compositor runner was queried and no certification result was produced.'
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          export GH_TOKEN="$CERTIFICATION_RUNNER_TOKEN"
+          if ! runners_json="$(gh api --paginate --slurp "/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100")"; then
+            message='Could not list repository Actions runners. Verify that CERTIFICATION_RUNNER_TOKEN is valid and has repository Administration: read permission.'
+            echo "$message" >&2
+            {
+              echo '## Compositor certification unavailable'
+              echo "$message"
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          # The matrix is authoritative for candidates and release-gate
+          # status. Keep this list derived so newly eligible routes cannot
+          # silently fall through as optional or use a stale backend.
+          targets=$(jq -r '.targets[] | [.id, .certification_backend, (.production_certification_required | tostring), .certification_session] | @tsv' \
+            tests/certification/compositor-matrix.json)
+          missing=()
+          include='[]'
+          while read -r compositor backend required certification_session; do
+            if ! jq -e --arg compositor "$compositor" --arg backend "$backend" '
+              any(.targets[];
+                .id == $compositor
+                and .certification_backend == $backend
+                and (.input_paths | index($backend)) != null
+                and .certification_session == "wayland"
+                and ((.production_certification_required != true) or $backend == "input-method-v2"))
+            ' tests/certification/compositor-matrix.json >/dev/null; then
+              echo "Invalid certification backend declaration for $compositor: $backend" >&2
+              exit 1
+            fi
+            if jq -e --arg compositor "$compositor" '
+              any(.[].runners[];
+                .status == "online"
+                and (([.labels[].name] | index("wayexpand-certification")) != null)
+                and (([.labels[].name] | index($compositor)) != null))
+            ' <<<"$runners_json" >/dev/null; then
+              include=$(jq -c --arg compositor "$compositor" --arg backend "$backend" \
+                --arg certification_session "$certification_session" \
+                --argjson required "$required" \
+                '. + [{compositor: $compositor, backend: $backend, certification_session: $certification_session, production_required: $required}]' \
+                <<<"$include")
+            elif [ "$required" = true ]; then
+              missing+=("$compositor")
+            else
+              echo "::notice::Skipping optional $compositor certification: no online runner"
+            fi
+          done <<<"$targets"
+          if [ "${#missing[@]}" -gt 0 ]; then
+            message="Missing online self-hosted certification runners for required compositors: ${missing[*]}"
+            echo "$message" >&2
+            echo 'Register runners with labels: wayexpand-certification plus the compositor label.' >&2
+            {
+              echo '## Compositor certification unavailable'
+              echo "$message"
+              echo 'Register online self-hosted runners with labels wayexpand-certification and the compositor name.'
+            } >>"$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          printf 'matrix=%s\n' "$(jq -c '{include: .}' <<<"$include")" >>"$GITHUB_OUTPUT"
+          echo 'All production-required compositor certification runners are online.'
+
+  certify:
+    name: "${{ matrix.compositor }} certification"
+    needs: runner-preflight
+    runs-on: [self-hosted, wayexpand-certification, "${{ matrix.compositor }}"]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.runner-preflight.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.96.0
+      - name: Build certification binaries
+        id: build
+        run: cargo build --locked -p wayexpand -p wayexpand-daemon -p wayexpand-backend-ibus
+      - name: Exercise live KWin tracker lifecycle
+        if: ${{ matrix.compositor == 'kde' }}
+        run: >-
+          cargo test --locked -p wayexpand-backend-kwin-window
+          live_kwin_tracker_health_probe_detects_script_unload
+          -- --ignored --nocapture
+      - name: Verify live KWin application identity separately
+        if: ${{ matrix.compositor == 'kde' }}
+        run: >-
+          cargo test --locked -p wayexpand-backend-kwin-window
+          live_kwin_tracker_requires_trustworthy_application_identity
+          -- --ignored --nocapture
+      - name: Require runner-provided compositor driver
+        id: metadata
+        env:
+          EXPECTED_COMPOSITOR: ${{ matrix.compositor }}
+          EXPECTED_SESSION: ${{ matrix.certification_session }}
+          PRODUCTION_REQUIRED: ${{ matrix.production_required }}
+        run: |
+          set -eu
+          export PATH="$GITHUB_WORKSPACE/target/debug:$PATH"
+          test -x "${WAYEXPAND_CERTIFICATION_DRIVER:?WAYEXPAND_CERTIFICATION_DRIVER is not configured on this runner}"
+          test "${WAYEXPAND_CERTIFICATION_COMPOSITOR:?WAYEXPAND_CERTIFICATION_COMPOSITOR is not configured on this runner}" = "$EXPECTED_COMPOSITOR"
+          if [ "$PRODUCTION_REQUIRED" = true ] && [ "${XDG_SESSION_TYPE:-unknown}" != "$EXPECTED_SESSION" ]; then
+            echo "Production certification requires the declared $EXPECTED_SESSION session; found ${XDG_SESSION_TYPE:-unknown}." >&2
+            exit 1
+          fi
+          test -n "${WAYEXPAND_CERTIFICATION_VERSION:?WAYEXPAND_CERTIFICATION_VERSION is not configured on this runner}"
+          test -n "${WAYEXPAND_CERTIFICATION_LAYOUT:?WAYEXPAND_CERTIFICATION_LAYOUT is not configured on this runner}"
+          test -n "${WAYEXPAND_CERTIFICATION_TARGET_APPS:?WAYEXPAND_CERTIFICATION_TARGET_APPS is not configured on this runner}"
+          test -n "${WAYEXPAND_CERTIFICATION_CLIENT_VERSIONS:?WAYEXPAND_CERTIFICATION_CLIENT_VERSIONS must map every target app to its exact application and toolkit versions}"
+          printf '%s' "$WAYEXPAND_CERTIFICATION_CLIENT_VERSIONS" | jq -e \
+            --arg apps "$WAYEXPAND_CERTIFICATION_TARGET_APPS" '
+              ($apps | split(",")) as $ids |
+              type == "object" and (keys | sort) == ($ids | sort) and
+              all(.[]; type == "object" and
+                (.application_version | type == "string" and length > 0) and
+                (.toolkit_name | type == "string" and length > 0) and
+                (.toolkit_version | type == "string" and length > 0))
+            ' >/dev/null || {
+              echo 'Certification client version map must exactly cover target apps and include application_version, toolkit_name, and toolkit_version.' >&2
+              exit 1
+            }
+      - name: Run every matrix scenario
+        id: driver
+        continue-on-error: true
+        env:
+          COMPOSITOR: ${{ matrix.compositor }}
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -eu
+          export PATH="$GITHUB_WORKSPACE/target/debug:$PATH"
+          mkdir -p "$RUNNER_TEMP/wayexpand-certification"
+          scripts/run-certification-driver.sh \
+            --driver "$WAYEXPAND_CERTIFICATION_DRIVER" \
+            --compositor "$COMPOSITOR" \
+            --version "$WAYEXPAND_CERTIFICATION_VERSION" \
+            --backend "$BACKEND" \
+            --layout "$WAYEXPAND_CERTIFICATION_LAYOUT" \
+            --target-apps "$WAYEXPAND_CERTIFICATION_TARGET_APPS" \
+            --timeout 120 \
+            --deadline 3600 \
+            --output "$RUNNER_TEMP/wayexpand-certification/results.txt" \
+            --log-dir "$RUNNER_TEMP/wayexpand-certification/driver-logs"
+      - name: Collect machine-readable evidence
+        if: always() && steps.build.outcome == 'success' && steps.metadata.outcome == 'success' && steps.driver.outcome != 'skipped'
+        continue-on-error: ${{ matrix.production_required != true }}
+        env:
+          COMPOSITOR: ${{ matrix.compositor }}
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -eu
+          export PATH="$GITHUB_WORKSPACE/target/debug:$PATH"
+          scripts/certify-compositor.sh --format json \
+            --compositor "$COMPOSITOR" \
+            --version "$WAYEXPAND_CERTIFICATION_VERSION" \
+            --backend "$BACKEND" \
+            --layout "$WAYEXPAND_CERTIFICATION_LAYOUT" \
+            --target-apps "$WAYEXPAND_CERTIFICATION_TARGET_APPS" \
+            --client-versions "$WAYEXPAND_CERTIFICATION_CLIENT_VERSIONS" \
+            --cli "$GITHUB_WORKSPACE/target/debug/wayexpand" \
+            --results "$RUNNER_TEMP/wayexpand-certification/results.txt" \
+            --output "$RUNNER_TEMP/wayexpand-certification/$COMPOSITOR.json"
+      - name: Upload certification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wayexpand-certification-${{ matrix.compositor }}
+          path: ${{ runner.temp }}/wayexpand-certification
+          if-no-files-found: error
+      - name: Require certified evidence
+        if: always() && matrix.production_required == true
+        env:
+          EVIDENCE_FILE: ${{ runner.temp }}/wayexpand-certification/${{ matrix.compositor }}.json
+        run: |
+          set -eu
+          test -s "$EVIDENCE_FILE" || {
+            echo "certification evidence was not produced" >&2
+            exit 1
+          }
+          jq -e '.certified == true and .status == "certified" and
+            .certification_scope == "production" and
+            .production_eligible == true and
+            .production_certification_required == true' "$EVIDENCE_FILE" >/dev/null || {
+            echo "desktop certification is incomplete or failed; inspect the uploaded evidence artifact" >&2
+            exit 1
+          }

@@ -1,0 +1,2106 @@
+//! Native `{{clipboard}}` read over `ext-data-control-v1`.
+//!
+//! wl-clipboard 2.2.1 and older cannot bind this protocol. Where a compositor
+//! offers only it (KWin 6), `wl-paste` falls back to mapping its own surface
+//! to obtain keyboard focus, which moves focus away from the window the
+//! expansion targets, and the output guard then refuses the expansion. Data
+//! control needs no focus. Reads use short-lived connections; temporary paste
+//! sessions keep a connection alive only while serving/restoring their
+//! selection and release superseded offers as ownership changes.
+
+use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use wayland_client::{
+    event_created_child,
+    protocol::{wl_callback, wl_registry, wl_seat},
+    Connection, Dispatch, EventQueue, QueueHandle,
+};
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+    ext_data_control_manager_v1::ExtDataControlManagerV1,
+    ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
+    ext_data_control_source_v1::{self, ExtDataControlSourceV1},
+};
+
+/// Text types in preference order, matching what `wl-paste --type
+/// text/plain;charset=utf-8` accepts.
+const TEXT_TYPES: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "STRING",
+    "TEXT",
+];
+const MAX_OFFERS: usize = 16;
+const MAX_TYPES_PER_OFFER: usize = 64;
+
+pub(super) enum NativeRead {
+    /// No Wayland session or no data-control global: use another reader.
+    Unsupported,
+    /// Data control answered; `None` means there is no usable text.
+    Done(Option<String>),
+}
+
+#[derive(Default)]
+struct State {
+    seat: Option<(u32, u32)>,
+    manager: Option<(u32, u32)>,
+    next_sync_generation: u64,
+    waiting_sync_generation: Option<u64>,
+    completed_sync_generation: Option<u64>,
+    offers: Vec<(ExtDataControlOfferV1, ClipboardOfferMetadata)>,
+    /// `Some(None)` is an empty clipboard; `None` means not reported yet.
+    selection: Option<Option<ExtDataControlOfferV1>>,
+    /// Incremented whenever the compositor reports a new selection or a
+    /// temporary source reports cancellation. Used to reject stale restores.
+    selection_generation: u64,
+    finished: bool,
+    /// Phase marker distinguishes pre-dispatch, in-flight and settled source
+    /// requests. Settling remains ambiguous until the sync barrier completes.
+    paste_dispatch_phase: Option<Arc<AtomicU8>>,
+    /// Requests for data this client offers, tagged by source.
+    source_events: Vec<(SourceTag, SourceEvent)>,
+}
+
+#[derive(Default)]
+struct ClipboardOfferMetadata {
+    mime_types: Vec<String>,
+    truncated: bool,
+}
+
+fn record_mime_type(metadata: &mut ClipboardOfferMetadata, mime_type: String) {
+    if metadata.mime_types.len() < MAX_TYPES_PER_OFFER {
+        metadata.mime_types.push(mime_type);
+    } else {
+        metadata.truncated = true;
+    }
+}
+
+/// Which of this client's selection sources an event belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceTag {
+    Paste,
+    Restore,
+    Copy,
+}
+
+enum SourceEvent {
+    Send {
+        mime_type: String,
+        fd: OwnedFd,
+        dispatch_phase: PasteDispatchPhase,
+    },
+    Cancelled,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_seat" if state.seat.is_none() => state.seat = Some((name, version)),
+                "ext_data_control_manager_v1" => state.manager = Some((name, version)),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, u64> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        generation: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            acknowledge_sync(state, *generation);
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_seat::WlSeat,
+        _: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtDataControlManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ExtDataControlManagerV1,
+        _: <ExtDataControlManagerV1 as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtDataControlDeviceV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            ext_data_control_device_v1::Event::DataOffer { id } => {
+                if state.offers.len() >= MAX_OFFERS {
+                    // Keep the offer for the current selection. If the
+                    // compositor announces a burst before its Selection
+                    // event, evict the oldest non-current pending offer to
+                    // keep the live proxy count bounded.
+                    let selected = state.selection.as_ref().and_then(Option::as_ref);
+                    if let Some(index) = state
+                        .offers
+                        .iter()
+                        .position(|(offer, _)| Some(offer) != selected)
+                    {
+                        let (superseded, _) = state.offers.remove(index);
+                        superseded.destroy();
+                    }
+                }
+                if state.offers.len() < MAX_OFFERS {
+                    state.offers.push((id, ClipboardOfferMetadata::default()));
+                } else {
+                    id.destroy();
+                }
+            }
+            ext_data_control_device_v1::Event::Selection { id } => {
+                state.selection = Some(id);
+                state.selection_generation = state.selection_generation.saturating_add(1);
+                let selected = state.selection.clone().flatten();
+                prune_offers_to_selection(state, selected.as_ref());
+            }
+            ext_data_control_device_v1::Event::Finished => state.finished = true,
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
+    ]);
+}
+
+/// Retain only the offer referenced by the latest clipboard selection. A
+/// long-lived restoration connection otherwise accumulates one proxy for
+/// every selection it has observed until its fixed registry cap is reached.
+fn prune_offers_to_selection(state: &mut State, selected: Option<&ExtDataControlOfferV1>) {
+    let mut retained = Vec::with_capacity(usize::from(selected.is_some()));
+    for (offer, metadata) in state.offers.drain(..) {
+        if Some(&offer) == selected {
+            retained.push((offer, metadata));
+        } else {
+            offer.destroy();
+        }
+    }
+    state.offers = retained;
+}
+
+impl Dispatch<ExtDataControlOfferV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        offer: &ExtDataControlOfferV1,
+        event: ext_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            if let Some((_, metadata)) = state.offers.iter_mut().find(|(known, _)| known == offer) {
+                record_mime_type(metadata, mime_type);
+            }
+        }
+    }
+}
+
+impl Dispatch<ExtDataControlSourceV1, SourceTag> for State {
+    fn event(
+        state: &mut Self,
+        _: &ExtDataControlSourceV1,
+        event: ext_data_control_source_v1::Event,
+        tag: &SourceTag,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let event = match event {
+            ext_data_control_source_v1::Event::Send { mime_type, fd } => SourceEvent::Send {
+                mime_type,
+                fd,
+                dispatch_phase: state
+                    .paste_dispatch_phase
+                    .as_ref()
+                    .map(|phase| PasteDispatchPhase::load(phase))
+                    .unwrap_or(PasteDispatchPhase::BeforeDispatch),
+            },
+            ext_data_control_source_v1::Event::Cancelled => SourceEvent::Cancelled,
+            _ => return,
+        };
+        if *tag == SourceTag::Paste && matches!(&event, SourceEvent::Cancelled) {
+            state.selection_generation = state.selection_generation.saturating_add(1);
+        }
+        state.source_events.push((*tag, event));
+    }
+}
+
+/// Dispatch until `done` holds. Returns false on timeout, a broken connection
+/// or an explicitly finished data device; mutating callers must distinguish
+/// the latter because clipboard state may already have changed.
+fn dispatch_until(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+    done: impl Fn(&State) -> bool,
+) -> bool {
+    loop {
+        if state.finished {
+            return false;
+        }
+        if queue.dispatch_pending(state).is_err() {
+            return false;
+        }
+        if state.finished {
+            return false;
+        }
+        if done(state) {
+            return true;
+        }
+        if connection.flush().is_err() {
+            return false;
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let timeout = rustix::event::Timespec {
+            tv_sec: remaining.as_secs().try_into().unwrap_or(i64::MAX),
+            tv_nsec: remaining.subsec_nanos().into(),
+        };
+        let fd = guard.connection_fd();
+        let mut fds = [rustix::event::PollFd::new(
+            &fd,
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {}
+        }
+        if guard.read().is_err() {
+            return false;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyDispatch {
+    Events,
+    Cancelled,
+    DeviceFinished,
+    ConnectionFailure,
+}
+
+/// Wait indefinitely for either a clipboard event or explicit cancellation.
+/// The cancellation eventfd is polled with the Wayland socket, so ownership
+/// can be retired promptly without a periodic wakeup interval.
+fn dispatch_copy_until(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    cancellation: &super::CopyCancellation,
+    done: impl Fn(&State) -> bool,
+) -> CopyDispatch {
+    let cancellation_fd = cancellation.fd();
+    loop {
+        if cancellation.is_cancelled() {
+            return CopyDispatch::Cancelled;
+        }
+        if state.finished {
+            return CopyDispatch::DeviceFinished;
+        }
+        if queue.dispatch_pending(state).is_err() {
+            return CopyDispatch::ConnectionFailure;
+        }
+        if state.finished {
+            return CopyDispatch::DeviceFinished;
+        }
+        if done(state) {
+            return CopyDispatch::Events;
+        }
+        if connection.flush().is_err() {
+            return CopyDispatch::ConnectionFailure;
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let fd = guard.connection_fd();
+        let mut fds = [
+            rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN),
+            rustix::event::PollFd::new(&*cancellation_fd, rustix::event::PollFlags::IN),
+        ];
+        match rustix::event::poll(&mut fds, None) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return CopyDispatch::ConnectionFailure,
+            Ok(_) if fds[1].revents().contains(rustix::event::PollFlags::IN) => {
+                return CopyDispatch::Cancelled;
+            }
+            Ok(_) if fds[0].revents().is_empty() => continue,
+            Ok(_) => {
+                if guard.read().is_err() {
+                    return CopyDispatch::ConnectionFailure;
+                }
+            }
+        }
+    }
+}
+
+/// Read the selection as text, or report that data control is unavailable.
+pub(super) fn read(deadline: Instant, max_bytes: usize) -> NativeRead {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return NativeRead::Unsupported;
+    }
+    let Ok(connection) = Connection::connect_to_env() else {
+        return NativeRead::Unsupported;
+    };
+    let mut queue = connection.new_event_queue();
+    let handle = queue.handle();
+    let registry = connection.display().get_registry(&handle, ());
+    let mut state = State::default();
+    if !sync_offer_events(&connection, &mut queue, &mut state, deadline) {
+        return NativeRead::Unsupported;
+    }
+    let (Some((seat_name, seat_version)), Some((manager_name, _))) = (state.seat, state.manager)
+    else {
+        return NativeRead::Unsupported;
+    };
+    let seat: wl_seat::WlSeat = registry.bind(seat_name, seat_version.min(1), &handle, ());
+    let manager: ExtDataControlManagerV1 = registry.bind(manager_name, 1, &handle, ());
+    let device = manager.get_data_device(&seat, &handle, ());
+    // The compositor announces the current selection right after the device
+    // is created. The selection event may be queued before the selected offer's
+    // MIME-type events, so don't treat the selection alone as a complete offer.
+    let announced = dispatch_until(&connection, &mut queue, &mut state, deadline, |state| {
+        state.finished || selection_complete(state)
+    });
+    let text = if announced {
+        receive_text(&connection, &state, deadline, max_bytes)
+    } else {
+        None
+    };
+    for (offer, _) in state.offers.drain(..) {
+        offer.destroy();
+    }
+    device.destroy();
+    manager.destroy();
+    let _ = connection.flush();
+    NativeRead::Done(text)
+}
+
+/// Asks KDE's Klipper (and compatible clipboard managers) not to record the
+/// offered text in clipboard history: snippets can be private.
+const SECRET_HINT_TYPE: &str = "x-kde-passwordManagerHint";
+/// Largest previous clipboard text that is saved and restored after a paste.
+const MAX_RESTORE_BYTES: usize = 4 * 1024 * 1024;
+/// How long to keep answering requests after the first one, for terminals
+/// that ask more than once (for example for several MIME types).
+const PASTE_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+/// Absolute budget from `Ready` through the final paste request and grace
+/// period. Individual MIME requests share this deadline rather than each
+/// starting a fresh transaction timeout.
+const PASTE_TRANSACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const OWNERSHIP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Read budget for the best-effort snapshot taken when clipboard loss is
+/// allowed, so a slow owner cannot use up the whole preparation deadline.
+const LOSSY_SNAPSHOT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Progress of a paste session, sent to the output worker.
+pub(super) enum PasteEvent {
+    /// The worker is about to call `set_selection` with the temporary offer.
+    /// This event is sent before the request so the caller can distinguish a
+    /// confirmed pre-mutation failure from a preparation timeout.
+    MutationStarted,
+    /// The snippet is now the clipboard selection; press the paste key.
+    Ready,
+    /// Paste mode cannot be used; nothing on the clipboard was changed.
+    Unavailable(&'static str),
+    /// A complete text payload was written to a reader. The timing is
+    /// recorded, but Wayland does not identify the reader or prove that it
+    /// was the target application.
+    Served(TransferTiming),
+    /// A clipboard reader requested the snippet, but transfer did not finish.
+    /// The caller must report an uncertain output result and must not retry.
+    TransferFailed(ClipboardTransfer),
+    /// A complete transfer occurred while its relation to paste dispatch was
+    /// ambiguous; it cannot confirm that the intended application read it.
+    DispatchUncertain,
+    /// The compositor ended this data-device session. The caller must treat
+    /// delivery and restoration as uncertain and retire this session.
+    DeviceFinished,
+    /// Another clipboard owner replaced the temporary offer. WayExpand leaves
+    /// that selection untouched; the original saved selection may not return.
+    OwnershipChanged,
+    /// A mutation was attempted, but ownership or restoration could not be
+    /// confirmed. The caller must not treat this as an unchanged clipboard.
+    ClipboardUncertain(&'static str),
+    /// The saved clipboard selection could not be confirmed after restoration.
+    RestoreFailed,
+    /// The saved selection was restored on a best-effort basis (or cleared);
+    /// another paste session may start.
+    Restored,
+}
+
+/// Coordination from the output path. The clipboard worker can be asked for
+/// text before the target receives its paste shortcut. The dispatch
+/// acknowledgment starts a sync barrier; requests captured before it
+/// completes remain ambiguous and cannot start delivery accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PasteCommand {
+    PasteDispatched,
+    Abort,
+}
+
+/// Request timing relative to injection and the compositor ordering barrier.
+/// `AfterDispatch` narrows attribution ambiguity; the protocol still cannot
+/// prove which client caused a request or whether that client is the target.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PasteDispatchPhase {
+    BeforeDispatch = 0,
+    Dispatching = 1,
+    Settling = 2,
+    AfterDispatch = 3,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransferTiming {
+    DispatchWindow,
+    AfterBarrier,
+}
+
+impl PasteDispatchPhase {
+    fn load(phase: &AtomicU8) -> Self {
+        match phase.load(Ordering::Acquire) {
+            1 => Self::Dispatching,
+            2 => Self::Settling,
+            3 => Self::AfterDispatch,
+            _ => Self::BeforeDispatch,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PasteDeliveryState {
+    dispatched: bool,
+    before_shortcut_transfer: bool,
+    dispatch_window_transfer: bool,
+    ambiguous_transfer: bool,
+    served_at: Option<Instant>,
+}
+
+impl PasteDeliveryState {
+    fn note_dispatch(&mut self) {
+        self.dispatched = true;
+    }
+
+    fn note_complete_text_transfer(
+        &mut self,
+        at: Instant,
+        dispatch_phase: PasteDispatchPhase,
+    ) -> TransferAttribution {
+        match dispatch_phase {
+            PasteDispatchPhase::BeforeDispatch => {
+                self.before_shortcut_transfer = true;
+                TransferAttribution::BeforeShortcut
+            }
+            PasteDispatchPhase::AfterDispatch if self.dispatched && self.served_at.is_none() => {
+                self.served_at = Some(at);
+                TransferAttribution::AfterBarrier
+            }
+            PasteDispatchPhase::Dispatching | PasteDispatchPhase::Settling
+                if self.served_at.is_none() =>
+            {
+                self.dispatch_window_transfer = true;
+                self.served_at = Some(at);
+                TransferAttribution::DispatchWindow
+            }
+            PasteDispatchPhase::Dispatching | PasteDispatchPhase::Settling => {
+                TransferAttribution::Unrelated
+            }
+            PasteDispatchPhase::AfterDispatch => TransferAttribution::Unrelated,
+        }
+    }
+
+    fn should_report_transfer_failure(&self, dispatch_phase: PasteDispatchPhase) -> bool {
+        self.dispatched && dispatch_phase == PasteDispatchPhase::AfterDispatch
+    }
+
+    fn grace_elapsed(&self, now: Instant) -> bool {
+        self.served_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= PASTE_GRACE)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferAttribution {
+    Unrelated,
+    BeforeShortcut,
+    DispatchWindow,
+    AfterBarrier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PasteTermination {
+    InternalAbort,
+    ExternalOwnershipChange,
+    TransferFailure,
+    DispatchUncertain,
+    /// The compositor explicitly finished the data device while this paste
+    /// transaction was active, so ownership and restoration are uncertain.
+    DataDeviceFinished,
+    DeadlineExpired,
+    Completed,
+    ConnectionFailure,
+}
+
+fn bypass_restore_for_termination(termination: PasteTermination) -> bool {
+    termination == PasteTermination::ExternalOwnershipChange
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardSelectionState {
+    Unchanged,
+    MutationPending,
+    Owned,
+    OwnershipChanged,
+    OwnershipUncertain,
+    Restored,
+    RestoreFailed,
+}
+
+/// Result of writing one clipboard offer to its requesting pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClipboardTransfer {
+    Complete { bytes_written: usize },
+    Partial { bytes_written: usize },
+    Failed,
+    TimedOut,
+    Cancelled,
+}
+
+/// A data-control device bound on its own Wayland connection.
+struct DataDevice {
+    connection: Connection,
+    queue: EventQueue<State>,
+    state: State,
+    manager: ExtDataControlManagerV1,
+    device: ExtDataControlDeviceV1,
+}
+
+impl DataDevice {
+    fn open(deadline: Instant) -> Result<Self, &'static str> {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            return Err("no Wayland display");
+        }
+        let Ok(connection) = Connection::connect_to_env() else {
+            return Err("cannot connect to the Wayland display");
+        };
+        let mut queue = connection.new_event_queue();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let mut state = State::default();
+        if !sync_offer_events(&connection, &mut queue, &mut state, deadline) {
+            return Err("the compositor did not answer");
+        }
+        let (Some((seat_name, seat_version)), Some((manager_name, _))) =
+            (state.seat, state.manager)
+        else {
+            return Err("the compositor does not offer ext-data-control-v1");
+        };
+        let seat: wl_seat::WlSeat = registry.bind(seat_name, seat_version.min(1), &handle, ());
+        let manager: ExtDataControlManagerV1 = registry.bind(manager_name, 1, &handle, ());
+        let device = manager.get_data_device(&seat, &handle, ());
+        Ok(Self {
+            connection,
+            queue,
+            state,
+            manager,
+            device,
+        })
+    }
+}
+
+/// Make `text` the clipboard selection at the user's explicit request and
+/// keep serving it on this thread until another client takes the clipboard.
+/// Unlike a paste, nothing is restored afterwards: the user asked to copy.
+pub(super) fn copy_session(
+    text: zeroize::Zeroizing<String>,
+    abort: super::CopyCancellation,
+    result: std::sync::mpsc::SyncSender<super::CopyResult>,
+) -> Result<(), &'static str> {
+    let DataDevice {
+        connection,
+        mut queue,
+        mut state,
+        manager,
+        device,
+    } = DataDevice::open(Instant::now() + std::time::Duration::from_secs(1))?;
+    if abort.is_cancelled() {
+        return Ok(());
+    }
+    let source = manager.create_data_source(&queue.handle(), SourceTag::Copy);
+    for mime_type in TEXT_TYPES {
+        source.offer(mime_type.to_owned());
+    }
+    device.set_selection(Some(&source));
+    if !sync_offer_events(
+        &connection,
+        &mut queue,
+        &mut state,
+        Instant::now() + OWNERSHIP_CHECK_TIMEOUT,
+    ) {
+        return Err("the compositor did not accept the clipboard selection");
+    }
+    if abort.is_cancelled() {
+        source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return Ok(());
+    }
+    // A sync callback only proves that the compositor processed our earlier
+    // requests. Drain events already queued at that barrier and reject a
+    // selection that was cancelled or whose device has already finished
+    // before reporting that the copy was established.
+    if !dispatch_available(
+        &mut queue,
+        &mut state,
+        Instant::now() + Duration::from_millis(100),
+    ) || state.finished
+        || state
+            .source_events
+            .iter()
+            .any(|(tag, event)| *tag == SourceTag::Copy && matches!(event, SourceEvent::Cancelled))
+    {
+        source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return Err("clipboard ownership was not retained");
+    }
+    let _ = result.try_send(super::CopyResult::Copied);
+    loop {
+        if abort.is_cancelled() {
+            break;
+        }
+        let dispatch = dispatch_copy_until(&connection, &mut queue, &mut state, &abort, |state| {
+            !state.source_events.is_empty()
+        });
+        match dispatch {
+            CopyDispatch::Events => {}
+            CopyDispatch::Cancelled | CopyDispatch::DeviceFinished => break,
+            CopyDispatch::ConnectionFailure => return Err("the clipboard connection closed"),
+        }
+        let mut cancelled = false;
+        let batch_deadline = Instant::now() + COPY_EVENT_BATCH_TIMEOUT;
+        for (tag, event) in std::mem::take(&mut state.source_events) {
+            let abort_requested = abort.is_cancelled();
+            if !copy_batch_live(Instant::now(), batch_deadline, abort_requested) {
+                cancelled = abort_requested;
+                break;
+            }
+            match (tag, event) {
+                (SourceTag::Copy, SourceEvent::Send { fd, .. }) => {
+                    let request_deadline =
+                        bounded_copy_request_deadline(Instant::now(), batch_deadline);
+                    let transfer = write_all_with_deadline_cancelled(
+                        fd,
+                        text.as_bytes(),
+                        request_deadline,
+                        || abort.is_cancelled(),
+                        Some(&*abort.fd()),
+                    );
+                    if transfer == ClipboardTransfer::Cancelled {
+                        cancelled = true;
+                        break;
+                    }
+                }
+                (SourceTag::Copy, SourceEvent::Cancelled) => {
+                    cancelled = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if cancelled || state.finished {
+            break;
+        }
+    }
+    source.destroy();
+    device.destroy();
+    manager.destroy();
+    let _ = connection.flush();
+    Ok(())
+}
+
+fn copy_batch_live(now: Instant, deadline: Instant, cancelled: bool) -> bool {
+    !cancelled && now < deadline
+}
+
+fn bounded_copy_request_deadline(now: Instant, batch_deadline: Instant) -> Instant {
+    (now + PASTE_WRITE_TIMEOUT).min(batch_deadline)
+}
+
+/// Run one paste session on this thread: save the current clipboard text,
+/// offer `text`, serve the application's request, then restore the saved
+/// text and keep serving it until another client takes the clipboard.
+/// `abort` stops the session early; restoration is best effort because the
+/// protocol has no atomic ownership-conditional selection request.
+pub(super) fn paste_session(
+    text: zeroize::Zeroizing<String>,
+    events: std::sync::mpsc::Sender<PasteEvent>,
+    commands: std::sync::mpsc::Receiver<PasteCommand>,
+    paste_dispatch_phase: Arc<AtomicU8>,
+    prepare_deadline: Instant,
+    allow_clipboard_loss: bool,
+) {
+    let unavailable = |reason| {
+        let _ = events.send(PasteEvent::Unavailable(reason));
+    };
+    let DataDevice {
+        connection,
+        mut queue,
+        mut state,
+        manager,
+        device,
+    } = match DataDevice::open(prepare_deadline) {
+        Ok(opened) => opened,
+        Err(reason) => return unavailable(reason),
+    };
+    state.paste_dispatch_phase = Some(Arc::clone(&paste_dispatch_phase));
+    let handle = queue.handle();
+    let announced = dispatch_until(
+        &connection,
+        &mut queue,
+        &mut state,
+        prepare_deadline,
+        |state| state.finished || selection_complete(state),
+    );
+    if !announced || state.finished {
+        return unavailable("the current clipboard selection was not announced");
+    }
+    // Wait for all offer metadata already queued by the compositor before
+    // deciding whether this selection's privacy classification is restorable.
+    if !sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline) {
+        return unavailable("the clipboard offer metadata could not be read safely");
+    }
+    if state.finished {
+        return unavailable("the current clipboard selection changed while being inspected");
+    }
+    if selected_offer_metadata_is_incomplete(&state) {
+        return unavailable(
+            "the clipboard advertises too many MIME types to verify that it can be safely restored",
+        );
+    }
+    // The pipe reads below do not dispatch Wayland events. Save the observed
+    // generation so that ownership changes queued while the owner serves the
+    // bytes are noticed before we publish our temporary selection.
+    let snapshot_generation = state.selection_generation;
+    // A selection a password manager marked sensitive is never read,
+    // snapshotted or restored. Paste replaces it and then leaves the
+    // clipboard empty, so a password left on the clipboard cannot block
+    // expansion and is not kept around afterwards.
+    let sensitive_selection = selected_offer_has_sensitive_metadata(&state);
+    if sensitive_selection {
+        tracing::info!(
+            "the clipboard holds a selection marked sensitive; it will be cleared, not restored, after paste"
+        );
+    }
+    // A sensitive selection is dropped rather than restored, so its
+    // representations (including the hint itself) need not be preservable.
+    let unsupported_representation =
+        !sensitive_selection && selected_offer_has_unsupported_representation(&state);
+    if unsupported_representation && !allow_clipboard_loss {
+        return unavailable(
+            "the clipboard contains rich or non-text data that temporary paste cannot preserve",
+        );
+    }
+    // With clipboard loss allowed, preservation is best effort: a short read
+    // budget leaves time to revalidate, and any failure (unreadable data, a
+    // timeout, or a clipboard manager such as Klipper re-announcing the
+    // selection) drops the snapshot instead of refusing the paste. Plain
+    // text is still restored whenever it can be.
+    let snapshot_deadline = if allow_clipboard_loss {
+        prepare_deadline.min(Instant::now() + LOSSY_SNAPSHOT_BUDGET)
+    } else {
+        prepare_deadline
+    };
+    let mut previous = match state.selection.as_ref() {
+        Some(None) => None,
+        // A secret is never read; the clipboard is left empty instead.
+        Some(Some(_)) if sensitive_selection => None,
+        // Only reachable with loss allowed; rich data cannot be rebuilt.
+        Some(Some(_)) if unsupported_representation => None,
+        Some(Some(_)) => match snapshot_selection(&connection, &state, snapshot_deadline) {
+            Some(snapshot) => Some(snapshot),
+            None if allow_clipboard_loss => None,
+            None => return unavailable("the clipboard holds data that cannot be restored"),
+        },
+        None => return unavailable("the current clipboard selection was not announced"),
+    };
+    // Drain events and wait for a compositor sync callback after snapshot
+    // acquisition, then re-check privacy metadata of whatever is current.
+    // The protocol has no compare-and-set operation, so a final race with a
+    // later copy remains.
+    if !sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline) {
+        return unavailable("the clipboard selection could not be revalidated before replacement");
+    }
+    if state.finished {
+        return unavailable("the clipboard selection changed while it was being inspected");
+    }
+    if selected_offer_metadata_is_incomplete(&state) {
+        return unavailable("the clipboard's current privacy metadata is incomplete");
+    }
+    // Only the sensitive selection accepted above may be dropped; a newer
+    // one was copied after that decision.
+    if selected_offer_has_sensitive_metadata(&state)
+        && !(sensitive_selection && snapshot_is_current(&state, snapshot_generation))
+    {
+        return unavailable("the clipboard's current selection is marked sensitive");
+    }
+    if !snapshot_is_current(&state, snapshot_generation) {
+        if !allow_clipboard_loss {
+            return unavailable(
+                "the clipboard selection changed or could not be revalidated after it was read",
+            );
+        }
+        // Never restore a stale snapshot over a newer selection.
+        previous = None;
+    }
+    for (offer, _) in state.offers.drain(..) {
+        offer.destroy();
+    }
+
+    let paste_source = manager.create_data_source(&handle, SourceTag::Paste);
+    for mime_type in TEXT_TYPES {
+        paste_source.offer(mime_type.to_owned());
+    }
+    paste_source.offer(SECRET_HINT_TYPE.to_owned());
+    let initial_state = ClipboardSelectionState::Unchanged;
+    let selection_state = match initial_state {
+        ClipboardSelectionState::Unchanged => ClipboardSelectionState::MutationPending,
+        state => state,
+    };
+    debug_assert_eq!(selection_state, ClipboardSelectionState::MutationPending);
+    let generation_before_request = state.selection_generation;
+    let owned_generation = generation_before_request.saturating_add(1);
+    // Publish the transaction boundary before asking the compositor to mutate
+    // the selection. If the caller has already gone away, don't mutate at all.
+    if events.send(PasteEvent::MutationStarted).is_err() {
+        return;
+    }
+    device.set_selection(Some(&paste_source));
+    let sync_acknowledged =
+        sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline);
+    let selection_state = selection_state_after_sync(
+        sync_acknowledged,
+        paste_source_was_cancelled(&state),
+        generation_before_request,
+        state.selection_generation,
+    );
+    match selection_state {
+        ClipboardSelectionState::OwnershipUncertain => {
+            match confirm_paste_ownership(
+                &connection,
+                &mut queue,
+                &mut state,
+                Instant::now() + OWNERSHIP_CHECK_TIMEOUT,
+                owned_generation,
+            ) {
+                ClipboardSelectionState::Owned => {
+                    let restored = restore(
+                        &connection,
+                        &mut queue,
+                        &mut state,
+                        &manager,
+                        &device,
+                        previous,
+                        &events,
+                        Some((owned_generation, &paste_source)),
+                    );
+                    if restored == ClipboardSelectionState::RestoreFailed {
+                        let _ = events.send(PasteEvent::ClipboardUncertain(
+                            "clipboard selection changed, but the previous selection could not be restored",
+                        ));
+                    }
+                }
+                ClipboardSelectionState::OwnershipChanged => {
+                    let _ = events.send(PasteEvent::OwnershipChanged);
+                }
+                ClipboardSelectionState::OwnershipUncertain => {
+                    let _ = events.send(PasteEvent::ClipboardUncertain(
+                        "clipboard ownership could not be confirmed after selection setup",
+                    ));
+                }
+                _ => unreachable!("ownership confirmation returned a non-ownership state"),
+            }
+            return;
+        }
+        ClipboardSelectionState::OwnershipChanged => {
+            let _ = events.send(PasteEvent::OwnershipChanged);
+            return;
+        }
+        ClipboardSelectionState::Owned => {}
+        _ => unreachable!("clipboard mutation did not reach an ownership state"),
+    }
+    let transaction_deadline = Instant::now() + PASTE_TRANSACTION_TIMEOUT;
+    if events.send(PasteEvent::Ready).is_err() {
+        let _ = restore(
+            &connection,
+            &mut queue,
+            &mut state,
+            &manager,
+            &device,
+            previous,
+            &events,
+            Some((owned_generation, &paste_source)),
+        );
+        return;
+    }
+
+    // Serve the paste until the worker gives up, another client takes the
+    // clipboard, or the grace period after the first request ends.
+    let mut delivery = PasteDeliveryState::default();
+    let termination = loop {
+        if state.finished {
+            break PasteTermination::DataDeviceFinished;
+        }
+        if let Err(termination) = drain_paste_commands(
+            &commands,
+            &mut delivery,
+            &connection,
+            &mut queue,
+            &mut state,
+            &paste_dispatch_phase,
+            transaction_deadline,
+        ) {
+            break termination;
+        }
+        if Instant::now() >= transaction_deadline {
+            break PasteTermination::DeadlineExpired;
+        }
+        if delivery.grace_elapsed(Instant::now()) {
+            break PasteTermination::Completed;
+        }
+        let tick =
+            (Instant::now() + std::time::Duration::from_millis(20)).min(transaction_deadline);
+        let alive = dispatch_until(&connection, &mut queue, &mut state, tick, |state| {
+            !state.source_events.is_empty()
+        });
+        if state.finished {
+            break PasteTermination::DataDeviceFinished;
+        }
+        let mut batch_termination = None;
+        for (tag, event) in std::mem::take(&mut state.source_events) {
+            match (tag, event) {
+                (
+                    SourceTag::Paste,
+                    SourceEvent::Send {
+                        mime_type,
+                        fd,
+                        dispatch_phase,
+                    },
+                ) => {
+                    if let Err(termination) = drain_paste_commands(
+                        &commands,
+                        &mut delivery,
+                        &connection,
+                        &mut queue,
+                        &mut state,
+                        &paste_dispatch_phase,
+                        transaction_deadline,
+                    ) {
+                        batch_termination = Some(termination);
+                        break;
+                    }
+                    if Instant::now() >= transaction_deadline {
+                        if delivery.should_report_transfer_failure(dispatch_phase) {
+                            let _ = events
+                                .send(PasteEvent::TransferFailed(ClipboardTransfer::TimedOut));
+                            batch_termination = Some(PasteTermination::TransferFailure);
+                        }
+                        break;
+                    }
+                    let payload: &[u8] = if mime_type == SECRET_HINT_TYPE {
+                        b"secret"
+                    } else {
+                        text.as_bytes()
+                    };
+                    let request_deadline =
+                        (Instant::now() + PASTE_WRITE_TIMEOUT).min(transaction_deadline);
+                    let transfer = write_all_with_deadline(fd, payload, request_deadline);
+                    if mime_type != SECRET_HINT_TYPE {
+                        match transfer {
+                            ClipboardTransfer::Complete { .. } => {
+                                let attribution = delivery
+                                    .note_complete_text_transfer(Instant::now(), dispatch_phase);
+                                let timing = match attribution {
+                                    TransferAttribution::BeforeShortcut
+                                    | TransferAttribution::Unrelated => None,
+                                    TransferAttribution::DispatchWindow => {
+                                        Some(TransferTiming::DispatchWindow)
+                                    }
+                                    TransferAttribution::AfterBarrier => {
+                                        Some(TransferTiming::AfterBarrier)
+                                    }
+                                };
+                                if let Some(timing) = timing {
+                                    let _ = events.send(PasteEvent::Served(timing));
+                                }
+                            }
+                            incomplete => {
+                                if matches!(
+                                    dispatch_phase,
+                                    PasteDispatchPhase::Dispatching | PasteDispatchPhase::Settling
+                                ) {
+                                    delivery.ambiguous_transfer = true;
+                                }
+                                if delivery.should_report_transfer_failure(dispatch_phase) {
+                                    let _ = events.send(PasteEvent::TransferFailed(incomplete));
+                                    // The caller cannot safely replay after the
+                                    // trigger may have been erased. Restore the
+                                    // prior selection and finish this session.
+                                    batch_termination = Some(PasteTermination::TransferFailure);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                (SourceTag::Paste, SourceEvent::Cancelled) => {
+                    batch_termination = Some(PasteTermination::ExternalOwnershipChange);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(termination) = batch_termination {
+            break termination;
+        }
+        if !alive && connection.flush().is_err() {
+            break PasteTermination::ConnectionFailure;
+        }
+    };
+    if termination == PasteTermination::DataDeviceFinished {
+        let _ = events.send(PasteEvent::DeviceFinished);
+        paste_source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return;
+    }
+    if termination == PasteTermination::DispatchUncertain
+        || (delivery.ambiguous_transfer && delivery.served_at.is_none())
+    {
+        let _ = events.send(PasteEvent::DispatchUncertain);
+    }
+    if bypass_restore_for_termination(termination) {
+        // Another client owns the clipboard now; leave it alone.
+        paste_source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        let _ = events.send(PasteEvent::OwnershipChanged);
+        return;
+    }
+    match confirm_paste_ownership(
+        &connection,
+        &mut queue,
+        &mut state,
+        Instant::now() + OWNERSHIP_CHECK_TIMEOUT,
+        owned_generation,
+    ) {
+        ClipboardSelectionState::Owned => {
+            let restored = restore(
+                &connection,
+                &mut queue,
+                &mut state,
+                &manager,
+                &device,
+                previous,
+                &events,
+                Some((owned_generation, &paste_source)),
+            );
+            if restored == ClipboardSelectionState::RestoreFailed {
+                tracing::warn!("clipboard restoration could not be confirmed");
+            }
+        }
+        ClipboardSelectionState::OwnershipChanged => {
+            paste_source.destroy();
+            let _ = events.send(PasteEvent::OwnershipChanged);
+        }
+        ClipboardSelectionState::OwnershipUncertain => {
+            paste_source.destroy();
+            let _ = events.send(PasteEvent::ClipboardUncertain(
+                "clipboard ownership became uncertain before restoration",
+            ));
+        }
+        _ => unreachable!("clipboard ownership check returned an invalid state"),
+    }
+}
+
+fn drain_paste_commands(
+    commands: &std::sync::mpsc::Receiver<PasteCommand>,
+    delivery: &mut PasteDeliveryState,
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    dispatch_phase: &AtomicU8,
+    transaction_deadline: Instant,
+) -> Result<(), PasteTermination> {
+    loop {
+        match commands.try_recv() {
+            Ok(PasteCommand::PasteDispatched) => {
+                // The sync callback orders already-emitted Wayland events
+                // before any later request can be attributed to the paste.
+                let deadline = (Instant::now() + OWNERSHIP_CHECK_TIMEOUT).min(transaction_deadline);
+                if !sync_offer_events(connection, queue, state, deadline) {
+                    delivery.ambiguous_transfer = true;
+                    return Err(PasteTermination::DispatchUncertain);
+                }
+                dispatch_phase.store(PasteDispatchPhase::AfterDispatch as u8, Ordering::Release);
+                delivery.note_dispatch();
+            }
+            Ok(PasteCommand::Abort) => return Err(PasteTermination::InternalAbort),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
+            // A successful caller drops its sender after `paste_text`
+            // returns. Lack of further commands must not cancel the
+            // post-dispatch grace period.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
+/// How long one paste or restore request may take to write.
+const PASTE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Bound one dispatched batch even when many clipboard clients are waiting.
+const COPY_EVENT_BATCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn selection_complete(state: &State) -> bool {
+    match state.selection.as_ref() {
+        Some(None) => true,
+        Some(Some(selected)) => state
+            .offers
+            .iter()
+            .any(|(offer, metadata)| offer == selected && !metadata.mime_types.is_empty()),
+        None => false,
+    }
+}
+
+fn snapshot_is_current(state: &State, snapshot_generation: u64) -> bool {
+    !state.finished && state.selection_generation == snapshot_generation
+}
+
+fn sync_offer_events(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+) -> bool {
+    let generation = state.next_sync_generation.wrapping_add(1);
+    state.next_sync_generation = generation;
+    state.waiting_sync_generation = Some(generation);
+    state.completed_sync_generation = None;
+    connection.display().sync(&queue.handle(), generation);
+    let completed = connection.flush().is_ok()
+        && dispatch_until(connection, queue, state, deadline, |state| {
+            state.completed_sync_generation == Some(generation)
+        });
+    if state.waiting_sync_generation == Some(generation) {
+        state.waiting_sync_generation = None;
+    }
+    if state.completed_sync_generation == Some(generation) {
+        state.completed_sync_generation = None;
+    }
+    completed
+}
+
+fn acknowledge_sync(state: &mut State, generation: u64) {
+    if state.waiting_sync_generation == Some(generation) {
+        state.completed_sync_generation = Some(generation);
+    }
+}
+
+/// Drain every Wayland event currently available without blocking. This is
+/// called immediately before a restoration request so queued selection and
+/// cancellation events invalidate a stale generation before we act on it.
+fn dispatch_available(queue: &mut EventQueue<State>, state: &mut State, deadline: Instant) -> bool {
+    loop {
+        if !dispatch_is_live(Instant::now(), deadline, state.finished) {
+            return false;
+        }
+        if queue.dispatch_pending(state).is_err() {
+            return false;
+        }
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let fd = guard.connection_fd();
+        let timeout = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            &fd,
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Ok(0) => return true,
+            Err(_) => return false,
+            Ok(_) => {
+                if guard.read().is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+fn dispatch_is_live(now: Instant, deadline: Instant, finished: bool) -> bool {
+    !finished && now < deadline
+}
+
+fn restore_wait_should_wake(state: &State) -> bool {
+    state.finished || !state.source_events.is_empty()
+}
+
+/// Confirm the temporary source remains the current selection. A completed
+/// Wayland sync orders the selection request before source cancellation
+/// events we inspect here; a failed sync leaves ownership unknown.
+fn confirm_paste_ownership(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+    expected_generation: u64,
+) -> ClipboardSelectionState {
+    if !sync_offer_events(connection, queue, state, deadline) || state.finished {
+        ClipboardSelectionState::OwnershipUncertain
+    } else if paste_source_was_cancelled(state) || state.selection_generation > expected_generation
+    {
+        ClipboardSelectionState::OwnershipChanged
+    } else if state.selection_generation == expected_generation {
+        ClipboardSelectionState::Owned
+    } else {
+        ClipboardSelectionState::OwnershipUncertain
+    }
+}
+
+fn paste_source_was_cancelled(state: &State) -> bool {
+    state
+        .source_events
+        .iter()
+        .any(|(tag, event)| *tag == SourceTag::Paste && matches!(event, SourceEvent::Cancelled))
+}
+
+fn selection_state_after_sync(
+    sync_acknowledged: bool,
+    source_cancelled: bool,
+    generation_before_request: u64,
+    generation_after_sync: u64,
+) -> ClipboardSelectionState {
+    if !sync_acknowledged {
+        ClipboardSelectionState::OwnershipUncertain
+    } else if source_cancelled {
+        ClipboardSelectionState::OwnershipChanged
+    } else if generation_before_request < u64::MAX
+        && generation_after_sync == generation_before_request + 1
+    {
+        ClipboardSelectionState::Owned
+    } else if generation_after_sync > generation_before_request.saturating_add(1) {
+        ClipboardSelectionState::OwnershipChanged
+    } else {
+        ClipboardSelectionState::OwnershipUncertain
+    }
+}
+
+fn selected_offer_has_sensitive_metadata(state: &State) -> bool {
+    let Some(Some(selected)) = state.selection.as_ref() else {
+        return false;
+    };
+    state
+        .offers
+        .iter()
+        .find(|(offer, _)| offer == selected)
+        .is_some_and(|(_, metadata)| has_sensitive_privacy_metadata(&metadata.mime_types))
+}
+
+fn selected_offer_metadata_is_incomplete(state: &State) -> bool {
+    let Some(Some(selected)) = state.selection.as_ref() else {
+        return false;
+    };
+    offer_metadata_is_incomplete(
+        state
+            .offers
+            .iter()
+            .find(|(offer, _)| offer == selected)
+            .map(|(_, metadata)| metadata),
+    )
+}
+
+fn offer_metadata_is_incomplete(metadata: Option<&ClipboardOfferMetadata>) -> bool {
+    metadata.is_none_or(|metadata| metadata.truncated)
+}
+
+fn has_sensitive_privacy_metadata(mime_types: &[String]) -> bool {
+    mime_types
+        .iter()
+        .any(|mime_type| mime_type == SECRET_HINT_TYPE)
+}
+
+fn selected_offer_has_unsupported_representation(state: &State) -> bool {
+    let Some(Some(selected)) = state.selection.as_ref() else {
+        return false;
+    };
+    state
+        .offers
+        .iter()
+        .find(|(offer, _)| offer == selected)
+        .is_some_and(|(_, metadata)| has_unsupported_representation(&metadata.mime_types))
+}
+
+/// Representations the snapshot saves and restoration re-offers. Auxiliary
+/// browser and X11 targets accepted by `has_unsupported_representation`
+/// (HTML context, private URLs, SAVE_TARGETS, COMPOUND_TEXT) are dropped:
+/// they add no content beyond the text and HTML kept here.
+fn is_restorable_mime_type(mime_type: &str) -> bool {
+    mime_type == "text/html" || TEXT_TYPES.contains(&mime_type)
+}
+
+fn has_unsupported_representation(mime_types: &[String]) -> bool {
+    mime_types.iter().any(|mime_type| {
+        !matches!(
+            mime_type.as_str(),
+            "text/html"
+                | "text/_moz_htmlcontext"
+                | "text/_moz_htmlinfo"
+                | "COMPOUND_TEXT"
+                | "text/x-moz-url-priv"
+                | "SAVE_TARGETS"
+        ) && !TEXT_TYPES.contains(&mime_type.as_str())
+    })
+}
+
+/// Best-effort restoration: Wayland data-control has no compare-and-set
+/// selection operation. Process queued ownership events and compare the
+/// selection generation immediately before requesting the saved selection,
+/// then keep serving it until another client takes the clipboard. A new
+/// selection can still race the request after that check.
+#[allow(clippy::too_many_arguments)]
+fn restore(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    manager: &ExtDataControlManagerV1,
+    device: &ExtDataControlDeviceV1,
+    previous: Option<ClipboardSnapshot>,
+    events: &std::sync::mpsc::Sender<PasteEvent>,
+    expected_owner: Option<(u64, &ExtDataControlSourceV1)>,
+) -> ClipboardSelectionState {
+    let handle = queue.handle();
+    if let Some((expected_generation, _)) = expected_owner {
+        if !dispatch_available(queue, state, Instant::now() + OWNERSHIP_CHECK_TIMEOUT)
+            || state.finished
+        {
+            let _ = events.send(PasteEvent::ClipboardUncertain(
+                "clipboard ownership could not be checked immediately before restoration",
+            ));
+            return ClipboardSelectionState::OwnershipUncertain;
+        }
+        if state.selection_generation != expected_generation || paste_source_was_cancelled(state) {
+            let _ = events.send(PasteEvent::OwnershipChanged);
+            return ClipboardSelectionState::OwnershipChanged;
+        }
+    }
+    let Some(previous) = previous else {
+        device.set_selection(None);
+        let restored = sync_offer_events(
+            connection,
+            queue,
+            state,
+            Instant::now() + OWNERSHIP_CHECK_TIMEOUT,
+        );
+        if let Some((_, source)) = expected_owner {
+            source.destroy();
+        }
+        if restored {
+            let _ = events.send(PasteEvent::Restored);
+            return ClipboardSelectionState::Restored;
+        }
+        let _ = events.send(PasteEvent::RestoreFailed);
+        return ClipboardSelectionState::RestoreFailed;
+    };
+    let source = manager.create_data_source(&handle, SourceTag::Restore);
+    for (mime_type, _) in &previous {
+        source.offer(mime_type.to_owned());
+    }
+    device.set_selection(Some(&source));
+    let confirmed = sync_offer_events(
+        connection,
+        queue,
+        state,
+        Instant::now() + OWNERSHIP_CHECK_TIMEOUT,
+    );
+    if let Some((_, expected_source)) = expected_owner {
+        expected_source.destroy();
+    }
+    if !confirmed || state.finished || restore_source_was_cancelled(state) {
+        source.destroy();
+        let _ = events.send(PasteEvent::RestoreFailed);
+        return ClipboardSelectionState::RestoreFailed;
+    }
+    let _ = events.send(PasteEvent::Restored);
+    loop {
+        // Wake up periodically only to notice a dead connection.
+        let tick = Instant::now() + std::time::Duration::from_secs(60);
+        let alive = dispatch_until(connection, queue, state, tick, restore_wait_should_wake);
+        for (tag, event) in std::mem::take(&mut state.source_events) {
+            match (tag, event) {
+                (SourceTag::Restore, SourceEvent::Send { mime_type, fd, .. }) => {
+                    let Some((_, data)) = previous.iter().find(|(name, _)| name == &mime_type)
+                    else {
+                        continue;
+                    };
+                    let transfer = write_all_with_deadline(
+                        fd,
+                        data.as_bytes(),
+                        Instant::now() + PASTE_WRITE_TIMEOUT,
+                    );
+                    if !matches!(transfer, ClipboardTransfer::Complete { .. }) {
+                        tracing::warn!(
+                            ?transfer,
+                            "restored clipboard content was not fully served"
+                        );
+                    }
+                }
+                (SourceTag::Restore, SourceEvent::Cancelled) => {
+                    source.destroy();
+                    let _ = connection.flush();
+                    return ClipboardSelectionState::Restored;
+                }
+                _ => {}
+            }
+        }
+        if state.finished {
+            source.destroy();
+            let _ = connection.flush();
+            let _ = events.send(PasteEvent::RestoreFailed);
+            return ClipboardSelectionState::RestoreFailed;
+        }
+        if !alive && connection.flush().is_err() {
+            return ClipboardSelectionState::RestoreFailed;
+        }
+    }
+}
+
+fn restore_source_was_cancelled(state: &State) -> bool {
+    state
+        .source_events
+        .iter()
+        .any(|(tag, event)| *tag == SourceTag::Restore && matches!(event, SourceEvent::Cancelled))
+}
+
+/// Write `bytes` to a requesting client's pipe, giving up at `deadline` so
+/// a client that never reads cannot stall the session.
+fn write_all_with_deadline(fd: OwnedFd, bytes: &[u8], deadline: Instant) -> ClipboardTransfer {
+    write_all_with_deadline_cancelled(fd, bytes, deadline, || false, None)
+}
+
+fn write_all_with_deadline_cancelled(
+    fd: OwnedFd,
+    mut bytes: &[u8],
+    deadline: Instant,
+    mut cancelled: impl FnMut() -> bool,
+    cancellation_fd: Option<&OwnedFd>,
+) -> ClipboardTransfer {
+    use std::io::Write;
+    if cancelled() {
+        return ClipboardTransfer::Cancelled;
+    }
+    if rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK).is_err() {
+        return ClipboardTransfer::Failed;
+    }
+    let mut file = std::fs::File::from(fd);
+    let total_bytes = bytes.len();
+    while !bytes.is_empty() {
+        if cancelled() {
+            return ClipboardTransfer::Cancelled;
+        }
+        if Instant::now() >= deadline {
+            return ClipboardTransfer::TimedOut;
+        }
+        match file.write(bytes) {
+            Ok(0) => {
+                return if bytes.len() < total_bytes {
+                    ClipboardTransfer::Partial {
+                        bytes_written: total_bytes - bytes.len(),
+                    }
+                } else {
+                    ClipboardTransfer::Failed
+                };
+            }
+            Ok(count) => {
+                bytes = &bytes[count..];
+                if let Some(outcome) =
+                    write_progress_outcome(bytes.len(), total_bytes, Instant::now() >= deadline)
+                {
+                    return outcome;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return ClipboardTransfer::TimedOut;
+                }
+                let timeout = rustix::event::Timespec {
+                    tv_sec: remaining.as_secs().try_into().unwrap_or(i64::MAX),
+                    tv_nsec: remaining.subsec_nanos().into(),
+                };
+                let mut fds = Vec::with_capacity(2);
+                fds.push(rustix::event::PollFd::new(
+                    &file,
+                    rustix::event::PollFlags::OUT,
+                ));
+                if let Some(cancellation_fd) = cancellation_fd {
+                    fds.push(rustix::event::PollFd::new(
+                        cancellation_fd,
+                        rustix::event::PollFlags::IN,
+                    ));
+                }
+                match rustix::event::poll(&mut fds, Some(&timeout)) {
+                    Err(rustix::io::Errno::INTR) => {}
+                    Ok(0) if Instant::now() >= deadline => return ClipboardTransfer::TimedOut,
+                    Ok(0) => {}
+                    Err(_) => {
+                        return if bytes.len() < total_bytes {
+                            ClipboardTransfer::Partial {
+                                bytes_written: total_bytes - bytes.len(),
+                            }
+                        } else {
+                            ClipboardTransfer::Failed
+                        };
+                    }
+                    Ok(_)
+                        if fds.len() > 1
+                            && fds[1].revents().contains(rustix::event::PollFlags::IN) =>
+                    {
+                        return ClipboardTransfer::Cancelled;
+                    }
+                    Ok(_) => {}
+                }
+            }
+            Err(_) => {
+                return if bytes.len() < total_bytes {
+                    ClipboardTransfer::Partial {
+                        bytes_written: total_bytes - bytes.len(),
+                    }
+                } else {
+                    ClipboardTransfer::Failed
+                };
+            }
+        }
+    }
+    ClipboardTransfer::Complete {
+        bytes_written: total_bytes,
+    }
+}
+
+fn write_progress_outcome(
+    bytes_remaining: usize,
+    total_bytes: usize,
+    deadline_expired: bool,
+) -> Option<ClipboardTransfer> {
+    if bytes_remaining == 0 {
+        Some(ClipboardTransfer::Complete {
+            bytes_written: total_bytes,
+        })
+    } else if deadline_expired {
+        Some(ClipboardTransfer::TimedOut)
+    } else {
+        None
+    }
+}
+
+fn receive_text(
+    connection: &Connection,
+    state: &State,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<String> {
+    let offer = state.selection.as_ref()?.as_ref()?;
+    let types = &state
+        .offers
+        .iter()
+        .find(|(known, _)| known == offer)?
+        .1
+        .mime_types;
+    let mime_type = TEXT_TYPES
+        .iter()
+        .find(|wanted| types.iter().any(|offered| offered == *wanted))?;
+    receive_representation(connection, offer, mime_type, deadline, max_bytes)
+}
+
+type ClipboardSnapshot = Vec<(String, zeroize::Zeroizing<String>)>;
+
+fn snapshot_selection(
+    connection: &Connection,
+    state: &State,
+    deadline: Instant,
+) -> Option<ClipboardSnapshot> {
+    let selected = state.selection.as_ref()?.as_ref()?;
+    let (_, metadata) = state.offers.iter().find(|(offer, _)| offer == selected)?;
+    let mut snapshot = Vec::new();
+    let mut remaining = MAX_RESTORE_BYTES;
+    for mime in &metadata.mime_types {
+        if !is_restorable_mime_type(mime) || snapshot.iter().any(|(name, _)| name == mime) {
+            continue;
+        }
+        let data = receive_representation(connection, selected, mime, deadline, remaining)?;
+        remaining -= data.len();
+        snapshot.push((mime.clone(), zeroize::Zeroizing::new(data)));
+    }
+    (!snapshot.is_empty()).then_some(snapshot)
+}
+
+fn receive_representation(
+    connection: &Connection,
+    offer: &ExtDataControlOfferV1,
+    mime_type: &str,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<String> {
+    let (reader, writer) = std::io::pipe().ok()?;
+    offer.receive(mime_type.to_owned(), std::os::fd::AsFd::as_fd(&writer));
+    connection.flush().ok()?;
+    // Only the clipboard owner may hold the write end, or EOF never comes.
+    drop(writer);
+    read_until_eof(OwnedFd::from(reader), deadline, max_bytes)
+}
+
+fn read_until_eof(fd: OwnedFd, deadline: Instant, max_bytes: usize) -> Option<String> {
+    rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK).ok()?;
+    let mut file = std::fs::File::from(fd);
+    let mut bytes = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                bytes.extend_from_slice(&buffer[..count]);
+                if bytes.len() > max_bytes {
+                    return None;
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let timeout = rustix::event::Timespec {
+                    tv_sec: remaining.as_secs().try_into().unwrap_or(i64::MAX),
+                    tv_nsec: remaining.subsec_nanos().into(),
+                };
+                let mut fds = [rustix::event::PollFd::new(
+                    &file,
+                    rustix::event::PollFlags::IN,
+                )];
+                match rustix::event::poll(&mut fds, Some(&timeout)) {
+                    Err(rustix::io::Errno::INTR) => {}
+                    Ok(0) | Err(_) => return None,
+                    Ok(_) => {}
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::Duration;
+
+    #[test]
+    fn complete_dispatch_window_transfers_are_observed_without_a_second_read() {
+        let start = Instant::now();
+        let mut delivery = PasteDeliveryState::default();
+
+        assert_eq!(
+            delivery.note_complete_text_transfer(start, PasteDispatchPhase::BeforeDispatch),
+            TransferAttribution::BeforeShortcut
+        );
+        assert!(delivery.served_at.is_none());
+        assert!(!delivery.grace_elapsed(start + PASTE_GRACE * 2));
+
+        // A request can happen inside the injection call before it returns.
+        // Its complete transfer is observed immediately; no second read is
+        // required after the sync barrier.
+        assert_eq!(
+            delivery.note_complete_text_transfer(
+                start + Duration::from_millis(100),
+                PasteDispatchPhase::Dispatching
+            ),
+            TransferAttribution::DispatchWindow
+        );
+        assert!(delivery.dispatch_window_transfer);
+        assert_eq!(delivery.served_at, Some(start + Duration::from_millis(100)));
+
+        // Settling reads are likewise complete dispatch-window transfers.
+        let mut settling_delivery = PasteDeliveryState::default();
+        let settling_at = start + Duration::from_millis(400);
+        assert_eq!(
+            settling_delivery
+                .note_complete_text_transfer(settling_at, PasteDispatchPhase::Settling),
+            TransferAttribution::DispatchWindow
+        );
+        assert_eq!(settling_delivery.served_at, Some(settling_at));
+
+        // A request captured after the barrier remains independently
+        // attributable and starts its own grace timer.
+        let mut after_barrier_delivery = PasteDeliveryState::default();
+        let dispatched_at = start + Duration::from_millis(450);
+        after_barrier_delivery.note_dispatch();
+        let target_read_at = dispatched_at + Duration::from_millis(50);
+        assert_eq!(
+            after_barrier_delivery
+                .note_complete_text_transfer(target_read_at, PasteDispatchPhase::AfterDispatch),
+            TransferAttribution::AfterBarrier
+        );
+        assert_eq!(after_barrier_delivery.served_at, Some(target_read_at));
+        assert!(!after_barrier_delivery
+            .grace_elapsed(target_read_at + PASTE_GRACE - Duration::from_millis(1)));
+        assert!(after_barrier_delivery.grace_elapsed(target_read_at + PASTE_GRACE));
+    }
+
+    #[test]
+    fn pipe_reads_stop_at_the_size_limit_and_deadline() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"copied text").unwrap();
+        drop(writer);
+        let deadline = Instant::now() + Duration::from_millis(150);
+        assert_eq!(
+            read_until_eof(reader.into(), deadline, 64).as_deref(),
+            Some("copied text")
+        );
+
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&[b'x'; 65]).unwrap();
+        drop(writer);
+        assert_eq!(read_until_eof(reader.into(), deadline, 64), None);
+
+        // An owner that never closes its end cannot hold the read past the
+        // deadline.
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(50);
+        assert_eq!(read_until_eof(reader.into(), deadline, 64), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn non_utf8_clipboard_text_is_rejected() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&[0xff, 0xfe]).unwrap();
+        drop(writer);
+        let deadline = Instant::now() + Duration::from_millis(150);
+        assert_eq!(read_until_eof(reader.into(), deadline, 64), None);
+    }
+
+    #[test]
+    fn clipboard_pipe_writer_reports_complete_failed_and_timed_out_transfers() {
+        assert_eq!(
+            write_progress_outcome(0, 12, true),
+            Some(ClipboardTransfer::Complete { bytes_written: 12 })
+        );
+        assert_eq!(
+            write_progress_outcome(1, 12, true),
+            Some(ClipboardTransfer::TimedOut)
+        );
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert_eq!(
+            write_all_with_deadline(
+                writer.into(),
+                b"replacement",
+                Instant::now() + Duration::from_secs(1),
+            ),
+            ClipboardTransfer::Complete {
+                bytes_written: b"replacement".len()
+            }
+        );
+        assert_eq!(
+            read_until_eof(reader.into(), Instant::now() + Duration::from_secs(1), 64).as_deref(),
+            Some("replacement")
+        );
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        assert_eq!(
+            write_all_with_deadline(
+                writer.into(),
+                b"replacement",
+                Instant::now() + Duration::from_secs(1),
+            ),
+            ClipboardTransfer::Failed
+        );
+
+        let (_reader, writer) = std::io::pipe().unwrap();
+        assert_eq!(
+            write_all_with_deadline(
+                writer.into(),
+                &[b'x'; 1024 * 1024],
+                Instant::now() + Duration::from_millis(10),
+            ),
+            ClipboardTransfer::TimedOut
+        );
+    }
+
+    #[test]
+    fn clipboard_copy_writer_observes_cancellation_while_pipe_is_blocked() {
+        let (_reader, writer) = std::io::pipe().unwrap();
+        let cancellation = super::super::CopyCancellation::new().unwrap();
+        let worker_cancellation = cancellation.clone();
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            worker_cancellation.cancel();
+        });
+        let started = Instant::now();
+        let result = write_all_with_deadline_cancelled(
+            writer.into(),
+            &[b'x'; 1024 * 1024],
+            Instant::now() + Duration::from_secs(2),
+            || cancellation.is_cancelled(),
+            Some(&*cancellation.fd()),
+        );
+        cancel_thread.join().unwrap();
+        assert_eq!(result, ClipboardTransfer::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn clipboard_copy_requests_share_their_batch_deadline() {
+        let now = Instant::now();
+        let batch_deadline = now + Duration::from_millis(30);
+        assert_eq!(
+            bounded_copy_request_deadline(now, batch_deadline),
+            batch_deadline
+        );
+        assert!(copy_batch_live(now, batch_deadline, false));
+        assert!(!copy_batch_live(batch_deadline, batch_deadline, false));
+        assert!(!copy_batch_live(now, batch_deadline, true));
+
+        assert!(!copy_batch_live(now, batch_deadline, true));
+    }
+
+    #[test]
+    fn bounded_dispatch_stops_at_deadline_or_finished_device() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(dispatch_is_live(Instant::now(), deadline, false));
+        assert!(!dispatch_is_live(deadline, deadline, false));
+        assert!(!dispatch_is_live(Instant::now(), deadline, true));
+    }
+
+    #[test]
+    fn finished_data_device_wakes_the_restoration_service_loop() {
+        let state = State {
+            finished: true,
+            ..State::default()
+        };
+        assert!(restore_wait_should_wake(&state));
+    }
+
+    #[test]
+    fn password_manager_hint_marks_a_selection_sensitive() {
+        assert!(has_sensitive_privacy_metadata(&[
+            "text/plain;charset=utf-8".to_owned(),
+            SECRET_HINT_TYPE.to_owned(),
+        ]));
+        assert!(!has_sensitive_privacy_metadata(&[
+            "text/plain;charset=utf-8".to_owned(),
+            "image/png".to_owned(),
+        ]));
+    }
+
+    #[test]
+    fn rich_and_non_text_clipboard_representations_block_temporary_replacement() {
+        for types in [
+            vec![
+                "text/plain;charset=utf-8".to_owned(),
+                "text/uri-list".to_owned(),
+            ],
+            vec!["image/png".to_owned()],
+            vec![
+                "text/plain".to_owned(),
+                "application/x-office-selection".to_owned(),
+            ],
+        ] {
+            assert!(has_unsupported_representation(&types), "{types:?}");
+        }
+        assert!(!has_unsupported_representation(&[
+            "text/html".to_owned(),
+            "text/plain;charset=utf-8".to_owned(),
+            "UTF8_STRING".to_owned(),
+        ]));
+    }
+
+    #[test]
+    fn browser_auxiliary_targets_are_accepted_but_not_snapshotted() {
+        let firefox = [
+            "text/html",
+            "text/_moz_htmlcontext",
+            "text/_moz_htmlinfo",
+            "text/x-moz-url-priv",
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+            "COMPOUND_TEXT",
+            "SAVE_TARGETS",
+        ]
+        .map(str::to_owned);
+        assert!(!has_unsupported_representation(&firefox));
+        let kept: Vec<_> = firefox
+            .iter()
+            .filter(|mime| is_restorable_mime_type(mime))
+            .collect();
+        assert_eq!(
+            kept,
+            ["text/html", "text/plain;charset=utf-8", "UTF8_STRING"]
+        );
+    }
+
+    #[test]
+    fn clipboard_selection_sync_transitions_fail_closed() {
+        assert_eq!(
+            selection_state_after_sync(false, false, 8, 8),
+            ClipboardSelectionState::OwnershipUncertain
+        );
+        assert_eq!(
+            selection_state_after_sync(true, true, 8, 9),
+            ClipboardSelectionState::OwnershipChanged
+        );
+        assert_eq!(
+            selection_state_after_sync(true, false, 8, 9),
+            ClipboardSelectionState::Owned
+        );
+        assert_eq!(
+            selection_state_after_sync(true, false, 8, 10),
+            ClipboardSelectionState::OwnershipChanged
+        );
+        assert_eq!(
+            selection_state_after_sync(true, false, 8, 8),
+            ClipboardSelectionState::OwnershipUncertain
+        );
+    }
+
+    #[test]
+    fn snapshot_is_rejected_when_selection_generation_changes_during_read() {
+        let mut state = State {
+            selection_generation: 12,
+            ..State::default()
+        };
+        assert!(snapshot_is_current(&state, 12));
+        state.selection_generation += 1;
+        assert!(!snapshot_is_current(&state, 12));
+        state.finished = true;
+        assert!(!snapshot_is_current(&state, 13));
+    }
+
+    #[test]
+    fn delayed_sync_callback_cannot_acknowledge_a_newer_request() {
+        let mut state = State {
+            next_sync_generation: 2,
+            waiting_sync_generation: Some(2),
+            ..State::default()
+        };
+
+        // Generation 1 timed out; its callback arrives after request 2 began.
+        acknowledge_sync(&mut state, 1);
+        assert_eq!(state.completed_sync_generation, None);
+
+        acknowledge_sync(&mut state, 2);
+        assert_eq!(state.completed_sync_generation, Some(2));
+    }
+
+    #[test]
+    fn truncated_mime_type_lists_are_marked_incomplete() {
+        let mut metadata = ClipboardOfferMetadata::default();
+        for index in 0..MAX_TYPES_PER_OFFER {
+            record_mime_type(&mut metadata, format!("text/type-{index}"));
+        }
+        assert!(!offer_metadata_is_incomplete(Some(&metadata)));
+
+        record_mime_type(&mut metadata, SECRET_HINT_TYPE.to_owned());
+        assert!(metadata.truncated);
+        assert!(offer_metadata_is_incomplete(Some(&metadata)));
+        assert!(offer_metadata_is_incomplete(None));
+    }
+
+    #[test]
+    fn only_external_ownership_change_uses_the_no_restore_fast_path() {
+        for termination in [
+            PasteTermination::InternalAbort,
+            PasteTermination::TransferFailure,
+            PasteTermination::DispatchUncertain,
+            PasteTermination::DataDeviceFinished,
+            PasteTermination::DeadlineExpired,
+            PasteTermination::Completed,
+            PasteTermination::ConnectionFailure,
+        ] {
+            assert!(
+                !bypass_restore_for_termination(termination),
+                "{termination:?} must not be confused with external ownership change"
+            );
+        }
+        assert!(bypass_restore_for_termination(
+            PasteTermination::ExternalOwnershipChange
+        ));
+    }
+}

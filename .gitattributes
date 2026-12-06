@@ -1,0 +1,5 @@
+# Avoid embedding PKGBUILD in its own source archive; Debian metadata is
+# supplied separately by the vendored Launchpad source package.
+PKGBUILD export-ignore
+debian/ export-ignore
+.github/ export-ignore
