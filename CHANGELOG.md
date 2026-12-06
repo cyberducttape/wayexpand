@@ -4,6 +4,18 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A cancellation that arrives after setup's route became ready but before it
+  committed now rolls the change back. One that arrives while the commit is
+  being written is reported as too late, and the GUI no longer says the
+  change was undone when it stayed.
+- The IBus companion service waits for a desktop permission prompt as long as
+  the main setup path does (20 s for the service to start, up to 120 s while
+  a prompt may be open), instead of failing after 8 seconds.
+- `--session-integration-status` reports installed, executed, service ready
+  after login, and expansion verified as separate states. A login run counts
+  as verifying persistence only once it finds this build's daemon serving
+  with its configuration and an output route, not merely because the
+  command returned.
 - Binaries built from an unpacked source archive without Git metadata are
   identified by a digest of the source tree, so `wayexpand setup` recognizes
   a CLI and daemon built together instead of reporting that the running

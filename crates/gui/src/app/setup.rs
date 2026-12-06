@@ -213,6 +213,7 @@ fn setup_deadline_passed(elapsed: Duration, authorization: Duration) -> bool {
 fn stopped_setup_reason(reason: &str, stdout: &[u8]) -> String {
     match last_setup_marker(&String::from_utf8_lossy(stdout), "WAYEXPAND_SETUP_ROLLBACK") {
         Some("restored") => format!("{reason}. Setup undid its changes and restored the previous WayExpand service and its environment."),
+        Some("committed") => format!("{reason} too late: setup had already finished, and the new WayExpand route stays enabled."),
         Some("not_needed") => format!("{reason}. Setup had not changed the WayExpand service yet."),
         Some("incomplete") => format!("{reason}. Setup could not undo all of its changes; run `wayexpand setup --recover`, then check `wayexpand status`."),
         _ => reason.to_owned(),
@@ -2788,6 +2789,10 @@ mod tests {
         assert!(
             stopped_setup_reason("Setup cancelled", b"WAYEXPAND_SETUP_ROLLBACK=incomplete\n")
                 .contains("wayexpand setup --recover")
+        );
+        assert!(
+            stopped_setup_reason("Setup cancelled", b"WAYEXPAND_SETUP_ROLLBACK=committed\n")
+                .contains("new WayExpand route stays enabled")
         );
         assert_eq!(
             stopped_setup_reason("Setup cancelled", b"Checking\n"),

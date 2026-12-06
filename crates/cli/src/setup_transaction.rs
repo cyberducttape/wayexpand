@@ -18,7 +18,7 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicI32, AtomicU8, Ordering},
     time::{Duration, Instant},
 };
 
@@ -341,16 +341,27 @@ fn acquire_setup_lock_at(path: &std::path::Path) -> Result<SetupLock> {
 
 // --- cancellation -----------------------------------------------------
 
-static TRANSACTION_ACTIVE: AtomicBool = AtomicBool::new(false);
-static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+// One state, so a cancellation and a commit cannot both claim the same
+// moment: whichever moves it out of ACTIVE first decides the outcome.
+const IDLE: u8 = 0;
+const ACTIVE: u8 = 1;
+const CANCELLED: u8 = 2;
+const COMMITTING: u8 = 3;
+static TRANSACTION_STATE: AtomicU8 = AtomicU8::new(IDLE);
+/// A signal that arrived while the commit was being written; it is acted
+/// on once the commit is complete and reported.
+static DEFERRED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_termination_signal(signal: libc::c_int) {
-    if TRANSACTION_ACTIVE.load(Ordering::SeqCst) {
-        CANCEL_REQUESTED.store(true, Ordering::SeqCst);
-    } else {
-        // Nothing to undo: end as the default action would.
-        // SAFETY: _exit is async-signal-safe.
-        unsafe { libc::_exit(128 + signal) };
+    match TRANSACTION_STATE.compare_exchange(ACTIVE, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+    {
+        Ok(_) | Err(CANCELLED) => {}
+        Err(COMMITTING) => DEFERRED_SIGNAL.store(signal, Ordering::SeqCst),
+        Err(_) => {
+            // Nothing to undo: end as the default action would.
+            // SAFETY: _exit is async-signal-safe.
+            unsafe { libc::_exit(128 + signal) };
+        }
     }
 }
 
@@ -374,7 +385,7 @@ fn install_cancellation_handler() {
 /// Fail with a cancellation error once SIGTERM or SIGINT arrived during the
 /// route switch. Long waits call this so the rollback can run.
 pub(crate) fn check_cancelled() -> Result<()> {
-    if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+    if TRANSACTION_STATE.load(Ordering::SeqCst) == CANCELLED {
         bail!("setup was cancelled");
     }
     Ok(())
@@ -430,9 +441,9 @@ pub(crate) struct RouteTransaction {
 impl RouteTransaction {
     pub(crate) fn begin(journal: RouteJournal) -> Result<Self> {
         install_cancellation_handler();
-        CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+        DEFERRED_SIGNAL.store(0, Ordering::SeqCst);
         write_journal(&journal)?;
-        TRANSACTION_ACTIVE.store(true, Ordering::SeqCst);
+        TRANSACTION_STATE.store(ACTIVE, Ordering::SeqCst);
         Ok(Self { journal })
     }
 
@@ -456,16 +467,38 @@ impl RouteTransaction {
         self.journal.displaced_routes()
     }
 
-    pub(crate) fn commit(self) -> Result<()> {
-        TRANSACTION_ACTIVE.store(false, Ordering::SeqCst);
-        remove_journal()
+    /// Keep the changes. A cancellation that arrived before this point
+    /// wins: the commit is refused and the caller rolls back. One arriving
+    /// while the commit is written is held until it is complete, then the
+    /// process ends reporting that setup had already committed.
+    pub(crate) fn commit(self) -> Result<std::result::Result<(), Self>> {
+        if TRANSACTION_STATE
+            .compare_exchange(ACTIVE, COMMITTING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(Err(self));
+        }
+        let removed = remove_journal();
+        println!("WAYEXPAND_SETUP_ROLLBACK=committed");
+        TRANSACTION_STATE.store(IDLE, Ordering::SeqCst);
+        let signal = DEFERRED_SIGNAL.swap(0, Ordering::SeqCst);
+        if signal != 0 {
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            eprintln!(
+                "Setup had already finished when it was cancelled; the new route stays enabled."
+            );
+            // SAFETY: ends the process as the deferred signal would have.
+            unsafe { libc::_exit(128 + signal) };
+        }
+        removed.map(Ok)
     }
 
     /// Reverse the recorded changes. The journal is removed only when every
     /// reversal succeeded, so `--recover` can retry the rest.
     pub(crate) fn roll_back(self) -> Result<RollbackOutcome> {
         let outcome = roll_back_journal(&self.journal);
-        TRANSACTION_ACTIVE.store(false, Ordering::SeqCst);
+        TRANSACTION_STATE.store(IDLE, Ordering::SeqCst);
         outcome
     }
 }
@@ -797,6 +830,30 @@ mod tests {
             ]
         );
         assert!(reversals.contains(&Reversal::StartPrevious("wayexpand-evdev.service".into())));
+    }
+
+    #[test]
+    fn a_cancellation_and_a_commit_cannot_both_win() {
+        // The only test that drives the process-wide transaction state.
+        // Cancelled while active: the commit's claim fails and setup rolls back.
+        TRANSACTION_STATE.store(ACTIVE, Ordering::SeqCst);
+        on_termination_signal(libc::SIGTERM);
+        assert!(check_cancelled().is_err());
+        assert!(TRANSACTION_STATE
+            .compare_exchange(ACTIVE, COMMITTING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err());
+        // A second signal changes nothing.
+        on_termination_signal(libc::SIGINT);
+        assert_eq!(TRANSACTION_STATE.load(Ordering::SeqCst), CANCELLED);
+
+        // Once the commit has claimed the state, a signal is held for it
+        // instead of being reported as a cancellation it can no longer honor.
+        TRANSACTION_STATE.store(COMMITTING, Ordering::SeqCst);
+        on_termination_signal(libc::SIGTERM);
+        assert_eq!(TRANSACTION_STATE.load(Ordering::SeqCst), COMMITTING);
+        assert_eq!(DEFERRED_SIGNAL.swap(0, Ordering::SeqCst), libc::SIGTERM);
+        assert!(check_cancelled().is_ok());
+        TRANSACTION_STATE.store(IDLE, Ordering::SeqCst);
     }
 
     #[test]

@@ -416,7 +416,7 @@ pub(crate) fn enable_user_service(service: &str) -> Result<()> {
 /// the changes that were made.
 fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
     use crate::setup_transaction::{
-        snapshot_route_services, RollbackOutcome, RouteJournal, RouteTransaction, ServedRoute, Step,
+        snapshot_route_services, RouteJournal, RouteTransaction, ServedRoute, Step,
     };
     let lock = crate::setup_transaction::acquire_setup_lock()?;
     crate::setup_transaction::recover_interrupted(&lock)?;
@@ -478,18 +478,33 @@ fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
         Ok(())
     })();
     match result {
-        Ok(()) => {
-            transaction.commit()?;
-            print_enabled(service);
-            Ok(())
-        }
-        Err(original) => match transaction.roll_back() {
-            Ok(RollbackOutcome::NothingChanged) => Err(original),
-            Ok(RollbackOutcome::Restored) => Err(original).context(
+        Ok(()) => match transaction.commit()? {
+            Ok(()) => {
+                print_enabled(service);
+                Ok(())
+            }
+            // Cancelled after the route became ready but before the commit:
+            // the cancellation wins and everything is undone.
+            Err(transaction) => {
+                roll_back_cancelled(transaction, anyhow::anyhow!("setup was cancelled"))
+            }
+        },
+        Err(original) => roll_back_cancelled(transaction, original),
+    }
+}
+
+fn roll_back_cancelled(
+    transaction: crate::setup_transaction::RouteTransaction,
+    original: anyhow::Error,
+) -> Result<()> {
+    {
+        match transaction.roll_back() {
+            Ok(crate::setup_transaction::RollbackOutcome::NothingChanged) => Err(original),
+            Ok(crate::setup_transaction::RollbackOutcome::Restored) => Err(original).context(
                 "setup undid its changes: the previous WayExpand services and systemd user environment were restored",
             ),
             Err(rollback) => bail!("{original:#}; additionally, setup could not fully undo its changes: {rollback:#}. Inspect `systemctl --user status` before retrying"),
-        },
+        }
     }
 }
 

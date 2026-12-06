@@ -424,7 +424,14 @@ Check whether it has run since it was installed:
 wayexpand setup --session-integration-status
 ```
 
-`Persistence: unverified` after a new login means the entry did not run.
+It reports four things separately. `Installed` means the entry exists, and
+`Executed` names the outcome of its last run. `Service ready after login:
+verified` means a run after installation found this build serving, with the
+configuration loaded and an output route available. `Expansion verified` is
+never claimed at login, because nothing types into an application then. Type
+a snippet, or run `wayexpand doctor --certify`. If the service is still
+unverified after a new login, `Executed` says whether the entry did not run,
+found no enabled route, or started a service that did not become ready.
 Standalone compositors such as Sway, Hyprland, niri, labwc and Wayfire do not
 run XDG autostart entries by themselves; setup prints the line to add to the
 compositor's startup configuration. Remove the entry with

@@ -645,19 +645,122 @@ pub(crate) fn sync_session_and_restart() -> Result<()> {
         crate::setup_transaction::recover_interrupted(&lock)?;
         sync_session_and_recover()
     });
-    record_login_sync(result.is_ok());
-    result
+    record_login_sync(match &result {
+        Ok(outcome) => *outcome,
+        Err(_) => LoginOutcome::Failed,
+    });
+    result.map(|_| ())
 }
 
-fn sync_session_and_recover() -> Result<()> {
+/// What a login refresh achieved. Only [`LoginOutcome::ServiceReady`] is
+/// evidence that WayExpand works after login; the others only show that
+/// the integration ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginOutcome {
+    /// The selected route's daemon is this build, has loaded the
+    /// configuration and has an output route.
+    ServiceReady,
+    /// A route was started or left running, but its daemon did not become
+    /// ready in time.
+    ServiceNotReady,
+    /// Not run inside a graphical session.
+    NoGraphicalSession,
+    /// No WayExpand route is enabled.
+    NoRouteEnabled,
+    /// The refresh itself failed.
+    Failed,
+    /// Recorded by an older version, which noted only success.
+    LegacySucceeded,
+}
+
+impl LoginOutcome {
+    fn record_word(self) -> &'static str {
+        match self {
+            Self::ServiceReady => "service_ready",
+            Self::ServiceNotReady => "service_not_ready",
+            Self::NoGraphicalSession => "no_graphical_session",
+            Self::NoRouteEnabled => "no_route_enabled",
+            Self::Failed => "failed",
+            Self::LegacySucceeded => "succeeded",
+        }
+    }
+
+    fn from_record_word(word: &str) -> Option<Self> {
+        Some(match word {
+            "service_ready" => Self::ServiceReady,
+            "service_not_ready" => Self::ServiceNotReady,
+            "no_graphical_session" => Self::NoGraphicalSession,
+            "no_route_enabled" => Self::NoRouteEnabled,
+            "failed" => Self::Failed,
+            "succeeded" => Self::LegacySucceeded,
+            _ => return None,
+        })
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Self::ServiceReady => "ran; the WayExpand service was ready (this build, configuration loaded, output available)",
+            Self::ServiceNotReady => "ran, but the WayExpand service did not become ready",
+            Self::NoGraphicalSession => "ran outside a graphical session and did nothing",
+            Self::NoRouteEnabled => "ran, but no WayExpand route is enabled",
+            Self::Failed => "failed",
+            Self::LegacySucceeded => "ran (recorded by an older version, which did not check the service)",
+        }
+    }
+}
+
+/// Wait for the route the login refresh started to be served by this
+/// build with its configuration and an output route, allowing time for a
+/// desktop permission prompt.
+fn wait_for_login_route() -> Result<LoginOutcome> {
+    let outcome = wait_for_readiness(|| {
+        let Ok(response) = crate::doctor::status::read_daemon_status() else {
+            return ReadinessPoll::Waiting {
+                reason: "the daemon did not answer".to_owned(),
+                authorization_required: false,
+            };
+        };
+        let status = DaemonStatus::parse(&response);
+        let ready = status.status_schema() == Some(CONTROL_STATUS_SCHEMA)
+            && crate::doctor::status::build_identities_match(
+                status.field("daemon_commit"),
+                status.field("daemon_version"),
+                crate::build_info::COMMIT,
+                crate::build_info::VERSION,
+            )
+            && status.field("config_state") == Some("ok")
+            && status.bool_field("route_available") == Some(true);
+        if ready {
+            ReadinessPoll::Ready(())
+        } else {
+            ReadinessPoll::Waiting {
+                reason: "the service is not ready".to_owned(),
+                authorization_required: status_awaits_authorization(&status),
+            }
+        }
+    })?;
+    Ok(match outcome {
+        Ok(()) => {
+            println!("The WayExpand service is ready.");
+            LoginOutcome::ServiceReady
+        }
+        Err(_) => {
+            println!("The WayExpand service did not become ready; run `wayexpand status`.");
+            LoginOutcome::ServiceNotReady
+        }
+    })
+}
+
+fn sync_session_and_recover() -> Result<LoginOutcome> {
     if !in_graphical_session() {
         println!("Not running inside a Wayland or X11 session; nothing to refresh.");
-        return Ok(());
+        return Ok(LoginOutcome::NoGraphicalSession);
     }
     let changed = sync_session_environment()?;
     match login_route_action(&capture_route_states()?, changed) {
         LoginRouteAction::NoneSelected => {
             println!("No WayExpand route is enabled, so none was started.");
+            return Ok(LoginOutcome::NoRouteEnabled);
         }
         LoginRouteAction::Ambiguous => {
             bail!("more than one WayExpand route is enabled, so the login integration started none of them; run `wayexpand setup` to choose one");
@@ -684,7 +787,7 @@ fn sync_session_and_recover() -> Result<()> {
             println!("{unit} is {state}; left it as it is.");
         }
     }
-    Ok(())
+    wait_for_login_route()
 }
 
 fn state_directory() -> Option<PathBuf> {
@@ -704,9 +807,9 @@ fn login_sync_record_path() -> Option<PathBuf> {
     state_directory().map(|directory| directory.join("login-integration-last-run"))
 }
 
-/// Record when the login integration last ran and whether it succeeded.
+/// Record when the login integration last ran and what it achieved.
 /// Best effort: a failure to record must not fail the login step.
-fn record_login_sync(succeeded: bool) {
+fn record_login_sync(outcome: LoginOutcome) {
     let Some(path) = login_sync_record_path() else {
         return;
     };
@@ -722,11 +825,7 @@ fn record_login_sync(succeeded: bool) {
     }
     let _ = fs::write(
         &path,
-        format!(
-            "{} {}\n",
-            now.as_secs(),
-            if succeeded { "succeeded" } else { "failed" }
-        ),
+        format!("{} {}\n", now.as_secs(), outcome.record_word()),
     );
 }
 
@@ -837,29 +936,28 @@ pub(crate) fn print_autostart_reach() {
 pub(crate) struct LoginIntegrationStatus {
     pub(crate) installed: bool,
     /// Unix time and outcome of the last recorded run.
-    pub(crate) last_run: Option<(u64, bool)>,
+    pub(crate) last_run: Option<(u64, LoginOutcome)>,
     /// Unix time the entry was installed (its modification time).
     pub(crate) installed_at: Option<u64>,
 }
 
 impl LoginIntegrationStatus {
-    /// Persistence is verified once a successful run has been observed
-    /// after the entry was installed; anything less is unverified.
+    /// Persistence is verified once a run after installation found the
+    /// service ready. A run that only executed proves nothing about
+    /// expansion working after login.
     pub(crate) fn verified(&self) -> bool {
         self.installed
-            && matches!((self.last_run, self.installed_at), (Some((ran, true)), Some(at)) if ran >= at)
+            && matches!(
+                (self.last_run, self.installed_at),
+                (Some((ran, LoginOutcome::ServiceReady)), Some(at)) if ran >= at
+            )
     }
 }
 
-pub(crate) fn parse_login_sync_record(record: &str) -> Option<(u64, bool)> {
+pub(crate) fn parse_login_sync_record(record: &str) -> Option<(u64, LoginOutcome)> {
     let mut fields = record.split_whitespace();
     let time = fields.next()?.parse().ok()?;
-    let succeeded = match fields.next()? {
-        "succeeded" => true,
-        "failed" => false,
-        _ => return None,
-    };
-    Some((time, succeeded))
+    Some((time, LoginOutcome::from_record_word(fields.next()?)?))
 }
 
 fn login_integration_status() -> LoginIntegrationStatus {
@@ -883,36 +981,32 @@ fn login_integration_status() -> LoginIntegrationStatus {
 
 pub(crate) fn print_login_integration_status() {
     let status = login_integration_status();
-    println!(
-        "Login integration: {}",
-        if status.installed {
-            "installed"
-        } else {
-            "not installed"
-        }
-    );
+    println!("Installed: {}", if status.installed { "yes" } else { "no" });
     match status.last_run {
-        None => println!("Last execution: never observed"),
-        Some((time, succeeded)) => {
+        None => println!("Executed: never observed"),
+        Some((time, outcome)) => {
             let ago = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|now| now.as_secs().saturating_sub(time))
                 .unwrap_or(0);
             println!(
-                "Last execution: {} ({} minutes ago)",
-                if succeeded { "succeeded" } else { "failed" },
+                "Executed: {} ({} minutes ago)",
+                outcome.describe(),
                 ago / 60
             );
         }
     }
     println!(
-        "Persistence: {}",
+        "Service ready after login: {}",
         if status.verified() {
-            "verified (it ran successfully after it was installed)"
+            "verified (a run after installation found this build serving with its configuration and output)"
         } else {
             "unverified"
         }
     );
+    // Nothing at login types into an application, so this is never
+    // claimed here.
+    println!("Expansion verified: not checked at login; type a snippet, or run `wayexpand doctor --certify`");
     if status.installed && !status.verified() {
         print_autostart_reach();
     }
@@ -1032,10 +1126,7 @@ pub(crate) fn assess_route_status(
     // separately; treat an active libei connection attempt as a possible
     // permission prompt so setup does not time out before the portal's
     // bounded 30-second request completes.
-    if status.bool_field("route_available") != Some(true)
-        && status.field("backend") == Some("libei")
-        && status.field("output_connection_state") == Some("reconnecting")
-    {
+    if status_awaits_authorization(status) {
         return waiting_for_authorization();
     }
     if status.bool_field("route_available") != Some(true) {
@@ -1088,7 +1179,28 @@ fn unit_failed(service: &str) -> bool {
 /// Wait (bounded) until the daemon serves `expected_source` with an output
 /// route. This is not an insertion test: setup's application test remains
 /// the step that verifies text.
-pub(crate) fn wait_for_route_ready(service: &str, expected: &ExpectedSetupRoute) -> Result<()> {
+/// One look at a starting service, for [`wait_for_readiness`].
+pub(crate) enum ReadinessPoll<T> {
+    Ready(T),
+    /// Not ready yet. `authorization_required` means a desktop permission
+    /// prompt may be waiting for the person, so the longer allowance applies.
+    Waiting {
+        reason: String,
+        authorization_required: bool,
+    },
+    /// Stop waiting: it will not become ready (the unit exited).
+    GaveUp(String),
+    /// Stop with this error.
+    Failed(anyhow::Error),
+}
+
+/// Poll until ready, with the deadline every setup path shares: 20 seconds
+/// for a service to start, extended to 120 seconds while a desktop
+/// permission prompt may be open, then 20 more once the person answered.
+/// Returns `Ok(Err(reason))` on timeout; cancellation is an error.
+pub(crate) fn wait_for_readiness<T>(
+    mut poll: impl FnMut() -> ReadinessPoll<T>,
+) -> Result<std::result::Result<T, String>> {
     const READY_TIMEOUT: Duration = Duration::from_secs(20);
     // A desktop portal prompt waits for a person.
     const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1096,84 +1208,164 @@ pub(crate) fn wait_for_route_ready(service: &str, expected: &ExpectedSetupRoute)
     let started = Instant::now();
     let mut deadline = started + READY_TIMEOUT;
     let mut announced_authorization = false;
-    let mut last_reason = String::from("the daemon did not answer on its control socket");
     loop {
         crate::setup_transaction::check_cancelled()?;
-        if unit_failed(service) {
-            last_reason = "the service exited".to_owned();
-            break;
-        }
-        if let Ok(response) = crate::doctor::status::read_daemon_status() {
-            let status = DaemonStatus::parse(&response);
-            match assess_route_status(&status, expected) {
-                RouteReadiness::Ready { matching_note } => {
-                    println!(
-                        "The service is running on the expected {} route, backend {}, and configuration {}.",
-                        expected.route_id,
-                        expected.backend,
-                        expected.config_path.display()
-                    );
-                    if let Some(note) = matching_note {
-                        println!(
-                            "Matching is not active yet ({note}); `wayexpand status` explains it."
-                        );
+        match poll() {
+            ReadinessPoll::Ready(value) => return Ok(Ok(value)),
+            ReadinessPoll::GaveUp(reason) => return Ok(Err(reason)),
+            ReadinessPoll::Failed(error) => return Err(error),
+            ReadinessPoll::Waiting {
+                reason,
+                authorization_required,
+            } => {
+                if authorization_required {
+                    deadline = started + AUTHORIZATION_TIMEOUT;
+                    if !announced_authorization {
+                        println!("WAYEXPAND_SETUP_PROGRESS=desktop_permission_required");
+                        println!("WayExpand is waiting for the desktop-controlled typing connection. Approve a permission prompt if one appears.");
+                        announced_authorization = true;
                     }
-                    return Ok(());
+                } else if announced_authorization {
+                    // The attempt left the pending-authorization state
+                    // without becoming ready. Do not keep the longer
+                    // portal allowance after it entered ordinary failure
+                    // or backoff, and tell the GUI the person is no
+                    // longer being waited for. Service startup gets its
+                    // own allowance after the person answered, within an
+                    // overall bound.
+                    deadline = (Instant::now() + READY_TIMEOUT)
+                        .min(started + AUTHORIZATION_TIMEOUT + READY_TIMEOUT);
+                    println!("WAYEXPAND_SETUP_PROGRESS=service_starting");
+                    announced_authorization = false;
                 }
-                RouteReadiness::AwaitingCompatibleApplication { reason } => {
-                    println!("The service is connected, but matching is waiting for a compatible application: {reason}.");
-                    println!("Continue setup and run the first expansion test in an application allowed by your snippet's application scope.");
-                    return Ok(());
-                }
-                RouteReadiness::ConnectedButBlocked {
-                    reason,
-                    remediation,
-                } => {
-                    println!("SETUP RESULT: ACTION REQUIRED");
-                    bail!("WX-SETUP-SERVICE-002: {service} is connected, but cannot expand: {reason}; {remediation}");
-                }
-                RouteReadiness::Waiting {
-                    reason,
-                    authorization_required,
-                } => {
-                    if authorization_required {
-                        deadline = started + AUTHORIZATION_TIMEOUT;
-                        if !announced_authorization {
-                            println!("WAYEXPAND_SETUP_PROGRESS=desktop_permission_required");
-                            println!("WayExpand is waiting for the desktop-controlled typing connection. Approve a permission prompt if one appears.");
-                            announced_authorization = true;
-                        }
-                    } else if announced_authorization {
-                        // The attempt left the pending-authorization state
-                        // without becoming ready. Do not keep the longer
-                        // portal allowance after it entered ordinary failure
-                        // or backoff, and tell the GUI the person is no
-                        // longer being waited for.
-                        // Service startup gets its own allowance after the
-                        // person answered, within an overall bound.
-                        deadline = (Instant::now() + READY_TIMEOUT)
-                            .min(started + AUTHORIZATION_TIMEOUT + READY_TIMEOUT);
-                        println!("WAYEXPAND_SETUP_PROGRESS=service_starting");
-                        announced_authorization = false;
-                    }
-                    last_reason = reason;
+                if Instant::now() >= deadline {
+                    return Ok(Err(reason));
                 }
             }
         }
-        if Instant::now() >= deadline {
-            break;
-        }
         std::thread::sleep(POLL);
     }
-    println!("SETUP RESULT: ACTION REQUIRED");
-    bail!(
-        "WX-SETUP-SERVICE-001: {service} started, but the daemon is not ready: {last_reason}. Check `journalctl --user -u {service}` and `wayexpand doctor`."
-    )
+}
+
+/// Whether the daemon may be waiting on a desktop permission prompt: its
+/// capture asks for authorization, or libei output is still connecting
+/// through the RemoteDesktop portal (whose request is bounded at 30 s).
+pub(crate) fn status_awaits_authorization(status: &DaemonStatus) -> bool {
+    matches!(
+        status.field("state"),
+        Some("authorization_required" | "waiting_for_authorization")
+    ) || (status.bool_field("route_available") != Some(true)
+        && status.field("backend") == Some("libei")
+        && status.field("output_connection_state") == Some("reconnecting"))
+}
+
+pub(crate) fn wait_for_route_ready(service: &str, expected: &ExpectedSetupRoute) -> Result<()> {
+    let outcome = wait_for_readiness(|| {
+        if unit_failed(service) {
+            return ReadinessPoll::GaveUp("the service exited".to_owned());
+        }
+        let Ok(response) = crate::doctor::status::read_daemon_status() else {
+            return ReadinessPoll::Waiting {
+                reason: "the daemon did not answer on its control socket".to_owned(),
+                authorization_required: false,
+            };
+        };
+        let status = DaemonStatus::parse(&response);
+        match assess_route_status(&status, expected) {
+            RouteReadiness::Ready { matching_note } => {
+                println!(
+                    "The service is running on the expected {} route, backend {}, and configuration {}.",
+                    expected.route_id,
+                    expected.backend,
+                    expected.config_path.display()
+                );
+                if let Some(note) = matching_note {
+                    println!(
+                        "Matching is not active yet ({note}); `wayexpand status` explains it."
+                    );
+                }
+                ReadinessPoll::Ready(())
+            }
+            RouteReadiness::AwaitingCompatibleApplication { reason } => {
+                println!("The service is connected, but matching is waiting for a compatible application: {reason}.");
+                println!("Continue setup and run the first expansion test in an application allowed by your snippet's application scope.");
+                ReadinessPoll::Ready(())
+            }
+            RouteReadiness::ConnectedButBlocked {
+                reason,
+                remediation,
+            } => {
+                println!("SETUP RESULT: ACTION REQUIRED");
+                ReadinessPoll::Failed(anyhow::anyhow!(
+                    "WX-SETUP-SERVICE-002: {service} is connected, but cannot expand: {reason}; {remediation}"
+                ))
+            }
+            RouteReadiness::Waiting {
+                reason,
+                authorization_required,
+            } => ReadinessPoll::Waiting {
+                reason,
+                authorization_required,
+            },
+        }
+    })?;
+    if let Err(last_reason) = outcome {
+        println!("SETUP RESULT: ACTION REQUIRED");
+        bail!(
+            "WX-SETUP-SERVICE-001: {service} started, but the daemon is not ready: {last_reason}. Check `journalctl --user -u {service}` and `wayexpand doctor`."
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_setup_wait_recognizes_a_pending_desktop_permission() {
+        let status = |fields: &str| DaemonStatus::parse(fields);
+        assert!(status_awaits_authorization(&status(
+            "state=authorization_required\n"
+        )));
+        assert!(status_awaits_authorization(&status(
+            "state=running\nbackend=libei\noutput_connection_state=reconnecting\n"
+        )));
+        // A companion whose libei output is already up is not waiting on
+        // a person.
+        assert!(!status_awaits_authorization(&status(
+            "state=running\nbackend=libei\nroute_available=true\noutput_connection_state=connected\n"
+        )));
+        assert!(!status_awaits_authorization(&status(
+            "state=connected\nbackend=libei\noutput_connection_state=failed\n"
+        )));
+    }
+
+    #[test]
+    fn the_shared_readiness_wait_returns_what_the_poll_decides() {
+        let mut polls = 0;
+        let ready = wait_for_readiness(|| {
+            polls += 1;
+            if polls < 3 {
+                ReadinessPoll::Waiting {
+                    reason: "starting".into(),
+                    authorization_required: polls == 1,
+                }
+            } else {
+                ReadinessPoll::Ready(polls)
+            }
+        })
+        .unwrap();
+        assert_eq!(ready, Ok(3));
+        assert_eq!(
+            wait_for_readiness::<()>(|| ReadinessPoll::GaveUp("the service exited".into()))
+                .unwrap(),
+            Err("the service exited".to_owned())
+        );
+        assert!(
+            wait_for_readiness::<()>(|| ReadinessPoll::Failed(anyhow::anyhow!("blocked"))).is_err()
+        );
+    }
 
     fn parse_manager_environment(output: &str) -> BTreeMap<String, String> {
         output
@@ -1309,23 +1501,52 @@ mod tests {
     }
 
     #[test]
-    fn persistence_is_verified_only_by_a_successful_run_after_installation() {
+    fn persistence_is_verified_only_by_a_ready_service_after_installation() {
+        use LoginOutcome::*;
         let status = |installed, last_run, installed_at| LoginIntegrationStatus {
             installed,
             last_run,
             installed_at,
         };
-        assert!(status(true, Some((200, true)), Some(100)).verified());
-        assert!(!status(true, Some((50, true)), Some(100)).verified());
-        assert!(!status(true, Some((200, false)), Some(100)).verified());
+        assert!(status(true, Some((200, ServiceReady)), Some(100)).verified());
+        assert!(!status(true, Some((50, ServiceReady)), Some(100)).verified());
+        // Runs that executed but did not find a ready service prove nothing.
+        for outcome in [
+            ServiceNotReady,
+            NoGraphicalSession,
+            NoRouteEnabled,
+            Failed,
+            LegacySucceeded,
+        ] {
+            assert!(
+                !status(true, Some((200, outcome)), Some(100)).verified(),
+                "{outcome:?}"
+            );
+        }
         assert!(!status(true, None, Some(100)).verified());
-        assert!(!status(false, Some((200, true)), Some(100)).verified());
+        assert!(!status(false, Some((200, ServiceReady)), Some(100)).verified());
         assert_eq!(
-            parse_login_sync_record("1700 succeeded\n"),
-            Some((1700, true))
+            parse_login_sync_record("1700 service_ready\n"),
+            Some((1700, ServiceReady))
         );
-        assert_eq!(parse_login_sync_record("1700 failed"), Some((1700, false)));
+        assert_eq!(
+            parse_login_sync_record("1700 succeeded"),
+            Some((1700, LegacySucceeded))
+        );
+        assert_eq!(parse_login_sync_record("1700 failed"), Some((1700, Failed)));
         assert_eq!(parse_login_sync_record("1700 maybe"), None);
+        for outcome in [
+            ServiceReady,
+            ServiceNotReady,
+            NoGraphicalSession,
+            NoRouteEnabled,
+            Failed,
+        ] {
+            assert_eq!(
+                LoginOutcome::from_record_word(outcome.record_word()),
+                Some(outcome)
+            );
+        }
     }
 
     #[test]
