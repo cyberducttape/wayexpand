@@ -734,6 +734,15 @@ status_real_app_test_state_unsaved = "Ein Test in einer echten Anwendung ist wei
 status_picker_executable_missing = "Das Programm des Schnellwählers wurde nicht gefunden: {error}"
 status_picker_open_failed = "Der Schnellwähler konnte nicht geöffnet werden: {error}"
 confirmed_in_application = "Sie haben die exakte Testersetzung in {application} bestätigt. Das verifiziert nur diese Anwendung und Sitzung."
+login_integration_title = "Bei der Anmeldung automatisch neu verbinden"
+login_integration_body = "WayExpand kann bei jeder Anmeldung seine Verbindung zu diesem Desktop auffrischen und den eben getesteten Eingabeweg neu starten. Sie können das jederzeit wieder ausschalten."
+login_integration_enable = "WayExpand bei der Anmeldung automatisch starten"
+login_integration_disable = "Automatischen Start bei der Anmeldung ausschalten"
+login_integration_installing = "Automatischer Start bei der Anmeldung wird eingerichtet…"
+login_integration_installed = "Der automatische Start bei der Anmeldung ist eingerichtet. Er gilt als bestätigt, sobald er nach Ihrer nächsten Anmeldung gelaufen ist."
+login_integration_unsupported_session = "Der automatische Start wurde eingetragen, aber dieser Desktop führt ihn bei der Anmeldung möglicherweise nicht aus. Fügen Sie dies der Startkonfiguration Ihres Compositors hinzu: {line}"
+login_integration_removing = "Automatischer Start bei der Anmeldung wird ausgeschaltet…"
+login_integration_removed = "Der automatische Start bei der Anmeldung ist ausgeschaltet."
 machine_verified_in_application = "WayExpand hat die exakte Ersetzung in {application} beobachtet. Dies verifiziert nur dieses kontrollierte Feld und diese Sitzung."
 
 [picker]

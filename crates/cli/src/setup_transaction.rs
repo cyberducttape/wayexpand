@@ -1,0 +1,1165 @@
+//! The route switch `wayexpand setup` makes when it starts a capture
+//! service, as a journaled transaction.
+//!
+//! Before each change (the systemd user environment, the target unit's
+//! enablement, its restart) setup writes the change to a journal under
+//! `$XDG_STATE_HOME/wayexpand`. A failure, or a cancellation the GUI or a
+//! terminal requests with SIGTERM or SIGINT, reverses exactly the recorded
+//! changes: the target is stopped and its enablement restored, the previous
+//! environment is put back, and only then is the previously active service
+//! started again and checked to be serving its old route. A run that is
+//! killed outright leaves the journal behind, and the next setup run (or
+//! `wayexpand setup --recover`) finishes the rollback from it.
+
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicI32, AtomicU8, Ordering},
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::setup::run_setup_command;
+
+pub(crate) const ROUTE_SERVICES: [&str; 4] = [
+    "wayexpand.service",
+    "wayexpand-input-method.service",
+    "wayexpand-evdev.service",
+    "wayexpand-control.service",
+];
+
+const JOURNAL_VERSION: u32 = 1;
+/// How long a restored service may take to serve its previous route again.
+const RESTORE_VERIFY_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RouteServiceState {
+    pub(crate) unit: String,
+    pub(crate) unit_file_state: String,
+    pub(crate) active: bool,
+}
+
+/// What the previously active daemon reported, so a restore can be checked
+/// against it rather than against `systemctl start` returning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ServedRoute {
+    pub(crate) source: String,
+    pub(crate) route_id: String,
+    pub(crate) backend: String,
+    pub(crate) connected: bool,
+    /// The output route was available (`route_available=true`).
+    #[serde(default)]
+    pub(crate) output_available: bool,
+    /// Matching was running (`matching_available=true`).
+    #[serde(default)]
+    pub(crate) matching_available: bool,
+    /// The configuration loaded without error, and from which file.
+    #[serde(default)]
+    pub(crate) config_ok: bool,
+    #[serde(default)]
+    pub(crate) config_path: Option<String>,
+    /// The daemon build, so a restore cannot pass with another build.
+    #[serde(default)]
+    pub(crate) daemon_commit: Option<String>,
+    #[serde(default)]
+    pub(crate) daemon_version: Option<String>,
+}
+
+impl ServedRoute {
+    pub(crate) fn from_status(status: &wayexpand_core::DaemonStatus) -> Option<Self> {
+        let flag = |name| status.field(name) == Some("true");
+        Some(Self {
+            source: status.field("source")?.to_owned(),
+            route_id: status.field("route_id")?.to_owned(),
+            backend: status.field("backend")?.to_owned(),
+            connected: status.field("state") == Some("connected"),
+            output_available: flag("route_available"),
+            matching_available: flag("matching_available"),
+            config_ok: status.field("config_state") == Some("ok"),
+            config_path: status.field("config_active_path").map(str::to_owned),
+            daemon_commit: status.field("daemon_commit").map(str::to_owned),
+            daemon_version: status.field("daemon_version").map(str::to_owned),
+        })
+    }
+
+    /// Whether `status` shows the same route, build and configuration, with
+    /// everything that worked before working again: capture, output,
+    /// matching and the configuration. A route that could expand before is
+    /// restored only once it can expand again.
+    fn restored_by(&self, status: &wayexpand_core::DaemonStatus) -> bool {
+        Self::from_status(status).is_some_and(|now| {
+            now.source == self.source
+                && now.route_id == self.route_id
+                && now.backend == self.backend
+                && now.daemon_commit == self.daemon_commit
+                && now.daemon_version == self.daemon_version
+                && now.config_path == self.config_path
+                && (now.connected || !self.connected)
+                && (now.output_available || !self.output_available)
+                && (now.matching_available || !self.matching_available)
+                && (now.config_ok || !self.config_ok)
+        })
+    }
+}
+
+/// A change setup has started to make. Each is journaled before it is made,
+/// so a rollback may reverse one that was interrupted halfway; every
+/// reversal is safe to apply to a change that did not happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Step {
+    EnvironmentChanged,
+    TargetEnabled,
+    TargetRestarted,
+    /// The other enabled routes were disabled after the new one became
+    /// ready, so exactly one route starts at the next login.
+    OthersDisabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RouteJournal {
+    version: u32,
+    pub(crate) target: String,
+    pub(crate) previous_services: Vec<RouteServiceState>,
+    pub(crate) previous_route: Option<ServedRoute>,
+    /// The previous manager value of every variable setup changes; `None`
+    /// means it was unset.
+    pub(crate) environment: BTreeMap<String, Option<String>>,
+    pub(crate) steps: Vec<Step>,
+    /// Written, durably, before setup reports success. A journal found with
+    /// this set belongs to a completed switch whose cleanup was cut short:
+    /// recovery removes it and undoes nothing.
+    #[serde(default)]
+    pub(crate) committed: bool,
+}
+
+/// The reversals a rollback of `journal` performs, in order. Kept separate
+/// from running them so the plan can be tested without systemd.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reversal {
+    StopTarget,
+    RestoreTargetEnablement(Option<String>),
+    RestoreOtherEnablement(String, String),
+    RestoreEnvironment,
+    StartPrevious(String),
+    VerifyPrevious,
+}
+
+impl RouteJournal {
+    pub(crate) fn new(
+        target: &str,
+        previous_services: Vec<RouteServiceState>,
+        previous_route: Option<ServedRoute>,
+    ) -> Self {
+        Self {
+            version: JOURNAL_VERSION,
+            target: target.to_owned(),
+            previous_services,
+            previous_route,
+            environment: BTreeMap::new(),
+            steps: Vec::new(),
+            committed: false,
+        }
+    }
+
+    /// The other routes that were enabled before the switch. Only one route
+    /// may stay enabled, so a successful switch disables these.
+    pub(crate) fn displaced_routes(&self) -> impl Iterator<Item = &RouteServiceState> {
+        self.previous_services.iter().filter(|state| {
+            state.unit != self.target
+                && matches!(
+                    state.unit_file_state.as_str(),
+                    "enabled" | "enabled-runtime"
+                )
+        })
+    }
+
+    pub(crate) fn reversals(&self) -> Vec<Reversal> {
+        if self.committed {
+            return Vec::new();
+        }
+        let touched_target = self
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::TargetEnabled | Step::TargetRestarted));
+        let restarted = self.steps.contains(&Step::TargetRestarted);
+        let mut plan = Vec::new();
+        if touched_target {
+            // Stopping comes first, so the environment is never restored
+            // underneath a running replacement.
+            if restarted {
+                plan.push(Reversal::StopTarget);
+            }
+            plan.push(Reversal::RestoreTargetEnablement(
+                self.previous_services
+                    .iter()
+                    .find(|state| state.unit == self.target)
+                    .map(|state| state.unit_file_state.clone()),
+            ));
+        }
+        if self.steps.contains(&Step::OthersDisabled) {
+            plan.extend(self.displaced_routes().map(|state| {
+                Reversal::RestoreOtherEnablement(state.unit.clone(), state.unit_file_state.clone())
+            }));
+        }
+        if self.steps.contains(&Step::EnvironmentChanged) && !self.environment.is_empty() {
+            plan.push(Reversal::RestoreEnvironment);
+        }
+        // Only a restart displaced anything that was running: the target's
+        // Conflicts= stopped the other route, or the target itself was
+        // restarted with the new environment.
+        if restarted {
+            let active = self
+                .previous_services
+                .iter()
+                .filter(|state| state.active)
+                .map(|state| state.unit.clone())
+                .collect::<Vec<_>>();
+            let any_active = !active.is_empty();
+            plan.extend(active.into_iter().map(Reversal::StartPrevious));
+            if any_active && self.previous_route.is_some() {
+                plan.push(Reversal::VerifyPrevious);
+            }
+        }
+        plan
+    }
+}
+
+fn journal_path() -> Option<PathBuf> {
+    let state = env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    Some(state.join("wayexpand/setup-route-transaction.json"))
+}
+
+/// Flush a directory's entries, so a rename or removal in it survives a
+/// crash of the machine and not only of this process.
+fn sync_directory(directory: &Path) -> Result<()> {
+    fs::File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .with_context(|| format!("could not flush {}", directory.display()))
+}
+
+/// Replace the journal atomically and durably: write a temporary file,
+/// flush it, rename it over the journal, then flush the directory. Only
+/// after this returns may setup make the change the journal announces.
+fn write_journal_at(path: &Path, journal: &RouteJournal) -> Result<()> {
+    let directory = path.parent().expect("the journal path has a parent");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)
+            .with_context(|| format!("could not write {}", temporary.display()))?;
+        file.write_all(&serde_json::to_vec(journal)?)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path).with_context(|| format!("could not write {}", path.display()))
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written?;
+    sync_directory(directory)
+}
+
+fn read_journal_at(path: &Path) -> Result<Option<RouteJournal>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", path.display()))
+        }
+    };
+    let journal: RouteJournal = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "the interrupted-setup journal {} is unreadable; inspect `systemctl --user status` and remove it once the services are as you want them",
+            path.display()
+        )
+    })?;
+    if journal.version != JOURNAL_VERSION || !ROUTE_SERVICES.contains(&journal.target.as_str()) {
+        bail!(
+            "the interrupted-setup journal {} was written by another WayExpand version; inspect `systemctl --user status` and remove it once the services are as you want them",
+            path.display()
+        );
+    }
+    Ok(Some(journal))
+}
+
+fn remove_journal_at(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not remove {}", path.display()))
+        }
+    }
+    sync_directory(path.parent().expect("the journal path has a parent"))
+}
+
+// --- the per-user setup lock -------------------------------------------
+
+/// Held for the whole of a route switch, a recovery and a login refresh,
+/// so no two of them change services, the environment or the journal at
+/// once (two GUI windows, or a terminal setup beside the GUI). Released
+/// when dropped, or by the kernel when the process dies.
+pub(crate) struct SetupLock {
+    _file: fs::File,
+}
+
+pub(crate) fn acquire_setup_lock() -> Result<SetupLock> {
+    acquire_setup_lock_at(&canonical_lock_path()?)
+}
+
+/// One lock path per user, whatever XDG_STATE_HOME or HOME a process was
+/// started with: the user's runtime directory when systemd-logind provides
+/// it, otherwise the home directory from the password database.
+fn canonical_lock_path() -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let runtime = PathBuf::from(format!("/run/user/{uid}"));
+    if fs::metadata(&runtime).is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == uid) {
+        return Ok(runtime.join("wayexpand-setup.lock"));
+    }
+    let home = password_database_home(uid)
+        .context("cannot locate the setup lock: the user has no home directory")?;
+    Ok(home.join(".local/state/wayexpand/setup.lock"))
+}
+
+fn password_database_home(uid: libc::uid_t) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: passwd is plain data filled in by getpwuid_r.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut();
+    // SAFETY: every pointer refers to storage that outlives the call.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() || entry.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: getpwuid_r succeeded, so pw_dir is a NUL-terminated string in buffer.
+    let home = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+    let home = PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes()));
+    home.is_absolute().then_some(home)
+}
+
+fn acquire_setup_lock_at(path: &std::path::Path) -> Result<SetupLock> {
+    use std::os::fd::AsRawFd;
+    let directory = path.parent().expect("the lock path has a parent");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            bail!("another WayExpand setup, recovery or login refresh is running; wait for it to finish and try again");
+        }
+        return Err(error).with_context(|| format!("could not lock {}", path.display()));
+    }
+    Ok(SetupLock { _file: file })
+}
+
+// --- cancellation -----------------------------------------------------
+
+// One state, so a cancellation and a commit cannot both claim the same
+// moment: whichever moves it out of ACTIVE first decides the outcome.
+const IDLE: u8 = 0;
+const ACTIVE: u8 = 1;
+const CANCELLED: u8 = 2;
+const COMMITTING: u8 = 3;
+static TRANSACTION_STATE: AtomicU8 = AtomicU8::new(IDLE);
+/// A signal that arrived while the commit was being written; it is acted
+/// on once the commit is complete and reported.
+static DEFERRED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_termination_signal(signal: libc::c_int) {
+    match TRANSACTION_STATE.compare_exchange(ACTIVE, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+    {
+        Ok(_) | Err(CANCELLED) => {}
+        Err(COMMITTING) => DEFERRED_SIGNAL.store(signal, Ordering::SeqCst),
+        Err(_) => {
+            // Nothing to undo: end as the default action would.
+            // SAFETY: _exit is async-signal-safe.
+            unsafe { libc::_exit(128 + signal) };
+        }
+    }
+}
+
+fn install_cancellation_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: the handler only touches atomics and calls _exit.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction =
+                    on_termination_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+            }
+        }
+    });
+}
+
+/// Fail with a cancellation error once SIGTERM or SIGINT arrived during the
+/// route switch. Long waits call this so the rollback can run.
+pub(crate) fn check_cancelled() -> Result<()> {
+    if TRANSACTION_STATE.load(Ordering::SeqCst) == CANCELLED {
+        bail!("setup was cancelled");
+    }
+    Ok(())
+}
+
+// --- the transaction --------------------------------------------------
+
+pub(crate) fn snapshot_route_services() -> Result<Vec<RouteServiceState>> {
+    let mut states = Vec::new();
+    for unit in ROUTE_SERVICES {
+        let (status, output) = crate::setup_ibus::command_output_with_status(
+            "systemctl",
+            &[
+                "--user",
+                "show",
+                unit,
+                "--property=LoadState",
+                "--property=UnitFileState",
+                "--property=ActiveState",
+            ],
+        )
+        .ok_or_else(|| anyhow::anyhow!("could not inspect {unit} before setup"))?;
+        if !status.success() {
+            bail!("systemd could not inspect {unit} before setup");
+        }
+        let fields = output
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect::<std::collections::HashMap<_, _>>();
+        if fields.get("LoadState").copied().unwrap_or_default() == "not-found" {
+            continue;
+        }
+        let unit_file_state = fields.get("UnitFileState").copied().unwrap_or_default();
+        let active_state = fields.get("ActiveState").copied().unwrap_or_default();
+        if unit_file_state.is_empty() || active_state.is_empty() {
+            bail!("systemd returned incomplete state for {unit}; setup made no service changes");
+        }
+        states.push(RouteServiceState {
+            unit: unit.to_owned(),
+            unit_file_state: unit_file_state.to_owned(),
+            active: active_state == "active",
+        });
+    }
+    Ok(states)
+}
+
+/// A route switch in progress. Every mutation goes through [`Self::record`]
+/// first, so the journal on disk always covers what may have changed.
+pub(crate) struct RouteTransaction {
+    journal: RouteJournal,
+    path: PathBuf,
+}
+
+/// How [`RouteTransaction::commit`] ended.
+pub(crate) enum CommitOutcome {
+    /// The commit is on disk; the new route stays.
+    Committed,
+    /// A cancellation came first; the caller rolls back.
+    Cancelled(RouteTransaction),
+    /// The commit could not be recorded, so recovery would undo the switch
+    /// later; the caller rolls back now instead.
+    NotRecorded(RouteTransaction, anyhow::Error),
+}
+
+impl RouteTransaction {
+    pub(crate) fn begin(journal: RouteJournal) -> Result<Self> {
+        let path = journal_path().context("cannot locate the setup journal: HOME is not set")?;
+        Self::begin_at(path, journal)
+    }
+
+    fn begin_at(path: PathBuf, journal: RouteJournal) -> Result<Self> {
+        install_cancellation_handler();
+        DEFERRED_SIGNAL.store(0, Ordering::SeqCst);
+        write_journal_at(&path, &journal)?;
+        TRANSACTION_STATE.store(ACTIVE, Ordering::SeqCst);
+        Ok(Self { journal, path })
+    }
+
+    pub(crate) fn record_environment(
+        &mut self,
+        previous: &BTreeMap<String, Option<String>>,
+    ) -> Result<()> {
+        check_cancelled()?;
+        self.journal.environment = previous.clone();
+        self.journal.steps.push(Step::EnvironmentChanged);
+        write_journal_at(&self.path, &self.journal)
+    }
+
+    pub(crate) fn record(&mut self, step: Step) -> Result<()> {
+        check_cancelled()?;
+        self.journal.steps.push(step);
+        write_journal_at(&self.path, &self.journal)
+    }
+
+    pub(crate) fn displaced_routes(&self) -> impl Iterator<Item = &RouteServiceState> {
+        self.journal.displaced_routes()
+    }
+
+    /// Keep the changes. A cancellation that arrived before this point
+    /// wins: the commit is refused and the caller rolls back. One arriving
+    /// while the commit is written is held until it is complete, then the
+    /// process ends reporting that setup had already committed.
+    pub(crate) fn commit(mut self) -> CommitOutcome {
+        if TRANSACTION_STATE
+            .compare_exchange(ACTIVE, COMMITTING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return CommitOutcome::Cancelled(self);
+        }
+        // The commit is durable before it is reported. If it cannot be
+        // written, the journal on disk still describes an unfinished switch
+        // that a later recovery would undo, so undo it now instead.
+        self.journal.committed = true;
+        if let Err(error) = write_journal_at(&self.path, &self.journal) {
+            self.journal.committed = false;
+            TRANSACTION_STATE.store(ACTIVE, Ordering::SeqCst);
+            return CommitOutcome::NotRecorded(self, error);
+        }
+        println!("WAYEXPAND_SETUP_ROLLBACK=committed");
+        TRANSACTION_STATE.store(IDLE, Ordering::SeqCst);
+        if let Err(error) = remove_journal_at(&self.path) {
+            // Harmless: the record says the switch completed, so recovery
+            // only removes it.
+            eprintln!("warning: setup completed, but its finished record could not be removed ({error:#}); the next setup removes it without undoing anything");
+        }
+        let signal = DEFERRED_SIGNAL.swap(0, Ordering::SeqCst);
+        if signal != 0 {
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            eprintln!(
+                "Setup had already finished when it was cancelled; the new route stays enabled."
+            );
+            // SAFETY: ends the process as the deferred signal would have.
+            unsafe { libc::_exit(128 + signal) };
+        }
+        CommitOutcome::Committed
+    }
+
+    /// Reverse the recorded changes. The journal is removed only when every
+    /// reversal succeeded, so `--recover` can retry the rest.
+    pub(crate) fn roll_back(self) -> Result<RollbackOutcome> {
+        let outcome = roll_back_journal_at(&self.path, &self.journal);
+        TRANSACTION_STATE.store(IDLE, Ordering::SeqCst);
+        outcome
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RollbackOutcome {
+    /// Nothing had been changed yet.
+    NothingChanged,
+    /// Everything changed was reversed, and a displaced service is serving
+    /// its previous route again.
+    Restored,
+}
+
+fn roll_back_journal_at(path: &Path, journal: &RouteJournal) -> Result<RollbackOutcome> {
+    let reversals = journal.reversals();
+    if reversals.is_empty() {
+        remove_journal_at(path)?;
+        println!("WAYEXPAND_SETUP_ROLLBACK=not_needed");
+        return Ok(RollbackOutcome::NothingChanged);
+    }
+    let target = journal.target.as_str();
+    let mut failures = Vec::new();
+    for reversal in reversals {
+        let result = match &reversal {
+            Reversal::StopTarget => ensure(
+                &["--user", "stop", target],
+                format!("could not stop the attempted route {target}"),
+            ),
+            Reversal::RestoreTargetEnablement(previous) => {
+                restore_enablement(target, previous.as_deref().unwrap_or("disabled"))
+            }
+            Reversal::RestoreOtherEnablement(unit, previous) => restore_enablement(unit, previous),
+            Reversal::RestoreEnvironment => {
+                if crate::setup_service::restore_manager_values(&journal.environment) {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "could not restore the previous systemd user environment"
+                    ))
+                }
+            }
+            Reversal::StartPrevious(unit) => ensure(
+                &["--user", "start", unit],
+                format!("could not start the previously active {unit}"),
+            ),
+            Reversal::VerifyPrevious => verify_previous_route(journal),
+        };
+        if let Err(error) = result {
+            failures.push(format!("{error:#}"));
+        }
+    }
+    if failures.is_empty() {
+        remove_journal_at(path)?;
+        println!("WAYEXPAND_SETUP_ROLLBACK=restored");
+        Ok(RollbackOutcome::Restored)
+    } else {
+        println!("WAYEXPAND_SETUP_ROLLBACK=incomplete");
+        bail!(
+            "{}. The record of what remains to undo is kept; run `wayexpand setup --recover` to retry",
+            failures.join("; ")
+        )
+    }
+}
+
+/// The systemctl calls that put `unit` back to `previous`. Persistent and
+/// runtime enablement are separate symlinks: setup's persistent `enable`
+/// is removed before a runtime one is restored, or a unit that was only
+/// enabled for this boot would stay enabled for good.
+pub(crate) fn enablement_commands(unit: &str, previous: &str) -> Option<Vec<Vec<String>>> {
+    let command = |words: &[&str]| {
+        let mut command = vec!["--user".to_owned()];
+        command.extend(words.iter().map(|word| (*word).to_owned()));
+        command.push(unit.to_owned());
+        command
+    };
+    Some(match previous {
+        "enabled" => vec![command(&["disable", "--runtime"]), command(&["enable"])],
+        "enabled-runtime" => vec![command(&["disable"]), command(&["enable", "--runtime"])],
+        // Setup enabled a unit that was disabled or not installed; a route
+        // left enabled would start again at every login.
+        "disabled" => vec![command(&["disable"]), command(&["disable", "--runtime"])],
+        // static, masked, linked, ...: setup does not manage these.
+        _ => return None,
+    })
+}
+
+fn restore_enablement(unit: &str, previous: &str) -> Result<()> {
+    let Some(commands) = enablement_commands(unit, previous) else {
+        return Ok(());
+    };
+    for arguments in &commands {
+        let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+        ensure(
+            &arguments,
+            format!("could not restore {unit} to {previous}"),
+        )?;
+    }
+    // Check the result rather than trusting the exit status.
+    let (status, output) = crate::setup_ibus::command_output_with_status(
+        "systemctl",
+        &["--user", "show", unit, "--property=UnitFileState"],
+    )
+    .ok_or_else(|| anyhow::anyhow!("could not read {unit}'s enablement after restoring it"))?;
+    let now = output
+        .lines()
+        .find_map(|line| line.strip_prefix("UnitFileState="))
+        .unwrap_or_default()
+        .trim();
+    if !status.success() || !enablement_matches(previous, now) {
+        bail!("{unit} should be {previous} again, but systemd reports {now:?}");
+    }
+    Ok(())
+}
+
+/// Whether systemd's reported `now` is the restored `previous` state. A
+/// unit that was not installed before setup reports no state at all.
+fn enablement_matches(previous: &str, now: &str) -> bool {
+    now == previous || (previous == "disabled" && now.is_empty())
+}
+
+fn ensure(arguments: &[&str], message: String) -> Result<()> {
+    if run_setup_command("systemctl", arguments)?.success() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(message))
+    }
+}
+
+fn verify_previous_route(journal: &RouteJournal) -> Result<()> {
+    let Some(previous) = &journal.previous_route else {
+        return Ok(());
+    };
+    let deadline = Instant::now() + RESTORE_VERIFY_TIMEOUT;
+    loop {
+        if let Ok(response) = crate::doctor::status::read_daemon_status() {
+            if previous.restored_by(&wayexpand_core::DaemonStatus::parse(&response)) {
+                println!(
+                    "The previous service is serving its {} route again.",
+                    previous.route_id
+                );
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the previous service was started again, but within {} seconds it did not report its previous {} route{}",
+                RESTORE_VERIFY_TIMEOUT.as_secs(),
+                previous.route_id,
+                if previous.connected { " as connected" } else { "" }
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Finish the rollback of a setup run that was killed before it could undo
+/// its changes. Returns whether a journal was found. The caller holds the
+/// setup lock, so a journal found here belongs to no running setup.
+pub(crate) fn recover_interrupted(_lock: &SetupLock) -> Result<bool> {
+    let Some(path) = journal_path() else {
+        return Ok(false);
+    };
+    recover_at(&path)
+}
+
+fn recover_at(path: &Path) -> Result<bool> {
+    let Some(journal) = read_journal_at(path)? else {
+        return Ok(false);
+    };
+    if journal.committed {
+        // A completed switch whose cleanup was cut short: nothing to undo.
+        remove_journal_at(path)
+            .context("an earlier setup completed but its record cannot be removed")?;
+        println!(
+            "An earlier setup run had completed; removed its leftover record. Nothing was undone."
+        );
+        return Ok(false);
+    }
+    println!(
+        "An earlier setup run stopped before undoing its changes to {}; restoring the previous WayExpand services and environment first.",
+        journal.target
+    );
+    install_cancellation_handler();
+    roll_back_journal_at(path, &journal)
+        .context("could not finish undoing the interrupted setup run")?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(unit: &str, unit_file_state: &str, active: bool) -> RouteServiceState {
+        RouteServiceState {
+            unit: unit.into(),
+            unit_file_state: unit_file_state.into(),
+            active,
+        }
+    }
+
+    fn journal(previous: Vec<RouteServiceState>, steps: &[Step]) -> RouteJournal {
+        let mut journal =
+            RouteJournal::new("wayexpand-input-method.service", previous, Some(served()));
+        journal
+            .environment
+            .insert("WAYLAND_DISPLAY".into(), Some("wayland-0".into()));
+        journal.steps = steps.to_vec();
+        journal
+    }
+
+    #[test]
+    fn a_failure_before_any_change_reverses_nothing() {
+        let previous = vec![state("wayexpand-input-method.service", "enabled", true)];
+        assert!(journal(previous, &[]).reversals().is_empty());
+    }
+
+    #[test]
+    fn an_environment_change_alone_does_not_touch_a_running_service() {
+        let previous = vec![state("wayexpand-input-method.service", "enabled", true)];
+        assert_eq!(
+            journal(previous, &[Step::EnvironmentChanged]).reversals(),
+            [Reversal::RestoreEnvironment]
+        );
+    }
+
+    #[test]
+    fn the_environment_is_restored_before_the_previous_service_starts() {
+        let previous = vec![
+            state("wayexpand-evdev.service", "enabled", true),
+            state("wayexpand-input-method.service", "disabled", false),
+        ];
+        assert_eq!(
+            journal(
+                previous,
+                &[
+                    Step::EnvironmentChanged,
+                    Step::TargetEnabled,
+                    Step::TargetRestarted
+                ]
+            )
+            .reversals(),
+            [
+                Reversal::StopTarget,
+                Reversal::RestoreTargetEnablement(Some("disabled".into())),
+                Reversal::RestoreEnvironment,
+                Reversal::StartPrevious("wayexpand-evdev.service".into()),
+                Reversal::VerifyPrevious,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_enablement_without_a_restart_leaves_the_running_route_alone() {
+        let previous = vec![state("wayexpand-input-method.service", "enabled", true)];
+        assert_eq!(
+            journal(previous, &[Step::TargetEnabled]).reversals(),
+            [Reversal::RestoreTargetEnablement(Some("enabled".into()))]
+        );
+    }
+
+    #[test]
+    fn a_target_that_was_not_installed_is_disabled_again() {
+        assert_eq!(
+            journal(Vec::new(), &[Step::TargetEnabled, Step::TargetRestarted]).reversals(),
+            [
+                Reversal::StopTarget,
+                Reversal::RestoreTargetEnablement(None)
+            ]
+        );
+    }
+
+    const READY: &str = "source=evdev\nroute_id=kde-evdev-libei\nbackend=libei\nstate=connected\nroute_available=true\nmatching_available=true\nconfig_state=ok\nconfig_active_path=/home/u/.config/wayexpand/expansions.toml\ndaemon_commit=0123456789ab\ndaemon_version=1.3.7-dev+0123456789ab\n";
+
+    fn served() -> ServedRoute {
+        ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(READY)).unwrap()
+    }
+
+    #[test]
+    fn a_restore_must_be_as_ready_to_expand_as_before() {
+        let previous = served();
+        let status = |fields: &str| wayexpand_core::DaemonStatus::parse(fields);
+        assert!(previous.restored_by(&status(READY)));
+        for (from, to) in [
+            ("state=connected", "state=starting"),
+            ("route_available=true", "route_available=false"),
+            ("matching_available=true", "matching_available=false"),
+            ("config_state=ok", "config_state=error"),
+            ("expansions.toml", "other.toml"),
+            (
+                "daemon_version=1.3.7-dev+0123456789ab",
+                "daemon_version=1.3.6",
+            ),
+            ("source=evdev", "source=input-method"),
+        ] {
+            assert!(
+                !previous.restored_by(&status(&READY.replace(from, to))),
+                "{to}"
+            );
+        }
+        // A route that had no output before is not held to a better state.
+        let without_output = ServedRoute::from_status(&status(
+            &READY.replace("route_available=true", "route_available=false"),
+        ))
+        .unwrap();
+        assert!(without_output.restored_by(&status(
+            &READY.replace("route_available=true", "route_available=false")
+        )));
+    }
+
+    #[test]
+    fn a_completed_switch_leaves_only_the_new_route_enabled_for_the_next_login() {
+        // evdev was the enabled, running route; setup switches to the input
+        // method. After the switch only the target may stay enabled.
+        let previous = vec![
+            state("wayexpand-evdev.service", "enabled", true),
+            state("wayexpand.service", "enabled-runtime", false),
+            state("wayexpand-input-method.service", "disabled", false),
+            state("wayexpand-control.service", "disabled", false),
+        ];
+        let journal = journal(previous.clone(), &[]);
+        let displaced = journal
+            .displaced_routes()
+            .map(|state| state.unit.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(displaced, ["wayexpand-evdev.service", "wayexpand.service"]);
+        // The next login sees exactly the new route enabled and starts it.
+        let after = previous
+            .iter()
+            .filter(|state| ROUTE_SERVICES[..3].contains(&state.unit.as_str()))
+            .map(|state| {
+                let file = if state.unit == journal.target {
+                    "enabled"
+                } else if displaced.contains(&state.unit.as_str()) {
+                    "disabled"
+                } else {
+                    state.unit_file_state.as_str()
+                };
+                let unit: &'static str = ROUTE_SERVICES
+                    .iter()
+                    .find(|unit| **unit == state.unit)
+                    .unwrap();
+                (unit, file.to_owned(), "failed".to_owned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            crate::setup_service::login_route_action(&after, false, false),
+            crate::setup_service::LoginRouteAction::Recover(
+                crate::route_topology::Topology::InputMethod
+            )
+        );
+    }
+
+    #[test]
+    fn a_failure_after_disabling_the_old_routes_enables_them_again() {
+        let previous = vec![
+            state("wayexpand-evdev.service", "enabled", true),
+            state("wayexpand.service", "enabled-runtime", false),
+            state("wayexpand-input-method.service", "disabled", false),
+        ];
+        let reversals = journal(
+            previous,
+            &[
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        )
+        .reversals();
+        assert_eq!(
+            reversals[..4],
+            [
+                Reversal::StopTarget,
+                Reversal::RestoreTargetEnablement(Some("disabled".into())),
+                Reversal::RestoreOtherEnablement(
+                    "wayexpand-evdev.service".into(),
+                    "enabled".into()
+                ),
+                Reversal::RestoreOtherEnablement(
+                    "wayexpand.service".into(),
+                    "enabled-runtime".into()
+                ),
+            ]
+        );
+        assert!(reversals.contains(&Reversal::StartPrevious("wayexpand-evdev.service".into())));
+    }
+
+    /// Tests that drive the process-wide transaction state take this.
+    static GLOBAL_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn scratch(name: &str) -> PathBuf {
+        let directory = env::temp_dir().join(format!("wx-journal-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn running_as_root() -> bool {
+        // SAFETY: geteuid cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[test]
+    fn a_commit_that_cannot_be_recorded_is_rolled_back_not_reported() {
+        if running_as_root() {
+            return; // permissions do not stop root
+        }
+        let _guard = GLOBAL_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = scratch("unrecorded");
+        let path = directory.join("journal.json");
+        let transaction =
+            RouteTransaction::begin_at(path.clone(), journal(Vec::new(), &[])).unwrap();
+        // A read-only state directory: the committed record cannot be written.
+        set_mode(&directory, 0o500);
+        let transaction = match transaction.commit() {
+            CommitOutcome::NotRecorded(transaction, _) => transaction,
+            CommitOutcome::Committed => panic!("reported committed without a durable record"),
+            CommitOutcome::Cancelled(_) => panic!("not cancelled"),
+        };
+        // The journal on disk still describes an unfinished switch, and the
+        // transaction is active again so the caller can roll it back.
+        assert!(!read_journal_at(&path).unwrap().unwrap().committed);
+        assert_eq!(TRANSACTION_STATE.load(Ordering::SeqCst), ACTIVE);
+        // With the directory writable again the same transaction commits,
+        // and leaves nothing behind.
+        set_mode(&directory, 0o700);
+        assert!(matches!(transaction.commit(), CommitOutcome::Committed));
+        assert!(read_journal_at(&path).unwrap().is_none());
+        assert_eq!(TRANSACTION_STATE.load(Ordering::SeqCst), IDLE);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn a_committed_record_left_behind_is_cleaned_up_and_never_undone() {
+        if running_as_root() {
+            return;
+        }
+        let directory = scratch("leftover");
+        let path = directory.join("journal.json");
+        let mut finished = journal(
+            vec![state("wayexpand-evdev.service", "enabled", true)],
+            &[
+                Step::EnvironmentChanged,
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        );
+        finished.committed = true;
+        // A completed switch with every step recorded plans no reversal.
+        assert!(finished.reversals().is_empty());
+        write_journal_at(&path, &finished).unwrap();
+        // Removal fails (read-only directory): the record stays, marked
+        // complete, and recovery refuses to proceed rather than undo it.
+        set_mode(&directory, 0o500);
+        assert!(remove_journal_at(&path).is_err());
+        assert!(recover_at(&path).is_err());
+        assert!(read_journal_at(&path).unwrap().unwrap().committed);
+        // Once it can, recovery removes it and reports nothing to undo.
+        set_mode(&directory, 0o700);
+        assert!(!recover_at(&path).unwrap());
+        assert!(read_journal_at(&path).unwrap().is_none());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_or_foreign_journal_is_never_acted_on() {
+        let directory = scratch("foreign");
+        let path = directory.join("journal.json");
+        fs::write(&path, b"{not json").unwrap();
+        assert!(recover_at(&path).is_err());
+        fs::write(
+            &path,
+            serde_json::to_vec(&RouteJournal::new("evil.service", Vec::new(), None)).unwrap(),
+        )
+        .unwrap();
+        assert!(recover_at(&path).is_err());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn enablement_is_restored_with_its_own_kind_of_symlink() {
+        let words = |unit: &str, previous: &str| {
+            enablement_commands(unit, previous).map(|commands| {
+                commands
+                    .into_iter()
+                    .map(|command| command[1..command.len() - 1].join(" "))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let unit = "wayexpand-evdev.service";
+        // Runtime-only before: setup's persistent enable must go, or the
+        // unit would start at every boot from now on.
+        assert_eq!(
+            words(unit, "enabled-runtime").unwrap(),
+            ["disable", "enable --runtime"]
+        );
+        assert_eq!(
+            words(unit, "enabled").unwrap(),
+            ["disable --runtime", "enable"]
+        );
+        assert_eq!(
+            words(unit, "disabled").unwrap(),
+            ["disable", "disable --runtime"]
+        );
+        assert_eq!(words(unit, "static"), None);
+        assert!(enablement_matches("enabled-runtime", "enabled-runtime"));
+        assert!(!enablement_matches("enabled-runtime", "enabled"));
+        assert!(enablement_matches("disabled", ""));
+        assert!(!enablement_matches("enabled", ""));
+        assert!(enablement_commands(unit, "enabled")
+            .unwrap()
+            .iter()
+            .all(|command| command[0] == "--user" && command.last().unwrap() == unit));
+    }
+
+    #[test]
+    fn a_cancellation_and_a_commit_cannot_both_win() {
+        let _guard = GLOBAL_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Cancelled while active: the commit's claim fails and setup rolls back.
+        TRANSACTION_STATE.store(ACTIVE, Ordering::SeqCst);
+        on_termination_signal(libc::SIGTERM);
+        assert!(check_cancelled().is_err());
+        assert!(TRANSACTION_STATE
+            .compare_exchange(ACTIVE, COMMITTING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err());
+        // A second signal changes nothing.
+        on_termination_signal(libc::SIGINT);
+        assert_eq!(TRANSACTION_STATE.load(Ordering::SeqCst), CANCELLED);
+
+        // Once the commit has claimed the state, a signal is held for it
+        // instead of being reported as a cancellation it can no longer honor.
+        TRANSACTION_STATE.store(COMMITTING, Ordering::SeqCst);
+        on_termination_signal(libc::SIGTERM);
+        assert_eq!(TRANSACTION_STATE.load(Ordering::SeqCst), COMMITTING);
+        assert_eq!(DEFERRED_SIGNAL.swap(0, Ordering::SeqCst), libc::SIGTERM);
+        assert!(check_cancelled().is_ok());
+        TRANSACTION_STATE.store(IDLE, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn only_one_setup_holds_the_lock_at_a_time() {
+        let home = std::env::temp_dir().join(format!("wx-lock-test-{}", std::process::id()));
+        let path = home.join("wayexpand/setup.lock");
+        let first = acquire_setup_lock_at(&path).unwrap();
+        assert!(acquire_setup_lock_at(&path).is_err());
+        drop(first);
+        assert!(acquire_setup_lock_at(&path).is_ok());
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_journal_round_trips_values_that_need_escaping() {
+        let mut original = journal(Vec::new(), &[Step::EnvironmentChanged]);
+        let awkward = "/home/u/My Config/\"quoted\"\\back'slash/ünï\tcode";
+        original
+            .environment
+            .insert("XDG_CONFIG_HOME".into(), Some(awkward.into()));
+        original.environment.insert("NIRI_SOCKET".into(), None);
+        let restored: RouteJournal =
+            serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
+        assert_eq!(restored, original);
+        assert_eq!(
+            restored.environment["XDG_CONFIG_HOME"].as_deref(),
+            Some(awkward)
+        );
+    }
+}

@@ -1566,6 +1566,7 @@ impl GuiApp {
                                     self.strings.confirmed_in_application(application)
                                 },
                             );
+                            self.render_login_integration_offer(ui, palette);
                             if self.onboarding_visible
                                 && theme::primary_button(
                                     ui,
@@ -2300,5 +2301,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(onboarding_test_snippet(&both).unwrap().trigger, ";hello");
+    }
+}
+
+/// The login entry `wayexpand setup --persist-session-environment` installs
+/// (the CLI owns its content; the GUI only checks that it is present).
+fn login_integration_path() -> Option<std::path::PathBuf> {
+    let base = env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|path| !path.is_empty())
+                .map(|home| std::path::PathBuf::from(home).join(".config"))
+        })?;
+    base.is_absolute()
+        .then(|| base.join("autostart/wayexpand-session-environment.desktop"))
+}
+
+pub(crate) fn login_integration_installed() -> bool {
+    login_integration_path().is_some_and(|path| path.is_file())
+}
+
+/// The compositor startup line the CLI printed when this session does not
+/// run XDG autostart entries.
+pub(crate) fn login_integration_startup_line(output: &str) -> Option<String> {
+    let mut lines = output.lines();
+    lines.find(|line| line.starts_with("Add this to your compositor's startup configuration"))?;
+    lines
+        .next()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+impl GuiApp {
+    /// After the first expansion worked: offer to keep it working across
+    /// sign-ins. The CLI picks the integration for this desktop, and it can
+    /// be removed again from the same place.
+    fn render_login_integration_offer(&mut self, ui: &mut egui::Ui, palette: &Palette) {
+        ui.add_space(6.0);
+        ui.label(RichText::new(self.strings.login_integration_title()).strong());
+        ui.label(
+            RichText::new(self.strings.login_integration_body())
+                .small()
+                .color(palette.muted),
+        );
+        let busy = self.setup_task.is_some();
+        if login_integration_installed() {
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new(self.strings.login_integration_disable()),
+                )
+                .clicked()
+            {
+                self.start_cli_task(
+                    vec!["setup".into(), "--remove-session-integration".into()],
+                    self.strings.login_integration_removing().into(),
+                    self.strings.login_integration_removed().into(),
+                );
+                if self.setup_task.is_some() {
+                    self.cli_task_kind = Some("login-integration".into());
+                }
+            }
+        } else if ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(self.strings.login_integration_enable()),
+            )
+            .clicked()
+        {
+            self.start_cli_task(
+                vec!["setup".into(), "--persist-session-environment".into()],
+                self.strings.login_integration_installing().into(),
+                self.strings.login_integration_installed().into(),
+            );
+            if self.setup_task.is_some() {
+                self.cli_task_kind = Some("login-integration".into());
+            }
+        }
+        ui.add_space(6.0);
     }
 }

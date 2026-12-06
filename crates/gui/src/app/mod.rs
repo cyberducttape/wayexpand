@@ -7,7 +7,7 @@ mod dialogs;
 mod editor;
 pub(crate) use editor::FormFieldError;
 mod editor_preview;
-mod first_run;
+pub(crate) mod first_run;
 mod import;
 mod library;
 mod next_step;

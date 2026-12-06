@@ -734,6 +734,15 @@ status_real_app_test_state_unsaved = "Uji di aplikasi nyata masih diperlukan, te
 status_picker_executable_missing = "Program Quick Picker tidak ditemukan: {error}"
 status_picker_open_failed = "Quick Picker tidak dapat dibuka: {error}"
 confirmed_in_application = "Anda mengonfirmasi penggantian uji yang tepat di {application}. Ini hanya memverifikasi aplikasi dan sesi tersebut."
+login_integration_title = "Sambungkan ulang otomatis saat Anda masuk"
+login_integration_body = "WayExpand dapat memperbarui sambungannya ke desktop ini setiap kali Anda masuk dan memulai ulang jalur pengetikan yang baru saja Anda uji. Anda dapat mematikannya lagi kapan saja."
+login_integration_enable = "Mulai WayExpand otomatis saat masuk"
+login_integration_disable = "Matikan mulai otomatis saat masuk"
+login_integration_installing = "Menyiapkan mulai otomatis saat masuk…"
+login_integration_installed = "Mulai otomatis saat masuk sudah disiapkan. Ini terkonfirmasi saat pertama kali berjalan setelah Anda masuk lagi."
+login_integration_unsupported_session = "Mulai otomatis sudah ditambahkan, tetapi desktop ini mungkin tidak menjalankannya saat masuk. Tambahkan ini ke konfigurasi awal compositor Anda: {line}"
+login_integration_removing = "Mematikan mulai otomatis saat masuk…"
+login_integration_removed = "Mulai otomatis saat masuk sudah dimatikan."
 machine_verified_in_application = "WayExpand mengamati penggantian yang tepat di {application}. Ini hanya memverifikasi kolom terkontrol dan sesi tersebut."
 
 [picker]

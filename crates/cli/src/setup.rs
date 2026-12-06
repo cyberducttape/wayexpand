@@ -277,7 +277,10 @@ pub(crate) fn prompt_mode_choice(
     }
 }
 
+/// Every change setup makes happens under `lock`, which the caller took
+/// before its first change and holds until setup ends.
 pub(crate) fn configure_setup_backend(
+    lock: &crate::setup_transaction::SetupLock,
     backend: &str,
     options: crate::setup_ibus::IbusSetupOptions,
 ) -> Result<()> {
@@ -294,7 +297,7 @@ pub(crate) fn configure_setup_backend(
             if libei_portal_candidate() {
                 println!("A desktop portal may request authorization when the service connects.");
             }
-            start_route_service("wayexpand-input-method.service", "input-method")?
+            start_route_service(lock, "wayexpand-input-method.service", "input-method")?
         }
         "evdev" => {
             println!("Compatibility mode: Maximum");
@@ -328,7 +331,7 @@ pub(crate) fn configure_setup_backend(
             if options.evdev_apps {
                 crate::setup_ibus::configure_evdev_apps_only()?;
             } else {
-                start_route_service("wayexpand-evdev.service", "evdev")?;
+                start_route_service(lock, "wayexpand-evdev.service", "evdev")?;
             }
         }
         _ => bail!("unknown setup backend {backend:?}; choose ibus, input-method, or evdev"),
@@ -358,7 +361,8 @@ pub(crate) fn evdev_consent_marker() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".config/wayexpand/evdev-sensitive-fields-ack"))
 }
 
-pub(crate) fn enable_user_service(service: &str) -> Result<()> {
+/// Refuse early, before changing anything, when `service` is not installed.
+fn ensure_user_service_installed(service: &str) -> Result<()> {
     // `systemctl cat` prints the whole unit; only its exit status matters.
     let (installed, _) =
         crate::setup_ibus::command_output_with_status("systemctl", &["--user", "cat", service])
@@ -370,35 +374,65 @@ pub(crate) fn enable_user_service(service: &str) -> Result<()> {
     if !installed.success() {
         bail!("user service {service} is not installed; run the WayExpand installer first")
     }
-    // The service must reach this session's display and compositor, which
-    // setup's own probes used.
-    crate::setup_service::sync_session_environment()?;
-    let reload_arguments = ["--user", "daemon-reload"];
+    Ok(())
+}
+
+fn reload_user_units(service: &str) -> Result<()> {
+    if !run_setup_command("systemctl", &["--user", "daemon-reload"])?.success() {
+        bail!("systemd could not apply {service}; no further setup actions were taken")
+    }
+    Ok(())
+}
+
+fn enable_installed_service(service: &str) -> Result<()> {
     // Do not start the unit here. The setup callers restart it after all
     // session environment and drop-in changes have been applied. Using
     // `enable --now` would briefly start a fresh unit, then immediately
     // restart it; portal-backed routes can prompt during that discarded
     // startup and make readiness appear flaky.
-    let enable_arguments = ["--user", "enable", service];
-    for arguments in [&reload_arguments[..], &enable_arguments[..]] {
-        let status = run_setup_command("systemctl", arguments)?;
-        if !status.success() {
-            bail!("systemd could not apply {service}; no further setup actions were taken")
-        }
+    if !run_setup_command("systemctl", &["--user", "enable", service])?.success() {
+        bail!("systemd could not apply {service}; no further setup actions were taken")
     }
+    Ok(())
+}
+
+fn print_enabled(service: &str) {
     println!("Enabled {service}.");
     println!("Run `wayexpand status` and `wayexpand doctor` to verify the live integration.");
+}
+
+pub(crate) fn enable_user_service(service: &str) -> Result<()> {
+    ensure_user_service_installed(service)?;
+    // The service must reach this session's display and compositor, which
+    // setup's own probes used.
+    crate::setup_service::sync_session_environment()?;
+    reload_user_units(service)?;
+    enable_installed_service(service)?;
+    print_enabled(service);
     Ok(())
 }
 
 /// Enable `service`, restart it so it runs this build with the environment
 /// just given to the manager, and wait until the daemon serves
-/// `expected_source` with an output route.
-fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
+/// `expected_source` with an output route. Every change is journaled first
+/// (see `setup_transaction`), and a failure or cancellation reverses only
+/// the changes that were made.
+fn start_route_service(
+    lock: &crate::setup_transaction::SetupLock,
+    service: &str,
+    expected_source: &str,
+) -> Result<()> {
+    use crate::setup_transaction::{
+        snapshot_route_services, CommitOutcome, RouteJournal, RouteTransaction, ServedRoute, Step,
+    };
+    crate::setup_transaction::recover_interrupted(lock)?;
+    // Preflight: nothing up to RouteTransaction::begin changes anything, so
+    // a failure here needs no rollback and interrupts no running service.
     let previous = snapshot_route_services()?;
     if previous.iter().filter(|state| state.active).count() > 1 {
         bail!("multiple WayExpand services are active, so setup cannot safely switch routes; run `wayexpand status` and stop the unintended unit first");
     }
+    let mut previous_route = None;
     if previous.iter().any(|state| state.active) {
         let response = crate::doctor::status::read_daemon_status()
             .context("an existing WayExpand service is active but its pause state cannot be read; setup left it unchanged")?;
@@ -406,131 +440,87 @@ fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
         if status.bool_field("paused") != Some(false) {
             bail!("the active WayExpand route is paused or its pause state is unknown; setup left it unchanged. Run `wayexpand resume` if you want setup to switch routes");
         }
+        previous_route = ServedRoute::from_status(&status);
     }
     let expected = expected_setup_route(expected_source)?;
+    ensure_user_service_installed(service)?;
+    let environment = crate::setup_service::plan_session_environment()?;
+
+    let mut transaction =
+        RouteTransaction::begin(RouteJournal::new(service, previous, previous_route))?;
     let result = (|| {
-        enable_user_service(service)?;
+        if let Some(plan) = &environment {
+            transaction.record_environment(&plan.previous)?;
+            crate::setup_service::apply_environment_plan(plan)?;
+        }
+        reload_user_units(service)?;
+        transaction.record(Step::TargetEnabled)?;
+        enable_installed_service(service)?;
+        transaction.record(Step::TargetRestarted)?;
         if !run_setup_command("systemctl", &["--user", "restart", service])?.success() {
             bail!("systemd could not restart {service}");
         }
-        crate::setup_service::wait_for_route_ready(service, &expected)
+        crate::setup_service::wait_for_route_ready(service, &expected)?;
+        // The units conflict, so the old route stopped; it must not start
+        // again at the next login either.
+        let displaced = transaction
+            .displaced_routes()
+            .map(|state| (state.unit.clone(), state.unit_file_state.clone()))
+            .collect::<Vec<_>>();
+        if !displaced.is_empty() {
+            transaction.record(Step::OthersDisabled)?;
+            for (unit, unit_file_state) in &displaced {
+                let mut arguments = vec!["--user", "disable"];
+                if unit_file_state == "enabled-runtime" {
+                    arguments.push("--runtime");
+                }
+                arguments.push(unit);
+                if !run_setup_command("systemctl", &arguments)?.success() {
+                    bail!("could not disable {unit}, so it would start again at the next login");
+                }
+                println!("Disabled {unit}: {service} replaces it.");
+            }
+        }
+        Ok(())
     })();
-    if let Err(original) = result {
-        return match restore_route_services(service, &previous) {
-            Ok(()) => Err(original).context("the previous WayExpand service state was restored"),
-            Err(rollback) => bail!("{original:#}; additionally, setup could not fully restore the previous WayExpand service state: {rollback:#}. Inspect `systemctl --user status` before retrying"),
-        };
+    match result {
+        Ok(()) => match transaction.commit() {
+            CommitOutcome::Committed => {
+                print_enabled(service);
+                Ok(())
+            }
+            // Cancelled after the route became ready but before the commit:
+            // the cancellation wins and everything is undone.
+            CommitOutcome::Cancelled(transaction) => {
+                roll_back_cancelled(transaction, anyhow::anyhow!("setup was cancelled"))
+            }
+            CommitOutcome::NotRecorded(transaction, error) => roll_back_cancelled(
+                transaction,
+                error.context("setup could not record that the switch completed"),
+            ),
+        },
+        Err(original) => roll_back_cancelled(transaction, original),
     }
-    Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RouteServiceState {
-    unit: &'static str,
-    unit_file_state: String,
-    active: bool,
-}
-
-const ROUTE_SERVICES: [&str; 4] = [
-    "wayexpand.service",
-    "wayexpand-input-method.service",
-    "wayexpand-evdev.service",
-    "wayexpand-control.service",
-];
-
-fn snapshot_route_services() -> Result<Vec<RouteServiceState>> {
-    ROUTE_SERVICES
-        .iter()
-        .map(|unit| {
-            let result = crate::setup_ibus::command_output_with_status(
-                "systemctl",
-                &[
-                    "--user",
-                    "show",
-                    unit,
-                    "--property=LoadState",
-                    "--property=UnitFileState",
-                    "--property=ActiveState",
-                ],
-            );
-            (unit, result)
-        })
-        .try_fold(Vec::new(), |mut states, (unit, result)| {
-            let (status, output) =
-                result.ok_or_else(|| anyhow::anyhow!("could not inspect {unit} before setup"))?;
-            if !status.success() {
-                anyhow::bail!("systemd could not inspect {unit} before setup");
-            }
-            let fields = output
-                .lines()
-                .filter_map(|line| line.split_once('='))
-                .collect::<std::collections::HashMap<_, _>>();
-            let load_state = fields.get("LoadState").copied().unwrap_or_default();
-            if load_state == "not-found" {
-                return Ok(states);
-            }
-            let unit_file_state = fields.get("UnitFileState").copied().unwrap_or_default();
-            let active_state = fields.get("ActiveState").copied().unwrap_or_default();
-            if unit_file_state.is_empty() || active_state.is_empty() {
-                anyhow::bail!(
-                    "systemd returned incomplete state for {unit}; setup made no service changes"
-                );
-            }
-            states.push(RouteServiceState {
-                unit,
-                unit_file_state: unit_file_state.to_owned(),
-                active: active_state == "active",
-            });
-            Ok(states)
-        })
-}
-
-fn restore_route_services(target: &str, previous: &[RouteServiceState]) -> Result<()> {
-    let stopped = run_setup_command("systemctl", &["--user", "stop", target])?;
-    if !stopped.success() {
-        anyhow::bail!("could not stop the attempted route {target}");
-    }
-    if let Some(state) = previous.iter().find(|state| state.unit == target) {
-        match state.unit_file_state.as_str() {
-            "enabled" => {
-                anyhow::ensure!(
-                    run_setup_command("systemctl", &["--user", "enable", target])?.success(),
-                    "could not restore enablement for {target}"
-                );
-            }
-            "enabled-runtime" => {
-                anyhow::ensure!(
-                    run_setup_command("systemctl", &["--user", "enable", "--runtime", target])?
-                        .success(),
-                    "could not restore runtime enablement for {target}"
-                );
-            }
-            "disabled" => {
-                anyhow::ensure!(
-                    run_setup_command("systemctl", &["--user", "disable", target])?.success(),
-                    "could not restore disabled state for {target}"
-                );
-            }
-            _ => {}
-        }
-    } else {
-        // The unit was not installed before this attempt, so setup is what
-        // enabled it. Leaving a route that just failed enabled would start
-        // it again at every login.
-        anyhow::ensure!(
-            run_setup_command("systemctl", &["--user", "disable", target])?.success(),
-            "could not disable the attempted route {target}"
-        );
-    }
-    for state in previous.iter().filter(|state| state.active) {
-        if !run_setup_command("systemctl", &["--user", "start", state.unit])?.success() {
-            anyhow::bail!("could not restore active service {}", state.unit);
+fn roll_back_cancelled(
+    transaction: crate::setup_transaction::RouteTransaction,
+    original: anyhow::Error,
+) -> Result<()> {
+    {
+        match transaction.roll_back() {
+            Ok(crate::setup_transaction::RollbackOutcome::NothingChanged) => Err(original),
+            Ok(crate::setup_transaction::RollbackOutcome::Restored) => Err(original).context(
+                "setup undid its changes: the previous WayExpand services and systemd user environment were restored",
+            ),
+            Err(rollback) => bail!("{original:#}; additionally, setup could not fully undo its changes: {rollback:#}. Inspect `systemctl --user status` before retrying"),
         }
     }
-    Ok(())
 }
 
-fn expected_setup_route(source: &str) -> Result<crate::setup_service::ExpectedSetupRoute> {
+pub(crate) fn expected_setup_route(
+    source: &str,
+) -> Result<crate::setup_service::ExpectedSetupRoute> {
     let capabilities = wayexpand_backend_selection::probe_capabilities();
     let injection = match source {
         "input-method" => "input-method-v2",

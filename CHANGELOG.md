@@ -4,6 +4,53 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand setup` takes its per-user lock before its first change and
+  holds it through configuration, IBus, browser scope and the route switch.
+  The lock lives at one path per user (the runtime directory, or the home
+  directory from the password database), whatever `XDG_STATE_HOME` a
+  process was started with.
+- Setup writes a durable "completed" record before reporting success. If
+  that record cannot be written, setup rolls the switch back instead of
+  reporting success. A completed record left behind is removed by the next
+  run and never undone. Journal renames and removals also flush their
+  directory, so the record survives a machine crash.
+- A rollback restores persistent and runtime enablement exactly. A unit that
+  was enabled only for this boot no longer stays enabled for good, and
+  systemd's reported state is checked afterwards.
+- The login refresh works from the route setup selected: Input Method,
+  global evdev, application-scoped evdev, or IBus with its control
+  companion. It no longer treats the stdin test harness as a route. It
+  checks readiness with the same checks setup applies to that route, so a
+  daemon serving a different route cannot satisfy it.
+- A WayExpand source archive unpacked inside an unrelated Git repository no
+  longer takes that repository's commit or cleanliness as its own.
+- A cancellation that arrives after setup's route became ready but before it
+  committed now rolls the change back. One that arrives while the commit is
+  being written is reported as too late, and the GUI no longer says the
+  change was undone when it stayed.
+- The IBus companion service waits for a desktop permission prompt as long as
+  the main setup path does (20 s for the service to start, up to 120 s while
+  a prompt may be open), instead of failing after 8 seconds.
+- `--session-integration-status` reports installed, executed, service ready
+  after login, and expansion verified as separate states. A login run counts
+  as verifying persistence only once it finds this build's daemon serving
+  with its configuration and an output route, not merely because the
+  command returned.
+- Binaries built from an unpacked source archive without Git metadata are
+  identified by a digest of the source tree, so `wayexpand setup` recognizes
+  a CLI and daemon built together instead of reporting that the running
+  daemon is another build. A daemon built from a different tree is still
+  refused. Clean Source Build in CI checks that both report the same identity.
+- Setup, `wayexpand setup --recover` and the login refresh hold a per-user
+  lock, so two setup runs (two GUI windows, or a terminal beside the GUI) can
+  no longer recover or overwrite each other's rollback journal; the second
+  one stops with a message instead.
+- Switching capture routes disables the routes it replaced once the new one
+  is ready, so exactly one route starts at the next login. A failed switch
+  enables them again.
+- A setup rollback reports the previous route restored only when it is as
+  ready to expand as before: same build and configuration file, and output,
+  matching and configuration working again if they worked before.
 - The replacement guard counts a focused window as exact only when the
   tracker confirms it owns the keyboard, not merely because it has an
   instance ID. A window that keeps its identity but loses that confirmation
@@ -38,9 +85,31 @@ All notable changes to WayExpand are documented here.
   back imports if a later environment update fails. Users can explicitly
   install or remove a reversible XDG login integration with
   `wayexpand setup --persist-session-environment` and
-  `--remove-session-integration`; this also restarts an active route after
-  session variables change. Before, setup could recommend input-method-v2
-  from its own environment while the service could not reach the same display.
+  `--remove-session-integration`, or from the GUI once the first expansion
+  works. At login it restarts the route the person enabled if session
+  variables changed, and starts it again if it had failed, without ever
+  starting another route. Where the session does not appear to run XDG
+  autostart entries (standalone compositors), setup prints the line for the
+  compositor's own startup configuration instead of editing it, and
+  `--session-integration-status` reports whether the integration has been
+  seen running since it was installed. Before, setup could recommend
+  input-method-v2 from its own environment while the service could not reach
+  the same display.
+- A route switch by setup is a journaled transaction. Setup records each
+  change (the systemd user environment, the unit's enablement, its restart)
+  before making it, and a failure or cancellation reverses exactly those
+  changes: the attempted unit is stopped and its enablement restored, the
+  previous environment is put back with its exact values, and only then is
+  the previously active service started again and checked to serve its
+  previous route. A failure before the first change touches nothing. The GUI
+  asks setup to stop and waits for this rollback, on cancel and on timeout,
+  instead of killing it; a run killed anyway is finished by the next setup
+  run or `wayexpand setup --recover`. The manager environment is read over
+  D-Bus, or decoded from `systemctl --user show-environment`, so values with
+  spaces, quotes, backslashes or non-ASCII characters are restored exactly.
+  Time spent answering a desktop permission prompt no longer counts against
+  the GUI's setup deadline, and the GUI drops the permission message once
+  the prompt is answered.
 - COSMIC output that types or pastes (the virtual keyboard, uinput and
   paste routes) works again. Withholding COSMIC's app identity also dropped
   the window's opaque identifier, so the daemon saw no window at all: it

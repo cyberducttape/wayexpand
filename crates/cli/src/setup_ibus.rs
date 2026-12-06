@@ -1229,7 +1229,10 @@ fn service_active(service: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn companion_readiness_error(service: UserService, status: &serde_json::Value) -> Option<String> {
+pub(crate) fn companion_readiness_error(
+    service: UserService,
+    status: &serde_json::Value,
+) -> Option<String> {
     let expected_source = match service {
         UserService::Evdev => "evdev",
         UserService::Control => "stdin",
@@ -1294,7 +1297,7 @@ fn companion_status_error(service: UserService) -> Result<()> {
     Ok(())
 }
 
-fn terminal_drop_in() -> Option<PathBuf> {
+pub(crate) fn terminal_drop_in() -> Option<PathBuf> {
     let config_home = env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -2722,20 +2725,31 @@ fn start_companion(service: UserService) -> Result<()> {
     if !restart.success() {
         bail!("systemd failed to restart {unit}; see `journalctl --user -u {unit} -n 50`");
     }
-    let mut readiness_detail = "service has not become active".to_owned();
-    if !wait_until(Duration::from_secs(8), || {
+    // The companion's libei output may wait on the same desktop permission
+    // prompt as any other route, so it gets the same allowance.
+    use crate::setup_service::ReadinessPoll;
+    let outcome = crate::setup_service::wait_for_readiness(|| {
         if !service_active(unit) {
-            readiness_detail = "service is not active".to_owned();
-            return false;
+            return ReadinessPoll::Waiting {
+                reason: "service is not active".to_owned(),
+                authorization_required: false,
+            };
         }
         match companion_status_error(service) {
-            Ok(()) => true,
-            Err(error) => {
-                readiness_detail = error.to_string();
-                false
-            }
+            Ok(()) => ReadinessPoll::Ready(()),
+            Err(error) => ReadinessPoll::Waiting {
+                reason: error.to_string(),
+                authorization_required: crate::doctor::status::read_daemon_status()
+                    .ok()
+                    .is_some_and(|response| {
+                        crate::setup_service::status_awaits_authorization(
+                            &wayexpand_core::DaemonStatus::parse(&response),
+                        )
+                    }),
+            },
         }
-    }) {
+    })?;
+    if let Err(readiness_detail) = outcome {
         bail!(
             "{unit} restart completed, but daemon readiness verification failed: {readiness_detail}; see `journalctl --user -u {unit} -n 50`{}",
             if service == UserService::Evdev {
