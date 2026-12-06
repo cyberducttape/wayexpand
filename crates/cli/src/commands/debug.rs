@@ -592,6 +592,7 @@ pub(crate) fn safe_default_desktop_test_trigger(config: &wayexpand_core::Config)
                 && expansion.app_filter.is_empty()
                 && expansion.command.is_none()
                 && !expansion.replacement.contains("{{")
+                && expansion.match_mode == wayexpand_core::MatchMode::Immediate
                 && (expansion.tags.iter().any(|tag| tag == "tutorial")
                     && expansion.replacement == "WayExpand is working!"
                     || expansion.answers_to(";;hello")
@@ -627,6 +628,30 @@ fn validate_desktop_test_options(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod safe_default_desktop_test_tests {
+    use super::safe_default_desktop_test_trigger;
+    use wayexpand_core::Config;
+
+    #[test]
+    fn argument_free_test_only_selects_immediate_tutorials() {
+        let immediate = Config::parse(
+            "[[expansion]]\ntrigger = ';hello'\nreplacement = 'WayExpand is working!'\ntags = ['tutorial']\nmatch_mode = 'immediate'\n",
+        )
+        .expect("immediate tutorial configuration is valid");
+        assert_eq!(
+            safe_default_desktop_test_trigger(&immediate).as_deref(),
+            Some(";hello")
+        );
+
+        let word_boundary = Config::parse(
+            "[[expansion]]\ntrigger = ';hello'\nreplacement = 'WayExpand is working!'\ntags = ['tutorial']\nmatch_mode = 'word-boundary'\n",
+        )
+        .expect("word-boundary tutorial configuration is valid");
+        assert_eq!(safe_default_desktop_test_trigger(&word_boundary), None);
+    }
 }
 
 /// Interactive, target-application test. It never sends Enter, and only
