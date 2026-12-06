@@ -31,12 +31,43 @@ const BUILD_INPUT_PATHS: &[&str] = &[
     "gnome-extension",
 ];
 
-fn git_output(root: &Path, arguments: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .args(arguments)
+/// Whether `root` is the top of its own Git checkout (a clone or a linked
+/// worktree). Git searches parent directories, so a source archive unpacked
+/// inside some unrelated repository would otherwise take that repository's
+/// commit and cleanliness as its own.
+fn is_own_repository(root: &Path) -> bool {
+    let Ok(output) = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
         .current_dir(root)
         .output()
-        .ok()?;
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(toplevel) = String::from_utf8(output.stdout) else {
+        return false;
+    };
+    match (fs::canonicalize(toplevel.trim()), fs::canonicalize(root)) {
+        (Ok(toplevel), Ok(root)) => toplevel == root,
+        _ => false,
+    }
+}
+
+/// A git command run in `root`, or `None` when `root` is not its own
+/// repository, so every Git question about an archive goes unanswered.
+fn git_in(root: &Path) -> Option<Command> {
+    if !is_own_repository(root) {
+        return None;
+    }
+    let mut command = Command::new("git");
+    command.current_dir(root);
+    Some(command)
+}
+
+fn git_output(root: &Path, arguments: &[&str]) -> Option<String> {
+    let output = git_in(root)?.args(arguments).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -45,11 +76,11 @@ fn git_output(root: &Path, arguments: &[&str]) -> Option<String> {
 }
 
 fn git_worktree_is_clean(root: &Path) -> bool {
-    Command::new("git")
-        .args(["status", "--porcelain=v1", "--untracked-files=all"])
-        .current_dir(root)
-        .output()
-        .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
+    git_in(root).is_some_and(|mut git| {
+        git.args(["status", "--porcelain=v1", "--untracked-files=all"])
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
+    })
 }
 
 fn ignored_build_inputs(root: &Path) -> Option<Vec<Vec<u8>>> {
@@ -204,11 +235,7 @@ fn source_tree_digest(root: &Path) -> Option<String> {
 }
 
 fn git_bytes(root: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
-    let output = Command::new("git")
-        .args(arguments)
-        .current_dir(root)
-        .output()
-        .ok()?;
+    let output = git_in(root)?.args(arguments).output().ok()?;
     output.status.success().then_some(output.stdout)
 }
 
@@ -352,8 +379,8 @@ pub fn emit() {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_input_watch_paths, build_inputs_are_clean, dirty_source_digest,
-        git_worktree_is_clean, is_exact_release,
+        build_input_watch_paths, build_inputs_are_clean, dirty_source_digest, git_output,
+        git_worktree_is_clean, is_exact_release, is_own_repository,
     };
     use std::{
         fs,
@@ -484,6 +511,39 @@ mod tests {
             output.status.success(),
             "git {arguments:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn an_archive_inside_another_repository_is_not_that_repository() {
+        let repository = TestRepository::new();
+        assert!(is_own_repository(&repository.0));
+        // An unpacked source tree nested in an unrelated checkout.
+        let archive = repository.0.join("vendor/wayexpand-1.3.7");
+        fs::create_dir_all(archive.join("crates")).unwrap();
+        assert!(!is_own_repository(&archive));
+        assert_eq!(
+            git_output(&archive, &["rev-parse", "--short=12", "HEAD"]),
+            None
+        );
+        assert!(!git_worktree_is_clean(&archive));
+        // A linked worktree is its own checkout.
+        let worktree = repository.0.with_extension("worktree");
+        git_ok(
+            &repository.0,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        assert!(is_own_repository(&worktree));
+        assert!(git_output(&worktree, &["rev-parse", "HEAD"]).is_some());
+        git_ok(
+            &repository.0,
+            &["worktree", "remove", "--force", worktree.to_str().unwrap()],
         );
     }
 

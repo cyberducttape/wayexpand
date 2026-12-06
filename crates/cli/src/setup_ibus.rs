@@ -1229,7 +1229,10 @@ fn service_active(service: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn companion_readiness_error(service: UserService, status: &serde_json::Value) -> Option<String> {
+pub(crate) fn companion_readiness_error(
+    service: UserService,
+    status: &serde_json::Value,
+) -> Option<String> {
     let expected_source = match service {
         UserService::Evdev => "evdev",
         UserService::Control => "stdin",
@@ -1294,7 +1297,7 @@ fn companion_status_error(service: UserService) -> Result<()> {
     Ok(())
 }
 
-fn terminal_drop_in() -> Option<PathBuf> {
+pub(crate) fn terminal_drop_in() -> Option<PathBuf> {
     let config_home = env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

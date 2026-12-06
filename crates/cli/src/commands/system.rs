@@ -571,10 +571,15 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         println!("Setup plan declined. No configuration, GNOME extension, input-source, or service changes were made.");
         return Ok(());
     }
+    // One lock for the whole run, taken before the first change: the
+    // configuration, IBus, browser scope and route switch below all happen
+    // under it, so no other setup, recovery or login refresh interleaves.
+    let setup_lock = crate::setup_transaction::acquire_setup_lock()?;
     ensure_setup_configuration(&default_config_path())?;
     let terminals_requested = terminals;
     let evdev_apps_requested = evdev_apps;
     let setup_result = configure_setup_backend(
+        &setup_lock,
         &backend,
         crate::setup_ibus::IbusSetupOptions {
             assume_yes,
@@ -671,6 +676,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         };
         if enable_evdev_scope && real_insertion_verified {
             if let Err(error) = configure_setup_backend(
+                &setup_lock,
                 "ibus",
                 crate::setup_ibus::IbusSetupOptions {
                     assume_yes,

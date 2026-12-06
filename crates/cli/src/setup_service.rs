@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::route_topology::{Selection, Topology};
 use anyhow::{bail, Result};
 use wayexpand_core::{DaemonStatus, CONTROL_STATUS_SCHEMA};
 
@@ -558,14 +559,6 @@ pub(crate) fn remove_session_autostart() -> Result<bool> {
     Ok(true)
 }
 
-/// The capture units a person selects with setup; they conflict with each
-/// other, so at most one is meant to run.
-const CAPTURE_ROUTE_UNITS: [&str; 3] = [
-    "wayexpand.service",
-    "wayexpand-input-method.service",
-    "wayexpand-evdev.service",
-];
-
 /// What the login integration does with the selected route after giving
 /// the manager this session's environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -575,40 +568,48 @@ pub(crate) enum LoginRouteAction {
     /// More than one route is enabled; do not guess which one was meant.
     Ambiguous,
     /// Running with an environment that just changed: restart it.
-    Restart(&'static str),
+    Restart(Topology),
     /// It failed, typically by starting before the session's variables were
     /// available and exhausting its retries: start it again.
-    Recover(&'static str),
+    Recover(Topology),
     /// Healthy, starting, or deliberately stopped: leave it alone.
-    Leave(&'static str, String),
+    Leave(Topology, String),
 }
 
-/// Choose the action from each capture unit's (UnitFileState, ActiveState).
-/// Only the one route the person enabled is ever started: the units
-/// conflict, and the raw-capture unit needs its own explicit consent.
+/// Choose the action from each topology unit's (UnitFileState,
+/// ActiveState) and whether the evdev scope drop-in exists. Only the one
+/// route the person selected is ever started.
 pub(crate) fn login_route_action(
     states: &[(&'static str, String, String)],
+    evdev_scoped: bool,
     environment_changed: bool,
 ) -> LoginRouteAction {
-    let selected = states
+    let enabled = states
         .iter()
         .filter(|(_, unit_file_state, _)| {
             matches!(unit_file_state.as_str(), "enabled" | "enabled-runtime")
         })
+        .map(|(unit, _, _)| *unit)
         .collect::<Vec<_>>();
-    match selected.as_slice() {
-        [] => LoginRouteAction::NoneSelected,
-        [(unit, _, active_state)] => match active_state.as_str() {
-            "active" if environment_changed => LoginRouteAction::Restart(unit),
-            "failed" => LoginRouteAction::Recover(unit),
-            other => LoginRouteAction::Leave(unit, other.to_owned()),
-        },
-        _ => LoginRouteAction::Ambiguous,
+    let topology = match crate::route_topology::select(&enabled, evdev_scoped) {
+        Selection::None => return LoginRouteAction::NoneSelected,
+        Selection::Ambiguous => return LoginRouteAction::Ambiguous,
+        Selection::One(topology) => topology,
+    };
+    let active_state = states
+        .iter()
+        .find(|(unit, _, _)| *unit == topology.unit())
+        .map(|(_, _, active)| active.as_str())
+        .unwrap_or_default();
+    match active_state {
+        "active" if environment_changed => LoginRouteAction::Restart(topology),
+        "failed" => LoginRouteAction::Recover(topology),
+        other => LoginRouteAction::Leave(topology, other.to_owned()),
     }
 }
 
 fn capture_route_states() -> Result<Vec<(&'static str, String, String)>> {
-    CAPTURE_ROUTE_UNITS
+    crate::route_topology::TOPOLOGY_UNITS
         .iter()
         .map(|unit| {
             let output = crate::setup_ibus::command_output(
@@ -709,43 +710,35 @@ impl LoginOutcome {
     }
 }
 
-/// Wait for the route the login refresh started to be served by this
-/// build with its configuration and an output route, allowing time for a
-/// desktop permission prompt.
-fn wait_for_login_route() -> Result<LoginOutcome> {
+/// Wait for the selected topology's daemon to pass the same readiness
+/// checks setup applies to that route (source, backend, build, route and
+/// configuration, or the companion checks), allowing time for a desktop
+/// permission prompt. A daemon serving another route never satisfies them.
+fn wait_for_login_route(topology: Topology) -> Result<LoginOutcome> {
+    let check = crate::route_topology::ReadinessCheck::for_topology(topology)?;
+    let unit = topology.unit();
     let outcome = wait_for_readiness(|| {
-        let Ok(response) = crate::doctor::status::read_daemon_status() else {
-            return ReadinessPoll::Waiting {
+        if unit_failed(unit) {
+            return ReadinessPoll::GaveUp("the service exited".to_owned());
+        }
+        match crate::doctor::status::read_daemon_status() {
+            Ok(response) => check.poll(&response),
+            Err(_) => ReadinessPoll::Waiting {
                 reason: "the daemon did not answer".to_owned(),
                 authorization_required: false,
-            };
-        };
-        let status = DaemonStatus::parse(&response);
-        let ready = status.status_schema() == Some(CONTROL_STATUS_SCHEMA)
-            && crate::doctor::status::build_identities_match(
-                status.field("daemon_commit"),
-                status.field("daemon_version"),
-                crate::build_info::COMMIT,
-                crate::build_info::VERSION,
-            )
-            && status.field("config_state") == Some("ok")
-            && status.bool_field("route_available") == Some(true);
-        if ready {
-            ReadinessPoll::Ready(())
-        } else {
-            ReadinessPoll::Waiting {
-                reason: "the service is not ready".to_owned(),
-                authorization_required: status_awaits_authorization(&status),
-            }
+            },
         }
     })?;
     Ok(match outcome {
         Ok(()) => {
-            println!("The WayExpand service is ready.");
+            println!("{} is ready.", topology.describe());
             LoginOutcome::ServiceReady
         }
-        Err(_) => {
-            println!("The WayExpand service did not become ready; run `wayexpand status`.");
+        Err(reason) => {
+            println!(
+                "{} did not become ready: {reason}; run `wayexpand status`.",
+                topology.describe()
+            );
             LoginOutcome::ServiceNotReady
         }
     })
@@ -757,7 +750,11 @@ fn sync_session_and_recover() -> Result<LoginOutcome> {
         return Ok(LoginOutcome::NoGraphicalSession);
     }
     let changed = sync_session_environment()?;
-    match login_route_action(&capture_route_states()?, changed) {
+    let topology = match login_route_action(
+        &capture_route_states()?,
+        crate::route_topology::evdev_scoped(),
+        changed,
+    ) {
         LoginRouteAction::NoneSelected => {
             println!("No WayExpand route is enabled, so none was started.");
             return Ok(LoginOutcome::NoRouteEnabled);
@@ -765,15 +762,18 @@ fn sync_session_and_recover() -> Result<LoginOutcome> {
         LoginRouteAction::Ambiguous => {
             bail!("more than one WayExpand route is enabled, so the login integration started none of them; run `wayexpand setup` to choose one");
         }
-        LoginRouteAction::Restart(unit) => {
+        LoginRouteAction::Restart(topology) => {
+            let unit = topology.unit();
             if !crate::setup::run_setup_command("systemctl", &["--user", "restart", unit])?
                 .success()
             {
                 bail!("session variables were synchronized, but {unit} could not be restarted; run `wayexpand status` and restart that service manually");
             }
             println!("Restarted {unit} with this session's environment.");
+            topology
         }
-        LoginRouteAction::Recover(unit) => {
+        LoginRouteAction::Recover(topology) => {
+            let unit = topology.unit();
             // reset-failed clears the start-limit counter that a unit which
             // started too early in the login has exhausted.
             let _ = crate::setup::run_setup_command("systemctl", &["--user", "reset-failed", unit]);
@@ -782,12 +782,18 @@ fn sync_session_and_recover() -> Result<LoginOutcome> {
                 bail!("{unit} had failed and could not be started again; check `journalctl --user -u {unit}`");
             }
             println!("Started {unit} again: it had failed before this session's environment was available.");
+            topology
         }
-        LoginRouteAction::Leave(unit, state) => {
-            println!("{unit} is {state}; left it as it is.");
+        LoginRouteAction::Leave(topology, state) => {
+            println!("{} is {state}; left it as it is.", topology.unit());
+            if state != "active" && state != "activating" {
+                // Deliberately stopped: there is no running route to verify.
+                return Ok(LoginOutcome::ServiceNotReady);
+            }
+            topology
         }
-    }
-    wait_for_login_route()
+    };
+    wait_for_login_route(topology)
 }
 
 fn state_directory() -> Option<PathBuf> {
@@ -1429,41 +1435,64 @@ mod tests {
 
     #[test]
     fn the_login_integration_recovers_only_the_selected_failed_route() {
+        use crate::route_topology::Topology;
         let failed = units(&[
-            ("wayexpand.service", "disabled", "inactive"),
             ("wayexpand-input-method.service", "enabled", "failed"),
             ("wayexpand-evdev.service", "disabled", "failed"),
+            ("wayexpand-control.service", "disabled", "inactive"),
         ]);
         // Recovered even when no variable changed.
         assert_eq!(
-            login_route_action(&failed, false),
-            LoginRouteAction::Recover("wayexpand-input-method.service")
+            login_route_action(&failed, false, false),
+            LoginRouteAction::Recover(Topology::InputMethod)
         );
         let running = units(&[("wayexpand-evdev.service", "enabled", "active")]);
         assert_eq!(
-            login_route_action(&running, true),
-            LoginRouteAction::Restart("wayexpand-evdev.service")
+            login_route_action(&running, false, true),
+            LoginRouteAction::Restart(Topology::GlobalEvdev)
         );
         assert_eq!(
-            login_route_action(&running, false),
-            LoginRouteAction::Leave("wayexpand-evdev.service", "active".into())
+            login_route_action(&running, true, true),
+            LoginRouteAction::Restart(Topology::ScopedEvdev)
+        );
+        assert_eq!(
+            login_route_action(&running, false, false),
+            LoginRouteAction::Leave(Topology::GlobalEvdev, "active".into())
         );
         // A deliberately stopped route stays stopped.
         let stopped = units(&[("wayexpand-evdev.service", "enabled", "inactive")]);
         assert!(matches!(
-            login_route_action(&stopped, true),
+            login_route_action(&stopped, false, true),
             LoginRouteAction::Leave(..)
         ));
         let none = units(&[("wayexpand-evdev.service", "disabled", "failed")]);
         assert_eq!(
-            login_route_action(&none, true),
+            login_route_action(&none, false, true),
             LoginRouteAction::NoneSelected
         );
         let two = units(&[
-            ("wayexpand.service", "enabled", "failed"),
+            ("wayexpand-control.service", "enabled", "failed"),
             ("wayexpand-evdev.service", "enabled-runtime", "failed"),
         ]);
-        assert_eq!(login_route_action(&two, true), LoginRouteAction::Ambiguous);
+        assert_eq!(
+            login_route_action(&two, true, true),
+            LoginRouteAction::Ambiguous
+        );
+    }
+
+    #[test]
+    fn the_login_integration_recovers_the_ibus_control_companion() {
+        use crate::route_topology::Topology;
+        // GNOME/KDE IBus setup leaves only the control companion enabled.
+        let ibus = units(&[
+            ("wayexpand-input-method.service", "disabled", "inactive"),
+            ("wayexpand-evdev.service", "disabled", "inactive"),
+            ("wayexpand-control.service", "enabled", "failed"),
+        ]);
+        assert_eq!(
+            login_route_action(&ibus, false, false),
+            LoginRouteAction::Recover(Topology::IbusWithControl)
+        );
     }
 
     #[test]

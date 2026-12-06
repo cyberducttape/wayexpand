@@ -4,6 +4,26 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand setup` takes its per-user lock before its first change and
+  holds it through configuration, IBus, browser scope and the route switch.
+  The lock lives at one path per user (the runtime directory, or the home
+  directory from the password database), whatever `XDG_STATE_HOME` a
+  process was started with.
+- Setup writes a durable "completed" record before reporting success. If
+  that record cannot be written, setup rolls the switch back instead of
+  reporting success. A completed record left behind is removed by the next
+  run and never undone. Journal renames and removals also flush their
+  directory, so the record survives a machine crash.
+- A rollback restores persistent and runtime enablement exactly. A unit that
+  was enabled only for this boot no longer stays enabled for good, and
+  systemd's reported state is checked afterwards.
+- The login refresh works from the route setup selected: Input Method,
+  global evdev, application-scoped evdev, or IBus with its control
+  companion. It no longer treats the stdin test harness as a route. It
+  checks readiness with the same checks setup applies to that route, so a
+  daemon serving a different route cannot satisfy it.
+- A WayExpand source archive unpacked inside an unrelated Git repository no
+  longer takes that repository's commit or cleanliness as its own.
 - A cancellation that arrives after setup's route became ready but before it
   committed now rolls the change back. One that arrives while the commit is
   being written is reported as too late, and the GUI no longer says the
