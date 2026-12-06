@@ -834,6 +834,9 @@ jobs:
         run: |
           python3 scripts/check-gnome-acceptance-matrix.py
           python3 scripts/test-gnome-acceptance-matrix.py
+      - name: Build the IBus engine for system component registration
+        if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
+        run: cargo build --locked --quiet -p wayexpand-backend-ibus --bin wayexpand-ibus
       - name: Register the test engine through the system IBus component path
         if: needs.change-scope.outputs.ibus == 'true' || needs.change-scope.outputs.gnome_extension == 'true'
         run: |
