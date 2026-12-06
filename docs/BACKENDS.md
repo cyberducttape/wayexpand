@@ -534,12 +534,29 @@ to `/dev/uinput`. The default backend selection is unchanged.
 `--backend=xtest` types through the X server's XTEST extension and is used
 only in an X11 session, where it is the output for the `x11-evdev-xtest`
 route. Keys are chosen from the keymap compiled from `_XKB_RULES_NAMES` and
-the current XKB group; when that keymap disagrees with the server's core key
-mapping, output refuses rather than guessing. Characters not on the layout
-are typed through up to eight spare keycodes that are remapped for the
-character and cleared afterwards; without spare keycodes such text is
-refused. Replacement is best effort: deleting the trigger and typing the
-text are separate key events, and X11 lets any client observe them.
+the current XKB group; setup compares its symbols in every server XKB group
+and level and checks the Shift/Level3 modifier assignments. If the published
+names do not describe the live server keymap, setup and output refuse rather
+than guessing. Characters not on the layout
+are typed through up to eight spare keycodes, which WayExpand remaps for
+further characters once a short reuse delay has passed. Before each remap it
+checks, with the X server briefly grabbed, that the keycode is still empty or
+still holds WayExpand's own mapping, so no other client can change it between
+the check and the change; it remembers the original mapping and restores it
+on shutdown, under the same check, only if the server still has the mapping
+WayExpand assigned. A keycode another client has claimed is never used or
+restored again. Without an available spare, such text is refused. The grab
+does not cover typing: if another client remaps a spare after WayExpand
+mapped it and before the X server delivers the key, the application can
+receive that client's symbol. X11 offers no lock that closes this without
+holding the server for the whole expansion, so the route stays
+experimental.
+Because the mapping is server-wide, a forced kill can bypass cleanup and
+leave a temporary mapping until the X server resets. Replacement is best
+effort: deleting the trigger and typing the text are separate key events, and
+X11 lets any client observe them. XTEST request errors are checked in bounded
+batches, each attributed to its own request; successful delivery to the X server still does not prove that the
+focused application inserted the text.
 
 Focus on X11 comes from `crates/backend-x11`'s EWMH tracker, which needs a
 window manager that lists `_NET_ACTIVE_WINDOW` in `_NET_SUPPORTED`.

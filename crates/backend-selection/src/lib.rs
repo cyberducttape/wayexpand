@@ -150,6 +150,8 @@ pub struct Capabilities {
     pub has_direct_libei_socket: bool,
     pub has_dev_input: bool,
     pub has_window_tracker: bool,
+    /// X11 XTEST/XKEYBOARD output and active layout have been probed.
+    pub has_x11_output: bool,
     pub compositor: Compositor,
 }
 
@@ -430,13 +432,17 @@ pub fn probe_capabilities() -> Capabilities {
     // the daemon report the same capability.
     let has_window_tracker =
         WindowTrackerKind::for_session().is_some_and(|kind| kind.probe().is_ok());
+    let compositor = Compositor::detect();
+    let has_x11_output =
+        compositor == Compositor::X11 && wayexpand_backend_x11::probe_output().is_ok();
     let capabilities = Capabilities {
         has_input_method_v2,
         has_virtual_keyboard,
         has_direct_libei_socket,
         has_dev_input,
         has_window_tracker,
-        compositor: Compositor::detect(),
+        has_x11_output,
+        compositor,
     };
     debug!(?capabilities, "probed backend capabilities");
     capabilities
@@ -698,6 +704,7 @@ mod tests {
             has_direct_libei_socket,
             has_dev_input,
             has_window_tracker: false,
+            has_x11_output: false,
             compositor: Compositor::Gnome,
         }
     }
@@ -982,6 +989,8 @@ mod tests {
         let mut x11 = capabilities(false, false, false);
         x11.compositor = Compositor::X11;
         x11.has_dev_input = true;
+        x11.has_x11_output = true;
+        x11.has_window_tracker = true;
         assert_eq!(default_evdev_output(&x11), InjectorBackend::Xtest);
         assert_eq!(
             WindowTrackerKind::for_compositor(Compositor::X11),
@@ -1013,6 +1022,19 @@ mod tests {
         assert_eq!(route.standing, RouteStanding::Unavailable);
         assert_eq!(parse_backend("xtest"), Ok(InjectorBackend::Xtest));
         assert_eq!(route_id_for("evdev", "xtest"), "x11-evdev-xtest");
+
+        let mut unprobed_x11 = x11.clone();
+        unprobed_x11.has_x11_output = false;
+        let blocked = plan_routes(&unprobed_x11, true, allow_all);
+        assert_eq!(
+            blocked
+                .routes
+                .iter()
+                .find(|route| route.contract.id == "x11-evdev-xtest")
+                .unwrap()
+                .standing,
+            RouteStanding::Unavailable
+        );
     }
 
     #[test]

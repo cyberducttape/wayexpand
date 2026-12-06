@@ -189,11 +189,13 @@ fn doctor_protocol_probe_report_distinguishes_available_and_missing_globals() {
     // X11 has no Wayland display; its EWMH tracker is still probed.
     let x11 = wayexpand_backend_selection::Capabilities {
         has_window_tracker: true,
+        has_x11_output: true,
         compositor: wayexpand_backend_selection::Compositor::X11,
         ..Default::default()
     };
     let probes = protocol_probe_report(&x11, false);
     assert_eq!(probes["x11_window_tracker"]["status"], "available");
+    assert_eq!(probes["x11_xtest_output"]["status"], "available");
     assert_eq!(probes["input_method_v2"]["status"], "not_applicable");
     let untracked = wayexpand_backend_selection::Capabilities {
         compositor: wayexpand_backend_selection::Compositor::X11,
@@ -201,6 +203,10 @@ fn doctor_protocol_probe_report_distinguishes_available_and_missing_globals() {
     };
     assert_eq!(
         protocol_probe_report(&untracked, false)["x11_window_tracker"]["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        protocol_probe_report(&untracked, false)["x11_xtest_output"]["status"],
         "unavailable"
     );
 }
@@ -1546,6 +1552,7 @@ fn setup_modes_do_not_promote_unavailable_paths() {
         has_direct_libei_socket: false,
         has_dev_input: false,
         has_window_tracker: false,
+        has_x11_output: false,
         compositor: wayexpand_backend_selection::Compositor::Gnome,
     };
     let policy = OrganizationPolicy::default();
