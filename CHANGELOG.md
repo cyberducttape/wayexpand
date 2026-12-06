@@ -9,6 +9,18 @@ All notable changes to WayExpand are documented here.
   A), or a window losing and regaining keyboard confirmation, that the
   daemon sees as one coalesced update still invalidates insert targets
   issued before it.
+- X11 output reports a typed character or erased grapheme as delivered only
+  after the X server confirms that every XTEST request for it succeeded. When
+  a request fails mid-batch, progress stops at the last confirmed unit
+  instead of counting keys that were only sent. Each unit is recorded before
+  the periodic batch sync can confirm it, so none confirmed at that sync is
+  left uncounted.
+- X11 output types more characters missing from the layout than it has spare
+  keycodes again: it refused to remap the spares it had already mapped, so a
+  snippet with a ninth such character, or later snippets, failed after the
+  trigger was erased. Remapping and cleanup now check ownership with the X
+  server briefly grabbed, and an XTEST request the server rejects is reported
+  instead of being discarded as an event.
 - The replacement guard counts a focused window as exact only when the
   tracker confirms it owns the keyboard, not merely because it has an
   instance ID. A window that keeps its identity but loses that confirmation

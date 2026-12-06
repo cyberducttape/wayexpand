@@ -681,7 +681,11 @@ simulated on stdin. No physical X11 session has been tested.
 - `{clipboard}` reads the Wayland clipboard and fails closed on X11.
 - XTest output is not atomic (`best_effort` replacement). Characters missing
   from the layout are typed through spare keycodes, which other X clients
-  briefly see in the key mapping.
+  briefly see in the key mapping. WayExpand verifies spare mappings under a
+  short server grab before each remap and restores them only while it still
+  owns the mapping. Another client remapping a spare between that remap and
+  the key's delivery can still change the typed symbol. A forced kill can
+  bypass cleanup until the X server resets.
 - X11 is outside the Wayland certification contract in
   `compositor-matrix.json` and is not a certification target.
 
