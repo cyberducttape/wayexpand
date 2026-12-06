@@ -10,7 +10,6 @@ use std::{
     time::{Duration, Instant},
 };
 use toml_edit::DocumentMut;
-use wayexpand_backend_ibus::engine_available as ibus_engine_available;
 use wayexpand_backend_selection::{
     plan_routes, probe_capabilities, recommended_route, Capabilities, RecommendedRoute, RoutePlan,
 };
@@ -145,13 +144,11 @@ pub(crate) struct PickerShortcut {
     pub keys: Option<String>,
 }
 
-/// The `wayexpand` CLI installed beside this binary (release archives and
-/// development builds), else whatever `wayexpand` is on PATH.
+/// The `wayexpand` CLI, found as every WayExpand program is found: beside
+/// this binary first, then the per-user installation, the system directories
+/// and PATH. A graphical session's PATH need not include ~/.local/bin.
 pub(crate) fn cli_executable() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("wayexpand")))
-        .filter(|path| path.is_file())
+    wayexpand_core::find_wayexpand_executable("wayexpand")
         .unwrap_or_else(|| PathBuf::from("wayexpand"))
 }
 
@@ -1030,14 +1027,16 @@ fn run_diagnostics(config_path: PathBuf, announce: bool) -> DiagnosticsSnapshot 
         .spawn(move || run_installation_audit(&audit_config_path));
     let backend_status = discover_backends();
     let selection_capabilities = probe_capabilities();
-    let ibus_available = ibus_engine_available();
+    // The same readiness the CLI's setup uses: an installed but not yet
+    // registered engine stays selectable, because setup registers it.
+    let ibus = wayexpand_backend_ibus::readiness();
     let policy = wayexpand_core::load_organization_policy().ok();
     let recommended_route = policy.as_ref().and_then(|policy| {
-        recommended_route(&selection_capabilities, ibus_available, |route| {
+        recommended_route(&selection_capabilities, ibus, |route| {
             wayexpand_backend_selection::route_allowed_by_policy(policy, route)
         })
     });
-    let route_plan = plan_routes(&selection_capabilities, ibus_available, |route| {
+    let route_plan = plan_routes(&selection_capabilities, ibus, |route| {
         policy.as_ref().is_some_and(|policy| {
             wayexpand_backend_selection::route_allowed_by_policy(policy, route)
         })

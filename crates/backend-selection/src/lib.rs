@@ -27,8 +27,9 @@ pub use routes::{
     recommended_route, resolve_route, route_allowed_by_policy, route_allowed_by_policy_in,
     route_contract_by_id, route_contract_for, route_id_for, setup_backend_allowed,
     setup_backend_allowed_in, AssessmentEvidence, BackendAssessment, BackendLimitation,
-    DesktopIntegrationProfile, PlannedRoute, PortalAuthorization, PortalProgress, RecommendedRoute,
-    ResolvedRoute, RouteBackend, RouteContract, RoutePlan, RouteStanding, SensitiveFieldSupport,
+    DesktopIntegrationProfile, IbusReadiness, PlannedRoute, PortalAuthorization, PortalProgress,
+    RecommendedRoute, ResolvedRoute, RouteBackend, RouteContract, RoutePlan, RouteStanding,
+    SensitiveFieldSupport,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1174,6 +1175,48 @@ mod tests {
         // A certified IBus would outrank an experimental input-method.
         let certified_ibus = (false, false, 1u8);
         assert!(certified_ibus < route_rank(input_method));
+    }
+
+    #[test]
+    fn an_installable_ibus_engine_stays_selectable_without_claiming_registration() {
+        // A fresh GNOME install: no input-method-v2, no raw input, IBus and
+        // the engine installed but the component not yet where IBus reads it.
+        // Setup provides the rest, so the GUI and CLI must both offer IBus.
+        let capabilities = capabilities(false, false, false);
+        for readiness in [IbusReadiness::Installable, IbusReadiness::NeedsRegistration] {
+            let plan = plan_routes(&capabilities, readiness, allow_all);
+            assert_eq!(
+                plan.recommended().map(|route| route.contract().id.as_str()),
+                Some("ibus"),
+                "{readiness:?}"
+            );
+            let ibus = plan
+                .routes
+                .iter()
+                .find(|route| route.contract.id == "ibus")
+                .unwrap();
+            assert_eq!(ibus.assessment.installed, AssessmentEvidence::Yes);
+            assert_eq!(
+                ibus.assessment.supported,
+                AssessmentEvidence::RequiresAction
+            );
+            assert!(ibus.assessment.requires_user_action);
+        }
+        let registered = plan_routes(&capabilities, IbusReadiness::Registered, allow_all);
+        let ibus = registered
+            .routes
+            .iter()
+            .find(|route| route.contract.id == "ibus")
+            .unwrap();
+        assert_eq!(ibus.assessment.supported, AssessmentEvidence::Yes);
+        let missing = plan_routes(&capabilities, IbusReadiness::Unavailable, allow_all);
+        assert_eq!(missing.recommended(), None);
+        let ibus = missing
+            .routes
+            .iter()
+            .find(|route| route.contract.id == "ibus")
+            .unwrap();
+        assert_eq!(ibus.standing, RouteStanding::Unavailable);
     }
 
     #[test]

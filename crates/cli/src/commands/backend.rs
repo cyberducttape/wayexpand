@@ -37,10 +37,11 @@ fn backend_list_command(arguments: Vec<String>) -> Result<()> {
     };
     let capabilities = probe_capabilities();
     let policy = load_policy()?;
-    let plan =
-        wayexpand_backend_selection::plan_routes(&capabilities, ibus_engine_available(), |route| {
-            route_allowed_by_policy(&policy, route)
-        });
+    let plan = wayexpand_backend_selection::plan_routes(
+        &capabilities,
+        wayexpand_backend_ibus::readiness(),
+        |route| route_allowed_by_policy(&policy, route),
+    );
     let routes = plan
         .routes
         .iter()

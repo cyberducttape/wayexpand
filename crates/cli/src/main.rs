@@ -60,9 +60,7 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use wayexpand_backend_ibus::{
-    engine_available as ibus_engine_available, engine_installed as ibus_engine_installed,
-};
+use wayexpand_backend_ibus::engine_available as ibus_engine_available;
 use wayexpand_backend_input_method::InputMethodSource;
 use wayexpand_backend_libei::{portal_token_path, reset_portal_token};
 use wayexpand_backend_selection::{

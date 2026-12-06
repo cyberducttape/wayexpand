@@ -1208,12 +1208,9 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     // Setup can provision a missing registry entry. Prefer filesystem and
     // executable evidence here so the preflight does not start an IBus client
     // merely to decide whether IBus is a possible setup route.
-    let ibus_available = crate::setup_ibus::setup_route_available()
-        || wayexpand_backend_ibus::engine_installed()
-        || wayexpand_backend_ibus::engine_available();
-    let recommendation =
-        crate::setup::recommended_setup_backend_with_ibus(&caps, ibus_available, &policy);
-    let route_plan = wayexpand_backend_selection::plan_routes(&caps, ibus_available, |route| {
+    let ibus = wayexpand_backend_ibus::readiness();
+    let recommendation = crate::setup::recommended_setup_backend_with_ibus(&caps, ibus, &policy);
+    let route_plan = wayexpand_backend_selection::plan_routes(&caps, ibus, |route| {
         wayexpand_backend_selection::route_allowed_by_policy(&policy, route)
     });
     let ibus_report = wayexpand_backend_ibus::chain::diagnose();

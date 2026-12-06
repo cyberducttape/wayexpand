@@ -715,19 +715,18 @@ mod gnome {
         Ok(())
     }
 
-    /// `wayexpand-gui --picker` when the GUI is on PATH; otherwise the GUI
-    /// installed beside this CLI. GNOME runs the command without a shell.
+    /// `wayexpand-gui --picker` for a GUI in a system directory; otherwise the
+    /// installed GUI by absolute path. GNOME Shell runs the command without a
+    /// shell and with its own PATH, which need not include ~/.local/bin even
+    /// when this CLI's does.
     fn picker_command() -> String {
-        let on_path = std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|dir| dir.join("wayexpand-gui").is_file())
-        });
-        if on_path {
+        let Some(gui) = wayexpand_core::find_wayexpand_executable("wayexpand-gui") else {
+            return PICKER_COMMAND.to_owned();
+        };
+        if wayexpand_core::in_system_bin_dir(&gui) {
             return PICKER_COMMAND.to_owned();
         }
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("wayexpand-gui")))
-            .filter(|gui| gui.is_file())
+        Some(gui)
             .and_then(|gui| gui.to_str().map(|gui| format!("{gui} --picker")))
             .filter(|command| !command.contains('\''))
             .unwrap_or_else(|| PICKER_COMMAND.to_owned())
