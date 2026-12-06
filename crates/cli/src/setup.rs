@@ -283,7 +283,17 @@ pub(crate) fn configure_setup_backend(
     _lock: &crate::setup_transaction::SetupLock,
     backend: &str,
     options: crate::setup_ibus::IbusSetupOptions,
+    test_trigger: Option<&str>,
 ) -> Result<()> {
+    let needs_first_run_trial = match backend {
+        "input-method" => true,
+        "evdev" => !options.real_insertion_verified,
+        "ibus" => !options.real_insertion_verified,
+        _ => false,
+    };
+    if needs_first_run_trial && test_trigger.is_none() {
+        bail!("WX-SETUP-TEST-001: no enabled harmless static expansion is available for the required first-run insertion test; add one before switching routes");
+    }
     if options.terminals && backend != "ibus" {
         bail!("--terminals only applies beside the IBus route (`--backend ibus`)");
     }
@@ -291,13 +301,17 @@ pub(crate) fn configure_setup_backend(
         bail!("--evdev-apps requires an IBus or evdev route");
     }
     match backend {
-        "ibus" => crate::setup_ibus::configure_ibus(options)?,
+        "ibus" => return crate::setup_ibus::configure_ibus(options, test_trigger),
         "input-method" => {
             println!("Input Method v2 setup: protocol discovery does not establish portal availability, authorization, EIS connection, or verified injection.");
             if libei_portal_candidate() {
                 println!("A desktop portal may request authorization when the service connects.");
             }
-            start_route_service("wayexpand-input-method.service", "input-method")?
+            start_route_service(
+                "wayexpand-input-method.service",
+                "input-method",
+                test_trigger,
+            )?
         }
         "evdev" => {
             println!("Compatibility mode: Maximum");
@@ -329,14 +343,32 @@ pub(crate) fn configure_setup_backend(
                 );
             }
             if options.evdev_apps {
-                crate::setup_ibus::configure_evdev_apps_only()?;
+                crate::setup_ibus::configure_evdev_apps_only(test_trigger)?;
+                return Ok(());
             } else {
-                start_route_service("wayexpand-evdev.service", "evdev")?;
+                start_route_service("wayexpand-evdev.service", "evdev", test_trigger)?;
             }
         }
         _ => bail!("unknown setup backend {backend:?}; choose ibus, input-method, or evdev"),
     }
     Ok(())
+}
+
+/// A route trial commits only after the real desktop test reports an exact,
+/// user-confirmed insertion. Keeping this gate injectable makes its outcome
+/// contract testable without a compositor session.
+pub(crate) fn verify_route_trial(
+    trigger: &str,
+    verify: impl FnOnce(&str) -> Result<crate::commands::debug::DesktopTestResult>,
+) -> Result<()> {
+    match verify(trigger)? {
+        crate::commands::debug::DesktopTestResult::Verified => Ok(()),
+        crate::commands::debug::DesktopTestResult::NotTested
+        | crate::commands::debug::DesktopTestResult::Failed
+        | crate::commands::debug::DesktopTestResult::AwaitingReview => {
+            bail!("WX-SETUP-TEST-002: first-run insertion was not verified")
+        }
+    }
 }
 
 /// The marker `wayexpand-evdev.service` requires through
@@ -417,7 +449,11 @@ pub(crate) fn enable_user_service(service: &str) -> Result<()> {
 /// `expected_source` with an output route. Every change is journaled first
 /// (see `setup_transaction`), and a failure or cancellation reverses only
 /// the changes that were made.
-fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
+fn start_route_service(
+    service: &str,
+    expected_source: &str,
+    test_trigger: Option<&str>,
+) -> Result<()> {
     use crate::setup_transaction::{
         snapshot_route_services, CommitOutcome, RouteJournal, RouteTransaction, ServedRoute, Step,
     };
@@ -476,6 +512,12 @@ fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
                 println!("Disabled {unit}: {service} replaces it.");
             }
         }
+        let trigger = test_trigger.ok_or_else(|| {
+            anyhow::anyhow!("no harmless static expansion is available for the required first-run insertion test; the previous route will be restored")
+        })?;
+        println!("The new route is ready. It will replace the previous route only after a real expansion is confirmed.");
+        verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)
+            .context("restoring the previous route after an unverified setup trial")?;
         Ok(())
     })();
     match result {
@@ -542,7 +584,7 @@ pub(crate) fn expected_setup_route(
 
 #[cfg(test)]
 mod timeout_tests {
-    use super::setup_command_timeout;
+    use super::{setup_command_timeout, verify_route_trial};
     use std::time::Duration;
 
     #[test]
@@ -567,5 +609,34 @@ mod timeout_tests {
             setup_command_timeout("pkexec", &["/usr/bin/install", "-D"]),
             Duration::from_secs(300)
         );
+    }
+
+    #[test]
+    fn setup_trial_commits_only_an_exactly_verified_result() {
+        let mut received_trigger = None;
+        verify_route_trial(";;hello", |trigger| {
+            received_trigger = Some(trigger.to_owned());
+            Ok(crate::commands::debug::DesktopTestResult::Verified)
+        })
+        .unwrap();
+        assert_eq!(received_trigger.as_deref(), Some(";;hello"));
+
+        for result in [
+            crate::commands::debug::DesktopTestResult::NotTested,
+            crate::commands::debug::DesktopTestResult::Failed,
+            crate::commands::debug::DesktopTestResult::AwaitingReview,
+        ] {
+            let error = verify_route_trial(";;hello", |_| Ok(result)).unwrap_err();
+            assert!(error.to_string().contains("WX-SETUP-TEST-002"));
+        }
+    }
+
+    #[test]
+    fn setup_trial_propagates_test_errors_without_treating_them_as_success() {
+        let error = verify_route_trial(";;hello", |_| {
+            Err(anyhow::anyhow!("synthetic desktop test failure"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("synthetic desktop test failure"));
     }
 }

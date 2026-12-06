@@ -625,6 +625,8 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         bail!("WX-GNOME-SHELL-UNSUPPORTED-001: IBus setup cannot continue on this GNOME Shell version");
     }
     ensure_setup_configuration(&default_config_path())?;
+    let test_config = Config::load(default_config_path())?;
+    let test_trigger = setup_test_trigger(&test_config);
     let terminals_requested = terminals;
     let evdev_apps_requested = evdev_apps;
     let setup_result = configure_setup_backend(
@@ -641,10 +643,14 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             real_insertion_verified: false,
             install_system_integration,
         },
+        test_trigger.as_deref(),
     );
-    if let Err(error) = setup_result {
-        eprintln!("SETUP RESULT: ACTION REQUIRED");
-        return Err(error);
+    match setup_result {
+        Ok(()) => {}
+        Err(error) => {
+            eprintln!("SETUP RESULT: ACTION REQUIRED");
+            return Err(error);
+        }
     }
     if backend == "ibus" && resume_pending {
         wayexpand_core::clear_gnome_ibus_setup_resume(&config_path).map_err(|error| {
@@ -653,62 +659,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             )
         })?;
     }
-    let test_config = Config::load(default_config_path())?;
-    let test_trigger = setup_test_trigger(&test_config);
-    let mut desktop_test_result = crate::commands::debug::DesktopTestResult::NotTested;
-    if let Some(test_trigger) = test_trigger.as_deref() {
-        let quoted_trigger = crate::commands::shell_single_quote(test_trigger);
-        let preview_command = runnable_cli_command(&format!("preview {quoted_trigger}"));
-        let test_command = runnable_cli_command(&format!("debug --test {quoted_trigger}"));
-        if assume_yes {
-            println!("Activation completed. Real application insertion: NOT TESTED.");
-            println!("Review the expected text first with `{preview_command}`.");
-            println!("Next: run `{test_command}` in a disposable text field and confirm the replacement.");
-        } else if crate::prompt_yes_no(
-            &format!("Activation checks completed; real insertion is not yet verified. Run the optional test with {test_trigger:?} now? [Y/n] "),
-            true,
-        )? {
-            println!("Review the expected text first with `{preview_command}`.");
-            desktop_test_result = match crate::commands::debug::desktop_test(test_trigger) {
-                Ok(result) => result,
-                Err(error) => {
-                    eprintln!("SETUP RESULT: ACTION REQUIRED");
-                    return Err(error);
-                }
-            };
-        } else {
-            println!("Activation completed. Real application insertion: NOT TESTED.");
-            println!("Review the expected text first with `{preview_command}`.");
-            println!("Next: run `{test_command}` in a disposable text field and confirm the replacement.");
-        }
-    } else {
-        println!("Activation completed. No enabled, safe-to-test expansion is configured; real application insertion remains NOT TESTED.");
-        let preview_command = runnable_cli_command("preview 'TRIGGER'");
-        let test_command = runnable_cli_command("debug --test 'TRIGGER'");
-        println!("Setup is configured, but insertion is unverified. In the GUI, open Test Expansion to create a dedicated harmless snippet and verify it. From the CLI, replace `TRIGGER` below with the exact trigger and keep the quotes so punctuation such as `;` is passed safely: `{preview_command}`, then `{test_command}` in a disposable field.");
-    }
-    if desktop_test_result == crate::commands::debug::DesktopTestResult::Failed {
-        println!("SETUP RESULT: ACTION REQUIRED");
-        println!("The real application test did not verify an exact insertion. Follow the reported stage and do not retry blindly.");
-        bail!("WX-SETUP-TEST-002: the real application insertion test failed or was not confirmed");
-    }
-    let real_insertion_verified =
-        desktop_test_result == crate::commands::debug::DesktopTestResult::Verified;
-    if real_insertion_verified {
-        println!("SETUP RESULT: WORKING");
-        println!("A real expansion was user-confirmed in the tested application. Other applications and persistence across logout remain unverified.");
-    } else {
-        println!("SETUP RESULT: CONFIGURED, AWAITING TEST");
-        if test_trigger.is_some() {
-            if let Some(test_trigger) = test_trigger.as_deref() {
-                let quoted_trigger = crate::commands::shell_single_quote(test_trigger);
-                let preview_command = runnable_cli_command(&format!("preview {quoted_trigger}"));
-                let test_command = runnable_cli_command(&format!("debug --test {quoted_trigger}"));
-                println!("Review the expected text first with `{preview_command}`.");
-                println!("Next: run `{test_command}` in a disposable text field and confirm the replacement.");
-            }
-        }
-    }
+    let real_insertion_verified = true;
+    println!("SETUP RESULT: WORKING");
+    println!("A real expansion was user-confirmed in the tested application. Other applications and persistence across logout remain unverified.");
     if backend == "ibus" {
         let enable_evdev_scope = if real_insertion_verified
             && !terminals_requested
@@ -735,6 +688,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                     real_insertion_verified: true,
                     install_system_integration,
                 },
+                None,
             ) {
                 eprintln!("SETUP RESULT: WORKING (core IBus); optional evdev app fallback: ACTION REQUIRED.");
                 return Err(error);
