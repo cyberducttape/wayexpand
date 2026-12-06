@@ -54,7 +54,8 @@ pub use backend::{
     InjectorErrorKind, InputSource, InputSourceCapabilities, InputSourceError, KeyEventState,
     OutputCheckpoint, OutputProgress, ProcessIdentityState, ReplacementAdmission,
     ReplacementDelivery, ReplacementGuarantee, TextInjector, WindowIdentitySource, WindowTracker,
-    WindowTrackerError, WindowUpdateReceiver, WindowUpdateSendError, WindowUpdateSender,
+    WindowTrackerError, WindowUpdate, WindowUpdateReceiver, WindowUpdateSendError,
+    WindowUpdateSender,
 };
 pub use capabilities::{all_capabilities, Capabilities, TextMethod};
 pub use clipboard_policy::{
