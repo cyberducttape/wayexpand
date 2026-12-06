@@ -290,11 +290,21 @@ mod tests {
         let guard = crate::assurance::GuardState::default();
         let (sender, receiver) = window_update_channel();
         guard.set_witness(Some(receiver.focus_witness()));
-        sender.send(window("window-a")).unwrap();
+        sender
+            .send_with_identity(
+                window("window-a"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         let (_, original_stamp) = receiver.try_recv_stamped().unwrap();
         guard.set_stamp(original_stamp);
 
-        sender.send(window("window-b")).unwrap();
+        sender
+            .send_with_identity(
+                window("window-b"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         let (_, new_stamp) = receiver.try_recv_stamped().unwrap();
         assert_eq!(guard.focus(), FocusCheck::Changed);
 
