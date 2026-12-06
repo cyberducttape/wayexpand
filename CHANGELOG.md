@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The replacement guard counts a focused window as exact only when the
+  tracker confirms it owns the keyboard, not merely because it has an
+  instance ID. A window that keeps its identity but loses that confirmation
+  (for example a COSMIC, labwc or Wayfire toplevel while a launcher holds
+  the keyboard) is treated as a focus change, so a replacement already in
+  progress is refused before its next erase.
 - The daemon decides whether the focused window is a verified insertion
   target from the tracker event that reported it. The tracker used to
   publish its identity source separately from the window, and the daemon

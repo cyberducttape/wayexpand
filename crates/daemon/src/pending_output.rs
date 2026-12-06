@@ -2056,7 +2056,12 @@ mod tests {
         let (sender, receiver) = window_update_channel();
         guard.set_witness(Some(receiver.focus_witness()));
         // The reactor last applied window w1: the trigger was typed there.
-        sender.send(window("w1")).unwrap();
+        sender
+            .send_with_identity(
+                window("w1"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
         let mut harness = Harness::guarded(Arc::clone(&guard));
         harness.daemon.window_tracker =
@@ -2083,7 +2088,12 @@ mod tests {
         // Focus moves to w2 while it types. Pending-output turns must not
         // apply the change: that would restamp the guard to w2, and the
         // queued transaction would then pass its focus check in w2.
-        sender.send(window("w2")).unwrap();
+        sender
+            .send_with_identity(
+                window("w2"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         for _ in 0..3 {
             harness.daemon.service_pending_output().unwrap();
         }
@@ -2122,7 +2132,12 @@ mod tests {
         guard.set_mode(CompatibilityMode::TrackedFocus);
         let (sender, receiver) = window_update_channel();
         guard.set_witness(Some(receiver.focus_witness()));
-        sender.send(window("w1")).unwrap();
+        sender
+            .send_with_identity(
+                window("w1"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
         let mut harness = Harness::guarded(Arc::clone(&guard));
         harness.daemon.window_tracker =
@@ -2158,8 +2173,18 @@ mod tests {
         // Focus crosses to another window and back after matching but before
         // the output worker starts. The live tracker witness advances while
         // the reactor still holds the original focus stamp.
-        sender.send(window("w2")).unwrap();
-        sender.send(window("w1")).unwrap();
+        sender
+            .send_with_identity(
+                window("w2"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
+        sender
+            .send_with_identity(
+                window("w1"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         harness
             .daemon
             .start_output(
@@ -2198,7 +2223,12 @@ mod tests {
         guard.set_mode(CompatibilityMode::TrackedFocus);
         let (sender, receiver) = window_update_channel();
         guard.set_witness(Some(receiver.focus_witness()));
-        sender.send(window("w1")).unwrap();
+        sender
+            .send_with_identity(
+                window("w1"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.set_stamp(receiver.try_recv_stamped().unwrap().1);
         let mut harness = Harness::guarded(Arc::clone(&guard));
         harness.daemon.window_tracker =
@@ -2233,7 +2263,12 @@ mod tests {
         // not yet reached the reactor. Publish a new live focus stamp without
         // draining it into the engine, as happens while pending output is
         // serviced.
-        sender.send(window("w2")).unwrap();
+        sender
+            .send_with_identity(
+                window("w2"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         harness.open_insert_gate();
         harness.run_until_resolved();
 
