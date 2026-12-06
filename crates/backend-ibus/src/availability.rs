@@ -71,6 +71,45 @@ pub fn engine_available() -> bool {
     runtime_executables_present() && ibus_registry_contains_engine()
 }
 
+/// Return whether the current installation has the executables needed to
+/// provision the IBus component, even when the running IBus registry has not
+/// registered it yet. Setup can install the component manifest and refresh
+/// IBus, so route planning must not treat this state as unsupported.
+pub fn engine_setup_available() -> bool {
+    executable_in_path("ibus") && engine_executable_path().is_some()
+}
+
+/// Locate the IBus engine installed beside this executable, falling back to
+/// PATH for development and package layouts that expose companion tools that
+/// way. Desktop launchers commonly omit `~/.local/bin`, so PATH alone is not
+/// enough for a self-contained per-user installation.
+pub fn engine_executable_path() -> Option<PathBuf> {
+    engine_executable_path_from(
+        env::current_exe().ok().as_deref(),
+        env::var_os("PATH").as_deref(),
+    )
+}
+
+fn engine_executable_path_from(
+    current_executable: Option<&std::path::Path>,
+    path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let sibling = current_executable
+        .and_then(std::path::Path::parent)
+        .map(|directory| directory.join("wayexpand-ibus"));
+    if let Some(path) = sibling.filter(|path| is_executable(path)) {
+        return Some(path);
+    }
+    env::split_paths(path?)
+        .map(|directory| directory.join("wayexpand-ibus"))
+        .find(|candidate| is_executable(candidate))
+}
+
+fn is_executable(path: &std::path::Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
 /// Return whether the WayExpand component is installed where ibus-daemon
 /// loads components, so restarting IBus can register it.
 ///
@@ -93,7 +132,7 @@ pub fn global_engine_selected() -> bool {
 }
 
 fn runtime_executables_present() -> bool {
-    executable_in_path("ibus") && executable_in_path("wayexpand-ibus")
+    executable_in_path("ibus") && engine_executable_path().is_some()
 }
 
 pub(crate) fn ibus_registry_contains_engine() -> bool {
@@ -236,9 +275,59 @@ mod tests {
     use std::{ffi::OsStr, path::PathBuf};
 
     use super::{
-        component_directories_for, drain_registry_output, registry_command_contains_engine,
-        registry_output_contains_engine, set_nonblocking, MAX_IBUS_REGISTRY_OUTPUT_BYTES,
+        component_directories_for, drain_registry_output, engine_executable_path_from,
+        registry_command_contains_engine, registry_output_contains_engine, set_nonblocking,
+        MAX_IBUS_REGISTRY_OUTPUT_BYTES,
     };
+
+    #[cfg(unix)]
+    fn executable_fixture(directory: &std::path::Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(directory).unwrap();
+        let executable = directory.join("wayexpand-ibus");
+        std::fs::write(&executable, b"test executable").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable
+    }
+
+    #[cfg(unix)]
+    fn fixture_directory(label: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "wayexpand-ibus-path-{label}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_binary_lookup_finds_the_sibling_without_path_setup() {
+        let directory = fixture_directory("sibling");
+        let current = directory.join("wayexpand-gui");
+        let expected = executable_fixture(&directory);
+        assert_eq!(
+            engine_executable_path_from(Some(&current), None),
+            Some(expected)
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_binary_lookup_falls_back_to_path_when_no_sibling_exists() {
+        let executable_directory = fixture_directory("path");
+        let expected = executable_fixture(&executable_directory);
+        let current_directory = fixture_directory("current");
+        let current = current_directory.join("wayexpand");
+        assert_eq!(
+            engine_executable_path_from(Some(&current), Some(executable_directory.as_os_str())),
+            Some(expected)
+        );
+        std::fs::remove_dir_all(executable_directory).unwrap();
+    }
 
     #[test]
     fn registry_output_is_bounded_and_requires_the_engine_name() {

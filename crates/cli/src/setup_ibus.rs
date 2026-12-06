@@ -170,7 +170,7 @@ pub(crate) fn command_output(program: &str, arguments: &[&str]) -> Option<String
 /// IBus integration. This is intentionally separate from live IBus readiness:
 /// setup can register a missing component and refresh an existing session.
 pub(crate) fn setup_route_available() -> bool {
-    executable_on_path("ibus") && engine_binary().is_some()
+    wayexpand_backend_ibus::engine_setup_available()
 }
 
 /// Return bounded stdout and the exit status. Some IBus commands print the
@@ -804,14 +804,7 @@ fn write_private_staging_file(prefix: &str, bytes: &[u8]) -> Result<PrivateStagi
 }
 
 fn engine_binary() -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|directory| directory.join("wayexpand-ibus"))
-        .find(|candidate| {
-            fs::metadata(candidate).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
+    wayexpand_backend_ibus::engine_executable_path()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

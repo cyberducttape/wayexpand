@@ -202,7 +202,8 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
         crate::setup::recommended_setup_backend_with_ibus(
             &capabilities,
             wayexpand_backend_ibus::engine_available()
-                || wayexpand_backend_ibus::engine_installed(),
+                || wayexpand_backend_ibus::engine_installed()
+                || wayexpand_backend_ibus::engine_setup_available(),
             policy,
         )
     });
