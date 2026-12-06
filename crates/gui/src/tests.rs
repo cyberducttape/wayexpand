@@ -81,6 +81,7 @@ fn route_recommendation_preserves_ibus_topology() {
 
     let capabilities = Capabilities {
         has_dev_input: true,
+        dev_input_permission_required: false,
         has_direct_libei_socket: true,
         ..Capabilities::default()
     };
@@ -190,6 +191,7 @@ fn route_recommendation_reports_capture_and_insertion_independently() {
         .expect("catalog contains the KDE compatibility route");
     let kde = Capabilities {
         has_dev_input: true,
+        dev_input_permission_required: false,
         compositor: Compositor::KdePlasma,
         ..Capabilities::default()
     };
@@ -206,6 +208,7 @@ fn route_recommendation_reports_capture_and_insertion_independently() {
         wayexpand_backend_selection::route_contract_by_id("sway-evdev-wlroots").unwrap();
     let sway = Capabilities {
         has_dev_input: true,
+        dev_input_permission_required: false,
         compositor: Compositor::Sway,
         ..Capabilities::default()
     };

@@ -473,6 +473,9 @@ impl StateData {
         // prevents stale text from being processed across activation,
         // deactivation, or a sensitive-field transition.
         if matches!(event, InputEvent::FocusChanged { .. }) {
+            // A matcher reset ends every earlier input transaction, including
+            // keys deferred behind queued events.
+            self.deferred_grab.clear();
             clear_input_events(&mut self.events);
             // Preserve queued virtual transitions, then release every key
             // still held before the focus transition reaches the daemon.

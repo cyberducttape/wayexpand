@@ -1551,6 +1551,7 @@ fn setup_modes_do_not_promote_unavailable_paths() {
         has_virtual_keyboard: true,
         has_direct_libei_socket: false,
         has_dev_input: false,
+        dev_input_permission_required: false,
         has_window_tracker: false,
         has_x11_output: false,
         compositor: wayexpand_backend_selection::Compositor::Gnome,
@@ -1599,11 +1600,31 @@ fn setup_modes_do_not_promote_unavailable_paths() {
 }
 
 #[test]
+fn maximum_setup_offers_permission_guidance_for_raw_input() {
+    let permission_pending = wayexpand_backend_selection::Capabilities {
+        has_virtual_keyboard: true,
+        dev_input_permission_required: true,
+        compositor: wayexpand_backend_selection::Compositor::Sway,
+        ..Default::default()
+    };
+    assert_eq!(
+        setup_backend_for_mode(
+            "maximum",
+            &permission_pending,
+            &OrganizationPolicy::default()
+        )
+        .unwrap(),
+        "evdev"
+    );
+}
+
+#[test]
 fn setup_modes_respect_runtime_backend_policy_names() {
     let capabilities = wayexpand_backend_selection::Capabilities {
         has_input_method_v2: true,
         has_direct_libei_socket: true,
         has_dev_input: true,
+        dev_input_permission_required: false,
         ..Default::default()
     };
     // Input-method-v2 cannot run without its key pass-through (libei
@@ -1691,6 +1712,7 @@ fn recommended_mode_never_selects_evdev_even_when_available() {
     let capabilities = wayexpand_backend_selection::Capabilities {
         has_direct_libei_socket: true,
         has_dev_input: true,
+        dev_input_permission_required: false,
         ..Default::default()
     };
     let recommendation = recommended_setup_backend(&capabilities, &OrganizationPolicy::default());
@@ -1724,6 +1746,18 @@ fn capture_readiness_never_promotes_a_probe_to_verified() {
             "a protocol or IBus probe succeeded; live client typing is not verified"
         )
     );
+}
+
+#[test]
+fn capture_readiness_reports_raw_keyboard_permission_as_an_optional_action() {
+    let capabilities = wayexpand_backend_selection::Capabilities {
+        dev_input_permission_required: true,
+        ..Default::default()
+    };
+    let (state, detail) = capture_readiness(&capabilities, false, &OrganizationPolicy::default());
+    assert_eq!(state, "permission-required");
+    assert!(detail.contains("explicit active-seat permission"));
+    assert!(detail.contains("password fields"));
 }
 
 #[test]
@@ -1812,6 +1846,7 @@ fn capture_readiness_hides_policy_disallowed_paths() {
         has_virtual_keyboard: true,
         has_direct_libei_socket: true,
         has_dev_input: true,
+        dev_input_permission_required: false,
         ..Default::default()
     };
     let policy = OrganizationPolicy {
