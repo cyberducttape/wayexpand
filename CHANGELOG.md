@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Quick insert's focus generation now advances whenever the core focus stamp
+  moves, not only when the final window differs. A focus round trip (A → B →
+  A), or a window losing and regaining keyboard confirmation, that the
+  daemon sees as one coalesced update still invalidates insert targets
+  issued before it.
 - X11 output reports a typed character or erased grapheme as delivered only
   after the X server confirms that every XTEST request for it succeeded. When
   a request fails mid-batch, progress stops at the last confirmed unit
