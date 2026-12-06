@@ -2436,6 +2436,7 @@ fn next_matcher_event(
             }
         }
         if state.deferred_grab.is_empty() {
+            state.emergency_passthrough = false;
             return None;
         }
         protocol::replay_deferred_grab_input(state, output);
@@ -2504,28 +2505,45 @@ fn a_trigger_and_the_next_key_in_one_dispatch_expand_in_order() {
 }
 
 #[test]
-fn deferred_grab_overflow_resets_matching_and_recovers_for_fresh_input() {
+fn deferred_grab_overflow_resets_matching_and_passes_backlog_through() {
     let mut state = normal_grab_state();
     state.queue_event(InputEvent::TextChar('a'));
     let output = RecordingGrabOutput::default();
 
-    for _ in 0..=MAX_QUEUED_EVENTS {
-        protocol::receive_grab_input(&mut state, &output, protocol::GrabInput::MalformedKey);
+    for index in 0..MAX_QUEUED_EVENTS {
+        protocol::receive_grab_input(
+            &mut state,
+            &output,
+            protocol::GrabInput::Key {
+                key: 30,
+                key_state: if index % 2 == 0 {
+                    wl_keyboard::KeyState::Pressed
+                } else {
+                    wl_keyboard::KeyState::Released
+                },
+            },
+        );
     }
 
-    assert!(state.deferred_grab.is_empty());
+    assert_eq!(state.deferred_grab.len(), MAX_QUEUED_EVENTS);
+    assert!(state.emergency_passthrough);
     assert!(state.error.is_none());
-    assert!(matches!(
-        state.events.back(),
-        Some(InputEvent::FocusChanged { .. })
-    ));
+    assert_eq!(state.events.front(), Some(&InputEvent::Reset));
 
     let mut injector = recording_injector();
-    assert!(matches!(
+    assert_eq!(
         next_matcher_event(&mut state, &output, &mut injector),
-        Some(InputEvent::FocusChanged { .. })
-    ));
+        Some(InputEvent::Reset)
+    );
+    while next_matcher_event(&mut state, &output, &mut injector).is_some() {}
     assert!(state.error.is_none());
+    assert!(state.deferred_grab.is_empty());
+    assert!(!state.emergency_passthrough);
+    assert_eq!(injector.events.len(), MAX_QUEUED_EVENTS);
+    assert!(injector
+        .events
+        .chunks_exact(2)
+        .all(|pair| { pair == [(30, KeyEventState::Pressed), (30, KeyEventState::Released)] }));
 
     // After the reset is observed, a new key enters the ordinary path.
     receive_tap(&mut state, &output, 18);
@@ -2535,6 +2553,24 @@ fn deferred_grab_overflow_resets_matching_and_recovers_for_fresh_input() {
         .any(|event| matches!(event, InputEvent::TextChar('e'))));
     assert!(state.deferred_grab.len() <= MAX_QUEUED_EVENTS);
     let _ = injector;
+}
+
+#[test]
+fn emergency_passthrough_still_has_a_hard_queue_bound() {
+    let mut state = normal_grab_state();
+    state.queue_event(InputEvent::TextChar('a'));
+    let output = RecordingGrabOutput::default();
+
+    for _ in 0..=MAX_QUEUED_EVENTS {
+        protocol::receive_grab_input(&mut state, &output, protocol::GrabInput::MalformedKey);
+    }
+
+    assert_eq!(state.deferred_grab.len(), MAX_QUEUED_EVENTS);
+    let error = state.error.expect("exhaustion is reported to the source");
+    assert!(error.is_retryable());
+    assert!(error
+        .to_string()
+        .contains("emergency keyboard queue overflow"));
 }
 
 #[test]
@@ -2849,9 +2885,11 @@ fn an_overflow_at_a_focus_change_leaves_no_stale_output_or_held_keys() {
     state.surrounding_text = surrounding("");
     let output = RecordingGrabOutput::default();
     let mut injector = recording_injector();
-    // Enter pending, then the deferred queue overflows behind it.
+    // Enter pending, then the deferred queue reaches emergency mode. Before
+    // its backlog is delivered, the old focus disappears; no queued key may
+    // reach the new focus.
     tap(&mut state, &output, 28);
-    for _ in 0..=MAX_QUEUED_EVENTS {
+    for _ in 0..MAX_QUEUED_EVENTS {
         protocol::receive_grab_input(
             &mut state,
             &output,
@@ -2861,6 +2899,8 @@ fn an_overflow_at_a_focus_change_leaves_no_stale_output_or_held_keys() {
             },
         );
     }
+    assert!(state.emergency_passthrough);
+    protocol::discard_deferred_at_boundary(&mut state);
     while next_matcher_event(&mut state, &output, &mut injector).is_some() {}
     assert!(
         !injector.events.contains(&(28, KeyEventState::Pressed)),
@@ -2870,4 +2910,5 @@ fn an_overflow_at_a_focus_change_leaves_no_stale_output_or_held_keys() {
     assert!(output.commits.borrow().is_empty());
     assert!(state.virtual_held_keys.is_empty());
     assert!(state.deferred_grab.is_empty());
+    assert!(!state.emergency_passthrough);
 }

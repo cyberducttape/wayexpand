@@ -379,26 +379,46 @@ pub(super) fn receive_grab_input(
     // acknowledged the reset, and it then belongs to the new context.
     // Dropping it instead would lose what the user typed in the new field.
     if !state.events.is_empty() || !state.deferred_grab.is_empty() {
-        if state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
-            let discarded_events = state.deferred_grab.len() + 1;
-            state.deferred_grab.push_back(input);
-            retire_deferred_grab_input(state);
-            tracing::warn!(
-                code = "input_method_deferred_queue_overflow",
-                discarded_events,
+        if state.emergency_passthrough && state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
+            tracing::error!(
+                code = "input_method_emergency_queue_overflow",
                 limit = super::MAX_QUEUED_EVENTS,
-                "deferred keyboard input discarded; matcher reset and capture remains active"
+                "emergency keyboard queue exhausted; input method is failing closed"
             );
-            // The grab is exclusive, so overflow cannot safely be handled by
-            // dropping an arbitrary prefix and continuing the same trigger.
-            // Reset the matcher and release virtual keys, but keep the input
-            // method alive for fresh input after this bounded loss.
-            state.queue_event(crate::InputEvent::FocusChanged {
-                sensitive: state.sensitive_content,
+            state.error = Some(InputMethodError::PassThrough {
+                message: format!(
+                    "emergency keyboard queue overflow (max {} events)",
+                    super::MAX_QUEUED_EVENTS
+                ),
+                retryable: true,
             });
             return;
         }
+        // Reserve a bounded slot for the current event. If this fills the
+        // queue, stop matching the backlog and pass it to the client in order
+        // after a matcher reset. It is discarded instead if a policy boundary
+        // arrives first, so no old-field text can cross into a new field.
         state.deferred_grab.push_back(input);
+        if !state.emergency_passthrough && state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
+            state.emergency_passthrough = true;
+            state.key_repeat = None;
+            super::reset_local_composition(state);
+            super::clear_input_events(&mut state.events);
+            // Preserve already queued virtual-key transitions before the
+            // deferred raw events. Reset the matcher first, then drain every
+            // transition through the same bounded pass-through queue.
+            state.events.push_back(crate::InputEvent::Reset);
+            let pending = state.pending_key_pass_through.len();
+            for _ in 0..pending {
+                state.events.push_back(crate::InputEvent::Reset);
+            }
+            tracing::warn!(
+                code = "input_method_emergency_passthrough",
+                deferred_events = state.deferred_grab.len(),
+                limit = super::MAX_QUEUED_EVENTS,
+                "matcher reset; forwarding deferred keyboard input without expansion"
+            );
+        }
         return;
     }
     apply_grab_input(state, output, input);
@@ -409,9 +429,62 @@ pub(super) fn receive_grab_input(
 pub(super) fn replay_deferred_grab_input(state: &mut StateData, output: &impl GrabOutput) {
     while state.events.is_empty() && state.error.is_none() {
         let Some(input) = state.deferred_grab.pop_front() else {
+            state.emergency_passthrough = false;
             return;
         };
-        apply_grab_input(state, output, input);
+        if state.emergency_passthrough {
+            pass_emergency_grab_input(state, input);
+        } else {
+            apply_grab_input(state, output, input);
+        }
+    }
+}
+
+/// Forward one deferred key without interpreting it as text. This mode is
+/// entered only after resetting the matcher; any focus/sensitivity boundary
+/// clears the deferred queue before this function can deliver it.
+fn pass_emergency_grab_input(state: &mut StateData, input: GrabInput) {
+    match input {
+        GrabInput::Key { key, key_state } => {
+            if !matches!(
+                key_state,
+                wl_keyboard::KeyState::Pressed | wl_keyboard::KeyState::Released
+            ) {
+                return;
+            }
+            let modifiers = state
+                .keyboard_state
+                .as_ref()
+                .map(active_modifiers)
+                .unwrap_or_default();
+            if let Some(keyboard_state) = state.keyboard_state.as_mut() {
+                let _ = key_action_and_update(keyboard_state, key, key_state);
+            }
+            state.queue_virtual_key_event_as(
+                key,
+                modifiers,
+                match key_state {
+                    wl_keyboard::KeyState::Pressed => KeyEventState::Pressed,
+                    wl_keyboard::KeyState::Released => KeyEventState::Released,
+                    _ => unreachable!(),
+                },
+                PassThroughMatcher::Quiet,
+                PassThroughSurrounding::Invalidate,
+            );
+        }
+        GrabInput::Modifiers {
+            depressed,
+            latched,
+            locked,
+            group,
+            keymap_generation,
+        } => apply_modifiers(state, depressed, latched, locked, group, keymap_generation),
+        GrabInput::MalformedKey => {
+            tracing::warn!(
+                code = "input_method_malformed_emergency_key",
+                "malformed grabbed key could not be passed through"
+            );
+        }
     }
 }
 

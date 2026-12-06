@@ -314,6 +314,10 @@ struct StateData {
     /// an earlier event, in arrival order. See
     /// [`protocol::receive_grab_input`].
     deferred_grab: VecDeque<protocol::GrabInput>,
+    /// After deferred-input pressure, forward the bounded backlog through
+    /// the virtual keyboard without matching it. A policy boundary retires
+    /// this queue before it can reach another focus target.
+    emergency_passthrough: bool,
     /// Incremented for every keymap the grab announces. Modifier masks and
     /// layout groups mean something only relative to one keymap, so held
     /// modifier updates carry the generation they arrived under.
@@ -374,6 +378,7 @@ impl StateData {
             virtual_keyboard_keymap_ready: Arc::new(AtomicBool::new(false)),
             events: VecDeque::new(),
             deferred_grab: VecDeque::new(),
+            emergency_passthrough: false,
             keymap_generation: 0,
             keyboard_state: None,
             surrounding_text: None,
@@ -478,6 +483,14 @@ impl StateData {
         // prevents stale text from being processed across activation,
         // deactivation, or a sensitive-field transition.
         if matches!(event, InputEvent::FocusChanged { .. }) {
+            if self.emergency_passthrough && !self.deferred_grab.is_empty() {
+                tracing::warn!(
+                    code = "input_method_emergency_input_retired_at_boundary",
+                    deferred_events = self.deferred_grab.len(),
+                    "emergency keyboard input retired at a focus or sensitivity boundary"
+                );
+            }
+            self.emergency_passthrough = false;
             // A matcher reset ends every earlier input transaction, including
             // keys deferred behind queued events (their modifier state is
             // kept).
@@ -1414,6 +1427,7 @@ impl InputMethodSource {
                 continue;
             }
             if self.state.deferred_grab.is_empty() {
+                self.state.emergency_passthrough = false;
                 return Ok(None);
             }
             protocol::replay_deferred_grab_input(
