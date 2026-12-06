@@ -536,10 +536,16 @@ only in an X11 session, where it is the output for the `x11-evdev-xtest`
 route. Keys are chosen from the keymap compiled from `_XKB_RULES_NAMES` and
 the current XKB group; when that keymap disagrees with the server's core key
 mapping, output refuses rather than guessing. Characters not on the layout
-are typed through up to eight spare keycodes that are remapped for the
-character and cleared afterwards; without spare keycodes such text is
-refused. Replacement is best effort: deleting the trigger and typing the
-text are separate key events, and X11 lets any client observe them.
+are typed through up to eight spare keycodes. WayExpand rechecks that a
+keycode is still unassigned before using it, remembers its original mapping,
+and restores that mapping on shutdown only if the server still has the
+mapping WayExpand assigned. Without an available spare, such text is refused.
+Because the mapping is server-wide, a forced kill can bypass cleanup and
+leave a temporary mapping until the X server resets. Replacement is best
+effort: deleting the trigger and typing the text are separate key events, and
+X11 lets any client observe them. XTEST request errors are checked in bounded
+batches; successful delivery to the X server still does not prove that the
+focused application inserted the text.
 
 Focus on X11 comes from `crates/backend-x11`'s EWMH tracker, which needs a
 window manager that lists `_NET_ACTIVE_WINDOW` in `_NET_SUPPORTED`.

@@ -7,7 +7,9 @@
 //! mapping) that character's keysym for a while, as xdotool does. X clients
 //! read a changed mapping lazily, after the key event, so a spare is not
 //! given a new character until [`SPARE_REUSE_DELAY`] after its last key
-//! press; spares are cleared again when the injector is dropped.
+//! press. Original rows are restored on drop only while the current row
+//! still matches WayExpand's assignment. A forced process kill can bypass
+//! cleanup and leave a temporary mapping until the X server resets.
 
 use std::{
     collections::HashMap,
@@ -16,7 +18,7 @@ use std::{
 
 use wayexpand_core::{InjectorCapabilities, InjectorError, OutputCheckpoint, TextInjector};
 use x11rb::{
-    connection::Connection as _,
+    connection::{Connection as _, RequestConnection as _, SequenceNumber},
     protocol::{
         xkb::{self, ConnectionExt as _},
         xproto::{self, ConnectionExt as _, ModMask, Window},
@@ -64,8 +66,11 @@ struct Layout {
 
 struct Spare {
     keycode: u8,
+    original_mapping: Vec<u32>,
     ch: Option<char>,
+    assigned_mapping: Option<[u32; 2]>,
     last_used: Option<Instant>,
+    available: bool,
 }
 
 pub struct XTestInjector {
@@ -74,6 +79,7 @@ pub struct XTestInjector {
     layout_source: LayoutSource,
     layout: Option<Layout>,
     spares: Vec<Spare>,
+    pending_xtest: Vec<SequenceNumber>,
     checkpoint: Option<OutputCheckpoint>,
     progress: usize,
     unsynced: usize,
@@ -95,20 +101,14 @@ impl XTestInjector {
         if !reply.supported {
             return Err(X11Error::MissingExtension("XKEYBOARD"));
         }
-        let spares = spare_keycodes(&conn)?
-            .into_iter()
-            .map(|keycode| Spare {
-                keycode,
-                ch: None,
-                last_used: None,
-            })
-            .collect();
+        let spares = spare_keycodes(&conn)?;
         Ok(Self {
             conn,
             root,
             layout_source,
             layout: None,
             spares,
+            pending_xtest: Vec::new(),
             checkpoint: None,
             progress: 0,
             unsynced: 0,
@@ -153,15 +153,18 @@ impl XTestInjector {
         Ok(())
     }
 
-    fn key(&self, keycode: u8, press: bool) -> Result<(), InjectorError> {
+    fn key(&mut self, keycode: u8, press: bool) -> Result<(), InjectorError> {
         let kind = if press {
             xproto::KEY_PRESS_EVENT
         } else {
             xproto::KEY_RELEASE_EVENT
         };
-        self.conn
+        let cookie = self
+            .conn
             .xtest_fake_input(kind, keycode, x11rb::CURRENT_TIME, self.root, 0, 0, 0)
             .map_err(protocol)?;
+        self.pending_xtest.push(cookie.sequence_number());
+        drop(cookie);
         Ok(())
     }
 
@@ -173,7 +176,15 @@ impl XTestInjector {
             .reply()
             .map_err(protocol)?;
         self.unsynced = 0;
-        Ok(())
+        let mut first_error = None;
+        for sequence in self.pending_xtest.drain(..) {
+            if let Err(error) = self.conn.check_for_error(sequence) {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), |error| Err(protocol(error)))
     }
 
     fn tap(
@@ -205,38 +216,121 @@ impl XTestInjector {
 
     /// A spare keycode typing `ch`, mapping one if needed.
     fn spare_for(&mut self, ch: char) -> Result<u8, InjectorError> {
-        if let Some(spare) = self.spares.iter_mut().find(|spare| spare.ch == Some(ch)) {
+        let matching = self
+            .spares
+            .iter()
+            .enumerate()
+            .filter(|(_, spare)| spare.available && spare.ch == Some(ch))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        for index in matching {
+            let expected = self.spares[index]
+                .assigned_mapping
+                .expect("a mapped spare has an owned mapping");
+            let current =
+                current_keysyms(&self.conn, self.spares[index].keycode).map_err(protocol)?;
+            if mapping_is_owned(&current, expected) {
+                self.spares[index].last_used = Some(Instant::now());
+                return Ok(self.spares[index].keycode);
+            }
+            // A layout manager or another client changed this keycode. Never
+            // emit a key against a mapping we no longer own, and never restore
+            // over the new owner's mapping.
+            self.spares[index].ch = None;
+            self.spares[index].assigned_mapping = None;
+            self.spares[index].available = false;
+        }
+
+        loop {
+            // Prefer the spare idle longest (or never used), but revalidate it
+            // immediately before changing the server-wide mapping.
+            let Some(index) = (0..self.spares.len())
+                .filter(|&index| self.spares[index].available)
+                .min_by_key(|&index| self.spares[index].last_used)
+            else {
+                return Err(error(format!(
+                    "the active layout cannot type U+{:04X}; all X server spare keycodes are in use",
+                    ch as u32
+                )));
+            };
+            if let Some(last_used) = self.spares[index].last_used {
+                let free_at = last_used + SPARE_REUSE_DELAY;
+                let now = Instant::now();
+                if free_at > now {
+                    self.sync()?;
+                    std::thread::sleep(free_at - now);
+                }
+            }
+
+            let keycode = self.spares[index].keycode;
+            let current = current_keysyms(&self.conn, keycode).map_err(protocol)?;
+            if !mapping_is_unassigned(&current) {
+                self.spares[index].available = false;
+                continue;
+            }
+
+            let keysym = keysym_for(ch);
+            let assigned = [keysym, keysym];
+            self.conn
+                .change_keyboard_mapping(1, keycode, 2, &assigned)
+                .map_err(protocol)?
+                .check()
+                .map_err(protocol)?;
+            let current = current_keysyms(&self.conn, keycode).map_err(protocol)?;
+            if !mapping_is_owned(&current, assigned) {
+                self.spares[index].available = false;
+                continue;
+            }
+            let spare = &mut self.spares[index];
+            spare.ch = Some(ch);
+            spare.assigned_mapping = Some(assigned);
             spare.last_used = Some(Instant::now());
-            return Ok(spare.keycode);
+            return Ok(keycode);
         }
+    }
+
+    /// Refresh spare ownership in one X11 round trip. This runs during
+    /// preflight so an external mapping change is caught before the trigger
+    /// has been erased.
+    fn refresh_spare_states(&mut self) -> Result<(), InjectorError> {
         if self.spares.is_empty() {
-            return Err(error(format!(
-                "the active layout cannot type U+{:04X} and the X server has no spare keycode",
-                ch as u32
-            )));
+            return Ok(());
         }
-        // The spare idle longest (or never used).
-        let index = (0..self.spares.len())
-            .min_by_key(|&index| self.spares[index].last_used)
-            .expect("spares is not empty");
-        if let Some(last_used) = self.spares[index].last_used {
-            let free_at = last_used + SPARE_REUSE_DELAY;
-            let now = Instant::now();
-            if free_at > now {
-                self.sync()?;
-                std::thread::sleep(free_at - now);
+        let setup = self.conn.setup();
+        let min_keycode = setup.min_keycode;
+        let count = setup.max_keycode - setup.min_keycode + 1;
+        let mapping = self
+            .conn
+            .get_keyboard_mapping(min_keycode, count)
+            .map_err(protocol)?
+            .reply()
+            .map_err(protocol)?;
+        let per_keycode = usize::from(mapping.keysyms_per_keycode).max(1);
+        for spare in &mut self.spares {
+            let offset = usize::from(spare.keycode - min_keycode);
+            let start = offset.saturating_mul(per_keycode);
+            let Some(current) = mapping.keysyms.get(start..start + per_keycode) else {
+                spare.available = false;
+                continue;
+            };
+            if spare
+                .assigned_mapping
+                .is_some_and(|assigned| mapping_is_owned(current, assigned))
+            {
+                spare.available = true;
+            } else if mapping_is_unassigned(current) {
+                spare.ch = None;
+                spare.assigned_mapping = None;
+                spare.available = true;
+            } else {
+                // Do not reuse or later restore a keycode another client or
+                // layout manager has claimed.
+                spare.ch = None;
+                spare.assigned_mapping = None;
+                spare.available = false;
             }
         }
-        let keysym = keysym_for(ch);
-        let keycode = self.spares[index].keycode;
-        self.conn
-            .change_keyboard_mapping(1, keycode, 2, &[keysym, keysym])
-            .map_err(protocol)?;
-        self.sync()?;
-        let spare = &mut self.spares[index];
-        spare.ch = Some(ch);
-        spare.last_used = Some(Instant::now());
-        Ok(keycode)
+        Ok(())
     }
 
     fn type_text(&mut self, text: &str) -> Result<(), InjectorError> {
@@ -277,15 +371,65 @@ impl XTestInjector {
     }
 
     fn clear_spares(&mut self) {
-        let used: Vec<u8> = self
-            .spares
-            .iter_mut()
-            .filter_map(|spare| spare.ch.take().map(|_| spare.keycode))
-            .collect();
-        for keycode in used {
-            let _ = self.conn.change_keyboard_mapping(1, keycode, 2, &[0, 0]);
+        if let Err(error) = self.sync() {
+            tracing::warn!(%error, "X11 output had an unchecked request error during shutdown");
         }
-        let _ = self.conn.flush();
+        // Give slow X clients the same grace period used before reassigning
+        // a spare, so they can resolve the key event using its assigned map.
+        if let Some(restore_after) = self
+            .spares
+            .iter()
+            .filter(|spare| spare.assigned_mapping.is_some())
+            .filter_map(|spare| spare.last_used)
+            .map(|last_used| last_used + SPARE_REUSE_DELAY)
+            .max()
+        {
+            let now = Instant::now();
+            if restore_after > now {
+                std::thread::sleep(restore_after - now);
+            }
+        }
+        for spare in &mut self.spares {
+            let Some(assigned) = spare.assigned_mapping else {
+                continue;
+            };
+            let per_keycode = match u8::try_from(spare.original_mapping.len()) {
+                Ok(per_keycode) => per_keycode,
+                Err(error) => {
+                    tracing::warn!(keycode = spare.keycode, %error, "cannot restore X11 key mapping: original row is too wide");
+                    continue;
+                }
+            };
+            let current = match current_keysyms(&self.conn, spare.keycode) {
+                Ok(current) => current,
+                Err(error) => {
+                    tracing::warn!(keycode = spare.keycode, %error, "cannot inspect X11 key mapping during cleanup");
+                    continue;
+                }
+            };
+            if !mapping_is_owned(&current, assigned) {
+                continue;
+            }
+            match self
+                .conn
+                .change_keyboard_mapping(1, spare.keycode, per_keycode, &spare.original_mapping)
+                .map_err(protocol)
+                .and_then(|cookie| cookie.check().map_err(protocol))
+            {
+                Ok(()) => {
+                    spare.ch = None;
+                    spare.assigned_mapping = None;
+                }
+                Err(error) => {
+                    tracing::warn!(keycode = spare.keycode, %error, "could not restore original X11 key mapping");
+                }
+            }
+        }
+        if let Ok(cookie) = self.conn.get_input_focus() {
+            if let Err(error) = cookie.reply() {
+                tracing::warn!(%error, "X11 did not acknowledge key mapping cleanup");
+            }
+        }
     }
 }
 
@@ -296,7 +440,7 @@ impl Drop for XTestInjector {
 }
 
 /// Keycodes with no symbol in the server's mapping.
-fn spare_keycodes(conn: &RustConnection) -> Result<Vec<u8>, X11Error> {
+fn spare_keycodes(conn: &RustConnection) -> Result<Vec<Spare>, X11Error> {
     let setup = conn.setup();
     let (min, max) = (setup.min_keycode, setup.max_keycode);
     let mapping = conn.get_keyboard_mapping(min, max - min + 1)?.reply()?;
@@ -305,11 +449,37 @@ fn spare_keycodes(conn: &RustConnection) -> Result<Vec<u8>, X11Error> {
         .keysyms
         .chunks(per)
         .zip(min..=max)
-        .filter(|(syms, _)| syms.iter().all(|&sym| sym == 0))
-        .map(|(_, keycode)| keycode)
+        .filter(|(syms, _)| mapping_is_unassigned(syms))
+        .map(|(syms, keycode)| Spare {
+            keycode,
+            original_mapping: syms.to_vec(),
+            ch: None,
+            assigned_mapping: None,
+            last_used: None,
+            available: true,
+        })
         // Keep a few for other tools (xdotool picks the same way).
         .take(8)
         .collect())
+}
+
+fn current_keysyms(conn: &RustConnection, keycode: u8) -> Result<Vec<u32>, X11Error> {
+    let mapping = conn.get_keyboard_mapping(keycode, 1)?.reply()?;
+    let per_keycode = usize::from(mapping.keysyms_per_keycode).max(1);
+    Ok(mapping.keysyms.into_iter().take(per_keycode).collect())
+}
+
+fn mapping_is_unassigned(mapping: &[u32]) -> bool {
+    !mapping.is_empty() && mapping.iter().all(|&keysym| keysym == 0)
+}
+
+/// XChangeKeyboardMapping may pad a row to the server's current mapping
+/// width. Only the two symbols WayExpand assigned and zero padding establish
+/// ownership; any additional symbol means another client changed the row.
+fn mapping_is_owned(current: &[u32], assigned: [u32; 2]) -> bool {
+    current.len() >= assigned.len()
+        && current[..assigned.len()] == assigned
+        && current[assigned.len()..].iter().all(|&keysym| keysym == 0)
 }
 
 fn keysym_for(ch: char) -> u32 {
@@ -447,10 +617,15 @@ impl TextInjector for XTestInjector {
         {
             return Err(error("text contains a control character"));
         }
-        let layout = self.layout();
-        if self.spares.is_empty() && text.chars().any(|ch| !layout.chars.contains_key(&ch)) {
+        let has_unsupported = text
+            .chars()
+            .any(|ch| !self.layout().chars.contains_key(&ch));
+        if has_unsupported {
+            self.refresh_spare_states()?;
+        }
+        if !self.spares.iter().any(|spare| spare.available) && has_unsupported {
             return Err(error(
-                "text contains a character unavailable on the active layout",
+                "text contains a character unavailable on the active layout and no unclaimed X server keycode is available",
             ));
         }
         Ok(())
@@ -557,5 +732,23 @@ mod tests {
         assert_eq!(keysym_for('a'), 0x61);
         assert_eq!(keysym_for('é'), 0xe9);
         assert_eq!(keysym_for('東'), 0x0100_6771);
+    }
+
+    #[test]
+    fn spare_mapping_must_still_be_empty_before_assignment() {
+        assert!(mapping_is_unassigned(&[0, 0]));
+        assert!(mapping_is_unassigned(&[0, 0, 0, 0]));
+        assert!(!mapping_is_unassigned(&[]));
+        assert!(!mapping_is_unassigned(&[0, 0x61]));
+    }
+
+    #[test]
+    fn cleanup_only_recognizes_the_mapping_wayexpand_assigned() {
+        let assigned = [0xe9, 0xe9];
+        assert!(mapping_is_owned(&assigned, assigned));
+        assert!(mapping_is_owned(&[0xe9, 0xe9, 0, 0], assigned));
+        assert!(!mapping_is_owned(&[0x61, 0x61], assigned));
+        assert!(!mapping_is_owned(&[0xe9, 0x61], assigned));
+        assert!(!mapping_is_owned(&[0xe9, 0xe9, 0x62], assigned));
     }
 }
