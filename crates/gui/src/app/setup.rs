@@ -6,6 +6,7 @@ use std::{
     os::fd::AsRawFd,
     os::unix::ffi::OsStringExt,
     process::{ChildStderr, ChildStdout},
+    sync::Mutex,
 };
 use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
 
@@ -146,9 +147,17 @@ fn redact_setup_text(text: &str) -> String {
     redacted
 }
 
+fn visible_setup_output(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("WAYEXPAND_SETUP_PROGRESS="))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn setup_failure_report(stdout: &[u8], stderr: &[u8], reason: &str) -> String {
-    let stdout = String::from_utf8_lossy(stdout);
-    let stderr = String::from_utf8_lossy(stderr);
+    let stdout = visible_setup_output(stdout);
+    let stderr = visible_setup_output(stderr);
     let combined = format!("{stdout}\n{stderr}\n{reason}");
     let summary = if reason == "Setup cancelled" {
         "Setup was cancelled."
@@ -946,6 +955,8 @@ impl GuiApp {
         let worker_is_setup = is_setup;
         let worker_is_setup_preflight = is_setup_preflight;
         let worker_config_path = self.path.clone();
+        let task_progress = Arc::new(Mutex::new(None));
+        let worker_progress = Arc::clone(&task_progress);
         let cli = runtime::cli_executable();
         let spawned = thread::Builder::new()
             .name("wayexpand-cli-task".into())
@@ -982,6 +993,7 @@ impl GuiApp {
                     let mut stderr_bytes = Vec::new();
                     let mut stdout_eof = false;
                     let mut stderr_eof = false;
+                    let mut permission_progress_seen = false;
                     let deadline = Instant::now() + SETUP_TIMEOUT;
                     let status = loop {
                         if !stdout_eof {
@@ -989,6 +1001,20 @@ impl GuiApp {
                         }
                         if !stderr_eof {
                             stderr_eof = drain_setup_output(&mut stderr, &mut stderr_bytes)?;
+                        }
+                        const PERMISSION_PROGRESS_MARKER: &[u8] =
+                            b"WAYEXPAND_SETUP_PROGRESS=desktop_permission_required";
+                        if worker_is_setup
+                            && !permission_progress_seen
+                            && stdout_bytes
+                                .windows(PERMISSION_PROGRESS_MARKER.len())
+                                .any(|window| window == PERMISSION_PROGRESS_MARKER)
+                        {
+                            permission_progress_seen = true;
+                            *worker_progress
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(SetupProgress::DesktopPermissionRequired);
                         }
                         if worker_cancel.load(Ordering::Acquire) {
                             supervisor.kill_group();
@@ -1050,6 +1076,7 @@ impl GuiApp {
                 self.setup_task = Some(SetupTask {
                     receiver,
                     cancel,
+                    progress: task_progress,
                     success_message,
                     is_setup,
                 });
@@ -1077,7 +1104,7 @@ impl GuiApp {
     }
 
     pub(crate) fn setup_output_text(bytes: &[u8]) -> String {
-        let output = String::from_utf8_lossy(bytes);
+        let output = visible_setup_output(bytes);
         let lines = output.lines().collect::<Vec<_>>();
         if let Some(result) = lines
             .iter()
@@ -1609,6 +1636,15 @@ impl GuiApp {
                 self.refresh_diagnostics(false);
             }
             Err(mpsc::TryRecvError::Empty) => {
+                if task.is_setup
+                    && *task
+                        .progress
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        == Some(SetupProgress::DesktopPermissionRequired)
+                {
+                    self.status = Status::info(self.strings.status_setup_permission_required());
+                }
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -1694,6 +1730,7 @@ impl GuiApp {
                 self.setup_task = Some(SetupTask {
                     receiver,
                     cancel,
+                    progress: Arc::new(Mutex::new(None)),
                     success_message: format!("{unit} restarted; refreshing diagnostics."),
                     is_setup: false,
                 });
@@ -1835,6 +1872,7 @@ impl GuiApp {
                 self.setup_task = Some(SetupTask {
                     receiver,
                     cancel,
+                    progress: Arc::new(Mutex::new(None)),
                     success_message: self.strings.portal_reconnect_reset_done().into(),
                     is_setup: false,
                 });
@@ -2556,6 +2594,16 @@ mod tests {
         let visible = GuiApp::setup_output_text(output);
         assert!(visible.contains("SETUP RESULT: CONFIGURED, AWAITING TEST"));
         assert!(visible.contains("Next: run wayexpand debug"));
+    }
+
+    #[test]
+    fn internal_setup_progress_marker_is_not_user_visible() {
+        let output =
+            b"WAYEXPAND_SETUP_PROGRESS=desktop_permission_required\nWaiting for permission\n";
+        let visible = GuiApp::setup_output_text(output);
+        assert_eq!(visible, "Waiting for permission");
+        let report = setup_failure_report(output, b"", "setup command failed");
+        assert!(!report.contains("WAYEXPAND_SETUP_PROGRESS="));
     }
 
     #[test]

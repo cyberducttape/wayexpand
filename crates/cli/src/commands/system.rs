@@ -189,6 +189,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut json = false;
     let mut details = false;
     let mut cancel_resume = false;
+    let mut persist_session_integration = false;
+    let mut remove_session_integration = false;
+    let mut sync_session = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--check" => check_only = true,
@@ -196,6 +199,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--json" => json = true,
             "--details" => details = true,
             "--cancel-resume" => cancel_resume = true,
+            "--persist-session-environment" => persist_session_integration = true,
+            "--remove-session-integration" => remove_session_integration = true,
+            "--sync-session" => sync_session = true,
             "--terminals" => terminals = true,
             "--evdev-apps" => evdev_apps = true,
             "--experimental-input-method-v2" => {
@@ -222,10 +228,57 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration]"
                 )
             }
         }
+    }
+    let session_integration_modes = [
+        persist_session_integration,
+        remove_session_integration,
+        sync_session,
+    ];
+    if session_integration_modes
+        .iter()
+        .filter(|enabled| **enabled)
+        .count()
+        > 1
+        || (session_integration_modes.iter().any(|enabled| *enabled)
+            && (requested_backend.is_some()
+                || requested_mode.is_some()
+                || assume_yes
+                || accept_non_atomic_replacement
+                || install_system_integration
+                || terminals
+                || evdev_apps
+                || check_only
+                || apply_requested
+                || json
+                || details
+                || cancel_resume))
+    {
+        usage_bail!("session environment integration options must be used alone");
+    }
+    if persist_session_integration {
+        let path = crate::setup_service::install_session_autostart()?;
+        println!(
+            "Installed a reversible WayExpand login integration at {}.",
+            path.display()
+        );
+        println!("It refreshes this session's systemd environment and restarts an active WayExpand route at graphical login. Remove it with `wayexpand setup --remove-session-integration`.");
+        return Ok(());
+    }
+    if remove_session_integration {
+        if crate::setup_service::remove_session_autostart()? {
+            println!("Removed the WayExpand session environment integration.");
+        } else {
+            println!("No WayExpand session environment integration was installed.");
+        }
+        return Ok(());
+    }
+    if sync_session {
+        crate::setup_service::sync_session_and_restart()?;
+        return Ok(());
     }
     if cancel_resume {
         if check_only

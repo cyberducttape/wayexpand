@@ -322,9 +322,10 @@ IPC socket, so `app_filter` works there; river has no window tracking yet.
 - ✅ Window tracking (app_filter) on Sway (`$SWAYSOCK`) and Hyprland
   (`$HYPRLAND_INSTANCE_SIGNATURE`). The WayExpand service must see that
   variable: Sway's packaged `config.d/50-systemd-user.conf` and Hyprland's
-  systemd integration (for example uwsm) export it. Otherwise run
-  `systemctl --user import-environment SWAYSOCK` (or
-  `HYPRLAND_INSTANCE_SIGNATURE`) from the compositor's startup config.
+  systemd integration (for example uwsm) export it. Setup, run inside the
+  session, imports it for the current login and prints the line that keeps
+  it: `systemctl --user import-environment SWAYSOCK` (or
+  `HYPRLAND_INSTANCE_SIGNATURE`) in the compositor's startup config.
   Tracking is experimental and best-effort, not proof of the actual keyboard
   destination. On Hyprland versions/configurations exposing layer keyboard
   interactivity through the Lua REPL, keyboard-interactive layers temporarily
@@ -480,10 +481,11 @@ The alternative is evdev capture with XTest output
 (`wayexpand setup --backend evdev`, which picks XTest output on X11),
 behind the same consent as raw capture elsewhere. The daemon runs as a systemd user service, so it
 needs `DISPLAY` (and `XAUTHORITY` if your display manager uses one) in the
-systemd user environment. Most display managers export them; if
-`wayexpand status` shows no window tracker, run
+systemd user environment. Setup imports the current session's values before
+starting the service. If you start it outside the graphical session, make
+sure your display manager exports those values or run
 `systemctl --user import-environment DISPLAY XAUTHORITY` from your session
-startup and restart the service. `{clipboard}` is not available on X11.
+startup. `{clipboard}` is not available on X11.
 Neither route has been tested on a physical X11 desktop yet.
 
 ---

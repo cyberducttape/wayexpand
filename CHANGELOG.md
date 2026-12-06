@@ -4,6 +4,28 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Setup checks that the service it starts actually works. After enabling
+  `wayexpand-input-method.service` or `wayexpand-evdev.service`, setup
+  restarts it and waits up to 20 seconds for the daemon to report this build,
+  the requested capture source, a connected capture, an output route, no
+  policy block, an admitted replacement and a loaded configuration. A
+  restricted application scope is reported separately so setup can continue
+  to its controlled test in a compatible application. Otherwise it reports
+  `SETUP RESULT: ACTION REQUIRED` with the reason instead of "Enabled and
+  started". The real-application test remains the step that verifies
+  insertion.
+- Setup gives the systemd user service this session's environment. Run
+  inside a Wayland session, it imports `WAYLAND_DISPLAY`,
+  `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, the compositor IPC variables and
+  `WAYEXPAND_SEAT` and an explicitly configured `LIBEI_SOCKET` where the user
+  manager lacks them or has other values, and removes stale compositor
+  variables only after confirming there is one graphical session. It rolls
+  back imports if a later environment update fails. Users can explicitly
+  install or remove a reversible XDG login integration with
+  `wayexpand setup --persist-session-environment` and
+  `--remove-session-integration`; this also restarts an active route after
+  session variables change. Before, setup could recommend input-method-v2
+  from its own environment while the service could not reach the same display.
 - COSMIC output that types or pastes (the virtual keyboard, uinput and
   paste routes) works again. Withholding COSMIC's app identity also dropped
   the window's opaque identifier, so the daemon saw no window at all: it
