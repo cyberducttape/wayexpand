@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Source archive builds now carry a digest of their build inputs, and CLI
+  readiness accepts the running daemon only when that source identity
+  matches. The clean-source CI job checks the released CLI and daemon report
+  the same identity.
 - Quick insert's focus generation now advances whenever the core focus stamp
   moves, not only when the final window differs. A focus round trip (A → B →
   A), or a window losing and regaining keyboard confirmation, that the
