@@ -497,6 +497,12 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         eprintln!("SETUP RESULT: ACTION REQUIRED");
         bail!("setup backend '{backend}' is disallowed by organization policy")
     }
+    // GNOME registers and activates WayExpand through the Shell extension.
+    // Check its declared version support before this setup path changes IBus
+    // state, creates a starter config, or switches a service.
+    let gnome_shell_blocker = (is_gnome && backend == "ibus")
+        .then(crate::gnome_extension::unsupported_shell_version)
+        .flatten();
     if accept_non_atomic_replacement && backend != "ibus" {
         usage_bail!("--accept-non-atomic-replacement applies only to the IBus backend");
     }
@@ -510,6 +516,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         usage_bail!("--install-system-integration applies only to the IBus backend");
     }
     println!("\nSetup plan (read-only):");
+    if let Some(blocker) = &gnome_shell_blocker {
+        println!("GNOME setup requirement: {blocker}");
+    }
     if details {
         println!("  Backend: {backend}");
         println!(
@@ -579,6 +588,11 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // IBus and app-scoped evdev do work before starting a route service, so
     // recovery inside start_route_service() is too late for those paths.
     crate::setup_transaction::recover_interrupted(&setup_lock)?;
+    if let Some(blocker) = gnome_shell_blocker {
+        eprintln!("SETUP RESULT: ACTION REQUIRED");
+        eprintln!("WX-GNOME-SHELL-UNSUPPORTED-001: {blocker}");
+        bail!("WX-GNOME-SHELL-UNSUPPORTED-001: IBus setup cannot continue on this GNOME Shell version");
+    }
     ensure_setup_configuration(&default_config_path())?;
     let terminals_requested = terminals;
     let evdev_apps_requested = evdev_apps;

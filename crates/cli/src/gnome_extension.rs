@@ -41,6 +41,51 @@ pub(crate) fn matches_bundled(directory: &Path) -> bool {
     })
 }
 
+/// Return a setup blocker when the running GNOME Shell major is known but is
+/// not declared by the bundled extension. An unknown version remains subject
+/// to the existing live extension handshake, which is authoritative.
+pub(crate) fn unsupported_shell_version() -> Option<String> {
+    let output = command_output("gnome-shell", &["--version"])?;
+    let major = parse_shell_major(&output)?;
+    let metadata = extension_files()
+        .into_iter()
+        .find(|(name, _)| *name == "metadata.json")
+        .and_then(|(_, contents)| serde_json::from_str::<serde_json::Value>(contents).ok())?;
+    unsupported_shell_version_for(major, &metadata)
+}
+
+fn unsupported_shell_version_for(major: u32, metadata: &serde_json::Value) -> Option<String> {
+    let supported = metadata["shell-version"].as_array()?;
+    let is_supported = supported.iter().any(|version| {
+        version
+            .as_str()
+            .and_then(|version| version.parse::<u32>().ok())
+            == Some(major)
+    });
+    if is_supported {
+        None
+    } else {
+        let mut versions = supported
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>();
+        versions.sort_unstable();
+        Some(format!(
+            "GNOME Shell {major} is not in the WayExpand extension's declared supported list ({}). IBus setup needs that extension to register and activate WayExpand as an input source, so this setup cannot continue. Use Quick Picker for manual copy/paste, or choose a supported automatic route.",
+            versions.join(", ")
+        ))
+    }
+}
+
+fn parse_shell_major(output: &str) -> Option<u32> {
+    output.split_whitespace().find_map(|part| {
+        part.trim_matches(|ch: char| !ch.is_ascii_digit() && ch != '.')
+            .split('.')
+            .next()
+            .and_then(|value| value.parse::<u32>().ok())
+    })
+}
+
 fn disk_build_identity(directory: &Path) -> Option<String> {
     let mut digest = Sha256::new();
     for (name, _) in extension_files()
@@ -1543,6 +1588,27 @@ pub(crate) fn doctor_report() -> Option<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_major_parser_handles_common_gnome_version_output() {
+        assert_eq!(parse_shell_major("GNOME Shell 46.2"), Some(46));
+        assert_eq!(parse_shell_major("GNOME Shell 51"), Some(51));
+        assert_eq!(parse_shell_major("unknown"), None);
+    }
+
+    #[test]
+    fn setup_preflight_blocks_only_shell_versions_not_declared_by_extension() {
+        let metadata = extension_files()
+            .into_iter()
+            .find(|(name, _)| *name == "metadata.json")
+            .map(|(_, contents)| serde_json::from_str::<serde_json::Value>(contents).unwrap())
+            .unwrap();
+        assert_eq!(unsupported_shell_version_for(46, &metadata), None);
+        let blocker = unsupported_shell_version_for(49, &metadata).unwrap();
+        assert!(blocker.contains("GNOME Shell 49"));
+        assert!(blocker.contains("46, 48, 50, 51"));
+        assert!(blocker.contains("this setup cannot continue"));
+    }
 
     #[test]
     fn every_extension_state_explains_itself_and_only_active_is_ready() {
