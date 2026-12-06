@@ -280,7 +280,7 @@ pub(crate) fn prompt_mode_choice(
 /// Every change setup makes happens under `lock`, which the caller took
 /// before its first change and holds until setup ends.
 pub(crate) fn configure_setup_backend(
-    lock: &crate::setup_transaction::SetupLock,
+    _lock: &crate::setup_transaction::SetupLock,
     backend: &str,
     options: crate::setup_ibus::IbusSetupOptions,
 ) -> Result<()> {
@@ -297,7 +297,7 @@ pub(crate) fn configure_setup_backend(
             if libei_portal_candidate() {
                 println!("A desktop portal may request authorization when the service connects.");
             }
-            start_route_service(lock, "wayexpand-input-method.service", "input-method")?
+            start_route_service("wayexpand-input-method.service", "input-method")?
         }
         "evdev" => {
             println!("Compatibility mode: Maximum");
@@ -331,7 +331,7 @@ pub(crate) fn configure_setup_backend(
             if options.evdev_apps {
                 crate::setup_ibus::configure_evdev_apps_only()?;
             } else {
-                start_route_service(lock, "wayexpand-evdev.service", "evdev")?;
+                start_route_service("wayexpand-evdev.service", "evdev")?;
             }
         }
         _ => bail!("unknown setup backend {backend:?}; choose ibus, input-method, or evdev"),
@@ -417,15 +417,10 @@ pub(crate) fn enable_user_service(service: &str) -> Result<()> {
 /// `expected_source` with an output route. Every change is journaled first
 /// (see `setup_transaction`), and a failure or cancellation reverses only
 /// the changes that were made.
-fn start_route_service(
-    lock: &crate::setup_transaction::SetupLock,
-    service: &str,
-    expected_source: &str,
-) -> Result<()> {
+fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
     use crate::setup_transaction::{
         snapshot_route_services, CommitOutcome, RouteJournal, RouteTransaction, ServedRoute, Step,
     };
-    crate::setup_transaction::recover_interrupted(lock)?;
     // Preflight: nothing up to RouteTransaction::begin changes anything, so
     // a failure here needs no rollback and interrupts no running service.
     let previous = snapshot_route_services()?;

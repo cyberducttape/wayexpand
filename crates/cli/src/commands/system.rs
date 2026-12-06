@@ -575,6 +575,10 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // configuration, IBus, browser scope and route switch below all happen
     // under it, so no other setup, recovery or login refresh interleaves.
     let setup_lock = crate::setup_transaction::acquire_setup_lock()?;
+    // Recover before *any* setup path mutates configuration. In particular,
+    // IBus and app-scoped evdev do work before starting a route service, so
+    // recovery inside start_route_service() is too late for those paths.
+    crate::setup_transaction::recover_interrupted(&setup_lock)?;
     ensure_setup_configuration(&default_config_path())?;
     let terminals_requested = terminals;
     let evdev_apps_requested = evdev_apps;

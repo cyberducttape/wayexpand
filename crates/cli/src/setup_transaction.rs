@@ -2,8 +2,9 @@
 //! service, as a journaled transaction.
 //!
 //! Before each change (the systemd user environment, the target unit's
-//! enablement, its restart) setup writes the change to a journal under
-//! `$XDG_STATE_HOME/wayexpand`. A failure, or a cancellation the GUI or a
+//! enablement, its restart) setup writes the change to a journal under the
+//! XDG state directory. A stable home-anchored locator lets recovery find
+//! that journal if the environment changes. A failure, or a cancellation the GUI or a
 //! terminal requests with SIGTERM or SIGINT, reverses exactly the recorded
 //! changes: the target is stopped and its enablement restored, the previous
 //! environment is put back, and only then is the previously active service
@@ -130,6 +131,11 @@ pub(crate) struct RouteJournal {
     /// The previous manager value of every variable setup changes; `None`
     /// means it was unset.
     pub(crate) environment: BTreeMap<String, Option<String>>,
+    /// The graphical/logind session in which the manager environment was
+    /// captured. Missing on journals written by older versions; those are
+    /// conservatively treated as belonging to another session.
+    #[serde(default)]
+    session_identity: Option<SessionIdentity>,
     pub(crate) steps: Vec<Step>,
     /// Written, durably, before setup reports success. A journal found with
     /// this set belongs to a completed switch whose cleanup was cut short:
@@ -162,6 +168,7 @@ impl RouteJournal {
             previous_services,
             previous_route,
             environment: BTreeMap::new(),
+            session_identity: Some(SessionIdentity::capture()),
             steps: Vec::new(),
             committed: false,
         }
@@ -230,17 +237,208 @@ impl RouteJournal {
     }
 }
 
-fn journal_path() -> Option<PathBuf> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SessionIdentity {
+    boot_id: Option<String>,
+    session_id: Option<String>,
+    session_type: Option<String>,
+    runtime_dir: Option<String>,
+    wayland_display: Option<String>,
+    display: Option<String>,
+    compositor_signature: Option<String>,
+    sockets: BTreeMap<String, FileIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl SessionIdentity {
+    fn capture() -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        let get = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
+        let runtime_dir = get("XDG_RUNTIME_DIR");
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let mut candidates = BTreeMap::new();
+        if let Some(display) = get("WAYLAND_DISPLAY") {
+            let path = if Path::new(&display).is_absolute() {
+                PathBuf::from(&display)
+            } else {
+                runtime_dir
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")))
+                    .join(display)
+            };
+            candidates.insert("wayland".to_owned(), path);
+        }
+        for name in ["SWAYSOCK", "NIRI_SOCKET"] {
+            if let Some(path) = get(name) {
+                candidates.insert(name.to_owned(), PathBuf::from(path));
+            }
+        }
+        if let Some(display) = get("DISPLAY") {
+            if let Some(number) = display
+                .strip_prefix(':')
+                .and_then(|value| value.split('.').next())
+                .and_then(|value| value.parse::<u32>().ok())
+            {
+                candidates.insert(
+                    "x11".to_owned(),
+                    PathBuf::from(format!("/tmp/.X11-unix/X{number}")),
+                );
+            }
+        }
+        let sockets = candidates
+            .into_iter()
+            .filter_map(|(name, path)| {
+                let metadata = fs::metadata(path).ok()?;
+                Some((
+                    name,
+                    FileIdentity {
+                        device: metadata.dev(),
+                        inode: metadata.ino(),
+                    },
+                ))
+            })
+            .collect();
+        Self {
+            boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            session_id: get("XDG_SESSION_ID"),
+            session_type: get("XDG_SESSION_TYPE"),
+            runtime_dir,
+            wayland_display: get("WAYLAND_DISPLAY"),
+            display: get("DISPLAY"),
+            compositor_signature: get("HYPRLAND_INSTANCE_SIGNATURE"),
+            sockets,
+        }
+    }
+
+    fn is_same_session(&self, current: &Self) -> bool {
+        if self.boot_id.is_none() || self.boot_id != current.boot_id {
+            return false;
+        }
+        let session_anchor_matches = match (&self.session_id, &current.session_id) {
+            (Some(recorded), Some(now)) => recorded == now,
+            _ => !self.sockets.is_empty() && self.sockets == current.sockets,
+        };
+        if !session_anchor_matches {
+            return false;
+        }
+        self.session_type == current.session_type
+            && self.runtime_dir == current.runtime_dir
+            && self.wayland_display == current.wayland_display
+            && self.display == current.display
+            && self.compositor_signature == current.compositor_signature
+            && self.sockets == current.sockets
+    }
+}
+
+fn current_journal_path() -> Result<PathBuf> {
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
     let state = env::var_os("XDG_STATE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".local/state"))
-        })?;
-    Some(state.join("wayexpand/setup-route-transaction.json"))
+        .or_else(|| password_database_home(uid).map(|home| home.join(".local/state")))
+        .context("cannot locate the user's state directory")?;
+    Ok(state.join("wayexpand/setup-route-transaction.json"))
+}
+
+fn coordination_directory() -> Result<PathBuf> {
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    password_database_home(uid)
+        .map(|home| home.join(".local/state/wayexpand"))
+        .context("cannot locate the user's setup coordination directory")
+}
+
+fn journal_locator_path() -> Result<PathBuf> {
+    Ok(coordination_directory()?.join("setup-route-transaction.location"))
+}
+
+/// The stable locator is anchored in the account's passwd home, not in
+/// process environment. It points at the XDG-selected journal so changing
+/// XDG_STATE_HOME between setup and recovery cannot hide an active rollback.
+fn journal_path() -> Result<PathBuf> {
+    let locator = journal_locator_path()?;
+    journal_path_from_locator(&locator, current_journal_path)
+}
+
+fn journal_path_from_locator(
+    locator: &Path,
+    fallback: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    match fs::read_link(locator) {
+        Ok(path) => {
+            if !path.is_absolute() {
+                bail!(
+                    "the setup journal locator {} is not an absolute path",
+                    locator.display()
+                );
+            }
+            Ok(path)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback(),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", locator.display())),
+    }
+}
+
+fn remember_journal_path(path: &Path) -> Result<()> {
+    use std::os::unix::fs::symlink;
+    if !path.is_absolute() {
+        bail!("setup journal path must be absolute");
+    }
+    let locator = journal_locator_path()?;
+    let directory = locator.parent().expect("the locator path has a parent");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = locator.with_extension(format!("location.{}.{}.tmp", std::process::id(), now));
+    let written = (|| {
+        symlink(path, &temporary)
+            .with_context(|| format!("could not stage {}", temporary.display()))?;
+        fs::rename(&temporary, &locator)
+            .with_context(|| format!("could not update {}", locator.display()))
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written?;
+    sync_directory(directory)
+}
+
+fn forget_journal_path(path: &Path) -> Result<()> {
+    let locator = journal_locator_path()?;
+    let current = match fs::read_link(&locator) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not read {}", locator.display()))
+        }
+    };
+    if current != path {
+        return Ok(());
+    }
+    match fs::remove_file(&locator) {
+        Ok(()) => sync_directory(locator.parent().expect("locator has a parent")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("could not remove {}", locator.display())),
+    }
 }
 
 /// Flush a directory's entries, so a rename or removal in it survives a
@@ -312,7 +510,8 @@ fn remove_journal_at(path: &Path) -> Result<()> {
             return Err(error).with_context(|| format!("could not remove {}", path.display()))
         }
     }
-    sync_directory(path.parent().expect("the journal path has a parent"))
+    sync_directory(path.parent().expect("the journal path has a parent"))?;
+    forget_journal_path(path)
 }
 
 // --- the per-user setup lock -------------------------------------------
@@ -322,24 +521,33 @@ fn remove_journal_at(path: &Path) -> Result<()> {
 /// once (two GUI windows, or a terminal setup beside the GUI). Released
 /// when dropped, or by the kernel when the process dies.
 pub(crate) struct SetupLock {
-    _file: fs::File,
+    // The home-based lock is canonical. While the old runtime-directory lock
+    // is present, also hold it so an already-running pre-upgrade setup still
+    // coordinates with this process.
+    _files: Vec<fs::File>,
 }
 
 pub(crate) fn acquire_setup_lock() -> Result<SetupLock> {
-    acquire_setup_lock_at(&canonical_lock_path()?)
-}
-
-/// One lock path per user, whatever XDG_STATE_HOME or HOME a process was
-/// started with: the user's runtime directory when systemd-logind provides
-/// it, otherwise the home directory from the password database.
-fn canonical_lock_path() -> Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
+    let mut lock = acquire_setup_lock_at(&canonical_lock_path()?)?;
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
-    let runtime = PathBuf::from(format!("/run/user/{uid}"));
-    if fs::metadata(&runtime).is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == uid) {
-        return Ok(runtime.join("wayexpand-setup.lock"));
+    let legacy_runtime = PathBuf::from(format!("/run/user/{uid}"));
+    if fs::metadata(&legacy_runtime)
+        .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == uid)
+    {
+        let legacy = acquire_setup_lock_at(&legacy_runtime.join("wayexpand-setup.lock"))?;
+        lock._files.extend(legacy._files);
     }
+    Ok(lock)
+}
+
+/// The canonical lock is anchored in the password-database home, independent
+/// of the process environment. The caller also acquires the previous
+/// runtime-directory lock when it exists to coordinate with an older process.
+fn canonical_lock_path() -> Result<PathBuf> {
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
     let home = password_database_home(uid)
         .context("cannot locate the setup lock: the user has no home directory")?;
     Ok(home.join(".local/state/wayexpand/setup.lock"))
@@ -394,7 +602,7 @@ fn acquire_setup_lock_at(path: &std::path::Path) -> Result<SetupLock> {
         }
         return Err(error).with_context(|| format!("could not lock {}", path.display()));
     }
-    Ok(SetupLock { _file: file })
+    Ok(SetupLock { _files: vec![file] })
 }
 
 // --- cancellation -----------------------------------------------------
@@ -510,8 +718,15 @@ pub(crate) enum CommitOutcome {
 
 impl RouteTransaction {
     pub(crate) fn begin(journal: RouteJournal) -> Result<Self> {
-        let path = journal_path().context("cannot locate the setup journal: HOME is not set")?;
-        Self::begin_at(path, journal)
+        let path = journal_path()?;
+        remember_journal_path(&path)?;
+        match Self::begin_at(path.clone(), journal) {
+            Ok(transaction) => Ok(transaction),
+            Err(error) => {
+                let _ = forget_journal_path(&path);
+                Err(error)
+            }
+        }
     }
 
     fn begin_at(path: PathBuf, journal: RouteJournal) -> Result<Self> {
@@ -601,7 +816,18 @@ pub(crate) enum RollbackOutcome {
 }
 
 fn roll_back_journal_at(path: &Path, journal: &RouteJournal) -> Result<RollbackOutcome> {
-    let reversals = journal.reversals();
+    let current_session = SessionIdentity::capture();
+    let graphical_session = crate::setup_service::in_graphical_session();
+    let (same_session, reversals) = recovery_plan(journal, &current_session, graphical_session);
+    if !same_session && graphical_session {
+        // The values saved in a cross-session journal belong to an obsolete
+        // compositor. Publish the current session's values before restoring
+        // or starting any service, so a later failure cannot leave login
+        // recovery repeatedly targeting stale sockets.
+        crate::setup_service::sync_session_environment().context(
+            "could not refresh the current graphical session environment before recovery",
+        )?;
+    }
     if reversals.is_empty() {
         remove_journal_at(path)?;
         println!("WAYEXPAND_SETUP_ROLLBACK=not_needed");
@@ -641,6 +867,9 @@ fn roll_back_journal_at(path: &Path, journal: &RouteJournal) -> Result<RollbackO
     if failures.is_empty() {
         remove_journal_at(path)?;
         println!("WAYEXPAND_SETUP_ROLLBACK=restored");
+        if !same_session && !graphical_session {
+            println!("The previous route's persistent selection was restored. It will start with the current graphical session at next login.");
+        }
         Ok(RollbackOutcome::Restored)
     } else {
         println!("WAYEXPAND_SETUP_ROLLBACK=incomplete");
@@ -649,6 +878,30 @@ fn roll_back_journal_at(path: &Path, journal: &RouteJournal) -> Result<RollbackO
             failures.join("; ")
         )
     }
+}
+
+fn recovery_plan(
+    journal: &RouteJournal,
+    current_session: &SessionIdentity,
+    graphical_session: bool,
+) -> (bool, Vec<Reversal>) {
+    let same_session = journal
+        .session_identity
+        .as_ref()
+        .is_some_and(|recorded| recorded.is_same_session(current_session));
+    let mut reversals = journal.reversals();
+    if !same_session {
+        reversals.retain(|reversal| !matches!(reversal, Reversal::RestoreEnvironment));
+    }
+    if !same_session && !graphical_session {
+        reversals.retain(|reversal| {
+            !matches!(
+                reversal,
+                Reversal::StartPrevious(_) | Reversal::VerifyPrevious
+            )
+        });
+    }
+    (same_session, reversals)
 }
 
 /// The systemctl calls that put `unit` back to `previous`. Persistent and
@@ -746,9 +999,11 @@ fn verify_previous_route(journal: &RouteJournal) -> Result<()> {
 /// its changes. Returns whether a journal was found. The caller holds the
 /// setup lock, so a journal found here belongs to no running setup.
 pub(crate) fn recover_interrupted(_lock: &SetupLock) -> Result<bool> {
-    let Some(path) = journal_path() else {
+    let path = journal_path()?;
+    if !path.exists() {
+        forget_journal_path(&path)?;
         return Ok(false);
-    };
+    }
     recover_at(&path)
 }
 
@@ -836,6 +1091,58 @@ mod tests {
                 Reversal::VerifyPrevious,
             ]
         );
+    }
+
+    #[test]
+    fn cross_session_recovery_keeps_current_environment_and_defers_offline_restart() {
+        let previous = vec![state("wayexpand-evdev.service", "enabled", true)];
+        let mut transaction = journal(
+            previous,
+            &[
+                Step::EnvironmentChanged,
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        );
+        let mut recorded = transaction.session_identity.clone().unwrap();
+        recorded.boot_id = Some("boot-old".into());
+        recorded.session_id = Some("old-session".into());
+        transaction.session_identity = Some(recorded);
+        let current = SessionIdentity {
+            boot_id: Some("boot-new".into()),
+            session_id: Some("new-session".into()),
+            session_type: Some("wayland".into()),
+            runtime_dir: Some("/run/user/1000".into()),
+            wayland_display: Some("wayland-0".into()),
+            display: None,
+            compositor_signature: None,
+            sockets: BTreeMap::new(),
+        };
+
+        let (same_session, offline) = recovery_plan(&transaction, &current, false);
+        assert!(!same_session);
+        assert!(!offline
+            .iter()
+            .any(|step| matches!(step, Reversal::RestoreEnvironment)));
+        assert!(!offline
+            .iter()
+            .any(|step| matches!(step, Reversal::StartPrevious(_) | Reversal::VerifyPrevious)));
+        assert!(offline.contains(&Reversal::RestoreOtherEnablement(
+            "wayexpand-evdev.service".into(),
+            "enabled".into(),
+        )));
+
+        let (_, graphical) = recovery_plan(&transaction, &current, true);
+        assert!(graphical
+            .iter()
+            .any(|step| matches!(step, Reversal::StartPrevious(_))));
+        assert!(graphical
+            .iter()
+            .any(|step| matches!(step, Reversal::VerifyPrevious)));
+        assert!(!graphical
+            .iter()
+            .any(|step| matches!(step, Reversal::RestoreEnvironment)));
     }
 
     #[test]
@@ -1147,6 +1454,63 @@ mod tests {
     }
 
     #[test]
+    fn journal_locator_wins_over_a_changed_xdg_state_home() {
+        let home = std::env::temp_dir().join(format!("wx-journal-locator-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let locator = home.join("stable/transaction.location");
+        fs::create_dir_all(locator.parent().unwrap()).unwrap();
+        let original_journal = home.join("custom-state/wayexpand/setup-route-transaction.json");
+        std::os::unix::fs::symlink(&original_journal, &locator).unwrap();
+
+        let resolved = journal_path_from_locator(&locator, || {
+            Ok(home.join("different-state/wayexpand/setup-route-transaction.json"))
+        })
+        .unwrap();
+        assert_eq!(resolved, original_journal);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn session_identity_rejects_a_new_login_or_restarted_compositor() {
+        let original = SessionIdentity {
+            boot_id: Some("boot-a".into()),
+            session_id: Some("3".into()),
+            session_type: Some("wayland".into()),
+            runtime_dir: Some("/run/user/1000".into()),
+            wayland_display: Some("wayland-0".into()),
+            display: None,
+            compositor_signature: None,
+            sockets: BTreeMap::from([(
+                "wayland".into(),
+                FileIdentity {
+                    device: 8,
+                    inode: 42,
+                },
+            )]),
+        };
+        assert!(original.is_same_session(&original));
+
+        let mut next_login = original.clone();
+        next_login.session_id = Some("4".into());
+        assert!(!original.is_same_session(&next_login));
+
+        let mut restarted_compositor = original.clone();
+        restarted_compositor.sockets.insert(
+            "wayland".into(),
+            FileIdentity {
+                device: 8,
+                inode: 43,
+            },
+        );
+        assert!(!original.is_same_session(&restarted_compositor));
+
+        let mut rebooted = original.clone();
+        rebooted.boot_id = Some("boot-b".into());
+        assert!(!original.is_same_session(&rebooted));
+    }
+
+    #[test]
     fn the_journal_round_trips_values_that_need_escaping() {
         let mut original = journal(Vec::new(), &[Step::EnvironmentChanged]);
         let awkward = "/home/u/My Config/\"quoted\"\\back'slash/ünï\tcode";
@@ -1161,5 +1525,26 @@ mod tests {
             restored.environment["XDG_CONFIG_HOME"].as_deref(),
             Some(awkward)
         );
+    }
+
+    #[test]
+    fn legacy_journals_without_session_identity_fail_closed_to_cross_session_recovery() {
+        let mut value = serde_json::to_value(journal(
+            vec![state("wayexpand-input-method.service", "enabled", true)],
+            &[Step::EnvironmentChanged, Step::TargetRestarted],
+        ))
+        .unwrap();
+        value.as_object_mut().unwrap().remove("session_identity");
+        let legacy: RouteJournal = serde_json::from_value(value).unwrap();
+        let current = SessionIdentity::capture();
+        let (same_session, plan) = recovery_plan(&legacy, &current, false);
+        assert!(!same_session);
+        assert!(!plan
+            .iter()
+            .any(|reversal| matches!(reversal, Reversal::RestoreEnvironment)));
+        assert!(!plan.iter().any(|reversal| matches!(
+            reversal,
+            Reversal::StartPrevious(_) | Reversal::VerifyPrevious
+        )));
     }
 }
