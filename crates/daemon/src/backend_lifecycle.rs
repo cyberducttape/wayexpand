@@ -75,6 +75,14 @@ pub(crate) struct WindowTrackerDiagnosticsSnapshot {
 }
 
 impl WindowTrackerDiagnostics {
+    pub(crate) fn identity_source(&self) -> WindowIdentitySource {
+        WindowIdentitySource::from_code(
+            self.identity_source
+                .load(Ordering::Acquire)
+                .min(u64::from(u8::MAX)) as u8,
+        )
+    }
+
     fn snapshot(&self) -> WindowTrackerDiagnosticsSnapshot {
         let state = match self.state.load(Ordering::Relaxed) {
             TRACKER_STATE_STARTING => "starting",
@@ -168,6 +176,10 @@ fn shared_tracker_diagnostics() -> Arc<WindowTrackerDiagnostics> {
 
 pub(crate) fn window_tracker_diagnostics_snapshot() -> WindowTrackerDiagnosticsSnapshot {
     shared_tracker_diagnostics().snapshot()
+}
+
+pub(crate) fn window_tracker_identity_source() -> WindowIdentitySource {
+    shared_tracker_diagnostics().identity_source()
 }
 
 struct TrackerConnectionState {
@@ -582,7 +594,7 @@ fn supervise_window_tracker<T, Probe, Connect, ProbeError, ConnectError>(
                     lifecycle
                         .diagnostics
                         .identity_source
-                        .store(u64::from(identity_source.code()), Ordering::Relaxed);
+                        .store(u64::from(identity_source.code()), Ordering::Release);
                     let process_identity_state = if window.is_none() {
                         ProcessIdentityState::NotApplicable
                     } else {
