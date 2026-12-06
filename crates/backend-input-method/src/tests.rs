@@ -1323,6 +1323,46 @@ fn backspace_deletes_selection_or_fails_closed() {
 }
 
 #[test]
+fn backspace_at_surrounding_window_start_is_forwarded_to_client() {
+    // The application may report a truncated window, so cursor zero is not
+    // proof that the user is at the beginning of the document.
+    let truncated = SurroundingText {
+        text: "visible window".to_owned().into(),
+        cursor: 0,
+        anchor: 0,
+    };
+    let empty = SurroundingText {
+        text: String::new().into(),
+        cursor: 0,
+        anchor: 0,
+    };
+    assert_eq!(backspace_delete_lengths(Some(&truncated)), None);
+    assert_eq!(backspace_delete_lengths(Some(&empty)), None);
+
+    // A known selection remains deletable even when its cursor is at the
+    // left edge: both endpoints are present in the reported surrounding text.
+    let selection = SurroundingText {
+        text: "visible window".to_owned().into(),
+        cursor: 0,
+        anchor: 7,
+    };
+    assert_eq!(backspace_delete_lengths(Some(&selection)), Some((0, 7)));
+
+    let mut state = normal_grab_state();
+    state.surrounding_text = Some(truncated);
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+    tap(&mut state, &output, 14); // Backspace
+    deliver_queued(&mut state, &mut injector);
+
+    assert!(output.deletes.borrow().is_empty());
+    assert_eq!(
+        injector.events,
+        vec![(14, KeyEventState::Pressed), (14, KeyEventState::Released),]
+    );
+}
+
+#[test]
 fn selection_backspace_is_a_boundary_for_matching() {
     let selected = SurroundingText {
         text: "hello".to_owned().into(),
@@ -1346,7 +1386,7 @@ fn empty_surrounding_text_does_not_emit_matcher_backspace() {
         cursor: 0,
         anchor: 0,
     };
-    assert_eq!(backspace_delete_lengths(Some(&empty)), Some((0, 0)));
+    assert_eq!(backspace_delete_lengths(Some(&empty)), None);
     assert!(!surrounding_has_selection(Some(&empty)));
     assert_eq!(
         matcher_event_for_deletion(0, 0, false),
@@ -2259,7 +2299,7 @@ fn held_text_key_repeats_at_the_compositor_rate_until_release() {
 }
 
 #[test]
-fn held_backspace_repeats_through_the_model_and_stops_when_unverifiable() {
+fn held_backspace_repeats_through_the_model_then_passes_through_when_unverifiable() {
     let mut state = normal_grab_state();
     state.surrounding_text = surrounding("aé€");
     let output = RecordingGrabOutput::default();
@@ -2275,13 +2315,55 @@ fn held_backspace_repeats_through_the_model_and_stops_when_unverifiable() {
     assert_eq!(*output.deletes.borrow(), vec![(3, 0), (2, 0), (1, 0)]);
     assert_eq!(state.surrounding_text.as_ref().unwrap().text.as_str(), "");
 
-    // Once the model is gone the repeat cannot verify a deletion: it stops
-    // instead of deleting blindly.
+    // Once the model is gone the repeat cannot verify a deletion. It must
+    // resume the held physical key through the client rather than swallowing
+    // it or deleting blindly.
     deliver_queued(&mut state, &mut injector);
     state.surrounding_text = None;
     at = state.key_repeat.unwrap().next_at;
-    assert!(!protocol::fire_key_repeat(&mut state, &output, at));
+    assert!(protocol::fire_key_repeat(&mut state, &output, at));
     assert!(state.key_repeat.is_none());
+    deliver_queued(&mut state, &mut injector);
+    assert_eq!(injector.events, vec![(14, KeyEventState::Pressed)]);
+    protocol::handle_grab_key(&mut state, &output, 14, wl_keyboard::KeyState::Released);
+    deliver_queued(&mut state, &mut injector);
+    assert_eq!(
+        injector.events,
+        vec![(14, KeyEventState::Pressed), (14, KeyEventState::Released)]
+    );
+}
+
+#[test]
+fn held_backspace_repeat_is_forwarded_when_it_reaches_window_boundary() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("a");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    protocol::handle_grab_key(&mut state, &output, 14, wl_keyboard::KeyState::Pressed);
+    deliver_queued(&mut state, &mut injector);
+    assert_eq!(*output.deletes.borrow(), vec![(1, 0)]);
+
+    // Simulate the client reporting the new cursor at the beginning of its
+    // available window before the held key repeats.
+    state.surrounding_text = Some(SurroundingText {
+        text: String::new().into(),
+        cursor: 0,
+        anchor: 0,
+    });
+    let repeat_at = state.key_repeat.expect("Backspace repeat armed").next_at;
+    assert!(protocol::fire_key_repeat(&mut state, &output, repeat_at));
+    assert!(state.key_repeat.is_none());
+    deliver_queued(&mut state, &mut injector);
+    assert_eq!(injector.events, vec![(14, KeyEventState::Pressed)]);
+
+    // The eventual physical release balances the synthetic press.
+    protocol::handle_grab_key(&mut state, &output, 14, wl_keyboard::KeyState::Released);
+    deliver_queued(&mut state, &mut injector);
+    assert_eq!(
+        injector.events,
+        vec![(14, KeyEventState::Pressed), (14, KeyEventState::Released),]
+    );
 }
 
 #[test]

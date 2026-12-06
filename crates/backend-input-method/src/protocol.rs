@@ -828,7 +828,23 @@ pub(super) fn fire_key_repeat(
             let Some((before, after)) = backspace_delete_lengths(state.surrounding_text.as_ref())
             else {
                 state.key_repeat = None;
-                return false;
+                // A repeated Backspace can reach the edge of the reported
+                // surrounding-text window after earlier repeats were
+                // consumed locally. Resume delivery to the client from this
+                // point and let it decide what lies beyond that window.
+                let modifiers = state
+                    .keyboard_state
+                    .as_ref()
+                    .map(active_modifiers)
+                    .unwrap_or_default();
+                state.queue_virtual_key_event_as(
+                    repeat.key,
+                    modifiers,
+                    KeyEventState::Pressed,
+                    PassThroughMatcher::Reset,
+                    PassThroughSurrounding::Invalidate,
+                );
+                return true;
             };
             output.delete(state, before, after);
             state.queue_event(matcher_event_for_deletion(before, after, selected));

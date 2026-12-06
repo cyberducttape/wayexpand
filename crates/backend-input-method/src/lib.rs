@@ -836,6 +836,13 @@ fn backspace_delete_lengths(surrounding: Option<&SurroundingText>) -> Option<(u3
             Some((0, u32::try_from(anchor - cursor).ok()?))
         };
     }
+    // Surrounding text may be a truncated window into a larger document.
+    // At its left edge we cannot know whether Backspace is a no-op or should
+    // delete text just outside the reported window, so let the client handle
+    // the physical key instead of swallowing it with delete(0, 0).
+    if cursor == 0 {
+        return None;
+    }
     let previous = surrounding.text[..cursor]
         .grapheme_indices(true)
         .next_back();
