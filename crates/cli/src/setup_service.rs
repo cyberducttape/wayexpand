@@ -40,10 +40,12 @@ const SESSION_VARIABLES: [&str; 11] = [
 /// Compositor IPC variables that select a window tracker. One left in the
 /// manager from another session would make the service treat this desktop
 /// as that compositor, so it is removed when this session does not set it.
-const SESSION_SPECIFIC_VARIABLES: [&str; 8] = [
+const SESSION_SPECIFIC_VARIABLES: [&str; 10] = [
     "WAYLAND_DISPLAY",
     "DISPLAY",
     "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
     "SWAYSOCK",
     "HYPRLAND_INSTANCE_SIGNATURE",
     "NIRI_SOCKET",
@@ -319,6 +321,16 @@ mod tests {
         .unwrap();
         assert!(changes.import.is_empty());
         assert_eq!(changes.unset, ["SWAYSOCK"]);
+    }
+
+    #[test]
+    fn another_sessions_desktop_identity_is_removed() {
+        let manager = parse_manager_environment(
+            "WAYLAND_DISPLAY=wayland-0\nXDG_CURRENT_DESKTOP=GNOME\nXDG_SESSION_TYPE=wayland\n",
+        );
+        let changes =
+            environment_changes(session(&[("WAYLAND_DISPLAY", "wayland-0")]), &manager).unwrap();
+        assert_eq!(changes.unset, ["XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"]);
     }
 
     #[test]
