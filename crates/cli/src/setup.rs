@@ -513,6 +513,14 @@ fn restore_route_services(target: &str, previous: &[RouteServiceState]) -> Resul
             }
             _ => {}
         }
+    } else {
+        // The unit was not installed before this attempt, so setup is what
+        // enabled it. Leaving a route that just failed enabled would start
+        // it again at every login.
+        anyhow::ensure!(
+            run_setup_command("systemctl", &["--user", "disable", target])?.success(),
+            "could not disable the attempted route {target}"
+        );
     }
     for state in previous.iter().filter(|state| state.active) {
         if !run_setup_command("systemctl", &["--user", "start", state.unit])?.success() {

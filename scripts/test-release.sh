@@ -252,5 +252,8 @@ PATH="$fresh_bin:/usr/bin:/bin" \
     wayexpand validate >/dev/null
 grep -F -- '--user enable wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
 grep -F -- '--user restart wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
+# The route was not installed before setup, so the failed attempt must not
+# stay enabled for the next login.
+grep -F -- '--user disable wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
 
 printf '%s\n' "release smoke test passed"
