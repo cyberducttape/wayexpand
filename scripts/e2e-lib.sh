@@ -1,14 +1,13 @@
 # shellcheck shell=sh
 # Shared helpers and scenarios for the headless compositor end-to-end
-# harnesses (scripts/kwin-e2e-session.sh, scripts/sway-e2e-session.sh).
+# harnesses (KWin, Sway, Hyprland, COSMIC, labwc, niri, Wayfire, and X11).
 #
 # Sourced by a session script, which runs inside a private compositor that
 # its outer runner (scripts/test-*-e2e.sh) started; never run any of it in a
 # real desktop session. Each scenario starts fresh e2e sink windows and a
-# WayExpand daemon whose capture is --source=stdin (the harness feeds what
-# the "user" typed); the session script picks the production output backend
-# and focus mode. The "user" types into the focused sink with wx-e2e-type,
-# and the sinks record exactly the text the compositor delivered to them.
+# production WayExpand daemon. The session selects stdin-simulated or
+# input-method-v2 capture, the production output backend, and focus mode. The
+# user types through wx-e2e-type, and sinks record exactly what they receive.
 #
 # The session script must define, before calling run_scenarios:
 #   e2e_output_backend      --backend= value for the daemon
@@ -16,6 +15,8 @@
 #   e2e_compatibility_mode  [settings] compatibility_mode for the config
 #   activate APP_ID         focus the sink window APP_ID
 #   route_ready STATUS      true once the daemon status shows its route up
+# Call run_backend_conformance_suite with `output` or `input-method` for the
+# shared backend behavior contract, then append only route-specific scenarios.
 #
 # Results go to $E2E_RESULTS, one line per scenario: "<result> <name>
 # <detail>", where result is pass, fail, or unverified.
@@ -376,6 +377,71 @@ EOF
     result=$?
     describe e2e-a
     return "$result"
+}
+
+scenario_consecutive_expansions() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";a"
+replacement = "alpha"
+
+[[expansion]]
+trigger = ";b"
+replacement = "bravo"
+EOF
+    start_sink e2e-a && start_daemon || return 2
+    expand_in e2e-a "" ";a" || return 2
+    wait_until 30 sink_text_is e2e-a "alpha" || {
+        describe e2e-a
+        return 1
+    }
+    expand_in e2e-a "alpha" ";b" || return 2
+    wait_until 30 sink_text_is e2e-a "alphabravo"
+    result=$?
+    describe e2e-a
+    return "$result"
+}
+
+scenario_long_replacement() {
+    replacement='WayExpand reliably handles longer replacements when the selected route and configured output limit allow them.'
+    write_config <<EOF
+[[expansion]]
+trigger = ";long"
+replacement = "$replacement"
+EOF
+    start_sink e2e-a && start_daemon || return 2
+    expand_in e2e-a "" ";long" || return 2
+    wait_until 50 sink_text_is e2e-a "$replacement" || {
+        describe e2e-a
+        return 1
+    }
+    describe e2e-a
+}
+
+scenario_synthetic_output_is_not_rematched() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";a"
+replacement = ";b"
+
+[[expansion]]
+trigger = ";b"
+replacement = "incorrect-recursive-expansion"
+EOF
+    start_sink e2e-a && start_daemon || return 2
+    expand_in e2e-a "" ";a" || return 2
+    wait_until 30 sink_text_is e2e-a ";b" || {
+        describe e2e-a
+        return 1
+    }
+    # Give queued synthetic events time to reach the capture path. A second
+    # expansion here would prove output was reintroduced as ordinary input.
+    sleep 0.5
+    if ! sink_text_is e2e-a ";b"; then
+        describe e2e-a
+        return 1
+    fi
+    printf 'replacement was delivered once without recursive matching'
 }
 
 scenario_batched_stdin_lines_are_not_quarantined() {
@@ -1099,6 +1165,52 @@ EOF
     wait_until 50 sink_cursor_is e2e-a 0 || return 1
     expand_in e2e-a "" "sig" || return 2
     wait_until 50 sink_text_is e2e-a "signatureabc"
+    result=$?
+    describe e2e-a
+    return "$result"
+}
+
+scenario_input_method_backspace() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = "sig"
+replacement = "signature"
+EOF
+    start_input_method_case start_sink || return 2
+    wait_until 50 sink_text_input_active e2e-a || return 2
+    user_types e2e-a "sik" "sik" || return 2
+    wait_until 30 sink_text_is e2e-a "sik" || return 1
+    "$bin/wx-e2e-type" key BackSpace >>"$case_dir/type.log" 2>&1 || return 2
+    wait_until 30 sink_text_is e2e-a "si" || {
+        printf 'Backspace was not passed through: '
+        describe e2e-a
+        return 1
+    }
+    user_types e2e-a "sig" "g" || return 2
+    wait_until 50 sink_text_is e2e-a "signature"
+    result=$?
+    describe e2e-a
+    return "$result"
+}
+
+scenario_input_method_backspace_repeat() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = "sig"
+replacement = "signature"
+EOF
+    start_input_method_case start_sink || return 2
+    wait_until 50 sink_text_input_active e2e-a || return 2
+    user_types e2e-a "sikk" "sikk" || return 2
+    wait_until 30 sink_text_is e2e-a "sikk" || return 1
+    "$bin/wx-e2e-type" key BackSpace 2 >>"$case_dir/type.log" 2>&1 || return 2
+    wait_until 30 sink_text_is e2e-a "si" || {
+        printf 'repeated Backspace presses were not passed through: '
+        describe e2e-a
+        return 1
+    }
+    user_types e2e-a "sig" "g" || return 2
+    wait_until 50 sink_text_is e2e-a "signature"
     result=$?
     describe e2e-a
     return "$result"
@@ -2088,4 +2200,46 @@ run_scenarios() {
         esac
         printf '%s %s %s\n' "$outcome" "$name" "$detail" >>"$results"
     done
+}
+
+# Shared behavioral contract for the headless compositor runners. Keep the
+# route-specific layout and clipboard scenarios alongside these profiles,
+# but run the same core checks for every output and input-method backend.
+run_backend_conformance_suite() {
+    profile=$1
+    shift
+    case "$profile" in
+        output)
+            suite='expansion-replaces-trigger consecutive-expansions long-replacement
+synthetic-output-is-not-rematched word-boundary-reinserts-delimiter
+cursor-placement multiline-replacement unicode-insertion
+app-filter-fails-closed command-expansion-completes
+focus-change-during-expansion target-closes-during-expansion
+config-reload daemon-restart clipboard-variable clipboard-empty-fails-closed
+keystroke-route-refuses-without-consent'
+            ;;
+        output-x11)
+            # X11 has no Wayland data-control clipboard for these template
+            # scenarios; all other shared output checks still apply.
+            suite='expansion-replaces-trigger consecutive-expansions long-replacement
+synthetic-output-is-not-rematched word-boundary-reinserts-delimiter
+cursor-placement multiline-replacement unicode-insertion
+app-filter-fails-closed command-expansion-completes
+focus-change-during-expansion target-closes-during-expansion
+config-reload daemon-restart keystroke-route-refuses-without-consent'
+            ;;
+        input-method)
+            suite='expansion-replaces-trigger consecutive-expansions long-replacement
+synthetic-output-is-not-rematched input-method-expansion
+word-boundary-reinserts-delimiter cursor-placement multiline-replacement
+input-method-pass-through input-method-backspace
+input-method-backspace-repeat
+input-method-password-field input-method-pin-field'
+            ;;
+        *)
+            printf 'unknown backend conformance profile: %s\n' "$profile" >&2
+            return 2
+            ;;
+    esac
+    run_scenarios "$suite $*"
 }

@@ -58,7 +58,4 @@ route_ready() {
 trap end_case EXIT
 trap 'exit 1' INT TERM
 
-run_scenarios "expansion-replaces-trigger word-boundary-reinserts-delimiter cursor-placement
-multiline-replacement unicode-insertion unicode-spare-keys-are-reused app-filter-follows-focus app-filter-fails-closed
-command-expansion-completes focus-change-during-expansion target-closes-during-expansion
-config-reload daemon-restart keystroke-route-refuses-without-consent"
+run_backend_conformance_suite output-x11 app-filter-follows-focus unicode-spare-keys-are-reused

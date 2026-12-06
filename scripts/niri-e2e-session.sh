@@ -89,12 +89,8 @@ trap end_case EXIT
 trap 'exit 1' INT TERM
 
 if [ "$e2e_input_source" = input-method ]; then
-    run_scenarios "input-method-expansion input-method-pass-through input-method-password-field input-method-pin-field layer-shell-focus-identity"
+    run_backend_conformance_suite input-method app-filter-follows-focus layer-shell-focus-identity
     exit 0
 fi
 
-run_scenarios "expansion-replaces-trigger word-boundary-reinserts-delimiter cursor-placement
-multiline-replacement unicode-insertion app-filter-follows-focus app-filter-fails-closed
-command-expansion-completes focus-change-during-expansion target-closes-during-expansion
-config-reload daemon-restart clipboard-variable layer-shell-focus-identity
-clipboard-empty-fails-closed keystroke-route-refuses-without-consent"
+run_backend_conformance_suite output app-filter-follows-focus layer-shell-focus-identity
