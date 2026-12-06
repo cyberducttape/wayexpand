@@ -261,13 +261,17 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
         available_combinations.len(),
         trial_combinations.len(),
     ) {
-        println!("Capture readiness: NOT READY (no source+backend combination detected)");
-        if evdev_readable && !libei_plausible {
+        if live_capabilities.dev_input_permission_required {
+            println!("Capture readiness: RAW KEYBOARD PERMISSION REQUIRED (no input event device could be confirmed as a keyboard without access)");
+            println!("  Optional next step: inspect the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`; apply it only if you accept global keyboard observation, including password fields, then log out and back in.");
+        } else if evdev_readable && !libei_plausible {
+            println!("Capture readiness: NOT READY (no source+backend combination detected)");
             println!(
                 "evdev is readable, but no output backend was detected: the wlroots probe \
                  failed and this desktop is not known to provide a libei portal."
             );
         } else {
+            println!("Capture readiness: NOT READY (no source+backend combination detected)");
             println!(
                 "Next step: use a compositor with input-method-v2 support, or \
                  `--source=evdev` (prefer active-seat logind/uaccess ACLs; the broader `input` \
@@ -449,6 +453,12 @@ pub(crate) fn capture_readiness(
         return (
             "authorization-required",
             "evdev is readable and a libei portal candidate was detected; interactive authorization is required",
+        );
+    }
+    if capabilities.dev_input_permission_required {
+        return (
+            "permission-required",
+            "input event devices are inaccessible and may include a keyboard; optional raw capture requires an explicit active-seat permission change and observes keys globally, including password fields",
         );
     }
     if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("WAYLAND_SOCKET").is_none()

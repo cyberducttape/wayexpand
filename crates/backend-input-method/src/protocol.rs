@@ -175,9 +175,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for StateData {
     ) {
         match event {
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event::Activate => {
-                // Keys held back for the matcher were typed into the field
-                // that is losing focus: handle them there first.
-                flush_deferred_grab_input(state, connection);
+                // Deferred keys belong to the old focus transaction. Once
+                // activation changes, submitting them could commit into the
+                // new field. Reset the matcher and release virtual keys.
+                discard_deferred_at_boundary(state);
                 // The compositor may activate without an intervening
                 // Deactivate; release the outgoing grab object so it does not
                 // leak on the compositor side.
@@ -189,7 +190,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for StateData {
                 state.activate();
             }
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event::Deactivate => {
-                flush_deferred_grab_input(state, connection);
+                discard_deferred_at_boundary(state);
                 if let Some(previous) = state.keyboard.take() {
                     previous.release();
                     let _ = connection.flush();
@@ -207,13 +208,13 @@ impl Dispatch<ZwpInputMethodV2, ()> for StateData {
                 state.set_surrounding_text(text, cursor, anchor);
             }
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event::Done => {
-                // Keys held back were typed before a change of sensitivity
-                // takes effect; handle them under the old classification.
+                // Never carry held keys across a sensitivity change. They
+                // may contain text typed into a newly sensitive field.
                 if state
                     .pending_sensitive
                     .is_some_and(|sensitive| sensitive != state.sensitive_content)
                 {
-                    flush_deferred_grab_input(state, connection);
+                    discard_deferred_at_boundary(state);
                 }
                 state.finish_protocol_batch();
             }
@@ -244,6 +245,9 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
         use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::Event;
         match event {
             Event::Keymap { format, fd, size } => {
+                // Any keymap transition, including NoKeymap, ends the
+                // translation context for deferred input.
+                discard_deferred_at_boundary(state);
                 // A seat without a keyboard yet (headless sessions, or before
                 // the first device appears) announces "no keymap"; a real one
                 // follows when a keyboard becomes active. Until then no key
@@ -263,8 +267,6 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                     )));
                     return;
                 }
-                // Keys held back were decoded with the outgoing keymap.
-                flush_deferred_grab_input(state, connection);
                 match decode_keymap(fd, size) {
                     Ok((keymap, text)) => {
                         state.key_repeat = None;
@@ -356,21 +358,37 @@ pub(super) fn receive_grab_input(
     output: &impl GrabOutput,
     input: GrabInput,
 ) {
-    // Once an overflow is recorded, the source is going to be retired by
-    // next_ready_event(). Do not keep retaining more input while the rest of
-    // the current Wayland dispatch batch is delivered.
+    // A prior error is being handled by the source; do not retain more input
+    // while the current Wayland dispatch batch is delivered.
     if state.error.is_some() {
+        return;
+    }
+    // A queued focus reset is a transaction boundary. Do not buffer keys
+    // behind it: the matcher must acknowledge the new context before input
+    // from that context can be processed.
+    if state
+        .events
+        .iter()
+        .any(|event| matches!(event, crate::InputEvent::FocusChanged { .. }))
+    {
         return;
     }
     if !state.events.is_empty() || !state.deferred_grab.is_empty() {
         if state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
+            let discarded_events = state.deferred_grab.len() + 1;
             state.deferred_grab.clear();
-            state.error = Some(super::InputMethodError::PassThrough {
-                message: format!(
-                    "deferred keyboard event queue overflow (max {} events)",
-                    super::MAX_QUEUED_EVENTS
-                ),
-                retryable: true,
+            tracing::warn!(
+                code = "input_method_deferred_queue_overflow",
+                discarded_events,
+                limit = super::MAX_QUEUED_EVENTS,
+                "deferred keyboard input discarded; matcher reset and capture remains active"
+            );
+            // The grab is exclusive, so overflow cannot safely be handled by
+            // dropping an arbitrary prefix and continuing the same trigger.
+            // Reset the matcher and release virtual keys, but keep the input
+            // method alive for fresh input after this bounded loss.
+            state.queue_event(crate::InputEvent::FocusChanged {
+                sensitive: state.sensitive_content,
             });
             return;
         }
@@ -393,10 +411,22 @@ pub(super) fn replay_deferred_grab_input(state: &mut StateData, output: &impl Gr
 
 /// Handle all held-back input now, before a focus, sensitivity or keymap
 /// change that it predates.
-pub(super) fn flush_deferred_grab_input(state: &mut StateData, output: &impl GrabOutput) {
-    while let Some(input) = state.deferred_grab.pop_front() {
-        apply_grab_input(state, output, input);
+/// Retire keyboard input buffered behind an unfinished matcher transaction
+/// when the protocol changes focus, sensitivity, or keymap. Replaying at
+/// these boundaries can send stale text to a different field; silently
+/// retaining it can also leak sensitive text into later matching.
+pub(super) fn discard_deferred_at_boundary(state: &mut StateData) {
+    if !state.deferred_grab.is_empty() {
+        tracing::debug!(
+            code = "input_method_protocol_boundary",
+            deferred_events = state.deferred_grab.len(),
+            "deferred keyboard input discarded at a focus, sensitivity, or keymap boundary"
+        );
     }
+    state.deferred_grab.clear();
+    state.queue_event(crate::InputEvent::FocusChanged {
+        sensitive: state.sensitive_content,
+    });
 }
 
 fn apply_grab_input(state: &mut StateData, output: &impl GrabOutput, input: GrabInput) {

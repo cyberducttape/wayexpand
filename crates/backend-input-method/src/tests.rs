@@ -2403,7 +2403,7 @@ fn a_trigger_and_the_next_key_in_one_dispatch_expand_in_order() {
 }
 
 #[test]
-fn deferred_grab_input_overflow_retires_the_source_without_unbounded_growth() {
+fn deferred_grab_overflow_resets_matching_and_recovers_for_fresh_input() {
     let mut state = normal_grab_state();
     state.queue_event(InputEvent::TextChar('a'));
     let output = RecordingGrabOutput::default();
@@ -2413,13 +2413,81 @@ fn deferred_grab_input_overflow_retires_the_source_without_unbounded_growth() {
     }
 
     assert!(state.deferred_grab.is_empty());
+    assert!(state.error.is_none());
     assert!(matches!(
-        state.error,
-        Some(InputMethodError::PassThrough {
-            retryable: true,
-            ..
-        })
+        state.events.back(),
+        Some(InputEvent::FocusChanged { .. })
     ));
+
+    let mut injector = recording_injector();
+    assert!(matches!(
+        next_matcher_event(&mut state, &output, &mut injector),
+        Some(InputEvent::FocusChanged { .. })
+    ));
+    assert!(state.error.is_none());
+
+    // After the reset is observed, a new key enters the ordinary path.
+    receive_tap(&mut state, &output, 18);
+    assert!(state
+        .events
+        .iter()
+        .any(|event| matches!(event, InputEvent::TextChar('e'))));
+    assert!(state.deferred_grab.len() <= MAX_QUEUED_EVENTS);
+    let _ = injector;
+}
+
+#[test]
+fn deferred_input_is_discarded_at_focus_sensitivity_and_keymap_boundaries() {
+    use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+        ContentHint, ContentPurpose,
+    };
+
+    let mut state = normal_grab_state();
+    state.events.push_back(InputEvent::TextChar(';'));
+    state
+        .deferred_grab
+        .push_back(protocol::GrabInput::MalformedKey);
+    protocol::discard_deferred_at_boundary(&mut state);
+    state.activate();
+    assert!(state.deferred_grab.is_empty());
+    assert!(state
+        .events
+        .iter()
+        .any(|event| matches!(event, InputEvent::FocusChanged { sensitive: true })));
+    assert!(!state
+        .events
+        .iter()
+        .any(|event| matches!(event, InputEvent::TextChar(_))));
+
+    // A content-purpose transition retires queued text instead of replaying
+    // it under the new field classification.
+    state
+        .deferred_grab
+        .push_back(protocol::GrabInput::MalformedKey);
+    state.sensitive_content = false;
+    state.set_content_type(
+        WEnum::Value(ContentHint::None),
+        WEnum::Value(ContentPurpose::Password),
+    );
+    protocol::discard_deferred_at_boundary(&mut state);
+    state.finish_protocol_batch();
+    assert!(state.deferred_grab.is_empty());
+    assert!(state
+        .events
+        .iter()
+        .any(|event| matches!(event, InputEvent::FocusChanged { sensitive: true })));
+
+    // Keymap replacement uses the same reset boundary so an unfinished
+    // trigger cannot combine characters decoded under two layouts.
+    state
+        .deferred_grab
+        .push_back(protocol::GrabInput::MalformedKey);
+    protocol::discard_deferred_at_boundary(&mut state);
+    assert!(state.deferred_grab.is_empty());
+    assert!(state
+        .events
+        .iter()
+        .any(|event| matches!(event, InputEvent::FocusChanged { .. })));
 }
 
 #[test]

@@ -144,8 +144,8 @@ pub(crate) fn setup_backend_for_mode(
     match mode {
         "recommended" => Ok(recommended_setup_backend(capabilities, policy).backend),
         "maximum" => {
-            if !capabilities.has_dev_input {
-                bail!("Maximum compatibility requires a readable /dev/input keyboard")
+            if !capabilities.has_dev_input && !capabilities.dev_input_permission_required {
+                bail!("Maximum compatibility needs a detected, readable /dev/input keyboard. No permission-blocked input nodes were found; connect a keyboard and run `wayexpand doctor` again.")
             }
             if matches!(
                 capabilities.compositor,
@@ -306,6 +306,13 @@ pub(crate) fn configure_setup_backend(
             );
             println!("  - libei may request desktop portal authorization. A KDE/GNOME desktop name only identifies a possible provider; it does not prove the portal is available or authorized.");
             println!("Recommended for operators who understand and accept these limitations.");
+            if wayexpand_backend_evdev::keyboard_access()
+                == wayexpand_backend_evdev::KeyboardAccess::PermissionRequired
+            {
+                bail!(
+                    "WayExpand found input event devices it cannot inspect. One may be your keyboard, but that cannot be confirmed without access. Raw capture is opt-in and observes keys globally, including password fields. To continue, review docs/SECURITY.md, preview the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`, then explicitly apply it with `sudo wayexpand-install-evdev-access` (release archives: `scripts/install-evdev-permissions.sh`). Log out and back in, then rerun setup. WayExpand will not grant this permission automatically."
+                );
+            }
             if options.evdev_apps {
                 println!("The requested browser scope limits matching by tracked application ID, not by individual browser field.");
             }
