@@ -156,7 +156,8 @@ pub(crate) fn sync_session_environment() -> Result<()> {
     Ok(())
 }
 
-const AUTHORIZATION_REASON: &str = "waiting for desktop portal authorization; approve the prompt";
+const AUTHORIZATION_REASON: &str =
+    "waiting for the desktop-controlled typing connection; approve the permission prompt if one appears";
 
 /// What the daemon's status says about the route setup just started.
 #[derive(Debug, PartialEq, Eq)]
@@ -197,6 +198,18 @@ pub(crate) fn assess_route_status(
     }
     if status.field("config_state") != Some("ok") {
         return waiting("the daemon could not load the configuration");
+    }
+    // The daemon's top-level `state` describes capture and can remain
+    // `connected` while libei is still establishing output through the
+    // RemoteDesktop portal. Output connection progress is published
+    // separately; treat an active libei connection attempt as a possible
+    // permission prompt so setup does not time out before the portal's
+    // bounded 30-second request completes.
+    if status.bool_field("route_available") != Some(true)
+        && status.field("backend") == Some("libei")
+        && status.field("output_connection_state") == Some("reconnecting")
+    {
+        return waiting(AUTHORIZATION_REASON);
     }
     if status.bool_field("route_available") != Some(true) {
         return waiting(match status.field("matching_unavailable_reason") {
@@ -255,9 +268,15 @@ pub(crate) fn wait_for_route_ready(service: &str, expected_source: &str) -> Resu
                     if reason == AUTHORIZATION_REASON {
                         deadline = started + AUTHORIZATION_TIMEOUT;
                         if !announced_authorization {
-                            println!("The desktop asks whether WayExpand may send input; approve the prompt to continue.");
+                            println!("WayExpand is waiting for the desktop-controlled typing connection. Approve a permission prompt if one appears.");
                             announced_authorization = true;
                         }
+                    } else if announced_authorization {
+                        // The attempt left the pending-authorization state
+                        // without becoming ready. Do not keep the longer
+                        // portal allowance after it entered ordinary failure
+                        // or backoff.
+                        deadline = started + READY_TIMEOUT;
                     }
                     last_reason = reason;
                 }
@@ -463,8 +482,32 @@ mod tests {
         assert_eq!(
             assess_route_status(&status(&portal), "input-method", true),
             RouteReadiness::Waiting {
-                reason: "waiting for desktop portal authorization; approve the prompt".into()
+                reason: AUTHORIZATION_REASON.into()
             }
         );
+    }
+
+    #[test]
+    fn libei_portal_connection_progress_is_reported_as_permission_wait() {
+        let pending = READY
+            .replace("source=input-method", "source=evdev\nbackend=libei")
+            .replace("route_available=true", "route_available=false")
+            + "output_connection_state=reconnecting\n";
+        assert_eq!(
+            assess_route_status(&status(&pending), "evdev", true),
+            RouteReadiness::Waiting {
+                reason: AUTHORIZATION_REASON.into()
+            }
+        );
+
+        let backoff = pending.replace(
+            "output_connection_state=reconnecting",
+            "output_connection_state=backoff",
+        );
+        assert!(matches!(
+            assess_route_status(&status(&backoff), "evdev", true),
+            RouteReadiness::Waiting { reason }
+                if reason == "no output route for replacements is available"
+        ));
     }
 }
