@@ -372,7 +372,15 @@ pub(crate) fn configure_setup_backend(
                 )?;
             }
         }
-        _ => bail!("unknown setup backend {backend:?}; choose ibus, input-method, or evdev"),
+        "evdev-uinput" => {
+            println!("Advanced route: evdev capture with Linux uinput output.");
+            println!("Requirements: readable physical keyboards, writable /dev/uinput, and a live supported keyboard-layout snapshot.");
+            println!("This observes raw keyboard input globally, cannot identify password fields, and never replays output after a possibly partial write.");
+            crate::setup_ibus::configure_evdev_output_backend(Some("uinput"))?;
+        }
+        _ => bail!(
+            "unknown setup backend {backend:?}; choose ibus, input-method, evdev, or evdev-uinput"
+        ),
     }
     Ok(())
 }

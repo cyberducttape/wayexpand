@@ -39,6 +39,10 @@ fn setup_plan_actions(
                 actions.push("Restrict automatic matching to configured terminal and browser application IDs; raw key observation still occurs globally, including password fields");
             }
         }
+        "evdev-uinput" => {
+            actions.push("Require explicit raw-keyboard consent, readable keyboards, writable /dev/uinput, and a live supported layout before starting the experimental uinput route");
+            actions.push("Configure the output only in wayexpand-evdev.service; ambiguous or partial output is never retried");
+        }
         _ => {}
     }
     if backend == "ibus" && !accept_non_atomic_replacement {
@@ -64,6 +68,7 @@ fn setup_backend_label(backend: &str) -> &'static str {
         "ibus" => "Desktop keyboard integration",
         "input-method" => "Desktop-controlled typing (experimental)",
         "evdev" => "Advanced raw keyboard mode",
+        "evdev-uinput" => "Raw keyboard + Linux uinput (explicit, experimental)",
         "uinput" => "Linux virtual-keyboard mode (experimental)",
         "unavailable" => "No safe automatic route found",
         _ => "Configured typing route",
@@ -286,7 +291,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--install-system-integration" => install_system_integration = true,
             "--backend" => {
                 requested_backend = Some(args.next().ok_or_else(|| {
-                    usage_error("--backend requires ibus, input-method, or evdev")
+                    usage_error("--backend requires ibus, input-method, evdev, or evdev-uinput")
                 })?);
             }
             "--mode" => {
@@ -776,7 +781,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                     "  Setup: enable the desktop typing service; a permission prompt may appear."
                 );
             }
-            "evdev" => {
+            "evdev" | "evdev-uinput" => {
                 println!(
                     "  Safety: raw keyboard capture requires separate permission and consent."
                 );

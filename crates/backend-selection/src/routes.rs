@@ -14,6 +14,7 @@ pub enum RouteBackend {
     WlrootsVirtualKeyboard,
     InputMethodV2,
     Xtest,
+    Uinput,
 }
 
 impl RouteBackend {
@@ -25,6 +26,7 @@ impl RouteBackend {
             "wlroots-virtual-keyboard" => Self::WlrootsVirtualKeyboard,
             "input-method-v2" => Self::InputMethodV2,
             "xtest" => Self::Xtest,
+            "uinput" => Self::Uinput,
             _ => return None,
         })
     }
@@ -672,6 +674,8 @@ fn assess_route(
         AssessmentEvidence::RequiresAction
     } else if evdev && !capabilities.has_dev_input {
         AssessmentEvidence::No
+    } else if contract.id == "evdev-uinput" {
+        AssessmentEvidence::Yes
     } else if contract.injection == "wlroots-virtual-keyboard" {
         if capabilities.has_virtual_keyboard {
             AssessmentEvidence::Yes
@@ -951,7 +955,7 @@ fn setup_capabilities_allowed(policy: &wayexpand_core::OrganizationPolicy, backe
                 .capability_violation_for_source(injector, InputSourceCapabilities::INPUT_METHOD_V2)
                 .is_none()
         }
-        "evdev" => {
+        "evdev" | "evdev-uinput" => {
             let injector = InjectorCapabilities {
                 replacement_guarantee: ReplacementGuarantee::BestEffort,
                 ..InjectorCapabilities::default()

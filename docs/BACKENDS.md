@@ -517,14 +517,22 @@ XKB layout and fails closed when that layout is unavailable or a character
 cannot be represented. The evdev capture source excludes WayExpand's own
 virtual device to prevent feedback.
 
-On GNOME, an explicitly opted-in compatibility setup is `--source=evdev
---backend=uinput`. This is **not** a GNOME input-method integration: evdev
+The setup planner exposes this route only when physical keyboards are
+readable, `/dev/uinput` is writable, and the session has a supported layout
+provider. Select it explicitly with `wayexpand setup --backend evdev-uinput
+--apply`; setup keeps the output override in the evdev service's own
+transactional systemd drop-in. It remains experimental and is never chosen by
+recommended setup. This is **not** a GNOME input-method integration: evdev
 observes raw keyboard events globally and cannot detect password fields, while
 uinput key events are not an atomic text-commit operation. The route therefore
 retains the existing sensitive-field acknowledgment and explicit compatibility
 mode requirements. Do not enable it as a workaround for focus verification or
 use it where raw capture is unacceptable. No udev permission is installed or
 granted automatically; `/dev/uinput` must already be writable by the daemon.
+The daemon refuses to report the route connected until it has a live active
+layout snapshot. If a write may have partially reached the application, it is
+not replayed automatically. The capture backend excludes WayExpand's virtual
+keyboard by its device name to prevent feedback.
 
 Other users may select the same output backend when their system grants access
 to `/dev/uinput`. The default backend selection is unchanged.

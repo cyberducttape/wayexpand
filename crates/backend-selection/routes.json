@@ -356,6 +356,35 @@
       "recovery_outcome_known": false
     },
     {
+      "id": "evdev-uinput",
+      "label": "Evdev + uinput",
+      "path": "evdev+uinput",
+      "capture": "evdev",
+      "injection": "uinput",
+      "sensitive_fields": false,
+      "sensitive_field_support": {
+        "implemented": false,
+        "protocol_signal": "none",
+        "compositor_observation": "unavailable",
+        "certified": false
+      },
+      "atomic_replace": false,
+      "app_identity": "desktop-window-tracker",
+      "focus_tracking": true,
+      "status": "experimental",
+      "setup_backend": "evdev-uinput",
+      "certification_targets": [],
+      "setup_detail": "explicitly authorized raw keyboard capture with layout-aware Linux uinput output; requires readable physical keyboards, writable /dev/uinput, and a live keyboard-layout snapshot; partial output is never replayed",
+      "trigger_precondition": "focus_checked_with_compatibility_consent",
+      "output_transaction": "separate_delete_and_key_events",
+      "application_result": "unobservable",
+      "destination_identity_available": true,
+      "destination_identity_verified": false,
+      "physical_input_interruption_observable": true,
+      "physical_input_interruption_verified": false,
+      "recovery_outcome_known": false
+    },
+    {
       "id": "x11-evdev-xtest",
       "label": "Evdev + XTest",
       "path": "evdev+xtest",

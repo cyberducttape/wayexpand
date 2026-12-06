@@ -46,14 +46,19 @@ impl UinputInjector {
             .with_keys(&keys)
             .and_then(|builder| builder.build())
             .map_err(|e| error(format!("creating uinput keyboard: {e}")))?;
-        Ok(Self {
+        let mut injector = Self {
             device,
             layout,
             generation: None,
             chars: HashMap::new(),
             checkpoint: None,
             progress: 0,
-        })
+        };
+        // Do not report the route connected until it has a real active
+        // layout snapshot. This keeps route readiness aligned with the map
+        // used for the first output transaction.
+        injector.ensure_layout()?;
+        Ok(injector)
     }
 
     fn ensure_layout(&mut self) -> Result<(), InjectorError> {

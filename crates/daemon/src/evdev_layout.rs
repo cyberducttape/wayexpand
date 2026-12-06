@@ -101,6 +101,13 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
                     Box::new(NoLayoutProvider)
                 }
             }
+        },
+        Compositor::Hyprland => Box::new(HyprlandKeyboardLayoutProvider::new()),
+        Compositor::Sway => {
+            // Sway's get_inputs reports layout names, not the effective XKB
+            // rules/model/variant/options, so the keymap itself is taken from
+            // the compositor over Wayland and matched to each keyboard by name.
+            Box::new(sway_layout::SwayKeyboardLayoutProvider::new())
         }
         LayoutProviderKind::Hyprland => Box::new(HyprlandKeyboardLayoutProvider::new()),
         LayoutProviderKind::Sway => {
