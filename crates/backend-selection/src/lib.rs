@@ -5,7 +5,7 @@
 //! WayExpand actually start? Keeping probing, policy, and explanation here
 //! prevents the user-facing answer from drifting away from daemon behavior.
 
-use std::{env, fmt};
+use std::{env, fmt, fs, path::PathBuf};
 use tracing::{debug, warn};
 use wayexpand_backend_cosmic_window::CosmicWindowTracker;
 use wayexpand_backend_evdev::{keyboard_access, KeyboardAccess};
@@ -306,16 +306,25 @@ impl Compositor {
         // label, which may be inherited by nested sessions. Keep the probes
         // bounded and side-effect free, then use the exact same result for
         // layout-provider selection and route planning.
-        if env::var_os("LABWC_PID").is_some() {
-            return Self::Labwc;
-        }
-        if env::var_os("MIRACLESOCK").is_some() {
-            return Self::Mir;
-        }
+        let labwc_valid = env::var_os("LABWC_PID").is_some_and(|pid| {
+            labwc_pid_value_is_valid(&pid, |pid| {
+                fs::read_to_string(format!("/proc/{pid}/comm")).ok()
+            })
+        });
+        let miracle_socket = env::var_os("MIRACLESOCK").map(PathBuf::from);
+        let miracle_valid = miracle_socket
+            .as_deref()
+            .is_some_and(|socket| SwayWindowTracker::probe_at(socket).is_ok());
         let hyprland_valid = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
             && WindowTrackerKind::Hyprland.probe().is_ok();
-        let sway_valid =
-            env::var_os("SWAYSOCK").is_some() && WindowTrackerKind::Sway.probe().is_ok();
+        let sway_socket = env::var_os("SWAYSOCK").map(PathBuf::from);
+        let sway_is_miracle_alias = match (&sway_socket, &miracle_socket) {
+            (Some(sway), Some(miracle)) => sway == miracle,
+            _ => false,
+        };
+        let sway_valid = !sway_is_miracle_alias
+            && sway_socket.is_some()
+            && WindowTrackerKind::Sway.probe().is_ok();
         let niri_valid =
             env::var_os("NIRI_SOCKET").is_some() && WindowTrackerKind::Niri.probe().is_ok();
         let desktop = Self::detect_from(|name| match name {
@@ -323,23 +332,43 @@ impl Compositor {
             // nested compositor can inherit a live, reachable socket from
             // its parent session; reachability alone does not prove it owns
             // the current Wayland display.
+            "LABWC_PID" if !labwc_valid => None,
+            "MIRACLESOCK" if !miracle_valid => None,
             "SWAYSOCK" | "HYPRLAND_INSTANCE_SIGNATURE" | "NIRI_SOCKET" => None,
             _ => env::var_os(name),
         });
-        let endpoint = Self::from_validated_ipc(hyprland_valid, sway_valid, niri_valid);
+        let mut endpoints = Vec::with_capacity(5);
+        for (valid, compositor) in [
+            (labwc_valid, Self::Labwc),
+            (miracle_valid, Self::Mir),
+            (hyprland_valid, Self::Hyprland),
+            (sway_valid, Self::Sway),
+            (niri_valid, Self::Niri),
+        ] {
+            if valid {
+                endpoints.push(compositor);
+            }
+        }
+        if endpoints.len() > 1 {
+            // More than one live IPC endpoint can mean this process inherited
+            // a parent compositor's environment. Reachability does not tell
+            // us which endpoint owns the current Wayland display.
+            return Self::Unknown;
+        }
+        let endpoint = Self::unique_endpoint(endpoints.iter().copied());
+        if endpoint == Some(Self::Labwc) {
+            // labwc is also used underneath desktops whose XDG_CURRENT_DESKTOP
+            // names GNOME, Budgie, or Xfce. Its validated PID is the stronger
+            // session marker in that case.
+            return Self::Labwc;
+        }
         Self::resolve_desktop_and_endpoint(desktop, endpoint)
     }
 
-    fn from_validated_ipc(hyprland: bool, sway: bool, niri: bool) -> Option<Self> {
-        if hyprland {
-            Some(Self::Hyprland)
-        } else if sway {
-            Some(Self::Sway)
-        } else if niri {
-            Some(Self::Niri)
-        } else {
-            None
-        }
+    fn unique_endpoint(endpoints: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut endpoints = endpoints.into_iter();
+        let first = endpoints.next()?;
+        endpoints.next().is_none().then_some(first)
     }
 
     fn resolve_desktop_and_endpoint(desktop: Self, endpoint: Option<Self>) -> Self {
@@ -468,6 +497,18 @@ impl Compositor {
         }
         Self::Unknown
     }
+}
+
+fn labwc_pid_value_is_valid(
+    value: &std::ffi::OsStr,
+    read_comm: impl FnOnce(u32) -> Option<String>,
+) -> bool {
+    value
+        .to_str()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|pid| *pid > 0)
+        .and_then(read_comm)
+        .is_some_and(|comm| comm.trim() == "labwc")
 }
 
 /// Whether input-method-v2 passes unsupported keys through a virtual keyboard
@@ -1328,14 +1369,15 @@ mod tests {
         assert!(Compositor::Sway.has_keyboard_layout_provider());
         assert!(!Compositor::Niri.has_keyboard_layout_provider());
         assert_eq!(
-            Compositor::from_validated_ipc(true, false, false),
+            Compositor::unique_endpoint([Compositor::Hyprland]),
             Some(Compositor::Hyprland)
         );
         assert_eq!(
-            Compositor::from_validated_ipc(false, true, true),
-            Some(Compositor::Sway)
+            Compositor::unique_endpoint([Compositor::Hyprland, Compositor::Sway]),
+            None,
+            "conflicting reachable endpoints must not be resolved by fixed priority"
         );
-        assert_eq!(Compositor::from_validated_ipc(false, false, false), None);
+        assert_eq!(Compositor::unique_endpoint(std::iter::empty()), None);
         assert_eq!(
             Compositor::resolve_desktop_and_endpoint(Compositor::Gnome, Some(Compositor::Sway)),
             Compositor::Unknown,
@@ -1350,6 +1392,23 @@ mod tests {
             Compositor::Unknown,
             "IPC-backed layout providers require a validated current endpoint"
         );
+    }
+
+    #[test]
+    fn labwc_pid_marker_requires_a_live_labwc_process() {
+        use std::ffi::OsStr;
+
+        assert!(labwc_pid_value_is_valid(OsStr::new("123"), |pid| {
+            assert_eq!(pid, 123);
+            Some("labwc\n".into())
+        }));
+        assert!(!labwc_pid_value_is_valid(OsStr::new("not-a-pid"), |_| {
+            Some("labwc".into())
+        }));
+        assert!(!labwc_pid_value_is_valid(OsStr::new("123"), |_| {
+            Some("hyprland\n".into())
+        }));
+        assert!(!labwc_pid_value_is_valid(OsStr::new("123"), |_| None));
     }
 
     #[test]

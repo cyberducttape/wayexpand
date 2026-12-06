@@ -280,7 +280,13 @@ pub struct SwayWindowTracker {
 impl SwayWindowTracker {
     /// A bounded, side-effect-free check that Sway answers on `$SWAYSOCK`.
     pub fn probe() -> Result<(), IpcWindowError> {
-        let version = request(&socket_path()?, GET_VERSION)?;
+        Self::probe_at(&socket_path()?)
+    }
+
+    /// Probe an explicitly named Sway-compatible endpoint. Used for Mir's
+    /// `MIRACLESOCK` alias without temporarily rewriting process environment.
+    pub fn probe_at(socket: &Path) -> Result<(), IpcWindowError> {
+        let version = request(socket, GET_VERSION)?;
         if version.get("major").and_then(Value::as_i64).is_none() {
             return Err(IpcWindowError::Protocol("GET_VERSION has no major".into()));
         }
@@ -520,6 +526,20 @@ mod tests {
 
     fn connect(dir: &TempDir, titles: bool) -> SwayWindowTracker {
         SwayWindowTracker::connect(&dir.path().join("sway.sock"), None, titles).unwrap()
+    }
+
+    #[test]
+    fn explicit_sway_compatible_probe_validates_the_named_socket() {
+        let dir = TempDir::new();
+        let path = dir.path().join("miracle.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(read_request(&mut stream).0, GET_VERSION);
+            send(&mut stream, GET_VERSION, &json!({"major": 1}));
+        });
+        SwayWindowTracker::probe_at(&path).unwrap();
+        server.join().unwrap();
     }
 
     fn next(tracker: &mut SwayWindowTracker) -> Option<Option<WindowContext>> {
