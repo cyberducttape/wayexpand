@@ -66,10 +66,7 @@ impl KeyboardDeviceAccess for KeyboardDevice {
 fn is_keyboard(device: &Device) -> bool {
     // Never feed WayExpand's own uinput output back into the raw capture
     // matcher; it would otherwise recursively trigger expansions.
-    if device
-        .name()
-        .is_some_and(|name| name.starts_with("WayExpand virtual keyboard"))
-    {
+    if is_wayexpand_virtual_device(device.name()) {
         return false;
     }
     let Some(keys) = device.supported_keys() else {
@@ -78,6 +75,10 @@ fn is_keyboard(device: &Device) -> bool {
     keys.contains(KeyCode::KEY_A)
         && keys.contains(KeyCode::KEY_Z)
         && keys.contains(KeyCode::KEY_SPACE)
+}
+
+fn is_wayexpand_virtual_device(name: Option<&str>) -> bool {
+    name.is_some_and(|name| name.starts_with("WayExpand virtual keyboard"))
 }
 
 /// Resolve the logind/udev seat assigned to an evdev node. On Linux, devices
@@ -178,7 +179,9 @@ pub fn discover_keyboards() -> Discovery {
 
 #[cfg(test)]
 mod tests {
-    use super::{seat_matches, seat_matches_udev_result, selected_seat_name};
+    use super::{
+        is_wayexpand_virtual_device, seat_matches, seat_matches_udev_result, selected_seat_name,
+    };
     use std::io::ErrorKind;
 
     #[test]
@@ -186,6 +189,15 @@ mod tests {
         assert_eq!(selected_seat_name(None), "seat0");
         assert_eq!(selected_seat_name(Some("  ")), "seat0");
         assert_eq!(selected_seat_name(Some("desk-seat")), "desk-seat");
+    }
+
+    #[test]
+    fn capture_excludes_wayexpand_uinput_device_but_not_other_keyboards() {
+        assert!(is_wayexpand_virtual_device(Some(
+            "WayExpand virtual keyboard (seat0)"
+        )));
+        assert!(!is_wayexpand_virtual_device(Some("USB Keyboard")));
+        assert!(!is_wayexpand_virtual_device(None));
     }
 
     #[test]

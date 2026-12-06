@@ -335,10 +335,18 @@ pub(crate) fn configure_setup_backend(
             if options.evdev_apps {
                 crate::setup_ibus::configure_evdev_apps_only()?;
             } else {
-                start_route_service("wayexpand-evdev.service", "evdev")?;
+                crate::setup_ibus::configure_evdev_output_backend(None)?;
             }
         }
-        _ => bail!("unknown setup backend {backend:?}; choose ibus, input-method, or evdev"),
+        "evdev-uinput" => {
+            println!("Advanced route: evdev capture with Linux uinput output.");
+            println!("Requirements: readable physical keyboards, writable /dev/uinput, and a live supported keyboard-layout snapshot.");
+            println!("This observes raw keyboard input globally, cannot identify password fields, and never replays output after a possibly partial write.");
+            crate::setup_ibus::configure_evdev_output_backend(Some("uinput"))?;
+        }
+        _ => bail!(
+            "unknown setup backend {backend:?}; choose ibus, input-method, evdev, or evdev-uinput"
+        ),
     }
     Ok(())
 }
@@ -402,6 +410,14 @@ pub(crate) fn enable_user_service(service: &str) -> Result<()> {
 /// just given to the manager, and wait until the daemon serves
 /// `expected_source` with an output route.
 fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
+    start_route_service_with_backend(service, expected_source, None)
+}
+
+pub(crate) fn start_route_service_with_backend(
+    service: &str,
+    expected_source: &str,
+    expected_backend: Option<&str>,
+) -> Result<()> {
     let previous = snapshot_route_services()?;
     if previous.iter().filter(|state| state.active).count() > 1 {
         bail!("multiple WayExpand services are active, so setup cannot safely switch routes; run `wayexpand status` and stop the unintended unit first");
@@ -414,7 +430,7 @@ fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
             bail!("the active WayExpand route is paused or its pause state is unknown; setup left it unchanged. Run `wayexpand resume` if you want setup to switch routes");
         }
     }
-    let expected = expected_setup_route(expected_source)?;
+    let expected = expected_setup_route(expected_source, expected_backend)?;
     let result = (|| {
         enable_user_service(service)?;
         if !run_setup_command("systemctl", &["--user", "restart", service])?.success() {
@@ -537,11 +553,16 @@ fn restore_route_services(target: &str, previous: &[RouteServiceState]) -> Resul
     Ok(())
 }
 
-fn expected_setup_route(source: &str) -> Result<crate::setup_service::ExpectedSetupRoute> {
+fn expected_setup_route(
+    source: &str,
+    expected_backend: Option<&str>,
+) -> Result<crate::setup_service::ExpectedSetupRoute> {
     let capabilities = wayexpand_backend_selection::probe_capabilities();
     let injection = match source {
         "input-method" => "input-method-v2",
-        "evdev" => wayexpand_backend_selection::default_evdev_output(&capabilities).name(),
+        "evdev" => expected_backend.unwrap_or_else(|| {
+            wayexpand_backend_selection::default_evdev_output(&capabilities).name()
+        }),
         _ => bail!("setup cannot resolve expected output for source {source:?}"),
     };
     let backend = wayexpand_backend_selection::injection_status_label(injection);
@@ -561,7 +582,7 @@ fn expected_setup_route(source: &str) -> Result<crate::setup_service::ExpectedSe
 
 #[cfg(test)]
 mod timeout_tests {
-    use super::setup_command_timeout;
+    use super::{expected_setup_route, setup_command_timeout};
     use std::time::Duration;
 
     #[test]
@@ -586,5 +607,13 @@ mod timeout_tests {
             setup_command_timeout("pkexec", &["/usr/bin/install", "-D"]),
             Duration::from_secs(300)
         );
+    }
+
+    #[test]
+    fn uinput_trial_readiness_checks_the_exact_catalog_route() {
+        let expected = expected_setup_route("evdev", Some("uinput")).unwrap();
+        assert_eq!(expected.source, "evdev");
+        assert_eq!(expected.backend, "uinput");
+        assert_eq!(expected.route_id, "evdev-uinput");
     }
 }

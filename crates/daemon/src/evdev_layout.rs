@@ -84,40 +84,33 @@ impl KeyboardLayoutProvider for SharedLayoutProvider {
 }
 
 fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
-    let compositor = wayexpand_backend_selection::Compositor::detect();
-    if compositor == wayexpand_backend_selection::Compositor::Mir {
-        // miracle-wm sets SWAYSOCK, but its IPC has no get_inputs; the Sway
-        // provider below must not be used there. An explicitly configured
-        // single-layout fallback is still valid for raw evdev capture. This
-        // does not enable Mir's unsafe input-method virtual-keyboard path.
-        configured_static_provider("Mir")
-    } else if compositor == wayexpand_backend_selection::Compositor::X11 {
-        // The X server's own layout; never another desktop's interface,
-        // whose name an X11 session may also carry.
-        match wayexpand_backend_x11::X11KeyboardLayout::start() {
+    use wayexpand_backend_selection::Compositor;
+
+    let compositor = Compositor::detect();
+    match compositor {
+        Compositor::Mir => {
+            // miracle-wm can export SWAYSOCK, but its IPC is not the Sway
+            // layout protocol. A configured single-layout map can still be
+            // used for raw evdev; it does not enable IM-v2 pass-through.
+            configured_static_provider("Mir")
+        }
+        Compositor::X11 => match wayexpand_backend_x11::X11KeyboardLayout::start() {
             Ok(layout) => Box::new(X11LayoutProvider(layout)),
             Err(error) => {
                 tracing::warn!(%error, "cannot read the X server's keyboard layout; evdev matching is unavailable");
                 Box::new(NoLayoutProvider)
             }
+        },
+        Compositor::Hyprland => Box::new(HyprlandKeyboardLayoutProvider::new()),
+        Compositor::Sway => {
+            // Sway's get_inputs reports layout names, not the effective XKB
+            // rules/model/variant/options, so the keymap itself is taken from
+            // the compositor over Wayland and matched to each keyboard by name.
+            Box::new(sway_layout::SwayKeyboardLayoutProvider::new())
         }
-    } else if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-        Box::new(HyprlandKeyboardLayoutProvider::new())
-    } else if env::var_os("SWAYSOCK").is_some() {
-        // Sway's get_inputs reports layout names, not the effective XKB
-        // rules/model/variant/options, so the keymap itself is taken from
-        // the compositor over Wayland and matched to each keyboard by name.
-        Box::new(sway_layout::SwayKeyboardLayoutProvider::new())
-    } else if is_gnome_session() {
-        Box::new(GnomeKeyboardLayoutProvider::new())
-    } else if compositor == wayexpand_backend_selection::Compositor::KdePlasma {
-        Box::new(KwinKeyboardLayoutProvider::new())
-    } else {
-        // A static fallback is deliberately opt-in and accepts only one XKB
-        // group. It does not claim to follow compositor layout switches or
-        // device-specific maps; those must remain unavailable unless the
-        // operator explicitly supplies the session's known layout.
-        configured_static_provider("this desktop")
+        Compositor::Gnome => Box::new(GnomeKeyboardLayoutProvider::new()),
+        Compositor::KdePlasma => Box::new(KwinKeyboardLayoutProvider::new()),
+        _ => configured_static_provider(compositor.name()),
     }
 }
 
@@ -220,14 +213,6 @@ impl KeyboardLayoutProvider for StaticLayoutProvider {
     fn snapshot(&mut self) -> Option<KeyboardLayoutSnapshot> {
         self.0.clone()
     }
-}
-
-fn is_gnome_session() -> bool {
-    env::var("XDG_CURRENT_DESKTOP").ok().is_some_and(|desktop| {
-        desktop
-            .split(':')
-            .any(|part| part.eq_ignore_ascii_case("gnome"))
-    })
 }
 
 /// The X server's layout in an X11 session.

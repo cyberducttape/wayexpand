@@ -39,6 +39,10 @@ fn setup_plan_actions(
                 actions.push("Restrict automatic matching to configured terminal and browser application IDs; raw key observation still occurs globally, including password fields");
             }
         }
+        "evdev-uinput" => {
+            actions.push("Require explicit raw-keyboard consent, readable keyboards, writable /dev/uinput, and a live supported layout before starting the experimental uinput route");
+            actions.push("Configure the output only in wayexpand-evdev.service; ambiguous or partial output is never retried");
+        }
         _ => {}
     }
     if backend == "ibus" && !accept_non_atomic_replacement {
@@ -64,6 +68,7 @@ fn setup_backend_label(backend: &str) -> &'static str {
         "ibus" => "Desktop keyboard integration",
         "input-method" => "Desktop-controlled typing (experimental)",
         "evdev" => "Advanced raw keyboard mode",
+        "evdev-uinput" => "Raw keyboard + Linux uinput (explicit, experimental)",
         "uinput" => "Linux virtual-keyboard mode (experimental)",
         "unavailable" => "No safe automatic route found",
         _ => "Configured typing route",
@@ -212,7 +217,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--install-system-integration" => install_system_integration = true,
             "--backend" => {
                 requested_backend = Some(args.next().ok_or_else(|| {
-                    usage_error("--backend requires ibus, input-method, or evdev")
+                    usage_error("--backend requires ibus, input-method, evdev, or evdev-uinput")
                 })?);
             }
             "--mode" => {
@@ -228,7 +233,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev|evdev-uinput] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration]"
                 )
             }
         }
@@ -479,6 +484,17 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         eprintln!("SETUP RESULT: ACTION REQUIRED");
         bail!("setup backend '{backend}' is disallowed by organization policy")
     }
+    if backend == "evdev-uinput" {
+        if !capabilities.has_dev_input {
+            bail!("uinput setup needs readable physical keyboard devices; no keyboard is currently accessible. No changes were made.");
+        }
+        if !capabilities.has_uinput {
+            bail!("uinput setup needs writable /dev/uinput. Configure device access, then retry; WayExpand will not change device permissions automatically.");
+        }
+        if !capabilities.has_keyboard_layout_provider {
+            bail!("uinput setup needs a supported active keyboard-layout provider. No fallback layout will be assumed.");
+        }
+    }
     if accept_non_atomic_replacement && backend != "ibus" {
         usage_bail!("--accept-non-atomic-replacement applies only to the IBus backend");
     }
@@ -536,7 +552,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                     "  Setup: enable the desktop typing service; a permission prompt may appear."
                 );
             }
-            "evdev" => {
+            "evdev" | "evdev-uinput" => {
                 println!(
                     "  Safety: raw keyboard capture requires separate permission and consent."
                 );

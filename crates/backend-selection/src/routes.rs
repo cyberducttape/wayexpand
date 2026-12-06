@@ -14,6 +14,7 @@ pub enum RouteBackend {
     WlrootsVirtualKeyboard,
     InputMethodV2,
     Xtest,
+    Uinput,
 }
 
 impl RouteBackend {
@@ -25,6 +26,7 @@ impl RouteBackend {
             "wlroots-virtual-keyboard" => Self::WlrootsVirtualKeyboard,
             "input-method-v2" => Self::InputMethodV2,
             "xtest" => Self::Xtest,
+            "uinput" => Self::Uinput,
             _ => return None,
         })
     }
@@ -464,6 +466,19 @@ fn route_availability_with_layout_fallback(
             Err("libei key pass-through is unavailable for the exclusive input-method grab")
         }
         "input-method-v2" => Ok(()),
+        "evdev-uinput" if !capabilities.has_dev_input => Err("no readable /dev/input keyboard"),
+        "evdev-uinput" if !capabilities.has_uinput => {
+            Err("/dev/uinput is unavailable or not writable by this user")
+        }
+        "evdev-uinput"
+            if !capabilities.has_keyboard_layout_provider && !configured_layout_fallback =>
+        {
+            Err("this session has no known active keyboard-layout provider")
+        }
+        "evdev-uinput" if capabilities.compositor == Compositor::Mir => Err(
+            "uinput is unavailable on Mir because its input-method grab can capture synthetic keys",
+        ),
+        "evdev-uinput" => Ok(()),
         _ if route.requires_raw_input() && !capabilities.has_dev_input => {
             Err("no readable /dev/input keyboard")
         }
@@ -640,8 +655,15 @@ fn assess_route(
         } else {
             AssessmentEvidence::No
         }
-    } else if evdev && !capabilities.has_dev_input {
+    } else if (evdev && !capabilities.has_dev_input)
+        || (contract.id == "evdev-uinput"
+            && (!capabilities.has_uinput
+                || (!capabilities.has_keyboard_layout_provider
+                    && !crate::configured_xkb_fallback_requested())))
+    {
         AssessmentEvidence::No
+    } else if contract.id == "evdev-uinput" {
+        AssessmentEvidence::Yes
     } else if contract.injection == "wlroots-virtual-keyboard" {
         if capabilities.has_virtual_keyboard {
             AssessmentEvidence::Yes
@@ -822,6 +844,7 @@ fn setup_route_for(
     let id = match backend {
         "ibus" => "ibus",
         "input-method" => "input-method-v2",
+        "evdev-uinput" => "evdev-uinput",
         "evdev" if compositor == Compositor::X11 => "x11-evdev-xtest",
         "evdev" => match input_method_pass_through_backend(compositor, has_direct_libei_socket) {
             "wlroots" => "sway-evdev-wlroots",
@@ -889,7 +912,7 @@ fn setup_capabilities_allowed(policy: &wayexpand_core::OrganizationPolicy, backe
                 .capability_violation_for_source(injector, InputSourceCapabilities::INPUT_METHOD_V2)
                 .is_none()
         }
-        "evdev" => {
+        "evdev" | "evdev-uinput" => {
             let injector = InjectorCapabilities {
                 replacement_guarantee: ReplacementGuarantee::BestEffort,
                 ..InjectorCapabilities::default()
@@ -931,11 +954,14 @@ pub(super) fn catalog_for_tests() -> &'static [RouteContract] {
 
 #[cfg(test)]
 mod resolved_route_tests {
-    use super::{injection_policy_name, route_availability_with_layout_fallback};
+    use super::{
+        injection_policy_name, plan_routes, route_availability,
+        route_availability_with_layout_fallback, route_contract_by_id, IbusReadiness,
+        RouteStanding,
+    };
     use crate::{
         default_evdev_output, input_method_uses_virtual_keyboard_pass_through,
-        raw_evdev_layout_available, route_contract_by_id, Capabilities, Compositor, IbusReadiness,
-        InjectorBackend, RouteContract,
+        raw_evdev_layout_available, Capabilities, Compositor, InjectorBackend, RouteContract,
     };
 
     #[test]
@@ -1008,5 +1034,107 @@ mod resolved_route_tests {
             assert!(!raw_evdev_layout_available(compositor, false));
             assert!(raw_evdev_layout_available(compositor, true));
         }
+    }
+
+    #[test]
+    fn uinput_is_listed_only_as_an_explicitly_consented_route() {
+        let capabilities = Capabilities {
+            has_dev_input: true,
+            has_uinput: true,
+            has_keyboard_layout_provider: true,
+            compositor: Compositor::Gnome,
+            ..Capabilities::default()
+        };
+        let plan = plan_routes(&capabilities, false, |_| true);
+        let route = plan
+            .routes
+            .iter()
+            .find(|route| route.contract.id == "evdev-uinput")
+            .expect("uinput route is part of the reviewed catalog");
+        assert_eq!(route.standing, RouteStanding::RequiresConsent);
+        assert!(route
+            .contract
+            .setup_detail
+            .contains("partial output is never replayed"));
+        assert_eq!(
+            route.contract.injection_backend(),
+            Some(super::RouteBackend::Uinput)
+        );
+        assert!(route_contract_by_id("evdev-uinput").is_some());
+        assert_ne!(
+            plan.recommended().map(|route| route.id()),
+            Some("evdev-uinput")
+        );
+        assert!(super::setup_backend_allowed_in(
+            &wayexpand_core::OrganizationPolicy::default(),
+            "evdev-uinput",
+            Compositor::Gnome,
+            false,
+        ));
+    }
+
+    #[test]
+    fn uinput_requires_capture_access_device_access_and_layout_provider() {
+        let route = route_contract_by_id("evdev-uinput").unwrap();
+        let baseline = Capabilities {
+            has_dev_input: true,
+            has_uinput: true,
+            has_keyboard_layout_provider: true,
+            compositor: Compositor::Gnome,
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            route_availability(route, &baseline, IbusReadiness::Unavailable),
+            Ok(())
+        );
+
+        let no_capture = Capabilities {
+            has_dev_input: false,
+            ..baseline.clone()
+        };
+        assert_eq!(
+            route_availability(route, &no_capture, IbusReadiness::Unavailable),
+            Err("no readable /dev/input keyboard")
+        );
+        let no_uinput = Capabilities {
+            has_uinput: false,
+            ..baseline.clone()
+        };
+        assert_eq!(
+            route_availability(route, &no_uinput, IbusReadiness::Unavailable),
+            Err("/dev/uinput is unavailable or not writable by this user")
+        );
+        let no_layout = Capabilities {
+            has_keyboard_layout_provider: false,
+            ..baseline
+        };
+        assert_eq!(
+            route_availability(route, &no_layout, IbusReadiness::Unavailable),
+            Err("this session has no known active keyboard-layout provider")
+        );
+
+        let unsupported_desktop = Capabilities {
+            has_keyboard_layout_provider: false,
+            has_dev_input: true,
+            has_uinput: true,
+            compositor: Compositor::Niri,
+            ..Capabilities::default()
+        };
+        assert!(route_availability_with_layout_fallback(
+            route,
+            &unsupported_desktop,
+            IbusReadiness::Unavailable,
+            false,
+        )
+        .is_err());
+        assert_eq!(
+            route_availability_with_layout_fallback(
+                route,
+                &unsupported_desktop,
+                IbusReadiness::Unavailable,
+                true,
+            ),
+            Ok(())
+        );
     }
 }

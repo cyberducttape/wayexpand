@@ -149,6 +149,13 @@ pub struct Capabilities {
     pub has_virtual_keyboard: bool,
     pub has_direct_libei_socket: bool,
     pub has_dev_input: bool,
+    /// `/dev/uinput` can be opened for writing by this user. Probing this
+    /// opens the node only; it never creates a virtual device.
+    pub has_uinput: bool,
+    /// A compositor-backed provider for the active keyboard map is known for
+    /// this session. The daemon still verifies that a live snapshot exists
+    /// before matching or output.
+    pub has_keyboard_layout_provider: bool,
     pub has_window_tracker: bool,
     /// X11 XTEST/XKEYBOARD output and active layout have been probed.
     pub has_x11_output: bool,
@@ -284,8 +291,70 @@ impl Compositor {
         }
     }
 
+    /// Whether this session has a native layout provider used by evdev and
+    /// uinput. This is discovery evidence; runtime layout snapshots remain
+    /// authoritative and fail closed when unavailable.
+    pub fn has_keyboard_layout_provider(self) -> bool {
+        matches!(
+            self,
+            Self::KdePlasma | Self::Sway | Self::Hyprland | Self::Gnome | Self::X11
+        )
+    }
+
     pub fn detect() -> Self {
-        Self::detect_from(|name| env::var_os(name))
+        // A live compositor IPC endpoint is stronger evidence than a desktop
+        // label, which may be inherited by nested sessions. Keep the probes
+        // bounded and side-effect free, then use the exact same result for
+        // layout-provider selection and route planning.
+        if env::var_os("LABWC_PID").is_some() {
+            return Self::Labwc;
+        }
+        if env::var_os("MIRACLESOCK").is_some() {
+            return Self::Mir;
+        }
+        let hyprland_valid = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+            && WindowTrackerKind::Hyprland.probe().is_ok();
+        let sway_valid =
+            env::var_os("SWAYSOCK").is_some() && WindowTrackerKind::Sway.probe().is_ok();
+        let niri_valid =
+            env::var_os("NIRI_SOCKET").is_some() && WindowTrackerKind::Niri.probe().is_ok();
+        let desktop = Self::detect_from(|name| match name {
+            // Resolve desktop metadata separately from IPC variables. A
+            // nested compositor can inherit a live, reachable socket from
+            // its parent session; reachability alone does not prove it owns
+            // the current Wayland display.
+            "SWAYSOCK" | "HYPRLAND_INSTANCE_SIGNATURE" | "NIRI_SOCKET" => None,
+            _ => env::var_os(name),
+        });
+        let endpoint = Self::from_validated_ipc(hyprland_valid, sway_valid, niri_valid);
+        Self::resolve_desktop_and_endpoint(desktop, endpoint)
+    }
+
+    fn from_validated_ipc(hyprland: bool, sway: bool, niri: bool) -> Option<Self> {
+        if hyprland {
+            Some(Self::Hyprland)
+        } else if sway {
+            Some(Self::Sway)
+        } else if niri {
+            Some(Self::Niri)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_desktop_and_endpoint(desktop: Self, endpoint: Option<Self>) -> Self {
+        if matches!(desktop, Self::Sway | Self::Hyprland | Self::Niri) && endpoint != Some(desktop)
+        {
+            // Those layout providers require their compositor IPC endpoint;
+            // a desktop label alone cannot establish that its socket reached
+            // this process or that the session environment is current.
+            return Self::Unknown;
+        }
+        match endpoint {
+            Some(endpoint) if desktop == Self::Unknown => endpoint,
+            Some(endpoint) if endpoint != desktop => Self::Unknown,
+            _ => desktop,
+        }
     }
 
     /// [`Self::detect`] over an arbitrary environment, for tests.
@@ -313,42 +382,52 @@ impl Compositor {
         if let Some(desktop) = var("XDG_CURRENT_DESKTOP").and_then(|value| value.into_string().ok())
         {
             let desktop_lower = desktop.to_lowercase();
-            if desktop_lower.contains("kde") {
+            let desktop_names = desktop_lower
+                .split([':', ';'])
+                .map(str::trim)
+                .collect::<Vec<_>>();
+            if desktop_names
+                .iter()
+                .any(|name| matches!(*name, "kde" | "plasma"))
+            {
                 return Self::KdePlasma;
             }
-            if desktop_lower.contains("gnome") {
+            if desktop_names.contains(&"gnome") {
                 return Self::Gnome;
             }
-            if desktop_lower.contains("cosmic") {
+            if desktop_names.contains(&"cosmic") {
                 return Self::Cosmic;
             }
-            if desktop_lower.contains("niri") {
+            if desktop_names.contains(&"niri") {
                 return Self::Niri;
             }
-            if desktop_lower.contains("labwc") {
+            if desktop_names.contains(&"labwc") {
                 return Self::Labwc;
             }
             // Wayfire sets "wayfire" when nothing else has; its session file
             // says "Wayfire:wlroots", and older Raspberry Pi OS releases use
             // "LXDE-pi-wayfire".
-            if desktop_lower.contains("wayfire") {
+            if desktop_names.iter().any(|name| name.contains("wayfire")) {
                 return Self::Wayfire;
             }
-            if desktop_lower.contains("hypr") {
+            if desktop_names
+                .iter()
+                .any(|name| name == &"hyprland" || name == &"hypr")
+            {
                 return Self::Hyprland;
             }
-            if desktop_lower.contains("river") {
+            if desktop_names.contains(&"river") {
                 return Self::River;
             }
-            if desktop_lower.contains("sway") {
+            if desktop_names.contains(&"sway") {
                 return Self::Sway;
             }
             // miracle-wm's session says "mir:miracle-wm" (its desktop file
             // "miracle-wm;mir"). Whole names only: "mir" is part of other
             // words.
-            if desktop_lower
-                .split([':', ';'])
-                .any(|name| name == "mir" || name == "miracle-wm")
+            if desktop_names
+                .iter()
+                .any(|name| matches!(*name, "mir" | "miracle-wm"))
             {
                 return Self::Mir;
             }
@@ -477,19 +556,23 @@ pub fn probe_capabilities() -> Capabilities {
     let is_wayland =
         env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("WAYLAND_SOCKET").is_some();
     let has_dev_input = readable_keyboard_available();
+    let has_uinput = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok();
     let has_input_method_v2 = is_wayland && InputMethodSource::probe().is_ok();
     let has_virtual_keyboard = is_wayland && WlrootsInjector::probe().is_ok();
     // Portal probing would show a consent dialog. An existing direct EIS
     // socket is safe to recognize; portal availability remains an explicit
     // startup decision and is reported by doctor.
     let has_direct_libei_socket = wayexpand_core::direct_libei_socket_discovered();
+    let compositor = Compositor::detect();
     // Focused-window tracking needs a desktop-specific bridge: KWin's
     // scripting interface on Plasma, the WayExpand GNOME Shell extension on
     // GNOME, the compositor IPC socket on Sway and Hyprland. All probes are bounded and side-effect free, so the CLI and
     // the daemon report the same capability.
     let has_window_tracker =
-        WindowTrackerKind::for_session().is_some_and(|kind| kind.probe().is_ok());
-    let compositor = Compositor::detect();
+        WindowTrackerKind::for_compositor(compositor).is_some_and(|kind| kind.probe().is_ok());
     let has_x11_output =
         compositor == Compositor::X11 && wayexpand_backend_x11::probe_output().is_ok();
     let capabilities = Capabilities {
@@ -497,6 +580,8 @@ pub fn probe_capabilities() -> Capabilities {
         has_virtual_keyboard,
         has_direct_libei_socket,
         has_dev_input,
+        has_uinput,
+        has_keyboard_layout_provider: compositor.has_keyboard_layout_provider(),
         has_window_tracker,
         has_x11_output,
         compositor,
@@ -760,6 +845,8 @@ mod tests {
             has_virtual_keyboard: true,
             has_direct_libei_socket,
             has_dev_input,
+            has_uinput: false,
+            has_keyboard_layout_provider: true,
             has_window_tracker: false,
             has_x11_output: false,
             compositor: Compositor::Gnome,
@@ -1169,6 +1256,56 @@ mod tests {
         assert_eq!(
             detect_in(&[("SWAYSOCK", "/run/user/1000/sway-ipc.sock")]),
             Compositor::Sway
+        );
+    }
+
+    #[test]
+    fn desktop_detection_matches_components_not_substrings() {
+        for desktop in ["foo-gnome", "NotKDE", "X-Hyprland"] {
+            assert_eq!(
+                detect_in(&[("XDG_CURRENT_DESKTOP", desktop), ("WAYLAND_DISPLAY", "wayland-0")]),
+                Compositor::Unknown,
+                "a desktop name embedded in another identifier must not select a provider: {desktop}"
+            );
+        }
+        for (desktop, expected) in [
+            ("GNOME", Compositor::Gnome),
+            ("KDE:Plasma", Compositor::KdePlasma),
+            ("Hyprland:Wayland", Compositor::Hyprland),
+            ("Budgie:GNOME", Compositor::Gnome),
+        ] {
+            assert_eq!(
+                detect_in(&[
+                    ("XDG_CURRENT_DESKTOP", desktop),
+                    ("WAYLAND_DISPLAY", "wayland-0")
+                ]),
+                expected
+            );
+        }
+        assert!(Compositor::Sway.has_keyboard_layout_provider());
+        assert!(!Compositor::Niri.has_keyboard_layout_provider());
+        assert_eq!(
+            Compositor::from_validated_ipc(true, false, false),
+            Some(Compositor::Hyprland)
+        );
+        assert_eq!(
+            Compositor::from_validated_ipc(false, true, true),
+            Some(Compositor::Sway)
+        );
+        assert_eq!(Compositor::from_validated_ipc(false, false, false), None);
+        assert_eq!(
+            Compositor::resolve_desktop_and_endpoint(Compositor::Gnome, Some(Compositor::Sway)),
+            Compositor::Unknown,
+            "a reachable parent-compositor socket must not override conflicting desktop evidence"
+        );
+        assert_eq!(
+            Compositor::resolve_desktop_and_endpoint(Compositor::Unknown, Some(Compositor::Sway)),
+            Compositor::Sway
+        );
+        assert_eq!(
+            Compositor::resolve_desktop_and_endpoint(Compositor::Sway, None),
+            Compositor::Unknown,
+            "IPC-backed layout providers require a validated current endpoint"
         );
     }
 

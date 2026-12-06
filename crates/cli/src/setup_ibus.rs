@@ -38,6 +38,7 @@ const IBUS_NON_ATOMIC_CONSENT_DETAILS: &[&str] = &[
     "Headless tests do not certify physical-session target integrity; there is no accepted physical-session certification for this route.",
 ];
 const TERMINAL_DROP_IN: &str = "30-terminal-apps-only.conf";
+const EVDEV_OUTPUT_DROP_IN: &str = "20-output-backend.conf";
 const LEGACY_PLASMA_IBUS_ENVIRONMENT_HEADER: &str =
     "# Written by `wayexpand setup --backend ibus`.";
 /// Common terminal app IDs (normalized), used when `terminal_apps` is empty.
@@ -684,6 +685,20 @@ impl PreparedFileJournal {
         Ok(())
     }
 
+    fn remove(&mut self) -> Result<()> {
+        if !self.target.exists() {
+            return Ok(());
+        }
+        self.attempted = true;
+        fs::remove_file(&self.target)?;
+        if let Some(parent) = self.target.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        self.written = ComponentFileState::read(&self.target)?;
+        self.written_state_known = true;
+        Ok(())
+    }
+
     fn restore(&self) -> Result<bool> {
         if !self.attempted {
             return Ok(false);
@@ -1229,7 +1244,16 @@ fn service_active(service: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+#[cfg(test)]
 fn companion_readiness_error(service: UserService, status: &serde_json::Value) -> Option<String> {
+    companion_readiness_error_for_backend(service, status, "libei")
+}
+
+fn companion_readiness_error_for_backend(
+    service: UserService,
+    status: &serde_json::Value,
+    expected_backend: &str,
+) -> Option<String> {
     let expected_source = match service {
         UserService::Evdev => "evdev",
         UserService::Control => "stdin",
@@ -1249,9 +1273,9 @@ fn companion_readiness_error(service: UserService, status: &serde_json::Value) -
             field("source")
         ));
     }
-    if field("backend") != Some("libei") {
+    if field("backend") != Some(expected_backend) {
         return Some(format!(
-            "expected libei output, found {:?}",
+            "expected {expected_backend} output, found {:?}",
             field("backend")
         ));
     }
@@ -1266,7 +1290,7 @@ fn companion_readiness_error(service: UserService, status: &serde_json::Value) -
     }
     if field("output_connection_state") != Some("connected") || field("output_health") != Some("ok")
     {
-        return Some("libei output is not operational".into());
+        return Some(format!("{expected_backend} output is not operational"));
     }
     match service {
         UserService::Evdev
@@ -1284,11 +1308,12 @@ fn companion_readiness_error(service: UserService, status: &serde_json::Value) -
     }
 }
 
-fn companion_status_error(service: UserService) -> Result<()> {
+fn companion_status_error_for_backend(service: UserService, expected_backend: &str) -> Result<()> {
     let response = crate::doctor::status::read_daemon_status()
         .map_err(|error| anyhow::anyhow!("daemon control status is unavailable: {error}"))?;
     let status = crate::doctor::status::status_as_json(&response)?;
-    if let Some(problem) = companion_readiness_error(service, &status) {
+    if let Some(problem) = companion_readiness_error_for_backend(service, &status, expected_backend)
+    {
         bail!("{problem}");
     }
     Ok(())
@@ -1303,6 +1328,25 @@ fn terminal_drop_in() -> Option<PathBuf> {
         config_home
             .join("systemd/user/wayexpand-evdev.service.d")
             .join(TERMINAL_DROP_IN),
+    )
+}
+
+fn evdev_output_drop_in() -> Option<PathBuf> {
+    let config_home = env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(
+        config_home
+            .join("systemd/user/wayexpand-evdev.service.d")
+            .join(EVDEV_OUTPUT_DROP_IN),
+    )
+}
+
+fn render_evdev_output_drop_in(output_backend: Option<&str>) -> String {
+    format!(
+        "# Written by WayExpand setup; per-service output selection.\n[Service]\nEnvironment=WAYEXPAND_BACKEND={}\n",
+        output_backend.unwrap_or("")
     )
 }
 
@@ -2530,7 +2574,7 @@ fn prepare_terminals(
     file_journal.write(
         b"# Written by `wayexpand setup --backend ibus --terminals`.\n\
          # IBus expands in apps; this evdev daemon expands only in settings.terminal_apps.\n\
-         [Service]\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n",
+         [Service]\nEnvironment=WAYEXPAND_BACKEND=\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n",
     )?;
     step(&format!(
         "Prepared wayexpand-evdev.service to expand only in terminal_apps ({} app IDs)",
@@ -2583,7 +2627,7 @@ fn prepare_evdev_apps(
         b"# Written by `wayexpand setup --evdev-apps`.\n\
          # Evdev observes raw keyboard events globally but matches only configured app IDs.\n\
          # Matching is restricted to terminal_apps and enabled raw_capture_apps.\n\
-         [Service]\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n",
+         [Service]\nEnvironment=WAYEXPAND_BACKEND=\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n",
     )?;
     step(&format!(
         "Prepared app-scoped evdev fallback for {} configured application IDs",
@@ -2681,6 +2725,105 @@ pub(crate) fn configure_evdev_apps_only() -> Result<()> {
     Ok(())
 }
 
+/// Configure the explicitly selected uinput output for the raw-capture unit.
+/// The output choice lives in a journaled per-unit drop-in so it cannot leak
+/// into the other WayExpand services or the user's whole systemd manager.
+pub(crate) fn configure_evdev_output_backend(output_backend: Option<&str>) -> Result<()> {
+    let inventory = ServiceInventory::probe();
+    if !inventory.installed(UserService::Evdev) {
+        bail!("wayexpand-evdev.service is not installed; reinstall WayExpand before enabling uinput output");
+    }
+    let marker = evdev_consent_marker()
+        .context("cannot locate the evdev consent marker: HOME is not set")?;
+    if !marker.exists() {
+        bail!("uinput output still requires explicit consent to global raw-keyboard capture. Review docs/BACKENDS_SENSITIVE_FIELDS.md, create the consent marker with the instructions from `wayexpand setup --backend evdev`, then retry.");
+    }
+    let config = Config::load(default_config_path())?;
+    if config.settings.compatibility_mode == wayexpand_core::CompatibilityMode::Off {
+        bail!("uinput output requires an explicitly enabled compatibility mode; automatic replacement remains off");
+    }
+
+    let original_service = inventory.state(UserService::Evdev);
+    let expected_backend = output_backend.map(str::to_owned).unwrap_or_else(|| {
+        wayexpand_backend_selection::default_evdev_output(
+            &wayexpand_backend_selection::probe_capabilities(),
+        )
+        .name()
+        .to_owned()
+    });
+    let output_drop_in = PreparedFileJournal::capture(
+        evdev_output_drop_in().context("cannot locate the systemd user directory")?,
+    )?;
+    let mut scope_drop_in = PreparedFileJournal::capture(
+        terminal_drop_in().context("cannot locate the systemd user directory")?,
+    )?;
+    let mut output_drop_in = output_drop_in;
+    let applied = (|| {
+        let content = render_evdev_output_drop_in(output_backend);
+        output_drop_in.write(content.as_bytes())?;
+        // This command selects a global raw-capture route. Remove any prior
+        // app-scope contract so unit topology and runtime scope agree.
+        scope_drop_in.remove()?;
+        let reload = run_setup_command("systemctl", &["--user", "daemon-reload"])?;
+        if !reload.success() {
+            bail!("systemd could not load the uinput service configuration");
+        }
+        crate::setup::start_route_service_with_backend(
+            UserService::Evdev.unit(),
+            "evdev",
+            Some(&expected_backend),
+        )
+    })();
+    if let Err(error) = applied {
+        let mut rollback_errors = Vec::new();
+        if let Err(restore_error) = scope_drop_in.restore() {
+            rollback_errors.push(format!("application-scope drop-in: {restore_error}"));
+        }
+        if let Err(restore_error) = output_drop_in.restore() {
+            rollback_errors.push(format!("output-selection drop-in: {restore_error}"));
+        }
+        if !run_setup_command("systemctl", &["--user", "daemon-reload"])
+            .is_ok_and(|status| status.success())
+        {
+            rollback_errors.push("systemd daemon reload".into());
+        }
+        if original_service.installed {
+            let enable = if original_service.enabled {
+                "enable"
+            } else {
+                "disable"
+            };
+            if !run_setup_command("systemctl", &["--user", enable, UserService::Evdev.unit()])
+                .is_ok_and(|status| status.success())
+            {
+                rollback_errors.push("evdev service enablement".into());
+            }
+            let activity = if original_service.active {
+                "restart"
+            } else {
+                "stop"
+            };
+            if !run_setup_command(
+                "systemctl",
+                &["--user", activity, UserService::Evdev.unit()],
+            )
+            .is_ok_and(|status| status.success())
+            {
+                rollback_errors.push("evdev service activity".into());
+            }
+        }
+        if rollback_errors.is_empty() {
+            bail!("uinput route setup failed: {error:#}. The previous service configuration was restored.");
+        }
+        bail!(
+            "uinput route setup failed: {error:#}. Rollback needs attention: {}",
+            rollback_errors.join("; ")
+        );
+    }
+    println!("Evdev output backend {expected_backend} is configured. The raw-capture consent marker remains required; partial output is never replayed.");
+    Ok(())
+}
+
 /// Apply the explicit browser-fallback opt-in without replacing a user's
 /// configured app scope. Returns whether config changed and whether common
 /// browser IDs were seeded.
@@ -2713,6 +2856,18 @@ fn apply_evdev_browser_defaults(config: &mut Config) -> (bool, bool) {
 /// Enable and (re)start `service`, recording it for rollback when setup is
 /// what enabled it.
 fn start_companion(service: UserService) -> Result<()> {
+    let expected_backend = if service == UserService::Evdev {
+        wayexpand_backend_selection::default_evdev_output(
+            &wayexpand_backend_selection::probe_capabilities(),
+        )
+        .name()
+    } else {
+        "libei"
+    };
+    start_companion_with_backend(service, expected_backend)
+}
+
+fn start_companion_with_backend(service: UserService, expected_backend: &str) -> Result<()> {
     let unit = service.unit();
     enable_user_service(unit)?;
     // Pick up a changed drop-in or binary in an already running unit. A
@@ -2728,7 +2883,7 @@ fn start_companion(service: UserService) -> Result<()> {
             readiness_detail = "service is not active".to_owned();
             return false;
         }
-        match companion_status_error(service) {
+        match companion_status_error_for_backend(service, expected_backend) {
             Ok(()) => true,
             Err(error) => {
                 readiness_detail = error.to_string();
@@ -3151,6 +3306,46 @@ fn setup_route_failure_problem_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn evdev_output_drop_in_scopes_backend_and_clears_stale_choices() {
+        let uinput = render_evdev_output_drop_in(Some("uinput"));
+        assert!(uinput.contains("Environment=WAYEXPAND_BACKEND=uinput"));
+        assert!(!uinput.contains("WAYEXPAND_TERMINAL_APPS_ONLY"));
+        let automatic = render_evdev_output_drop_in(None);
+        assert!(automatic.contains("Environment=WAYEXPAND_BACKEND=\n"));
+        assert!(!automatic.contains("Environment=WAYEXPAND_BACKEND=uinput"));
+        assert_ne!(TERMINAL_DROP_IN, EVDEV_OUTPUT_DROP_IN);
+    }
+
+    #[test]
+    fn removing_scope_drop_in_is_reversible() {
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-scope-dropin-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("30-terminal-apps-only.conf");
+        fs::write(
+            &path,
+            "[Service]\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n",
+        )
+        .unwrap();
+        let mut journal = PreparedFileJournal::capture(path.clone()).unwrap();
+        journal.remove().unwrap();
+        assert!(!path.exists());
+        journal.restore().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[Service]\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n"
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn private_staging_manifest_is_removed_when_scope_ends() {
@@ -3385,6 +3580,19 @@ mod tests {
         assert!(companion_readiness_error(UserService::Evdev, &status)
             .unwrap()
             .contains("capture or matching"));
+    }
+
+    #[test]
+    fn evdev_companion_readiness_accepts_only_the_requested_output_backend() {
+        let mut status = healthy_companion_status("evdev");
+        status["backend"] = "uinput".into();
+        assert_eq!(
+            companion_readiness_error_for_backend(UserService::Evdev, &status, "uinput"),
+            None
+        );
+        assert!(companion_readiness_error(UserService::Evdev, &status)
+            .unwrap()
+            .contains("expected libei"));
     }
 
     #[test]

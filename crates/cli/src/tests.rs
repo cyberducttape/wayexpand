@@ -1552,6 +1552,8 @@ fn setup_modes_do_not_promote_unavailable_paths() {
         has_virtual_keyboard: true,
         has_direct_libei_socket: false,
         has_dev_input: false,
+        has_uinput: false,
+        has_keyboard_layout_provider: false,
         has_window_tracker: false,
         has_x11_output: false,
         compositor: wayexpand_backend_selection::Compositor::Gnome,
