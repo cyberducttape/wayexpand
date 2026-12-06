@@ -4,10 +4,10 @@
 //! The layout names come from the `_XKB_RULES_NAMES` root property, which
 //! the X server and every layout tool (setxkbmap, desktop keyboard settings)
 //! set when they load a keymap, and the active layout from the XKB state's
-//! group. The names are only trusted after the keymap they compile to agrees
-//! with the server's own key mapping for the main typing keys: a keymap
-//! loaded some other way (xkbcomp, xmodmap) leaves stale names, and the
-//! snapshot is then withheld so matching fails closed.
+//! group. The names are only trusted after every server XKB symbol group and
+//! level agrees with the compiled map. A keymap loaded some other way
+//! (xkbcomp, xmodmap) leaves stale names, and the snapshot is withheld so
+//! matching fails closed.
 
 use std::{
     sync::{
@@ -22,7 +22,9 @@ use x11rb::{
     connection::Connection as _,
     protocol::{
         xkb::{self, ConnectionExt as _},
-        xproto::{AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, Window},
+        xproto::{
+            AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ModMask, Window,
+        },
         Event,
     },
     rust_connection::RustConnection,
@@ -31,9 +33,6 @@ use xkbcommon_rs::{xkb_keymap::RuleNames, Context, Keymap};
 
 use crate::{connect, intern, next_event, X11Error};
 
-/// The main typing block (evdev KEY_1..KEY_GRAVE plus letters, offset by
-/// 8): present in every keymap, and what a stale layout name gets wrong.
-const VERIFIED_KEYCODES: std::ops::RangeInclusive<u32> = 10..=61;
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
 const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -102,6 +101,13 @@ impl X11KeyboardLayout {
     pub fn snapshot(&self) -> Option<X11LayoutSnapshot> {
         self.shared.snapshot.lock().ok()?.clone()
     }
+}
+
+pub(crate) fn probe_snapshot() -> Result<X11LayoutSnapshot, X11Error> {
+    let mut watcher = Watcher::connect()?;
+    watcher.try_read()?.ok_or_else(|| {
+        X11Error::Protocol("the active X11 keyboard layout could not be verified".into())
+    })
 }
 
 impl Drop for X11KeyboardLayout {
@@ -304,42 +310,170 @@ impl Watcher {
         if group as usize >= keymap.num_layouts() {
             return Ok(false);
         }
-        let setup = self.conn.setup();
-        let (min, max) = (u32::from(setup.min_keycode), u32::from(setup.max_keycode));
-        let first = (*VERIFIED_KEYCODES.start()).max(min);
-        let last = (*VERIFIED_KEYCODES.end()).min(max);
-        if first > last {
-            return Ok(false);
-        }
-        let mapping = self
+        let actual = self
             .conn
-            .get_keyboard_mapping(first as u8, (last - first + 1) as u8)?
+            .xkb_get_map(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::MapPart::KEY_TYPES
+                    | xkb::MapPart::KEY_SYMS
+                    | xkb::MapPart::MODIFIER_MAP
+                    // The virtual-to-real modifier table: without it the
+                    // reply has no `vmods_rtrn` and no layout ever verifies.
+                    | xkb::MapPart::VIRTUAL_MODS
+                    | xkb::MapPart::VIRTUAL_MOD_MAP,
+                xkb::MapPart::from(0u16),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                xkb::VMod::from(0u16),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )?
             .reply()?;
-        let per = usize::from(mapping.keysyms_per_keycode);
-        if per == 0 {
+        let Some(server_symbols) = actual.map.syms_rtrn.as_deref() else {
             return Ok(false);
-        }
-        Ok(core_first_level_matches(
-            &keymap,
-            first,
-            &mapping.keysyms,
-            per,
-        ))
+        };
+        let (Some(modmap), Some(vmodmap), Some(vmods)) = (
+            actual.map.modmap_rtrn.as_deref(),
+            actual.map.vmodmap_rtrn.as_deref(),
+            actual.map.vmods_rtrn.as_deref(),
+        ) else {
+            return Ok(false);
+        };
+        Ok(
+            xkb_symbols_match(&keymap, actual.first_key_sym, server_symbols)
+                && modifier_maps_match(&keymap, modmap, vmodmap, vmods),
+        )
     }
 }
 
-/// Whether the server's core mapping (column 0: first group, first level)
-/// agrees with `keymap` for every key from `first` on.
-fn core_first_level_matches(keymap: &Keymap, first: u32, keysyms: &[u32], per: usize) -> bool {
-    keysyms.chunks(per).zip(first..).all(|(syms, keycode)| {
-        let server = syms.first().copied().unwrap_or(0);
-        let compiled = keymap
-            .key_get_syms_by_level(keycode, 0, 0)
-            .ok()
-            .and_then(|syms| syms.first().map(|sym| sym.raw()))
-            .unwrap_or(0);
-        server == compiled
+/// Compare every group and level from the server's XKB map. Unlike the core
+/// GetKeyboardMapping reply, XKB preserves group/level boundaries needed to
+/// verify shifted and Level3 symbols independently.
+fn xkb_symbols_match(keymap: &Keymap, first: u8, server: &[xkb::KeySymMap]) -> bool {
+    let min = u32::from(first);
+    server.iter().enumerate().all(|(offset, mapping)| {
+        let keycode = min + offset as u32;
+        // Keys the layout leaves empty are where XTEST output maps
+        // characters the layout cannot type (spare keycodes), and where
+        // other tools add symbols. What they hold cannot change how the
+        // layout's own keys type, so they say nothing about whether the
+        // layout names are stale. Comparing them would make WayExpand's own
+        // temporary mapping withhold the layout in the middle of an
+        // expansion.
+        if keymap
+            .num_layouts_for_key(keycode)
+            .is_none_or(|compiled_groups| compiled_groups == 0)
+        {
+            return true;
+        }
+        let groups = usize::from(mapping.group_info & 0x0f);
+        let width = usize::from(mapping.width);
+        if groups == 0 || width == 0 {
+            return false;
+        }
+        if mapping.syms.len() != groups * width {
+            return false;
+        }
+        let Some(compiled_groups) = keymap.num_layouts_for_key(keycode) else {
+            return false;
+        };
+        if compiled_groups != groups {
+            return false;
+        }
+        for group in 0..groups {
+            let compiled_width = keymap.num_levels_for_key(keycode, group);
+            if compiled_width > width {
+                return false;
+            }
+            for level in 0..width {
+                let server_index = group * width + level;
+                let expected = if level >= compiled_width {
+                    0
+                } else {
+                    let Ok(compiled) = keymap.key_get_syms_by_level(keycode, group, level) else {
+                        return false;
+                    };
+                    match compiled.as_slice() {
+                        // An empty level is NoSymbol, which the server
+                        // reports as 0.
+                        [] => 0,
+                        [only] => only.raw(),
+                        // The server's map holds one keysym per level.
+                        _ => return false,
+                    }
+                };
+                if expected != mapping.syms[server_index] {
+                    return false;
+                }
+            }
+        }
+        true
     })
+}
+
+/// Verify that the modifier keycodes used by the injector are actually
+/// attached to server modifiers. Matching symbol levels alone is not enough
+/// if Shift or ISO_Level3_Shift was removed from the XKB modifier maps.
+fn modifier_maps_match(
+    keymap: &Keymap,
+    real: &[xkb::KeyModMap],
+    virtual_map: &[xkb::KeyVModMap],
+    virtual_to_real: &[ModMask],
+) -> bool {
+    let keycode_for = |wanted: u32| {
+        keymap
+            .iter_keycodes()
+            .copied()
+            .filter(|&keycode| keycode <= 255)
+            .filter(|&keycode| {
+                (0..keymap.num_layouts_for_key(keycode).unwrap_or(0)).any(|group| {
+                    (0..keymap.num_levels_for_key(keycode, group)).any(|level| {
+                        keymap
+                            .key_get_syms_by_level(keycode, group, level)
+                            .is_ok_and(|symbols| {
+                                symbols.iter().any(|symbol| symbol.raw() == wanted)
+                            })
+                    })
+                })
+            })
+            .min()
+            .map(|keycode| keycode as u8)
+    };
+    let Some(shift) = keycode_for(0xffe1) else {
+        return false;
+    };
+    let shift_mask = u16::from(ModMask::SHIFT);
+    if !real
+        .iter()
+        .any(|mapping| mapping.keycode == shift && u16::from(mapping.mods) & shift_mask != 0)
+    {
+        return false;
+    }
+
+    let Some(level3) = keycode_for(0xfe03) else {
+        // Layouts without a Level3 key need only the verified Shift mapping.
+        return true;
+    };
+    real.iter()
+        .any(|mapping| mapping.keycode == level3 && u16::from(mapping.mods) != 0)
+        || virtual_map.iter().any(|mapping| {
+            if mapping.keycode != level3 {
+                return false;
+            }
+            let bits = u16::from(mapping.vmods);
+            (0..virtual_to_real.len().min(16))
+                .any(|index| bits & (1 << index) != 0 && u16::from(virtual_to_real[index]) != 0)
+        })
 }
 
 fn compile(names: &Names) -> Option<Keymap> {
@@ -422,18 +556,151 @@ mod tests {
     }
 
     #[test]
-    fn a_keymap_is_checked_against_the_servers_first_level() {
+    fn a_server_map_reporting_empty_levels_as_no_symbol_verifies() {
         let names = parse_rules_names(b"evdev\0pc105\0us\0\0\0").unwrap();
         let Some(keymap) = compile(&names) else {
             // No XKB data on this machine; nothing to compare against.
             return;
         };
-        // Keycodes 24..=26 are q, w, e on a US layout.
-        let us = [0x71, 0x51, 0x77, 0x57, 0x65, 0x45];
-        assert!(core_first_level_matches(&keymap, 24, &us, 2));
-        // A German layout puts z where US has y (keycode 29).
-        let de_y = [0x7a, 0x5a];
-        assert!(!core_first_level_matches(&keymap, 29, &de_y, 2));
+        // Describe every key the way the X server's XKB map does: one
+        // keysym per level, 0 where the level has no symbol.
+        let mut empty_levels = 0;
+        let server: Vec<xkb::KeySymMap> = (8u32..=255)
+            .map(|keycode| {
+                let groups = keymap.num_layouts_for_key(keycode).unwrap_or(0);
+                let width = (0..groups)
+                    .map(|group| keymap.num_levels_for_key(keycode, group))
+                    .max()
+                    .unwrap_or(0);
+                let mut syms = Vec::new();
+                for group in 0..groups {
+                    for level in 0..width {
+                        let compiled = keymap
+                            .key_get_syms_by_level(keycode, group, level)
+                            .unwrap_or_default();
+                        if compiled.is_empty() {
+                            empty_levels += 1;
+                        }
+                        syms.push(compiled.first().map_or(0, |sym| sym.raw()));
+                    }
+                }
+                xkb::KeySymMap {
+                    kt_index: [0; 4],
+                    group_info: u8::try_from(groups).unwrap(),
+                    width: u8::try_from(width).unwrap(),
+                    syms,
+                }
+            })
+            .collect();
+        assert!(empty_levels > 0, "the US keymap has keys with empty levels");
+        assert!(xkb_symbols_match(&keymap, 8, &server));
+
+        // A character mapped onto a key the layout leaves empty, as XTEST
+        // output does for a character the layout cannot type, still
+        // verifies; changing one of the layout's own keys does not.
+        let mut with_spare = server.clone();
+        let spare = with_spare
+            .iter()
+            .position(|mapping| mapping.syms.is_empty())
+            .expect("the US keymap leaves some keycodes empty");
+        with_spare[spare] = xkb::KeySymMap {
+            kt_index: [0; 4],
+            group_info: 1,
+            width: 2,
+            syms: vec![0xe9, 0xe9],
+        };
+        assert!(xkb_symbols_match(&keymap, 8, &with_spare));
+        let mut changed = server.clone();
+        let letter = usize::try_from(24 - 8).unwrap();
+        changed[letter].syms[0] = 0x52;
+        assert!(!xkb_symbols_match(&keymap, 8, &changed));
+    }
+
+    #[test]
+    fn a_keymap_check_covers_shifted_levels() {
+        let names = parse_rules_names(b"evdev\0pc105\0us\0\0\0").unwrap();
+        let Some(keymap) = compile(&names) else {
+            // No XKB data on this machine; nothing to compare against.
+            return;
+        };
+        let keycode = 24u32;
+        let symbols = keymap.key_get_syms_by_level(keycode, 0, 0).unwrap()[0];
+        let shifted = keymap.key_get_syms_by_level(keycode, 0, 1).unwrap()[0];
+        let map_for = |shifted_symbol| xkb::KeySymMap {
+            kt_index: [0; 4],
+            group_info: 1,
+            width: 2,
+            syms: vec![symbols.raw(), shifted_symbol],
+        };
+        assert!(xkb_symbols_match(
+            &keymap,
+            keycode as u8,
+            &[map_for(shifted.raw())]
+        ));
+        assert!(!xkb_symbols_match(&keymap, keycode as u8, &[map_for(0x52)]));
+    }
+
+    #[test]
+    fn modifier_verification_requires_shift_and_level3_bindings() {
+        let us = compile(&parse_rules_names(b"evdev\0pc105\0us\0\0\0").unwrap()).unwrap();
+        let shift = us
+            .iter_keycodes()
+            .copied()
+            .find(|&keycode| {
+                (0..us.num_layouts_for_key(keycode).unwrap_or(0)).any(|group| {
+                    (0..us.num_levels_for_key(keycode, group)).any(|level| {
+                        us.key_get_syms_by_level(keycode, group, level)
+                            .is_ok_and(|syms| syms.iter().any(|sym| sym.raw() == 0xffe1))
+                    })
+                })
+            })
+            .unwrap() as u8;
+        let shift_map = [xkb::KeyModMap {
+            keycode: shift,
+            mods: ModMask::SHIFT,
+        }];
+        let us_level3 = us.iter_keycodes().copied().find(|&keycode| {
+            (0..us.num_layouts_for_key(keycode).unwrap_or(0)).any(|group| {
+                (0..us.num_levels_for_key(keycode, group)).any(|level| {
+                    us.key_get_syms_by_level(keycode, group, level)
+                        .is_ok_and(|syms| syms.iter().any(|sym| sym.raw() == 0xfe03))
+                })
+            })
+        });
+        let mut us_modifiers = shift_map.to_vec();
+        if let Some(level3) = us_level3 {
+            us_modifiers.push(xkb::KeyModMap {
+                keycode: level3 as u8,
+                mods: ModMask::M5,
+            });
+        }
+        assert!(modifier_maps_match(&us, &us_modifiers, &[], &[]));
+        assert!(!modifier_maps_match(&us, &[], &[], &[]));
+
+        let Some(de) = compile(&parse_rules_names(b"evdev\0pc105\0de\0\0\0").unwrap()) else {
+            return;
+        };
+        let Some(level3) = de.iter_keycodes().copied().find(|&keycode| {
+            (0..de.num_layouts_for_key(keycode).unwrap_or(0)).any(|group| {
+                (0..de.num_levels_for_key(keycode, group)).any(|level| {
+                    de.key_get_syms_by_level(keycode, group, level)
+                        .is_ok_and(|syms| syms.iter().any(|sym| sym.raw() == 0xfe03))
+                })
+            })
+        }) else {
+            return;
+        };
+        let level3_map = [xkb::KeyVModMap {
+            keycode: level3 as u8,
+            vmods: xkb::VMod::M0,
+        }];
+        assert!(modifier_maps_match(
+            &de,
+            &shift_map,
+            &level3_map,
+            &[ModMask::M5]
+        ));
+        assert!(!modifier_maps_match(&de, &shift_map, &[], &[]));
     }
 
     #[test]

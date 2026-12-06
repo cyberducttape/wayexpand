@@ -485,7 +485,9 @@ systemd user environment. Setup imports the current session's values before
 starting the service. If you start it outside the graphical session, make
 sure your display manager exports those values or run
 `systemctl --user import-environment DISPLAY XAUTHORITY` from your session
-startup. `{clipboard}` is not available on X11.
+startup. Setup only offers the XTest route after it can reach the X server,
+verify XTEST/XKEYBOARD and the complete active XKB symbol map, and find the
+EWMH active-window property. `{clipboard}` is not available on X11.
 Neither route has been tested on a physical X11 desktop yet.
 
 ---

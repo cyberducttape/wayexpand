@@ -649,6 +649,7 @@ pub(crate) fn summarize_reports(
         "cosmic_window_tracker",
         "wlr_toplevel_window_tracker",
         "x11_window_tracker",
+        "x11_xtest_output",
     ]
     .into_iter()
     .filter_map(|name| {
