@@ -762,6 +762,61 @@ fn check(
     }
 }
 
+/// Return a copyable package-manager command only when `/etc/os-release`
+/// identifies a supported package family. Unknown distributions keep the
+/// generic guidance instead of receiving a potentially wrong command.
+fn ibus_package_install_command(os_release: &str) -> Option<&'static str> {
+    let mut ids = Vec::new();
+    for line in os_release.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key != "ID" && key != "ID_LIKE" {
+            continue;
+        }
+        let value = value.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+        ids.extend(value.split_ascii_whitespace().map(str::to_owned));
+    }
+
+    if ids.iter().any(|id| {
+        matches!(
+            id.as_str(),
+            "debian" | "ubuntu" | "linuxmint" | "pop" | "elementary"
+        )
+    }) {
+        Some("sudo apt install ibus")
+    } else if ids.iter().any(|id| {
+        matches!(
+            id.as_str(),
+            "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "ol"
+        )
+    }) {
+        Some("sudo dnf install ibus")
+    } else if ids
+        .iter()
+        .any(|id| matches!(id.as_str(), "arch" | "manjaro" | "endeavouros"))
+    {
+        Some("sudo pacman -S ibus")
+    } else if ids
+        .iter()
+        .any(|id| id.starts_with("opensuse") || matches!(id.as_str(), "suse" | "sles"))
+    {
+        Some("sudo zypper install ibus")
+    } else {
+        None
+    }
+}
+
+fn missing_ibus_package_fix() -> String {
+    let command = fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|contents| ibus_package_install_command(&contents));
+    match command {
+        Some(command) => format!("Install IBus with: `{command}`."),
+        None => "Install the `ibus` package with your distribution's package manager.".into(),
+    }
+}
+
 fn skipped(id: &'static str, title: &'static str, because: &str) -> IbusCheck {
     check(
         id,
@@ -804,7 +859,7 @@ pub fn diagnose() -> IbusChainReport {
             "IBus and the WayExpand engine are installed",
             IbusCheckState::Fail,
             "the `ibus` command is not installed",
-            Some("install your distribution's `ibus` package".into()),
+            Some(missing_ibus_package_fix()),
         ),
         (true, false) => check(
             "tools",
@@ -2156,6 +2211,23 @@ fn target_insertion_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_ibus_package_command_matches_supported_distribution_families() {
+        for (release, expected) in [
+            ("ID=ubuntu\nID_LIKE=debian\n", Some("sudo apt install ibus")),
+            (
+                "ID=fedora\nID_LIKE=\"rhel centos\"\n",
+                Some("sudo dnf install ibus"),
+            ),
+            ("ID=arch\n", Some("sudo pacman -S ibus")),
+            ("ID=opensuse-tumbleweed\n", Some("sudo zypper install ibus")),
+            ("ID=nixos\n", None),
+            ("ID=unknown\nID_LIKE=other\n", None),
+        ] {
+            assert_eq!(ibus_package_install_command(release), expected, "{release}");
+        }
+    }
 
     #[test]
     fn root_directories_writable_by_a_system_group_are_trusted() {

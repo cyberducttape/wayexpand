@@ -543,17 +543,20 @@ keyboards, real applications or a full COSMIC session. COSMIC has no CI job.
 
 Focused-window tracking binds `ext_foreign_toplevel_list_v1` for app IDs,
 titles and stable identifiers, and `zcosmic_toplevel_info_v1` (version 2 or
-later) for each window's state. The focused window is the single window
-whose state is `activated`; none or several report no window. The check just
-before non-atomic output takes a fresh snapshot and waits until every
-window's state has arrived, which takes up to cosmic-comp's 150 ms refresh
-interval.
+later) for each window's state. These protocols do not identify the surface
+currently receiving keyboard input. WayExpand now withholds the application
+context on COSMIC, so `app_filter`-scoped snippets fail closed. This prevents
+the active window beneath a launcher, app library or applet popup from
+authorizing a match. It also means app-scoped snippets are unavailable on
+COSMIC until the compositor provides stronger focused-surface evidence.
 
 **Route limitations:**
 - cosmic-comp keeps a window `activated` while a layer surface (launcher,
   app library, applet popup) holds keyboard focus, and offers ordinary
-  clients no way to observe that focus. `app_filter` therefore cannot fail
-  closed there; the nested `layer-shell-focus-identity` scenario is not run.
+  clients no way to observe that focus. WayExpand conservatively refuses
+  app-filtered snippets on COSMIC; unscoped snippets are not protected by
+  application identity. The nested `layer-shell-focus-identity` scenario
+  remains unavailable because the compositor does not expose that signal.
 - input-method-v2 key pass-through uses the input method's own virtual
   keyboard, which cosmic-comp exempts from the grab. COSMIC's EIS server is
   reserved for its portal and on-screen keyboard.

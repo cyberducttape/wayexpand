@@ -51,10 +51,29 @@ fn finding(
     }
 }
 
+fn ibus_field_cannot_replace_finding() -> DiagnosticFinding {
+    finding(
+        "WX-IBUS-008",
+        Severity::Warning,
+        Component::Ibus,
+        "This text field does not let WayExpand safely replace the trigger",
+        ["WayExpand can hear typing here, but cannot safely change the field's text."],
+        ["Try the same trigger in another text field. To use this field, open Quick Picker and copy a snippet to paste yourself."],
+    )
+}
+
 /// Explain a terminal-only capture refusal without publishing application
 /// identity. The focus CLI can provide more detail on request, but the normal
 /// debug report must remain safe to attach to support tickets.
 fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding> {
+    if matches!(
+        daemon
+            .get("window_tracker_identity_source")
+            .and_then(serde_json::Value::as_str),
+        Some("layer-may-own-keyboard-focus") | Some("toplevel-may-not-own-keyboard-focus")
+    ) {
+        return None;
+    }
     if daemon
         .get("terminal_apps_only")
         .and_then(serde_json::Value::as_bool)
@@ -131,6 +150,31 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
     }
 }
 
+fn compositor_focus_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding> {
+    match daemon
+        .get("window_tracker_identity_source")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("layer-may-own-keyboard-focus") => Some(finding(
+            "WX-HYPRLAND-LAYER-001",
+            Severity::Warning,
+            Component::Input,
+            "Hyprland is withholding application identity while a layer surface may receive keyboard focus",
+            ["This Hyprland version or configuration cannot distinguish interactive layers from ordinary panels."],
+            ["Close the launcher, panel popup, or overlay and retry. If matching remains suppressed, use Quick Picker copy and paste or run `wayexpand debug --details` for the route assessment."],
+        )),
+        Some("toplevel-may-not-own-keyboard-focus") => Some(finding(
+            "WX-COSMIC-TARGET-001",
+            Severity::Warning,
+            Component::Input,
+            "COSMIC cannot confirm that the active application window owns keyboard focus",
+            ["The compositor does not expose focused-surface identity; app-scoped snippets are disabled on this route."],
+            ["Use an unscoped snippet only when appropriate, or select the scoped snippet in Quick Picker and copy it for manual paste."],
+        )),
+        _ => None,
+    }
+}
+
 pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     use crate::commands::install;
     let checks = install::checks();
@@ -184,6 +228,9 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     let services = crate::services::ServiceInventory::probe();
 
     let mut findings = Vec::new();
+    if let Some(finding) = daemon.as_ref().and_then(compositor_focus_finding) {
+        findings.push(finding);
+    }
     if let Some(finding) = wayfire_input_method_finding(
         &capabilities,
         // Without a Wayland connection (for example over SSH) the probe
@@ -356,14 +403,7 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
         && !plasma_environment_blocked
         && !ibus_input_path_blocked
     {
-        findings.push(finding(
-            "WX-IBUS-008",
-            Severity::Warning,
-            Component::Ibus,
-            "IBus received normal-field input but no usable surrounding text",
-            ["The client cannot confirm which text would be replaced; automatic trigger replacement remains disabled for this field."],
-            ["Use a text field that reports surrounding text, or open Quick Picker and copy a plain-text snippet for manual paste. Run `wayexpand ibus status --json` to retest."],
-        ));
+        findings.push(ibus_field_cannot_replace_finding());
     }
     if let Some(daemon) = &daemon {
         if let Some(scope_finding) = focused_scope_finding(daemon) {
@@ -697,9 +737,96 @@ fn kwin_bridge_finding(
     ))
 }
 
-pub(crate) fn print(report: &serde_json::Value, json: bool) -> anyhow::Result<()> {
+fn concise_summary(report: &serde_json::Value) -> String {
+    let mut output = String::new();
+    let config_valid = report["configuration"]["valid"].as_bool() == Some(true);
+    let route_available = report["input"]["daemon"]["route_available"].as_bool() == Some(true);
+    let insertion_mode = report["output"]["insertion_mode"]
+        .as_str()
+        .unwrap_or("not available");
+    let findings = report["findings"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if let Some(explanation) = report
+        .get("trigger_explanation")
+        .filter(|value| !value.is_null())
+    {
+        let checks = explanation["checks"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(failed) = checks.iter().find(|check| check["status"] == "fail") {
+            output.push_str(&format!(
+                "Trigger preview: blocked at {}\n",
+                failed["name"].as_str().unwrap_or("a matching check")
+            ));
+            if let Some(detail) = failed["detail"].as_str() {
+                output.push_str(detail);
+                output.push('\n');
+            }
+        } else {
+            output.push_str("Trigger preview: match checks passed; see the readiness finding before relying on insertion.\n");
+        }
+    }
+    // Runtime readings from a mismatched or unverified daemon may be stale.
+    // Resolve that installation identity problem before interpreting backend
+    // findings gathered from it, even though the identity finding is a
+    // warning rather than an error.
+    let primary = findings
+        .iter()
+        .find(|finding| finding["severity"] == "error")
+        .or_else(|| {
+            findings
+                .iter()
+                .find(|finding| finding["id"] == "WX-VERSION-001")
+        })
+        .or_else(|| findings.first());
+    if let Some(primary) = primary {
+        let heading = match primary["severity"].as_str() {
+            Some("error") => "WayExpand needs attention",
+            Some("warning") => "WayExpand has one thing to check",
+            _ => "WayExpand status",
+        };
+        output.push_str(heading);
+        output.push('\n');
+        output.push_str(
+            primary["summary"]
+                .as_str()
+                .unwrap_or("A setup check needs attention."),
+        );
+        output.push('\n');
+        if let Some(action) = primary["suggested_actions"]
+            .as_array()
+            .and_then(|actions| actions.first())
+            .and_then(serde_json::Value::as_str)
+        {
+            output.push_str(&format!("Next: {action}\n"));
+        }
+    } else if !config_valid {
+        output.push_str("WayExpand needs attention: configuration is invalid.\n");
+        output.push_str(
+            "Next: run `wayexpand validate` and follow the reported configuration error.\n",
+        );
+    } else if !route_available || insertion_mode == "not available" {
+        output.push_str("WayExpand is configured, but the live route is not ready.\n");
+        output.push_str("Next: run `wayexpand setup --check` for the exact missing step.\n");
+    } else {
+        output
+            .push_str("WayExpand is ready for a real-app test; insertion has not been verified.\n");
+        output.push_str("Next: run `wayexpand debug --test` in a disposable text field and confirm the result.\n");
+    }
+    output.push_str("For the complete report, run `wayexpand debug --details` (or `--json`).\n");
+    output
+}
+
+pub(crate) fn print(report: &serde_json::Value, json: bool, details: bool) -> anyhow::Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(report)?);
+        return Ok(());
+    }
+    if !details {
+        print!("{}", concise_summary(report));
         return Ok(());
     }
     println!("WayExpand Debug Report\n───────────────────────────────────────────────");
@@ -713,7 +840,7 @@ pub(crate) fn print(report: &serde_json::Value, json: bool) -> anyhow::Result<()
         report["desktop"]["session"].as_str().unwrap_or("unknown")
     );
     println!(
-        "Configuration: {} valid, {} enabled of {}",
+        "Configuration: {}, {} enabled of {}",
         if report["configuration"]["valid"] == true {
             "valid"
         } else {
@@ -726,13 +853,21 @@ pub(crate) fn print(report: &serde_json::Value, json: bool) -> anyhow::Result<()
     );
     println!("\nINSTALLATION");
     for check in report["installation"].as_array().into_iter().flatten() {
-        let marker = if check["status"] == "pass" {
-            "✓"
-        } else {
-            "✗"
+        let (marker, state) = match check["status"].as_str().unwrap_or("unknown") {
+            "pass" => ("✓", ""),
+            "fail" => ("✗", ""),
+            "optional" => ("·", " (not required)"),
+            status => (
+                "?",
+                if status == "unknown" {
+                    " (unknown)"
+                } else {
+                    ""
+                },
+            ),
         };
         println!(
-            "  {marker} {}",
+            "  {marker} {}{state}",
             check["component"].as_str().unwrap_or("component")
         );
     }
@@ -807,8 +942,10 @@ pub(crate) fn print(report: &serde_json::Value, json: bool) -> anyhow::Result<()
 #[cfg(test)]
 mod tests {
     use super::{
-        focused_scope_finding, ipc_window_tracker_environment_finding, kwin_bridge_finding,
-        wayfire_input_method_finding, wayfire_layer_focus_finding, Component, Severity,
+        compositor_focus_finding, concise_summary, focused_scope_finding,
+        ibus_field_cannot_replace_finding, ipc_window_tracker_environment_finding,
+        kwin_bridge_finding, wayfire_input_method_finding, wayfire_layer_focus_finding, Component,
+        Severity,
     };
     use wayexpand_backend_ibus::chain::{IbusCheck, IbusCheckState};
 
@@ -885,6 +1022,32 @@ mod tests {
     }
 
     #[test]
+    fn compositor_focus_limitations_have_specific_findings() {
+        for (source, problem, phrase) in [
+            (
+                "layer-may-own-keyboard-focus",
+                "WX-HYPRLAND-LAYER-001",
+                "layer surface",
+            ),
+            (
+                "toplevel-may-not-own-keyboard-focus",
+                "WX-COSMIC-TARGET-001",
+                "cannot confirm",
+            ),
+        ] {
+            let daemon = serde_json::json!({
+                "terminal_apps_only": true,
+                "window_tracker_identity_source": source,
+            });
+            let finding = compositor_focus_finding(&daemon)
+                .expect("known compositor focus limitation should be visible");
+            assert_eq!(finding.id, problem);
+            assert!(finding.summary.contains(phrase));
+            assert!(focused_scope_finding(&daemon).is_none());
+        }
+    }
+
+    #[test]
     fn wayfire_layer_focus_finding_reads_only_the_workarounds_option() {
         assert!(
             wayfire_layer_focus_finding("").is_some(),
@@ -927,6 +1090,66 @@ mod tests {
     #[test]
     fn doctor_ignores_unrelated_kwin_check_ids() {
         assert!(kwin_bridge_finding(&check("WX-IBUS-001")).is_none());
+    }
+
+    #[test]
+    fn concise_debug_prioritizes_an_error_and_gives_one_action() {
+        let summary = concise_summary(&serde_json::json!({
+            "configuration": {"valid": true},
+            "input": {"daemon": {"route_available": true}},
+            "output": {"insertion_mode": "clipboard"},
+            "findings": [
+                {"severity": "warning", "summary": "Low priority", "suggested_actions": ["Ignore"]},
+                {"severity": "error", "summary": "The route is blocked", "suggested_actions": ["Run setup"]},
+                {"severity": "error", "summary": "Another error", "suggested_actions": ["Other action"]}
+            ]
+        }));
+        assert!(summary.contains("The route is blocked"));
+        assert!(summary.contains("Next: Run setup"));
+        assert!(!summary.contains("Low priority"));
+        assert!(!summary.contains("Other action"));
+    }
+
+    #[test]
+    fn ibus_field_diagnostic_uses_plain_language_and_a_manual_fallback() {
+        let finding = ibus_field_cannot_replace_finding();
+        assert!(finding.summary.contains("text field"));
+        assert!(!finding.summary.contains("IBus"));
+        assert!(!finding.summary.contains("surrounding"));
+        assert!(finding.suggested_actions[0].contains("Quick Picker"));
+        assert!(!finding.suggested_actions[0].contains("IBus"));
+        assert!(!finding.suggested_actions[0].contains("surrounding"));
+    }
+
+    #[test]
+    fn concise_debug_prioritizes_daemon_version_before_runtime_findings() {
+        let summary = concise_summary(&serde_json::json!({
+            "configuration": {"valid": true},
+            "input": {"daemon": {"route_available": true}},
+            "output": {"insertion_mode": "clipboard"},
+            "findings": [
+                {"id": "WX-IBUS-008", "severity": "warning", "summary": "Stale field reading", "suggested_actions": ["Try another field"]},
+                {"id": "WX-VERSION-001", "severity": "warning", "summary": "Daemon and CLI differ", "suggested_actions": ["Update the daemon"]}
+            ]
+        }));
+        assert!(summary.contains("Daemon and CLI differ"));
+        assert!(summary.contains("Next: Update the daemon"));
+        assert!(!summary.contains("Stale field reading"));
+    }
+
+    #[test]
+    fn concise_debug_never_claims_insertion_from_matching_alone() {
+        let summary = concise_summary(&serde_json::json!({
+            "configuration": {"valid": true},
+            "input": {"daemon": {"route_available": true}},
+            "output": {"insertion_mode": "clipboard"},
+            "findings": [],
+            "trigger_explanation": {"checks": [{"name": "trigger", "status": "pass"}]}
+        }));
+        assert!(summary.contains("match checks passed"));
+        assert!(summary.contains("insertion has not been verified"));
+        assert!(summary.contains("debug --test"));
+        assert!(!summary.contains("inserted successfully"));
     }
 
     #[test]

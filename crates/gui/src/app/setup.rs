@@ -12,6 +12,20 @@ use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
 const MAX_SETUP_OUTPUT_BYTES: usize = 128 * 1024;
 const SETUP_OUTPUT_READS_PER_DRAIN: usize = 64;
 
+fn copyable_ibus_package_command(fix: &str) -> Option<&'static str> {
+    let command = fix
+        .strip_prefix("Install IBus with: `")?
+        .strip_suffix("`.")?;
+    [
+        "sudo apt install ibus",
+        "sudo dnf install ibus",
+        "sudo pacman -S ibus",
+        "sudo zypper install ibus",
+    ]
+    .into_iter()
+    .find(|candidate| *candidate == command)
+}
+
 fn ibus_registration_needed(report: &serde_json::Value) -> Option<bool> {
     let checks = report.get("checks")?.as_array()?;
     let state = |id: &str| {
@@ -2024,6 +2038,14 @@ impl GuiApp {
                                     ))
                                     .small(),
                                 );
+                                if let Some(command) = copyable_ibus_package_command(fix) {
+                                    if ui
+                                        .small_button(self.strings.setup_copy_package_command())
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(command.to_owned());
+                                    }
+                                }
                             }
                         }
                     }
@@ -2142,6 +2164,14 @@ impl GuiApp {
                                         ))
                                         .small(),
                                     );
+                                    if let Some(command) = copyable_ibus_package_command(fix) {
+                                        if ui
+                                            .small_button(self.strings.setup_copy_package_command())
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(command.to_owned());
+                                        }
+                                    }
                                 }
                             });
                         }
@@ -2375,6 +2405,28 @@ pub(crate) fn onboarding_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copyable_package_command_accepts_only_known_ibus_commands() {
+        for command in [
+            "sudo apt install ibus",
+            "sudo dnf install ibus",
+            "sudo pacman -S ibus",
+            "sudo zypper install ibus",
+        ] {
+            assert_eq!(
+                copyable_ibus_package_command(&format!("Install IBus with: `{command}`.")),
+                Some(command)
+            );
+        }
+        for fix in [
+            "Install IBus with: `sudo apt install other`.",
+            "Install IBus with: `sudo apt install ibus; echo unsafe`.",
+            "Install the `ibus` package with your distribution's package manager.",
+        ] {
+            assert_eq!(copyable_ibus_package_command(fix), None);
+        }
+    }
 
     #[test]
     fn scoped_evdev_beside_active_ibus_is_the_ibus_route() {

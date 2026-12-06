@@ -272,7 +272,11 @@ fn has_keyboard_interactive_layers(dir: &Path, timeout: Duration) -> Result<bool
 
 fn focused_if_no_layers(window: &Value, layers_present: bool, include_titles: bool) -> Focused {
     if layers_present {
-        Focused::nothing()
+        Focused {
+            address: None,
+            context: None,
+            identity: WindowIdentitySource::LayerMayOwnKeyboardFocus,
+        }
     } else {
         describe(window, include_titles)
     }
@@ -703,7 +707,10 @@ mod tests {
         hypr.answer_layers(true);
         let (mut tracker, _events) = hypr.connect(false);
         assert_eq!(next(&mut tracker), Some(None));
-        assert_eq!(tracker.identity_source(), WindowIdentitySource::Unavailable);
+        assert_eq!(
+            tracker.identity_source(),
+            WindowIdentitySource::LayerMayOwnKeyboardFocus
+        );
     }
 
     #[test]
@@ -765,6 +772,10 @@ mod tests {
         hypr.answer(window("0x55aa", "kitty", "terminal", false));
         events.write_all(b"openlayer>>launcher\n").unwrap();
         assert_eq!(next(&mut tracker), Some(None));
+        assert_eq!(
+            tracker.identity_source(),
+            WindowIdentitySource::LayerMayOwnKeyboardFocus
+        );
 
         hypr.answer(window("0x55aa", "kitty", "terminal", false));
         events.write_all(b"closelayer>>launcher\n").unwrap();
@@ -803,7 +814,10 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert_eq!(tracker.identity_source(), WindowIdentitySource::Unavailable);
+        assert_eq!(
+            tracker.identity_source(),
+            WindowIdentitySource::LayerMayOwnKeyboardFocus
+        );
 
         hypr.answer(window("0x55aa", "kitty", "terminal", false));
         events.write_all(b"closelayer>>launcher-two\n").unwrap();
@@ -824,6 +838,10 @@ mod tests {
         hypr.answer_layers(true);
         events.write_all(b"openlayer>>launcher\n").unwrap();
         assert_eq!(next(&mut tracker), Some(None));
+        assert_eq!(
+            tracker.identity_source(),
+            WindowIdentitySource::LayerMayOwnKeyboardFocus
+        );
 
         // Unmapping one layer is not enough if another layer remains mapped.
         hypr.answer(window("0x55aa", "kitty", "terminal", false));
@@ -835,7 +853,10 @@ mod tests {
                 .unwrap(),
             None
         );
-        assert_eq!(tracker.identity_source(), WindowIdentitySource::Unavailable);
+        assert_eq!(
+            tracker.identity_source(),
+            WindowIdentitySource::LayerMayOwnKeyboardFocus
+        );
 
         hypr.answer(window("0x77bb", "browser", "page", false));
         hypr.answer_layers(false);
