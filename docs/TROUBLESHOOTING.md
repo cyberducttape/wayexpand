@@ -596,9 +596,10 @@ systemctl --user show-environment | grep -E 'SWAYSOCK|HYPRLAND_INSTANCE_SIGNATUR
 
 `wayexpand setup --backend input-method` (or `evdev`), run from a terminal
 inside the desktop session, gives the service this session's variables for
-the current login and removes another session's compositor socket; it prints
-what it changed. To keep them after you log in again, add one line to the
-compositor config:
+the current login, including `DISPLAY` and `XAUTHORITY` in X11 sessions, and
+removes stale display and compositor variables from another session. It
+prints what it changed. To keep compositor IPC variables after you log in
+again, add one line to the compositor config:
 
 ```sh
 # Sway (~/.config/sway/config); many distributions ship this already

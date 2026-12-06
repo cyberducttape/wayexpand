@@ -481,10 +481,11 @@ The alternative is evdev capture with XTest output
 (`wayexpand setup --backend evdev`, which picks XTest output on X11),
 behind the same consent as raw capture elsewhere. The daemon runs as a systemd user service, so it
 needs `DISPLAY` (and `XAUTHORITY` if your display manager uses one) in the
-systemd user environment. Most display managers export them; if
-`wayexpand status` shows no window tracker, run
+systemd user environment. Setup imports the current session's values before
+starting the service. If you start it outside the graphical session, make
+sure your display manager exports those values or run
 `systemctl --user import-environment DISPLAY XAUTHORITY` from your session
-startup and restart the service. `{clipboard}` is not available on X11.
+startup. `{clipboard}` is not available on X11.
 Neither route has been tested on a physical X11 desktop yet.
 
 ---
