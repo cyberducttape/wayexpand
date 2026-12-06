@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- X11 output reports a typed character or erased grapheme as delivered only
+  after the X server confirms that every XTEST request for it succeeded. When
+  a request fails mid-batch, progress stops at the last confirmed unit
+  instead of counting keys that were only sent.
 - X11 output types more characters missing from the layout than it has spare
   keycodes again: it refused to remap the spares it had already mapped, so a
   snippet with a ninth such character, or later snippets, failed after the
