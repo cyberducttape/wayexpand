@@ -4,6 +4,8 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Terminal-paste diagnostics now name failures for unobserved, incomplete, and
+  ownership-uncertain clipboard transfers instead of reporting `none`.
 - `wayexpand setup` takes its per-user lock before its first change and
   holds it through configuration, IBus, browser scope and the route switch.
   The lock lives at one path per user (the runtime directory, or the home
