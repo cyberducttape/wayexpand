@@ -1343,6 +1343,14 @@ fn evdev_output_drop_in() -> Option<PathBuf> {
     )
 }
 
+fn terminal_scope_drop_in_enabled(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|contents| {
+        contents
+            .lines()
+            .any(|line| line.trim() == "Environment=WAYEXPAND_TERMINAL_APPS_ONLY=1")
+    })
+}
+
 fn render_evdev_output_drop_in(output_backend: Option<&str>) -> String {
     format!(
         "# Written by WayExpand setup; per-service output selection.\n[Service]\nEnvironment=WAYEXPAND_BACKEND={}\n",
@@ -2527,7 +2535,7 @@ fn preflight(options: IbusSetupOptions, inventory: &ServiceInventory) -> Result<
     // for anew: enabling the control unit would stop it (Conflicts=).
     let keep_terminals = !options.terminals
         && !options.evdev_apps
-        && terminal_drop_in().is_some_and(|path| path.exists())
+        && terminal_drop_in().is_some_and(|path| terminal_scope_drop_in_enabled(&path))
         && inventory.state(UserService::Evdev).enabled;
     if options.terminals || options.evdev_apps || keep_terminals {
         if !inventory.installed(UserService::Evdev) {
@@ -3317,6 +3325,29 @@ mod tests {
         assert!(automatic.contains("Environment=WAYEXPAND_BACKEND=\n"));
         assert!(!automatic.contains("Environment=WAYEXPAND_BACKEND=uinput"));
         assert_ne!(TERMINAL_DROP_IN, EVDEV_OUTPUT_DROP_IN);
+    }
+
+    #[test]
+    fn legacy_output_only_drop_in_is_not_mistaken_for_terminal_scope() {
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-scope-detection-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(TERMINAL_DROP_IN);
+        fs::write(&path, render_evdev_output_drop_in(Some("uinput"))).unwrap();
+        assert!(!terminal_scope_drop_in_enabled(&path));
+        fs::write(
+            &path,
+            "[Service]\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n",
+        )
+        .unwrap();
+        assert!(terminal_scope_drop_in_enabled(&path));
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
