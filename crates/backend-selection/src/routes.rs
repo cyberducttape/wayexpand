@@ -421,6 +421,20 @@ fn route_availability(
     capabilities: &Capabilities,
     ibus: IbusReadiness,
 ) -> Result<(), &'static str> {
+    route_availability_with_layout_fallback(
+        route,
+        capabilities,
+        ibus,
+        crate::configured_xkb_fallback_requested(),
+    )
+}
+
+fn route_availability_with_layout_fallback(
+    route: &RouteContract,
+    capabilities: &Capabilities,
+    ibus: IbusReadiness,
+    configured_layout_fallback: bool,
+) -> Result<(), &'static str> {
     let libei_reachable = capabilities.has_direct_libei_socket;
     let virtual_keyboard_pass_through = crate::input_method_uses_virtual_keyboard_pass_through(
         capabilities.compositor,
@@ -453,19 +467,21 @@ fn route_availability(
         _ if route.requires_raw_input() && !capabilities.has_dev_input => {
             Err("no readable /dev/input keyboard")
         }
-        // The daemon has no keyboard layout source for these desktops, so raw
-        // keys would stay untranslated and nothing would ever match.
+        // Protocol discovery alone is not a keyboard-layout source. Refuse
+        // raw capture on desktops without a live provider unless an operator
+        // explicitly supplies the limited single-layout XKB fallback.
         _ if route.requires_raw_input()
-            && matches!(
+            && !matches!(
                 capabilities.compositor,
-                Compositor::Cosmic
-                    | Compositor::Niri
-                    | Compositor::Labwc
-                    | Compositor::Wayfire
-                    | Compositor::Mir
-            ) =>
+                Compositor::KdePlasma
+                    | Compositor::Gnome
+                    | Compositor::Sway
+                    | Compositor::Hyprland
+                    | Compositor::X11
+            )
+            && !configured_layout_fallback =>
         {
-            Err("raw evdev capture has no keyboard layout source for this desktop yet")
+            Err("raw evdev capture has no live keyboard layout source; configure an explicit single-layout XKB fallback to use this route")
         }
         // XTEST exists only in an X11 session; there, no Wayland route does.
         "x11-evdev-xtest" if capabilities.compositor != Compositor::X11 => {
@@ -909,11 +925,37 @@ pub(super) fn catalog_for_tests() -> &'static [RouteContract] {
 
 #[cfg(test)]
 mod resolved_route_tests {
-    use super::injection_policy_name;
+    use super::{injection_policy_name, route_availability_with_layout_fallback};
+    use crate::{route_contract_by_id, Capabilities, Compositor, IbusReadiness, RouteContract};
 
     #[test]
     fn unknown_injection_backend_keeps_its_policy_identity() {
         assert_eq!(injection_policy_name("libei"), "libei");
         assert_eq!(injection_policy_name("future-output"), "future-output");
+    }
+
+    #[test]
+    fn unsupported_desktop_raw_route_requires_explicit_static_layout() {
+        let route: &'static RouteContract = route_contract_by_id("sway-evdev-wlroots").unwrap();
+        let capabilities = Capabilities {
+            has_virtual_keyboard: true,
+            has_dev_input: true,
+            compositor: Compositor::Cosmic,
+            ..Capabilities::default()
+        };
+        assert!(route_availability_with_layout_fallback(
+            route,
+            &capabilities,
+            IbusReadiness::Unavailable,
+            false,
+        )
+        .is_err());
+        assert!(route_availability_with_layout_fallback(
+            route,
+            &capabilities,
+            IbusReadiness::Unavailable,
+            true,
+        )
+        .is_ok());
     }
 }

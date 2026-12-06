@@ -112,13 +112,106 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
     } else if compositor == wayexpand_backend_selection::Compositor::KdePlasma {
         Box::new(KwinKeyboardLayoutProvider::new())
     } else {
-        // No provider is known for this desktop. Keys stay untranslated
-        // (fail closed) rather than being read through another desktop's
-        // interface or an assumed layout.
-        tracing::info!(
-            "no keyboard layout provider for this desktop; evdev matching is unavailable"
-        );
-        Box::new(NoLayoutProvider)
+        // A static fallback is deliberately opt-in and accepts only one XKB
+        // group. It does not claim to follow compositor layout switches or
+        // device-specific maps; those must remain unavailable unless the
+        // operator explicitly supplies the session's known layout.
+        match configured_xkb_fallback_from_env() {
+            Some(snapshot) => {
+                tracing::warn!(
+                    layout = snapshot.layout.as_deref().unwrap_or("unknown"),
+                    "using explicitly configured static XKB fallback; live layout and per-device changes are not tracked"
+                );
+                Box::new(StaticLayoutProvider(Some(snapshot)))
+            }
+            None => {
+                tracing::info!(
+                    "no keyboard layout provider for this desktop; evdev matching is unavailable"
+                );
+                Box::new(NoLayoutProvider)
+            }
+        }
+    }
+}
+
+const FALLBACK_LAYOUT_ENV: &str = "WAYEXPAND_XKB_FALLBACK_LAYOUT";
+const FALLBACK_VARIANT_ENV: &str = "WAYEXPAND_XKB_FALLBACK_VARIANT";
+const FALLBACK_MODEL_ENV: &str = "WAYEXPAND_XKB_FALLBACK_MODEL";
+const FALLBACK_OPTIONS_ENV: &str = "WAYEXPAND_XKB_FALLBACK_OPTIONS";
+
+fn configured_xkb_fallback_from_env() -> Option<KeyboardLayoutSnapshot> {
+    let layout = env::var(FALLBACK_LAYOUT_ENV).ok()?;
+    let variant = env::var(FALLBACK_VARIANT_ENV).unwrap_or_default();
+    let model = env::var(FALLBACK_MODEL_ENV).unwrap_or_else(|_| "pc105".into());
+    let options = env::var(FALLBACK_OPTIONS_ENV).unwrap_or_default();
+    match snapshot_for_configured_xkb(&layout, &variant, &model, &options) {
+        Ok(snapshot) => Some(snapshot),
+        Err(error) => {
+            tracing::warn!(%error, "ignoring invalid configured XKB fallback");
+            None
+        }
+    }
+}
+
+fn snapshot_for_configured_xkb(
+    layout: &str,
+    variant: &str,
+    model: &str,
+    options: &str,
+) -> anyhow::Result<KeyboardLayoutSnapshot> {
+    if !valid_xkb_name(layout)
+        || !valid_xkb_name(model)
+        || (!variant.is_empty() && !valid_variant(variant))
+        || (!options.is_empty()
+            && options
+                .split(',')
+                .any(|option| option.is_empty() || !valid_options(option)))
+    {
+        anyhow::bail!("configured XKB fallback contains invalid names");
+    }
+    let context =
+        Context::new(0).map_err(|error| anyhow::anyhow!("cannot initialize XKB: {error}"))?;
+    let keymap = Keymap::new_from_names(
+        context,
+        Some(RuleNames {
+            rules: Some("evdev".into()),
+            model: Some(model.into()),
+            layout: Some(layout.into()),
+            variant: Some(variant.into()),
+            options: Some(options.into()),
+        }),
+        0,
+    )
+    .map_err(|error| anyhow::anyhow!("cannot compile configured XKB fallback: {error:?}"))?;
+    if keymap.num_layouts() != 1 {
+        anyhow::bail!("configured XKB fallback must resolve to exactly one layout group");
+    }
+
+    let layouts = vec![(layout.to_owned(), variant.to_owned())];
+    let config = KwinLayoutConfig {
+        model: model.to_owned(),
+        layouts: vec![layout.to_owned()],
+        variants: vec![variant.to_owned()],
+        options: (!options.is_empty()).then(|| options.to_owned()),
+    };
+    let generation = layout_generation(&config, &layouts, 0, Some("evdev"));
+    Ok(KeyboardLayoutSnapshot {
+        generation,
+        group: 0,
+        rules: Some("evdev".into()),
+        model: Some(model.into()),
+        layout: Some(layout.into()),
+        variant: Some(variant.into()),
+        options: (!options.is_empty()).then(|| options.to_owned()),
+        keymap: None,
+    })
+}
+
+struct StaticLayoutProvider(Option<KeyboardLayoutSnapshot>);
+
+impl KeyboardLayoutProvider for StaticLayoutProvider {
+    fn snapshot(&mut self) -> Option<KeyboardLayoutSnapshot> {
+        self.0.clone()
     }
 }
 
@@ -1340,6 +1433,18 @@ fn valid_options(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_xkb_fallback_is_explicit_and_single_group() {
+        let snapshot = snapshot_for_configured_xkb("de", "nodeadkeys", "pc105", "").unwrap();
+        assert_eq!(snapshot.layout.as_deref(), Some("de"));
+        assert_eq!(snapshot.variant.as_deref(), Some("nodeadkeys"));
+        assert_eq!(snapshot.group, 0);
+        assert!(snapshot.generation != 0);
+
+        assert!(snapshot_for_configured_xkb("us,de", "", "pc105", "").is_err());
+        assert!(snapshot_for_configured_xkb("de", "", "pc105", "not an option").is_err());
+    }
 
     #[test]
     fn gnome_layout_uses_live_xkb_source_and_option_generation() {
