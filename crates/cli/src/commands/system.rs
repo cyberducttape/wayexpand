@@ -266,7 +266,8 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         usage_bail!("session environment integration options and --recover must be used alone");
     }
     if recover {
-        if !crate::setup_transaction::recover_interrupted()? {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        if !crate::setup_transaction::recover_interrupted(&lock)? {
             println!("No interrupted setup run needs undoing.");
         }
         return Ok(());

@@ -53,25 +53,57 @@ pub(crate) struct ServedRoute {
     pub(crate) route_id: String,
     pub(crate) backend: String,
     pub(crate) connected: bool,
+    /// The output route was available (`route_available=true`).
+    #[serde(default)]
+    pub(crate) output_available: bool,
+    /// Matching was running (`matching_available=true`).
+    #[serde(default)]
+    pub(crate) matching_available: bool,
+    /// The configuration loaded without error, and from which file.
+    #[serde(default)]
+    pub(crate) config_ok: bool,
+    #[serde(default)]
+    pub(crate) config_path: Option<String>,
+    /// The daemon build, so a restore cannot pass with another build.
+    #[serde(default)]
+    pub(crate) daemon_commit: Option<String>,
+    #[serde(default)]
+    pub(crate) daemon_version: Option<String>,
 }
 
 impl ServedRoute {
     pub(crate) fn from_status(status: &wayexpand_core::DaemonStatus) -> Option<Self> {
+        let flag = |name| status.field(name) == Some("true");
         Some(Self {
             source: status.field("source")?.to_owned(),
             route_id: status.field("route_id")?.to_owned(),
             backend: status.field("backend")?.to_owned(),
             connected: status.field("state") == Some("connected"),
+            output_available: flag("route_available"),
+            matching_available: flag("matching_available"),
+            config_ok: status.field("config_state") == Some("ok"),
+            config_path: status.field("config_active_path").map(str::to_owned),
+            daemon_commit: status.field("daemon_commit").map(str::to_owned),
+            daemon_version: status.field("daemon_version").map(str::to_owned),
         })
     }
 
-    /// Whether `status` shows the same route serving at least as well.
+    /// Whether `status` shows the same route, build and configuration, with
+    /// everything that worked before working again: capture, output,
+    /// matching and the configuration. A route that could expand before is
+    /// restored only once it can expand again.
     fn restored_by(&self, status: &wayexpand_core::DaemonStatus) -> bool {
         Self::from_status(status).is_some_and(|now| {
             now.source == self.source
                 && now.route_id == self.route_id
                 && now.backend == self.backend
+                && now.daemon_commit == self.daemon_commit
+                && now.daemon_version == self.daemon_version
+                && now.config_path == self.config_path
                 && (now.connected || !self.connected)
+                && (now.output_available || !self.output_available)
+                && (now.matching_available || !self.matching_available)
+                && (now.config_ok || !self.config_ok)
         })
     }
 }
@@ -84,6 +116,9 @@ pub(crate) enum Step {
     EnvironmentChanged,
     TargetEnabled,
     TargetRestarted,
+    /// The other enabled routes were disabled after the new one became
+    /// ready, so exactly one route starts at the next login.
+    OthersDisabled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +139,7 @@ pub(crate) struct RouteJournal {
 pub(crate) enum Reversal {
     StopTarget,
     RestoreTargetEnablement(Option<String>),
+    RestoreOtherEnablement(String, String),
     RestoreEnvironment,
     StartPrevious(String),
     VerifyPrevious,
@@ -125,6 +161,18 @@ impl RouteJournal {
         }
     }
 
+    /// The other routes that were enabled before the switch. Only one route
+    /// may stay enabled, so a successful switch disables these.
+    pub(crate) fn displaced_routes(&self) -> impl Iterator<Item = &RouteServiceState> {
+        self.previous_services.iter().filter(|state| {
+            state.unit != self.target
+                && matches!(
+                    state.unit_file_state.as_str(),
+                    "enabled" | "enabled-runtime"
+                )
+        })
+    }
+
     pub(crate) fn reversals(&self) -> Vec<Reversal> {
         let touched_target = self
             .steps
@@ -144,6 +192,11 @@ impl RouteJournal {
                     .find(|state| state.unit == self.target)
                     .map(|state| state.unit_file_state.clone()),
             ));
+        }
+        if self.steps.contains(&Step::OthersDisabled) {
+            plan.extend(self.displaced_routes().map(|state| {
+                Reversal::RestoreOtherEnablement(state.unit.clone(), state.unit_file_state.clone())
+            }));
         }
         if self.steps.contains(&Step::EnvironmentChanged) && !self.environment.is_empty() {
             plan.push(Reversal::RestoreEnvironment);
@@ -189,7 +242,7 @@ fn write_journal(journal: &RouteJournal) -> Result<()> {
         .mode(0o700)
         .create(directory)
         .with_context(|| format!("could not create {}", directory.display()))?;
-    let temporary = path.with_extension("json.tmp");
+    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -240,6 +293,50 @@ fn remove_journal() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// --- the per-user setup lock -------------------------------------------
+
+/// Held for the whole of a route switch, a recovery and a login refresh,
+/// so no two of them change services, the environment or the journal at
+/// once (two GUI windows, or a terminal setup beside the GUI). Released
+/// when dropped, or by the kernel when the process dies.
+pub(crate) struct SetupLock {
+    _file: fs::File,
+}
+
+pub(crate) fn acquire_setup_lock() -> Result<SetupLock> {
+    let path = journal_path()
+        .context("cannot locate the setup lock: HOME is not set")?
+        .with_file_name("setup.lock");
+    acquire_setup_lock_at(&path)
+}
+
+fn acquire_setup_lock_at(path: &std::path::Path) -> Result<SetupLock> {
+    use std::os::fd::AsRawFd;
+    let directory = path.parent().expect("the lock path has a parent");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("could not open {}", path.display()))?;
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            bail!("another WayExpand setup, recovery or login refresh is running; wait for it to finish and try again");
+        }
+        return Err(error).with_context(|| format!("could not lock {}", path.display()));
+    }
+    Ok(SetupLock { _file: file })
 }
 
 // --- cancellation -----------------------------------------------------
@@ -355,6 +452,10 @@ impl RouteTransaction {
         write_journal(&self.journal)
     }
 
+    pub(crate) fn displaced_routes(&self) -> impl Iterator<Item = &RouteServiceState> {
+        self.journal.displaced_routes()
+    }
+
     pub(crate) fn commit(self) -> Result<()> {
         TRANSACTION_ACTIVE.store(false, Ordering::SeqCst);
         remove_journal()
@@ -411,6 +512,14 @@ fn roll_back_journal(journal: &RouteJournal) -> Result<RollbackOutcome> {
                 ),
                 Some(_) => Ok(()),
             },
+            Reversal::RestoreOtherEnablement(unit, previous) => {
+                let mut arguments = vec!["--user", "enable"];
+                if previous == "enabled-runtime" {
+                    arguments.push("--runtime");
+                }
+                arguments.push(unit);
+                ensure(&arguments, format!("could not enable {unit} again"))
+            }
             Reversal::RestoreEnvironment => {
                 if crate::setup_service::restore_manager_values(&journal.environment) {
                     Ok(())
@@ -479,8 +588,9 @@ fn verify_previous_route(journal: &RouteJournal) -> Result<()> {
 }
 
 /// Finish the rollback of a setup run that was killed before it could undo
-/// its changes. Returns whether a journal was found.
-pub(crate) fn recover_interrupted() -> Result<bool> {
+/// its changes. Returns whether a journal was found. The caller holds the
+/// setup lock, so a journal found here belongs to no running setup.
+pub(crate) fn recover_interrupted(_lock: &SetupLock) -> Result<bool> {
     let Some(journal) = read_journal()? else {
         return Ok(false);
     };
@@ -506,16 +616,8 @@ mod tests {
     }
 
     fn journal(previous: Vec<RouteServiceState>, steps: &[Step]) -> RouteJournal {
-        let mut journal = RouteJournal::new(
-            "wayexpand-input-method.service",
-            previous,
-            Some(ServedRoute {
-                source: "evdev".into(),
-                route_id: "kde-evdev-libei".into(),
-                backend: "libei".into(),
-                connected: true,
-            }),
-        );
+        let mut journal =
+            RouteJournal::new("wayexpand-input-method.service", previous, Some(served()));
         journal
             .environment
             .insert("WAYLAND_DISPLAY".into(), Some("wayland-0".into()));
@@ -584,24 +686,128 @@ mod tests {
         );
     }
 
+    const READY: &str = "source=evdev\nroute_id=kde-evdev-libei\nbackend=libei\nstate=connected\nroute_available=true\nmatching_available=true\nconfig_state=ok\nconfig_active_path=/home/u/.config/wayexpand/expansions.toml\ndaemon_commit=0123456789ab\ndaemon_version=1.3.7-dev+0123456789ab\n";
+
+    fn served() -> ServedRoute {
+        ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(READY)).unwrap()
+    }
+
     #[test]
-    fn a_restore_must_serve_the_same_route_as_before() {
-        let previous = ServedRoute {
-            source: "evdev".into(),
-            route_id: "kde-evdev-libei".into(),
-            backend: "libei".into(),
-            connected: true,
-        };
+    fn a_restore_must_be_as_ready_to_expand_as_before() {
+        let previous = served();
         let status = |fields: &str| wayexpand_core::DaemonStatus::parse(fields);
-        assert!(previous.restored_by(&status(
-            "source=evdev\nroute_id=kde-evdev-libei\nbackend=libei\nstate=connected\n"
+        assert!(previous.restored_by(&status(READY)));
+        for (from, to) in [
+            ("state=connected", "state=starting"),
+            ("route_available=true", "route_available=false"),
+            ("matching_available=true", "matching_available=false"),
+            ("config_state=ok", "config_state=error"),
+            ("expansions.toml", "other.toml"),
+            (
+                "daemon_version=1.3.7-dev+0123456789ab",
+                "daemon_version=1.3.6",
+            ),
+            ("source=evdev", "source=input-method"),
+        ] {
+            assert!(
+                !previous.restored_by(&status(&READY.replace(from, to))),
+                "{to}"
+            );
+        }
+        // A route that had no output before is not held to a better state.
+        let without_output = ServedRoute::from_status(&status(
+            &READY.replace("route_available=true", "route_available=false"),
+        ))
+        .unwrap();
+        assert!(without_output.restored_by(&status(
+            &READY.replace("route_available=true", "route_available=false")
         )));
-        assert!(!previous.restored_by(&status(
-            "source=evdev\nroute_id=kde-evdev-libei\nbackend=libei\nstate=starting\n"
-        )));
-        assert!(!previous.restored_by(&status(
-            "source=input-method\nroute_id=input-method-v2\nbackend=input-method-v2\nstate=connected\n"
-        )));
+    }
+
+    #[test]
+    fn a_completed_switch_leaves_only_the_new_route_enabled_for_the_next_login() {
+        // evdev was the enabled, running route; setup switches to the input
+        // method. After the switch only the target may stay enabled.
+        let previous = vec![
+            state("wayexpand-evdev.service", "enabled", true),
+            state("wayexpand.service", "enabled-runtime", false),
+            state("wayexpand-input-method.service", "disabled", false),
+            state("wayexpand-control.service", "disabled", false),
+        ];
+        let journal = journal(previous.clone(), &[]);
+        let displaced = journal
+            .displaced_routes()
+            .map(|state| state.unit.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(displaced, ["wayexpand-evdev.service", "wayexpand.service"]);
+        // The next login sees exactly the new route enabled and starts it.
+        let after = previous
+            .iter()
+            .filter(|state| ROUTE_SERVICES[..3].contains(&state.unit.as_str()))
+            .map(|state| {
+                let file = if state.unit == journal.target {
+                    "enabled"
+                } else if displaced.contains(&state.unit.as_str()) {
+                    "disabled"
+                } else {
+                    state.unit_file_state.as_str()
+                };
+                let unit: &'static str = ROUTE_SERVICES
+                    .iter()
+                    .find(|unit| **unit == state.unit)
+                    .unwrap();
+                (unit, file.to_owned(), "failed".to_owned())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            crate::setup_service::login_route_action(&after, false),
+            crate::setup_service::LoginRouteAction::Recover("wayexpand-input-method.service")
+        );
+    }
+
+    #[test]
+    fn a_failure_after_disabling_the_old_routes_enables_them_again() {
+        let previous = vec![
+            state("wayexpand-evdev.service", "enabled", true),
+            state("wayexpand.service", "enabled-runtime", false),
+            state("wayexpand-input-method.service", "disabled", false),
+        ];
+        let reversals = journal(
+            previous,
+            &[
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        )
+        .reversals();
+        assert_eq!(
+            reversals[..4],
+            [
+                Reversal::StopTarget,
+                Reversal::RestoreTargetEnablement(Some("disabled".into())),
+                Reversal::RestoreOtherEnablement(
+                    "wayexpand-evdev.service".into(),
+                    "enabled".into()
+                ),
+                Reversal::RestoreOtherEnablement(
+                    "wayexpand.service".into(),
+                    "enabled-runtime".into()
+                ),
+            ]
+        );
+        assert!(reversals.contains(&Reversal::StartPrevious("wayexpand-evdev.service".into())));
+    }
+
+    #[test]
+    fn only_one_setup_holds_the_lock_at_a_time() {
+        let home = std::env::temp_dir().join(format!("wx-lock-test-{}", std::process::id()));
+        let path = home.join("wayexpand/setup.lock");
+        let first = acquire_setup_lock_at(&path).unwrap();
+        assert!(acquire_setup_lock_at(&path).is_err());
+        drop(first);
+        assert!(acquire_setup_lock_at(&path).is_ok());
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

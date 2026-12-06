@@ -4,6 +4,21 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Binaries built from an unpacked source archive without Git metadata are
+  identified by a digest of the source tree, so `wayexpand setup` recognizes
+  a CLI and daemon built together instead of reporting that the running
+  daemon is another build. A daemon built from a different tree is still
+  refused. Clean Source Build in CI checks that both report the same identity.
+- Setup, `wayexpand setup --recover` and the login refresh hold a per-user
+  lock, so two setup runs (two GUI windows, or a terminal beside the GUI) can
+  no longer recover or overwrite each other's rollback journal; the second
+  one stops with a message instead.
+- Switching capture routes disables the routes it replaced once the new one
+  is ready, so exactly one route starts at the next login. A failed switch
+  enables them again.
+- A setup rollback reports the previous route restored only when it is as
+  ready to expand as before: same build and configuration file, and output,
+  matching and configuration working again if they worked before.
 - The daemon decides whether the focused window is a verified insertion
   target from the tracker event that reported it. The tracker used to
   publish its identity source separately from the window, and the daemon

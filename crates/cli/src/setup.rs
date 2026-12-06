@@ -418,7 +418,8 @@ fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
     use crate::setup_transaction::{
         snapshot_route_services, RollbackOutcome, RouteJournal, RouteTransaction, ServedRoute, Step,
     };
-    crate::setup_transaction::recover_interrupted()?;
+    let lock = crate::setup_transaction::acquire_setup_lock()?;
+    crate::setup_transaction::recover_interrupted(&lock)?;
     // Preflight: nothing up to RouteTransaction::begin changes anything, so
     // a failure here needs no rollback and interrupts no running service.
     let previous = snapshot_route_services()?;
@@ -453,7 +454,28 @@ fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
         if !run_setup_command("systemctl", &["--user", "restart", service])?.success() {
             bail!("systemd could not restart {service}");
         }
-        crate::setup_service::wait_for_route_ready(service, &expected)
+        crate::setup_service::wait_for_route_ready(service, &expected)?;
+        // The units conflict, so the old route stopped; it must not start
+        // again at the next login either.
+        let displaced = transaction
+            .displaced_routes()
+            .map(|state| (state.unit.clone(), state.unit_file_state.clone()))
+            .collect::<Vec<_>>();
+        if !displaced.is_empty() {
+            transaction.record(Step::OthersDisabled)?;
+            for (unit, unit_file_state) in &displaced {
+                let mut arguments = vec!["--user", "disable"];
+                if unit_file_state == "enabled-runtime" {
+                    arguments.push("--runtime");
+                }
+                arguments.push(unit);
+                if !run_setup_command("systemctl", &arguments)?.success() {
+                    bail!("could not disable {unit}, so it would start again at the next login");
+                }
+                println!("Disabled {unit}: {service} replaces it.");
+            }
+        }
+        Ok(())
     })();
     match result {
         Ok(()) => {

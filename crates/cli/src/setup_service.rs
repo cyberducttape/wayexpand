@@ -639,7 +639,12 @@ fn capture_route_states() -> Result<Vec<(&'static str, String, String)>> {
 /// running with it. The outcome is recorded for
 /// `--session-integration-status`.
 pub(crate) fn sync_session_and_restart() -> Result<()> {
-    let result = sync_session_and_recover();
+    let result = crate::setup_transaction::acquire_setup_lock().and_then(|lock| {
+        // A setup run killed earlier is finished first, so the route chosen
+        // below is the one the person had, not a half-switched one.
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        sync_session_and_recover()
+    });
     record_login_sync(result.is_ok());
     result
 }

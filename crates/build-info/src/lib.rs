@@ -173,6 +173,36 @@ fn dirty_source_digest(root: &Path) -> Option<String> {
     Some(short)
 }
 
+/// A digest of every build input, for a source tree with no Git metadata
+/// (an unpacked archive). The CLI and daemon built from one tree get the
+/// same digest, and binaries built from different trees get different ones,
+/// so the pair can be recognized without a repository.
+fn source_tree_digest(root: &Path) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"wayexpand-source-tree-v1\0");
+    for path in build_input_watch_paths(root, BUILD_INPUT_PATHS) {
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            continue;
+        }
+        let relative = path.strip_prefix(root).ok()?;
+        hasher.update(relative.to_string_lossy().as_bytes());
+        hasher.update([0]);
+        if metadata.file_type().is_symlink() {
+            hasher.update(fs::read_link(&path).ok()?.to_string_lossy().as_bytes());
+        } else {
+            hasher.update(fs::read(&path).ok()?);
+        }
+        hasher.update([0xff]);
+    }
+    let digest = hasher.finalize();
+    let mut short = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        write!(&mut short, "{byte:02x}").ok()?;
+    }
+    Some(short)
+}
+
 fn git_bytes(root: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
     let output = Command::new("git")
         .args(arguments)
@@ -286,12 +316,26 @@ pub fn emit() {
         release_version.as_deref(),
     );
 
+    let in_repository = git_output(&root, &["rev-parse", "--git-dir"]).is_some();
     let worktree_clean = build_inputs_are_clean(&root);
-    let dirty_digest = (!worktree_clean)
+    let dirty_digest = (!worktree_clean && in_repository)
         .then(|| dirty_source_digest(&root))
+        .flatten();
+    // Without a repository the tree cannot be compared with its commit, so
+    // it is identified by the digest of everything it builds from.
+    let tree_digest = (!in_repository && !exact_release)
+        .then(|| source_tree_digest(&root))
         .flatten();
     let version = match (sha.as_deref(), worktree_clean, dirty_digest.as_deref()) {
         (Some(_sha), _, _) if exact_release => package_version,
+        (Some(sha), _, _) if tree_digest.is_some() => format!(
+            "{package_version}-dev+{sha}.src.{}",
+            tree_digest.as_deref().unwrap_or_default()
+        ),
+        (None, _, _) if tree_digest.is_some() => format!(
+            "{package_version}-src+{}",
+            tree_digest.as_deref().unwrap_or_default()
+        ),
         (Some(sha), false, Some(digest)) => {
             format!("{package_version}-dev+{sha}.dirty.{digest}")
         }
