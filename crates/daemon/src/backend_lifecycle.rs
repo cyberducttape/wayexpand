@@ -23,8 +23,8 @@ use wayexpand_backend_selection::WindowTrackerKind;
 use wayexpand_backend_toplevel_window::ToplevelWindowTracker;
 use wayexpand_backend_x11::X11WindowTracker;
 use wayexpand_core::{
-    window_update_channel, FocusStamp, ProcessIdentityState, WindowContext, WindowIdentitySource,
-    WindowTracker, WindowUpdateReceiver, WindowUpdateSender,
+    window_update_channel, FocusStamp, ProcessIdentityState, WindowIdentitySource, WindowTracker,
+    WindowUpdate, WindowUpdateReceiver, WindowUpdateSender,
 };
 
 /// How long one tracker poll may block. It bounds how quickly the supervisor
@@ -75,14 +75,6 @@ pub(crate) struct WindowTrackerDiagnosticsSnapshot {
 }
 
 impl WindowTrackerDiagnostics {
-    pub(crate) fn identity_source(&self) -> WindowIdentitySource {
-        WindowIdentitySource::from_code(
-            self.identity_source
-                .load(Ordering::Acquire)
-                .min(u64::from(u8::MAX)) as u8,
-        )
-    }
-
     fn snapshot(&self) -> WindowTrackerDiagnosticsSnapshot {
         let state = match self.state.load(Ordering::Relaxed) {
             TRACKER_STATE_STARTING => "starting",
@@ -176,10 +168,6 @@ fn shared_tracker_diagnostics() -> Arc<WindowTrackerDiagnostics> {
 
 pub(crate) fn window_tracker_diagnostics_snapshot() -> WindowTrackerDiagnosticsSnapshot {
     shared_tracker_diagnostics().snapshot()
-}
-
-pub(crate) fn window_tracker_identity_source() -> WindowIdentitySource {
-    shared_tracker_diagnostics().identity_source()
 }
 
 struct TrackerConnectionState {
@@ -594,7 +582,7 @@ fn supervise_window_tracker<T, Probe, Connect, ProbeError, ConnectError>(
                     lifecycle
                         .diagnostics
                         .identity_source
-                        .store(u64::from(identity_source.code()), Ordering::Release);
+                        .store(u64::from(identity_source.code()), Ordering::Relaxed);
                     let process_identity_state = if window.is_none() {
                         ProcessIdentityState::NotApplicable
                     } else {
@@ -604,7 +592,11 @@ fn supervise_window_tracker<T, Probe, Connect, ProbeError, ConnectError>(
                         .diagnostics
                         .process_identity_state
                         .store(u64::from(process_identity_state.code()), Ordering::Relaxed);
-                    if sender.send(window).is_err() {
+                    // The identity source travels in the same update as the
+                    // window. The diagnostics copy above is telemetry only:
+                    // the tracker may publish its next event's source there
+                    // before this update is consumed.
+                    if sender.send_with_identity(window, identity_source).is_err() {
                         lifecycle.connected.store(false, Ordering::Release);
                         lifecycle.diagnostics.mark_stopped();
                         return;
@@ -666,17 +658,22 @@ fn wait_for_tracker_retry(stop: &AtomicBool, sender: &WindowUpdateSender, delay:
 /// Drain any pending window-change events from the tracker's receiver.
 /// This prevents app-filter races where a focus change arrives between
 /// input-event wait and processing.
-/// Returns the latest window context if any changes were pending, with the
-/// focus identity it was published under.
+/// Returns the latest window update if any changes were pending: the window,
+/// the identity source reported with it, and the focus identity it was
+/// published under.
 pub fn drain_pending_window_events(
     window_tracker: Option<&WindowUpdateReceiver>,
-) -> Option<(Option<WindowContext>, FocusStamp)> {
+) -> Option<WindowUpdate> {
     if let Some(receiver) = window_tracker {
-        return match receiver.try_recv_stamped() {
+        return match receiver.try_recv_update() {
             Ok(update) => Some(update),
             Err(mpsc::TryRecvError::Empty) => None,
             // The witness already reports a stopped tracker as changed.
-            Err(mpsc::TryRecvError::Disconnected) => Some((None, FocusStamp::default())),
+            Err(mpsc::TryRecvError::Disconnected) => Some(WindowUpdate {
+                window: None,
+                identity_source: WindowIdentitySource::Unavailable,
+                stamp: FocusStamp::default(),
+            }),
         };
     }
     None
@@ -686,6 +683,7 @@ pub fn drain_pending_window_events(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use wayexpand_core::WindowContext;
 
     struct ScriptedTracker {
         events: VecDeque<Result<Option<WindowContext>, &'static str>>,
@@ -820,6 +818,56 @@ mod tests {
             diagnostics.snapshot().last_failure_reason,
             "supervisor_start_failed"
         );
+    }
+
+    #[test]
+    fn a_window_keeps_the_identity_source_of_its_own_event() {
+        // The producer publishes event B (a COSMIC-style weak target), then
+        // pauses after recording event C's strong source in the diagnostics
+        // but before sending C. The consumer must see B with B's source,
+        // never with C's: the diagnostics copy is telemetry only.
+        let (sender, receiver) = window_update_channel();
+        let diagnostics = WindowTrackerDiagnostics::default();
+        let window_b = WindowContext {
+            app_id: None,
+            title: None,
+            instance_id: Some("toplevel-b".into()),
+        };
+        sender
+            .send_with_identity(
+                Some(window_b.clone()),
+                WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus,
+            )
+            .unwrap();
+        diagnostics.identity_source.store(
+            u64::from(WindowIdentitySource::ResourceClass.code()),
+            Ordering::Relaxed,
+        );
+
+        let update = drain_pending_window_events(Some(&receiver)).expect("B is pending");
+        assert_eq!(update.window, Some(window_b));
+        assert_eq!(
+            update.identity_source,
+            WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus
+        );
+        assert!(!update.identity_source.confirms_keyboard_target());
+
+        // The reverse: a strong event followed by a pending weak source.
+        let window_c = WindowContext {
+            app_id: Some("kitty".into()),
+            title: None,
+            instance_id: Some("window-c".into()),
+        };
+        sender
+            .send_with_identity(Some(window_c.clone()), WindowIdentitySource::ResourceClass)
+            .unwrap();
+        diagnostics.identity_source.store(
+            u64::from(WindowIdentitySource::LayerMayOwnKeyboardFocus.code()),
+            Ordering::Relaxed,
+        );
+        let update = drain_pending_window_events(Some(&receiver)).expect("C is pending");
+        assert_eq!(update.window, Some(window_c));
+        assert_eq!(update.identity_source, WindowIdentitySource::ResourceClass);
     }
 
     #[test]
@@ -1169,7 +1217,7 @@ mod tests {
             }))
             .unwrap();
 
-        let latest = drain_pending_window_events(Some(&receiver)).map(|(window, _)| window);
+        let latest = drain_pending_window_events(Some(&receiver)).map(|update| update.window);
         assert_eq!(
             latest,
             Some(Some(WindowContext {
@@ -1186,7 +1234,7 @@ mod tests {
         drop(sender);
 
         assert_eq!(
-            drain_pending_window_events(Some(&receiver)).map(|(window, _)| window),
+            drain_pending_window_events(Some(&receiver)).map(|update| update.window),
             Some(None)
         );
     }
