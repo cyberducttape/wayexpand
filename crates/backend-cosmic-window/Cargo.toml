@@ -1,6 +1,6 @@
 [package]
 name = "wayexpand-backend-cosmic-window"
-description = "COSMIC focused-window tracker for WayExpand (app_filter support on cosmic-comp)"
+description = "COSMIC window-state tracker for WayExpand (app-filter identity fails closed)"
 version.workspace = true
 rust-version.workspace = true
 edition.workspace = true

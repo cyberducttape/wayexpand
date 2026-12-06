@@ -2651,6 +2651,7 @@ fn every_panel_and_dialog_renders_for_supported_languages_and_settings_tabs() {
         capture_layout_aware: Some(false),
         window_tracker_connected: Some(true),
         window_tracker_state: Some("connected".into()),
+        window_tracker_identity_source: None,
         window_tracker_reconnect_attempts_total: Some(0),
         window_tracker_disconnects_total: Some(0),
         window_tracker_last_failure_reason: Some("none".into()),

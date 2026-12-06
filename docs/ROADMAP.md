@@ -79,10 +79,9 @@ safe to recommend for everyday desktop use.
       developer-run only.
 - [x] input-method-v2 with key pass-through on its own virtual keyboard,
       recommended by setup.
-- [ ] Keyboard-interactive layer surfaces (launcher, app library, applet
-      popups) leave the window beneath them activated, so `app_filter`
-      cannot fail closed while one has focus. Needs a compositor signal for
-      keyboard focus, proposed upstream or found in a later COSMIC protocol.
+- [x] Fail closed for COSMIC `app_filter` while focused-surface identity is
+      unavailable. A stronger compositor keyboard-focus signal is still
+      needed before app-scoped snippets can be enabled safely.
 - [ ] Keyboard layout source for raw evdev capture (the compositor's
       `wl_keyboard` keymap, ignoring generated virtual-keyboard keymaps, plus
       the active group from `zcosmic_keyboard_layout_manager_v1`). Until

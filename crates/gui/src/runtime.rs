@@ -256,6 +256,7 @@ pub(crate) struct DaemonCapabilities {
     pub raw_capture_fallback_enabled: Option<bool>,
     pub raw_capture_app_count: Option<usize>,
     pub capture_app_scope_state: Option<String>,
+    pub window_tracker_identity_source: Option<String>,
     pub window_process_identity_state: Option<String>,
     pub injection_mode: Option<&'static str>,
     pub injection_max_text_chars: Option<usize>,
@@ -541,6 +542,25 @@ impl DaemonCapabilities {
             })
             .map(str::to_owned);
         found |= capabilities.capture_app_scope_state.is_some();
+        capabilities.window_tracker_identity_source = status
+            .field("window_tracker_identity_source")
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "unavailable"
+                        | "resource-class"
+                        | "desktop-file-name"
+                        | "resource-name"
+                        | "compositor-identity-only"
+                        | "process-executable"
+                        | "process-executable-unavailable"
+                        | "process-name"
+                        | "layer-may-own-keyboard-focus"
+                        | "toplevel-may-not-own-keyboard-focus"
+                )
+            })
+            .map(str::to_owned);
+        found |= capabilities.window_tracker_identity_source.is_some();
         capabilities.window_process_identity_state = status
             .field("window_process_identity_state")
             .filter(|value| {
@@ -1373,7 +1393,7 @@ mod tests {
     #[test]
     fn daemon_capability_parser_preserves_unknowns_and_separates_io_guarantees() {
         let capabilities = super::DaemonCapabilities::parse(&current_schema_fixture(
-            "status_schema=38\nsource=evdev\nraw_capture_fallback_enabled=true\nraw_capture_app_count=14\ncapture_app_scope_state=allowed\nwindow_process_identity_state=compositor-process-id\ncapture_sensitive_focus=false\ncapture_exclusive=true\ncapture_composition_aware=false\ncapture_local_compose_aware=true\nwindow_tracker_connected=true\nwindow_tracker_state=reconnecting\nwindow_tracker_reconnect_attempts_total=3\nwindow_tracker_disconnects_total=2\nwindow_tracker_last_failure_reason=tracker_disconnected\nwindow_tracker_last_connected_unix=1794268800\nwindow_tracker_reconnect_backoff_ms=1000\ninject_atomic_replace=false\ninject_full_unicode=true\ninject_insertion_mode=libei keysym fallback\ninject_max_text_chars=250\ninject_expected_throughput_chars_per_sec=83\n",
+            "status_schema=38\nsource=evdev\nraw_capture_fallback_enabled=true\nraw_capture_app_count=14\ncapture_app_scope_state=allowed\nwindow_process_identity_state=compositor-process-id\nwindow_tracker_identity_source=layer-may-own-keyboard-focus\ncapture_sensitive_focus=false\ncapture_exclusive=true\ncapture_composition_aware=false\ncapture_local_compose_aware=true\nwindow_tracker_connected=true\nwindow_tracker_state=reconnecting\nwindow_tracker_reconnect_attempts_total=3\nwindow_tracker_disconnects_total=2\nwindow_tracker_last_failure_reason=tracker_disconnected\nwindow_tracker_last_connected_unix=1794268800\nwindow_tracker_reconnect_backoff_ms=1000\ninject_atomic_replace=false\ninject_full_unicode=true\ninject_insertion_mode=libei keysym fallback\ninject_max_text_chars=250\ninject_expected_throughput_chars_per_sec=83\n",
         ))
         .unwrap();
         assert_eq!(capabilities.injection_mode, Some("libei keysym fallback"));
@@ -1386,6 +1406,10 @@ mod tests {
         assert_eq!(
             capabilities.capture_app_scope_state.as_deref(),
             Some("allowed")
+        );
+        assert_eq!(
+            capabilities.window_tracker_identity_source.as_deref(),
+            Some("layer-may-own-keyboard-focus")
         );
         assert_eq!(
             capabilities.window_process_identity_state.as_deref(),
