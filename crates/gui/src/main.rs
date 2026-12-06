@@ -36,7 +36,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, SyncSender},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -79,7 +79,9 @@ const MIN_FIELD_WIDTH: f32 = 120.0;
 const REPLACEMENT_EDITOR_SALT: &str = "wayexpand-replacement-editor";
 /// Setup can wait on an administrator password prompt (pkexec) and on the
 /// desktop starting IBus, so allow well over a minute.
-const SETUP_TIMEOUT: Duration = Duration::from_secs(180);
+// Includes administrator authorization (up to five minutes), a possible
+// desktop portal prompt (two minutes), and bounded service startup work.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(480);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RouteRecommendation {
@@ -840,8 +842,14 @@ enum SaveIntent {
 struct SetupTask {
     receiver: mpsc::Receiver<Result<String, String>>,
     cancel: Arc<AtomicBool>,
+    progress: Arc<Mutex<Option<SetupProgress>>>,
     success_message: String,
     is_setup: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupProgress {
+    DesktopPermissionRequired,
 }
 
 #[derive(Clone, Debug)]
