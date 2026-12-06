@@ -627,6 +627,15 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     ensure_setup_configuration(&default_config_path())?;
     let test_config = Config::load(default_config_path())?;
     let test_trigger = setup_test_trigger(&test_config);
+    // `--yes` is used by automation and the GUI worker. It configures and
+    // checks the route, but cannot claim that text was inserted in a real
+    // application. Interactive insertion verification remains a separate
+    // step, and is attempted only when a known harmless tutorial exists.
+    let verify_insertion = setup_should_verify_insertion(
+        assume_yes,
+        std::io::stdin().is_terminal(),
+        test_trigger.is_some(),
+    );
     let terminals_requested = terminals;
     let evdev_apps_requested = evdev_apps;
     let setup_result = configure_setup_backend(
@@ -641,6 +650,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             terminals: false,
             evdev_apps: backend == "evdev" && evdev_apps_requested,
             real_insertion_verified: false,
+            verify_insertion,
             install_system_integration,
         },
         test_trigger.as_deref(),
@@ -659,9 +669,14 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             )
         })?;
     }
-    let real_insertion_verified = true;
-    println!("SETUP RESULT: WORKING");
-    println!("A real expansion was user-confirmed in the tested application. Other applications and persistence across logout remain unverified.");
+    let real_insertion_verified = verify_insertion;
+    if real_insertion_verified {
+        println!("SETUP RESULT: WORKING");
+        println!("A real expansion was user-confirmed in the tested application. Other applications and persistence across logout remain unverified.");
+    } else {
+        println!("SETUP RESULT: CONFIGURED, AWAITING TEST");
+        println!("The route is configured and passed service readiness checks. Text insertion has not been verified; test a harmless expansion in an application served by this route before relying on it.");
+    }
     if backend == "ibus" {
         let enable_evdev_scope = if real_insertion_verified
             && !terminals_requested
@@ -677,18 +692,18 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             terminals_requested || evdev_apps_requested
         };
         if enable_evdev_scope && real_insertion_verified {
+            let companion_options = optional_companion_setup_options(
+                assume_yes,
+                accept_non_atomic_replacement,
+                terminals_requested,
+                evdev_apps_requested || !terminals_requested,
+                install_system_integration,
+            );
             if let Err(error) = configure_setup_backend(
                 &setup_lock,
                 "ibus",
-                crate::setup_ibus::IbusSetupOptions {
-                    assume_yes,
-                    accept_non_atomic_replacement,
-                    terminals: terminals_requested,
-                    evdev_apps: evdev_apps_requested || !terminals_requested,
-                    real_insertion_verified: true,
-                    install_system_integration,
-                },
-                None,
+                companion_options,
+                test_trigger.as_deref(),
             ) {
                 eprintln!("SETUP RESULT: WORKING (core IBus); optional evdev app fallback: ACTION REQUIRED.");
                 return Err(error);
@@ -701,12 +716,12 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Pick an enabled, static expansion for the optional real-client test. The
-/// conventional sample remains preferred when it is testable, but custom
-/// configurations need not keep it. Command-backed and templated entries are
-/// excluded so setup never executes actions or starts an incomplete form.
+/// Pick only the exact bundled harmless tutorial for setup's optional real
+/// client test. Never execute an arbitrary user snippet merely because it is
+/// static: its text may still be surprising or sensitive.
 pub(crate) fn setup_test_trigger(config: &Config) -> Option<String> {
     const TUTORIAL_REPLACEMENT: &str = "WayExpand is working!";
+    const SHIPPED_GREETING_REPLACEMENT: &str = "Hello from Wayland!";
     let is_testable = |expansion: &&wayexpand_core::ExpansionConfig| {
         expansion.is_keyboard_matchable()
             && expansion.app_filter.is_empty()
@@ -716,22 +731,42 @@ pub(crate) fn setup_test_trigger(config: &Config) -> Option<String> {
     config
         .expansion
         .iter()
-        // Keep CLI setup and the GUI's first-run test on the same harmless
-        // tutorial snippet when it exists. Otherwise setup --check can show
-        // one trigger while the GUI asks the user to test another.
         .find(|expansion| {
             is_testable(expansion)
-                && expansion.replacement == TUTORIAL_REPLACEMENT
-                && expansion.tags.iter().any(|tag| tag == "tutorial")
+                && (expansion.replacement == TUTORIAL_REPLACEMENT
+                    && expansion.tags.iter().any(|tag| tag == "tutorial")
+                    || expansion.trigger == ";;hello"
+                        && expansion.replacement == SHIPPED_GREETING_REPLACEMENT)
         })
-        .or_else(|| {
-            config
-                .expansion
-                .iter()
-                .find(|expansion| is_testable(expansion) && expansion.answers_to(";;hello"))
-        })
-        .or_else(|| config.expansion.iter().find(is_testable))
         .map(|expansion| expansion.trigger.clone())
+}
+
+fn setup_should_verify_insertion(
+    assume_yes: bool,
+    stdin_is_tty: bool,
+    harmless_tutorial_available: bool,
+) -> bool {
+    !assume_yes && stdin_is_tty && harmless_tutorial_available
+}
+
+fn optional_companion_setup_options(
+    assume_yes: bool,
+    accept_non_atomic_replacement: bool,
+    terminals: bool,
+    evdev_apps: bool,
+    install_system_integration: bool,
+) -> crate::setup_ibus::IbusSetupOptions {
+    crate::setup_ibus::IbusSetupOptions {
+        assume_yes,
+        accept_non_atomic_replacement,
+        terminals,
+        evdev_apps,
+        // A successful IBus insertion does not verify the newly enabled
+        // companion delivery path. Its own trial is required.
+        real_insertion_verified: false,
+        verify_insertion: true,
+        install_system_integration,
+    }
 }
 
 pub(crate) fn doctor_command(args: Args) -> Result<()> {
@@ -1363,9 +1398,10 @@ pub(crate) fn live_explain_build_gate(
 #[cfg(test)]
 mod policy_check_tests {
     use super::{
-        ensure_setup_configuration, policy_check_findings, setup_backend_label,
-        setup_can_apply_without_prompt, setup_plan_actions,
-        setup_should_stop_for_no_automatic_route, setup_test_trigger,
+        ensure_setup_configuration, optional_companion_setup_options, policy_check_findings,
+        setup_backend_label, setup_can_apply_without_prompt, setup_plan_actions,
+        setup_should_stop_for_no_automatic_route, setup_should_verify_insertion,
+        setup_test_trigger,
     };
     use wayexpand_core::{Config, OrganizationPolicy};
 
@@ -1486,7 +1522,7 @@ mod policy_check_tests {
     }
 
     #[test]
-    fn setup_uses_hello_when_present_but_does_not_require_it() {
+    fn setup_only_selects_the_known_safe_tutorial_for_optional_testing() {
         let config = Config::parse(
             r#"[[expansion]]
 trigger = ";custom"
@@ -1494,7 +1530,7 @@ replacement = "custom"
 
 [[expansion]]
 trigger = ";;hello"
-replacement = "hello"
+replacement = "Hello from Wayland!"
 "#,
         )
         .unwrap();
@@ -1502,7 +1538,7 @@ replacement = "hello"
     }
 
     #[test]
-    fn setup_skips_templated_hello_and_uses_a_static_custom_snippet() {
+    fn setup_never_uses_an_arbitrary_static_snippet_for_its_test() {
         let config = Config::parse(
             r#"[[expansion]]
 trigger = ";;hello"
@@ -1514,11 +1550,11 @@ replacement = "safe static test"
 "#,
         )
         .unwrap();
-        assert_eq!(setup_test_trigger(&config).as_deref(), Some(";custom"));
+        assert_eq!(setup_test_trigger(&config), None);
     }
 
     #[test]
-    fn setup_can_offer_an_existing_custom_trigger_without_hello() {
+    fn setup_does_not_require_a_test_snippet_to_configure_a_route() {
         let config = Config::parse(
             r#"[[expansion]]
 trigger = ";custom"
@@ -1526,7 +1562,24 @@ replacement = "custom"
 "#,
         )
         .unwrap();
-        assert_eq!(setup_test_trigger(&config).as_deref(), Some(";custom"));
+        assert_eq!(setup_test_trigger(&config), None);
+        assert!(!setup_should_verify_insertion(false, true, false));
+    }
+
+    #[test]
+    fn unattended_setup_never_claims_a_real_insertion_test() {
+        assert!(!setup_should_verify_insertion(true, false, true));
+        assert!(!setup_should_verify_insertion(true, true, true));
+        assert!(setup_should_verify_insertion(false, true, true));
+        assert!(!setup_should_verify_insertion(false, false, true));
+    }
+
+    #[test]
+    fn optional_companion_requires_its_own_insertion_test() {
+        let options = optional_companion_setup_options(false, true, false, true, false);
+        assert!(!options.real_insertion_verified);
+        assert!(options.verify_insertion);
+        assert!(options.evdev_apps);
     }
 
     #[test]

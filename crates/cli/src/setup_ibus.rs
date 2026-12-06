@@ -121,6 +121,9 @@ pub(crate) struct IbusSetupOptions {
     /// The core IBus route passed the interactive target-app check in this
     /// setup invocation; terminal activation is only allowed after this.
     pub(crate) real_insertion_verified: bool,
+    /// Ask for a real insertion check before committing a route trial. False
+    /// means setup records a technically ready but unverified route.
+    pub(crate) verify_insertion: bool,
     /// Explicit authorization to attempt the one-time privileged component
     /// registration. `--yes` does not imply this authorization.
     pub(crate) install_system_integration: bool,
@@ -2836,7 +2839,10 @@ fn prepare_evdev_apps(
 /// Configure browser-scoped evdev independently of IBus. This supports
 /// applications whose input method does not expose verifiable surrounding
 /// text, while retaining the explicit raw-capture consent and app-ID scope.
-pub(crate) fn configure_evdev_apps_only(test_trigger: Option<&str>) -> Result<()> {
+pub(crate) fn configure_evdev_apps_only(
+    test_trigger: Option<&str>,
+    verify_insertion: bool,
+) -> Result<()> {
     let inventory = ServiceInventory::probe();
     if !inventory.installed(UserService::Evdev) {
         bail!("wayexpand-evdev.service is not installed; reinstall WayExpand before enabling the browser fallback");
@@ -2869,11 +2875,13 @@ pub(crate) fn configure_evdev_apps_only(test_trigger: Option<&str>) -> Result<()
         }
         enable_user_service(UserService::Evdev.unit())?;
         start_companion(UserService::Evdev)?;
-        let trigger = test_trigger.ok_or_else(|| {
-            anyhow::anyhow!("no enabled harmless static expansion is available for the required evdev first-run test")
-        })?;
-        println!("The evdev route is technically ready. Setup will keep its configuration and service changes reversible until a real expansion is confirmed.");
-        crate::setup::verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)?;
+        if verify_insertion {
+            let trigger = test_trigger.ok_or_else(|| {
+                anyhow::anyhow!("no bundled harmless tutorial is available for the optional evdev insertion test")
+            })?;
+            println!("The evdev route is technically ready. Setup will keep its configuration and service changes reversible until a real expansion is confirmed.");
+            crate::setup::verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)?;
+        }
         Ok(())
     });
     if let Err(error) = applied {
@@ -3481,18 +3489,22 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
         }
         bail!("{problem_id}: IBus setup did not pass route verification. {summary}")
     }
-    println!("IBus is configured and active; awaiting the first real target-app insertion test.");
-    println!("To complete the first-run check, run `wayexpand ibus watch`, switch to a test application, and type a harmless trigger.");
+    if !options.verify_insertion && !options.real_insertion_verified {
+        println!(
+            "IBus is configured and active; awaiting the first real target-app insertion test."
+        );
+        println!("To complete the first-run check, run `wayexpand ibus watch`, switch to a test application, and type a harmless trigger.");
+    }
     if companion != CompanionService::Terminals {
         println!("An app-scoped evdev fallback is optional and is offered separately after the real IBus insertion test.");
     }
-    if !options.real_insertion_verified {
+    if options.verify_insertion && !options.real_insertion_verified {
         let Some(trigger) = test_trigger else {
             let rollback = transaction.rollback();
             let summary = transaction_rollback_summary(rollback);
-            bail!("WX-SETUP-TEST-001: no enabled harmless static expansion is available for first-run verification; IBus activation was rolled back. Add a static test snippet and rerun setup.\n{summary}");
+            bail!("WX-SETUP-TEST-001: no bundled harmless tutorial is available for the optional first-run test; IBus activation was rolled back.\n{summary}");
         };
-        println!("IBus is technically ready. It will replace the previous working route only after a real expansion is confirmed.");
+        println!("IBus is technically ready. It will replace the previous route only after a real expansion is confirmed.");
         if let Err(error) =
             crate::setup::verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)
         {
@@ -3501,7 +3513,13 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
             bail!("{error:#}; IBus setup was rolled back.\n{summary}");
         }
     }
-    println!("IBus actual target-app insertion: user-confirmed for the tested application.");
+    if options.real_insertion_verified || options.verify_insertion {
+        println!("IBus actual target-app insertion: user-confirmed for the tested application.");
+    } else {
+        println!(
+            "IBus configured and technically ready; actual text insertion remains unverified."
+        );
+    }
     transaction.commit()?;
     Ok(())
 }

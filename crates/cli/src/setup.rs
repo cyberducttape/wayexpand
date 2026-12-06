@@ -285,15 +285,6 @@ pub(crate) fn configure_setup_backend(
     options: crate::setup_ibus::IbusSetupOptions,
     test_trigger: Option<&str>,
 ) -> Result<()> {
-    let needs_first_run_trial = match backend {
-        "input-method" => true,
-        "evdev" => !options.real_insertion_verified,
-        "ibus" => !options.real_insertion_verified,
-        _ => false,
-    };
-    if needs_first_run_trial && test_trigger.is_none() {
-        bail!("WX-SETUP-TEST-001: no enabled harmless static expansion is available for the required first-run insertion test; add one before switching routes");
-    }
     if options.terminals && backend != "ibus" {
         bail!("--terminals only applies beside the IBus route (`--backend ibus`)");
     }
@@ -311,6 +302,7 @@ pub(crate) fn configure_setup_backend(
                 "wayexpand-input-method.service",
                 "input-method",
                 test_trigger,
+                options.verify_insertion,
             )?
         }
         "evdev" => {
@@ -343,10 +335,18 @@ pub(crate) fn configure_setup_backend(
                 );
             }
             if options.evdev_apps {
-                crate::setup_ibus::configure_evdev_apps_only(test_trigger)?;
+                crate::setup_ibus::configure_evdev_apps_only(
+                    test_trigger,
+                    options.verify_insertion,
+                )?;
                 return Ok(());
             } else {
-                start_route_service("wayexpand-evdev.service", "evdev", test_trigger)?;
+                start_route_service(
+                    "wayexpand-evdev.service",
+                    "evdev",
+                    test_trigger,
+                    options.verify_insertion,
+                )?;
             }
         }
         _ => bail!("unknown setup backend {backend:?}; choose ibus, input-method, or evdev"),
@@ -453,6 +453,7 @@ fn start_route_service(
     service: &str,
     expected_source: &str,
     test_trigger: Option<&str>,
+    verify_insertion: bool,
 ) -> Result<()> {
     use crate::setup_transaction::{
         snapshot_route_services, CommitOutcome, RouteJournal, RouteTransaction, ServedRoute, Step,
@@ -512,12 +513,14 @@ fn start_route_service(
                 println!("Disabled {unit}: {service} replaces it.");
             }
         }
-        let trigger = test_trigger.ok_or_else(|| {
-            anyhow::anyhow!("no harmless static expansion is available for the required first-run insertion test; the previous route will be restored")
-        })?;
-        println!("The new route is ready. It will replace the previous route only after a real expansion is confirmed.");
-        verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)
-            .context("restoring the previous route after an unverified setup trial")?;
+        if verify_insertion {
+            let trigger = test_trigger.ok_or_else(|| {
+                anyhow::anyhow!("no bundled harmless tutorial is available for the optional first-run insertion test; the previous route will be restored")
+            })?;
+            println!("The new route is ready. It will replace the previous route only after a real expansion is confirmed.");
+            verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)
+                .context("restoring the previous route after an unverified setup trial")?;
+        }
         Ok(())
     })();
     match result {

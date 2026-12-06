@@ -292,6 +292,13 @@ impl GuiApp {
             // test dialog to a terminal, where the active route can actually
             // receive the test trigger.
             self.desktop_test_application_class = "Terminal".into();
+        } else if self.active_route_is_application_scoped() {
+            // Seed the destination check from an exact configured app ID when
+            // possible. The user can still edit it in the test dialog; glob
+            // and process-name filters intentionally do not imply identity.
+            if let Some(app_id) = first_exact_app_id(&self.config.settings.raw_capture_apps) {
+                self.desktop_test_application_class = app_id.to_owned();
+            }
         }
         self.open_desktop_test(true);
     }
@@ -1887,6 +1894,12 @@ impl GuiApp {
     }
 }
 
+fn first_exact_app_id(filters: &[String]) -> Option<&str> {
+    filters
+        .iter()
+        .find_map(|filter| filter.strip_prefix("app_id_exact:"))
+}
+
 #[cfg(test)]
 mod guided_setup_tests {
     use super::{
@@ -2149,9 +2162,22 @@ mod guided_setup_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::onboarding_test_snippet;
+    use super::{first_exact_app_id, onboarding_test_snippet};
     use crate::status::StatusTone;
     use wayexpand_core::{Config, ExpansionConfig};
+
+    #[test]
+    fn scoped_route_test_defaults_only_from_an_exact_application_id() {
+        let filters = vec![
+            "app_id_glob:org.mozilla.*".to_owned(),
+            "app_id_exact:org.mozilla.firefox".to_owned(),
+        ];
+        assert_eq!(first_exact_app_id(&filters), Some("org.mozilla.firefox"));
+        assert_eq!(
+            first_exact_app_id(&["process_name_exact:firefox".to_owned()]),
+            None
+        );
+    }
 
     #[test]
     fn failed_onboarding_persistence_keeps_the_guide_open() {

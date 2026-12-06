@@ -1479,7 +1479,10 @@ impl GuiApp {
         // checked exactly without recording them. Diagnostics lets the user
         // choose a browser, terminal, or other application; that test must
         // observe the selected application instead of silently opening GTK.
-        if self.desktop_test_dialog_required && !self.active_route_is_terminal_scoped() {
+        if should_use_controlled_setup_test(
+            self.desktop_test_dialog_required,
+            self.active_route_is_application_scoped(),
+        ) {
             arguments.push("--controlled-client".into());
         }
         self.pending_desktop_test = Some(DesktopTestReview {
@@ -2524,6 +2527,10 @@ impl GuiApp {
     }
 }
 
+fn should_use_controlled_setup_test(first_run: bool, application_scoped: bool) -> bool {
+    first_run && !application_scoped
+}
+
 /// A numbered onboarding step heading, with a check mark once it is done.
 pub(crate) fn onboarding_step(
     ui: &mut egui::Ui,
@@ -2555,6 +2562,13 @@ pub(crate) fn onboarding_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_scoped_first_run_does_not_force_the_gtk_test_client() {
+        assert!(!should_use_controlled_setup_test(true, true));
+        assert!(should_use_controlled_setup_test(true, false));
+        assert!(!should_use_controlled_setup_test(false, false));
+    }
 
     #[test]
     fn copyable_package_command_accepts_only_known_ibus_commands() {
