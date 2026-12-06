@@ -353,6 +353,9 @@ pub(crate) fn install_session_autostart() -> Result<PathBuf> {
     let executable = executable
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("the WayExpand executable path is not valid UTF-8"))?;
+    if executable.chars().any(char::is_control) {
+        bail!("the WayExpand executable path contains control characters and cannot be written safely to a desktop entry");
+    }
     let contents = format!(
         "[Desktop Entry]\nType=Application\nName=WayExpand session environment\nComment=Refresh WayExpand's compositor connection at login\nX-GNOME-Autostart-enabled=true\n{SESSION_AUTOSTART_MARKER}\nExec={} setup --sync-session\nTerminal=false\n",
         desktop_exec_quote(executable)
