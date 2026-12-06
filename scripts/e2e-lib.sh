@@ -1167,8 +1167,13 @@ EOF
 scenario_app_filter_withheld_identity() {
     # For compositors whose tracker cannot tie keyboard focus to the
     # activated window (COSMIC), the tracker withholds the application ID.
-    # A snippet scoped to the focused application must then stay unexpanded.
+    # Prove tracking and ordinary matching work in this same app before
+    # checking that app-scoped matching fails closed.
     write_config <<'EOF'
+[[expansion]]
+trigger = ";u"
+replacement = "U"
+
 [[expansion]]
 trigger = ";o"
 replacement = "A"
@@ -1176,7 +1181,23 @@ app_filter = ["e2e-a"]
 EOF
     start_sink e2e-a && start_daemon || return 2
     activate e2e-a || return 2
-    sleep 0.5
+    wait_until 30 focused_app_unavailable || {
+        printf 'COSMIC tracker did not report connected with withheld app identity; '
+        describe e2e-a
+        return 1
+    }
+    expand_in e2e-a "" ";u" || return 2
+    wait_until 30 sink_text_is e2e-a "U" || {
+        printf 'unscoped positive control failed; '
+        describe e2e-a
+        return 1
+    }
+    "$bin/wx-e2e-type" key BackSpace >>"$case_dir/type.log" 2>&1 || return 2
+    wait_until 30 sink_text_is e2e-a "" || {
+        printf 'could not clear the positive-control text; '
+        describe e2e-a
+        return 1
+    }
     expand_in e2e-a "" ";o" || return 2
     sleep 1.5
     sink_text_is e2e-a ";o"
