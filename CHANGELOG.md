@@ -23,6 +23,15 @@ All notable changes to WayExpand are documented here.
   startup line that keeps them across logins. Before, setup could recommend
   input-method-v2 from its own environment while the service could not reach
   the same display.
+- First-run setup and diagnostics have a shorter default path: `wayexpand
+  setup` presents one route and one confirmation, while `wayexpand debug`
+  reports the top issue and next step. Use `--details` for full assessments.
+  COSMIC now withholds app identity because its toplevel protocols do not
+  establish the keyboard target, so app-scoped snippets fail closed there.
+  Hyprland layer-surface refusals have a specific debug explanation. Unknown
+  wlroots compositors are not granted virtual-keyboard pass-through based on
+  protocol discovery alone.
+
 - The per-user installers (`scripts/install-user.sh` and the release
   archive's `install-release.sh`) now write the application-menu entry with
   the installed GUI's absolute path, for the main entry and the Quick Insert
@@ -96,13 +105,12 @@ All notable changes to WayExpand are documented here.
   capture is not offered on niri yet (no keyboard layout source). A nested
   developer test, `scripts/test-niri-e2e.sh`, covers both routes.
 - COSMIC (cosmic-comp) support. Setup recommends input-method-v2, which
-  passes other keys through the input method's own virtual keyboard as on
-  Sway and Hyprland. A new COSMIC window tracker makes `app_filter` work
-  through `ext-foreign-toplevel-list-v1` and COSMIC's toplevel-info protocol.
-  The launcher, app library and panel popups are not seen as focus changes,
-  because COSMIC keeps the window beneath them activated. Raw evdev capture
-  is not offered on COSMIC yet (no keyboard layout source). A nested
-  developer test, `scripts/test-cosmic-e2e.sh`, covers both routes.
+  passes other keys through the input method's own virtual keyboard. COSMIC's
+  toplevel protocols do not identify the keyboard-focused surface, so
+  app-scoped snippets now fail closed; unscoped snippets remain available.
+  Raw evdev capture is not offered on COSMIC yet (no keyboard layout source).
+  A nested developer test, `scripts/test-cosmic-e2e.sh`, covers the input and
+  output route, but not physical desktop focus behavior.
 - IBus no longer drops its surrounding-text model after a key the client
   applies itself. Space and punctuation are passed through to the client,
   so the first character of a trigger such as `;sig` or `:date` discarded

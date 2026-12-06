@@ -232,11 +232,12 @@ If something does not expand, run:
 wayexpand why              # the most likely cause, with one next step
 ```
 
-It is usually the only command you need. For more detail, `wayexpand doctor`
-checks this desktop session, `wayexpand install-check` checks the installed
-files, and `wayexpand debug --test` tries a harmless expansion in a
-disposable text field. The [Troubleshooting](docs/TROUBLESHOOTING.md) guide
-goes symptom by symptom.
+It is usually the only command you need. For a new desktop, run
+`wayexpand setup`; it offers a harmless insertion test after setup. If
+anything does not work, `wayexpand debug` gives one likely cause and next step;
+use `wayexpand debug --test` to repeat the insertion test, or add `--details`
+for the full report. The [Troubleshooting](docs/TROUBLESHOOTING.md) guide goes
+symptom by symptom.
 
 To ask for help, use **Diagnostics → Export support report** in the GUI or
 `wayexpand support-bundle --output wayexpand-support.json`. The report never

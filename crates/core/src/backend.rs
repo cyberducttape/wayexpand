@@ -498,6 +498,12 @@ pub enum WindowIdentitySource {
     ProcessExecutable = 5,
     ProcessExecutableUnavailable = 6,
     ProcessName = 7,
+    /// Hyprland reports one or more mapped layers, but this version or
+    /// configuration cannot establish whether a layer can receive keys.
+    LayerMayOwnKeyboardFocus = 8,
+    /// COSMIC reports an activated toplevel, but not whether a popup or
+    /// launcher surface currently owns keyboard focus.
+    ToplevelMayNotOwnKeyboardFocus = 9,
 }
 
 impl WindowIdentitySource {
@@ -514,6 +520,8 @@ impl WindowIdentitySource {
             5 => Self::ProcessExecutable,
             6 => Self::ProcessExecutableUnavailable,
             7 => Self::ProcessName,
+            8 => Self::LayerMayOwnKeyboardFocus,
+            9 => Self::ToplevelMayNotOwnKeyboardFocus,
             _ => Self::Unavailable,
         }
     }
@@ -528,6 +536,8 @@ impl WindowIdentitySource {
             Self::ProcessExecutable => "process-executable",
             Self::ProcessExecutableUnavailable => "process-executable-unavailable",
             Self::ProcessName => "process-name",
+            Self::LayerMayOwnKeyboardFocus => "layer-may-own-keyboard-focus",
+            Self::ToplevelMayNotOwnKeyboardFocus => "toplevel-may-not-own-keyboard-focus",
         }
     }
 }
@@ -1506,6 +1516,17 @@ mod tests {
                 WindowIdentitySource::ProcessExecutableUnavailable,
                 6,
                 "process-executable-unavailable",
+            ),
+            (WindowIdentitySource::ProcessName, 7, "process-name"),
+            (
+                WindowIdentitySource::LayerMayOwnKeyboardFocus,
+                8,
+                "layer-may-own-keyboard-focus",
+            ),
+            (
+                WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus,
+                9,
+                "toplevel-may-not-own-keyboard-focus",
             ),
         ] {
             assert_eq!(source.code(), code);

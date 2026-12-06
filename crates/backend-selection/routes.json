@@ -116,7 +116,7 @@
       ],
       "known_limitations": [
         "Input-method-v2 application behavior is not certified",
-        "app_filter cannot see keyboard focus on the launcher, app library or panel popups; COSMIC keeps the window beneath them activated",
+        "COSMIC does not expose focused-surface identity; WayExpand withholds the application context and refuses app_filter-scoped snippets to avoid matching the window beneath launchers or panel popups",
         "evdev capture is unavailable: WayExpand has no COSMIC keyboard layout source yet"
       ],
       "verified_applications": [],

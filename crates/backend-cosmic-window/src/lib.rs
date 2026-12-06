@@ -5,9 +5,11 @@
 //! ID, title and a stable identifier, and COSMIC's own
 //! `zcosmic_toplevel_info_v1` (version 2 or later) adds each toplevel's
 //! state, including `activated`. The focused window is the one toplevel
-//! whose state is activated. When none is (a panel, launcher or the desktop
-//! has focus) or more than one is, nothing is reported, so `app_filter`
-//! snippets fail closed.
+//! whose state is activated. COSMIC does not report whether a popup or
+//! launcher above that toplevel owns keyboard focus, so a unique activated
+//! toplevel is not sufficient evidence for app-scoped expansion. Until the
+//! compositor exposes focused-surface identity, this tracker withholds the
+//! context and app-filtered snippets fail closed.
 //!
 //! The tracker follows the same contract as the other bridges: an initial
 //! snapshot on connect, then one update per focus change. Titles are kept
@@ -155,41 +157,22 @@ impl State {
         self.toplevels.values().all(|toplevel| toplevel.state_known)
     }
 
-    fn focused(&self, include_titles: bool) -> Focused {
+    fn focused(&self, _include_titles: bool) -> Focused {
         let mut active = self
             .toplevels
             .values()
             .filter(|toplevel| toplevel.activated);
-        let (Some(toplevel), None) = (active.next(), active.next()) else {
+        let (Some(_toplevel), None) = (active.next(), active.next()) else {
             // Nothing activated (a panel, launcher or the desktop), or an
             // ambiguous answer: report no window so filters fail closed.
             return Focused::default();
         };
-        let app_id = toplevel.app_id.as_deref().filter(|value| {
-            !value.trim().is_empty() && !wayexpand_core::is_reserved_process_app_id(value)
-        });
-        let title = include_titles
-            .then_some(toplevel.title.as_deref())
-            .flatten()
-            .filter(|value| !value.is_empty());
-        let instance_id = toplevel
-            .identifier
-            .as_deref()
-            .filter(|value| !value.is_empty());
-        if app_id.is_none() && title.is_none() && instance_id.is_none() {
-            return Focused::default();
-        }
+        // An activated toplevel can remain active under the launcher, app
+        // library or a panel popup while that surface receives keyboard
+        // input. Do not authorize app-scoped matching from this weaker signal.
         Focused {
-            context: Some(WindowContext {
-                app_id: app_id.map(str::to_owned),
-                title: title.map(str::to_owned),
-                instance_id: instance_id.map(str::to_owned),
-            }),
-            identity: if app_id.is_some() {
-                WindowIdentitySource::DesktopFileName
-            } else {
-                WindowIdentitySource::CompositorIdentityOnly
-            },
+            context: None,
+            identity: WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus,
         }
     }
 }
@@ -685,20 +668,21 @@ mod tests {
     }
 
     #[test]
-    fn the_single_activated_toplevel_is_focused() {
+    fn activated_toplevel_is_not_authorized_as_keyboard_target() {
         let state = state_with(vec![
             toplevel("org.gnome.TextEditor", "notes", "a", false),
             toplevel("firefox", "secret page", "b", true),
         ]);
         let focused = state.focused(false);
-        let context = focused.context.expect("one window is activated");
-        assert_eq!(context.app_id.as_deref(), Some("firefox"));
-        assert_eq!(context.instance_id.as_deref(), Some("b"));
-        assert_eq!(context.title, None, "titles are kept only on request");
-        assert_eq!(focused.identity, WindowIdentitySource::DesktopFileName);
+        assert!(focused.context.is_none());
         assert_eq!(
-            state.focused(true).context.unwrap().title.as_deref(),
-            Some("secret page")
+            focused.identity,
+            WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus
+        );
+        assert_eq!(
+            state.focused(true),
+            focused,
+            "requesting titles cannot establish keyboard-target identity"
         );
     }
 

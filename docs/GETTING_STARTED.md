@@ -21,6 +21,19 @@ input setup. If organization policy blocks copying, follow the direct-route
 guidance in the guide or ask your administrator. The sections below explain
 each step.
 
+Prefer the terminal? The short path is:
+
+```sh
+wayexpand setup
+```
+
+Setup keeps your current route or recommends one, shows the changes, and asks
+once before applying them. It then offers a harmless tutorial-snippet test in
+a disposable text field. Confirm what appeared there. If setup or the test
+does not work, run `wayexpand debug` for the single most useful finding and
+next step; add `--details` for the full report. Run `wayexpand debug --test`
+later when you want to repeat the insertion test.
+
 ## Graphical first run
 
 ### 1. Install and open WayExpand
@@ -99,22 +112,12 @@ redacted report with `wayexpand support-bundle --output wayexpand-support.json`
 and review it before sharing. Without the per-user install directory on PATH,
 run `"$HOME/.local/bin/wayexpand" support-bundle --output wayexpand-support.json`.
 
-IBus alone cannot safely replace a trigger in fields that do not report
-verifiable surrounding text; it passes typing through unchanged rather than
-guessing what to delete. An explicitly enabled, app-scoped evdev fallback can
-cover configured browser applications, including fields without IBus
-surrounding text. This is a separate privacy tradeoff: evdev observes raw
-keyboard events globally while capture is active, cannot detect password
-fields, and the app list limits matching rather than observation. Its output
-is still non-atomic and not certified for every browser field. Configure it
-only after reviewing [the sensitive-field limits](BACKENDS_SENSITIVE_FIELDS.md):
-`wayexpand setup --backend ibus --evdev-apps` previews the browser allowlist
-and ownership handoff before applying it. If you do not accept raw capture,
-open **Quick Picker (copy and paste)** from Diagnostics when organization
-policy permits copying; otherwise follow the guide's direct-route instructions
-or ask your administrator. Browser and
-embedded-editor support must be verified per client; success in one GTK field
-does not establish it.
+Some applications do not let WayExpand safely change the text around a
+trigger. In those fields it leaves your typing alone. Try another ordinary
+text field; if that works, use Quick Picker to copy a snippet and paste it into
+the application. If you need automatic expansion in that specific application,
+see the advanced route notes below. Do not weaken safety settings just to make
+one field work.
 
 ## Advanced CLI setup and route diagnostics
 
@@ -140,6 +143,21 @@ separately. Each entry includes what the daemon observed and a suggested next
 step. These are live capability reports, not proof that every application
 handles real typing correctly; `doctor --certify` is an isolated smoke test
 and does not certify your active desktop session.
+
+### Field support and raw keyboard capture
+
+Some applications do not provide enough information to identify which text
+WayExpand would replace, so the desktop-managed route refuses automatic
+replacement there. An explicitly enabled, application-scoped raw keyboard
+route can cover selected applications, including some fields that do not
+provide this information. This is a separate privacy tradeoff: raw keyboard
+capture can observe key events while active, cannot detect password fields,
+and the application list limits matching rather than observation. Output is
+still non-atomic and is not certified for every browser field. Review the
+[sensitive-field limits](BACKENDS_SENSITIVE_FIELDS.md) before enabling it.
+`wayexpand setup --backend ibus --evdev-apps` previews the browser allowlist
+and handoff before applying the change. Browser and embedded-editor support
+must be verified per client; success in one text field does not establish it.
 
 Active IME/preedit, dead-key, and Compose composition is not handled: triggers
 are matched against committed text. App-filtered snippets depend on the
@@ -313,8 +331,11 @@ IPC socket, so `app_filter` works there; river has no window tracking yet.
   interactivity through the Lua REPL, keyboard-interactive layers temporarily
   clear tracked window identity while ordinary panels and wallpapers do not.
   Older Hyprland setups use a conservative fallback that treats any mapped
-  layer as potentially interactive. Explicit `untracked-focus` consent keeps
-  its separately documented behavior.
+  layer as potentially interactive. When that suppresses app-scoped
+  matching, `wayexpand debug --focused-app-id` reports the layer-specific
+  refusal and suggests closing the overlay or using Quick Picker copy.
+  Explicit `untracked-focus` consent keeps its separately documented
+  behavior.
   Sway's tracker is exercised by a headless CI session, Hyprland's by a nested
   developer-run session (`scripts/test-hyprland-e2e.sh`).
 - ⏳ river: no window tracking; app filters fail closed
@@ -352,13 +373,11 @@ the input method's keyboard grab. Password and PIN fields are refused.
 **Current status:**
 - ✅ input-method-v2 capture and output, tested in a nested cosmic-comp
   (`scripts/test-cosmic-e2e.sh`); not certified on a physical COSMIC desktop
-- ✅ Window tracking (app_filter) through COSMIC's own Wayland protocols
-  (`ext-foreign-toplevel-list-v1` with `zcosmic_toplevel_info_v1`); no
-  environment variable needs importing
-- ⚠️ The launcher, app library and panel popups take keyboard focus without
-  COSMIC deactivating the window beneath them, and no protocol tells
-  WayExpand that focus moved. While one is open, `app_filter` still reports
-  that window, so a snippet scoped to it can expand there.
+- ⚠️ COSMIC reports activated top-level windows but does not identify which
+  surface owns keyboard focus. WayExpand therefore withholds application
+  identity on this route and refuses `app_filter`-scoped snippets rather
+  than risk matching the window under a launcher or panel popup. Unscoped
+  snippets remain available; use Quick Picker copy and paste for scoped text.
 - ⏳ evdev capture is not offered: WayExpand has no COSMIC keyboard layout
   source yet, so raw keys could not be translated
 
