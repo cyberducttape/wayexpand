@@ -86,15 +86,111 @@ test "$second_push" -lt "$tag_branch"
 test "$(grep -Fc -- 'HEAD:refs/heads/main' "$workflow")" -eq 2
 
 # The vendored build branch is published only for main, never from a tag's
-# detached HEAD, and each attempt is time-bounded.
+# detached HEAD. The publisher classifies failures and retries only transient
+# network failures, avoiding repeated vendoring after an auth or Git error.
 publish_step="- name: Publish the vendored Launchpad build branch"
 publish_line=$(grep -nF -- "$publish_step" "$workflow" | cut -d: -f1)
 test -n "$publish_line"
 sed -n "$((publish_line + 1))p" "$workflow" | grep -F -- "if: github.ref == 'refs/heads/main'" >/dev/null
-sed -n "$publish_line,\$p" "$workflow" | grep -F -- 'timeout --signal=TERM --kill-after=30s 10m' >/dev/null
 sed -n "$publish_line,\$p" "$workflow" | grep -F -- 'bash scripts/publish-launchpad-branch.sh' >/dev/null
-sed -n "$publish_line,\$p" "$workflow" | grep -F -- 'for attempt in 1 2 3 4 5; do' >/dev/null
-sed -n "$publish_line,\$p" "$workflow" | grep -F -- "if [ \"\$attempt\" -lt 5 ]; then" >/dev/null
+summary_pattern="Launchpad build branch \`launchpad-vendored\` is current with GitHub main at"
+sed -n "$publish_line,\$p" "$workflow" | grep -F -- "$summary_pattern" >/dev/null
+grep -F -- "category='Cargo dependency vendoring failure'" \
+    "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+grep -F -- "category='Launchpad authentication or authorization failure'" \
+    "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+grep -F -- "category='Git publication failure'" \
+    "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+grep -F -- "category='network timeout or transient Launchpad connection failure'" \
+    "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+return_pattern="return \"\$status\""
+grep -F -- "$return_pattern" "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+grep -F -- 'is current with GitHub source' \
+    "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+
+# Exercise the publisher's stable failure classes without contacting Launchpad
+# or downloading crates. Fake only Cargo/network Git commands; local Git still
+# builds the archive and the temporary publication tree normally.
+test_root=$(mktemp -d "${TMPDIR:-/tmp}/wayexpand-launchpad-test.XXXXXXXX")
+trap 'rm -rf "$test_root"' EXIT
+mkdir -p "$test_root/bin"
+real_git=$(command -v git)
+cat >"$test_root/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${FAKE_CARGO_MODE:-success}" = network ]; then
+    printf '%s\n' 'operation timed out while downloading a crate' >&2
+    exit 101
+fi
+if [ "${FAKE_CARGO_MODE:-success}" = failure ]; then
+    printf '%s\n' 'simulated invalid package source' >&2
+    exit 9
+fi
+mkdir -p vendor/test-crate
+printf '%s\n' '[source.crates-io]' 'replace-with = "vendored-sources"'
+EOF
+cat >"$test_root/bin/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${FAKE_GIT_MODE:-success}" = auth ] && [[ " $* " == *' ls-remote '* ]]; then
+    printf '%s\n' 'Permission denied (publickey).' >&2
+    exit 128
+fi
+if [ "${FAKE_GIT_MODE:-success}" = publish ] && [[ " $* " == *' push '* ]]; then
+    printf '%s\n' 'rejected: stale lease or non-fast-forward update' >&2
+    exit 1
+fi
+exec "$WAYEXPAND_TEST_REAL_GIT" "$@"
+EOF
+cat >"$test_root/bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$test_root/bin/cargo" "$test_root/bin/git" "$test_root/bin/sleep"
+export PATH="$test_root/bin:$PATH"
+export WAYEXPAND_TEST_REAL_GIT="$real_git"
+
+if FAKE_CARGO_MODE=failure \
+    bash "$project_dir/scripts/publish-launchpad-branch.sh" \
+        --output "$test_root/vendor-failure" >"$test_root/vendor.log" 2>&1; then
+    exit 1
+else
+    status=$?
+fi
+test "$status" -eq 20
+grep -F -- 'Cargo dependency vendoring failure' "$test_root/vendor.log" >/dev/null
+
+if FAKE_CARGO_MODE=network \
+    bash "$project_dir/scripts/publish-launchpad-branch.sh" \
+        --output "$test_root/network-failure" >"$test_root/network.log" 2>&1; then
+    exit 1
+else
+    status=$?
+fi
+test "$status" -eq 75
+grep -F -- 'network timeout or transient Launchpad connection failure' \
+    "$test_root/network.log" >/dev/null
+
+if FAKE_CARGO_MODE=success FAKE_GIT_MODE=auth LAUNCHPAD_REMOTE=origin \
+    bash "$project_dir/scripts/publish-launchpad-branch.sh" \
+        >"$test_root/auth.log" 2>&1; then
+    exit 1
+else
+    status=$?
+fi
+test "$status" -eq 21
+grep -F -- 'Launchpad authentication or authorization failure' \
+    "$test_root/auth.log" >/dev/null
+
+if FAKE_CARGO_MODE=success FAKE_GIT_MODE=publish LAUNCHPAD_REMOTE=origin \
+    bash "$project_dir/scripts/publish-launchpad-branch.sh" \
+        >"$test_root/publish.log" 2>&1; then
+    exit 1
+else
+    status=$?
+fi
+test "$status" -eq 22
+grep -F -- 'Git publication failure' "$test_root/publish.log" >/dev/null
 
 # A divergent Launchpad tag is refused unless a manual run names that tag and
 # the commit Launchpad has now; the replacement is then leased on the tag ref.
