@@ -2523,10 +2523,18 @@ fn deferred_grab_overflow_resets_matching_and_passes_backlog_through() {
                 },
             },
         );
+        if index + 1 == EMERGENCY_PASSTHROUGH_HIGH_WATER {
+            assert!(state.emergency_passthrough);
+            assert_eq!(state.deferred_grab.len(), EMERGENCY_PASSTHROUGH_HIGH_WATER);
+            assert_eq!(state.emergency_passthrough_activations, 1);
+            assert_eq!(state.emergency_queue_exhaustions, 0);
+        }
     }
 
     assert_eq!(state.deferred_grab.len(), MAX_QUEUED_EVENTS);
     assert!(state.emergency_passthrough);
+    assert_eq!(state.emergency_passthrough_activations, 1);
+    assert_eq!(state.emergency_queue_exhaustions, 0);
     assert!(state.error.is_none());
     assert_eq!(state.events.front(), Some(&InputEvent::Reset));
 
@@ -2539,6 +2547,8 @@ fn deferred_grab_overflow_resets_matching_and_passes_backlog_through() {
     assert!(state.error.is_none());
     assert!(state.deferred_grab.is_empty());
     assert!(!state.emergency_passthrough);
+    assert_eq!(state.emergency_passthrough_activations, 1);
+    assert_eq!(state.emergency_queue_exhaustions, 0);
     assert_eq!(injector.events.len(), MAX_QUEUED_EVENTS);
     assert!(injector
         .events
@@ -2566,6 +2576,8 @@ fn emergency_passthrough_still_has_a_hard_queue_bound() {
     }
 
     assert_eq!(state.deferred_grab.len(), MAX_QUEUED_EVENTS);
+    assert_eq!(state.emergency_passthrough_activations, 1);
+    assert_eq!(state.emergency_queue_exhaustions, 1);
     let error = state.error.expect("exhaustion is reported to the source");
     assert!(error.is_retryable());
     assert!(error

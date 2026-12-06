@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Input-method emergency pass-through now starts at half of the bounded
+  deferred-input queue, leaving half the queue for the rest of a compositor
+  dispatch batch after matching is suspended. Activation and hard queue
+  exhaustion have separate content-free counters in source logs; a batch up
+  to the queue limit is forwarded without expansion rather than immediately
+  retiring the input source.
 - Input method v2: a key whose pass-through was still queued when focus
   moved is no longer pressed in the newly focused field or window, so Enter
   cannot submit the new form and a queued Ctrl or Super shortcut cannot act

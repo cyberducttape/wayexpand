@@ -380,9 +380,12 @@ pub(super) fn receive_grab_input(
     // Dropping it instead would lose what the user typed in the new field.
     if !state.events.is_empty() || !state.deferred_grab.is_empty() {
         if state.emergency_passthrough && state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
+            state.emergency_queue_exhaustions = state.emergency_queue_exhaustions.saturating_add(1);
             tracing::error!(
                 code = "input_method_emergency_queue_overflow",
                 limit = super::MAX_QUEUED_EVENTS,
+                activations = state.emergency_passthrough_activations,
+                exhaustions = state.emergency_queue_exhaustions,
                 "emergency keyboard queue exhausted; input method is failing closed"
             );
             state.error = Some(InputMethodError::PassThrough {
@@ -399,8 +402,12 @@ pub(super) fn receive_grab_input(
         // after a matcher reset. It is discarded instead if a policy boundary
         // arrives first, so no old-field text can cross into a new field.
         state.deferred_grab.push_back(input);
-        if !state.emergency_passthrough && state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
+        if !state.emergency_passthrough
+            && state.deferred_grab.len() >= super::EMERGENCY_PASSTHROUGH_HIGH_WATER
+        {
             state.emergency_passthrough = true;
+            state.emergency_passthrough_activations =
+                state.emergency_passthrough_activations.saturating_add(1);
             state.key_repeat = None;
             super::reset_local_composition(state);
             super::clear_input_events(&mut state.events);
@@ -416,6 +423,9 @@ pub(super) fn receive_grab_input(
                 code = "input_method_emergency_passthrough",
                 deferred_events = state.deferred_grab.len(),
                 limit = super::MAX_QUEUED_EVENTS,
+                high_water = super::EMERGENCY_PASSTHROUGH_HIGH_WATER,
+                activations = state.emergency_passthrough_activations,
+                exhaustions = state.emergency_queue_exhaustions,
                 "matcher reset; forwarding deferred keyboard input without expansion"
             );
         }

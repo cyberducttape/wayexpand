@@ -59,6 +59,11 @@ const MAX_KEYMAP_BYTES: u32 = 4 * 1024 * 1024;
 const MAX_COMMIT_TEXT_BYTES: usize = 4000;
 const MAX_QUEUED_EVENTS: usize = 4096;
 const MAX_PENDING_KEY_PASS_THROUGH: usize = 512;
+// Keep half of the bounded queue available after matching is suspended. A
+// compositor can deliver a large dispatch batch before the matcher gets a
+// chance to acknowledge the emergency reset; that headroom lets the complete
+// batch remain ordered and pass through instead of failing on its next event.
+const EMERGENCY_PASSTHROUGH_HIGH_WATER: usize = MAX_QUEUED_EVENTS / 2;
 const INITIAL_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn connection_poll_failed(flags: rustix::event::PollFlags) -> bool {
@@ -318,6 +323,10 @@ struct StateData {
     /// the virtual keyboard without matching it. A policy boundary retires
     /// this queue before it can reach another focus target.
     emergency_passthrough: bool,
+    /// Content-free counters for diagnosing queue pressure in one source
+    /// lifetime. Activation and hard exhaustion are intentionally distinct.
+    emergency_passthrough_activations: u64,
+    emergency_queue_exhaustions: u64,
     /// Incremented for every keymap the grab announces. Modifier masks and
     /// layout groups mean something only relative to one keymap, so held
     /// modifier updates carry the generation they arrived under.
@@ -379,6 +388,8 @@ impl StateData {
             events: VecDeque::new(),
             deferred_grab: VecDeque::new(),
             emergency_passthrough: false,
+            emergency_passthrough_activations: 0,
+            emergency_queue_exhaustions: 0,
             keymap_generation: 0,
             keyboard_state: None,
             surrounding_text: None,
