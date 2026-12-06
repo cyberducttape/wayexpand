@@ -35,6 +35,59 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Keep failures distinguishable in CI output. Exit codes are consumed by the
+# workflow: 20 vendoring, 21 Launchpad authentication, 22 Git publication,
+# and 75 retryable network timeouts/disconnects.
+run_checked() {
+    local stage=$1 timeout_seconds=$2 stdout_file=$3
+    shift 3
+    local stderr_file="$tmpdir/stderr.log" status category code
+    : >"$stderr_file"
+    if timeout --signal=TERM --kill-after=30s "${timeout_seconds}s" \
+        "$@" >"$stdout_file" 2>"$stderr_file"; then
+        cat "$stderr_file" >&2
+        return 0
+    else
+        status=$?
+    fi
+    cat "$stderr_file" >&2
+    if [ "$status" -eq 124 ] || [ "$status" -eq 137 ] \
+        || grep -Eiq 'timed out|timeout expired|connection (reset|refused|closed|aborted)|could not connect|failed to connect|temporary failure|network is unreachable|network error|could not resolve|name or service not known|remote end hung up|unexpected disconnect|early eof' "$stderr_file"; then
+        category='network timeout or transient Launchpad connection failure'
+        code=75
+    elif grep -Eiq 'permission denied|publickey|authentication failed|not authorized|repository not found' "$stderr_file"; then
+        category='Launchpad authentication or authorization failure'
+        code=21
+    elif [ "$stage" = 'dependency vendoring' ]; then
+        category='Cargo dependency vendoring failure'
+        code=20
+    else
+        category='Git publication failure'
+        code=22
+    fi
+    printf '::error title=Launchpad %s::%s failed (exit %s; classified as %s).\n' \
+        "$stage" "$stage" "$status" "$category" >&2
+    return "$code"
+}
+
+run_remote() {
+    local stage=$1 timeout_seconds=$2 max_attempts=$3 stdout_file=$4 attempt=1 status
+    shift 4
+    while [ "$attempt" -le "$max_attempts" ]; do
+        if run_checked "$stage" "$timeout_seconds" "$stdout_file" "$@"; then
+            return 0
+        else
+            status=$?
+        fi
+        if [ "$status" -ne 75 ] || [ "$attempt" -eq "$max_attempts" ]; then
+            return "$status"
+        fi
+        echo "Launchpad $stage transient failure; retry $((attempt + 1))/$max_attempts." >&2
+        sleep $((attempt * 10))
+        attempt=$((attempt + 1))
+    done
+}
+
 source_dir=${output_dir:-$tmpdir/source}
 if [ -n "$output_dir" ] && [ -e "$output_dir" ]; then
     printf 'error: %s already exists\n' "$output_dir" >&2
@@ -62,39 +115,61 @@ done
 (
     cd "$source_dir"
     mkdir -p .cargo
-    cargo vendor --locked vendor/ > .cargo/config.toml
+    run_remote 'dependency vendoring' 900 2 .cargo/config.toml \
+        cargo vendor --locked vendor/ || exit $?
 )
 if [ -n "$output_dir" ]; then
     printf 'Wrote the Launchpad build tree to %s\n' "$output_dir"
     exit 0
 fi
 
-remote_url=$(git -C "$project_dir" remote get-url "$remote")
+if run_checked 'resolve Launchpad remote' 30 "$tmpdir/remote-url.txt" \
+    git -C "$project_dir" remote get-url "$remote"; then
+    :
+else
+    exit $?
+fi
+remote_url=$(cat "$tmpdir/remote-url.txt")
 remote_ref="refs/heads/$branch"
 ssh_command=${GIT_SSH_COMMAND:-ssh -F /dev/null}
-remote_commit=$(GIT_SSH_COMMAND="$ssh_command" git -C "$project_dir" ls-remote "$remote_url" "$remote_ref" \
-    | awk -v ref="$remote_ref" '$2 == ref { print $1; exit }')
+remote_output="$tmpdir/remote-ref.txt"
+if run_remote 'remote branch lookup' 120 3 "$remote_output" \
+    env GIT_SSH_COMMAND="$ssh_command" git -C "$project_dir" ls-remote "$remote_url" "$remote_ref"; then
+    :
+else
+    exit $?
+fi
+remote_commit=$(awk -v ref="$remote_ref" '$2 == ref { print $1; exit }' "$remote_output")
 (
-    cd "$source_dir"
-    git init --quiet
-    git config user.name 'Stephan Loesevitz'
-    git config user.email 'stephan.loesevitz@gmail.com'
-    git add -A
-    git add -f .cargo/config.toml vendor
-    git commit --quiet -m "Publish vendored Launchpad source for ${version}"
+    run_checked 'prepare local build branch' 60 "$tmpdir/git-init.stdout" \
+        git -C "$source_dir" init --quiet || exit $?
+    run_checked 'prepare local build branch' 60 "$tmpdir/git-config-name.stdout" \
+        git -C "$source_dir" config user.name 'Stephan Loesevitz' || exit $?
+    run_checked 'prepare local build branch' 60 "$tmpdir/git-config-email.stdout" \
+        git -C "$source_dir" config user.email 'stephan.loesevitz@gmail.com' || exit $?
+    run_checked 'prepare local build branch' 60 "$tmpdir/git-add.stdout" \
+        git -C "$source_dir" add -A || exit $?
+    run_checked 'prepare local build branch' 60 "$tmpdir/git-add-vendor.stdout" \
+        git -C "$source_dir" add -f .cargo/config.toml vendor || exit $?
+    run_checked 'prepare local build branch' 60 "$tmpdir/git-commit.stdout" \
+        git -C "$source_dir" commit --quiet -m "Publish vendored Launchpad source for ${version}" || exit $?
     if [ -n "$remote_commit" ]; then
         # Fetch the published tip so the push sends only changed objects
         # rather than the whole vendor tree, and skip an unchanged tree.
-        GIT_SSH_COMMAND="$ssh_command" \
-            git fetch --quiet --depth=1 "$remote_url" "$remote_ref"
-        if [ "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$(git rev-parse 'HEAD^{tree}')" ]; then
-            printf '%s already matches %s; nothing to publish\n' "$branch" "$(git -C "$project_dir" rev-parse --short HEAD)"
+        run_remote 'fetch published build branch' 300 2 "$tmpdir/fetch.stdout" \
+            env GIT_SSH_COMMAND="$ssh_command" \
+            git fetch --quiet --depth=1 "$remote_url" "$remote_ref" || exit $?
+        if [ "$(git -C "$source_dir" rev-parse 'FETCH_HEAD^{tree}')" = "$(git -C "$source_dir" rev-parse 'HEAD^{tree}')" ]; then
+            printf '%s is current with GitHub source %s; nothing to publish\n' \
+                "$branch" "$(git -C "$project_dir" rev-parse --short=12 HEAD)"
             exit 0
         fi
     fi
     lease="--force-with-lease=${remote_ref}:${remote_commit}"
-    GIT_SSH_COMMAND="$ssh_command" \
-        git push "$lease" "$remote_url" "HEAD:$remote_ref"
+    run_remote 'push vendored build branch' 300 2 "$tmpdir/push.stdout" \
+        env GIT_SSH_COMMAND="$ssh_command" \
+        git push "$lease" "$remote_url" "HEAD:$remote_ref" || exit $?
 )
 
-printf 'Published %s to %s (%s)\n' "$branch" "$remote" "$remote_url"
+printf 'Published %s to %s for GitHub source %s\n' \
+    "$branch" "$remote_url" "$(git -C "$project_dir" rev-parse --short=12 HEAD)"

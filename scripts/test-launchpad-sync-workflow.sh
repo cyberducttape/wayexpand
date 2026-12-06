@@ -86,15 +86,27 @@ test "$second_push" -lt "$tag_branch"
 test "$(grep -Fc -- 'HEAD:refs/heads/main' "$workflow")" -eq 2
 
 # The vendored build branch is published only for main, never from a tag's
-# detached HEAD, and each attempt is time-bounded.
+# detached HEAD. The publisher classifies failures and retries only transient
+# network failures, avoiding repeated vendoring after an auth or Git error.
 publish_step="- name: Publish the vendored Launchpad build branch"
 publish_line=$(grep -nF -- "$publish_step" "$workflow" | cut -d: -f1)
 test -n "$publish_line"
 sed -n "$((publish_line + 1))p" "$workflow" | grep -F -- "if: github.ref == 'refs/heads/main'" >/dev/null
-sed -n "$publish_line,\$p" "$workflow" | grep -F -- 'timeout --signal=TERM --kill-after=30s 10m' >/dev/null
 sed -n "$publish_line,\$p" "$workflow" | grep -F -- 'bash scripts/publish-launchpad-branch.sh' >/dev/null
-sed -n "$publish_line,\$p" "$workflow" | grep -F -- 'for attempt in 1 2 3 4 5; do' >/dev/null
-sed -n "$publish_line,\$p" "$workflow" | grep -F -- "if [ \"\$attempt\" -lt 5 ]; then" >/dev/null
+summary_pattern="Launchpad build branch \`launchpad-vendored\` is current with GitHub main at"
+sed -n "$publish_line,\$p" "$workflow" | grep -F -- "$summary_pattern" >/dev/null
+grep -F -- "category='Cargo dependency vendoring failure'" \
+    "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+grep -F -- "category='Launchpad authentication or authorization failure'" \
+    "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+grep -F -- "category='Git publication failure'" \
+    "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+grep -F -- "category='network timeout or transient Launchpad connection failure'" \
+    "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+return_pattern="return \"\$status\""
+grep -F -- "$return_pattern" "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
+grep -F -- 'is current with GitHub source' \
+    "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
 
 # A divergent Launchpad tag is refused unless a manual run names that tag and
 # the commit Launchpad has now; the replacement is then leased on the tag ref.
