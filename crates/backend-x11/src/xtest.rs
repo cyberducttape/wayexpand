@@ -490,12 +490,22 @@ fn mapping_is_unassigned(mapping: &[u32]) -> bool {
 }
 
 /// XChangeKeyboardMapping may pad a row to the server's current mapping
-/// width. Only the two symbols WayExpand assigned and zero padding establish
-/// ownership; any additional symbol means another client changed the row.
+/// width, and an XKB server reports a one-group key's symbols again in the
+/// core row's second-group columns (the X server shows `[é, é]` as
+/// `[é, é, é, é, 0, 0, 0]`). Only the two symbols WayExpand assigned, that
+/// copy, and zero padding establish ownership; any other symbol means
+/// another client changed the row.
 fn mapping_is_owned(current: &[u32], assigned: [u32; 2]) -> bool {
-    current.len() >= assigned.len()
-        && current[..assigned.len()] == assigned
-        && current[assigned.len()..].iter().all(|&keysym| keysym == 0)
+    let width = assigned.len();
+    if current.len() < width || current[..width] != assigned {
+        return false;
+    }
+    let rest = &current[width..];
+    let rest = match rest.get(..width) {
+        Some(copy) if copy == assigned => &rest[width..],
+        _ => rest,
+    };
+    rest.iter().all(|&keysym| keysym == 0)
 }
 
 fn keysym_for(ch: char) -> u32 {
@@ -763,6 +773,19 @@ mod tests {
         let assigned = [0xe9, 0xe9];
         assert!(mapping_is_owned(&assigned, assigned));
         assert!(mapping_is_owned(&[0xe9, 0xe9, 0, 0], assigned));
+        // What an XKB server reports for the assigned one-group row.
+        assert!(mapping_is_owned(
+            &[0xe9, 0xe9, 0xe9, 0xe9, 0, 0, 0],
+            assigned
+        ));
+        assert!(!mapping_is_owned(
+            &[0xe9, 0xe9, 0xe9, 0x61, 0, 0, 0],
+            assigned
+        ));
+        assert!(!mapping_is_owned(
+            &[0xe9, 0xe9, 0xe9, 0xe9, 0x62, 0, 0],
+            assigned
+        ));
         assert!(!mapping_is_owned(&[0x61, 0x61], assigned));
         assert!(!mapping_is_owned(&[0xe9, 0x61], assigned));
         assert!(!mapping_is_owned(&[0xe9, 0xe9, 0x62], assigned));
