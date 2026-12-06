@@ -458,6 +458,8 @@ jobs:
         run: bash scripts/test-private-home-cleanup.sh
       - name: Verify compositor scenario failures are recorded
         run: bash scripts/test-e2e-scenario-results.sh
+      - name: Verify shared backend conformance profiles
+        run: bash scripts/test-backend-conformance-contract.sh
       - name: Verify production certification release gate
         run: sh scripts/test-production-certification-gate.sh
       - name: Verify package smoke tests refuse host execution
