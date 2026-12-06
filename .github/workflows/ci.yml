@@ -411,7 +411,7 @@ jobs:
       - name: Extract to clean directory
         run: |
           mkdir -p /tmp/clean-build
-          cd /tmp/clean-build
+          cd /tmp/clean-build || exit 1
           tar -xzf "${GITHUB_WORKSPACE}/wayexpand.tar.gz"
           test ! -d .git
           test ! -e .cargo/config.toml
@@ -420,6 +420,14 @@ jobs:
         env:
           CARGO_HOME: /tmp/cargo-clean
         run: cd /tmp/clean-build && cargo build --locked --release
+      - name: Archive-built CLI and daemon share one source identity
+        run: |
+          cd /tmp/clean-build || exit 1
+          cli=$(target/release/wayexpand --version)
+          daemon=$(target/release/wayexpand-daemon --version)
+          printf '%s\n%s\n' "$cli" "$daemon"
+          case "$cli" in *.src.*) ;; *) exit 1 ;; esac
+          [ "${cli#wayexpand }" = "${daemon#wayexpand-daemon }" ]
       - name: Test with clean CARGO_HOME
         env:
           CARGO_HOME: /tmp/cargo-clean
