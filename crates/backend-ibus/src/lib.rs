@@ -35,6 +35,53 @@ const IBUS_RELEASE_MASK: u32 = 1 << 30;
 pub const IBUS_BACKEND_NAME: &str = "ibus";
 const IBUS_CONTEXT_ID_PREFIX: &str = "ibus-context:";
 static IBUS_COMMAND_CACHE_BUDGET: OnceLock<Arc<CommandCacheBudget>> = OnceLock::new();
+static EVDEV_HEALTH_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+
+pub(crate) struct EvdevFallbackReadiness {
+    last_healthy_millis: std::sync::atomic::AtomicU64,
+}
+
+impl EvdevFallbackReadiness {
+    pub(crate) fn new() -> Self {
+        Self {
+            last_healthy_millis: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn update(&self, healthy: bool) {
+        use std::sync::atomic::Ordering;
+        let timestamp = if healthy {
+            EVDEV_HEALTH_EPOCH
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis()
+                .min((u64::MAX - 1) as u128) as u64
+                + 1
+        } else {
+            0
+        };
+        self.last_healthy_millis.store(timestamp, Ordering::Release);
+    }
+
+    fn is_fresh(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let timestamp = self.last_healthy_millis.load(Ordering::Acquire);
+        let now = EVDEV_HEALTH_EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        timestamp != 0 && now.saturating_sub(timestamp) <= 1_500
+    }
+
+    #[cfg(test)]
+    fn is_fresh_at(&self, now_millis: u64) -> bool {
+        let timestamp = self
+            .last_healthy_millis
+            .load(std::sync::atomic::Ordering::Acquire);
+        timestamp != 0 && now_millis.saturating_sub(timestamp) <= 1_500
+    }
+}
 
 fn ibus_command_cache_budget() -> Arc<CommandCacheBudget> {
     Arc::clone(IBUS_COMMAND_CACHE_BUDGET.get_or_init(|| {
@@ -180,6 +227,7 @@ pub struct IbusEngineAdapter {
     /// tracker continues to report that same focused window.
     gnome_focus_binding: Option<String>,
     ibus_context_identity: Option<String>,
+    evdev_fallback_ready: Option<Arc<EvdevFallbackReadiness>>,
 }
 
 /// An emitted IBus signal sequence is not confirmation that the target
@@ -226,6 +274,17 @@ impl IbusEngineAdapter {
         Self::build(ExpansionEngine::from_validated(validated), policy)
     }
 
+    pub(crate) fn set_evdev_fallback_readiness(&mut self, readiness: Arc<EvdevFallbackReadiness>) {
+        self.evdev_fallback_ready = Some(readiness);
+    }
+
+    fn evdev_fallback_owns_focus(&self) -> bool {
+        self.evdev_fallback_ready
+            .as_ref()
+            .is_some_and(|ready| ready.is_fresh())
+            && self.engine.evdev_fallback_owns_focus()
+    }
+
     fn build(mut engine: ExpansionEngine, policy: OrganizationPolicy) -> Self {
         // Each IBus context retains at most 1 MiB, and all contexts share a
         // process-wide 16 MiB accounting budget. Cached output values remain
@@ -268,6 +327,7 @@ impl IbusEngineAdapter {
             last_replacement_state: None,
             gnome_focus_binding: None,
             ibus_context_identity: None,
+            evdev_fallback_ready: None,
         }
     }
 
@@ -758,13 +818,13 @@ impl IbusEngineAdapter {
     /// `org.freedesktop.IBus.Engine.ProcessKeyEvent`.
     pub fn process_key_event(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusKeyResult {
         self.expire_cached_command_output();
-        if state & IBUS_RELEASE_MASK == 0 && self.engine.evdev_fallback_owns_focus() {
+        if state & IBUS_RELEASE_MASK == 0 && self.evdev_fallback_owns_focus() {
             self.note(|telemetry, field| telemetry.key_owned_by_evdev(field));
         } else if state & IBUS_RELEASE_MASK == 0 {
             let captured = self.enabled
                 && self.capability_block.is_none()
                 && self.advertises_surrounding_text()
-                && !self.engine.evdev_fallback_owns_focus()
+                && !self.evdev_fallback_owns_focus()
                 && !self.engine.is_sensitive_focus()
                 && !self.engine.is_user_paused();
             self.note(|telemetry, field| telemetry.key(field, captured));
@@ -831,7 +891,7 @@ impl IbusEngineAdapter {
         // have one expansion owner. If the authenticated compositor tracker
         // cannot identify the current app, this returns false and IBus keeps
         // its normal behavior; evdev also fails closed on an unknown app.
-        if self.engine.evdev_fallback_owns_focus() {
+        if self.evdev_fallback_owns_focus() {
             self.engine.process(InputEvent::Reset);
             return IbusKeyResult::default();
         }
@@ -1067,6 +1127,18 @@ fn is_character_level_modifier(keysym: u32) -> bool {
 mod tests {
     use super::*;
     use wayexpand_core::{Config, ExpansionEngine, OrganizationPolicy};
+
+    #[test]
+    fn evdev_handoff_health_expires_without_refresh() {
+        let readiness = EvdevFallbackReadiness::new();
+        readiness
+            .last_healthy_millis
+            .store(10, std::sync::atomic::Ordering::Release);
+        assert!(readiness.is_fresh_at(1_510));
+        assert!(!readiness.is_fresh_at(1_511));
+        readiness.update(false);
+        assert!(!readiness.is_fresh_at(10));
+    }
 
     #[test]
     fn command_cache_budget_is_one_process_wide_instance() {
@@ -1316,6 +1388,9 @@ replacement = "browser fallback"
         };
         adapter.bind_gnome_focus(Some(&browser));
         assert!(adapter.engine().raw_capture_app_owns_focus());
+        let fallback_ready = Arc::new(EvdevFallbackReadiness::new());
+        fallback_ready.update(true);
+        adapter.set_evdev_fallback_readiness(Arc::clone(&fallback_ready));
         for character in ";;browser ".chars() {
             let result = adapter.process_key_event(character as u32, 0, 0);
             assert!(!result.handled, "IBus must yield to the scoped evdev owner");
@@ -1442,6 +1517,12 @@ replacement = "terminal fallback"
             instance_id: Some("kwin:terminal-window".into()),
         };
         ibus.bind_gnome_focus(Some(&terminal));
+        let fallback_ready = Arc::new(EvdevFallbackReadiness::new());
+        ibus.set_evdev_fallback_readiness(Arc::clone(&fallback_ready));
+        assert!(ibus.engine().evdev_fallback_owns_focus());
+        assert!(!ibus.evdev_fallback_owns_focus());
+        fallback_ready.update(true);
+        assert!(ibus.evdev_fallback_owns_focus());
         // Model a terminal client that does advertise surrounding text. It
         // must still have exactly one matcher owner: the scoped evdev route.
         for character in ";;term ".chars() {

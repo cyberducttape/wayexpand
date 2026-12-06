@@ -115,15 +115,27 @@ pub(crate) fn recommended_setup_backend_with_ibus(
     ibus: impl Into<wayexpand_backend_selection::IbusReadiness>,
     policy: &OrganizationPolicy,
 ) -> SetupRecommendation {
-    match recommended_route(capabilities, ibus, |route| {
+    let plan = wayexpand_backend_selection::plan_routes(capabilities, ibus, |route| {
         route_allowed_by_policy(policy, route)
-    }) {
+    });
+    match plan.recommended() {
         Some(route) => {
             let contract = route.contract();
+            let mut detail = contract.setup_detail.clone();
+            let requires_authorization = plan.routes.iter().any(|planned| {
+                planned.contract.id == route.id()
+                    && planned.standing
+                        == wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
+            });
+            if requires_authorization {
+                detail.push_str(
+                    " The desktop may ask you to authorize typing; raw keyboard capture will stay off.",
+                );
+            }
             SetupRecommendation {
                 backend: contract.setup_backend.clone(),
                 label: contract.label.clone(),
-                detail: contract.setup_detail.clone(),
+                detail,
             }
         }
         None => SetupRecommendation {
@@ -227,6 +239,8 @@ pub(crate) fn setup_backend_for_mode(
                 route.standing,
                 wayexpand_backend_selection::RouteStanding::Available
                     | wayexpand_backend_selection::RouteStanding::Recommended
+                    | wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
+                    | wayexpand_backend_selection::RouteStanding::RequiresAuthorization
                     | wayexpand_backend_selection::RouteStanding::RequiresConsent
             ) {
                 bail!(

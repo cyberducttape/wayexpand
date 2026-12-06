@@ -1712,6 +1712,25 @@ fn setup_can_recommend_ibus_when_the_component_is_installed_but_not_loaded_yet()
 }
 
 #[test]
+fn setup_recommends_portal_route_after_authorization_when_ibus_is_unavailable() {
+    let capabilities = wayexpand_backend_selection::Capabilities {
+        compositor: wayexpand_backend_selection::Compositor::Gnome,
+        has_input_method_v2: true,
+        ..Default::default()
+    };
+    let recommendation = crate::setup::recommended_setup_backend_with_ibus(
+        &capabilities,
+        false,
+        &OrganizationPolicy::default(),
+    );
+    assert_eq!(recommendation.backend, "input-method");
+    assert!(recommendation.detail.contains("authorize typing"));
+    assert!(recommendation
+        .detail
+        .contains("raw keyboard capture will stay off"));
+}
+
+#[test]
 fn capture_readiness_never_promotes_a_probe_to_verified() {
     let capabilities = wayexpand_backend_selection::Capabilities {
         has_input_method_v2: true,

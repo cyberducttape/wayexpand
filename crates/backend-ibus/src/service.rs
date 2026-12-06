@@ -95,6 +95,40 @@ fn spawn_session_focus_tracker(
     Ok(())
 }
 
+/// Keep IBus's app-scoped handoff tied to a live evdev companion. The daemon
+/// status request is bounded by DaemonClient's absolute I/O deadline. Any
+/// missing, stale, paused, disconnected, unhealthy, or out-of-scope status
+/// leaves the IBus engine as the sole owner.
+fn spawn_evdev_fallback_health(
+    ready: Arc<super::EvdevFallbackReadiness>,
+) -> Result<(), IbusServiceError> {
+    std::thread::Builder::new()
+        .name("wayexpand-ibus-evdev-health".into())
+        .spawn(move || loop {
+            let healthy = wayexpand_core::DaemonClient::from_environment()
+                .and_then(|client| client.status())
+                .is_ok_and(|status| evdev_fallback_status_is_healthy(&status));
+            ready.update(healthy);
+            std::thread::sleep(Duration::from_millis(500));
+        })
+        .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
+    Ok(())
+}
+
+fn evdev_fallback_status_is_healthy(status: &str) -> bool {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    };
+    field("source") == Some("evdev")
+        && field("state") == Some("connected")
+        && field("config_state") == Some("ok")
+        && field("matching_available") == Some("true")
+        && field("output_connection_state") == Some("connected")
+        && field("raw_capture_fallback_enabled") == Some("true")
+}
+
 /// Select a compositor bridge by probing its real endpoint. Sway, Hyprland
 /// and niri are recognized by the IPC socket they hand their own clients,
 /// COSMIC by its desktop name and toplevel protocols; otherwise the KWin probe (side-effect free) decides between KWin and the
@@ -164,6 +198,7 @@ struct Factory {
     connection: Arc<Mutex<Option<Connection>>>,
     validated_config: Arc<Mutex<Arc<ValidatedConfig>>>,
     config_generation: Arc<AtomicU64>,
+    evdev_fallback_ready: Arc<super::EvdevFallbackReadiness>,
     policy: Arc<OrganizationPolicy>,
     instances: Arc<Mutex<HashMap<OwnedObjectPath, EngineInstance>>>,
     next_id: AtomicU64,
@@ -245,6 +280,7 @@ impl Factory {
         };
         let mut adapter =
             IbusEngineAdapter::with_validated_config(validated, (*self.policy).clone());
+        adapter.set_evdev_fallback_readiness(Arc::clone(&self.evdev_fallback_ready));
         let completions = self.completions.clone();
         let completed_path = path.clone();
         adapter.set_completion_notifier(Some(Arc::new(move || {
@@ -1010,6 +1046,8 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     start_status_writer(Arc::clone(&telemetry))?;
     let factory_config = Arc::new(Mutex::new(initial_validated));
     let config_generation = Arc::new(AtomicU64::new(initial_snapshot.generation));
+    let evdev_fallback_ready = Arc::new(crate::EvdevFallbackReadiness::new());
+    spawn_evdev_fallback_health(Arc::clone(&evdev_fallback_ready))?;
     let instances: Instances = Arc::new(Mutex::new(HashMap::new()));
     let gnome_focus = Arc::new(Mutex::new(None));
     // App-scoped evdev ownership and app-filtered snippets require a live,
@@ -1021,6 +1059,7 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
         connection: Arc::clone(&connection_slot),
         validated_config: Arc::clone(&factory_config),
         config_generation: Arc::clone(&config_generation),
+        evdev_fallback_ready,
         policy: Arc::clone(&policy),
         instances: Arc::clone(&instances),
         next_id: AtomicU64::new(1),
@@ -1401,6 +1440,28 @@ mod tests {
     use wayexpand_core::ExpansionEngine;
 
     #[test]
+    fn evdev_handoff_requires_live_matching_output_and_raw_scope() {
+        let healthy = "source=evdev\nstate=connected\nconfig_state=ok\nmatching_available=true\noutput_connection_state=connected\nraw_capture_fallback_enabled=true\n";
+        assert!(evdev_fallback_status_is_healthy(healthy));
+
+        for stale in [
+            healthy.replace("state=connected", "state=disconnected"),
+            healthy.replace("matching_available=true", "matching_available=false"),
+            healthy.replace(
+                "output_connection_state=connected",
+                "output_connection_state=disconnected",
+            ),
+            healthy.replace("config_state=ok", "config_state=invalid"),
+            healthy.replace(
+                "raw_capture_fallback_enabled=true",
+                "raw_capture_fallback_enabled=false",
+            ),
+        ] {
+            assert!(!evdev_fallback_status_is_healthy(&stale), "{stale}");
+        }
+    }
+
+    #[test]
     fn cache_maintenance_skips_busy_contexts_and_does_not_gate_other_completions() {
         let config: Config =
             toml::from_str("[[expansion]]\ntrigger = \":x\"\nreplacement = \"x\"\n").unwrap();
@@ -1544,6 +1605,7 @@ mod tests {
                 validate_config_for_policy(&config, &policy).unwrap(),
             )),
             config_generation: Arc::new(AtomicU64::new(1)),
+            evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new()),
             policy,
             instances: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
@@ -1583,6 +1645,7 @@ mod tests {
                 validate_config_for_policy(&config, &policy).unwrap(),
             )),
             config_generation: Arc::new(AtomicU64::new(1)),
+            evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new()),
             policy,
             instances: Arc::clone(&instances),
             next_id: AtomicU64::new(1),
@@ -1902,6 +1965,7 @@ replacement = "signature"
                     validate_config_for_policy(&config, &policy).unwrap(),
                 )),
                 config_generation: Arc::new(AtomicU64::new(1)),
+                evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new()),
                 policy,
                 instances: Arc::clone(&instances),
                 next_id: AtomicU64::new(1),

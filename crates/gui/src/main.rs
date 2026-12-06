@@ -232,7 +232,11 @@ fn route_recommendation(
         application_result: &route.application_result,
         certified: route.is_certified(),
         recommended: planned.is_some_and(|planned| {
-            planned.standing == wayexpand_backend_selection::RouteStanding::Recommended
+            matches!(
+                planned.standing,
+                wayexpand_backend_selection::RouteStanding::Recommended
+                    | wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
+            )
         }),
         blocked_by_policy: planned.is_some_and(|planned| {
             planned.standing == wayexpand_backend_selection::RouteStanding::BlockedByPolicy

@@ -600,8 +600,8 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             desktop_test_result = match crate::commands::debug::desktop_test(test_trigger) {
                 Ok(result) => result,
                 Err(error) => {
-                    eprintln!("SETUP RESULT: ACTION REQUIRED");
-                    return Err(error);
+                    eprintln!("Optional desktop test could not run: {error:#}");
+                    crate::commands::debug::DesktopTestResult::NotTested
                 }
             };
         } else {
@@ -616,9 +616,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         println!("Setup is configured, but insertion is unverified. In the GUI, open Test Expansion to create a dedicated harmless snippet and verify it. From the CLI, replace `TRIGGER` below with the exact trigger and keep the quotes so punctuation such as `;` is passed safely: `{preview_command}`, then `{test_command}` in a disposable field.");
     }
     if desktop_test_result == crate::commands::debug::DesktopTestResult::Failed {
-        println!("SETUP RESULT: ACTION REQUIRED");
-        println!("The real application test did not verify an exact insertion. Follow the reported stage and do not retry blindly.");
-        bail!("WX-SETUP-TEST-002: the real application insertion test failed or was not confirmed");
+        println!("The optional desktop test did not verify an exact insertion. The route remains configured; inspect the field and diagnostics before trying again.");
     }
     let real_insertion_verified =
         desktop_test_result == crate::commands::debug::DesktopTestResult::Verified;
