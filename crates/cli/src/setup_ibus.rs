@@ -10,6 +10,7 @@ use crate::setup::{enable_user_service, evdev_consent_marker, run_setup_command}
 use crate::*;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -684,6 +685,33 @@ impl PreparedFileJournal {
         Ok(())
     }
 
+    /// Remove a captured file as part of a setup transaction. The file must
+    /// still match the captured revision; a concurrent replacement is never
+    /// deleted. `restore()` can then put the original bytes back on failure.
+    fn remove(&mut self) -> Result<bool> {
+        let Some(original) = self.original.as_ref() else {
+            return Ok(false);
+        };
+        let current = ComponentFileState::read(&self.target)?;
+        if current.as_ref() != Some(original) {
+            bail!(
+                "file {} changed after setup captured it; leaving the newer file untouched",
+                self.target.display()
+            );
+        }
+        self.attempted = true;
+        if let Err(error) = fs::remove_file(&self.target) {
+            self.written = ComponentFileState::read(&self.target)?;
+            self.written_state_known = true;
+            return Err(error).context("could not remove the captured setup file");
+        }
+        self.written_state_known = false;
+        self.written = ComponentFileState::read(&self.target)?;
+        self.written_state_known = true;
+        fs::File::open(self.target.parent().expect("captured file has parent"))?.sync_all()?;
+        Ok(true)
+    }
+
     fn restore(&self) -> Result<bool> {
         if !self.attempted {
             return Ok(false);
@@ -758,6 +786,116 @@ impl PreparedFileJournal {
             }
         }
         Ok(restored || !self.created_directories.is_empty())
+    }
+}
+
+/// The obsolete Plasma login file and the matching values in systemd's user
+/// manager are one setup change. Capture both before touching either so an
+/// ordinary setup failure cannot leave Plasma with only half of the cleanup.
+#[derive(Debug)]
+struct LegacyPlasmaEnvironmentJournal {
+    file: PreparedFileJournal,
+    manager_values: BTreeMap<String, String>,
+    manager_unset_attempted: bool,
+}
+
+impl LegacyPlasmaEnvironmentJournal {
+    fn capture() -> Result<Option<Self>> {
+        if IbusDesktop::detect() != IbusDesktop::KdeWayland {
+            return Ok(None);
+        }
+        let Some(path) = plasma_ibus_environment_path() else {
+            return Ok(None);
+        };
+        let Some(original) = ComponentFileState::read(&path)? else {
+            return Ok(None);
+        };
+        if original.bytes.len() > 8 * 1024 || !is_legacy_plasma_ibus_environment(&original.bytes) {
+            return Ok(None);
+        }
+        let manager = crate::setup_service::read_manager_environment()
+            .context("could not snapshot the systemd environment before removing the old Plasma IBus settings")?;
+        let manager_values = [
+            ("GTK_IM_MODULE", "ibus"),
+            ("QT_IM_MODULE", "ibus"),
+            ("XMODIFIERS", "@im=ibus"),
+        ]
+        .into_iter()
+        .filter_map(|(name, expected)| {
+            manager
+                .get(name)
+                .filter(|value| value.as_str() == expected)
+                .map(|value| (name.to_owned(), value.clone()))
+        })
+        .collect();
+        Ok(Some(Self {
+            file: PreparedFileJournal::capture(path)?,
+            manager_values,
+            manager_unset_attempted: false,
+        }))
+    }
+
+    fn apply(&mut self) -> Result<bool> {
+        let file_removed = self.file.remove()?;
+        if !self.manager_values.is_empty() {
+            self.manager_unset_attempted = true;
+            let mut arguments = vec!["--user", "unset-environment"];
+            arguments.extend(self.manager_values.keys().map(String::as_str));
+            let status = run_setup_command("systemctl", &arguments)?;
+            if !status.success() {
+                bail!("the obsolete Plasma IBus login file was removed, but systemd could not clear its matching session values");
+            }
+        }
+        Ok(file_removed || !self.manager_values.is_empty())
+    }
+
+    fn rollback(&mut self) -> Result<Vec<String>> {
+        let mut restored = Vec::new();
+        let mut failures = Vec::new();
+        if let Err(error) = self.file.restore() {
+            failures.push(format!("legacy Plasma IBus environment file: {error}"));
+        } else if self.file.attempted {
+            restored.push("legacy Plasma IBus environment file".to_owned());
+        }
+        if self.manager_unset_attempted {
+            match crate::setup_service::read_manager_environment() {
+                Ok(current) => {
+                    let mut restore = Vec::new();
+                    for (name, original) in &self.manager_values {
+                        match current.get(name) {
+                            Some(value) if value == original => {}
+                            None => restore.push(format!("{name}={original}")),
+                            Some(_) => failures.push(format!(
+                                "systemd {name} changed after setup; leaving the newer value untouched"
+                            )),
+                        }
+                    }
+                    if !restore.is_empty() {
+                        let mut arguments = vec!["--user", "set-environment"];
+                        arguments.extend(restore.iter().map(String::as_str));
+                        match run_setup_command("systemctl", &arguments) {
+                            Ok(status) if status.success() => {
+                                restored.push("systemd Plasma IBus environment values".into());
+                            }
+                            Ok(status) => failures.push(format!(
+                                "systemd could not restore Plasma IBus environment values (exit {status})"
+                            )),
+                            Err(error) => failures.push(format!(
+                                "systemd could not restore Plasma IBus environment values: {error}"
+                            )),
+                        }
+                    }
+                }
+                Err(error) => failures.push(format!(
+                    "could not inspect systemd environment during Plasma rollback: {error}"
+                )),
+            }
+        }
+        if failures.is_empty() {
+            Ok(restored)
+        } else {
+            bail!("{}", failures.join("; "))
+        }
     }
 }
 
@@ -1471,56 +1609,6 @@ fn is_legacy_plasma_ibus_environment(bytes: &[u8]) -> bool {
     gtk && qt && xim
 }
 
-/// Remove only the obsolete login script written by earlier WayExpand setup
-/// versions. KWin's IBus Wayland integration is compositor-managed and must
-/// not inherit GTK_IM_MODULE=ibus or QT_IM_MODULE=ibus.
-fn remove_legacy_plasma_ibus_environment() -> Result<bool> {
-    let Some(path) = plasma_ibus_environment_path() else {
-        return Ok(false);
-    };
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_file() => metadata,
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error).context("could not inspect the old Plasma IBus environment file")
-        }
-    };
-    if metadata.len() > 8 * 1024 || !is_legacy_plasma_ibus_environment(&fs::read(&path)?) {
-        return Ok(false);
-    }
-    fs::remove_file(&path)
-        .context("could not remove the obsolete WayExpand Plasma IBus environment file")?;
-
-    let Some(manager_environment) = command_output("systemctl", &["--user", "show-environment"])
-    else {
-        return Ok(true);
-    };
-    let mut variables = Vec::new();
-    for (name, expected) in [
-        ("GTK_IM_MODULE", "ibus"),
-        ("QT_IM_MODULE", "ibus"),
-        ("XMODIFIERS", "@im=ibus"),
-    ] {
-        if manager_environment
-            .lines()
-            .any(|line| line == format!("{name}={expected}"))
-        {
-            variables.push(name);
-        }
-    }
-    if variables.is_empty() {
-        return Ok(true);
-    }
-    let mut arguments = vec!["--user", "unset-environment"];
-    arguments.extend(variables);
-    let status = run_setup_command("systemctl", &arguments)?;
-    if !status.success() {
-        bail!("removed the obsolete Plasma IBus environment file, but could not clear its values from the user service manager; log out of Plasma to reset the D-Bus session environment");
-    }
-    Ok(true)
-}
-
 #[derive(Debug)]
 struct ConfigMutationJournal {
     path: PathBuf,
@@ -1847,6 +1935,7 @@ struct SetupTransaction {
     shared_engine: ComponentInstallJournal,
     config: ConfigMutationJournal,
     prepared_file: Option<PreparedFileJournal>,
+    legacy_plasma_environment: Option<LegacyPlasmaEnvironmentJournal>,
     gnome_input_sources_original: Option<crate::gnome_input_sources::Snapshot>,
     session: Option<SessionSnapshot>,
     gnome_extension: Option<crate::gnome_extension::GnomeExtensionTransaction>,
@@ -1953,6 +2042,7 @@ impl SetupTransaction {
             )?,
             config: ConfigMutationJournal::capture()?,
             prepared_file,
+            legacy_plasma_environment: LegacyPlasmaEnvironmentJournal::capture()?,
             // GNOME's live source snapshot requires the Shell bridge. Capture
             // it later, after extension preflight has proved that bridge is
             // loaded, but before setup activates or changes the source.
@@ -1977,6 +2067,14 @@ impl SetupTransaction {
 
     fn rollback(&mut self) -> TransactionRollback {
         let mut report = TransactionRollback::default();
+        if let Some(legacy) = self.legacy_plasma_environment.as_mut() {
+            match legacy.rollback() {
+                Ok(restored) => report.restored.extend(restored),
+                Err(error) => report
+                    .remaining
+                    .push(format!("legacy Plasma IBus environment rollback: {error}")),
+            }
+        }
         if let Some(session) = &self.session {
             let failures = session.rollback();
             if failures.is_empty() {
@@ -3183,15 +3281,15 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions) -> Result<()> {
     println!("Checking what the IBus route needs…");
     let companion = preflight(options, &inventory)?;
     step("Preflight passed");
-    if IbusDesktop::detect() == IbusDesktop::KdeWayland && remove_legacy_plasma_ibus_environment()?
-    {
-        println!("Removed the obsolete WayExpand GTK/Qt overrides for Plasma Wayland; log out and back in before testing so KWin and the D-Bus session restart with clean input-method settings.");
-    }
-
     // Journal installation and persistent configuration before the first
     // mutation; activation state is captured immediately before it changes.
     let mut transaction = SetupTransaction::capture(companion == CompanionService::Terminals)?;
     let preparation = (|| -> Result<bool> {
+        if let Some(legacy) = transaction.legacy_plasma_environment.as_mut() {
+            if legacy.apply()? {
+                println!("Removed the obsolete WayExpand GTK/Qt overrides for Plasma Wayland; log out and back in before testing so KWin and the D-Bus session restart with clean input-method settings.");
+            }
+        }
         let authorization_required = ensure_replacement_consent(options, &mut transaction.config)?;
         if authorization_required {
             return Ok(true);
@@ -3572,6 +3670,52 @@ mod tests {
               export XMODIFIERS=@im=ibus\n\
               echo user-command\n"
         ));
+    }
+
+    #[test]
+    fn prepared_file_removal_is_revision_checked_and_rollback_restores_original() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-prepared-remove-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("legacy.sh");
+        fs::write(&path, b"old managed environment\n").unwrap();
+
+        let mut journal = PreparedFileJournal::capture(path.clone()).unwrap();
+        assert!(journal.remove().unwrap());
+        assert!(!path.exists());
+        assert!(journal.restore().unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"old managed environment\n");
+
+        fs::remove_file(path).unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn prepared_file_removal_does_not_delete_a_concurrent_replacement() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-prepared-remove-conflict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("legacy.sh");
+        fs::write(&path, b"old managed environment\n").unwrap();
+
+        let mut journal = PreparedFileJournal::capture(path.clone()).unwrap();
+        fs::write(&path, b"new user environment\n").unwrap();
+        assert!(journal.remove().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new user environment\n");
+
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
