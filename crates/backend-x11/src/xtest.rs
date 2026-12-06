@@ -35,6 +35,7 @@ const MAX_TEXT_CHARS: usize = 512;
 /// How long a spare keycode keeps its character after its last use before
 /// it may be given another one.
 const SPARE_REUSE_DELAY: Duration = Duration::from_millis(250);
+const SPARE_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Wait for the server after this many keys, so output never runs far
 /// ahead of what it has delivered.
 const SYNC_EVERY: usize = 8;
@@ -117,7 +118,7 @@ impl XTestInjector {
 
     /// Bring the character map up to date with the active layout and the
     /// server's Caps Lock state.
-    fn ensure_layout(&mut self) -> Result<(), InjectorError> {
+    pub(crate) fn ensure_layout(&mut self) -> Result<(), InjectorError> {
         let snapshot =
             (self.layout_source)().ok_or_else(|| error("the active keyboard layout is unknown"))?;
         let locked = self
@@ -149,6 +150,16 @@ impl XTestInjector {
             checkpoint
                 .check()
                 .map_err(|message| error(format!("output interrupted: {message}")))?;
+        }
+        Ok(())
+    }
+
+    fn check_generation(&mut self, expected: u64) -> Result<(), InjectorError> {
+        self.check()?;
+        if (self.layout_source)().map(|snapshot| snapshot.generation) != Some(expected) {
+            return Err(error(
+                "keyboard layout or focus changed during output; remaining text was stopped",
+            ));
         }
         Ok(())
     }
@@ -215,7 +226,7 @@ impl XTestInjector {
     }
 
     /// A spare keycode typing `ch`, mapping one if needed.
-    fn spare_for(&mut self, ch: char) -> Result<u8, InjectorError> {
+    fn spare_for(&mut self, ch: char, generation: u64) -> Result<u8, InjectorError> {
         let matching = self
             .spares
             .iter()
@@ -258,9 +269,18 @@ impl XTestInjector {
                 let now = Instant::now();
                 if free_at > now {
                     self.sync()?;
-                    std::thread::sleep(free_at - now);
+                    while Instant::now() < free_at {
+                        self.check_generation(generation)?;
+                        std::thread::sleep(
+                            (free_at - Instant::now()).min(SPARE_WAIT_POLL_INTERVAL),
+                        );
+                    }
                 }
             }
+
+            // Focus/layout can change while waiting for a keycode to become
+            // reusable. Recheck before touching the server-wide keymap.
+            self.check_generation(generation)?;
 
             let keycode = self.spares[index].keycode;
             let current = current_keysyms(&self.conn, keycode).map_err(protocol)?;
@@ -340,12 +360,7 @@ impl XTestInjector {
         }
         let generation = self.layout().generation;
         for ch in text.chars() {
-            self.check()?;
-            if (self.layout_source)().map(|snapshot| snapshot.generation) != Some(generation) {
-                return Err(error(
-                    "keyboard layout changed during output; remaining text was stopped",
-                ));
-            }
+            self.check_generation(generation)?;
             if ch.is_control() && ch != '\n' && ch != '\t' {
                 return Err(error("control characters cannot be typed"));
             }
@@ -358,7 +373,8 @@ impl XTestInjector {
                     if stroke.level3 { level3 } else { None },
                 )?,
                 None => {
-                    let keycode = self.spare_for(ch)?;
+                    let keycode = self.spare_for(ch, generation)?;
+                    self.check_generation(generation)?;
                     self.tap(keycode, None, None)?;
                 }
             }

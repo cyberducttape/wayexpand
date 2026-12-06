@@ -483,7 +483,9 @@ needs `DISPLAY` (and `XAUTHORITY` if your display manager uses one) in the
 systemd user environment. Most display managers export them; if
 `wayexpand status` shows no window tracker, run
 `systemctl --user import-environment DISPLAY XAUTHORITY` from your session
-startup and restart the service. `{clipboard}` is not available on X11.
+startup and restart the service. Setup only offers the XTest route after it
+can reach the X server, verify XTEST/XKEYBOARD and the complete active XKB
+symbol map, and find the EWMH active-window property. `{clipboard}` is not available on X11.
 Neither route has been tested on a physical X11 desktop yet.
 
 ---

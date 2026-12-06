@@ -534,8 +534,10 @@ to `/dev/uinput`. The default backend selection is unchanged.
 `--backend=xtest` types through the X server's XTEST extension and is used
 only in an X11 session, where it is the output for the `x11-evdev-xtest`
 route. Keys are chosen from the keymap compiled from `_XKB_RULES_NAMES` and
-the current XKB group; when that keymap disagrees with the server's core key
-mapping, output refuses rather than guessing. Characters not on the layout
+the current XKB group; setup compares its symbols in every server XKB group
+and level and checks the Shift/Level3 modifier assignments. If the published
+names do not describe the live server keymap, setup and output refuse rather
+than guessing. Characters not on the layout
 are typed through up to eight spare keycodes. WayExpand rechecks that a
 keycode is still unassigned before using it, remembers its original mapping,
 and restores that mapping on shutdown only if the server still has the

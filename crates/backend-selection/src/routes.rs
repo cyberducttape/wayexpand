@@ -471,6 +471,12 @@ fn route_availability(
         "x11-evdev-xtest" if capabilities.compositor != Compositor::X11 => {
             Err("XTEST output is only used in an X11 session")
         }
+        "x11-evdev-xtest" if !capabilities.has_x11_output => Err(
+            "the X server, XTEST/XKEYBOARD extensions, or verified keyboard layout is unavailable",
+        ),
+        "x11-evdev-xtest" if !capabilities.has_window_tracker => {
+            Err("the X11 window manager does not publish _NET_ACTIVE_WINDOW")
+        }
         "x11-evdev-xtest" => Ok(()),
         "kde-evdev-libei" | "sway-evdev-wlroots" if capabilities.compositor == Compositor::X11 => {
             Err("a Wayland route; this is an X11 session")
