@@ -286,11 +286,13 @@ impl Daemon {
                 &mut self.focus_state,
             )?;
             self.update_profile_for_focus()?;
+            let snapshot = self.control.focus_snapshot();
             // An explicit insert (quick-insert picker, `wayexpand insert`)
             // types a snippet at the cursor through the same injector and
             // evdev safety gate as a typed expansion. It is a user action,
             // so a refusal or injection failure is logged, never fatal.
-            if let Some(violation) = unverified_insert_violation(&self.policy, &request) {
+            if let Some(violation) = unverified_insert_violation(&self.policy, &request, &snapshot)
+            {
                 crate::policy::log_violation(&self.policy, violation);
                 // The control socket already refuses these in safe mode;
                 // this backstop keeps the reactor authoritative.
@@ -305,7 +307,6 @@ impl Daemon {
                     return Ok(true);
                 }
             }
-            let snapshot = self.control.focus_snapshot();
             let current_token = self.config.engine.current_window().and_then(focus_token);
             if insert_focus_validation_failed(&request, current_token.as_deref(), &snapshot) {
                 self.finish_insert_tracking(wayexpand_core::InsertDelivery::Failed(
@@ -903,8 +904,10 @@ mod profile_pause_tests {
 fn unverified_insert_violation(
     policy: &wayexpand_core::OrganizationPolicy,
     request: &InsertRequest,
+    snapshot: &FocusSnapshot,
 ) -> Option<&'static str> {
-    (policy.require_verified_insert_target && request.focus_token.is_none())
+    (policy.require_verified_insert_target
+        && (request.focus_token.is_none() || !snapshot.exact_window_identity))
         .then_some("explicit insert refused: no verified focus target was supplied")
 }
 
@@ -1017,11 +1020,28 @@ mod tests {
             focus_generation: Some(1),
             ..unguarded.clone()
         };
+        let verified = FocusSnapshot {
+            generation: 1,
+            token: Some("abcd".into()),
+            exact_window_identity: true,
+            diagnostic_app_id: None,
+        };
+        let uncertain = FocusSnapshot {
+            exact_window_identity: false,
+            ..verified.clone()
+        };
         let mut policy = wayexpand_core::OrganizationPolicy::default();
-        assert_eq!(unverified_insert_violation(&policy, &unguarded), None);
+        assert_eq!(
+            unverified_insert_violation(&policy, &unguarded, &verified),
+            None
+        );
         policy.require_verified_insert_target = true;
-        assert!(unverified_insert_violation(&policy, &unguarded).is_some());
-        assert_eq!(unverified_insert_violation(&policy, &guarded), None);
+        assert!(unverified_insert_violation(&policy, &unguarded, &verified).is_some());
+        assert_eq!(
+            unverified_insert_violation(&policy, &guarded, &verified),
+            None
+        );
+        assert!(unverified_insert_violation(&policy, &guarded, &uncertain).is_some());
     }
 
     #[test]
