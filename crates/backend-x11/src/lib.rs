@@ -29,6 +29,18 @@ pub use layout::{X11KeyboardLayout, X11LayoutSnapshot};
 pub use tracker::{X11WindowTracker, BACKEND_NAME as WINDOW_TRACKER_NAME};
 pub use xtest::{LayoutSource, XTestInjector, BACKEND_NAME as XTEST_BACKEND_NAME};
 
+/// Probe the complete XTEST output prerequisites without synthesizing input:
+/// X server connection, XTEST, XKEYBOARD, and a server keymap that agrees with
+/// the published layout names at every group and level.
+pub fn probe_output() -> Result<(), X11Error> {
+    let snapshot = layout::probe_snapshot()?;
+    let source_snapshot = snapshot.clone();
+    let mut injector = XTestInjector::connect(Box::new(move || Some(source_snapshot.clone())))?;
+    injector
+        .ensure_layout()
+        .map_err(|error| X11Error::Protocol(error.to_string()))
+}
+
 #[derive(Debug, Error)]
 pub enum X11Error {
     #[error("could not connect to the X server: {0}")]

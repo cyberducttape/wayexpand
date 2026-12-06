@@ -426,6 +426,14 @@ pub(crate) fn protocol_probe_report(
         } else {
             "unavailable"
         };
+    let x11_xtest_output =
+        if capabilities.compositor != wayexpand_backend_selection::Compositor::X11 {
+            "not_applicable"
+        } else if capabilities.has_x11_output {
+            "available"
+        } else {
+            "unavailable"
+        };
     let cosmic_window_tracker =
         if !wayland || capabilities.compositor != wayexpand_backend_selection::Compositor::Cosmic {
             "not_applicable"
@@ -462,6 +470,10 @@ pub(crate) fn protocol_probe_report(
         "x11_window_tracker": {
             "status": x11_window_tracker,
             "detail": "X11 EWMH _NET_ACTIVE_WINDOW probe",
+        },
+        "x11_xtest_output": {
+            "status": x11_xtest_output,
+            "detail": "X server, XTEST/XKEYBOARD, and complete active XKB map probe",
         },
     })
 }

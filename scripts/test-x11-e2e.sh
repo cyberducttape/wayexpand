@@ -162,6 +162,23 @@ env -i "${session_env[@]}" \
     timeout 900 "$project_dir/scripts/x11-e2e-session.sh" \
     >"$work/session.out" 2>&1 || session_status=$?
 
+# Spare-keycode ownership and XTEST error reporting need a second X client
+# and a deliberately bad request, which the scenarios cannot express. They
+# run against this private server only, and only in a source build (a
+# packaged certification run has no cargo), when no scenarios are named.
+if [ -z "${E2E_BIN:-}" ] && [ -z "$*" ]; then
+    if env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET XDG_SESSION_TYPE=x11 DISPLAY=":$display" \
+        cargo test --quiet --locked -p wayexpand-backend-x11 --lib \
+        --manifest-path "$project_dir/Cargo.toml" -- --ignored --test-threads=1 xvfb_ \
+        >"$work/xtest-server-checks.log" 2>&1; then
+        printf 'pass xtest-server-checks %s\n' \
+            "$(grep -o '[0-9]* passed' "$work/xtest-server-checks.log" | head -1)" >>"$results"
+    else
+        printf 'fail xtest-server-checks see %s\n' "$work/xtest-server-checks.log" >>"$results"
+        keep=true
+    fi
+fi
+
 if [ "$session_status" -eq 124 ] || [ "$session_status" -eq 137 ]; then
     printf '%s\n' 'error: the X11 session exceeded its timeout' >&2
     tail -20 "$work/session.out" >&2
