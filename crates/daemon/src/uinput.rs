@@ -2,9 +2,12 @@
 //! not capture keys and therefore must be paired with an explicitly selected
 //! input source (normally evdev on GNOME).
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
-use evdev::{uinput::VirtualDevice, AttributeSet, InputEvent, KeyCode};
+use evdev::{uinput::VirtualDevice, AttributeSet, InputEvent, KeyCode, LedCode};
 use wayexpand_backend_evdev::KeyboardLayoutProvider;
 use wayexpand_core::{InjectorCapabilities, InjectorError, OutputCheckpoint, TextInjector};
 use xkbcommon_rs::{
@@ -14,10 +17,86 @@ use xkbcommon_rs::{
 const NAME: &str = "uinput";
 const MAX_TEXT_CHARS: usize = 512;
 const XKB_OFFSET: u32 = 8;
-const SHIFT: u32 = KeyCode::KEY_LEFTSHIFT.0 as u32;
-const LEVEL3: u32 = KeyCode::KEY_RIGHTALT.0 as u32;
 const LEFT: u32 = KeyCode::KEY_LEFT.0 as u32;
 const BACKSPACE: u32 = KeyCode::KEY_BACKSPACE.0 as u32;
+const UINPUT_DEVICE_PREFIX: &str = "WayExpand virtual keyboard";
+
+const COMMON_MODIFIER_KEYS: &[u32] = &[
+    KeyCode::KEY_LEFTSHIFT.0 as u32,
+    KeyCode::KEY_RIGHTSHIFT.0 as u32,
+    KeyCode::KEY_LEFTCTRL.0 as u32,
+    KeyCode::KEY_RIGHTCTRL.0 as u32,
+    KeyCode::KEY_LEFTALT.0 as u32,
+    KeyCode::KEY_RIGHTALT.0 as u32,
+    KeyCode::KEY_LEFTMETA.0 as u32,
+    KeyCode::KEY_RIGHTMETA.0 as u32,
+];
+
+fn held_modifier(pressed: &evdev::AttributeSetRef<KeyCode>, keys: &HashSet<u32>) -> bool {
+    keys.iter().any(|code| {
+        u16::try_from(*code)
+            .ok()
+            .is_some_and(|code| pressed.contains(KeyCode(code)))
+    })
+}
+
+fn active_text_lock(leds: &evdev::AttributeSetRef<LedCode>) -> bool {
+    leds.contains(LedCode::LED_CAPSL) || leds.contains(LedCode::LED_NUML)
+}
+
+fn move_cursor_checked(
+    count: usize,
+    checkpoint: Option<&OutputCheckpoint>,
+    mut tap_left: impl FnMut() -> Result<(), InjectorError>,
+) -> Result<(), InjectorError> {
+    for _ in 0..count {
+        if let Some(checkpoint) = checkpoint {
+            checkpoint
+                .check()
+                .map_err(|message| error(format!("cursor movement interrupted: {message}")))?;
+        }
+        tap_left()?;
+    }
+    Ok(())
+}
+
+fn discover_modifier_keys(
+    keymap: &Keymap,
+    group: usize,
+) -> Result<(u32, Option<u32>, HashSet<u32>), InjectorError> {
+    let mut modifiers: HashSet<u32> = COMMON_MODIFIER_KEYS.iter().copied().collect();
+    let mut shift = None;
+    let mut level3 = None;
+    let mut state = State::new(keymap.clone());
+    state.update_mask(0, 0, 0, 0, 0, group);
+    for &xkb_code in keymap.iter_keycodes() {
+        let Some(key) = xkb_code.checked_sub(XKB_OFFSET) else {
+            continue;
+        };
+        for sym in state.key_get_syms(xkb_code) {
+            match xkbcommon_rs::keysym::keysym_get_name(&sym).as_deref() {
+                Some("Shift_L" | "Shift_R") => {
+                    modifiers.insert(key);
+                    shift.get_or_insert(key);
+                }
+                Some("ISO_Level3_Shift" | "ISO_Level3_Latch" | "ISO_Level3_Lock") => {
+                    modifiers.insert(key);
+                    level3.get_or_insert(key);
+                }
+                Some(
+                    "Control_L" | "Control_R" | "Alt_L" | "Alt_R" | "Meta_L" | "Meta_R" | "Super_L"
+                    | "Super_R" | "Hyper_L" | "Hyper_R" | "Caps_Lock" | "Num_Lock" | "Scroll_Lock",
+                ) => {
+                    modifiers.insert(key);
+                }
+                _ => {}
+            }
+        }
+    }
+    shift
+        .map(|shift| (shift, level3, modifiers))
+        .ok_or_else(|| error("active XKB map has no Shift key"))
+}
 
 #[derive(Clone, Copy)]
 struct Stroke {
@@ -30,6 +109,9 @@ pub(crate) struct UinputInjector {
     layout: Box<dyn KeyboardLayoutProvider>,
     generation: Option<u64>,
     chars: HashMap<char, Stroke>,
+    shift_key: Option<u32>,
+    level3_key: Option<u32>,
+    modifier_keys: HashSet<u32>,
     checkpoint: Option<OutputCheckpoint>,
     progress: usize,
 }
@@ -51,6 +133,9 @@ impl UinputInjector {
             layout,
             generation: None,
             chars: HashMap::new(),
+            shift_key: None,
+            level3_key: None,
+            modifier_keys: COMMON_MODIFIER_KEYS.iter().copied().collect(),
             checkpoint: None,
             progress: 0,
         };
@@ -98,21 +183,31 @@ impl UinputInjector {
         if snapshot.group as usize >= keymap.num_layouts() {
             return Err(error("active XKB group is out of range"));
         }
+        let (shift_key, level3_key, modifier_keys) =
+            discover_modifier_keys(&keymap, snapshot.group as usize)?;
         let mut map = HashMap::new();
-        for mask in [0u8, 1, 2, 3] {
+        let masks: &[u8] = if level3_key.is_some() {
+            &[0, 1, 2, 3]
+        } else {
+            &[0, 1]
+        };
+        for &mask in masks {
             let mut state = State::new(keymap.clone());
             state.update_mask(0, 0, 0, 0, 0, snapshot.group as usize);
             if mask & 1 != 0 {
-                state.update_key(SHIFT + XKB_OFFSET, KeyDirection::Down);
+                state.update_key(shift_key + XKB_OFFSET, KeyDirection::Down);
             }
             if mask & 2 != 0 {
-                state.update_key(LEVEL3 + XKB_OFFSET, KeyDirection::Down);
+                state.update_key(
+                    level3_key.expect("level-three masks require a level-three key") + XKB_OFFSET,
+                    KeyDirection::Down,
+                );
             }
             for &xkb_code in keymap.iter_keycodes() {
                 let Some(key) = xkb_code.checked_sub(XKB_OFFSET) else {
                     continue;
                 };
-                if key == SHIFT || key == LEVEL3 || key == LEFT || key == BACKSPACE {
+                if modifier_keys.contains(&key) || key == LEFT || key == BACKSPACE {
                     continue;
                 }
                 for sym in state.key_get_syms(xkb_code) {
@@ -126,7 +221,85 @@ impl UinputInjector {
             }
         }
         self.chars = map;
+        self.shift_key = Some(shift_key);
+        self.level3_key = level3_key;
+        self.modifier_keys = modifier_keys;
         self.generation = Some(snapshot.generation);
+        Ok(())
+    }
+
+    /// A press of a physical modifier would combine with the synthetic key.
+    /// Lock LEDs are checked as well: an ordinary modifier-release wait does
+    /// not clear Caps Lock or Num Lock. Refuse before erasing the trigger.
+    fn ensure_physical_modifiers_clear(&self) -> Result<(), InjectorError> {
+        let mut keyboards = 0usize;
+        let mut caps_lock_observable = false;
+        let mut num_lock_observable = false;
+        for (_, device) in evdev::enumerate() {
+            if device
+                .name()
+                .is_some_and(|name| name.starts_with(UINPUT_DEVICE_PREFIX))
+            {
+                continue;
+            }
+            let Some(supported) = device.supported_keys() else {
+                continue;
+            };
+            if !supported.contains(KeyCode::KEY_A) || !supported.contains(KeyCode::KEY_SPACE) {
+                continue;
+            }
+            keyboards += 1;
+            let pressed = device
+                .get_key_state()
+                .map_err(|e| error(format!("reading physical keyboard state: {e}")))?;
+            if held_modifier(&pressed, &self.modifier_keys) {
+                return Err(error(
+                    "a physical modifier is held; release it before uinput replacement",
+                ));
+            }
+            let Some(leds) = device.supported_leds() else {
+                continue;
+            };
+            let caps = leds.contains(LedCode::LED_CAPSL);
+            let num = leds.contains(LedCode::LED_NUML);
+            caps_lock_observable |= caps;
+            num_lock_observable |= num;
+            if active_text_lock(leds) {
+                let state = device
+                    .get_led_state()
+                    .map_err(|e| error(format!("reading physical keyboard lock state: {e}")))?;
+                if (caps && state.contains(LedCode::LED_CAPSL))
+                    || (num && state.contains(LedCode::LED_NUML))
+                {
+                    return Err(error(
+                        "a keyboard lock is active; uinput replacement is paused to avoid altered text",
+                    ));
+                }
+            }
+        }
+        if keyboards == 0 {
+            return Err(error(
+                "no readable physical keyboard is available to verify modifier state",
+            ));
+        }
+        if self
+            .modifier_keys
+            .contains(&(KeyCode::KEY_CAPSLOCK.0 as u32))
+            && !caps_lock_observable
+        {
+            return Err(error(
+                "Caps Lock state cannot be verified; uinput replacement is paused",
+            ));
+        }
+        if self
+            .modifier_keys
+            .contains(&(KeyCode::KEY_NUMLOCK.0 as u32))
+            && !num_lock_observable
+        {
+            return Err(error(
+                "Num Lock state cannot be verified; uinput replacement is paused",
+            ));
+        }
         Ok(())
     }
 
@@ -136,10 +309,16 @@ impl UinputInjector {
             .map_err(|e| error(format!("uinput key delivery failed: {e}")))
     }
 
+    fn tap_key(&mut self, key: u32) -> Result<(), InjectorError> {
+        checked_key_tap(key, |key, value| self.key(key, value))
+    }
+
     fn tap(&mut self, stroke: Stroke) -> Result<(), InjectorError> {
         let mut held = Vec::new();
         let mut first_error = None;
-        for (bit, code) in [(1, SHIFT), (2, LEVEL3)] {
+        let shift = self.shift_key.expect("layout initialized before typing");
+        let level3 = self.level3_key;
+        for (bit, code) in [(1, shift), (2, level3.unwrap_or(shift))] {
             if stroke.modifiers & bit != 0 {
                 held.push(code);
                 if let Err(error) = self.key(code, 1) {
@@ -149,21 +328,18 @@ impl UinputInjector {
             }
         }
         let result = if first_error.is_none() {
-            self.key(stroke.key, 1)
-                .and_then(|_| self.key(stroke.key, 0))
+            self.tap_key(stroke.key)
         } else {
             Err(first_error.take().expect("error was set"))
         };
-        if result.is_err() {
-            // A failed write may have reached the kernel despite a missing
-            // acknowledgement. Best-effort release avoids a stuck key.
-            let _ = self.key(stroke.key, 0);
-        }
         for code in held.into_iter().rev() {
             let release = self.key(code, 0);
             if first_error.is_none() {
-                if let Err(error) = release {
-                    first_error = Some(error);
+                if let Err(release_error) = release {
+                    // A failed release may have reached the kernel. Retry
+                    // key-up before returning the original failure.
+                    let _ = self.key(code, 0);
+                    first_error = Some(release_error);
                 }
             }
         }
@@ -185,6 +361,7 @@ impl UinputInjector {
 
     fn type_text(&mut self, text: &str) -> Result<(), InjectorError> {
         self.ensure_layout()?;
+        self.ensure_physical_modifiers_clear()?;
         if text.chars().count() > MAX_TEXT_CHARS {
             return Err(error("text exceeds the uinput output limit"));
         }
@@ -224,6 +401,24 @@ fn error(message: impl Into<String>) -> InjectorError {
     }
 }
 
+/// Emit one synthetic key tap while always making a best-effort release.
+/// evdev write errors do not prove that the kernel ignored a preceding event,
+/// so even a failed press must be followed by key-up.
+fn checked_key_tap(
+    key: u32,
+    mut emit: impl FnMut(u32, i32) -> Result<(), InjectorError>,
+) -> Result<(), InjectorError> {
+    if let Err(press_error) = emit(key, 1) {
+        let _ = emit(key, 0);
+        return Err(press_error);
+    }
+    if let Err(release_error) = emit(key, 0) {
+        let _ = emit(key, 0);
+        return Err(release_error);
+    }
+    Ok(())
+}
+
 impl TextInjector for UinputInjector {
     fn name(&self) -> &'static str {
         NAME
@@ -245,13 +440,16 @@ impl TextInjector for UinputInjector {
     }
     fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
         self.ensure_layout()?;
+        self.ensure_physical_modifiers_clear()?;
         if text.chars().count() > MAX_TEXT_CHARS {
             return Err(error("text exceeds the uinput output limit"));
         }
-        if text
-            .chars()
-            .any(|ch| ch.is_control() || !self.chars.contains_key(&ch))
-        {
+        if text.chars().any(char::is_control) {
+            return Err(error(
+                "uinput does not synthesize newline or tab; use an authorized clipboard-paste route for this application",
+            ));
+        }
+        if text.chars().any(|ch| !self.chars.contains_key(&ch)) {
             return Err(error(
                 "text contains a character unavailable on the active layout",
             ));
@@ -278,8 +476,7 @@ impl TextInjector for UinputInjector {
                     .check()
                     .map_err(|message| error(format!("output interrupted: {message}")))?;
             }
-            self.key(BACKSPACE, 1)?;
-            self.key(BACKSPACE, 0)?;
+            self.tap_key(BACKSPACE)?;
             self.progress += 1;
             if let Some(c) = &self.checkpoint {
                 c.record_erasure(1);
@@ -291,10 +488,106 @@ impl TextInjector for UinputInjector {
         self.type_text(text)
     }
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {
-        for _ in 0..count {
-            self.key(LEFT, 1)?;
-            self.key(LEFT, 0)?;
-        }
-        Ok(())
+        let checkpoint = self.checkpoint.clone();
+        move_cursor_checked(count, checkpoint.as_ref(), || self.tap_key(LEFT))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_tap_retries_release_after_press_error() {
+        let mut events = Vec::new();
+        let mut failed_press = false;
+        let result = checked_key_tap(30, |key, value| {
+            events.push((key, value));
+            if value == 1 && !failed_press {
+                failed_press = true;
+                Err(error("injected press failure"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(events, [(30, 1), (30, 0)]);
+    }
+
+    #[test]
+    fn key_tap_retries_release_after_release_error() {
+        let mut events = Vec::new();
+        let mut failed_release = false;
+        let result = checked_key_tap(30, |key, value| {
+            events.push((key, value));
+            if value == 0 && !failed_release {
+                failed_release = true;
+                Err(error("injected release failure"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(events, [(30, 1), (30, 0), (30, 0)]);
+    }
+
+    #[test]
+    fn modifier_state_detection_includes_layout_specific_keys_and_locks() {
+        let mut keys = AttributeSet::<KeyCode>::new();
+        keys.insert(KeyCode::KEY_CAPSLOCK);
+        let mut modifiers = COMMON_MODIFIER_KEYS.iter().copied().collect::<HashSet<_>>();
+        modifiers.insert(KeyCode::KEY_CAPSLOCK.0 as u32);
+        assert!(held_modifier(&keys, &modifiers));
+
+        let mut leds = AttributeSet::<LedCode>::new();
+        leds.insert(LedCode::LED_CAPSL);
+        assert!(active_text_lock(&leds));
+        assert!(!active_text_lock(&AttributeSet::<LedCode>::new()));
+    }
+
+    #[test]
+    fn level_three_key_is_discovered_from_the_active_keymap() {
+        let keymap = Keymap::new_from_names(
+            Context::new(0).unwrap(),
+            Some(RuleNames {
+                rules: None,
+                model: None,
+                layout: Some("us".into()),
+                variant: None,
+                options: Some("lv3:caps_switch".into()),
+            }),
+            0,
+        )
+        .expect("test keymap should compile");
+        let (_, level3_key, modifiers) = discover_modifier_keys(&keymap, 0).unwrap();
+        assert_eq!(level3_key, Some(KeyCode::KEY_CAPSLOCK.0 as u32));
+        assert!(modifiers.contains(&(KeyCode::KEY_CAPSLOCK.0 as u32)));
+    }
+
+    #[test]
+    fn cursor_steps_check_cancellation_before_each_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let checks = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&checks);
+        let checkpoint = OutputCheckpoint::new(move || {
+            if observed.fetch_add(1, Ordering::Relaxed) == 1 {
+                Err("cancelled".into())
+            } else {
+                Ok(())
+            }
+        });
+        let mut taps = 0;
+        let result = move_cursor_checked(3, Some(&checkpoint), || {
+            taps += 1;
+            Ok(())
+        });
+        assert!(result
+            .unwrap_err()
+            .message
+            .contains("cursor movement interrupted"));
+        assert_eq!(taps, 1);
+        assert_eq!(checks.load(Ordering::Relaxed), 2);
     }
 }

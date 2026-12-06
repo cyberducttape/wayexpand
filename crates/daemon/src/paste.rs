@@ -836,6 +836,64 @@ mod tests {
     }
 
     #[test]
+    fn multiline_text_uses_authorized_clipboard_scope_and_otherwise_refuses() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let injector = || PreflightCounter {
+            calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+
+        // A listed terminal's explicit paste mode and a raw-capture-scoped
+        // GUI app both select clipboard delivery before backend preflight.
+        set_active_mode(TerminalPaste::Multiline, true, false, false);
+        let mut terminal = PasteInjector {
+            inner: Box::new(injector()),
+            checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
+        };
+        assert_eq!(
+            terminal
+                .plan_delivery("first line\nsecond line")
+                .unwrap()
+                .route,
+            DeliveryRoute::ClipboardPaste
+        );
+
+        publish_mode(TerminalPaste::Always, false, false, false);
+        let mut scoped_gui = PasteInjector {
+            inner: Box::new(injector()),
+            checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
+        };
+        assert_eq!(
+            scoped_gui
+                .plan_delivery("first line\nsecond line")
+                .unwrap()
+                .route,
+            DeliveryRoute::ClipboardPaste
+        );
+
+        // Outside an authorized paste scope, terminal Enter/Tab is refused
+        // before erase; it is never silently converted into command keys.
+        set_active_mode(TerminalPaste::Off, true, false, false);
+        let mut unscoped_terminal = PasteInjector {
+            inner: Box::new(injector()),
+            checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
+        };
+        let error = unscoped_terminal
+            .plan_delivery("first line\nsecond line")
+            .unwrap_err();
+        assert!(error.message.contains("terminal_control_keys_refused"));
+
+        set_active_mode(TerminalPaste::Off, false, false, false);
+    }
+
+    #[test]
     fn raw_capture_gui_apps_paste_whenever_terminal_paste_is_enabled() {
         use TerminalPaste::{Always, Multiline, Off};
         // Listed terminals keep the configured mode and the terminal shortcut.
