@@ -215,14 +215,16 @@ fresh_bin="$fresh_root/bin"
 fresh_systemctl_log="$fresh_root/systemctl.log"
 mkdir -p "$fresh_home" "$fresh_config_home" "$fresh_bin"
 chmod 0700 "$fresh_home" "$fresh_config_home"
-# This systemctl starts nothing: the unit reports itself failed, as one whose
+# This systemctl starts nothing: no WayExpand unit is installed yet, as on a
+# fresh system, and the unit reports itself failed once started, as one whose
 # daemon exits during startup does.
 cat >"$fresh_bin/systemctl" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"${WAYEXPAND_TEST_SYSTEMCTL_LOG:?}"
-if [ "${2:-}" = is-failed ]; then
-    printf '%s\n' failed
-fi
+case "${2:-}" in
+    is-failed) printf '%s\n' failed ;;
+    show) printf '%s\n' LoadState=not-found UnitFileState= ActiveState=inactive ;;
+esac
 exit 0
 EOF
 chmod 0755 "$fresh_bin/systemctl"
