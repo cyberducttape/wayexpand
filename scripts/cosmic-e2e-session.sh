@@ -75,7 +75,10 @@ route_ready() {
 # under a keyboard-interactive layer surface (launcher, app library, applet
 # popup) "activated", and no protocol offered to ordinary clients reports
 # that keyboard focus moved, so the tracker cannot fail closed there. This
-# is a documented COSMIC limitation, not a pass.
+# is a documented COSMIC limitation, not a pass. For the same reason the
+# tracker withholds the application ID on COSMIC: app-filter-withheld-identity
+# checks that a snippet scoped to the focused application stays unexpanded,
+# in place of app-filter-follows-focus.
 trap end_case EXIT
 trap 'exit 1' INT TERM
 
@@ -85,7 +88,7 @@ if [ "$e2e_input_source" = input-method ]; then
 fi
 
 run_scenarios "expansion-replaces-trigger word-boundary-reinserts-delimiter cursor-placement
-multiline-replacement unicode-insertion app-filter-follows-focus app-filter-fails-closed
+multiline-replacement unicode-insertion app-filter-withheld-identity app-filter-fails-closed
 command-expansion-completes focus-change-during-expansion target-closes-during-expansion
 config-reload daemon-restart clipboard-variable
 clipboard-empty-fails-closed keystroke-route-refuses-without-consent"

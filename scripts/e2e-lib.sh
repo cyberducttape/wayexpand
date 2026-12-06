@@ -1164,6 +1164,27 @@ EOF
     return "$result"
 }
 
+scenario_app_filter_withheld_identity() {
+    # For compositors whose tracker cannot tie keyboard focus to the
+    # activated window (COSMIC), the tracker withholds the application ID.
+    # A snippet scoped to the focused application must then stay unexpanded.
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";o"
+replacement = "A"
+app_filter = ["e2e-a"]
+EOF
+    start_sink e2e-a && start_daemon || return 2
+    activate e2e-a || return 2
+    sleep 0.5
+    expand_in e2e-a "" ";o" || return 2
+    sleep 1.5
+    sink_text_is e2e-a ";o"
+    result=$?
+    describe e2e-a
+    return "$result"
+}
+
 scenario_layer_shell_focus_identity() {
     # A mapped panel must not disturb identity, but a keyboard-interactive
     # layer must invalidate the normal-window snapshot. Exercise the actual

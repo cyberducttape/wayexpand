@@ -448,9 +448,11 @@ identifier) and `zcosmic_toplevel_info_v1` (version 2 or later, bindings
 generated from the vendored, permissively licensed protocol XML) reports each
 window's state. That protocol does not establish which surface owns keyboard
 focus: cosmic-comp can keep a window activated beneath a launcher, app library
-or applet popup. The tracker therefore withholds the application context and
-app-filtered snippets fail closed on COSMIC. Unfiltered snippets remain
-available. See the [certification matrix](CERTIFICATION_MATRIX.md).
+or applet popup. The tracker therefore withholds the application ID and
+title, and app-filtered snippets fail closed on COSMIC. It still reports the
+activated window's opaque identifier, which carries no application identity
+but lets the daemon confirm the output target and stop output when focus
+moves. Unfiltered snippets remain available. See the [certification matrix](CERTIFICATION_MATRIX.md).
 
 On niri, `crates/backend-ipc-window` reads the newline-delimited JSON event
 stream on `$NIRI_SOCKET` (implemented directly; the `niri-ipc` crate is

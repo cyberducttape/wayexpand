@@ -479,7 +479,7 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
                 if focus.window_process_executable_available == Some(true) {
                     println!("KWin supplied an exact process executable identity; no desktop application ID is available.");
                 } else {
-                    println!("The focus tracker sees a window, but KWin supplied no stable application ID.");
+                    println!("The focus tracker sees a window, but the compositor supplied no stable application ID.");
                 }
             }
             if matches!(
