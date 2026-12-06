@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- X11 output types more characters missing from the layout than it has spare
+  keycodes again: it refused to remap the spares it had already mapped, so a
+  snippet with a ninth such character, or later snippets, failed after the
+  trigger was erased. Remapping and cleanup now check ownership with the X
+  server briefly grabbed, and an XTEST request the server rejects is reported
+  instead of being discarded as an event.
 - COSMIC output that types or pastes (the virtual keyboard, uinput and
   paste routes) works again. Withholding COSMIC's app identity also dropped
   the window's opaque identifier, so the daemon saw no window at all: it
