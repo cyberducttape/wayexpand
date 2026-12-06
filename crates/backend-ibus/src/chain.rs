@@ -807,7 +807,10 @@ fn ibus_package_install_command(os_release: &str) -> Option<&'static str> {
     }
 }
 
-fn missing_ibus_package_fix() -> String {
+/// A distribution-aware package installation instruction for a missing IBus
+/// dependency. Shared with setup so direct setup failures and diagnostics give
+/// the same next step.
+pub fn missing_ibus_package_fix() -> String {
     let command = fs::read_to_string("/etc/os-release")
         .ok()
         .and_then(|contents| ibus_package_install_command(&contents));

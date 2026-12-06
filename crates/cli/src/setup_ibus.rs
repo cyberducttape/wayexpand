@@ -2457,7 +2457,10 @@ enum CompanionService {
 /// Phase 1: everything setup needs, checked before anything changes.
 fn preflight(options: IbusSetupOptions, inventory: &ServiceInventory) -> Result<CompanionService> {
     if command_output("sh", &["-c", "command -v ibus"]).is_none() {
-        bail!("IBus is not installed; install your distribution's `ibus` package and rerun setup");
+        bail!(
+            "IBus is not installed. {} Rerun `wayexpand setup --backend ibus`.",
+            wayexpand_backend_ibus::chain::missing_ibus_package_fix()
+        );
     }
     if engine_binary().is_none() {
         bail!("the `wayexpand-ibus` engine is not installed; reinstall WayExpand");
