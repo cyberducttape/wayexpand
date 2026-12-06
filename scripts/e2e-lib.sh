@@ -1192,15 +1192,11 @@ EOF
         describe e2e-a
         return 1
     }
-    "$bin/wx-e2e-type" key BackSpace >>"$case_dir/type.log" 2>&1 || return 2
-    wait_until 30 sink_text_is e2e-a "" || {
-        printf 'could not clear the positive-control text; '
-        describe e2e-a
-        return 1
-    }
-    expand_in e2e-a "" ";o" || return 2
+    # Keep the positive control's text: the harness's typing helper cannot
+    # send key events on COSMIC, so the field cannot be cleared.
+    expand_in e2e-a "U" ";o" || return 2
     sleep 1.5
-    sink_text_is e2e-a ";o"
+    sink_text_is e2e-a "U;o"
     result=$?
     describe e2e-a
     return "$result"
