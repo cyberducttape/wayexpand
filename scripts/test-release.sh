@@ -256,4 +256,48 @@ grep -F -- '--user restart wayexpand-input-method.service' "$fresh_systemctl_log
 # stay enabled for the next login.
 grep -F -- '--user disable wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
 
+# Rollback restores the systemd user environment exactly, including a value
+# `systemctl show-environment` would print escaped. The manager is read over
+# D-Bus (stubbed busctl); the restore imports the original value through the
+# child environment, which the stub records.
+cat >"$fresh_bin/busctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' '{"type":"as","data":["WAYLAND_DISPLAY=old \"display\" \\ ünï"]}'
+EOF
+cat >"$fresh_bin/loginctl" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat >"$fresh_bin/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${WAYEXPAND_TEST_SYSTEMCTL_LOG:?}"
+case "$*" in
+    "--user import-environment WAYLAND_DISPLAY")
+        printf 'restored=%s\n' "$WAYLAND_DISPLAY" >>"$WAYEXPAND_TEST_SYSTEMCTL_LOG" ;;
+esac
+case "${2:-}" in
+    is-failed) printf '%s\n' failed ;;
+    show) printf '%s\n' LoadState=not-found UnitFileState= ActiveState=inactive ;;
+esac
+exit 0
+EOF
+chmod 0755 "$fresh_bin/busctl" "$fresh_bin/loginctl" "$fresh_bin/systemctl"
+: >"$fresh_systemctl_log"
+fresh_state="$fresh_home/.local/state/wayexpand"
+if env -u DISPLAY HOME="$fresh_home" \
+    USER=release-test \
+    XDG_CONFIG_HOME="$fresh_config_home" \
+    WAYLAND_DISPLAY=wayland-new \
+    WAYEXPAND_TEST_SYSTEMCTL_LOG="$fresh_systemctl_log" \
+    PATH="$fresh_bin:/usr/bin:/bin" \
+    wayexpand setup --backend=input-method --yes >"$fresh_root/rollback.out" 2>&1; then
+    printf '%s\n' 'setup reported success although the service never became ready' >&2
+    exit 1
+fi
+grep -Fx 'WAYEXPAND_SETUP_ROLLBACK=restored' "$fresh_root/rollback.out" >/dev/null
+grep -Fx 'restored=old "display" \ ünï' "$fresh_systemctl_log" >/dev/null
+[ ! -e "$fresh_state/setup-route-transaction.json" ]
+HOME="$fresh_home" PATH="$fresh_bin:/usr/bin:/bin" wayexpand setup --recover |
+    grep -Fx 'No interrupted setup run needs undoing.' >/dev/null
+
 printf '%s\n' "release smoke test passed"

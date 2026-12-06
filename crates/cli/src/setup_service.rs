@@ -75,13 +75,153 @@ impl EnvironmentChanges {
     }
 }
 
-/// Parse `systemctl --user show-environment`. Values systemd had to escape
-/// (`$'...'`) are kept as written; they then differ from the session's and
-/// are imported again, which is harmless.
-fn parse_manager_environment(output: &str) -> BTreeMap<&str, &str> {
+/// Read the systemd user manager's environment with every value exact.
+/// The manager's D-Bus property carries values verbatim. Where the user bus
+/// is unavailable, `systemctl --user show-environment` is decoded instead:
+/// it quotes values for a shell (`"..."` or `$'...'`), and a value whose
+/// quoting cannot be decoded with certainty makes the read fail, so setup
+/// never journals a value it could not restore byte for byte.
+pub(crate) fn read_manager_environment() -> Result<BTreeMap<String, String>> {
+    if let Some(output) = crate::setup_ibus::command_output(
+        "busctl",
+        &[
+            "--user",
+            "--json=short",
+            "get-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "Environment",
+        ],
+    ) {
+        return parse_manager_environment_json(&output).ok_or_else(|| {
+            anyhow::anyhow!("the systemd user manager returned an environment setup could not parse; setup left it unchanged")
+        });
+    }
+    let Some(output) =
+        crate::setup_ibus::command_output("systemctl", &["--user", "show-environment"])
+    else {
+        bail!("could not read the systemd user environment (`systemctl --user show-environment` failed); the service may not reach this session");
+    };
+    parse_show_environment(&output).ok_or_else(|| {
+        anyhow::anyhow!("the systemd user environment contains a value setup cannot read exactly; setup left it unchanged. Inspect `systemctl --user show-environment`")
+    })
+}
+
+/// Decode `systemctl show-environment`: one `NAME=value` per line, the
+/// value either bare, double-quoted with backslash escapes, or ANSI-C quoted
+/// (`$'...'`) with C escapes, where systemd writes bytes outside printable
+/// ASCII as escapes.
+fn parse_show_environment(output: &str) -> Option<BTreeMap<String, String>> {
     output
         .lines()
-        .filter_map(|line| line.split_once('='))
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (name, value) = line.split_once('=')?;
+            Some((name.to_owned(), decode_shell_quoted(value)?))
+        })
+        .collect()
+}
+
+fn decode_shell_quoted(value: &str) -> Option<String> {
+    if let Some(inner) = value
+        .strip_prefix("$'")
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        return decode_ansi_c(inner);
+    }
+    if let Some(inner) = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .filter(|_| value.len() >= 2)
+    {
+        let mut decoded = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                decoded.push(chars.next()?);
+            } else if ch == '"' {
+                return None;
+            } else {
+                decoded.push(ch);
+            }
+        }
+        return Some(decoded);
+    }
+    // A bare value contains no quoting characters; anything else is a form
+    // this parser does not know.
+    (!value.contains(['\'', '"', '\\'])).then(|| value.to_owned())
+}
+
+fn decode_ansi_c(inner: &str) -> Option<String> {
+    let bytes = inner.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    let hex = |digits: &[u8]| u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok();
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\'' {
+            return None;
+        }
+        if byte != b'\\' {
+            decoded.push(byte);
+            index += 1;
+            continue;
+        }
+        let escape = *bytes.get(index + 1)?;
+        index += 2;
+        match escape {
+            b'a' => decoded.push(0x07),
+            b'b' => decoded.push(0x08),
+            b'f' => decoded.push(0x0c),
+            b'n' => decoded.push(b'\n'),
+            b'r' => decoded.push(b'\r'),
+            b't' => decoded.push(b'\t'),
+            b'v' => decoded.push(0x0b),
+            b'\\' | b'\'' | b'"' | b'?' => decoded.push(escape),
+            b'x' => {
+                let digits = bytes.get(index..index + 2)?;
+                decoded.push(u8::try_from(hex(digits)?).ok()?);
+                index += 2;
+            }
+            b'0'..=b'7' => {
+                let digits = bytes.get(index - 1..index + 2)?;
+                if !digits.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
+                    return None;
+                }
+                let value = digits
+                    .iter()
+                    .fold(0u32, |value, digit| value * 8 + u32::from(digit - b'0'));
+                decoded.push(u8::try_from(value).ok()?);
+                index += 2;
+            }
+            b'u' | b'U' => {
+                let width = if escape == b'u' { 4 } else { 8 };
+                let digits = bytes.get(index..index + width)?;
+                let ch = char::from_u32(hex(digits)?)?;
+                let mut buffer = [0; 4];
+                decoded.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+                index += width;
+            }
+            _ => return None,
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn parse_manager_environment_json(output: &str) -> Option<BTreeMap<String, String>> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    if value.get("type")?.as_str()? != "as" {
+        return None;
+    }
+    value
+        .get("data")?
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            let (name, value) = entry.as_str()?.split_once('=')?;
+            Some((name.to_owned(), value.to_owned()))
+        })
         .collect()
 }
 
@@ -90,7 +230,7 @@ fn parse_manager_environment(output: &str) -> BTreeMap<&str, &str> {
 /// then setup is not running inside the graphical session it would describe.
 pub(crate) fn environment_changes(
     session: impl Fn(&str) -> Option<String>,
-    manager: &BTreeMap<&str, &str>,
+    manager: &BTreeMap<String, String>,
 ) -> Option<EnvironmentChanges> {
     let has_display = |name| session(name).is_some_and(|value| !value.is_empty());
     if !has_display("WAYLAND_DISPLAY") && !has_display("DISPLAY") {
@@ -99,7 +239,7 @@ pub(crate) fn environment_changes(
     let mut changes = EnvironmentChanges::default();
     for name in SESSION_VARIABLES {
         if let Some(value) = session(name).filter(|value| !value.is_empty()) {
-            if manager.get(name).copied() != Some(value.as_str()) {
+            if manager.get(name) != Some(&value) {
                 changes.import.push(name);
             }
         }
@@ -116,49 +256,69 @@ fn session_value(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
+pub(crate) fn in_graphical_session() -> bool {
+    session_value("WAYLAND_DISPLAY").is_some() || session_value("DISPLAY").is_some()
+}
+
 fn has_unconfirmed_direct_libei_socket(
     session_socket: Option<&str>,
-    manager: &BTreeMap<&str, &str>,
+    manager: &BTreeMap<String, String>,
 ) -> bool {
     session_socket.is_none() && manager.contains_key("LIBEI_SOCKET")
 }
 
-/// Bring the manager's environment in line with this session's, for the
-/// variables above only, and say what changed.
-pub(crate) fn sync_session_environment() -> Result<bool> {
-    if session_value("WAYLAND_DISPLAY").is_none() && session_value("DISPLAY").is_none() {
+/// The environment change setup is about to make, with each affected
+/// variable's previous manager value (`None`: it was unset), so the change
+/// can be journaled before it is made and reversed exactly.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct EnvironmentPlan {
+    changes: EnvironmentChanges,
+    pub(crate) previous: BTreeMap<String, Option<String>>,
+}
+
+/// Work out the change `sync_session_environment` would make, refusing in
+/// the cases where making it is unsafe. Changes nothing. `None` means there
+/// is nothing to change (or no graphical session to describe).
+pub(crate) fn plan_session_environment() -> Result<Option<EnvironmentPlan>> {
+    if !in_graphical_session() {
         println!("Setup is not running inside a Wayland or X11 session (neither WAYLAND_DISPLAY nor DISPLAY is set), so it left the systemd user environment unchanged.");
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(output) =
-        crate::setup_ibus::command_output("systemctl", &["--user", "show-environment"])
-    else {
-        bail!("could not read the systemd user environment (`systemctl --user show-environment` failed); the service may not reach this session");
-    };
-    let manager = parse_manager_environment(&output);
+    let manager = read_manager_environment()?;
     if has_unconfirmed_direct_libei_socket(session_value("LIBEI_SOCKET").as_deref(), &manager) {
         bail!("the systemd user manager has an explicit LIBEI_SOCKET, but this setup session does not. WayExpand preserved that setting; set LIBEI_SOCKET in this session to confirm it or remove it deliberately with `systemctl --user unset-environment LIBEI_SOCKET` before setup. This prevents setup and the service from silently selecting different EIS endpoints");
     }
     let Some(changes) = environment_changes(session_value, &manager) else {
-        return Ok(false);
+        return Ok(None);
     };
     if changes.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     if graphical_session_count_for_current_user()? > 1 {
         bail!("more than one graphical session is active for this user; systemd --user has one shared environment, so setup left it unchanged. Log out other graphical sessions and retry, or configure a per-session service instance.");
     }
-    let mut imported = false;
+    let previous = changes
+        .import
+        .iter()
+        .chain(&changes.unset)
+        .map(|name| ((*name).to_owned(), manager.get(*name).cloned()))
+        .collect();
+    Ok(Some(EnvironmentPlan { changes, previous }))
+}
+
+/// Make the planned change. On a failure, the part already made is undone
+/// before returning the error.
+pub(crate) fn apply_environment_plan(plan: &EnvironmentPlan) -> Result<()> {
+    let changes = &plan.changes;
     if !changes.import.is_empty() {
         let mut arguments = vec!["--user", "import-environment"];
         arguments.extend(changes.import.iter().copied());
         if !crate::setup::run_setup_command("systemctl", &arguments)?.success() {
-            if !restore_manager_values(&changes.import, &manager) {
+            if !restore_manager_values(&plan.previous) {
                 bail!("systemd rejected session environment import and rollback also failed; inspect `systemctl --user show-environment` before retrying");
             }
             bail!("could not give the systemd user manager this session's environment; no service was started");
         }
-        imported = true;
         println!(
             "Gave the WayExpand service this session's {} (systemctl --user import-environment).",
             changes.import.join(", ")
@@ -168,10 +328,7 @@ pub(crate) fn sync_session_environment() -> Result<bool> {
         let mut arguments = vec!["--user", "unset-environment"];
         arguments.extend(changes.unset.iter().copied());
         if !crate::setup::run_setup_command("systemctl", &arguments)?.success() {
-            let rollback_imports = !imported || restore_manager_values(&changes.import, &manager);
-            let rollback_unsets = restore_manager_values(&changes.unset, &manager);
-            let rollback_ok = rollback_imports && rollback_unsets;
-            if !rollback_ok {
+            if !restore_manager_values(&plan.previous) {
                 bail!("could not remove stale session variables, and rollback of imported variables also failed; the systemd user environment may be partially changed. Restore it with `systemctl --user show-environment` and restart setup");
             }
             bail!("could not remove another session's compositor variables from the systemd user environment; no service was started");
@@ -189,6 +346,16 @@ pub(crate) fn sync_session_environment() -> Result<bool> {
     {
         println!("To refresh these session variables automatically at each graphical login, run `wayexpand setup --persist-session-environment`. This installs a reversible user autostart entry; remove it with `wayexpand setup --remove-session-integration`.");
     }
+    Ok(())
+}
+
+/// Bring the manager's environment in line with this session's, for the
+/// variables above only, and say whether anything changed.
+pub(crate) fn sync_session_environment() -> Result<bool> {
+    let Some(plan) = plan_session_environment()? else {
+        return Ok(false);
+    };
+    apply_environment_plan(&plan)?;
     Ok(true)
 }
 
@@ -246,29 +413,24 @@ fn graphical_session_count(
         .count()
 }
 
-/// Restore the previous values of variables imported before a later setup
-/// step failed. `import-environment` reads the child process environment, so
-/// this also restores values without feeding systemd's escaped display form
-/// back to it as a literal.
-fn restore_manager_values(names: &[&str], previous: &BTreeMap<&str, &str>) -> bool {
+/// Put each variable back to its recorded manager value: import the exact
+/// value through the child environment (never systemd's escaped display
+/// form), or unset a variable that was unset before.
+pub(crate) fn restore_manager_values(previous: &BTreeMap<String, Option<String>>) -> bool {
     let mut success = true;
-    for name in names {
-        if let Some(value) = previous.get(name) {
-            let ok = crate::setup::run_setup_command_with_env(
+    for (name, value) in previous {
+        let ok = match value {
+            Some(value) => crate::setup::run_setup_command_with_env(
                 "systemctl",
                 &["--user", "import-environment", name],
                 &[(name, value)],
-            )
-            .is_ok_and(|status| status.success());
-            success &= ok;
-        } else {
-            let ok = crate::setup::run_setup_command(
-                "systemctl",
-                &["--user", "unset-environment", name],
-            )
-            .is_ok_and(|status| status.success());
-            success &= ok;
+            ),
+            None => {
+                crate::setup::run_setup_command("systemctl", &["--user", "unset-environment", name])
+            }
         }
+        .is_ok_and(|status| status.success());
+        success &= ok;
     }
     success
 }
@@ -396,30 +558,359 @@ pub(crate) fn remove_session_autostart() -> Result<bool> {
     Ok(true)
 }
 
+/// The capture units a person selects with setup; they conflict with each
+/// other, so at most one is meant to run.
+const CAPTURE_ROUTE_UNITS: [&str; 3] = [
+    "wayexpand.service",
+    "wayexpand-input-method.service",
+    "wayexpand-evdev.service",
+];
+
+/// What the login integration does with the selected route after giving
+/// the manager this session's environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LoginRouteAction {
+    /// No route is enabled; nothing was selected.
+    NoneSelected,
+    /// More than one route is enabled; do not guess which one was meant.
+    Ambiguous,
+    /// Running with an environment that just changed: restart it.
+    Restart(&'static str),
+    /// It failed, typically by starting before the session's variables were
+    /// available and exhausting its retries: start it again.
+    Recover(&'static str),
+    /// Healthy, starting, or deliberately stopped: leave it alone.
+    Leave(&'static str, String),
+}
+
+/// Choose the action from each capture unit's (UnitFileState, ActiveState).
+/// Only the one route the person enabled is ever started: the units
+/// conflict, and the raw-capture unit needs its own explicit consent.
+pub(crate) fn login_route_action(
+    states: &[(&'static str, String, String)],
+    environment_changed: bool,
+) -> LoginRouteAction {
+    let selected = states
+        .iter()
+        .filter(|(_, unit_file_state, _)| {
+            matches!(unit_file_state.as_str(), "enabled" | "enabled-runtime")
+        })
+        .collect::<Vec<_>>();
+    match selected.as_slice() {
+        [] => LoginRouteAction::NoneSelected,
+        [(unit, _, active_state)] => match active_state.as_str() {
+            "active" if environment_changed => LoginRouteAction::Restart(unit),
+            "failed" => LoginRouteAction::Recover(unit),
+            other => LoginRouteAction::Leave(unit, other.to_owned()),
+        },
+        _ => LoginRouteAction::Ambiguous,
+    }
+}
+
+fn capture_route_states() -> Result<Vec<(&'static str, String, String)>> {
+    CAPTURE_ROUTE_UNITS
+        .iter()
+        .map(|unit| {
+            let output = crate::setup_ibus::command_output(
+                "systemctl",
+                &[
+                    "--user",
+                    "show",
+                    unit,
+                    "--property=UnitFileState",
+                    "--property=ActiveState",
+                ],
+            )
+            .ok_or_else(|| anyhow::anyhow!("could not inspect {unit}"))?;
+            let field = |name: &str| {
+                output
+                    .lines()
+                    .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            Ok((*unit, field("UnitFileState"), field("ActiveState")))
+        })
+        .collect()
+}
+
+/// `wayexpand setup --sync-session`, run by the login integration: give the
+/// manager this session's environment, then make sure the selected route is
+/// running with it. The outcome is recorded for
+/// `--session-integration-status`.
 pub(crate) fn sync_session_and_restart() -> Result<()> {
-    if !sync_session_environment()? {
+    let result = sync_session_and_recover();
+    record_login_sync(result.is_ok());
+    result
+}
+
+fn sync_session_and_recover() -> Result<()> {
+    if !in_graphical_session() {
+        println!("Not running inside a Wayland or X11 session; nothing to refresh.");
         return Ok(());
     }
-    for service in [
-        "wayexpand.service",
-        "wayexpand-input-method.service",
-        "wayexpand-evdev.service",
-    ] {
-        let Some((status, output)) = crate::setup_ibus::command_output_with_status(
-            "systemctl",
-            &["--user", "is-active", service],
-        ) else {
-            continue;
-        };
-        if status.success()
-            && output.trim() == "active"
-            && !crate::setup::run_setup_command("systemctl", &["--user", "restart", service])?
+    let changed = sync_session_environment()?;
+    match login_route_action(&capture_route_states()?, changed) {
+        LoginRouteAction::NoneSelected => {
+            println!("No WayExpand route is enabled, so none was started.");
+        }
+        LoginRouteAction::Ambiguous => {
+            bail!("more than one WayExpand route is enabled, so the login integration started none of them; run `wayexpand setup` to choose one");
+        }
+        LoginRouteAction::Restart(unit) => {
+            if !crate::setup::run_setup_command("systemctl", &["--user", "restart", unit])?
                 .success()
-        {
-            bail!("session variables were synchronized, but {service} could not be restarted; run `wayexpand status` and restart that service manually");
+            {
+                bail!("session variables were synchronized, but {unit} could not be restarted; run `wayexpand status` and restart that service manually");
+            }
+            println!("Restarted {unit} with this session's environment.");
+        }
+        LoginRouteAction::Recover(unit) => {
+            // reset-failed clears the start-limit counter that a unit which
+            // started too early in the login has exhausted.
+            let _ = crate::setup::run_setup_command("systemctl", &["--user", "reset-failed", unit]);
+            if !crate::setup::run_setup_command("systemctl", &["--user", "start", unit])?.success()
+            {
+                bail!("{unit} had failed and could not be started again; check `journalctl --user -u {unit}`");
+            }
+            println!("Started {unit} again: it had failed before this session's environment was available.");
+        }
+        LoginRouteAction::Leave(unit, state) => {
+            println!("{unit} is {state}; left it as it is.");
         }
     }
     Ok(())
+}
+
+fn state_directory() -> Option<PathBuf> {
+    let state = env::var_os("XDG_STATE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    Some(state.join("wayexpand"))
+}
+
+fn login_sync_record_path() -> Option<PathBuf> {
+    state_directory().map(|directory| directory.join("login-integration-last-run"))
+}
+
+/// Record when the login integration last ran and whether it succeeded.
+/// Best effort: a failure to record must not fail the login step.
+fn record_login_sync(succeeded: bool) {
+    let Some(path) = login_sync_record_path() else {
+        return;
+    };
+    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return;
+    };
+    if let Some(directory) = path.parent() {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(directory);
+    }
+    let _ = fs::write(
+        &path,
+        format!(
+            "{} {}\n",
+            now.as_secs(),
+            if succeeded { "succeeded" } else { "failed" }
+        ),
+    );
+}
+
+/// Whether this session runs XDG autostart entries, and how that is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AutostartSupport {
+    Processed(&'static str),
+    NotDetected,
+}
+
+/// Desktops whose session manager runs `~/.config/autostart` entries
+/// itself. Standalone compositors (Sway, Hyprland, niri, labwc, Wayfire)
+/// do not, unless something starts systemd's xdg-desktop-autostart.target.
+const XDG_AUTOSTART_DESKTOPS: [&str; 8] = [
+    "GNOME",
+    "KDE",
+    "XFCE",
+    "X-Cinnamon",
+    "Cinnamon",
+    "MATE",
+    "LXQt",
+    "Budgie",
+];
+
+pub(crate) fn autostart_support(
+    current_desktop: Option<&str>,
+    autostart_target_active: bool,
+) -> AutostartSupport {
+    if autostart_target_active {
+        return AutostartSupport::Processed(
+            "systemd's xdg-desktop-autostart.target is active in this session",
+        );
+    }
+    let known = current_desktop.is_some_and(|desktops| {
+        desktops
+            .split(':')
+            .any(|desktop| XDG_AUTOSTART_DESKTOPS.contains(&desktop))
+    });
+    if known {
+        AutostartSupport::Processed("this desktop's session manager runs XDG autostart entries")
+    } else {
+        AutostartSupport::NotDetected
+    }
+}
+
+fn current_autostart_support() -> AutostartSupport {
+    let target_active = crate::setup_ibus::command_output(
+        "systemctl",
+        &["--user", "is-active", "xdg-desktop-autostart.target"],
+    )
+    .is_some_and(|output| output.trim() == "active");
+    autostart_support(
+        env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+        target_active,
+    )
+}
+
+/// The line that runs the login integration from a standalone compositor's
+/// own startup configuration, for sessions that do not run XDG autostart.
+pub(crate) fn compositor_startup_line(
+    compositor: wayexpand_backend_selection::Compositor,
+    cli: &str,
+) -> Option<String> {
+    use wayexpand_backend_selection::Compositor;
+    Some(match compositor {
+        Compositor::Sway => format!("in ~/.config/sway/config:  exec {cli} setup --sync-session"),
+        Compositor::Hyprland => {
+            format!("in ~/.config/hypr/hyprland.conf:  exec-once = {cli} setup --sync-session")
+        }
+        Compositor::Niri => format!(
+            "in ~/.config/niri/config.kdl:  spawn-at-startup \"{cli}\" \"setup\" \"--sync-session\""
+        ),
+        Compositor::Labwc => format!("in ~/.config/labwc/autostart:  {cli} setup --sync-session &"),
+        Compositor::Wayfire => {
+            format!("in ~/.config/wayfire.ini under [autostart]:  wayexpand = {cli} setup --sync-session")
+        }
+        _ => return None,
+    })
+}
+
+/// Explain whether the installed entry will run at the next login.
+pub(crate) fn print_autostart_reach() {
+    match current_autostart_support() {
+        AutostartSupport::Processed(reason) => {
+            println!("This session should run it at login: {reason}. `wayexpand setup --session-integration-status` confirms it after your next login.");
+        }
+        AutostartSupport::NotDetected => {
+            println!("This session does not appear to run XDG autostart entries, so the entry may never run.");
+            let cli = desktop_cli_executable()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "wayexpand".to_owned());
+            match compositor_startup_line(
+                wayexpand_backend_selection::probe_capabilities().compositor,
+                &cli,
+            ) {
+                Some(line) => println!(
+                    "Add this to your compositor's startup configuration instead (WayExpand does not edit it for you):\n  {line}"
+                ),
+                None => println!("Run `wayexpand setup --sync-session` from your session's startup configuration instead."),
+            }
+        }
+    }
+}
+
+/// The login integration's state, as `--session-integration-status`
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoginIntegrationStatus {
+    pub(crate) installed: bool,
+    /// Unix time and outcome of the last recorded run.
+    pub(crate) last_run: Option<(u64, bool)>,
+    /// Unix time the entry was installed (its modification time).
+    pub(crate) installed_at: Option<u64>,
+}
+
+impl LoginIntegrationStatus {
+    /// Persistence is verified once a successful run has been observed
+    /// after the entry was installed; anything less is unverified.
+    pub(crate) fn verified(&self) -> bool {
+        self.installed
+            && matches!((self.last_run, self.installed_at), (Some((ran, true)), Some(at)) if ran >= at)
+    }
+}
+
+pub(crate) fn parse_login_sync_record(record: &str) -> Option<(u64, bool)> {
+    let mut fields = record.split_whitespace();
+    let time = fields.next()?.parse().ok()?;
+    let succeeded = match fields.next()? {
+        "succeeded" => true,
+        "failed" => false,
+        _ => return None,
+    };
+    Some((time, succeeded))
+}
+
+fn login_integration_status() -> LoginIntegrationStatus {
+    let entry = session_autostart_path().filter(|path| {
+        fs::read_to_string(path).is_ok_and(|text| text.contains(SESSION_AUTOSTART_MARKER))
+    });
+    let installed_at = entry
+        .as_ref()
+        .and_then(|path| fs::metadata(path).ok()?.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs());
+    let last_run = login_sync_record_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|record| parse_login_sync_record(&record));
+    LoginIntegrationStatus {
+        installed: entry.is_some(),
+        last_run,
+        installed_at,
+    }
+}
+
+pub(crate) fn print_login_integration_status() {
+    let status = login_integration_status();
+    println!(
+        "Login integration: {}",
+        if status.installed {
+            "installed"
+        } else {
+            "not installed"
+        }
+    );
+    match status.last_run {
+        None => println!("Last execution: never observed"),
+        Some((time, succeeded)) => {
+            let ago = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|now| now.as_secs().saturating_sub(time))
+                .unwrap_or(0);
+            println!(
+                "Last execution: {} ({} minutes ago)",
+                if succeeded { "succeeded" } else { "failed" },
+                ago / 60
+            );
+        }
+    }
+    println!(
+        "Persistence: {}",
+        if status.verified() {
+            "verified (it ran successfully after it was installed)"
+        } else {
+            "unverified"
+        }
+    );
+    if status.installed && !status.verified() {
+        print_autostart_reach();
+    }
 }
 
 const AUTHORIZATION_REASON: &str =
@@ -602,6 +1093,7 @@ pub(crate) fn wait_for_route_ready(service: &str, expected: &ExpectedSetupRoute)
     let mut announced_authorization = false;
     let mut last_reason = String::from("the daemon did not answer on its control socket");
     loop {
+        crate::setup_transaction::check_cancelled()?;
         if unit_failed(service) {
             last_reason = "the service exited".to_owned();
             break;
@@ -650,8 +1142,14 @@ pub(crate) fn wait_for_route_ready(service: &str, expected: &ExpectedSetupRoute)
                         // The attempt left the pending-authorization state
                         // without becoming ready. Do not keep the longer
                         // portal allowance after it entered ordinary failure
-                        // or backoff.
-                        deadline = started + READY_TIMEOUT;
+                        // or backoff, and tell the GUI the person is no
+                        // longer being waited for.
+                        // Service startup gets its own allowance after the
+                        // person answered, within an overall bound.
+                        deadline = (Instant::now() + READY_TIMEOUT)
+                            .min(started + AUTHORIZATION_TIMEOUT + READY_TIMEOUT);
+                        println!("WAYEXPAND_SETUP_PROGRESS=service_starting");
+                        announced_authorization = false;
                     }
                     last_reason = reason;
                 }
@@ -672,6 +1170,14 @@ pub(crate) fn wait_for_route_ready(service: &str, expected: &ExpectedSetupRoute)
 mod tests {
     use super::*;
 
+    fn parse_manager_environment(output: &str) -> BTreeMap<String, String> {
+        output
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+    }
+
     fn session<'a>(values: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| {
             values
@@ -679,6 +1185,142 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| (*value).to_owned())
         }
+    }
+
+    #[test]
+    fn show_environment_quoting_is_decoded_exactly() {
+        let output = concat!(
+            "PLAIN=/run/user/1000/wayland-0\n",
+            "SPACED=\"/home/u/My Config/a\\\"b\\\\c\\$d\"\n",
+            "CONTROL=$'tab\\there\\nnew\\x41\\101\\303\\274\\u00e9\\'q\\\\'\n",
+        );
+        let manager = parse_show_environment(output).unwrap();
+        assert_eq!(manager["PLAIN"], "/run/user/1000/wayland-0");
+        assert_eq!(manager["SPACED"], "/home/u/My Config/a\"b\\c$d");
+        assert_eq!(manager["CONTROL"], "tab\there\nnewAAüé'q\\");
+        // Forms that cannot be decoded with certainty are refused.
+        assert_eq!(parse_show_environment("X=$'\\z'\n"), None);
+        assert_eq!(parse_show_environment("X=$'unterminated\n"), None);
+        assert_eq!(parse_show_environment("X=a'b\n"), None);
+        assert_eq!(parse_show_environment("X=$'\\377'\n"), None);
+    }
+
+    #[test]
+    fn the_manager_environment_is_read_with_exact_values() {
+        // busctl's JSON form, for values `show-environment` would escape.
+        let output = r#"{"type":"as","data":["WAYLAND_DISPLAY=wayland-0","WAYEXPAND_CONFIG=/home/u/My \"Config\"/a\\b/ünï\tx.toml","EMPTY="]}"#;
+        let manager = parse_manager_environment_json(output).unwrap();
+        assert_eq!(manager["WAYLAND_DISPLAY"], "wayland-0");
+        assert_eq!(
+            manager["WAYEXPAND_CONFIG"],
+            "/home/u/My \"Config\"/a\\b/ünï\tx.toml"
+        );
+        assert_eq!(manager["EMPTY"], "");
+        assert_eq!(parse_manager_environment_json("WAYLAND_DISPLAY=x"), None);
+        assert_eq!(
+            parse_manager_environment_json(r#"{"type":"s","data":"x"}"#),
+            None
+        );
+    }
+
+    fn units(states: &[(&'static str, &str, &str)]) -> Vec<(&'static str, String, String)> {
+        states
+            .iter()
+            .map(|(unit, file, active)| (*unit, (*file).to_owned(), (*active).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn the_login_integration_recovers_only_the_selected_failed_route() {
+        let failed = units(&[
+            ("wayexpand.service", "disabled", "inactive"),
+            ("wayexpand-input-method.service", "enabled", "failed"),
+            ("wayexpand-evdev.service", "disabled", "failed"),
+        ]);
+        // Recovered even when no variable changed.
+        assert_eq!(
+            login_route_action(&failed, false),
+            LoginRouteAction::Recover("wayexpand-input-method.service")
+        );
+        let running = units(&[("wayexpand-evdev.service", "enabled", "active")]);
+        assert_eq!(
+            login_route_action(&running, true),
+            LoginRouteAction::Restart("wayexpand-evdev.service")
+        );
+        assert_eq!(
+            login_route_action(&running, false),
+            LoginRouteAction::Leave("wayexpand-evdev.service", "active".into())
+        );
+        // A deliberately stopped route stays stopped.
+        let stopped = units(&[("wayexpand-evdev.service", "enabled", "inactive")]);
+        assert!(matches!(
+            login_route_action(&stopped, true),
+            LoginRouteAction::Leave(..)
+        ));
+        let none = units(&[("wayexpand-evdev.service", "disabled", "failed")]);
+        assert_eq!(
+            login_route_action(&none, true),
+            LoginRouteAction::NoneSelected
+        );
+        let two = units(&[
+            ("wayexpand.service", "enabled", "failed"),
+            ("wayexpand-evdev.service", "enabled-runtime", "failed"),
+        ]);
+        assert_eq!(login_route_action(&two, true), LoginRouteAction::Ambiguous);
+    }
+
+    #[test]
+    fn standalone_compositors_are_not_assumed_to_run_xdg_autostart() {
+        assert_eq!(
+            autostart_support(Some("sway"), false),
+            AutostartSupport::NotDetected
+        );
+        assert_eq!(
+            autostart_support(Some("Hyprland"), false),
+            AutostartSupport::NotDetected
+        );
+        assert_eq!(
+            autostart_support(None, false),
+            AutostartSupport::NotDetected
+        );
+        assert!(matches!(
+            autostart_support(Some("sway"), true),
+            AutostartSupport::Processed(_)
+        ));
+        assert!(matches!(
+            autostart_support(Some("ubuntu:GNOME"), false),
+            AutostartSupport::Processed(_)
+        ));
+        assert!(matches!(
+            autostart_support(Some("KDE"), false),
+            AutostartSupport::Processed(_)
+        ));
+        let sway = compositor_startup_line(
+            wayexpand_backend_selection::Compositor::Sway,
+            "/usr/bin/wayexpand",
+        )
+        .unwrap();
+        assert!(sway.ends_with("exec /usr/bin/wayexpand setup --sync-session"));
+    }
+
+    #[test]
+    fn persistence_is_verified_only_by_a_successful_run_after_installation() {
+        let status = |installed, last_run, installed_at| LoginIntegrationStatus {
+            installed,
+            last_run,
+            installed_at,
+        };
+        assert!(status(true, Some((200, true)), Some(100)).verified());
+        assert!(!status(true, Some((50, true)), Some(100)).verified());
+        assert!(!status(true, Some((200, false)), Some(100)).verified());
+        assert!(!status(true, None, Some(100)).verified());
+        assert!(!status(false, Some((200, true)), Some(100)).verified());
+        assert_eq!(
+            parse_login_sync_record("1700 succeeded\n"),
+            Some((1700, true))
+        );
+        assert_eq!(parse_login_sync_record("1700 failed"), Some((1700, false)));
+        assert_eq!(parse_login_sync_record("1700 maybe"), None);
     }
 
     #[test]
@@ -867,8 +1509,10 @@ mod tests {
             route_id: "input-method-v2".into(),
             backend: "input-method-v2".into(),
             config_path: "/home/user/.config/wayexpand/expansions.toml".into(),
-            build_commit: crate::build_info::COMMIT.into(),
-            build_version: crate::build_info::VERSION.into(),
+            // A fixed identity: a build without git metadata (the clean
+            // source build) has an unknown commit, which never matches.
+            build_commit: "0123456789ab".into(),
+            build_version: "1.3.7-dev+0123456789ab".into(),
         }
     }
 

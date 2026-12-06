@@ -23,9 +23,31 @@ All notable changes to WayExpand are documented here.
   back imports if a later environment update fails. Users can explicitly
   install or remove a reversible XDG login integration with
   `wayexpand setup --persist-session-environment` and
-  `--remove-session-integration`; this also restarts an active route after
-  session variables change. Before, setup could recommend input-method-v2
-  from its own environment while the service could not reach the same display.
+  `--remove-session-integration`, or from the GUI once the first expansion
+  works. At login it restarts the route the person enabled if session
+  variables changed, and starts it again if it had failed, without ever
+  starting another route. Where the session does not appear to run XDG
+  autostart entries (standalone compositors), setup prints the line for the
+  compositor's own startup configuration instead of editing it, and
+  `--session-integration-status` reports whether the integration has been
+  seen running since it was installed. Before, setup could recommend
+  input-method-v2 from its own environment while the service could not reach
+  the same display.
+- A route switch by setup is a journaled transaction. Setup records each
+  change (the systemd user environment, the unit's enablement, its restart)
+  before making it, and a failure or cancellation reverses exactly those
+  changes: the attempted unit is stopped and its enablement restored, the
+  previous environment is put back with its exact values, and only then is
+  the previously active service started again and checked to serve its
+  previous route. A failure before the first change touches nothing. The GUI
+  asks setup to stop and waits for this rollback, on cancel and on timeout,
+  instead of killing it; a run killed anyway is finished by the next setup
+  run or `wayexpand setup --recover`. The manager environment is read over
+  D-Bus, or decoded from `systemctl --user show-environment`, so values with
+  spaces, quotes, backslashes or non-ASCII characters are restored exactly.
+  Time spent answering a desktop permission prompt no longer counts against
+  the GUI's setup deadline, and the GUI drops the permission message once
+  the prompt is answered.
 - COSMIC output that types or pastes (the virtual keyboard, uinput and
   paste routes) works again. Withholding COSMIC's app identity also dropped
   the window's opaque identifier, so the daemon saw no window at all: it
