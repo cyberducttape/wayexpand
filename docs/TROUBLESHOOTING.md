@@ -597,8 +597,8 @@ systemctl --user show-environment | grep -E 'SWAYSOCK|HYPRLAND_INSTANCE_SIGNATUR
 `wayexpand setup --backend input-method` (or `evdev`), run from a terminal
 inside the desktop session, gives the service this session's variables for
 the current login, including `DISPLAY` and `XAUTHORITY` in X11 sessions, and
-removes stale display and compositor variables from another session. It
-prints what it changed. To keep compositor IPC variables after you log in
+removes stale display, desktop-identity and compositor variables from another
+session. It prints what it changed. To keep compositor IPC variables after you log in
 again, add one line to the compositor config:
 
 ```sh
