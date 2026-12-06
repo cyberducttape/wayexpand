@@ -9,7 +9,13 @@
 //! launcher above that toplevel owns keyboard focus, so a unique activated
 //! toplevel is not sufficient evidence for app-scoped expansion. Until the
 //! compositor exposes focused-surface identity, this tracker withholds the
-//! context and app-filtered snippets fail closed.
+//! application ID and title, so app-filtered snippets fail closed.
+//!
+//! It still reports the activated toplevel's opaque, stable identifier as
+//! the window's instance ID. That carries no application identity, but it
+//! changes whenever the activated window does, which is what lets the
+//! daemon stop an expansion in flight when focus moves and lets the final
+//! check before non-atomic output see a different window.
 //!
 //! The tracker follows the same contract as the other bridges: an initial
 //! snapshot on connect, then one update per focus change. Titles are kept
@@ -162,16 +168,32 @@ impl State {
             .toplevels
             .values()
             .filter(|toplevel| toplevel.activated);
-        let (Some(_toplevel), None) = (active.next(), active.next()) else {
+        let (Some(toplevel), None) = (active.next(), active.next()) else {
             // Nothing activated (a panel, launcher or the desktop), or an
             // ambiguous answer: report no window so filters fail closed.
             return Focused::default();
         };
         // An activated toplevel can remain active under the launcher, app
         // library or a panel popup while that surface receives keyboard
-        // input. Do not authorize app-scoped matching from this weaker signal.
+        // input. Do not authorize app-scoped matching from this weaker
+        // signal: report no app ID or title. The opaque identifier still
+        // tells focus changes apart, so in-flight output stops on one.
+        let Some(identifier) = toplevel
+            .identifier
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        else {
+            return Focused {
+                context: None,
+                identity: WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus,
+            };
+        };
         Focused {
-            context: None,
+            context: Some(WindowContext {
+                app_id: None,
+                title: None,
+                instance_id: Some(identifier.to_owned()),
+            }),
             identity: WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus,
         }
     }
@@ -674,7 +696,10 @@ mod tests {
             toplevel("firefox", "secret page", "b", true),
         ]);
         let focused = state.focused(false);
-        assert!(focused.context.is_none());
+        let context = focused.context.clone().expect("the window is identified");
+        assert_eq!(context.app_id, None, "no app identity is authorized");
+        assert_eq!(context.title, None);
+        assert_eq!(context.instance_id.as_deref(), Some("b"));
         assert_eq!(
             focused.identity,
             WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus
@@ -683,6 +708,27 @@ mod tests {
             state.focused(true),
             focused,
             "requesting titles cannot establish keyboard-target identity"
+        );
+    }
+
+    #[test]
+    fn a_focus_move_between_windows_is_still_a_change() {
+        // Without the opaque identifier every focused window would look
+        // alike, and the daemon could not stop output when focus moves.
+        let first = state_with(vec![
+            toplevel("kitty", "shell", "a", true),
+            toplevel("firefox", "page", "b", false),
+        ])
+        .focused(false);
+        let second = state_with(vec![
+            toplevel("kitty", "shell", "a", false),
+            toplevel("firefox", "page", "b", true),
+        ])
+        .focused(false);
+        assert_ne!(first, second);
+        assert_ne!(
+            first.context.and_then(|context| context.instance_id),
+            second.context.and_then(|context| context.instance_id)
         );
     }
 

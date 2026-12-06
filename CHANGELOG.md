@@ -8,21 +8,33 @@ All notable changes to WayExpand are documented here.
   `wayexpand-input-method.service` or `wayexpand-evdev.service`, setup
   restarts it and waits up to 20 seconds for the daemon to report this build,
   the requested capture source, a connected capture, an output route, no
-  policy block and a loaded configuration. Otherwise it reports `SETUP
-  RESULT: ACTION REQUIRED` with `WX-SETUP-SERVICE-001` and the reason (for
-  example another input method holding the compositor interface), instead of
-  "Enabled and started". The real-application test remains the step that
-  verifies insertion.
+  policy block, an admitted replacement and a loaded configuration. A
+  restricted application scope is reported separately so setup can continue
+  to its controlled test in a compatible application. Otherwise it reports
+  `SETUP RESULT: ACTION REQUIRED` with the reason instead of "Enabled and
+  started". The real-application test remains the step that verifies
+  insertion.
 - Setup gives the systemd user service this session's environment. Run
   inside a Wayland session, it imports `WAYLAND_DISPLAY`,
   `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, the compositor IPC variables and
-  `WAYEXPAND_SEAT` where the user manager lacks them or has other values,
-  removes compositor IPC variables this session does not set (left from
-  another session, they would select the wrong window tracker), prints what
-  it changed, and on Sway, Hyprland, niri, labwc and Wayfire prints the
-  startup line that keeps them across logins. Before, setup could recommend
-  input-method-v2 from its own environment while the service could not reach
-  the same display.
+  `WAYEXPAND_SEAT` and an explicitly configured `LIBEI_SOCKET` where the user
+  manager lacks them or has other values, and removes stale compositor
+  variables only after confirming there is one graphical session. It rolls
+  back imports if a later environment update fails. Users can explicitly
+  install or remove a reversible XDG login integration with
+  `wayexpand setup --persist-session-environment` and
+  `--remove-session-integration`; this also restarts an active route after
+  session variables change. Before, setup could recommend input-method-v2
+  from its own environment while the service could not reach the same display.
+- COSMIC output that types or pastes (the virtual keyboard, uinput and
+  paste routes) works again. Withholding COSMIC's app identity also dropped
+  the window's opaque identifier, so the daemon saw no window at all: it
+  could not confirm the output target and blocked every such expansion, and
+  focus moving between windows went unseen. The tracker now reports that
+  identifier, with no app ID or title. App-filtered snippets still fail
+  closed on COSMIC, and output stops when focus moves. The nested COSMIC
+  e2e checks a snippet scoped to the focused app stays unexpanded in place
+  of the app-filter focus scenario.
 - Setup and the GUI find WayExpand's own programs without relying on PATH.
   `wayexpand-ibus`, the CLI the GUI runs and the GUI the GNOME picker
   shortcut starts are now looked for beside the running program first, then

@@ -535,17 +535,19 @@ is best-effort, not a verified insertion destination.
 ### ⚠️ COSMIC / cosmic-comp — EXPERIMENTAL; no certified version range
 
 The developer-run nested E2E scenario (`scripts/test-cosmic-e2e.sh`) has
-passed on cosmic-comp built from commit c911861 (2026-12-04): the 15
-simulated-capture scenarios with wlroots virtual-keyboard output, and the 4
-input-method-v2 scenarios (expansion, key pass-through, password and PIN
-refusal). It uses simulated keyboards and does not certify physical
+passed on cosmic-comp built from commit c911861: the 4 input-method-v2
+scenarios (expansion, key pass-through, password and PIN refusal) on
+2026-12-04, and the 15 simulated-capture scenarios with wlroots
+virtual-keyboard output on 2026-12-05, after app identity was withheld
+(`app-filter-withheld-identity` replaces `app-filter-follows-focus`). It uses simulated keyboards and does not certify physical
 keyboards, real applications or a full COSMIC session. COSMIC has no CI job.
 
 Focused-window tracking binds `ext_foreign_toplevel_list_v1` for app IDs,
 titles and stable identifiers, and `zcosmic_toplevel_info_v1` (version 2 or
 later) for each window's state. These protocols do not identify the surface
 currently receiving keyboard input. WayExpand now withholds the application
-context on COSMIC, so `app_filter`-scoped snippets fail closed. This prevents
+ID and title on COSMIC, so `app_filter`-scoped snippets fail closed; only the
+window's opaque identifier is kept, to detect focus changes during output. This prevents
 the active window beneath a launcher, app library or applet popup from
 authorizing a match. It also means app-scoped snippets are unavailable on
 COSMIC until the compositor provides stronger focused-surface evidence.
