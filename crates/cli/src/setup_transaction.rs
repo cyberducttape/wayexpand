@@ -1296,7 +1296,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(
-            crate::setup_service::login_route_action(&after, false, false),
+            crate::setup_service::login_route_action(&after, false, false, false),
             crate::setup_service::LoginRouteAction::Recover(
                 crate::route_topology::Topology::InputMethod
             )

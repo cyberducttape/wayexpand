@@ -19,6 +19,8 @@ pub(crate) enum Topology {
     /// Raw evdev capture limited to an application list (terminals or
     /// browsers), usually beside IBus.
     ScopedEvdev,
+    /// IBus captures with no systemd companion service.
+    IbusOnly,
     /// IBus captures; the control service supplies quick insertion and
     /// libei output beside it.
     IbusWithControl,
@@ -26,11 +28,12 @@ pub(crate) enum Topology {
 
 impl Topology {
     /// The service the login refresh restarts or recovers.
-    pub(crate) fn unit(self) -> &'static str {
+    pub(crate) fn unit(self) -> Option<&'static str> {
         match self {
-            Self::InputMethod => "wayexpand-input-method.service",
-            Self::GlobalEvdev | Self::ScopedEvdev => "wayexpand-evdev.service",
-            Self::IbusWithControl => "wayexpand-control.service",
+            Self::InputMethod => Some("wayexpand-input-method.service"),
+            Self::GlobalEvdev | Self::ScopedEvdev => Some("wayexpand-evdev.service"),
+            Self::IbusOnly => None,
+            Self::IbusWithControl => Some("wayexpand-control.service"),
         }
     }
 
@@ -39,6 +42,7 @@ impl Topology {
             Self::InputMethod => "the Input Method route",
             Self::GlobalEvdev => "the evdev route",
             Self::ScopedEvdev => "the application-scoped evdev route",
+            Self::IbusOnly => "the IBus engine route",
             Self::IbusWithControl => "the IBus route's control service",
         }
     }
@@ -60,13 +64,18 @@ pub(crate) enum Selection {
 }
 
 /// Choose from the enabled units and whether the evdev scope drop-in exists.
-pub(crate) fn select(enabled_units: &[&str], evdev_scoped: bool) -> Selection {
+pub(crate) fn select(
+    enabled_units: &[&str],
+    evdev_scoped: bool,
+    ibus_engine_installed: bool,
+) -> Selection {
     let enabled = TOPOLOGY_UNITS
         .iter()
         .copied()
         .filter(|unit| enabled_units.contains(unit))
         .collect::<Vec<_>>();
     match enabled.as_slice() {
+        [] if ibus_engine_installed => Selection::One(Topology::IbusOnly),
         [] => Selection::None,
         ["wayexpand-input-method.service"] => Selection::One(Topology::InputMethod),
         ["wayexpand-evdev.service"] if evdev_scoped => Selection::One(Topology::ScopedEvdev),
@@ -80,11 +89,14 @@ pub(crate) fn evdev_scoped() -> bool {
     crate::setup_ibus::terminal_drop_in().is_some_and(|path| path.exists())
 }
 
-/// How a topology's daemon is judged ready: the same checks setup applies
-/// when it starts that route, never a separate predicate.
+/// How a topology is judged ready. IBus capture is evaluated independently
+/// from its optional output/capture companion.
 pub(crate) enum ReadinessCheck {
     Route(crate::setup_service::ExpectedSetupRoute),
-    Companion(UserService),
+    Ibus {
+        companion: Option<UserService>,
+        last_engine_check: Option<(std::time::Instant, Option<String>)>,
+    },
 }
 
 impl ReadinessCheck {
@@ -94,17 +106,35 @@ impl ReadinessCheck {
                 Self::Route(crate::setup::expected_setup_route("input-method")?)
             }
             Topology::GlobalEvdev => Self::Route(crate::setup::expected_setup_route("evdev")?),
-            Topology::ScopedEvdev => Self::Companion(UserService::Evdev),
-            Topology::IbusWithControl => Self::Companion(UserService::Control),
+            Topology::ScopedEvdev => Self::Ibus {
+                companion: Some(UserService::Evdev),
+                last_engine_check: None,
+            },
+            Topology::IbusOnly => Self::Ibus {
+                companion: None,
+                last_engine_check: None,
+            },
+            Topology::IbusWithControl => Self::Ibus {
+                companion: Some(UserService::Control),
+                last_engine_check: None,
+            },
         })
     }
 
-    pub(crate) fn poll(&self, response: &str) -> ReadinessPoll<()> {
-        let status = wayexpand_core::DaemonStatus::parse(response);
-        let authorization_required = crate::setup_service::status_awaits_authorization(&status);
+    pub(crate) fn poll(&mut self, response: Option<&str>) -> ReadinessPoll<()> {
+        let status = response.map(wayexpand_core::DaemonStatus::parse);
+        let authorization_required = status
+            .as_ref()
+            .is_some_and(crate::setup_service::status_awaits_authorization);
         match self {
             Self::Route(expected) => {
-                match crate::setup_service::assess_route_status(&status, expected) {
+                let Some(status) = status.as_ref() else {
+                    return ReadinessPoll::Waiting {
+                        reason: "the daemon did not answer".into(),
+                        authorization_required: false,
+                    };
+                };
+                match crate::setup_service::assess_route_status(status, expected) {
                     RouteReadiness::Ready { .. }
                     | RouteReadiness::AwaitingCompatibleApplication { .. } => {
                         ReadinessPoll::Ready(())
@@ -121,20 +151,66 @@ impl ReadinessCheck {
                     },
                 }
             }
-            Self::Companion(service) => {
-                let problem = crate::doctor::status::status_as_json(response)
-                    .map_err(|error| error.to_string())
-                    .and_then(|json| {
-                        crate::setup_ibus::companion_readiness_error(*service, &json)
-                            .map_or(Ok(()), Err)
-                    });
-                match problem {
-                    Ok(()) => ReadinessPoll::Ready(()),
-                    Err(reason) => ReadinessPoll::Waiting {
-                        reason,
-                        authorization_required,
-                    },
+            Self::Ibus {
+                companion,
+                last_engine_check,
+            } => {
+                let scope_wait = if let Some(service) = companion {
+                    let Some(response) = response else {
+                        return ReadinessPoll::Waiting {
+                            reason: "the companion daemon did not answer".into(),
+                            authorization_required: false,
+                        };
+                    };
+                    let json = match crate::doctor::status::status_as_json(response) {
+                        Ok(json) => json,
+                        Err(error) => {
+                            return ReadinessPoll::Waiting {
+                                reason: error.to_string(),
+                                authorization_required,
+                            }
+                        }
+                    };
+                    match crate::setup_ibus::companion_readiness(*service, &json) {
+                        RouteReadiness::Ready { .. } => false,
+                        RouteReadiness::AwaitingCompatibleApplication { .. } => true,
+                        RouteReadiness::ConnectedButBlocked {
+                            reason,
+                            remediation,
+                        } => return ReadinessPoll::GaveUp(format!("{reason}; {remediation}")),
+                        RouteReadiness::Waiting { reason, .. } => {
+                            return ReadinessPoll::Waiting {
+                                reason,
+                                authorization_required,
+                            }
+                        }
+                    }
+                } else {
+                    false
+                };
+
+                // The IBus diagnostics run a small set of bounded desktop
+                // queries. Cache their result briefly instead of invoking
+                // them at the service poll rate.
+                let refresh = last_engine_check.as_ref().is_none_or(|(checked, _)| {
+                    checked.elapsed() >= std::time::Duration::from_secs(2)
+                });
+                if refresh {
+                    let error = crate::setup_ibus::ibus_engine_readiness_error(
+                        &wayexpand_backend_ibus::chain::diagnose(),
+                    );
+                    *last_engine_check = Some((std::time::Instant::now(), error));
                 }
+                if let Some((_, Some(reason))) = last_engine_check {
+                    return ReadinessPoll::Waiting {
+                        reason: reason.clone(),
+                        authorization_required: false,
+                    };
+                }
+                if scope_wait {
+                    println!("WayExpand is connected. Open one of your configured applications to test your first expansion.");
+                }
+                ReadinessPoll::Ready(())
             }
         }
     }
@@ -146,9 +222,16 @@ mod tests {
 
     #[test]
     fn the_test_harness_is_never_an_onboarding_route() {
-        assert_eq!(select(&["wayexpand.service"], false), Selection::None);
         assert_eq!(
-            select(&["wayexpand.service", "wayexpand-control.service"], false),
+            select(&["wayexpand.service"], false, false),
+            Selection::None
+        );
+        assert_eq!(
+            select(
+                &["wayexpand.service", "wayexpand-control.service"],
+                false,
+                false
+            ),
             Selection::One(Topology::IbusWithControl)
         );
     }
@@ -156,43 +239,60 @@ mod tests {
     #[test]
     fn each_setup_route_selects_its_topology() {
         assert_eq!(
-            select(&["wayexpand-input-method.service"], false),
+            select(&["wayexpand-input-method.service"], false, false),
             Selection::One(Topology::InputMethod)
         );
         assert_eq!(
-            select(&["wayexpand-evdev.service"], false),
+            select(&["wayexpand-evdev.service"], false, false),
             Selection::One(Topology::GlobalEvdev)
         );
         assert_eq!(
-            select(&["wayexpand-evdev.service"], true),
+            select(&["wayexpand-evdev.service"], true, false),
             Selection::One(Topology::ScopedEvdev)
         );
         // GNOME/KDE IBus setup enables only the control companion.
-        let ibus = select(&["wayexpand-control.service"], false);
+        let ibus = select(&["wayexpand-control.service"], false, false);
         assert_eq!(ibus, Selection::One(Topology::IbusWithControl));
         assert_eq!(
             Topology::IbusWithControl.unit(),
-            "wayexpand-control.service"
+            Some("wayexpand-control.service")
         );
         assert_eq!(
             select(
                 &["wayexpand-control.service", "wayexpand-evdev.service"],
-                true
+                true,
+                false
             ),
             Selection::Ambiguous
         );
-        assert_eq!(select(&[], true), Selection::None);
+        assert_eq!(select(&[], true, false), Selection::None);
+        let ibus_only = ReadinessCheck::for_topology(Topology::IbusOnly).unwrap();
+        assert!(matches!(
+            ibus_only,
+            ReadinessCheck::Ibus {
+                companion: None,
+                ..
+            }
+        ));
+        assert_eq!(select(&[], false, true), Selection::One(Topology::IbusOnly));
+        assert_eq!(Topology::IbusOnly.unit(), None);
     }
 
     #[test]
     fn a_companion_is_ready_only_by_the_companion_checks() {
-        let check = ReadinessCheck::Companion(UserService::Control);
+        let mut check = ReadinessCheck::Ibus {
+            companion: Some(UserService::Control),
+            last_engine_check: None,
+        };
         // A different route's daemon (input method) does not satisfy the
         // IBus control companion's checks.
         let other = format!(
             "running\nstatus_schema={}\nsource=input-method\nbackend=input-method-v2\nstate=connected\nroute_available=true\n",
             wayexpand_core::CONTROL_STATUS_SCHEMA
         );
-        assert!(matches!(check.poll(&other), ReadinessPoll::Waiting { .. }));
+        assert!(matches!(
+            check.poll(Some(&other)),
+            ReadinessPoll::Waiting { .. }
+        ));
     }
 }

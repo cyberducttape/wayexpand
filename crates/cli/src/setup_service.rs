@@ -582,6 +582,7 @@ pub(crate) enum LoginRouteAction {
 pub(crate) fn login_route_action(
     states: &[(&'static str, String, String)],
     evdev_scoped: bool,
+    ibus_engine_installed: bool,
     environment_changed: bool,
 ) -> LoginRouteAction {
     let enabled = states
@@ -591,14 +592,18 @@ pub(crate) fn login_route_action(
         })
         .map(|(unit, _, _)| *unit)
         .collect::<Vec<_>>();
-    let topology = match crate::route_topology::select(&enabled, evdev_scoped) {
-        Selection::None => return LoginRouteAction::NoneSelected,
-        Selection::Ambiguous => return LoginRouteAction::Ambiguous,
-        Selection::One(topology) => topology,
+    let topology =
+        match crate::route_topology::select(&enabled, evdev_scoped, ibus_engine_installed) {
+            Selection::None => return LoginRouteAction::NoneSelected,
+            Selection::Ambiguous => return LoginRouteAction::Ambiguous,
+            Selection::One(topology) => topology,
+        };
+    let Some(unit) = topology.unit() else {
+        return LoginRouteAction::Leave(topology, "desktop-managed".into());
     };
     let active_state = states
         .iter()
-        .find(|(unit, _, _)| *unit == topology.unit())
+        .find(|(candidate, _, _)| *candidate == unit)
         .map(|(_, _, active)| active.as_str())
         .unwrap_or_default();
     match active_state {
@@ -653,14 +658,17 @@ pub(crate) fn sync_session_and_restart() -> Result<()> {
     result.map(|_| ())
 }
 
-/// What a login refresh achieved. Only [`LoginOutcome::ServiceReady`] is
-/// evidence that WayExpand works after login; the others only show that
-/// the integration ran.
+/// What a login refresh achieved. A ready service or healthy desktop-managed
+/// IBus engine proves its route is configured and connected; neither claims
+/// that a real application accepted an expansion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoginOutcome {
     /// The selected route's daemon is this build, has loaded the
     /// configuration and has an output route.
     ServiceReady,
+    /// IBus has no companion unit; its engine is registered, selected, live,
+    /// and using the expected healthy configuration.
+    IbusEngineReady,
     /// A route was started or left running, but its daemon did not become
     /// ready in time.
     ServiceNotReady,
@@ -678,6 +686,7 @@ impl LoginOutcome {
     fn record_word(self) -> &'static str {
         match self {
             Self::ServiceReady => "service_ready",
+            Self::IbusEngineReady => "ibus_engine_ready",
             Self::ServiceNotReady => "service_not_ready",
             Self::NoGraphicalSession => "no_graphical_session",
             Self::NoRouteEnabled => "no_route_enabled",
@@ -689,6 +698,7 @@ impl LoginOutcome {
     fn from_record_word(word: &str) -> Option<Self> {
         Some(match word {
             "service_ready" => Self::ServiceReady,
+            "ibus_engine_ready" => Self::IbusEngineReady,
             "service_not_ready" => Self::ServiceNotReady,
             "no_graphical_session" => Self::NoGraphicalSession,
             "no_route_enabled" => Self::NoRouteEnabled,
@@ -701,7 +711,8 @@ impl LoginOutcome {
     fn describe(self) -> &'static str {
         match self {
             Self::ServiceReady => "ran; the WayExpand service was ready (this build, configuration loaded, output available)",
-            Self::ServiceNotReady => "ran, but the WayExpand service did not become ready",
+            Self::IbusEngineReady => "ran; the desktop-managed IBus engine was selected and healthy (application insertion was not tested)",
+            Self::ServiceNotReady => "ran, but the WayExpand route did not become ready",
             Self::NoGraphicalSession => "ran outside a graphical session and did nothing",
             Self::NoRouteEnabled => "ran, but no WayExpand route is enabled",
             Self::Failed => "failed",
@@ -715,21 +726,22 @@ impl LoginOutcome {
 /// configuration, or the companion checks), allowing time for a desktop
 /// permission prompt. A daemon serving another route never satisfies them.
 fn wait_for_login_route(topology: Topology) -> Result<LoginOutcome> {
-    let check = crate::route_topology::ReadinessCheck::for_topology(topology)?;
+    let mut check = crate::route_topology::ReadinessCheck::for_topology(topology)?;
     let unit = topology.unit();
     let outcome = wait_for_readiness(|| {
-        if unit_failed(unit) {
+        if unit.is_some_and(unit_failed) {
             return ReadinessPoll::GaveUp("the service exited".to_owned());
         }
         match crate::doctor::status::read_daemon_status() {
-            Ok(response) => check.poll(&response),
-            Err(_) => ReadinessPoll::Waiting {
-                reason: "the daemon did not answer".to_owned(),
-                authorization_required: false,
-            },
+            Ok(response) => check.poll(Some(&response)),
+            Err(_) => check.poll(None),
         }
     })?;
     Ok(match outcome {
+        Ok(()) if topology == Topology::IbusOnly => {
+            println!("The WayExpand IBus engine is selected and healthy. Application insertion is not tested at login; try an expansion in a normal text field.");
+            LoginOutcome::IbusEngineReady
+        }
         Ok(()) => {
             println!("{} is ready.", topology.describe());
             LoginOutcome::ServiceReady
@@ -753,6 +765,7 @@ fn sync_session_and_recover() -> Result<LoginOutcome> {
     let topology = match login_route_action(
         &capture_route_states()?,
         crate::route_topology::evdev_scoped(),
+        wayexpand_backend_ibus::engine_installed(),
         changed,
     ) {
         LoginRouteAction::NoneSelected => {
@@ -763,7 +776,7 @@ fn sync_session_and_recover() -> Result<LoginOutcome> {
             bail!("more than one WayExpand route is enabled, so the login integration started none of them; run `wayexpand setup` to choose one");
         }
         LoginRouteAction::Restart(topology) => {
-            let unit = topology.unit();
+            let unit = topology.unit().expect("service topology has a unit");
             if !crate::setup::run_setup_command("systemctl", &["--user", "restart", unit])?
                 .success()
             {
@@ -773,7 +786,7 @@ fn sync_session_and_recover() -> Result<LoginOutcome> {
             topology
         }
         LoginRouteAction::Recover(topology) => {
-            let unit = topology.unit();
+            let unit = topology.unit().expect("service topology has a unit");
             // reset-failed clears the start-limit counter that a unit which
             // started too early in the login has exhausted.
             let _ = crate::setup::run_setup_command("systemctl", &["--user", "reset-failed", unit]);
@@ -785,8 +798,12 @@ fn sync_session_and_recover() -> Result<LoginOutcome> {
             topology
         }
         LoginRouteAction::Leave(topology, state) => {
-            println!("{} is {state}; left it as it is.", topology.unit());
-            if state != "active" && state != "activating" {
+            if topology == Topology::IbusOnly {
+                println!("IBus is managed by the desktop; checking its selected engine without changing your input source.");
+            } else {
+                println!("{} is {state}; left it as it is.", topology.unit().unwrap());
+            }
+            if topology != Topology::IbusOnly && state != "active" && state != "activating" {
                 // Deliberately stopped: there is no running route to verify.
                 return Ok(LoginOutcome::ServiceNotReady);
             }
@@ -955,7 +972,7 @@ impl LoginIntegrationStatus {
         self.installed
             && matches!(
                 (self.last_run, self.installed_at),
-                (Some((ran, LoginOutcome::ServiceReady)), Some(at)) if ran >= at
+                (Some((ran, LoginOutcome::ServiceReady | LoginOutcome::IbusEngineReady)), Some(at)) if ran >= at
             )
     }
 }
@@ -1177,7 +1194,7 @@ pub(crate) fn assess_route_status(
     }
 }
 
-fn unit_failed(service: &str) -> bool {
+pub(crate) fn unit_failed(service: &str) -> bool {
     crate::setup_ibus::command_output("systemctl", &["--user", "is-failed", service])
         .is_some_and(|state| state.trim() == "failed")
 }
@@ -1443,31 +1460,31 @@ mod tests {
         ]);
         // Recovered even when no variable changed.
         assert_eq!(
-            login_route_action(&failed, false, false),
+            login_route_action(&failed, false, false, false),
             LoginRouteAction::Recover(Topology::InputMethod)
         );
         let running = units(&[("wayexpand-evdev.service", "enabled", "active")]);
         assert_eq!(
-            login_route_action(&running, false, true),
+            login_route_action(&running, false, false, true),
             LoginRouteAction::Restart(Topology::GlobalEvdev)
         );
         assert_eq!(
-            login_route_action(&running, true, true),
+            login_route_action(&running, true, false, true),
             LoginRouteAction::Restart(Topology::ScopedEvdev)
         );
         assert_eq!(
-            login_route_action(&running, false, false),
+            login_route_action(&running, false, false, false),
             LoginRouteAction::Leave(Topology::GlobalEvdev, "active".into())
         );
         // A deliberately stopped route stays stopped.
         let stopped = units(&[("wayexpand-evdev.service", "enabled", "inactive")]);
         assert!(matches!(
-            login_route_action(&stopped, false, true),
+            login_route_action(&stopped, false, false, true),
             LoginRouteAction::Leave(..)
         ));
         let none = units(&[("wayexpand-evdev.service", "disabled", "failed")]);
         assert_eq!(
-            login_route_action(&none, false, true),
+            login_route_action(&none, false, false, true),
             LoginRouteAction::NoneSelected
         );
         let two = units(&[
@@ -1475,7 +1492,7 @@ mod tests {
             ("wayexpand-evdev.service", "enabled-runtime", "failed"),
         ]);
         assert_eq!(
-            login_route_action(&two, true, true),
+            login_route_action(&two, true, false, true),
             LoginRouteAction::Ambiguous
         );
     }
@@ -1490,8 +1507,16 @@ mod tests {
             ("wayexpand-control.service", "enabled", "failed"),
         ]);
         assert_eq!(
-            login_route_action(&ibus, false, false),
+            login_route_action(&ibus, false, false, false),
             LoginRouteAction::Recover(Topology::IbusWithControl)
+        );
+        assert_eq!(
+            login_route_action(&[], false, true, false),
+            LoginRouteAction::Leave(Topology::IbusOnly, "desktop-managed".into())
+        );
+        assert_eq!(
+            login_route_action(&[], false, false, false),
+            LoginRouteAction::NoneSelected
         );
     }
 
@@ -1538,6 +1563,7 @@ mod tests {
             installed_at,
         };
         assert!(status(true, Some((200, ServiceReady)), Some(100)).verified());
+        assert!(status(true, Some((200, IbusEngineReady)), Some(100)).verified());
         assert!(!status(true, Some((50, ServiceReady)), Some(100)).verified());
         // Runs that executed but did not find a ready service prove nothing.
         for outcome in [
@@ -1566,6 +1592,7 @@ mod tests {
         assert_eq!(parse_login_sync_record("1700 maybe"), None);
         for outcome in [
             ServiceReady,
+            IbusEngineReady,
             ServiceNotReady,
             NoGraphicalSession,
             NoRouteEnabled,

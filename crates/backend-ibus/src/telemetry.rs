@@ -172,6 +172,10 @@ pub struct IbusStatus {
     /// False distinguishes older status files from a real generation zero.
     #[serde(default)]
     pub config_generation_diagnostics_available: bool,
+    /// Source file used to construct this live engine's configuration store.
+    /// This is a path only; it contains no configuration content.
+    #[serde(default)]
+    pub config_active_path: Option<String>,
     /// Configuration generation currently published to newly created IBus
     /// contexts.
     #[serde(default)]
@@ -272,6 +276,7 @@ impl IbusTelemetry {
                     started_unix: now,
                     updated_unix: now,
                     config_generation_diagnostics_available: false,
+                    config_active_path: None,
                     config_generation: 0,
                     config_generation_requested: 0,
                     config_reload_outcome: ReloadOutcome::Unchanged,
@@ -321,6 +326,11 @@ impl IbusTelemetry {
                 change(field);
             }
         });
+    }
+
+    pub fn set_config_active_path(&self, path: &Path) {
+        let path = path.to_string_lossy().into_owned();
+        self.update(|state| state.status.config_active_path = Some(path));
     }
 
     pub fn set_context_diagnostics(&self, generation: u64, engines: usize, mismatches: usize) {

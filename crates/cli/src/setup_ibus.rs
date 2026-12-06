@@ -1229,31 +1229,43 @@ fn service_active(service: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-pub(crate) fn companion_readiness_error(
+pub(crate) fn companion_readiness(
     service: UserService,
     status: &serde_json::Value,
-) -> Option<String> {
+) -> crate::setup_service::RouteReadiness {
+    use crate::setup_service::RouteReadiness;
+
+    let waiting = |reason: String| RouteReadiness::Waiting {
+        reason,
+        authorization_required: false,
+    };
+    let blocked = |reason: String| RouteReadiness::ConnectedButBlocked {
+        reason,
+        remediation:
+            "run `wayexpand status --json` and resolve the reported service or configuration issue"
+                .into(),
+    };
     let expected_source = match service {
         UserService::Evdev => "evdev",
         UserService::Control => "stdin",
-        UserService::InputMethod => return Some("IBus is not a companion service".into()),
+        UserService::InputMethod => return blocked("IBus is not a companion service".into()),
     };
     let field = |name: &str| status.get(name).and_then(serde_json::Value::as_str);
     if !crate::doctor::status::status_schema_compatible(status) {
-        return Some("daemon status schema is incompatible".into());
+        return waiting("daemon status schema is incompatible".into());
     }
     if !crate::doctor::status::daemon_build_matches(field("daemon_commit"), field("daemon_version"))
     {
-        return Some("daemon build identity does not match the setup CLI".into());
+        return waiting("daemon build identity does not match the setup CLI".into());
     }
     if field("source") != Some(expected_source) {
-        return Some(format!(
+        return waiting(format!(
             "expected source {expected_source}, found {:?}",
             field("source")
         ));
     }
     if field("backend") != Some("libei") {
-        return Some(format!(
+        return waiting(format!(
             "expected libei output, found {:?}",
             field("backend")
         ));
@@ -1265,36 +1277,138 @@ pub(crate) fn companion_readiness_error(
             .is_none_or(|generation| generation == 0)
         || field("config_active_path") != Some(default_config_path().to_string_lossy().as_ref())
     {
-        return Some("expected configuration is not loaded and healthy".into());
+        return waiting("expected configuration is not loaded and healthy".into());
     }
     if field("output_connection_state") != Some("connected") || field("output_health") != Some("ok")
     {
-        return Some("libei output is not operational".into());
+        return waiting("libei output is not operational".into());
     }
     match service {
-        UserService::Evdev
+        UserService::Evdev => {
             if field("state") != Some("connected")
                 || status.get("route_available") != Some(&serde_json::Value::Bool(true))
-                || status.get("matching_available") != Some(&serde_json::Value::Bool(true))
-                || field("input_connection_state") != Some("connected") =>
-        {
-            Some("evdev capture or matching is not operational".into())
+                || field("input_connection_state") != Some("connected")
+            {
+                return waiting("evdev capture or output route is not operational".into());
+            }
+            let scoped = status.get("terminal_apps_only") == Some(&serde_json::Value::Bool(true))
+                || (status.get("raw_capture_fallback_enabled")
+                    == Some(&serde_json::Value::Bool(true))
+                    && status
+                        .get("raw_capture_app_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|count| count > 0));
+            if !scoped {
+                return blocked(
+                    "the evdev companion is not restricted to its configured application scope"
+                        .into(),
+                );
+            }
+            if status.get("matching_available") == Some(&serde_json::Value::Bool(true)) {
+                return RouteReadiness::Ready {
+                    matching_note: None,
+                };
+            }
+            let reason = field("matching_unavailable_reason").unwrap_or("unknown");
+            if matches!(
+                reason,
+                "application_scope_unknown" | "application_scope_denied"
+            ) {
+                return RouteReadiness::AwaitingCompatibleApplication {
+                    reason: if reason == "application_scope_unknown" {
+                        "the focused application's identity is not available".into()
+                    } else {
+                        "the focused application is outside the configured application scope".into()
+                    },
+                };
+            }
+            blocked(format!("evdev matching is unavailable ({reason})"))
         }
         UserService::Control if field("state") != Some("running") => {
-            Some("control service is not running".into())
+            waiting("control service is not running".into())
         }
-        _ => None,
+        _ => RouteReadiness::Ready {
+            matching_note: None,
+        },
     }
 }
 
-fn companion_status_error(service: UserService) -> Result<()> {
-    let response = crate::doctor::status::read_daemon_status()
-        .map_err(|error| anyhow::anyhow!("daemon control status is unavailable: {error}"))?;
-    let status = crate::doctor::status::status_as_json(&response)?;
-    if let Some(problem) = companion_readiness_error(service, &status) {
-        bail!("{problem}");
+#[cfg(test)]
+pub(crate) fn companion_readiness_error(
+    service: UserService,
+    status: &serde_json::Value,
+) -> Option<String> {
+    use crate::setup_service::RouteReadiness;
+    match companion_readiness(service, status) {
+        RouteReadiness::Ready { .. } | RouteReadiness::AwaitingCompatibleApplication { .. } => None,
+        RouteReadiness::ConnectedButBlocked { reason, .. }
+        | RouteReadiness::Waiting { reason, .. } => Some(reason),
     }
-    Ok(())
+}
+
+/// Verify the IBus capture side independently of any output companion. The
+/// first real-application expansion remains an explicit user test; this only
+/// requires a registered, selected, live engine on a healthy configuration.
+pub(crate) fn ibus_engine_readiness_error(
+    report: &wayexpand_backend_ibus::chain::IbusChainReport,
+) -> Option<String> {
+    use wayexpand_backend_ibus::chain::{IbusCheckState, IbusDesktop};
+
+    let mut required = vec![
+        "tools",
+        "component",
+        "manifest",
+        "manifest-scope",
+        "registered",
+        "daemon",
+        "selected",
+        "engine",
+        "config-generation",
+        "consent",
+    ];
+    match report.desktop {
+        IbusDesktop::Gnome => {
+            required.extend([
+                "gnome-session",
+                "gnome-source-registered",
+                "gnome-source-active",
+            ]);
+        }
+        IbusDesktop::KdeWayland => {
+            required.extend([
+                "desktop",
+                "toolkit-environment",
+                "desktop-shell-environment",
+            ]);
+        }
+        IbusDesktop::OtherWayland | IbusDesktop::X11 | IbusDesktop::Unknown => {}
+    }
+    required.into_iter().find_map(|id| {
+        let check = report.check(id);
+        if check.is_some_and(|check| check.state == IbusCheckState::Pass) {
+            return None;
+        }
+        Some(match check {
+            Some(check) if id == "selected" && check.state != IbusCheckState::Fail => {
+                "WayExpand is registered, but another IBus input source is selected. WayExpand left that choice unchanged; select WayExpand in the desktop input-source controls if you want it to receive typing.".into()
+            }
+            Some(check) if id == "gnome-source-active" => format!(
+                "{} — {}. WayExpand did not change the selected GNOME input source.",
+                check.title, check.detail
+            ),
+            Some(check) => format!(
+                "IBus engine readiness: {} — {}{}",
+                check.title,
+                check.detail,
+                check
+                    .fix
+                    .as_deref()
+                    .map(|fix| format!("; {fix}"))
+                    .unwrap_or_default()
+            ),
+            None => format!("IBus engine readiness did not report required check `{id}`"),
+        })
+    })
 }
 
 pub(crate) fn terminal_drop_in() -> Option<PathBuf> {
@@ -2742,25 +2856,49 @@ fn start_companion(service: UserService) -> Result<()> {
     }
     // The companion's libei output may wait on the same desktop permission
     // prompt as any other route, so it gets the same allowance.
-    use crate::setup_service::ReadinessPoll;
+    use crate::setup_service::{ReadinessPoll, RouteReadiness};
     let outcome = crate::setup_service::wait_for_readiness(|| {
+        if crate::setup_service::unit_failed(unit) {
+            return ReadinessPoll::GaveUp("the service exited".into());
+        }
         if !service_active(unit) {
             return ReadinessPoll::Waiting {
                 reason: "service is not active".to_owned(),
                 authorization_required: false,
             };
         }
-        match companion_status_error(service) {
-            Ok(()) => ReadinessPoll::Ready(()),
-            Err(error) => ReadinessPoll::Waiting {
-                reason: error.to_string(),
-                authorization_required: crate::doctor::status::read_daemon_status()
-                    .ok()
-                    .is_some_and(|response| {
-                        crate::setup_service::status_awaits_authorization(
-                            &wayexpand_core::DaemonStatus::parse(&response),
-                        )
-                    }),
+        let response = match crate::doctor::status::read_daemon_status() {
+            Ok(response) => response,
+            Err(error) => {
+                return ReadinessPoll::Waiting {
+                    reason: format!("daemon control status is unavailable: {error}"),
+                    authorization_required: false,
+                }
+            }
+        };
+        let authorization_required = crate::setup_service::status_awaits_authorization(
+            &wayexpand_core::DaemonStatus::parse(&response),
+        );
+        let status = match crate::doctor::status::status_as_json(&response) {
+            Ok(status) => status,
+            Err(error) => {
+                return ReadinessPoll::Waiting {
+                    reason: error.to_string(),
+                    authorization_required,
+                }
+            }
+        };
+        match companion_readiness(service, &status) {
+            RouteReadiness::Ready { .. } | RouteReadiness::AwaitingCompatibleApplication { .. } => {
+                ReadinessPoll::Ready(())
+            }
+            RouteReadiness::ConnectedButBlocked {
+                reason,
+                remediation,
+            } => ReadinessPoll::Failed(anyhow::anyhow!("{reason}; {remediation}")),
+            RouteReadiness::Waiting { reason, .. } => ReadinessPoll::Waiting {
+                reason,
+                authorization_required,
             },
         }
     })?;
@@ -2773,6 +2911,38 @@ fn start_companion(service: UserService) -> Result<()> {
                 ""
             }
         );
+    }
+
+    let mut checked_at: Option<std::time::Instant> = None;
+    let mut engine_error: Option<String> = None;
+    let engine_outcome = crate::setup_service::wait_for_readiness(|| {
+        if checked_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2)) {
+            engine_error = ibus_engine_readiness_error(&chain::diagnose());
+            checked_at = Some(std::time::Instant::now());
+        }
+        match &engine_error {
+            None => crate::setup_service::ReadinessPoll::Ready(()),
+            Some(reason) => crate::setup_service::ReadinessPoll::Waiting {
+                reason: reason.clone(),
+                authorization_required: false,
+            },
+        }
+    })?;
+    if let Err(reason) = engine_outcome {
+        bail!("{unit} is connected, but the IBus capture engine is not ready: {reason}; select WayExpand in the desktop input-source controls and rerun `wayexpand ibus status`");
+    }
+
+    if service == UserService::Evdev {
+        if let Ok(response) = crate::doctor::status::read_daemon_status() {
+            if let Ok(status) = crate::doctor::status::status_as_json(&response) {
+                if let crate::setup_service::RouteReadiness::AwaitingCompatibleApplication {
+                    reason,
+                } = companion_readiness(service, &status)
+                {
+                    println!("WayExpand is connected. Open one of your configured applications to test your first expansion ({reason}).");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -2922,6 +3092,9 @@ fn activate_and_verify(
                 failed.join("; ")
             );
         }
+    }
+    if let Some(readiness_error) = ibus_engine_readiness_error(&report) {
+        bail!("IBus engine readiness failed: {readiness_error}");
     }
     if let Some(failure) = report.first_failure() {
         bail!(
@@ -3513,8 +3686,114 @@ mod tests {
             "state": if source == "evdev" { "connected" } else { "running" },
             "route_available": source == "evdev",
             "matching_available": source == "evdev",
+            "matching_unavailable_reason": if source == "evdev" { "none" } else { "unknown" },
+            "terminal_apps_only": source == "evdev",
+            "raw_capture_fallback_enabled": false,
+            "raw_capture_app_count": 0,
             "input_connection_state": if source == "evdev" { "connected" } else { "unknown" },
         })
+    }
+
+    #[test]
+    fn scoped_evdev_is_ready_while_waiting_for_a_configured_application() {
+        let mut status = healthy_companion_status("evdev");
+        status["matching_available"] = false.into();
+        status["matching_unavailable_reason"] = "application_scope_denied".into();
+        status["terminal_apps_only"] = true.into();
+        assert!(matches!(
+            companion_readiness(UserService::Evdev, &status),
+            crate::setup_service::RouteReadiness::AwaitingCompatibleApplication { .. }
+        ));
+        assert_eq!(companion_readiness_error(UserService::Evdev, &status), None);
+    }
+
+    #[test]
+    fn raw_capture_application_scope_is_accepted_as_a_scoped_companion() {
+        let mut status = healthy_companion_status("evdev");
+        status["terminal_apps_only"] = false.into();
+        status["raw_capture_fallback_enabled"] = true.into();
+        status["raw_capture_app_count"] = 2.into();
+        assert!(matches!(
+            companion_readiness(UserService::Evdev, &status),
+            crate::setup_service::RouteReadiness::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn scoped_evdev_does_not_treat_pause_or_an_unconfigured_scope_as_ready() {
+        let mut status = healthy_companion_status("evdev");
+        status["matching_available"] = false.into();
+        status["matching_unavailable_reason"] = "paused".into();
+        status["terminal_apps_only"] = true.into();
+        assert!(matches!(
+            companion_readiness(UserService::Evdev, &status),
+            crate::setup_service::RouteReadiness::ConnectedButBlocked { .. }
+        ));
+
+        status["matching_unavailable_reason"] = "application_scope_denied".into();
+        status["terminal_apps_only"] = false.into();
+        assert!(matches!(
+            companion_readiness(UserService::Evdev, &status),
+            crate::setup_service::RouteReadiness::ConnectedButBlocked { .. }
+        ));
+    }
+
+    fn ready_ibus_report(desktop: chain::IbusDesktop) -> chain::IbusChainReport {
+        let ids = [
+            "tools",
+            "component",
+            "manifest",
+            "manifest-scope",
+            "registered",
+            "daemon",
+            "selected",
+            "engine",
+            "config-generation",
+            "consent",
+            "gnome-session",
+            "gnome-source-registered",
+            "gnome-source-active",
+            "desktop",
+            "toolkit-environment",
+            "desktop-shell-environment",
+        ];
+        chain::IbusChainReport {
+            desktop,
+            checks: ids
+                .into_iter()
+                .map(|id| chain::IbusCheck {
+                    id,
+                    title: id.into(),
+                    state: chain::IbusCheckState::Pass,
+                    problem_id: None,
+                    detail: "ready".into(),
+                    fix: None,
+                })
+                .collect(),
+            activity: None,
+        }
+    }
+
+    #[test]
+    fn ibus_readiness_requires_engine_selection_and_healthy_generation_but_not_a_prior_expansion() {
+        let mut report = ready_ibus_report(chain::IbusDesktop::Gnome);
+        assert_eq!(ibus_engine_readiness_error(&report), None);
+        // Field input and an actual application insertion are intentionally
+        // absent: onboarding performs those as an explicit user test.
+        report
+            .checks
+            .retain(|check| !matches!(check.id, "field-input" | "target-insertion"));
+        assert_eq!(ibus_engine_readiness_error(&report), None);
+
+        report
+            .checks
+            .iter_mut()
+            .find(|check| check.id == "selected")
+            .unwrap()
+            .state = chain::IbusCheckState::Warn;
+        assert!(ibus_engine_readiness_error(&report)
+            .unwrap()
+            .contains("selected"));
     }
 
     #[test]
@@ -3554,7 +3833,7 @@ mod tests {
         status["matching_available"] = false.into();
         assert!(companion_readiness_error(UserService::Evdev, &status)
             .unwrap()
-            .contains("capture or matching"));
+            .contains("matching is unavailable"));
     }
 
     #[test]
