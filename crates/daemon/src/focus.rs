@@ -11,6 +11,8 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 pub(crate) struct FocusState {
     previous: Option<WindowContext>,
     generation: u64,
+    identity_source: wayexpand_core::WindowIdentitySource,
+    published_identity_source: wayexpand_core::WindowIdentitySource,
 }
 
 impl FocusState {
@@ -19,6 +21,8 @@ impl FocusState {
         Self {
             previous,
             generation: 0,
+            identity_source: wayexpand_core::WindowIdentitySource::Unavailable,
+            published_identity_source: wayexpand_core::WindowIdentitySource::Unavailable,
         }
     }
 }
@@ -41,8 +45,22 @@ pub(crate) fn focus_token(window: &WindowContext) -> Option<String> {
     Some(token)
 }
 
+fn exact_target_identity(
+    token: Option<&str>,
+    source: wayexpand_core::WindowIdentitySource,
+) -> bool {
+    token.is_some_and(|token| !token.is_empty())
+        && !matches!(
+            source,
+            wayexpand_core::WindowIdentitySource::Unavailable
+                | wayexpand_core::WindowIdentitySource::LayerMayOwnKeyboardFocus
+                | wayexpand_core::WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus
+        )
+}
+
 pub(crate) fn publish_focus_snapshot(control: &ControlServer, state: &FocusState) {
     let token = state.previous.as_ref().and_then(focus_token);
+    let exact_identity = exact_target_identity(token.as_deref(), state.identity_source);
     let diagnostic_app_id = state
         .previous
         .as_ref()
@@ -50,7 +68,7 @@ pub(crate) fn publish_focus_snapshot(control: &ControlServer, state: &FocusState
         .and_then(sanitize_diagnostic_app_id);
     control.set_focus_snapshot(FocusSnapshot {
         generation: state.generation,
-        exact_window_identity: token.is_some(),
+        exact_window_identity: exact_identity,
         token,
         diagnostic_app_id,
     });
@@ -150,6 +168,11 @@ pub(crate) fn drain_pending_window_events(
 ) -> Result<()> {
     let receiver = window_tracker.as_ref().map(|tracker| &tracker.receiver);
     if let Some((window_opt, stamp)) = backend_lifecycle::drain_pending_window_events(receiver) {
+        // The tracker publishes this source immediately before sending its
+        // matching window update. Keep it paired with this event: a weak
+        // activated-toplevel identifier can invalidate output without
+        // authorizing a verified keyboard insertion target.
+        focus_state.identity_source = backend_lifecycle::window_tracker_identity_source();
         crate::status::record_window_tracker_update(window_opt.as_ref());
         // Process the new identity before moving the output guard's baseline.
         // While this event is being applied, any in-flight output still
@@ -173,10 +196,13 @@ pub(crate) fn drain_pending_window_events(
     crate::paste::update_focused_mode(engine);
     // Runs on every loop iteration: compare by reference and publish only on
     // an actual focus change.
-    if focus_state.previous.as_ref() != engine.current_window() {
+    if focus_state.previous.as_ref() != engine.current_window()
+        || focus_state.published_identity_source != focus_state.identity_source
+    {
         focus_state.previous = engine.current_window().cloned();
         focus_state.generation = focus_state.generation.wrapping_add(1);
         publish_focus_snapshot(control, focus_state);
+        focus_state.published_identity_source = focus_state.identity_source;
     }
     let focus_known = window_tracker
         .as_ref()
@@ -249,11 +275,11 @@ fn is_profile_path(
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_focus_change_before_advancing_guard, focus_token, is_profile_path, profile_path,
-        sanitize_diagnostic_app_id,
+        apply_focus_change_before_advancing_guard, exact_target_identity, focus_token,
+        is_profile_path, profile_path, sanitize_diagnostic_app_id,
     };
     use std::path::Path;
-    use wayexpand_core::{window_update_channel, FocusCheck, WindowContext};
+    use wayexpand_core::{window_update_channel, FocusCheck, WindowContext, WindowIdentitySource};
 
     #[test]
     fn focus_guard_remains_invalidated_until_engine_applies_the_new_window() {
@@ -413,5 +439,28 @@ mod tests {
             ..first.clone()
         };
         assert_ne!(focus_token(&first), focus_token(&second));
+    }
+
+    #[test]
+    fn activated_toplevel_token_invalidates_focus_but_is_not_a_verified_target() {
+        let window = WindowContext {
+            app_id: None,
+            title: None,
+            instance_id: Some("cosmic-toplevel-42".into()),
+        };
+        let token = focus_token(&window).expect("toplevel identity still tracks changes");
+
+        assert!(!exact_target_identity(
+            Some(&token),
+            WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus,
+        ));
+        assert!(!exact_target_identity(
+            Some(&token),
+            WindowIdentitySource::LayerMayOwnKeyboardFocus,
+        ));
+        assert!(exact_target_identity(
+            Some(&token),
+            WindowIdentitySource::ResourceClass,
+        ));
     }
 }
