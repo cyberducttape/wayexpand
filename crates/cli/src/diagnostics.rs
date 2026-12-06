@@ -569,6 +569,32 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     })
 }
 
+/// The startup line that gives the systemd user manager a compositor's session
+/// variables at every login, for desktops whose sessions do not export them.
+pub(crate) fn persistent_environment_line(
+    compositor: wayexpand_backend_selection::Compositor,
+) -> Option<&'static str> {
+    use wayexpand_backend_selection::Compositor;
+    Some(match compositor {
+        Compositor::Sway => {
+            "exec systemctl --user import-environment SWAYSOCK WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"
+        }
+        Compositor::Hyprland => {
+            "exec-once = systemctl --user import-environment HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"
+        }
+        Compositor::Niri => {
+            "spawn-sh-at-startup \"systemctl --user import-environment NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP\""
+        }
+        Compositor::Labwc => {
+            "systemctl --user import-environment LABWC_PID WAYLAND_DISPLAY XDG_CURRENT_DESKTOP (in ~/.config/labwc/autostart)"
+        }
+        Compositor::Wayfire => {
+            "under [autostart] in wayfire.ini: env = systemctl --user import-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"
+        }
+        _ => return None,
+    })
+}
+
 /// Sway, Hyprland and niri focus tracking reads the compositor's IPC socket,
 /// and the service recognizes labwc by its PID or desktop name and Wayfire by
 /// its desktop name; the WayExpand user service finds these only through
