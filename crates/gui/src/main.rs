@@ -123,6 +123,7 @@ fn route_recommendation(
         RouteBackend::Evdev => wayexpand_core::BackendKind::Evdev,
         RouteBackend::Libei => wayexpand_core::BackendKind::Libei,
         RouteBackend::WlrootsVirtualKeyboard => wayexpand_core::BackendKind::WlrootsVirtualKeyboard,
+        RouteBackend::Uinput => wayexpand_core::BackendKind::Uinput,
         RouteBackend::Xtest => wayexpand_core::BackendKind::Xtest,
     };
     let planned = route_plan.and_then(|plan| {
@@ -372,6 +373,22 @@ fn route_component_state(
             },
         ),
         RouteBackend::WlrootsVirtualKeyboard => BackendState::NotImplemented,
+        RouteBackend::Uinput if !capture => capabilities.map_or_else(
+            || {
+                probed_state(wayexpand_core::BackendKind::Uinput)
+                    .unwrap_or(BackendState::Implemented)
+            },
+            |capabilities| {
+                if !capabilities.has_keyboard_layout_provider {
+                    BackendState::Unavailable
+                } else if capabilities.has_uinput {
+                    BackendState::Available
+                } else {
+                    BackendState::RequiresPermission
+                }
+            },
+        ),
+        RouteBackend::Uinput => BackendState::NotImplemented,
         RouteBackend::Xtest if !capture => capabilities.map_or_else(
             || {
                 probed_state(wayexpand_core::BackendKind::Xtest)
