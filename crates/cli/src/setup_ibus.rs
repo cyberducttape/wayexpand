@@ -1998,11 +1998,12 @@ fn transaction_rollback_summary(report: TransactionRollback) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct OriginalServiceState {
     service: UserService,
     installed: bool,
     enabled: bool,
+    unit_file_state: String,
     active: bool,
 }
 
@@ -2012,6 +2013,15 @@ impl OriginalServiceState {
             service,
             installed: state.installed,
             enabled: state.enabled,
+            unit_file_state: if state.unit_file_state.is_empty() {
+                if state.enabled {
+                    "enabled".into()
+                } else {
+                    "disabled".into()
+                }
+            } else {
+                state.unit_file_state
+            },
             active: state.active,
         }
     }
@@ -2076,15 +2086,18 @@ impl SessionSnapshot {
             let actual = restored.state(original.service);
             if actual.installed != original.installed
                 || actual.enabled != original.enabled
+                || actual.unit_file_state != original.unit_file_state
                 || actual.active != original.active
             {
                 failures.push(format!(
-                    "{} expected installed={}, enabled={}, active={} but found installed={}, enabled={}, active={}",
+                    "{} expected installed={}, enablement={}, enabled={}, active={} but found installed={}, enablement={}, enabled={}, active={}",
                     original.service.unit(),
                     original.installed,
+                    original.unit_file_state,
                     original.enabled,
                     original.active,
                     actual.installed,
+                    actual.unit_file_state,
                     actual.enabled,
                     actual.active
                 ));
@@ -2118,13 +2131,15 @@ impl SessionSnapshot {
                 continue;
             }
             let unit = original.service.unit();
-            let enable_action = if original.enabled {
-                "enable"
-            } else {
-                "disable"
-            };
-            if !run("systemctl", &["--user", enable_action, unit]) {
-                failures.push(format!("{unit} enabled={}", original.enabled));
+            if let Some(commands) =
+                crate::setup_transaction::enablement_commands(unit, &original.unit_file_state)
+            {
+                for arguments in commands {
+                    let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+                    if !run("systemctl", &arguments) {
+                        failures.push(format!("{unit} enablement={}", original.unit_file_state));
+                    }
+                }
             }
             let active_action = if original.active { "start" } else { "stop" };
             if !run("systemctl", &["--user", active_action, unit]) {
@@ -2763,33 +2778,83 @@ fn start_companion(service: UserService) -> Result<()> {
 }
 
 /// Stop capture daemons that would expand everywhere next to IBus.
+fn ibus_companion_is(service: UserService, companion: CompanionService) -> bool {
+    matches!(
+        (service, companion),
+        (UserService::Evdev, CompanionService::Terminals)
+            | (UserService::Control, CompanionService::Control)
+    )
+}
+
+fn ibus_services_to_disable(
+    inventory: &ServiceInventory,
+    companion: CompanionService,
+) -> Vec<(UserService, crate::services::UnitState)> {
+    UserService::ALL
+        .into_iter()
+        .filter(|service| !ibus_companion_is(*service, companion))
+        .filter_map(|service| {
+            let state = inventory.state(service);
+            (state.installed && (state.enabled || state.active)).then_some((service, state))
+        })
+        .collect()
+}
+
+fn disable_competing_unit(
+    service: UserService,
+    state: &crate::services::UnitState,
+    mut run: impl FnMut(&[&str]) -> Result<bool>,
+) -> Result<()> {
+    let unit = service.unit();
+    if state.active {
+        let command = if state.enabled {
+            vec!["--user", "disable", "--now", unit]
+        } else {
+            vec!["--user", "stop", unit]
+        };
+        if !run(&command)? {
+            bail!("could not stop {unit}");
+        }
+    } else if !run(&["--user", "disable", unit])? {
+        bail!("could not disable inactive but enabled {unit}");
+    }
+    // `enabled-runtime` is a real next-login topology choice. Clear both
+    // scopes for enabled units; this also removes a runtime override when
+    // systemd reports only persistent enablement.
+    if state.enabled && !run(&["--user", "disable", "--runtime", unit])? {
+        bail!("could not remove runtime enablement for {unit}");
+    }
+    Ok(())
+}
+
+/// Reconcile every installed daemon to the IBus companion topology. This
+/// includes inactive-but-enabled services and the control-only unit, whose
+/// Conflicts= relationship stops it at runtime but does not disable it.
 fn stop_global_capture(options: IbusSetupOptions, companion: CompanionService) -> Result<()> {
-    for service in [UserService::Evdev, UserService::InputMethod] {
+    let inventory = ServiceInventory::probe();
+    for (service, state) in ibus_services_to_disable(&inventory, companion) {
         let unit = service.unit();
-        if !service_active(unit) {
-            continue;
+        if state.active {
+            println!("  {unit} conflicts with the selected IBus setup and is currently active.");
+        } else {
+            println!(
+                "  {unit} is inactive but enabled; disabling it prevents a second route starting at login."
+            );
         }
-        // The app-scoped evdev daemon is the companion, not a conflict.
-        if service == UserService::Evdev && companion == CompanionService::Terminals {
-            continue;
-        }
-        println!(
-            "  {unit} captures keys in every app; with IBus active, snippets would expand twice."
-        );
-        let stop = options.assume_yes
+        let stop = !state.active
+            || options.assume_yes
             || prompt_yes_no(&format!("  Stop and disable {unit}? [Y/n] "), true)?;
         if stop {
-            let result = run_setup_command("systemctl", &["--user", "disable", "--now", unit])?;
-            if !result.success() {
-                bail!("could not stop and disable {unit}; refusing to activate IBus beside an active capture route");
-            }
+            disable_competing_unit(service, &state, |arguments| {
+                run_setup_command("systemctl", arguments).map(|status| status.success())
+            })?;
             let after = ServiceInventory::probe().state(service);
             if after.active || after.enabled {
-                bail!("{unit} did not become inactive and disabled; refusing to activate IBus beside an active capture route");
+                bail!("{unit} did not become inactive and disabled; refusing to activate the selected IBus topology");
             }
-            step(&format!("Stopped {unit}"));
+            step(&format!("Disabled conflicting service {unit}"));
         } else {
-            bail!("{unit} would expand snippets a second time beside IBus; stop it or use `--terminals`");
+            bail!("{unit} conflicts with the selected IBus topology; stop it or cancel setup");
         }
     }
     Ok(())
@@ -3165,6 +3230,97 @@ fn setup_route_failure_problem_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn enabled_service(active: bool, unit_file_state: &str) -> (UserService, UnitState) {
+        (
+            UserService::Control,
+            UnitState {
+                installed: true,
+                enabled: true,
+                unit_file_state: unit_file_state.into(),
+                active,
+                failed: false,
+            },
+        )
+    }
+
+    #[test]
+    fn ibus_service_topology_disables_inactive_enabled_conflicts_but_keeps_its_companion() {
+        let inventory = ServiceInventory::from_states(vec![
+            (
+                UserService::InputMethod,
+                UnitState {
+                    installed: true,
+                    enabled: true,
+                    unit_file_state: "enabled".into(),
+                    active: false,
+                    failed: false,
+                },
+            ),
+            (
+                UserService::Evdev,
+                UnitState {
+                    installed: true,
+                    enabled: true,
+                    unit_file_state: "enabled-runtime".into(),
+                    active: false,
+                    failed: false,
+                },
+            ),
+            enabled_service(false, "enabled"),
+        ]);
+
+        let control_topology = ibus_services_to_disable(&inventory, CompanionService::Control);
+        assert_eq!(
+            control_topology
+                .iter()
+                .map(|(service, _)| *service)
+                .collect::<Vec<_>>(),
+            [UserService::InputMethod, UserService::Evdev]
+        );
+        let terminal_topology = ibus_services_to_disable(&inventory, CompanionService::Terminals);
+        assert_eq!(
+            terminal_topology
+                .iter()
+                .map(|(service, _)| *service)
+                .collect::<Vec<_>>(),
+            [UserService::InputMethod, UserService::Control]
+        );
+    }
+
+    #[test]
+    fn disabling_an_inactive_enabled_competitor_clears_both_enablement_scopes() {
+        let state = UnitState {
+            installed: true,
+            enabled: true,
+            unit_file_state: "enabled-runtime".into(),
+            active: false,
+            failed: false,
+        };
+        let mut calls = Vec::new();
+        disable_competing_unit(UserService::InputMethod, &state, |arguments| {
+            calls.push(
+                arguments
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect::<Vec<_>>(),
+            );
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["--user", "disable", "wayexpand-input-method.service"],
+                vec![
+                    "--user",
+                    "disable",
+                    "--runtime",
+                    "wayexpand-input-method.service"
+                ],
+            ]
+        );
+    }
 
     #[test]
     fn private_staging_manifest_is_removed_when_scope_ends() {
@@ -3846,6 +4002,7 @@ replacement = "y"
                 UnitState {
                     installed: true,
                     enabled: false,
+                    unit_file_state: "disabled".into(),
                     active: true,
                     failed: false,
                 },
@@ -3855,6 +4012,7 @@ replacement = "y"
                 UnitState {
                     installed: true,
                     enabled: true,
+                    unit_file_state: "enabled-runtime".into(),
                     active: false,
                     failed: false,
                 },
@@ -3902,11 +4060,18 @@ replacement = "y"
         assert!(failures.is_empty(), "rollback failures: {failures:?}");
 
         assert_eq!(
-            &actions[..4],
+            &actions[..6],
             [
                 (
                     "systemctl".into(),
                     vec!["--user", "disable", "wayexpand-evdev.service"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                (
+                    "systemctl".into(),
+                    vec!["--user", "disable", "--runtime", "wayexpand-evdev.service"]
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
@@ -3920,7 +4085,14 @@ replacement = "y"
                 ),
                 (
                     "systemctl".into(),
-                    vec!["--user", "enable", "wayexpand-control.service"]
+                    vec!["--user", "disable", "wayexpand-control.service"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                (
+                    "systemctl".into(),
+                    vec!["--user", "enable", "--runtime", "wayexpand-control.service"]
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
@@ -3935,7 +4107,7 @@ replacement = "y"
             ]
         );
         assert_eq!(
-            &actions[4..],
+            &actions[6..],
             [
                 (
                     "kwriteconfig6".into(),

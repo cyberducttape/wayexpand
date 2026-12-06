@@ -493,6 +493,9 @@ fn start_route_service(service: &str, expected_source: &str) -> Result<()> {
                 transaction,
                 error.context("setup could not record that the switch completed"),
             ),
+            CommitOutcome::DurabilityUncertain(error) => Err(error).context(
+                "the committed setup record became visible, but storage could not confirm its durability; no rollback was attempted because recovery may already see the commit. Run `wayexpand setup --recover` before switching routes",
+            ),
         },
         Err(original) => roll_back_cancelled(transaction, original),
     }

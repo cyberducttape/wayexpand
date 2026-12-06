@@ -453,14 +453,49 @@ fn sync_directory(directory: &Path) -> Result<()> {
 /// flush it, rename it over the journal, then flush the directory. Only
 /// after this returns may setup make the change the journal announces.
 fn write_journal_at(path: &Path, journal: &RouteJournal) -> Result<()> {
+    write_journal_at_with(path, journal, sync_directory).map_err(anyhow::Error::from)
+}
+
+#[derive(Debug)]
+enum JournalWriteError {
+    BeforeVisible(anyhow::Error),
+    VisibleNotDurable(anyhow::Error),
+}
+
+impl std::fmt::Display for JournalWriteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeVisible(error) => write!(formatter, "journal was not replaced: {error}"),
+            Self::VisibleNotDurable(error) => write!(
+                formatter,
+                "journal replacement is visible, but directory durability is unknown: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for JournalWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::BeforeVisible(error) | Self::VisibleNotDurable(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+fn write_journal_at_with(
+    path: &Path,
+    journal: &RouteJournal,
+    sync_parent: impl FnOnce(&Path) -> Result<()>,
+) -> std::result::Result<(), JournalWriteError> {
     let directory = path.parent().expect("the journal path has a parent");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(directory)
-        .with_context(|| format!("could not create {}", directory.display()))?;
+        .with_context(|| format!("could not create {}", directory.display()))
+        .map_err(JournalWriteError::BeforeVisible)?;
     let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let written = (|| {
+    let replaced = (|| -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -472,11 +507,11 @@ fn write_journal_at(path: &Path, journal: &RouteJournal) -> Result<()> {
         file.sync_all()?;
         fs::rename(&temporary, path).with_context(|| format!("could not write {}", path.display()))
     })();
-    if written.is_err() {
+    if let Err(error) = replaced {
         let _ = fs::remove_file(&temporary);
+        return Err(JournalWriteError::BeforeVisible(error));
     }
-    written?;
-    sync_directory(directory)
+    sync_parent(directory).map_err(JournalWriteError::VisibleNotDurable)
 }
 
 fn read_journal_at(path: &Path) -> Result<Option<RouteJournal>> {
@@ -714,6 +749,10 @@ pub(crate) enum CommitOutcome {
     /// The commit could not be recorded, so recovery would undo the switch
     /// later; the caller rolls back now instead.
     NotRecorded(RouteTransaction, anyhow::Error),
+    /// The committed marker was renamed into place, but directory durability
+    /// could not be confirmed. Do not roll back: recovery may already observe
+    /// this committed marker.
+    DurabilityUncertain(anyhow::Error),
 }
 
 impl RouteTransaction {
@@ -761,7 +800,14 @@ impl RouteTransaction {
     /// wins: the commit is refused and the caller rolls back. One arriving
     /// while the commit is written is held until it is complete, then the
     /// process ends reporting that setup had already committed.
-    pub(crate) fn commit(mut self) -> CommitOutcome {
+    pub(crate) fn commit(self) -> CommitOutcome {
+        self.commit_with(|path, journal| write_journal_at_with(path, journal, sync_directory))
+    }
+
+    fn commit_with(
+        mut self,
+        write: impl FnOnce(&Path, &RouteJournal) -> std::result::Result<(), JournalWriteError>,
+    ) -> CommitOutcome {
         if TRANSACTION_STATE
             .compare_exchange(ACTIVE, COMMITTING, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
@@ -772,10 +818,21 @@ impl RouteTransaction {
         // written, the journal on disk still describes an unfinished switch
         // that a later recovery would undo, so undo it now instead.
         self.journal.committed = true;
-        if let Err(error) = write_journal_at(&self.path, &self.journal) {
-            self.journal.committed = false;
-            TRANSACTION_STATE.store(ACTIVE, Ordering::SeqCst);
-            return CommitOutcome::NotRecorded(self, error);
+        if let Err(error) = write(&self.path, &self.journal) {
+            match error {
+                JournalWriteError::BeforeVisible(error) => {
+                    self.journal.committed = false;
+                    TRANSACTION_STATE.store(ACTIVE, Ordering::SeqCst);
+                    return CommitOutcome::NotRecorded(self, error);
+                }
+                JournalWriteError::VisibleNotDurable(error) => {
+                    // The path now names a committed journal. Rolling back
+                    // while that marker is visible could make recovery treat
+                    // an interrupted rollback as a completed setup.
+                    TRANSACTION_STATE.store(IDLE, Ordering::SeqCst);
+                    return CommitOutcome::DurabilityUncertain(error);
+                }
+            }
         }
         println!("WAYEXPAND_SETUP_ROLLBACK=committed");
         TRANSACTION_STATE.store(IDLE, Ordering::SeqCst);
@@ -1310,14 +1367,25 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let directory = scratch("unrecorded");
         let path = directory.join("journal.json");
-        let transaction =
-            RouteTransaction::begin_at(path.clone(), journal(Vec::new(), &[])).unwrap();
+        let transaction = RouteTransaction::begin_at(
+            path.clone(),
+            journal(
+                vec![state("wayexpand-evdev.service", "enabled", true)],
+                &[
+                    Step::TargetEnabled,
+                    Step::TargetRestarted,
+                    Step::OthersDisabled,
+                ],
+            ),
+        )
+        .unwrap();
         // A read-only state directory: the committed record cannot be written.
         set_mode(&directory, 0o500);
         let transaction = match transaction.commit() {
             CommitOutcome::NotRecorded(transaction, _) => transaction,
             CommitOutcome::Committed => panic!("reported committed without a durable record"),
             CommitOutcome::Cancelled(_) => panic!("not cancelled"),
+            CommitOutcome::DurabilityUncertain(_) => panic!("rename unexpectedly succeeded"),
         };
         // The journal on disk still describes an unfinished switch, and the
         // transaction is active again so the caller can roll it back.
@@ -1329,6 +1397,43 @@ mod tests {
         assert!(matches!(transaction.commit(), CommitOutcome::Committed));
         assert!(read_journal_at(&path).unwrap().is_none());
         assert_eq!(TRANSACTION_STATE.load(Ordering::SeqCst), IDLE);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn directory_sync_failure_after_commit_rename_never_starts_an_in_memory_rollback() {
+        let _guard = GLOBAL_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let directory = scratch("commit-sync-failure");
+        let path = directory.join("journal.json");
+        let in_progress = journal(
+            vec![state("wayexpand-evdev.service", "enabled", true)],
+            &[
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        );
+        assert!(!in_progress.reversals().is_empty());
+        let transaction = RouteTransaction::begin_at(path.clone(), in_progress).unwrap();
+        let outcome = transaction.commit_with(|path, journal| {
+            write_journal_at_with(path, journal, |_| {
+                bail!("injected directory fsync failure after rename")
+            })
+        });
+
+        assert!(matches!(outcome, CommitOutcome::DurabilityUncertain(_)));
+        let visible = read_journal_at(&path).unwrap().unwrap();
+        assert!(visible.committed);
+        assert!(visible.reversals().is_empty());
+        assert_eq!(TRANSACTION_STATE.load(Ordering::SeqCst), IDLE);
+
+        // Simulate process interruption after the failed commit operation:
+        // recovery observes the committed marker and removes it without
+        // attempting any rollback steps.
+        assert!(!recover_at(&path).unwrap());
+        assert!(!path.exists());
         fs::remove_dir_all(&directory).unwrap();
     }
 

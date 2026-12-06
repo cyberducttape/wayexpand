@@ -702,6 +702,7 @@ fn doctor_reports_stalled_output_with_route_specific_recovery() {
         crate::services::UnitState {
             installed: true,
             enabled: true,
+            unit_file_state: "enabled".into(),
             active: true,
             failed: false,
         },
