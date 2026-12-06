@@ -317,6 +317,9 @@ impl Watcher {
                 xkb::MapPart::KEY_TYPES
                     | xkb::MapPart::KEY_SYMS
                     | xkb::MapPart::MODIFIER_MAP
+                    // The virtual-to-real modifier table: without it the
+                    // reply has no `vmods_rtrn` and no layout ever verifies.
+                    | xkb::MapPart::VIRTUAL_MODS
                     | xkb::MapPart::VIRTUAL_MOD_MAP,
                 xkb::MapPart::from(0u16),
                 0,
@@ -360,13 +363,23 @@ fn xkb_symbols_match(keymap: &Keymap, first: u8, server: &[xkb::KeySymMap]) -> b
     let min = u32::from(first);
     server.iter().enumerate().all(|(offset, mapping)| {
         let keycode = min + offset as u32;
+        // Keys the layout leaves empty are where XTEST output maps
+        // characters the layout cannot type (spare keycodes), and where
+        // other tools add symbols. What they hold cannot change how the
+        // layout's own keys type, so they say nothing about whether the
+        // layout names are stale. Comparing them would make WayExpand's own
+        // temporary mapping withhold the layout in the middle of an
+        // expansion.
+        if keymap
+            .num_layouts_for_key(keycode)
+            .is_none_or(|compiled_groups| compiled_groups == 0)
+        {
+            return true;
+        }
         let groups = usize::from(mapping.group_info & 0x0f);
         let width = usize::from(mapping.width);
         if groups == 0 || width == 0 {
-            return mapping.syms.is_empty()
-                && keymap
-                    .num_layouts_for_key(keycode)
-                    .is_none_or(|compiled_groups| compiled_groups == 0);
+            return false;
         }
         if mapping.syms.len() != groups * width {
             return false;
@@ -390,10 +403,14 @@ fn xkb_symbols_match(keymap: &Keymap, first: u8, server: &[xkb::KeySymMap]) -> b
                     let Ok(compiled) = keymap.key_get_syms_by_level(keycode, group, level) else {
                         return false;
                     };
-                    if compiled.len() != 1 {
-                        return false;
+                    match compiled.as_slice() {
+                        // An empty level is NoSymbol, which the server
+                        // reports as 0.
+                        [] => 0,
+                        [only] => only.raw(),
+                        // The server's map holds one keysym per level.
+                        _ => return false,
                     }
-                    compiled[0].raw()
                 };
                 if expected != mapping.syms[server_index] {
                     return false;
@@ -536,6 +553,67 @@ mod tests {
 
         assert_eq!(parse_rules_names(b"evdev\0pc105\0\0\0\0"), None);
         assert_eq!(parse_rules_names(b""), None);
+    }
+
+    #[test]
+    fn a_server_map_reporting_empty_levels_as_no_symbol_verifies() {
+        let names = parse_rules_names(b"evdev\0pc105\0us\0\0\0").unwrap();
+        let Some(keymap) = compile(&names) else {
+            // No XKB data on this machine; nothing to compare against.
+            return;
+        };
+        // Describe every key the way the X server's XKB map does: one
+        // keysym per level, 0 where the level has no symbol.
+        let mut empty_levels = 0;
+        let server: Vec<xkb::KeySymMap> = (8u32..=255)
+            .map(|keycode| {
+                let groups = keymap.num_layouts_for_key(keycode).unwrap_or(0);
+                let width = (0..groups)
+                    .map(|group| keymap.num_levels_for_key(keycode, group))
+                    .max()
+                    .unwrap_or(0);
+                let mut syms = Vec::new();
+                for group in 0..groups {
+                    for level in 0..width {
+                        let compiled = keymap
+                            .key_get_syms_by_level(keycode, group, level)
+                            .unwrap_or_default();
+                        if compiled.is_empty() {
+                            empty_levels += 1;
+                        }
+                        syms.push(compiled.first().map_or(0, |sym| sym.raw()));
+                    }
+                }
+                xkb::KeySymMap {
+                    kt_index: [0; 4],
+                    group_info: u8::try_from(groups).unwrap(),
+                    width: u8::try_from(width).unwrap(),
+                    syms,
+                }
+            })
+            .collect();
+        assert!(empty_levels > 0, "the US keymap has keys with empty levels");
+        assert!(xkb_symbols_match(&keymap, 8, &server));
+
+        // A character mapped onto a key the layout leaves empty, as XTEST
+        // output does for a character the layout cannot type, still
+        // verifies; changing one of the layout's own keys does not.
+        let mut with_spare = server.clone();
+        let spare = with_spare
+            .iter()
+            .position(|mapping| mapping.syms.is_empty())
+            .expect("the US keymap leaves some keycodes empty");
+        with_spare[spare] = xkb::KeySymMap {
+            kt_index: [0; 4],
+            group_info: 1,
+            width: 2,
+            syms: vec![0xe9, 0xe9],
+        };
+        assert!(xkb_symbols_match(&keymap, 8, &with_spare));
+        let mut changed = server.clone();
+        let letter = usize::try_from(24 - 8).unwrap();
+        changed[letter].syms[0] = 0x52;
+        assert!(!xkb_symbols_match(&keymap, 8, &changed));
     }
 
     #[test]

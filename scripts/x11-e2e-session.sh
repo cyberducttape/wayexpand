@@ -59,6 +59,6 @@ trap end_case EXIT
 trap 'exit 1' INT TERM
 
 run_scenarios "expansion-replaces-trigger word-boundary-reinserts-delimiter cursor-placement
-multiline-replacement unicode-insertion app-filter-follows-focus app-filter-fails-closed
+multiline-replacement unicode-insertion unicode-spare-keys-are-reused app-filter-follows-focus app-filter-fails-closed
 command-expansion-completes focus-change-during-expansion target-closes-during-expansion
 config-reload daemon-restart keystroke-route-refuses-without-consent"

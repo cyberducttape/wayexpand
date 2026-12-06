@@ -4,6 +4,18 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Input method v2: a key whose pass-through was still queued when focus
+  moved is no longer pressed in the newly focused field or window, so Enter
+  cannot submit the new form and a queued Ctrl or Super shortcut cannot act
+  on the next application. Keys the old field already received are still
+  released. Modifier state held back with deferred input is tied to the
+  keymap it arrived under and is never applied to a later keymap.
+- X11 output types more characters missing from the layout than it has spare
+  keycodes again: it refused to remap the spares it had already mapped, so a
+  snippet with a ninth such character, or later snippets, failed after the
+  trigger was erased. Remapping and cleanup now check ownership with the X
+  server briefly grabbed, and an XTEST request the server rejects is reported
+  instead of being discarded as an event.
 - COSMIC output that types or pastes (the virtual keyboard, uinput and
   paste routes) works again. Withholding COSMIC's app identity also dropped
   the window's opaque identifier, so the daemon saw no window at all: it
