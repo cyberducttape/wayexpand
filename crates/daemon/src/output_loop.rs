@@ -1440,7 +1440,12 @@ mod tests {
                 instance_id: Some(instance.into()),
             })
         };
-        focus_sender.send(window("w1")).unwrap();
+        focus_sender
+            .send_with_identity(
+                window("w1"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.set_stamp(focus_receiver.try_recv_stamped().unwrap().1);
 
         let typed = Arc::new(Mutex::new(String::new()));
@@ -1490,7 +1495,12 @@ mod tests {
         // transaction may start. That transaction should reuse the actor.
         let (_, stamp) = focus_receiver.try_recv_stamped().unwrap();
         guard.set_stamp(stamp);
-        focus_sender.send(window("w1")).unwrap();
+        focus_sender
+            .send_with_identity(
+                window("w1"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         guard.set_stamp(focus_receiver.try_recv_stamped().unwrap().1);
         let next = submitter
             .submit(second)

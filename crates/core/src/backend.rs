@@ -163,12 +163,20 @@ pub fn window_update_channel() -> (WindowUpdateSender, WindowUpdateReceiver) {
 
 #[derive(Default)]
 struct WindowChannelState {
-    latest: Option<Option<WindowContext>>,
+    /// The pending snapshot and the identity source the tracker reported
+    /// with it. They are stored together so a consumer can never pair one
+    /// event's window with another event's assurance.
+    latest: Option<(Option<WindowContext>, WindowIdentitySource)>,
     /// Identity of the most recently published snapshot; titles are ignored
     /// because applications change them while the user types.
     identity: Option<(Option<String>, Option<String>)>,
-    /// Bumped whenever the published identity changes or the last sender
-    /// goes away, never for a title-only update.
+    /// The published identity's source confirms that the window owns the
+    /// keyboard ([`WindowIdentitySource::confirms_keyboard_target`]). An
+    /// instance ID alone does not: a tracker can name the activated
+    /// toplevel while a launcher or layer surface has the keyboard.
+    keyboard_confirmed: bool,
+    /// Bumped whenever the published identity or its keyboard confirmation
+    /// changes, or the last sender goes away; never for a title-only update.
     sequence: u64,
     senders: usize,
 }
@@ -178,6 +186,7 @@ impl WindowChannelState {
         FocusStamp {
             sequence: self.sequence,
             exact: self.senders > 0
+                && self.keyboard_confirmed
                 && self.identity.as_ref().is_some_and(|(_, instance)| {
                     instance.as_deref().is_some_and(|id| !id.is_empty())
                 }),
@@ -215,6 +224,7 @@ impl Drop for WindowUpdateSender {
             // example a panicked thread) must not leave its last window
             // looking confirmed.
             state.identity = None;
+            state.keyboard_confirmed = false;
             state.sequence = state.sequence.wrapping_add(1);
         }
     }
@@ -232,20 +242,47 @@ type SharedFocusVerifier = Arc<Mutex<Option<Arc<FocusVerifier>>>>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WindowUpdateSendError;
 
+/// One focus snapshot as published by a tracker: the window, the identity
+/// source the tracker reported for that same event, and the focus stamp it
+/// was published under. All three are read under one lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowUpdate {
+    pub window: Option<WindowContext>,
+    pub identity_source: WindowIdentitySource,
+    pub stamp: FocusStamp,
+}
+
 impl WindowUpdateSender {
     /// Publish the current focus snapshot, replacing any older pending one.
-    /// `None` is a real update meaning that no focused window is known.
+    /// `None` is a real update meaning that no focused window is known. The
+    /// identity source is [`WindowIdentitySource::Unavailable`]; trackers
+    /// that know better use [`Self::send_with_identity`].
     pub fn send(&self, window: Option<WindowContext>) -> Result<(), WindowUpdateSendError> {
+        self.send_with_identity(window, WindowIdentitySource::Unavailable)
+    }
+
+    /// Publish a snapshot together with the identity source the tracker
+    /// reported for it, as one update.
+    pub fn send_with_identity(
+        &self,
+        window: Option<WindowContext>,
+        identity_source: WindowIdentitySource,
+    ) -> Result<(), WindowUpdateSendError> {
         {
             let mut state = lock_state(&self.state);
             let identity = window
                 .as_ref()
                 .map(|window| (window.app_id.clone(), window.instance_id.clone()));
-            if identity != state.identity {
+            let keyboard_confirmed = window.is_some() && identity_source.confirms_keyboard_target();
+            // Losing (or gaining) keyboard confirmation for the same window
+            // is a focus change too: an in-flight replacement admitted under
+            // the confirmed identity must not survive it.
+            if identity != state.identity || keyboard_confirmed != state.keyboard_confirmed {
                 state.identity = identity;
+                state.keyboard_confirmed = keyboard_confirmed;
                 state.sequence = state.sequence.wrapping_add(1);
             }
-            state.latest = Some(window);
+            state.latest = Some((window, identity_source));
         }
         match self.wake.try_send(()) {
             Ok(()) | Err(mpsc::TrySendError::Full(())) => Ok(()),
@@ -319,19 +356,33 @@ impl FocusWitness {
 }
 
 impl WindowUpdateReceiver {
-    fn take_latest(&self) -> Option<(Option<WindowContext>, FocusStamp)> {
+    fn take_latest(&self) -> Option<WindowUpdate> {
         let mut state = lock_state(&self.state);
         let stamp = state.stamp();
-        state.latest.take().map(|window| (window, stamp))
+        state
+            .latest
+            .take()
+            .map(|(window, identity_source)| WindowUpdate {
+                window,
+                identity_source,
+                stamp,
+            })
     }
 
     pub fn try_recv(&self) -> Result<Option<WindowContext>, TryRecvError> {
-        self.try_recv_stamped().map(|(window, _)| window)
+        self.try_recv_update().map(|update| update.window)
     }
 
     /// Like `try_recv`, also returning the focus identity of that snapshot,
     /// read atomically with it.
     pub fn try_recv_stamped(&self) -> Result<(Option<WindowContext>, FocusStamp), TryRecvError> {
+        self.try_recv_update()
+            .map(|update| (update.window, update.stamp))
+    }
+
+    /// The next pending snapshot with the identity source and focus stamp
+    /// that belong to it.
+    pub fn try_recv_update(&self) -> Result<WindowUpdate, TryRecvError> {
         loop {
             self.wake.try_recv()?;
             if let Some(update) = self.take_latest() {
@@ -351,8 +402,8 @@ impl WindowUpdateReceiver {
         loop {
             self.wake
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-            if let Some((window, _)) = self.take_latest() {
-                return Ok(window);
+            if let Some(update) = self.take_latest() {
+                return Ok(update.window);
             }
         }
     }
@@ -507,6 +558,34 @@ pub enum WindowIdentitySource {
 }
 
 impl WindowIdentitySource {
+    /// Whether a window reported with this source is the surface receiving
+    /// keyboard input, so its token may serve as a verified insertion
+    /// target. This is about the tracker's focus evidence, not about how
+    /// well the application is named. Every variant is classified here
+    /// explicitly, with no catch-all, so a new variant cannot become
+    /// trusted by default: it fails to compile until someone decides.
+    pub fn confirms_keyboard_target(self) -> bool {
+        match self {
+            // These come from trackers that report the compositor's
+            // keyboard-focused window (KWin's active window, GNOME's focus
+            // window, Sway's and niri's focused node, Hyprland's active
+            // window with no interactive layer, X11's active window). The
+            // variant only says how the application was named.
+            Self::ResourceClass
+            | Self::DesktopFileName
+            | Self::ResourceName
+            | Self::CompositorIdentityOnly
+            | Self::ProcessExecutable
+            | Self::ProcessExecutableUnavailable
+            | Self::ProcessName => true,
+            // No window, or a tracker that says its window may not own the
+            // keyboard: a launcher, panel popup or layer surface may.
+            Self::Unavailable
+            | Self::LayerMayOwnKeyboardFocus
+            | Self::ToplevelMayNotOwnKeyboardFocus => false,
+        }
+    }
+
     pub const fn code(self) -> u8 {
         self as u8
     }
@@ -1711,18 +1790,31 @@ mod tests {
     fn focus_witness_ignores_titles_and_detects_window_changes() {
         let (sender, receiver) = window_update_channel();
         let witness = receiver.focus_witness();
-        sender.send(focused("editor", Some("w1"), "draft")).unwrap();
+        sender
+            .send_with_identity(
+                focused("editor", Some("w1"), "draft"),
+                WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         let (_, stamp) = receiver.try_recv_stamped().unwrap();
         assert_eq!(witness.check(stamp), FocusCheck::Unchanged);
 
         // Editors retitle themselves while the user types.
         sender
-            .send(focused("editor", Some("w1"), "draft *"))
+            .send_with_identity(
+                focused("editor", Some("w1"), "draft *"),
+                WindowIdentitySource::ResourceClass,
+            )
             .unwrap();
         assert_eq!(witness.check(stamp), FocusCheck::Unchanged);
 
         // Detected before the reactor receives the snapshot.
-        sender.send(focused("editor", Some("w2"), "draft")).unwrap();
+        sender
+            .send_with_identity(
+                focused("editor", Some("w2"), "draft"),
+                WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         assert_eq!(witness.check(stamp), FocusCheck::Changed);
         let (_, stamp) = receiver.try_recv_stamped().unwrap();
         assert_eq!(witness.check(stamp), FocusCheck::Unchanged);
@@ -1734,7 +1826,12 @@ mod tests {
     #[test]
     fn fresh_focus_verifier_fails_closed_when_target_disagrees() {
         let (sender, receiver) = window_update_channel();
-        sender.send(focused("editor", Some("w1"), "draft")).unwrap();
+        sender
+            .send_with_identity(
+                focused("editor", Some("w1"), "draft"),
+                WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         let (_, stamp) = receiver.try_recv_stamped().unwrap();
         receiver.set_focus_verifier(|| focused("browser", Some("w2"), ""));
         assert_eq!(receiver.focus_witness().verify(stamp), FocusCheck::Changed);
@@ -1752,13 +1849,28 @@ mod tests {
             FocusCheck::Unconfirmed
         );
 
-        sender.send(focused("terminal", None, "shell")).unwrap();
+        sender
+            .send_with_identity(
+                focused("terminal", None, "shell"),
+                WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         let (_, stamp) = receiver.try_recv_stamped().unwrap();
         assert_eq!(witness.check(stamp), FocusCheck::Unconfirmed);
-        sender.send(focused("browser", None, "page")).unwrap();
+        sender
+            .send_with_identity(
+                focused("browser", None, "page"),
+                WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         assert_eq!(witness.check(stamp), FocusCheck::Changed);
 
-        sender.send(focused("editor", Some("w1"), "draft")).unwrap();
+        sender
+            .send_with_identity(
+                focused("editor", Some("w1"), "draft"),
+                WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         let (_, stamp) = receiver.try_recv_stamped().unwrap();
         let clone = sender.clone();
         drop(sender);
@@ -1766,6 +1878,51 @@ mod tests {
         // The last tracker handle going away is a change, even unannounced.
         drop(clone);
         assert_eq!(witness.check(stamp), FocusCheck::Changed);
+    }
+
+    #[test]
+    fn losing_keyboard_confirmation_for_the_same_window_is_a_focus_change() {
+        let (sender, receiver) = window_update_channel();
+        let witness = receiver.focus_witness();
+        sender
+            .send_with_identity(
+                focused("editor", Some("w1"), "draft"),
+                WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
+        let (_, confirmed) = receiver.try_recv_stamped().unwrap();
+        assert_eq!(witness.check(confirmed), FocusCheck::Unchanged);
+        // The same app and instance, now reported only as the activated
+        // toplevel (a launcher or layer surface may hold the keyboard): an
+        // admission made under the confirmed stamp is withdrawn at once.
+        sender
+            .send_with_identity(
+                focused("editor", Some("w1"), "draft"),
+                WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus,
+            )
+            .unwrap();
+        assert_eq!(witness.check(confirmed), FocusCheck::Changed);
+        let (_, weak) = receiver.try_recv_stamped().unwrap();
+        // An instance ID without keyboard confirmation is never exact.
+        assert_eq!(witness.check(weak), FocusCheck::Unconfirmed);
+        // Regaining confirmation starts a new stamp; the weak one is stale.
+        sender
+            .send_with_identity(
+                focused("editor", Some("w1"), "draft"),
+                WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
+        assert_eq!(witness.check(weak), FocusCheck::Changed);
+        // Plain `send` reports no identity source, so it never confirms.
+        let (plain_sender, plain_receiver) = window_update_channel();
+        plain_sender
+            .send(focused("editor", Some("w1"), "draft"))
+            .unwrap();
+        let (_, plain) = plain_receiver.try_recv_stamped().unwrap();
+        assert_eq!(
+            plain_receiver.focus_witness().check(plain),
+            FocusCheck::Unconfirmed
+        );
     }
 
     #[test]
@@ -2014,5 +2171,61 @@ mod tests {
             inconsistent.replacement_admission(crate::CompatibilityMode::Off),
             ReplacementAdmission::Refused
         );
+    }
+
+    #[test]
+    fn an_update_carries_the_identity_source_it_was_sent_with() {
+        let (sender, receiver) = window_update_channel();
+        let window = |id: &str| WindowContext {
+            app_id: Some("app".into()),
+            title: None,
+            instance_id: Some(id.into()),
+        };
+        sender
+            .send_with_identity(Some(window("a")), WindowIdentitySource::ResourceClass)
+            .unwrap();
+        sender
+            .send_with_identity(
+                Some(window("b")),
+                WindowIdentitySource::LayerMayOwnKeyboardFocus,
+            )
+            .unwrap();
+        // Coalesced to the latest snapshot, which keeps its own source.
+        let update = receiver.try_recv_update().unwrap();
+        assert_eq!(update.window, Some(window("b")));
+        assert_eq!(
+            update.identity_source,
+            WindowIdentitySource::LayerMayOwnKeyboardFocus
+        );
+        // A plain send claims nothing.
+        sender.send(Some(window("c"))).unwrap();
+        assert_eq!(
+            receiver.try_recv_update().unwrap().identity_source,
+            WindowIdentitySource::Unavailable
+        );
+    }
+
+    #[test]
+    fn only_sources_that_confirm_the_keyboard_target_are_trusted() {
+        for source in [
+            WindowIdentitySource::ResourceClass,
+            WindowIdentitySource::DesktopFileName,
+            WindowIdentitySource::ResourceName,
+            WindowIdentitySource::CompositorIdentityOnly,
+            WindowIdentitySource::ProcessExecutable,
+            WindowIdentitySource::ProcessExecutableUnavailable,
+            WindowIdentitySource::ProcessName,
+        ] {
+            assert!(source.confirms_keyboard_target(), "{source:?}");
+        }
+        for source in [
+            WindowIdentitySource::Unavailable,
+            WindowIdentitySource::LayerMayOwnKeyboardFocus,
+            WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus,
+        ] {
+            assert!(!source.confirms_keyboard_target(), "{source:?}");
+        }
+        // A code no variant has decodes as Unavailable, which is refused.
+        assert!(!WindowIdentitySource::from_code(200).confirms_keyboard_target());
     }
 }

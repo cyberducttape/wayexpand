@@ -83,6 +83,11 @@ pub struct XTestInjector {
     pending_xtest: Vec<SequenceNumber>,
     checkpoint: Option<OutputCheckpoint>,
     progress: usize,
+    /// Units (one erased grapheme or one typed character) whose XTEST
+    /// requests were sent but not yet confirmed, each with the end of its
+    /// requests in `pending_xtest`. They count as progress only after a
+    /// sync shows every request they made succeeded.
+    submitted_units: Vec<(OutputUnit, usize)>,
     unsynced: usize,
 }
 
@@ -112,6 +117,7 @@ impl XTestInjector {
             pending_xtest: Vec::new(),
             checkpoint: None,
             progress: 0,
+            submitted_units: Vec::new(),
             unsynced: 0,
         })
     }
@@ -174,8 +180,12 @@ impl XTestInjector {
             .conn
             .xtest_fake_input(kind, keycode, x11rb::CURRENT_TIME, self.root, 0, 0, 0)
             .map_err(protocol)?;
+        // Keep the request checked. Dropping a void cookie tells x11rb to
+        // discard the request's error into the event queue, where sync()
+        // would never see it; forgetting it leaves the error to be
+        // collected by check_for_error() with this sequence number.
         self.pending_xtest.push(cookie.sequence_number());
-        drop(cookie);
+        std::mem::forget(cookie);
         Ok(())
     }
 
@@ -188,14 +198,39 @@ impl XTestInjector {
             .map_err(protocol)?;
         self.unsynced = 0;
         let mut first_error = None;
-        for sequence in self.pending_xtest.drain(..) {
+        for (index, sequence) in self.pending_xtest.drain(..).enumerate() {
             if let Err(error) = self.conn.check_for_error(sequence) {
                 if first_error.is_none() {
-                    first_error = Some(error);
+                    first_error = Some((index, error));
                 }
             }
         }
-        first_error.map_or(Ok(()), |error| Err(protocol(error)))
+        // Confirm, in order, the units whose every request came before the
+        // first failure. Later units are not reported delivered: progress
+        // stays at what the server is known to have accepted.
+        let failed_at = first_error.as_ref().map(|(index, _)| *index);
+        for (unit, end) in std::mem::take(&mut self.submitted_units) {
+            if failed_at.is_some_and(|failed| end > failed) {
+                break;
+            }
+            self.confirm(unit);
+        }
+        first_error.map_or(Ok(()), |(_, error)| Err(protocol(error)))
+    }
+
+    /// Note a unit whose requests were all just sent.
+    fn submit(&mut self, unit: OutputUnit) {
+        self.submitted_units.push((unit, self.pending_xtest.len()));
+    }
+
+    fn confirm(&mut self, unit: OutputUnit) {
+        self.progress += 1;
+        if let Some(checkpoint) = &self.checkpoint {
+            match unit {
+                OutputUnit::Erased => checkpoint.record_erasure(1),
+                OutputUnit::Inserted => checkpoint.record_insertion(1),
+            }
+        }
     }
 
     fn tap(
@@ -219,6 +254,13 @@ impl XTestInjector {
         }
         result?;
         self.unsynced += 1;
+        Ok(())
+    }
+
+    /// Sync once enough taps are outstanding. Called after a tap's unit is
+    /// submitted, never inside `tap`, so a unit the server confirms here is
+    /// always on record to be counted.
+    fn sync_if_due(&mut self) -> Result<(), InjectorError> {
         if self.unsynced >= SYNC_EVERY {
             self.sync()?;
         }
@@ -283,21 +325,35 @@ impl XTestInjector {
             self.check_generation(generation)?;
 
             let keycode = self.spares[index].keycode;
-            let current = current_keysyms(&self.conn, keycode).map_err(protocol)?;
-            if !mapping_is_unassigned(&current) {
-                self.spares[index].available = false;
-                continue;
-            }
-
+            let previous = self.spares[index].assigned_mapping;
             let keysym = keysym_for(ch);
             let assigned = [keysym, keysym];
-            self.conn
-                .change_keyboard_mapping(1, keycode, 2, &assigned)
-                .map_err(protocol)?
-                .check()
-                .map_err(protocol)?;
-            let current = current_keysyms(&self.conn, keycode).map_err(protocol)?;
-            if !mapping_is_owned(&current, assigned) {
+            // Check ownership and remap with the server grabbed, so no other
+            // client can change this keycode between the check and the
+            // change. The grab covers only these few round trips, never
+            // typing or the reuse delay.
+            let claimed = with_server_grabbed(&self.conn, |conn| {
+                let current = current_keysyms(conn, keycode).map_err(protocol)?;
+                // A spare WayExpand mapped earlier is reusable while it
+                // still holds exactly that mapping; an unmapped one while it
+                // is still empty. Anything else belongs to another client.
+                let reusable = match previous {
+                    Some(previous) => mapping_is_owned(&current, previous),
+                    None => mapping_is_unassigned(&current),
+                };
+                if !reusable {
+                    return Ok(false);
+                }
+                conn.change_keyboard_mapping(1, keycode, 2, &assigned)
+                    .map_err(protocol)?
+                    .check()
+                    .map_err(protocol)?;
+                let current = current_keysyms(conn, keycode).map_err(protocol)?;
+                Ok(mapping_is_owned(&current, assigned))
+            })?;
+            if !claimed {
+                self.spares[index].ch = None;
+                self.spares[index].assigned_mapping = None;
                 self.spares[index].available = false;
                 continue;
             }
@@ -378,12 +434,36 @@ impl XTestInjector {
                     self.tap(keycode, None, None)?;
                 }
             }
-            self.progress += 1;
-            if let Some(checkpoint) = &self.checkpoint {
-                checkpoint.record_insertion(1);
-            }
+            self.submit(OutputUnit::Inserted);
+            self.sync_if_due()?;
         }
         self.sync()
+    }
+
+    fn erase_graphemes(&mut self, trigger: &str) -> Result<(), InjectorError> {
+        self.ensure_layout()?;
+        let backspace = self.layout().backspace;
+        let count = unicode_segmentation::UnicodeSegmentation::graphemes(trigger, true).count();
+        for _ in 0..count {
+            self.check()?;
+            self.tap(backspace, None, None)?;
+            self.submit(OutputUnit::Erased);
+            self.sync_if_due()?;
+        }
+        self.sync()
+    }
+
+    /// After output stopped early, learn from the server which of the
+    /// units already sent were accepted, so progress is neither lost nor
+    /// overstated; the original error is kept.
+    fn confirm_after_failure(
+        &mut self,
+        result: Result<(), InjectorError>,
+    ) -> Result<(), InjectorError> {
+        if result.is_err() && !self.submitted_units.is_empty() {
+            let _ = self.sync();
+        }
+        result
     }
 
     fn clear_spares(&mut self) {
@@ -416,28 +496,29 @@ impl XTestInjector {
                     continue;
                 }
             };
-            let current = match current_keysyms(&self.conn, spare.keycode) {
-                Ok(current) => current,
-                Err(error) => {
-                    tracing::warn!(keycode = spare.keycode, %error, "cannot inspect X11 key mapping during cleanup");
-                    continue;
+            let keycode = spare.keycode;
+            let original = &spare.original_mapping;
+            // Restore only a mapping WayExpand still owns, checked and
+            // changed under one short server grab.
+            let restored = with_server_grabbed(&self.conn, |conn| {
+                let current = current_keysyms(conn, keycode).map_err(protocol)?;
+                if !mapping_is_owned(&current, assigned) {
+                    return Ok(false);
                 }
-            };
-            if !mapping_is_owned(&current, assigned) {
-                continue;
-            }
-            match self
-                .conn
-                .change_keyboard_mapping(1, spare.keycode, per_keycode, &spare.original_mapping)
-                .map_err(protocol)
-                .and_then(|cookie| cookie.check().map_err(protocol))
-            {
-                Ok(()) => {
+                conn.change_keyboard_mapping(1, keycode, per_keycode, original)
+                    .map_err(protocol)?
+                    .check()
+                    .map_err(protocol)?;
+                Ok(true)
+            });
+            match restored {
+                Ok(true) => {
                     spare.ch = None;
                     spare.assigned_mapping = None;
                 }
+                Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(keycode = spare.keycode, %error, "could not restore original X11 key mapping");
+                    tracing::warn!(keycode, %error, "could not restore original X11 key mapping");
                 }
             }
         }
@@ -452,6 +533,28 @@ impl XTestInjector {
 impl Drop for XTestInjector {
     fn drop(&mut self) {
         self.clear_spares();
+    }
+}
+
+/// Run `operation` with the X server grabbed, so requests from other clients
+/// wait until it finishes. The grab is released on every path, including
+/// errors.
+fn with_server_grabbed<T>(
+    conn: &RustConnection,
+    operation: impl FnOnce(&RustConnection) -> Result<T, InjectorError>,
+) -> Result<T, InjectorError> {
+    conn.grab_server()
+        .map_err(protocol)?
+        .check()
+        .map_err(protocol)?;
+    let result = operation(conn);
+    let released = conn
+        .ungrab_server()
+        .map_err(protocol)
+        .and_then(|cookie| cookie.check().map_err(protocol));
+    match (result, released) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
     }
 }
 
@@ -490,12 +593,22 @@ fn mapping_is_unassigned(mapping: &[u32]) -> bool {
 }
 
 /// XChangeKeyboardMapping may pad a row to the server's current mapping
-/// width. Only the two symbols WayExpand assigned and zero padding establish
-/// ownership; any additional symbol means another client changed the row.
+/// width, and an XKB server reports a one-group key's symbols again in the
+/// core row's second-group columns (the X server shows `[é, é]` as
+/// `[é, é, é, é, 0, 0, 0]`). Only the two symbols WayExpand assigned, that
+/// copy, and zero padding establish ownership; any other symbol means
+/// another client changed the row.
 fn mapping_is_owned(current: &[u32], assigned: [u32; 2]) -> bool {
-    current.len() >= assigned.len()
-        && current[..assigned.len()] == assigned
-        && current[assigned.len()..].iter().all(|&keysym| keysym == 0)
+    let width = assigned.len();
+    if current.len() < width || current[..width] != assigned {
+        return false;
+    }
+    let rest = &current[width..];
+    let rest = match rest.get(..width) {
+        Some(copy) if copy == assigned => &rest[width..],
+        _ => rest,
+    };
+    rest.iter().all(|&keysym| keysym == 0)
 }
 
 fn keysym_for(ch: char) -> u32 {
@@ -586,6 +699,12 @@ fn error(message: impl Into<String>) -> InjectorError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputUnit {
+    Erased,
+    Inserted,
+}
+
 fn protocol(error: impl std::fmt::Display) -> InjectorError {
     InjectorError {
         backend: BACKEND_NAME,
@@ -639,6 +758,9 @@ impl TextInjector for XTestInjector {
         if has_unsupported {
             self.refresh_spare_states()?;
         }
+        // One usable spare is enough for any number of distinct characters:
+        // spare_for() remaps a spare WayExpand owns once its reuse delay
+        // has passed.
         if !self.spares.iter().any(|spare| spare.available) && has_unsupported {
             return Err(error(
                 "text contains a character unavailable on the active layout and no unclaimed X server keycode is available",
@@ -653,6 +775,7 @@ impl TextInjector for XTestInjector {
 
     fn reset_output_progress(&mut self) {
         self.progress = 0;
+        self.submitted_units.clear();
     }
 
     fn output_progress(&self) -> wayexpand_core::OutputProgress {
@@ -663,22 +786,13 @@ impl TextInjector for XTestInjector {
     }
 
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {
-        self.ensure_layout()?;
-        let backspace = self.layout().backspace;
-        let count = unicode_segmentation::UnicodeSegmentation::graphemes(trigger, true).count();
-        for _ in 0..count {
-            self.check()?;
-            self.tap(backspace, None, None)?;
-            self.progress += 1;
-            if let Some(checkpoint) = &self.checkpoint {
-                checkpoint.record_erasure(1);
-            }
-        }
-        self.sync()
+        let result = self.erase_graphemes(trigger);
+        self.confirm_after_failure(result)
     }
 
     fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
-        self.type_text(text)
+        let result = self.type_text(text);
+        self.confirm_after_failure(result)
     }
 
     /// One tap of a key by Linux evdev code (X keycodes are evdev + 8).
@@ -693,6 +807,7 @@ impl TextInjector for XTestInjector {
         let left = self.layout().left;
         for _ in 0..count {
             self.tap(left, None, None)?;
+            self.sync_if_due()?;
         }
         self.sync()
     }
@@ -763,8 +878,171 @@ mod tests {
         let assigned = [0xe9, 0xe9];
         assert!(mapping_is_owned(&assigned, assigned));
         assert!(mapping_is_owned(&[0xe9, 0xe9, 0, 0], assigned));
+        // What an XKB server reports for the assigned one-group row.
+        assert!(mapping_is_owned(
+            &[0xe9, 0xe9, 0xe9, 0xe9, 0, 0, 0],
+            assigned
+        ));
+        assert!(!mapping_is_owned(
+            &[0xe9, 0xe9, 0xe9, 0x61, 0, 0, 0],
+            assigned
+        ));
+        assert!(!mapping_is_owned(
+            &[0xe9, 0xe9, 0xe9, 0xe9, 0x62, 0, 0],
+            assigned
+        ));
         assert!(!mapping_is_owned(&[0x61, 0x61], assigned));
         assert!(!mapping_is_owned(&[0xe9, 0x61], assigned));
         assert!(!mapping_is_owned(&[0xe9, 0xe9, 0x62], assigned));
+    }
+
+    // The tests below need an X server: `scripts/test-x11-e2e.sh` runs them
+    // against its private Xvfb (`cargo test -p wayexpand-backend-x11 --lib
+    // -- --ignored xvfb_` with DISPLAY naming a disposable server).
+
+    fn xvfb_injector() -> XTestInjector {
+        let snapshot = crate::layout::probe_snapshot().expect("X server layout");
+        let mut injector = XTestInjector::connect(Box::new(move || Some(snapshot.clone())))
+            .expect("XTEST connection");
+        injector.ensure_layout().expect("layout");
+        injector
+    }
+
+    /// Distinct CJK characters no Latin layout types directly.
+    fn unsupported(count: usize) -> String {
+        "漢字日本語中文韓国東京都庁舎台北上海"
+            .chars()
+            .take(count)
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_owned_spares_are_remapped_for_more_characters_than_spares() {
+        let mut injector = xvfb_injector();
+        let spares = injector.spares.len();
+        assert!((1..=8).contains(&spares), "{spares} spare keycodes");
+        let text = unsupported(spares + 1);
+        injector.preflight_text(&text).unwrap();
+        injector.insert(&text).unwrap();
+        // A second text after the first, as consecutive expansions do.
+        let more = unsupported(spares + 3);
+        injector.preflight_text(&more).unwrap();
+        injector.insert(&more).unwrap();
+        assert!(injector.spares.iter().all(|spare| spare.available));
+    }
+
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_a_spare_claimed_by_another_client_is_never_remapped_or_restored() {
+        let mut injector = xvfb_injector();
+        assert!(injector.spares.len() >= 2, "needs two spare keycodes");
+        injector.insert(&unsupported(1)).unwrap();
+        let claimed = injector
+            .spares
+            .iter()
+            .find(|spare| spare.assigned_mapping.is_some())
+            .map(|spare| spare.keycode)
+            .unwrap();
+        let (other, _) = crate::connect(None).unwrap();
+        let foreign = [0x71, 0x71];
+        other
+            .change_keyboard_mapping(1, claimed, 2, &foreign)
+            .unwrap()
+            .check()
+            .unwrap();
+        std::thread::sleep(SPARE_REUSE_DELAY * 2);
+        // Enough characters to cycle every spare at least once.
+        let text = unsupported(injector.spares.len() + 2);
+        injector.preflight_text(&text).unwrap();
+        injector.insert(&text).unwrap();
+        let spare = injector
+            .spares
+            .iter()
+            .find(|spare| spare.keycode == claimed)
+            .unwrap();
+        assert!(!spare.available);
+        assert_eq!(spare.assigned_mapping, None);
+        drop(injector);
+        let current = current_keysyms(&other, claimed).unwrap();
+        assert!(mapping_is_owned(&current, foreign), "{current:x?}");
+        // Leave the disposable server as found for the other tests.
+        other
+            .change_keyboard_mapping(1, claimed, 2, &[0, 0])
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_progress_counts_only_units_confirmed_before_a_failed_request() {
+        let mut injector = xvfb_injector();
+        let checkpoint = OutputCheckpoint::default();
+        injector.set_output_checkpoint(checkpoint.clone());
+        let a = injector.layout().chars[&'a'];
+        // One unit delivered, then a request the server rejects, then a
+        // unit sent after it: only the first may be reported.
+        injector.tap(a.keycode, None, None).unwrap();
+        injector.submit(OutputUnit::Inserted);
+        injector.key(0, true).unwrap();
+        injector.tap(a.keycode, None, None).unwrap();
+        injector.submit(OutputUnit::Inserted);
+        assert_eq!(
+            checkpoint.progress().inserted_units,
+            0,
+            "nothing before a sync"
+        );
+        assert!(injector.sync().is_err());
+        assert_eq!(checkpoint.progress().inserted_units, 1);
+        // A clean batch confirms everything it sent.
+        injector.insert("aa").unwrap();
+        assert_eq!(checkpoint.progress().inserted_units, 3);
+    }
+
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_progress_is_exact_around_the_batch_sync_boundary() {
+        // A rejected request just before, at, and just after the automatic
+        // sync: every unit confirmed before it is counted, none after it.
+        for failed_after in [SYNC_EVERY - 1, SYNC_EVERY, SYNC_EVERY + 1] {
+            let mut injector = xvfb_injector();
+            let checkpoint = OutputCheckpoint::default();
+            injector.set_output_checkpoint(checkpoint.clone());
+            let a = injector.layout().chars[&'a'];
+            let mut result = Ok(());
+            for unit in 0..SYNC_EVERY + 3 {
+                if unit == failed_after {
+                    injector.key(0, true).unwrap();
+                }
+                result = injector
+                    .tap(a.keycode, None, None)
+                    .map(|()| injector.submit(OutputUnit::Inserted))
+                    .and_then(|()| injector.sync_if_due());
+                if result.is_err() {
+                    break;
+                }
+            }
+            if result.is_ok() {
+                result = injector.sync();
+            }
+            assert!(result.is_err(), "failure after {failed_after} units");
+            assert_eq!(
+                checkpoint.progress().inserted_units,
+                failed_after,
+                "failure after {failed_after} units"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_a_rejected_xtest_request_fails_the_sync() {
+        let mut injector = xvfb_injector();
+        // Keycode 0 is below every server's minimum: XTEST answers BadValue.
+        injector.key(0, true).unwrap();
+        assert!(injector.sync().is_err());
+        // The error was attributed and consumed; later output is clean.
+        injector.sync().unwrap();
     }
 }

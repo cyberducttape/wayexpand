@@ -45,20 +45,22 @@ pub(crate) fn focus_token(window: &WindowContext) -> Option<String> {
     Some(token)
 }
 
+/// Whether the focused window may serve as a verified insertion target: it
+/// has a token, and the tracker event that reported it confirmed it owns
+/// the keyboard. Unknown sources are refused (see
+/// [`wayexpand_core::WindowIdentitySource::confirms_keyboard_target`]).
 fn exact_target_identity(
     token: Option<&str>,
     source: wayexpand_core::WindowIdentitySource,
 ) -> bool {
-    token.is_some_and(|token| !token.is_empty())
-        && !matches!(
-            source,
-            wayexpand_core::WindowIdentitySource::Unavailable
-                | wayexpand_core::WindowIdentitySource::LayerMayOwnKeyboardFocus
-                | wayexpand_core::WindowIdentitySource::ToplevelMayNotOwnKeyboardFocus
-        )
+    token.is_some_and(|token| !token.is_empty()) && source.confirms_keyboard_target()
 }
 
 pub(crate) fn publish_focus_snapshot(control: &ControlServer, state: &FocusState) {
+    control.set_focus_snapshot(focus_snapshot_for(state));
+}
+
+fn focus_snapshot_for(state: &FocusState) -> FocusSnapshot {
     let token = state.previous.as_ref().and_then(focus_token);
     let exact_identity = exact_target_identity(token.as_deref(), state.identity_source);
     let diagnostic_app_id = state
@@ -66,12 +68,12 @@ pub(crate) fn publish_focus_snapshot(control: &ControlServer, state: &FocusState
         .as_ref()
         .and_then(|window| window.app_id.as_deref())
         .and_then(sanitize_diagnostic_app_id);
-    control.set_focus_snapshot(FocusSnapshot {
+    FocusSnapshot {
         generation: state.generation,
         exact_window_identity: exact_identity,
         token,
         diagnostic_app_id,
-    });
+    }
 }
 
 /// App IDs are exposed only through an explicit, local diagnostic command.
@@ -167,12 +169,14 @@ pub(crate) fn drain_pending_window_events(
     focus_state: &mut FocusState,
 ) -> Result<()> {
     let receiver = window_tracker.as_ref().map(|tracker| &tracker.receiver);
-    if let Some((window_opt, stamp)) = backend_lifecycle::drain_pending_window_events(receiver) {
-        // The tracker publishes this source immediately before sending its
-        // matching window update. Keep it paired with this event: a weak
-        // activated-toplevel identifier can invalidate output without
-        // authorizing a verified keyboard insertion target.
-        focus_state.identity_source = backend_lifecycle::window_tracker_identity_source();
+    if let Some(update) = backend_lifecycle::drain_pending_window_events(receiver) {
+        let window_opt = update.window;
+        let stamp = update.stamp;
+        // The identity source comes from the same update as the window, so
+        // it always describes this event. A weak activated-toplevel
+        // identifier can invalidate output without authorizing a verified
+        // keyboard insertion target.
+        focus_state.identity_source = update.identity_source;
         crate::status::record_window_tracker_update(window_opt.as_ref());
         // Process the new identity before moving the output guard's baseline.
         // While this event is being applied, any in-flight output still
@@ -286,11 +290,21 @@ mod tests {
         let guard = crate::assurance::GuardState::default();
         let (sender, receiver) = window_update_channel();
         guard.set_witness(Some(receiver.focus_witness()));
-        sender.send(window("window-a")).unwrap();
+        sender
+            .send_with_identity(
+                window("window-a"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         let (_, original_stamp) = receiver.try_recv_stamped().unwrap();
         guard.set_stamp(original_stamp);
 
-        sender.send(window("window-b")).unwrap();
+        sender
+            .send_with_identity(
+                window("window-b"),
+                wayexpand_core::WindowIdentitySource::ResourceClass,
+            )
+            .unwrap();
         let (_, new_stamp) = receiver.try_recv_stamped().unwrap();
         assert_eq!(guard.focus(), FocusCheck::Changed);
 
@@ -439,6 +453,24 @@ mod tests {
             ..first.clone()
         };
         assert_ne!(focus_token(&first), focus_token(&second));
+    }
+
+    #[test]
+    fn the_published_snapshot_uses_the_identity_source_of_its_event() {
+        let window = WindowContext {
+            app_id: Some("kitty".into()),
+            title: None,
+            instance_id: Some("window-7".into()),
+        };
+        let mut state = super::FocusState::new(Some(window));
+        // A fresh state claims nothing until an update says otherwise.
+        assert!(!super::focus_snapshot_for(&state).exact_window_identity);
+        state.identity_source = WindowIdentitySource::DesktopFileName;
+        assert!(super::focus_snapshot_for(&state).exact_window_identity);
+        state.identity_source = WindowIdentitySource::LayerMayOwnKeyboardFocus;
+        let snapshot = super::focus_snapshot_for(&state);
+        assert!(!snapshot.exact_window_identity);
+        assert!(snapshot.token.is_some(), "focus changes stay detectable");
     }
 
     #[test]

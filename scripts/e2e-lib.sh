@@ -866,6 +866,32 @@ EOF
     return "$result"
 }
 
+scenario_unicode_spare_keys_are_reused() {
+    # XTEST types characters the layout lacks through a few spare keycodes
+    # (at most eight). Nine distinct such characters, then a second snippet,
+    # only arrive if WayExpand remaps spares it already owns.
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";nine"
+replacement = "漢字日本語中文韓国"
+
+[[expansion]]
+trigger = ";more"
+replacement = "東京都庁舎"
+EOF
+    start_sink e2e-a && start_daemon || return 2
+    expand_in e2e-a "" ";nine" || return 2
+    wait_until 100 sink_text_is e2e-a "漢字日本語中文韓国" || {
+        describe e2e-a
+        return 1
+    }
+    expand_in e2e-a "漢字日本語中文韓国" ";more" || return 2
+    wait_until 100 sink_text_is e2e-a "漢字日本語中文韓国東京都庁舎"
+    result=$?
+    describe e2e-a
+    return "$result"
+}
+
 scenario_word_boundary_reinserts_delimiter() {
     write_config <<'EOF'
 [[expansion]]
@@ -1192,15 +1218,11 @@ EOF
         describe e2e-a
         return 1
     }
-    "$bin/wx-e2e-type" key BackSpace >>"$case_dir/type.log" 2>&1 || return 2
-    wait_until 30 sink_text_is e2e-a "" || {
-        printf 'could not clear the positive-control text; '
-        describe e2e-a
-        return 1
-    }
-    expand_in e2e-a "" ";o" || return 2
+    # Keep the positive control's text: the harness's typing helper cannot
+    # send key events on COSMIC, so the field cannot be cleared.
+    expand_in e2e-a "U" ";o" || return 2
     sleep 1.5
-    sink_text_is e2e-a ";o"
+    sink_text_is e2e-a "U;o"
     result=$?
     describe e2e-a
     return "$result"
