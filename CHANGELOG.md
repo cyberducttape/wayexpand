@@ -10,6 +10,15 @@ All notable changes to WayExpand are documented here.
   on the next application. Keys the old field already received are still
   released. Modifier state held back with deferred input is tied to the
   keymap it arrived under and is never applied to a later keymap.
+- Source archive builds now carry a digest of their build inputs, and CLI
+  readiness accepts the running daemon only when that source identity
+  matches. The clean-source CI job checks the released CLI and daemon report
+  the same identity.
+- Quick insert's focus generation now advances whenever the core focus stamp
+  moves, not only when the final window differs. A focus round trip (A → B →
+  A), or a window losing and regaining keyboard confirmation, that the
+  daemon sees as one coalesced update still invalidates insert targets
+  issued before it.
 - X11 output reports a typed character or erased grapheme as delivered only
   after the X server confirms that every XTEST request for it succeeded. When
   a request fails mid-batch, progress stops at the last confirmed unit

@@ -930,11 +930,23 @@ pub(crate) fn build_identities_match(
         return false;
     }
     if let Some(version) = daemon_version {
-        return commits_match(daemon_commit, cli_commit)
+        // A source archive has no commit stamp; its version includes a digest
+        // of every build input. Equal digests therefore establish that both
+        // binaries came from the same source tree.
+        let same_source_tree = cli_commit == "unknown"
+            && daemon_commit.is_none_or(|commit| commit == "unknown")
+            && is_source_tree_version(cli_version);
+        return (commits_match(daemon_commit, cli_commit) || same_source_tree)
             && version == cli_version
             && !version.contains(".dirty-unknown");
     }
     !cli_version.contains(".dirty.") && commits_match(daemon_commit, cli_commit)
+}
+
+fn is_source_tree_version(version: &str) -> bool {
+    version.split_once("-src+").is_some_and(|(_, digest)| {
+        digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 pub(crate) fn daemon_build_unknown(
@@ -1139,8 +1151,8 @@ mod runtime_route_tests {
 #[cfg(test)]
 mod commit_tests {
     use super::{
-        commit_unknown, commits_match, daemon_build_matches, daemon_build_unknown,
-        upgrade_status_from_snapshot,
+        build_identities_match, commit_unknown, commits_match, daemon_build_matches,
+        daemon_build_unknown, upgrade_status_from_snapshot,
     };
 
     #[test]
@@ -1154,6 +1166,49 @@ mod commit_tests {
         assert!(commit_unknown(Some("unknown"), "abc123"));
         assert!(commit_unknown(None, "abc123"));
         assert!(!commit_unknown(Some("def456"), "abc123"));
+    }
+
+    #[test]
+    fn archive_build_identity_requires_the_same_source_tree_digest() {
+        let tree = "1.3.7-src+0123456789abcdef0123456789abcdef";
+        let other = "1.3.7-src+fedcba9876543210fedcba9876543210";
+        assert!(build_identities_match(
+            Some("unknown"),
+            Some(tree),
+            "unknown",
+            tree
+        ));
+        assert!(!build_identities_match(
+            Some("unknown"),
+            Some(other),
+            "unknown",
+            tree
+        ));
+        assert!(!build_identities_match(
+            Some("unknown"),
+            Some("1.3.7"),
+            "unknown",
+            "1.3.7"
+        ));
+        assert!(!build_identities_match(
+            Some("unknown"),
+            None,
+            "unknown",
+            tree
+        ));
+        let stamped = "1.3.7-dev+0123456789ab.src.0123456789abcdef0123456789abcdef";
+        assert!(build_identities_match(
+            Some("0123456789ab"),
+            Some(stamped),
+            "0123456789ab",
+            stamped
+        ));
+        assert!(!build_identities_match(
+            Some("0123456789ab"),
+            Some("1.3.7-dev+0123456789ab.src.fedcba9876543210fedcba9876543210"),
+            "0123456789ab",
+            stamped
+        ));
     }
 
     #[test]
