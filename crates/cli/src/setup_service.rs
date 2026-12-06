@@ -27,7 +27,7 @@ use wayexpand_core::{DaemonStatus, CONTROL_STATUS_SCHEMA};
 /// Session variables the service reads to reach and identify the desktop.
 /// They are imported when this session has them and the manager does not
 /// (or has another value).
-const SESSION_VARIABLES: [&str; 12] = [
+const SESSION_VARIABLES: [&str; 13] = [
     "WAYLAND_DISPLAY",
     "DISPLAY",
     "XAUTHORITY",
@@ -39,6 +39,9 @@ const SESSION_VARIABLES: [&str; 12] = [
     "LABWC_PID",
     "MIRACLESOCK",
     "WAYEXPAND_SEAT",
+    // The GUI can be opened on a non-default library; the daemon must load
+    // that same source for its setup readiness check to be meaningful.
+    "WAYEXPAND_CONFIG",
     // Explicit direct EIS configuration takes precedence over portal
     // discovery and must reach the same backend process setup probed.
     "LIBEI_SOCKET",
@@ -433,31 +436,74 @@ pub(crate) enum RouteReadiness {
     /// Capture is connected, but setup cannot honestly call this route ready.
     ConnectedButBlocked { reason: String, remediation: String },
     /// Not there yet; `reason` names what is missing.
-    Waiting { reason: String },
+    Waiting {
+        reason: String,
+        authorization_required: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpectedSetupRoute {
+    pub(crate) source: String,
+    pub(crate) route_id: String,
+    pub(crate) backend: String,
+    pub(crate) config_path: PathBuf,
+    pub(crate) build_commit: String,
+    pub(crate) build_version: String,
+}
+
+fn escape_status_value(value: &str) -> String {
+    value.chars().flat_map(char::escape_default).collect()
 }
 
 /// Judge a status snapshot. `expected_source` is the capture the started
 /// unit runs (`input-method` or `evdev`).
 pub(crate) fn assess_route_status(
     status: &DaemonStatus,
-    expected_source: &str,
-    build_matches: bool,
+    expected: &ExpectedSetupRoute,
 ) -> RouteReadiness {
     let waiting = |reason: &str| RouteReadiness::Waiting {
         reason: reason.to_owned(),
+        authorization_required: false,
     };
-    if status.status_schema() != Some(CONTROL_STATUS_SCHEMA) || !build_matches {
+    let waiting_for_authorization = || RouteReadiness::Waiting {
+        reason: AUTHORIZATION_REASON.to_owned(),
+        authorization_required: true,
+    };
+    if status.status_schema() != Some(CONTROL_STATUS_SCHEMA)
+        || !crate::doctor::status::build_identities_match(
+            status.field("daemon_commit"),
+            status.field("daemon_version"),
+            &expected.build_commit,
+            &expected.build_version,
+        )
+    {
         return waiting("the running daemon is not this WayExpand build");
     }
-    if status.field("source") != Some(expected_source) {
+    if status.field("source") != Some(expected.source.as_str()) {
         return waiting(&format!(
-            "the daemon is not capturing through {expected_source}"
+            "the daemon is not capturing through {}",
+            expected.source
+        ));
+    }
+    if status.field("route_id") != Some(expected.route_id.as_str()) {
+        return waiting(&format!(
+            "the daemon selected route {}, expected {}",
+            status.field("route_id").unwrap_or("unknown"),
+            expected.route_id
+        ));
+    }
+    if status.field("backend") != Some(expected.backend.as_str()) {
+        return waiting(&format!(
+            "the daemon selected backend {}, expected {}",
+            status.field("backend").unwrap_or("unknown"),
+            expected.backend
         ));
     }
     match status.field("state") {
         Some("connected") => {}
         Some("authorization_required" | "waiting_for_authorization") => {
-            return waiting(AUTHORIZATION_REASON);
+            return waiting_for_authorization();
         }
         _ => return waiting("the capture connection is not established"),
     }
@@ -466,6 +512,23 @@ pub(crate) fn assess_route_status(
     }
     if status.field("config_state") != Some("ok") {
         return waiting("the daemon could not load the configuration");
+    }
+    if status
+        .u64_field("config_generation")
+        .is_none_or(|value| value == 0)
+        || status
+            .u64_field("config_loaded_at_unix")
+            .is_none_or(|value| value == 0)
+    {
+        return waiting("the daemon did not publish a loaded configuration generation");
+    }
+    let expected_path = escape_status_value(&expected.config_path.to_string_lossy());
+    if status.field("config_active_path") != Some(expected_path.as_str()) {
+        return waiting(&format!(
+            "the daemon loaded configuration {}, expected {}",
+            status.field("config_active_path").unwrap_or("unknown"),
+            expected.config_path.display()
+        ));
     }
     // The daemon's top-level `state` describes capture and can remain
     // `connected` while libei is still establishing output through the
@@ -477,7 +540,7 @@ pub(crate) fn assess_route_status(
         && status.field("backend") == Some("libei")
         && status.field("output_connection_state") == Some("reconnecting")
     {
-        return waiting(AUTHORIZATION_REASON);
+        return waiting_for_authorization();
     }
     if status.bool_field("route_available") != Some(true) {
         return waiting(match status.field("matching_unavailable_reason") {
@@ -529,7 +592,7 @@ fn unit_failed(service: &str) -> bool {
 /// Wait (bounded) until the daemon serves `expected_source` with an output
 /// route. This is not an insertion test: setup's application test remains
 /// the step that verifies text.
-pub(crate) fn wait_for_route_ready(service: &str, expected_source: &str) -> Result<()> {
+pub(crate) fn wait_for_route_ready(service: &str, expected: &ExpectedSetupRoute) -> Result<()> {
     const READY_TIMEOUT: Duration = Duration::from_secs(20);
     // A desktop portal prompt waits for a person.
     const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -545,14 +608,13 @@ pub(crate) fn wait_for_route_ready(service: &str, expected_source: &str) -> Resu
         }
         if let Ok(response) = crate::doctor::status::read_daemon_status() {
             let status = DaemonStatus::parse(&response);
-            let build_matches = crate::doctor::status::daemon_build_matches(
-                status.field("daemon_commit"),
-                status.field("daemon_version"),
-            );
-            match assess_route_status(&status, expected_source, build_matches) {
+            match assess_route_status(&status, expected) {
                 RouteReadiness::Ready { matching_note } => {
                     println!(
-                        "The service is running and connected on the {expected_source} route."
+                        "The service is running on the expected {} route, backend {}, and configuration {}.",
+                        expected.route_id,
+                        expected.backend,
+                        expected.config_path.display()
                     );
                     if let Some(note) = matching_note {
                         println!(
@@ -573,10 +635,14 @@ pub(crate) fn wait_for_route_ready(service: &str, expected_source: &str) -> Resu
                     println!("SETUP RESULT: ACTION REQUIRED");
                     bail!("WX-SETUP-SERVICE-002: {service} is connected, but cannot expand: {reason}; {remediation}");
                 }
-                RouteReadiness::Waiting { reason } => {
-                    if reason == AUTHORIZATION_REASON {
+                RouteReadiness::Waiting {
+                    reason,
+                    authorization_required,
+                } => {
+                    if authorization_required {
                         deadline = started + AUTHORIZATION_TIMEOUT;
                         if !announced_authorization {
+                            println!("WAYEXPAND_SETUP_PROGRESS=desktop_permission_required");
                             println!("WayExpand is waiting for the desktop-controlled typing connection. Approve a permission prompt if one appears.");
                             announced_authorization = true;
                         }
@@ -755,6 +821,21 @@ mod tests {
     }
 
     #[test]
+    fn gui_selected_configuration_path_reaches_the_service_manager() {
+        let manager = parse_manager_environment("WAYLAND_DISPLAY=wayland-0\n");
+        let changes = environment_changes(
+            session(&[
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("WAYEXPAND_CONFIG", "/home/user/work/snippets.toml"),
+            ]),
+            &manager,
+        )
+        .unwrap();
+        assert_eq!(changes.import, ["WAYEXPAND_CONFIG"]);
+        assert!(changes.unset.is_empty());
+    }
+
+    #[test]
     fn manager_only_direct_libei_socket_requires_explicit_resolution() {
         let manager = parse_manager_environment("LIBEI_SOCKET=/run/user/1000/old-eis.sock\n");
         assert!(has_unconfirmed_direct_libei_socket(None, &manager));
@@ -780,29 +861,62 @@ mod tests {
         DaemonStatus::parse(&format!("status_schema={CONTROL_STATUS_SCHEMA}\n{fields}"))
     }
 
-    const READY: &str = "source=input-method\nstate=connected\nbackend_policy_blocked=false\nconfig_state=ok\nroute_available=true\nmatching_available=true\nmatching_unavailable_reason=none\n";
+    fn expected_input_method() -> ExpectedSetupRoute {
+        ExpectedSetupRoute {
+            source: "input-method".into(),
+            route_id: "input-method-v2".into(),
+            backend: "input-method-v2".into(),
+            config_path: "/home/user/.config/wayexpand/expansions.toml".into(),
+            build_commit: crate::build_info::COMMIT.into(),
+            build_version: crate::build_info::VERSION.into(),
+        }
+    }
+
+    fn expected_evdev() -> ExpectedSetupRoute {
+        ExpectedSetupRoute {
+            source: "evdev".into(),
+            route_id: "kde-evdev-libei".into(),
+            backend: "libei".into(),
+            ..expected_input_method()
+        }
+    }
+
+    fn ready_status(expected: &ExpectedSetupRoute) -> String {
+        format!(
+            "daemon_commit={}\ndaemon_version={}\nsource={}\nroute_id={}\nbackend={}\nstate=connected\nbackend_policy_blocked=false\nconfig_state=ok\nconfig_generation=1\nconfig_loaded_at_unix=1\nconfig_active_path={}\nroute_available=true\nmatching_available=true\nmatching_unavailable_reason=none\n",
+            expected.build_commit,
+            expected.build_version,
+            expected.source,
+            expected.route_id,
+            expected.backend,
+            escape_status_value(&expected.config_path.to_string_lossy()),
+        )
+    }
 
     #[test]
     fn a_connected_route_with_output_is_ready() {
+        let expected = expected_input_method();
         assert_eq!(
-            assess_route_status(&status(READY), "input-method", true),
+            assess_route_status(&status(&ready_status(&expected)), &expected),
             RouteReadiness::Ready {
                 matching_note: None
             }
         );
-        let paused = READY.replace("reason=none", "reason=paused");
+        let paused = ready_status(&expected).replace("reason=none", "reason=paused");
         assert!(matches!(
-            assess_route_status(&status(&paused), "input-method", true),
+            assess_route_status(&status(&paused), &expected),
             RouteReadiness::ConnectedButBlocked { .. }
         ));
     }
 
     #[test]
     fn application_scopes_wait_for_a_compatible_test_application() {
+        let expected = expected_input_method();
         for reason in ["application_scope_unknown", "application_scope_denied"] {
-            let fields = READY.replace("reason=none", &format!("reason={reason}"));
+            let fields =
+                ready_status(&expected).replace("reason=none", &format!("reason={reason}"));
             assert!(matches!(
-                assess_route_status(&status(&fields), "input-method", true),
+                assess_route_status(&status(&fields), &expected),
                 RouteReadiness::AwaitingCompatibleApplication { .. }
             ));
         }
@@ -810,13 +924,15 @@ mod tests {
 
     #[test]
     fn replacement_admission_blockers_are_not_ready() {
+        let expected = expected_input_method();
         for reason in [
             "replacement_not_admitted",
             "organization_policy_route_incompatible",
         ] {
-            let fields = READY.replace("reason=none", &format!("reason={reason}"));
+            let fields =
+                ready_status(&expected).replace("reason=none", &format!("reason={reason}"));
             assert!(matches!(
-                assess_route_status(&status(&fields), "input-method", true),
+                assess_route_status(&status(&fields), &expected),
                 RouteReadiness::ConnectedButBlocked { .. }
             ));
         }
@@ -824,70 +940,104 @@ mod tests {
 
     #[test]
     fn missing_matching_readiness_is_not_reported_as_ready() {
-        let incomplete = READY.replace("matching_unavailable_reason=none\n", "");
+        let expected = expected_input_method();
+        let incomplete = ready_status(&expected).replace("matching_unavailable_reason=none\n", "");
         assert!(matches!(
-            assess_route_status(&status(&incomplete), "input-method", true),
+            assess_route_status(&status(&incomplete), &expected),
             RouteReadiness::ConnectedButBlocked { .. }
         ));
     }
 
     #[test]
     fn started_is_not_ready() {
-        let waiting = |fields: &str, source: &str, build: bool| {
+        let expected = expected_input_method();
+        let ready = ready_status(&expected);
+        let waiting = |fields: &str, expected: &ExpectedSetupRoute| {
             matches!(
-                assess_route_status(&status(fields), source, build),
+                assess_route_status(&status(fields), expected),
                 RouteReadiness::Waiting { .. }
             )
         };
         // Another build (the old daemon before the restart took effect).
-        assert!(waiting(READY, "input-method", false));
+        assert!(waiting(
+            &ready.replace(
+                &format!("daemon_commit={}\n", expected.build_commit),
+                "daemon_commit=old\n"
+            ),
+            &expected
+        ));
         // Another route than the one just started.
-        assert!(waiting(READY, "evdev", true));
+        assert!(waiting(
+            &ready,
+            &ExpectedSetupRoute {
+                source: "evdev".into(),
+                ..expected.clone()
+            }
+        ));
+        assert!(waiting(
+            &ready,
+            &ExpectedSetupRoute {
+                route_id: "other-route".into(),
+                ..expected.clone()
+            }
+        ));
+        assert!(waiting(
+            &ready,
+            &ExpectedSetupRoute {
+                backend: "other-backend".into(),
+                ..expected.clone()
+            }
+        ));
+        assert!(waiting(
+            &ready,
+            &ExpectedSetupRoute {
+                config_path: "/other/config.toml".into(),
+                ..expected.clone()
+            }
+        ));
         // Another input method holds the compositor interface, or the
         // socket is unreachable: the daemon reports itself reconnecting.
         assert!(waiting(
-            &READY.replace("state=connected", "state=reconnecting"),
-            "input-method",
-            true
+            &ready.replace("state=connected", "state=reconnecting"),
+            &expected
         ));
         // Mandatory pass-through or output is unavailable.
         assert!(waiting(
-            &READY.replace("route_available=true", "route_available=false"),
-            "input-method",
-            true
+            &ready.replace("route_available=true", "route_available=false"),
+            &expected
         ));
         assert!(waiting(
-            &READY.replace(
+            &ready.replace(
                 "backend_policy_blocked=false",
                 "backend_policy_blocked=true"
             ),
-            "input-method",
-            true
+            &expected
         ));
         assert!(waiting(
-            &READY.replace("config_state=ok", "config_state=invalid"),
-            "input-method",
-            true
+            &ready.replace("config_state=ok", "config_state=invalid"),
+            &expected
         ));
-        let portal = READY.replace("state=connected", "state=waiting_for_authorization");
+        let portal = ready.replace("state=connected", "state=waiting_for_authorization");
         assert_eq!(
-            assess_route_status(&status(&portal), "input-method", true),
+            assess_route_status(&status(&portal), &expected),
             RouteReadiness::Waiting {
-                reason: AUTHORIZATION_REASON.into()
+                reason: AUTHORIZATION_REASON.into(),
+                authorization_required: true,
             }
         );
     }
 
     #[test]
     fn libei_portal_connection_progress_is_reported_as_permission_wait() {
-        let pending = READY
-            .replace("source=input-method", "source=evdev\nbackend=libei")
+        let expected = expected_evdev();
+        let pending = ready_status(&expected)
             .replace("route_available=true", "route_available=false")
             + "output_connection_state=reconnecting\n";
         assert_eq!(
-            assess_route_status(&status(&pending), "evdev", true),
+            assess_route_status(&status(&pending), &expected),
             RouteReadiness::Waiting {
-                reason: AUTHORIZATION_REASON.into()
+                reason: AUTHORIZATION_REASON.into(),
+                authorization_required: true,
             }
         );
 
@@ -896,8 +1046,8 @@ mod tests {
             "output_connection_state=backoff",
         );
         assert!(matches!(
-            assess_route_status(&status(&backoff), "evdev", true),
-            RouteReadiness::Waiting { reason }
+            assess_route_status(&status(&backoff), &expected),
+            RouteReadiness::Waiting { reason, .. }
                 if reason == "no output route for replacements is available"
         ));
     }
