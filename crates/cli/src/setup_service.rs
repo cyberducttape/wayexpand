@@ -569,6 +569,10 @@ pub(crate) enum LoginRouteAction {
     Ambiguous,
     /// Running with an environment that just changed: restart it.
     Restart(Topology),
+    /// The selected unit is enabled but inactive in this graphical login.
+    /// Enabled state records the user's chosen route; an inactive unit may
+    /// simply mean the compositor did not start `graphical-session.target`.
+    Start(Topology),
     /// It failed, typically by starting before the session's variables were
     /// available and exhausting its retries: start it again.
     Recover(Topology),
@@ -582,7 +586,7 @@ pub(crate) enum LoginRouteAction {
 pub(crate) fn login_route_action(
     states: &[(&'static str, String, String)],
     evdev_scoped: bool,
-    ibus_engine_installed: bool,
+    ibus_engine_selected: bool,
     environment_changed: bool,
 ) -> LoginRouteAction {
     let enabled = states
@@ -592,12 +596,12 @@ pub(crate) fn login_route_action(
         })
         .map(|(unit, _, _)| *unit)
         .collect::<Vec<_>>();
-    let topology =
-        match crate::route_topology::select(&enabled, evdev_scoped, ibus_engine_installed) {
-            Selection::None => return LoginRouteAction::NoneSelected,
-            Selection::Ambiguous => return LoginRouteAction::Ambiguous,
-            Selection::One(topology) => topology,
-        };
+    let topology = match crate::route_topology::select(&enabled, evdev_scoped, ibus_engine_selected)
+    {
+        Selection::None => return LoginRouteAction::NoneSelected,
+        Selection::Ambiguous => return LoginRouteAction::Ambiguous,
+        Selection::One(topology) => topology,
+    };
     let Some(unit) = topology.unit() else {
         return LoginRouteAction::Leave(topology, "desktop-managed".into());
     };
@@ -609,6 +613,7 @@ pub(crate) fn login_route_action(
     match active_state {
         "active" if environment_changed => LoginRouteAction::Restart(topology),
         "failed" => LoginRouteAction::Recover(topology),
+        "inactive" => LoginRouteAction::Start(topology),
         other => LoginRouteAction::Leave(topology, other.to_owned()),
     }
 }
@@ -765,7 +770,7 @@ fn sync_session_and_recover() -> Result<LoginOutcome> {
     let topology = match login_route_action(
         &capture_route_states()?,
         crate::route_topology::evdev_scoped(),
-        wayexpand_backend_ibus::engine_installed(),
+        wayexpand_backend_ibus::global_engine_selected(),
         changed,
     ) {
         LoginRouteAction::NoneSelected => {
@@ -797,6 +802,15 @@ fn sync_session_and_recover() -> Result<LoginOutcome> {
             println!("Started {unit} again: it had failed before this session's environment was available.");
             topology
         }
+        LoginRouteAction::Start(topology) => {
+            let unit = topology.unit().expect("service topology has a unit");
+            if !crate::setup::run_setup_command("systemctl", &["--user", "start", unit])?.success()
+            {
+                bail!("{unit} is enabled for this graphical session but could not be started; run `wayexpand status` for the next action");
+            }
+            println!("Started {unit}, the selected route for this graphical login.");
+            topology
+        }
         LoginRouteAction::Leave(topology, state) => {
             if topology == Topology::IbusOnly {
                 println!("IBus is managed by the desktop; checking its selected engine without changing your input source.");
@@ -804,7 +818,7 @@ fn sync_session_and_recover() -> Result<LoginOutcome> {
                 println!("{} is {state}; left it as it is.", topology.unit().unwrap());
             }
             if topology != Topology::IbusOnly && state != "active" && state != "activating" {
-                // Deliberately stopped: there is no running route to verify.
+                // Unknown transitional states are not restarted speculatively.
                 return Ok(LoginOutcome::ServiceNotReady);
             }
             topology
@@ -1476,12 +1490,13 @@ mod tests {
             login_route_action(&running, false, false, false),
             LoginRouteAction::Leave(Topology::GlobalEvdev, "active".into())
         );
-        // A deliberately stopped route stays stopped.
+        // An enabled route is selected for this login even if the compositor
+        // did not activate graphical-session.target for it.
         let stopped = units(&[("wayexpand-evdev.service", "enabled", "inactive")]);
-        assert!(matches!(
-            login_route_action(&stopped, false, false, true),
-            LoginRouteAction::Leave(..)
-        ));
+        assert_eq!(
+            login_route_action(&stopped, false, false, false),
+            LoginRouteAction::Start(Topology::GlobalEvdev)
+        );
         let none = units(&[("wayexpand-evdev.service", "disabled", "failed")]);
         assert_eq!(
             login_route_action(&none, false, false, true),

@@ -67,7 +67,7 @@ pub(crate) enum Selection {
 pub(crate) fn select(
     enabled_units: &[&str],
     evdev_scoped: bool,
-    ibus_engine_installed: bool,
+    ibus_engine_selected: bool,
 ) -> Selection {
     let enabled = TOPOLOGY_UNITS
         .iter()
@@ -75,7 +75,10 @@ pub(crate) fn select(
         .filter(|unit| enabled_units.contains(unit))
         .collect::<Vec<_>>();
     match enabled.as_slice() {
-        [] if ibus_engine_installed => Selection::One(Topology::IbusOnly),
+        // An installed engine is only a capability. The live selected engine
+        // is the user's current capture route and is required for IBus-only
+        // installations that have no companion service to identify it.
+        [] if ibus_engine_selected => Selection::One(Topology::IbusOnly),
         [] => Selection::None,
         ["wayexpand-input-method.service"] => Selection::One(Topology::InputMethod),
         ["wayexpand-evdev.service"] if evdev_scoped => Selection::One(Topology::ScopedEvdev),
@@ -276,6 +279,11 @@ mod tests {
         ));
         assert_eq!(select(&[], false, true), Selection::One(Topology::IbusOnly));
         assert_eq!(Topology::IbusOnly.unit(), None);
+    }
+
+    #[test]
+    fn an_unselected_ibus_engine_does_not_select_a_route() {
+        assert_eq!(select(&[], false, false), Selection::None);
     }
 
     #[test]

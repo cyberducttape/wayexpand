@@ -166,6 +166,11 @@ pub struct IbusStatus {
     pub schema: u32,
     pub pid: u32,
     pub version: String,
+    /// Exact source build identity; absent only in older status producers.
+    #[serde(default)]
+    pub build_commit: Option<String>,
+    #[serde(default)]
+    pub build_version: Option<String>,
     pub started_unix: u64,
     pub updated_unix: u64,
     /// Whether this engine build publishes generation handoff diagnostics.
@@ -273,6 +278,8 @@ impl IbusTelemetry {
                     schema: IBUS_STATUS_SCHEMA,
                     pid: std::process::id(),
                     version: env!("CARGO_PKG_VERSION").to_owned(),
+                    build_commit: Some(env!("WAYEXPAND_COMMIT").to_owned()),
+                    build_version: Some(env!("WAYEXPAND_BUILD_VERSION").to_owned()),
                     started_unix: now,
                     updated_unix: now,
                     config_generation_diagnostics_available: false,

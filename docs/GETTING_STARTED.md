@@ -166,8 +166,10 @@ stale, or unbound to the active input context. The GNOME Shell extension
 provides authenticated focus updates to subscribing WayExpand services; the
 IBus service binds those updates to its active input context. That integration
 is implemented but has not passed real-session certification. KWin provides a
-separate tracker for supported daemon routes. Sway, Hyprland, and river do not
-currently provide window tracking. See the
+separate tracker for supported daemon routes. Sway and Hyprland have
+experimental IPC window trackers; river does not currently provide window
+tracking. These trackers report the activated toplevel and are not proof of
+the actual keyboard destination. See the
 [support matrix](SUPPORT_MATRIX.md) before relying on app-scoped workflows.
 The GNOME focus binding is enabled only for the GNOME IBus route; IBus on other
 desktops does not currently receive application identity and therefore

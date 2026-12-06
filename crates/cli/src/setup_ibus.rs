@@ -1492,6 +1492,17 @@ pub(crate) fn ibus_engine_readiness_error(
 ) -> Option<String> {
     use wayexpand_backend_ibus::chain::{IbusCheckState, IbusDesktop};
 
+    let Some(engine) = report.activity.as_ref().filter(|reading| reading.live) else {
+        return Some("the selected IBus engine has no live process identity".into());
+    };
+    if engine.status.build_commit.as_deref() != Some(crate::build_info::COMMIT)
+        || engine.status.build_version.as_deref() != Some(crate::build_info::VERSION)
+    {
+        return Some(
+            "the selected IBus engine is running a different or unidentified WayExpand build; restart IBus or reinstall the matching WayExpand package".into(),
+        );
+    }
+
     let mut required = vec![
         "tools",
         "component",
@@ -3929,7 +3940,10 @@ mod tests {
                     fix: None,
                 })
                 .collect(),
-            activity: None,
+            activity: Some(wayexpand_backend_ibus::telemetry::IbusStatusReading {
+                status: wayexpand_backend_ibus::telemetry::IbusTelemetry::new().snapshot(),
+                live: true,
+            }),
         }
     }
 
@@ -3953,6 +3967,25 @@ mod tests {
         assert!(ibus_engine_readiness_error(&report)
             .unwrap()
             .contains("selected"));
+    }
+
+    #[test]
+    fn ibus_readiness_requires_the_exact_running_engine_build() {
+        let mut report = ready_ibus_report(chain::IbusDesktop::Gnome);
+        report.activity.as_mut().unwrap().status.build_version = Some("1.3.7-dev+older".into());
+        assert!(ibus_engine_readiness_error(&report)
+            .unwrap()
+            .contains("different or unidentified WayExpand build"));
+
+        report.activity.as_mut().unwrap().status.build_version = None;
+        assert!(ibus_engine_readiness_error(&report)
+            .unwrap()
+            .contains("different or unidentified WayExpand build"));
+
+        report.activity = None;
+        assert!(ibus_engine_readiness_error(&report)
+            .unwrap()
+            .contains("no live process identity"));
     }
 
     #[test]
