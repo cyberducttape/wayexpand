@@ -1539,14 +1539,16 @@ const CHECK_STATUS_COLUMN: usize = 16;
 /// it fits in 80 columns, otherwise the detail wrapped under the name.
 fn check_row(status: &str, component: &str, detail: &str) -> String {
     let status = status.to_uppercase().replace('_', " ");
-    let head = format!("  {status:<CHECK_STATUS_COLUMN$}{component}");
+    let status_column = (CHECK_STATUS_COLUMN - 1).max(status.chars().count());
+    let component_column = (CHECK_STATUS_COLUMN + 4).max(2 + status_column + 1);
+    let head = format!("  {status:<status_column$} {component}");
     let one_line = format!("{head} — {detail}");
     if one_line.chars().count() <= crate::help::WIDTH {
         return format!("{one_line}\n");
     }
     format!(
         "{head}\n{}",
-        crate::help::wrap(detail, CHECK_STATUS_COLUMN + 4, crate::help::WIDTH)
+        crate::help::wrap(detail, component_column, crate::help::WIDTH)
     )
 }
 
@@ -1856,6 +1858,14 @@ mod tests {
             not_configured.starts_with("  NOT CONFIGURED  active_configuration"),
             "{not_configured:?}"
         );
+        let unverified = super::check_row(
+            "submitted_unverified",
+            "ibus_output_emission",
+            "the backend signaled output, but target insertion remains unknown; inspect the target application before retrying this operation",
+        );
+        let lines: Vec<&str> = unverified.lines().collect();
+        assert_eq!(lines[0], "  SUBMITTED UNVERIFIED ibus_output_emission");
+        assert!(lines[1].starts_with(&" ".repeat(23)), "{:?}", lines[1]);
         let row = super::labelled_row("Recommended:", &"word ".repeat(30));
         for line in row.lines().skip(1) {
             assert!(line.starts_with(&" ".repeat(13)), "{line:?}");
