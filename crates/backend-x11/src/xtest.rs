@@ -174,8 +174,12 @@ impl XTestInjector {
             .conn
             .xtest_fake_input(kind, keycode, x11rb::CURRENT_TIME, self.root, 0, 0, 0)
             .map_err(protocol)?;
+        // Keep the request checked. Dropping a void cookie tells x11rb to
+        // discard the request's error into the event queue, where sync()
+        // would never see it; forgetting it leaves the error to be
+        // collected by check_for_error() with this sequence number.
         self.pending_xtest.push(cookie.sequence_number());
-        drop(cookie);
+        std::mem::forget(cookie);
         Ok(())
     }
 
@@ -283,21 +287,35 @@ impl XTestInjector {
             self.check_generation(generation)?;
 
             let keycode = self.spares[index].keycode;
-            let current = current_keysyms(&self.conn, keycode).map_err(protocol)?;
-            if !mapping_is_unassigned(&current) {
-                self.spares[index].available = false;
-                continue;
-            }
-
+            let previous = self.spares[index].assigned_mapping;
             let keysym = keysym_for(ch);
             let assigned = [keysym, keysym];
-            self.conn
-                .change_keyboard_mapping(1, keycode, 2, &assigned)
-                .map_err(protocol)?
-                .check()
-                .map_err(protocol)?;
-            let current = current_keysyms(&self.conn, keycode).map_err(protocol)?;
-            if !mapping_is_owned(&current, assigned) {
+            // Check ownership and remap with the server grabbed, so no other
+            // client can change this keycode between the check and the
+            // change. The grab covers only these few round trips, never
+            // typing or the reuse delay.
+            let claimed = with_server_grabbed(&self.conn, |conn| {
+                let current = current_keysyms(conn, keycode).map_err(protocol)?;
+                // A spare WayExpand mapped earlier is reusable while it
+                // still holds exactly that mapping; an unmapped one while it
+                // is still empty. Anything else belongs to another client.
+                let reusable = match previous {
+                    Some(previous) => mapping_is_owned(&current, previous),
+                    None => mapping_is_unassigned(&current),
+                };
+                if !reusable {
+                    return Ok(false);
+                }
+                conn.change_keyboard_mapping(1, keycode, 2, &assigned)
+                    .map_err(protocol)?
+                    .check()
+                    .map_err(protocol)?;
+                let current = current_keysyms(conn, keycode).map_err(protocol)?;
+                Ok(mapping_is_owned(&current, assigned))
+            })?;
+            if !claimed {
+                self.spares[index].ch = None;
+                self.spares[index].assigned_mapping = None;
                 self.spares[index].available = false;
                 continue;
             }
@@ -416,28 +434,29 @@ impl XTestInjector {
                     continue;
                 }
             };
-            let current = match current_keysyms(&self.conn, spare.keycode) {
-                Ok(current) => current,
-                Err(error) => {
-                    tracing::warn!(keycode = spare.keycode, %error, "cannot inspect X11 key mapping during cleanup");
-                    continue;
+            let keycode = spare.keycode;
+            let original = &spare.original_mapping;
+            // Restore only a mapping WayExpand still owns, checked and
+            // changed under one short server grab.
+            let restored = with_server_grabbed(&self.conn, |conn| {
+                let current = current_keysyms(conn, keycode).map_err(protocol)?;
+                if !mapping_is_owned(&current, assigned) {
+                    return Ok(false);
                 }
-            };
-            if !mapping_is_owned(&current, assigned) {
-                continue;
-            }
-            match self
-                .conn
-                .change_keyboard_mapping(1, spare.keycode, per_keycode, &spare.original_mapping)
-                .map_err(protocol)
-                .and_then(|cookie| cookie.check().map_err(protocol))
-            {
-                Ok(()) => {
+                conn.change_keyboard_mapping(1, keycode, per_keycode, original)
+                    .map_err(protocol)?
+                    .check()
+                    .map_err(protocol)?;
+                Ok(true)
+            });
+            match restored {
+                Ok(true) => {
                     spare.ch = None;
                     spare.assigned_mapping = None;
                 }
+                Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(keycode = spare.keycode, %error, "could not restore original X11 key mapping");
+                    tracing::warn!(keycode, %error, "could not restore original X11 key mapping");
                 }
             }
         }
@@ -452,6 +471,28 @@ impl XTestInjector {
 impl Drop for XTestInjector {
     fn drop(&mut self) {
         self.clear_spares();
+    }
+}
+
+/// Run `operation` with the X server grabbed, so requests from other clients
+/// wait until it finishes. The grab is released on every path, including
+/// errors.
+fn with_server_grabbed<T>(
+    conn: &RustConnection,
+    operation: impl FnOnce(&RustConnection) -> Result<T, InjectorError>,
+) -> Result<T, InjectorError> {
+    conn.grab_server()
+        .map_err(protocol)?
+        .check()
+        .map_err(protocol)?;
+    let result = operation(conn);
+    let released = conn
+        .ungrab_server()
+        .map_err(protocol)
+        .and_then(|cookie| cookie.check().map_err(protocol));
+    match (result, released) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
     }
 }
 
@@ -649,6 +690,9 @@ impl TextInjector for XTestInjector {
         if has_unsupported {
             self.refresh_spare_states()?;
         }
+        // One usable spare is enough for any number of distinct characters:
+        // spare_for() remaps a spare WayExpand owns once its reuse delay
+        // has passed.
         if !self.spares.iter().any(|spare| spare.available) && has_unsupported {
             return Err(error(
                 "text contains a character unavailable on the active layout and no unclaimed X server keycode is available",
@@ -789,5 +833,94 @@ mod tests {
         assert!(!mapping_is_owned(&[0x61, 0x61], assigned));
         assert!(!mapping_is_owned(&[0xe9, 0x61], assigned));
         assert!(!mapping_is_owned(&[0xe9, 0xe9, 0x62], assigned));
+    }
+
+    // The tests below need an X server: `scripts/test-x11-e2e.sh` runs them
+    // against its private Xvfb (`cargo test -p wayexpand-backend-x11 --lib
+    // -- --ignored xvfb_` with DISPLAY naming a disposable server).
+
+    fn xvfb_injector() -> XTestInjector {
+        let snapshot = crate::layout::probe_snapshot().expect("X server layout");
+        let mut injector = XTestInjector::connect(Box::new(move || Some(snapshot.clone())))
+            .expect("XTEST connection");
+        injector.ensure_layout().expect("layout");
+        injector
+    }
+
+    /// Distinct CJK characters no Latin layout types directly.
+    fn unsupported(count: usize) -> String {
+        "漢字日本語中文韓国東京都庁舎台北上海"
+            .chars()
+            .take(count)
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_owned_spares_are_remapped_for_more_characters_than_spares() {
+        let mut injector = xvfb_injector();
+        let spares = injector.spares.len();
+        assert!((1..=8).contains(&spares), "{spares} spare keycodes");
+        let text = unsupported(spares + 1);
+        injector.preflight_text(&text).unwrap();
+        injector.insert(&text).unwrap();
+        // A second text after the first, as consecutive expansions do.
+        let more = unsupported(spares + 3);
+        injector.preflight_text(&more).unwrap();
+        injector.insert(&more).unwrap();
+        assert!(injector.spares.iter().all(|spare| spare.available));
+    }
+
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_a_spare_claimed_by_another_client_is_never_remapped_or_restored() {
+        let mut injector = xvfb_injector();
+        assert!(injector.spares.len() >= 2, "needs two spare keycodes");
+        injector.insert(&unsupported(1)).unwrap();
+        let claimed = injector
+            .spares
+            .iter()
+            .find(|spare| spare.assigned_mapping.is_some())
+            .map(|spare| spare.keycode)
+            .unwrap();
+        let (other, _) = crate::connect(None).unwrap();
+        let foreign = [0x71, 0x71];
+        other
+            .change_keyboard_mapping(1, claimed, 2, &foreign)
+            .unwrap()
+            .check()
+            .unwrap();
+        std::thread::sleep(SPARE_REUSE_DELAY * 2);
+        // Enough characters to cycle every spare at least once.
+        let text = unsupported(injector.spares.len() + 2);
+        injector.preflight_text(&text).unwrap();
+        injector.insert(&text).unwrap();
+        let spare = injector
+            .spares
+            .iter()
+            .find(|spare| spare.keycode == claimed)
+            .unwrap();
+        assert!(!spare.available);
+        assert_eq!(spare.assigned_mapping, None);
+        drop(injector);
+        let current = current_keysyms(&other, claimed).unwrap();
+        assert!(mapping_is_owned(&current, foreign), "{current:x?}");
+        // Leave the disposable server as found for the other tests.
+        other
+            .change_keyboard_mapping(1, claimed, 2, &[0, 0])
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a disposable X server"]
+    fn xvfb_a_rejected_xtest_request_fails_the_sync() {
+        let mut injector = xvfb_injector();
+        // Keycode 0 is below every server's minimum: XTEST answers BadValue.
+        injector.key(0, true).unwrap();
+        assert!(injector.sync().is_err());
+        // The error was attributed and consumed; later output is clean.
+        injector.sync().unwrap();
     }
 }
