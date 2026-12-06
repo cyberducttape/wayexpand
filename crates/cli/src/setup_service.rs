@@ -4,7 +4,7 @@
 //!
 //! The daemon runs under the systemd user manager, whose environment is not
 //! the session's: a manager started before the compositor, or left over from
-//! an earlier session, can lack `WAYLAND_DISPLAY` or carry another
+//! an earlier session, can lack the active display variables or carry another
 //! compositor's IPC socket. Setup probes capabilities from its own
 //! environment, so without this the recommended route could be one the
 //! service cannot reach. And `systemctl start` returns once a `Type=simple`
@@ -23,8 +23,10 @@ use wayexpand_core::{DaemonStatus, CONTROL_STATUS_SCHEMA};
 /// Session variables the service reads to reach and identify the desktop.
 /// They are imported when this session has them and the manager does not
 /// (or has another value).
-const SESSION_VARIABLES: [&str; 9] = [
+const SESSION_VARIABLES: [&str; 11] = [
     "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XAUTHORITY",
     "XDG_CURRENT_DESKTOP",
     "XDG_SESSION_TYPE",
     "SWAYSOCK",
@@ -38,7 +40,10 @@ const SESSION_VARIABLES: [&str; 9] = [
 /// Compositor IPC variables that select a window tracker. One left in the
 /// manager from another session would make the service treat this desktop
 /// as that compositor, so it is removed when this session does not set it.
-const COMPOSITOR_IPC_VARIABLES: [&str; 5] = [
+const SESSION_SPECIFIC_VARIABLES: [&str; 8] = [
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XAUTHORITY",
     "SWAYSOCK",
     "HYPRLAND_INSTANCE_SIGNATURE",
     "NIRI_SOCKET",
@@ -69,22 +74,25 @@ fn parse_manager_environment(output: &str) -> BTreeMap<&str, &str> {
 }
 
 /// Decide what to import and remove. `session` is this process's value of a
-/// variable; nothing is decided without a Wayland display, because then
-/// setup is not running inside the graphical session it would describe.
+/// variable; nothing is decided without a Wayland or X11 display, because
+/// then setup is not running inside the graphical session it would describe.
 pub(crate) fn environment_changes(
     session: impl Fn(&str) -> Option<String>,
     manager: &BTreeMap<&str, &str>,
 ) -> Option<EnvironmentChanges> {
-    session("WAYLAND_DISPLAY")?;
+    let has_display = |name| session(name).is_some_and(|value| !value.is_empty());
+    if !has_display("WAYLAND_DISPLAY") && !has_display("DISPLAY") {
+        return None;
+    }
     let mut changes = EnvironmentChanges::default();
     for name in SESSION_VARIABLES {
-        if let Some(value) = session(name) {
+        if let Some(value) = session(name).filter(|value| !value.is_empty()) {
             if manager.get(name).copied() != Some(value.as_str()) {
                 changes.import.push(name);
             }
         }
     }
-    for name in COMPOSITOR_IPC_VARIABLES {
+    for name in SESSION_SPECIFIC_VARIABLES {
         if session(name).is_none() && manager.contains_key(name) {
             changes.unset.push(name);
         }
@@ -99,8 +107,8 @@ fn session_value(name: &str) -> Option<String> {
 /// Bring the manager's environment in line with this session's, for the
 /// variables above only, and say what changed.
 pub(crate) fn sync_session_environment() -> Result<()> {
-    if session_value("WAYLAND_DISPLAY").is_none() {
-        println!("Setup is not running inside a Wayland session (WAYLAND_DISPLAY is not set), so it left the systemd user environment unchanged. The service connects to whatever display that environment names.");
+    if session_value("WAYLAND_DISPLAY").is_none() && session_value("DISPLAY").is_none() {
+        println!("Setup is not running inside a Wayland or X11 session (neither WAYLAND_DISPLAY nor DISPLAY is set), so it left the systemd user environment unchanged.");
         return Ok(());
     }
     let Some(output) =
@@ -314,10 +322,41 @@ mod tests {
     }
 
     #[test]
-    fn nothing_changes_outside_a_wayland_session_or_when_in_step() {
+    fn x11_session_imports_display_credentials_and_removes_stale_wayland_state() {
+        let manager = parse_manager_environment(
+            "WAYLAND_DISPLAY=wayland-0\nDISPLAY=:7\nXAUTHORITY=/tmp/old-cookie\nSWAYSOCK=/run/user/1000/old.sock\nXDG_CURRENT_DESKTOP=GNOME\nXDG_SESSION_TYPE=wayland\n",
+        );
+        let changes = environment_changes(
+            session(&[
+                ("DISPLAY", ":1"),
+                ("XAUTHORITY", "/run/user/1000/xauth"),
+                ("XDG_CURRENT_DESKTOP", "KDE"),
+                ("XDG_SESSION_TYPE", "x11"),
+            ]),
+            &manager,
+        )
+        .unwrap();
+        assert_eq!(
+            changes.import,
+            [
+                "DISPLAY",
+                "XAUTHORITY",
+                "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_TYPE"
+            ]
+        );
+        assert_eq!(changes.unset, ["WAYLAND_DISPLAY", "SWAYSOCK"]);
+    }
+
+    #[test]
+    fn nothing_changes_outside_a_graphical_session_or_when_in_step() {
         let manager = parse_manager_environment("SWAYSOCK=/run/user/1000/sway.sock\n");
         // An SSH or TTY shell describes no session: leave the manager alone.
         assert_eq!(environment_changes(session(&[]), &manager), None);
+        assert_eq!(
+            environment_changes(session(&[("WAYLAND_DISPLAY", "")]), &manager),
+            None
+        );
         let in_step = parse_manager_environment("WAYLAND_DISPLAY=wayland-0\n");
         assert_eq!(
             environment_changes(session(&[("WAYLAND_DISPLAY", "wayland-0")]), &in_step),
