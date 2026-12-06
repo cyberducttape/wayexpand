@@ -247,7 +247,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
             Event::Keymap { format, fd, size } => {
                 // Any keymap transition, including NoKeymap, ends the
                 // translation context for deferred input.
-                discard_deferred_at_boundary(state);
+                begin_keymap_generation(state);
                 // A seat without a keyboard yet (headless sessions, or before
                 // the first device appears) announces "no keymap"; a real one
                 // follows when a keyboard becomes active. Until then no key
@@ -298,6 +298,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                     latched: mods_latched,
                     locked: mods_locked,
                     group,
+                    keymap_generation: state.keymap_generation,
                 },
             ),
             Event::Key {
@@ -338,8 +339,18 @@ pub(super) enum GrabInput {
         latched: u32,
         locked: u32,
         group: u32,
+        /// The keymap these masks refer to (`StateData::keymap_generation`).
+        keymap_generation: u64,
     },
     MalformedKey,
+}
+
+/// End the deferred input of the old keymap, then start a new keymap
+/// generation. Modifier updates of the old keymap are applied (to the old
+/// keymap's state) before the switch; none can be applied after it.
+pub(super) fn begin_keymap_generation(state: &mut StateData) {
+    discard_deferred_at_boundary(state);
+    state.keymap_generation = state.keymap_generation.wrapping_add(1);
 }
 
 /// Take keyboard-grab input, or hold it back while the matcher has not yet
@@ -437,17 +448,34 @@ pub(super) fn retire_deferred_grab_input(state: &mut StateData) {
             latched,
             locked,
             group,
+            keymap_generation,
         } = input
         {
-            latest = Some((depressed, latched, locked, group));
+            latest = Some((depressed, latched, locked, group, keymap_generation));
         }
     }
-    if let Some((depressed, latched, locked, group)) = latest {
-        apply_modifiers(state, depressed, latched, locked, group);
+    if let Some((depressed, latched, locked, group, keymap_generation)) = latest {
+        apply_modifiers(state, depressed, latched, locked, group, keymap_generation);
     }
 }
 
-fn apply_modifiers(state: &mut StateData, depressed: u32, latched: u32, locked: u32, group: u32) {
+fn apply_modifiers(
+    state: &mut StateData,
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
+    keymap_generation: u64,
+) {
+    // Masks from another keymap would name other modifiers and groups. The
+    // compositor sends a fresh modifiers event with every new keymap.
+    if keymap_generation != state.keymap_generation {
+        tracing::debug!(
+            code = "input_method_stale_modifiers",
+            "ignored modifier state that belongs to a replaced keymap"
+        );
+        return;
+    }
     if let Some(keyboard_state) = state.keyboard_state.as_mut() {
         keyboard_state.update_mask(depressed, latched, locked, 0, 0, group as usize);
     }
@@ -468,7 +496,8 @@ fn apply_grab_input(state: &mut StateData, output: &impl GrabOutput, input: Grab
             latched,
             locked,
             group,
-        } => apply_modifiers(state, depressed, latched, locked, group),
+            keymap_generation,
+        } => apply_modifiers(state, depressed, latched, locked, group, keymap_generation),
         GrabInput::MalformedKey => state.queue_event(matcher_event_for_unsupported_key()),
     }
 }

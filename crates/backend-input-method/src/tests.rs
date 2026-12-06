@@ -923,7 +923,7 @@ fn alt_and_super_lifecycles_release_after_shortcuts() {
 }
 
 #[test]
-fn focus_loss_releases_all_virtual_keys_before_focus_event() {
+fn a_shortcut_queued_before_focus_loss_is_not_pressed_in_the_next_window() {
     let mut state = StateData::new();
     let mut injector = RecordingInjector {
         calls: Vec::new(),
@@ -948,13 +948,32 @@ fn focus_loss_releases_all_virtual_keys_before_focus_event() {
         state.events.pop_front(),
         Some(InputEvent::FocusChanged { sensitive: true })
     );
+    // Super+C had not reached the old window yet. Pressed now, it would act
+    // on whatever has focus next, so it is dropped, and nothing that was
+    // never pressed is released.
+    assert_eq!(injector.events, vec![]);
+    assert!(state.virtual_held_keys.is_empty());
+    assert!(state.pending_key_pass_through.is_empty());
+}
+
+#[test]
+fn a_key_the_old_window_already_received_is_released_at_focus_loss() {
+    let mut state = StateData::new();
+    let mut injector = recording_injector();
+    state.queue_virtual_key_event(125, Modifiers::default(), KeyEventState::Pressed);
+    while matches!(state.events.front(), Some(InputEvent::Reset)) {
+        dispatch_one_queued_key(&mut state, &mut injector);
+    }
+    // Super is held when focus moves: it is released, not left stuck.
+    state.queue_event(InputEvent::FocusChanged { sensitive: false });
+    while matches!(state.events.front(), Some(InputEvent::Reset)) {
+        dispatch_one_queued_key(&mut state, &mut injector);
+    }
     assert_eq!(
         injector.events,
         vec![
             (125, KeyEventState::Pressed),
-            (46, KeyEventState::Pressed),
-            (46, KeyEventState::Released),
-            (125, KeyEventState::Released),
+            (125, KeyEventState::Released)
         ]
     );
     assert!(state.virtual_held_keys.is_empty());
@@ -2528,6 +2547,7 @@ fn modifiers_held_back_with_keys_keep_their_place() {
             latched: 0,
             locked: 0,
             group: 0,
+            keymap_generation: 0,
         },
     );
     receive_tap(&mut state, &output, 48);
@@ -2539,6 +2559,7 @@ fn modifiers_held_back_with_keys_keep_their_place() {
             latched: 0,
             locked: 0,
             group: 0,
+            keymap_generation: 0,
         },
     );
     receive_tap(&mut state, &output, 30);
@@ -2607,6 +2628,7 @@ fn retired_input_keeps_the_latest_modifier_state() {
             latched: 0,
             locked: 0,
             group: 0,
+            keymap_generation: 0,
         },
     );
     protocol::discard_deferred_at_boundary(&mut state);
@@ -2614,4 +2636,156 @@ fn retired_input_keeps_the_latest_modifier_state() {
     tap(&mut state, &output, 48);
 
     assert_eq!(output.commits.borrow().concat(), "B");
+}
+
+#[test]
+fn enter_queued_before_a_focus_change_does_not_submit_the_new_field() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+    // Enter is typed in the old field, but its pass-through has not been
+    // delivered when the next field is activated.
+    tap(&mut state, &output, 28);
+    assert!(!state.pending_key_pass_through.is_empty());
+    protocol::discard_deferred_at_boundary(&mut state);
+    while next_matcher_event(&mut state, &output, &mut injector).is_some() {}
+    assert!(
+        !injector.events.contains(&(28, KeyEventState::Pressed)),
+        "{:?}",
+        injector.events
+    );
+    assert!(state.virtual_held_keys.is_empty());
+    // Its physical release, arriving later, is not passed through either.
+    protocol::handle_grab_key(&mut state, &output, 28, wl_keyboard::KeyState::Released);
+    while next_matcher_event(&mut state, &output, &mut injector).is_some() {}
+    assert!(injector.events.is_empty(), "{:?}", injector.events);
+}
+
+#[test]
+fn a_ctrl_shortcut_queued_before_a_focus_change_is_not_run_in_the_new_application() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+    // Ctrl held (control is mask 4 in the default keymap), then W.
+    protocol::receive_grab_input(
+        &mut state,
+        &output,
+        protocol::GrabInput::Modifiers {
+            depressed: 4,
+            latched: 0,
+            locked: 0,
+            group: 0,
+            keymap_generation: 0,
+        },
+    );
+    tap(&mut state, &output, 17);
+    protocol::discard_deferred_at_boundary(&mut state);
+    while next_matcher_event(&mut state, &output, &mut injector).is_some() {}
+    assert!(
+        !injector.events.contains(&(17, KeyEventState::Pressed)),
+        "{:?}",
+        injector.events
+    );
+    assert!(output.commits.borrow().is_empty());
+}
+
+#[test]
+fn deferred_modifiers_never_apply_to_a_later_keymap() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+    // Shift arrives under keymap generation 0 while input is held back.
+    state.queue_event(InputEvent::TextChar(';'));
+    state
+        .deferred_grab
+        .push_back(protocol::GrabInput::Modifiers {
+            depressed: 1,
+            latched: 0,
+            locked: 0,
+            group: 0,
+            keymap_generation: 0,
+        });
+    // A new keymap is announced: its generation begins after the old
+    // generation's input was retired.
+    protocol::begin_keymap_generation(&mut state);
+    assert_eq!(state.keymap_generation, 1);
+    assert!(state.deferred_grab.is_empty());
+    state.keyboard_state = Some(default_state());
+    while next_matcher_event(&mut state, &output, &mut injector).is_some() {}
+    tap(&mut state, &output, 48);
+    assert_eq!(output.commits.borrow().concat(), "b");
+
+    // Even replayed directly, masks from the old generation are ignored.
+    state.queue_event(InputEvent::TextChar(';'));
+    state
+        .deferred_grab
+        .push_back(protocol::GrabInput::Modifiers {
+            depressed: 1,
+            latched: 0,
+            locked: 0,
+            group: 0,
+            keymap_generation: 0,
+        });
+    while next_matcher_event(&mut state, &output, &mut injector).is_some() {}
+    tap(&mut state, &output, 48);
+    assert_eq!(output.commits.borrow().concat(), "bb");
+}
+
+#[test]
+fn keys_deferred_before_a_password_field_never_reach_it() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+    // "ab" typed in an ordinary field is still held back when a sensitive
+    // field is activated.
+    state.queue_event(InputEvent::TextChar(';'));
+    receive_tap(&mut state, &output, 30);
+    receive_tap(&mut state, &output, 48);
+    state.sensitive_content = true;
+    protocol::discard_deferred_at_boundary(&mut state);
+    let mut delivered = Vec::new();
+    while let Some(event) = next_matcher_event(&mut state, &output, &mut injector) {
+        delivered.push(event);
+    }
+    assert!(output.commits.borrow().is_empty());
+    assert!(
+        delivered
+            .iter()
+            .all(|event| !matches!(event, InputEvent::TextChar('a' | 'b'))),
+        "{delivered:?}"
+    );
+    assert!(delivered.contains(&InputEvent::FocusChanged { sensitive: true }));
+}
+
+#[test]
+fn an_overflow_at_a_focus_change_leaves_no_stale_output_or_held_keys() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+    // Enter pending, then the deferred queue overflows behind it.
+    tap(&mut state, &output, 28);
+    for _ in 0..=MAX_QUEUED_EVENTS {
+        protocol::receive_grab_input(
+            &mut state,
+            &output,
+            protocol::GrabInput::Key {
+                key: 30,
+                key_state: wl_keyboard::KeyState::Pressed,
+            },
+        );
+    }
+    while next_matcher_event(&mut state, &output, &mut injector).is_some() {}
+    assert!(
+        !injector.events.contains(&(28, KeyEventState::Pressed)),
+        "{:?}",
+        injector.events
+    );
+    assert!(output.commits.borrow().is_empty());
+    assert!(state.virtual_held_keys.is_empty());
+    assert!(state.deferred_grab.is_empty());
 }

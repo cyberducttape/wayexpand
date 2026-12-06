@@ -314,6 +314,10 @@ struct StateData {
     /// an earlier event, in arrival order. See
     /// [`protocol::receive_grab_input`].
     deferred_grab: VecDeque<protocol::GrabInput>,
+    /// Incremented for every keymap the grab announces. Modifier masks and
+    /// layout groups mean something only relative to one keymap, so held
+    /// modifier updates carry the generation they arrived under.
+    keymap_generation: u64,
     keyboard_state: Option<State>,
     surrounding_text: Option<SurroundingText>,
     /// Surrounding text of the batch in progress. The protocol applies a
@@ -370,6 +374,7 @@ impl StateData {
             virtual_keyboard_keymap_ready: Arc::new(AtomicBool::new(false)),
             events: VecDeque::new(),
             deferred_grab: VecDeque::new(),
+            keymap_generation: 0,
             keyboard_state: None,
             surrounding_text: None,
             pending_surrounding_text: None,
@@ -478,8 +483,42 @@ impl StateData {
             // kept).
             protocol::retire_deferred_grab_input(self);
             clear_input_events(&mut self.events);
-            // Preserve queued virtual transitions, then release every key
-            // still held before the focus transition reaches the daemon.
+            // A key press still waiting to be passed through was typed in
+            // the old field. Sent now, it would land in whatever has focus
+            // next: Enter could submit the new form, Ctrl+W close the new
+            // tab. Drop such presses (and the queued release of the same
+            // key), keep releases of keys the old field already received,
+            // then release every key still held.
+            let mut kept = VecDeque::with_capacity(self.pending_key_pass_through.len());
+            let mut dropped_presses = Vec::new();
+            for pending in self.pending_key_pass_through.drain(..) {
+                match pending.state {
+                    KeyEventState::Pressed => dropped_presses.push(pending.keycode),
+                    KeyEventState::Released => {
+                        if let Some(index) = dropped_presses
+                            .iter()
+                            .rposition(|keycode| *keycode == pending.keycode)
+                        {
+                            dropped_presses.remove(index);
+                        } else {
+                            kept.push_back(pending);
+                        }
+                    }
+                }
+            }
+            // A dropped press never reached the client, so it is not held
+            // there and must not be released either. Its physical release
+            // later finds no held virtual key and is not passed through.
+            for keycode in dropped_presses {
+                if let Some(index) = self
+                    .virtual_held_keys
+                    .iter()
+                    .rposition(|held| *held == keycode)
+                {
+                    self.virtual_held_keys.remove(index);
+                }
+            }
+            self.pending_key_pass_through = kept;
             let pending_count = self.pending_key_pass_through.len();
             for _ in 0..pending_count {
                 self.events.push_back(InputEvent::Reset);
