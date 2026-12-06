@@ -363,20 +363,15 @@ pub(super) fn receive_grab_input(
     if state.error.is_some() {
         return;
     }
-    // A queued focus reset is a transaction boundary. Do not buffer keys
-    // behind it: the matcher must acknowledge the new context before input
-    // from that context can be processed.
-    if state
-        .events
-        .iter()
-        .any(|event| matches!(event, crate::InputEvent::FocusChanged { .. }))
-    {
-        return;
-    }
+    // Input behind a queued focus reset is held like any other: it is only
+    // replayed once the event queue is empty, so after the matcher has
+    // acknowledged the reset, and it then belongs to the new context.
+    // Dropping it instead would lose what the user typed in the new field.
     if !state.events.is_empty() || !state.deferred_grab.is_empty() {
         if state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
             let discarded_events = state.deferred_grab.len() + 1;
-            state.deferred_grab.clear();
+            state.deferred_grab.push_back(input);
+            retire_deferred_grab_input(state);
             tracing::warn!(
                 code = "input_method_deferred_queue_overflow",
                 discarded_events,
@@ -423,10 +418,46 @@ pub(super) fn discard_deferred_at_boundary(state: &mut StateData) {
             "deferred keyboard input discarded at a focus, sensitivity, or keymap boundary"
         );
     }
-    state.deferred_grab.clear();
     state.queue_event(crate::InputEvent::FocusChanged {
         sensitive: state.sensitive_content,
     });
+}
+
+/// Drop held-back keys, but keep the keyboard's modifier state. A modifier
+/// update carries no text, only Shift, Ctrl, Caps Lock and the layout group
+/// as absolute masks. Dropping one would leave the key decoder and the
+/// pass-through keyboard with the wrong modifiers until the next change:
+/// letters typed with Shift held across a focus change would come out
+/// lowercase.
+pub(super) fn retire_deferred_grab_input(state: &mut StateData) {
+    let mut latest = None;
+    for input in state.deferred_grab.drain(..) {
+        if let GrabInput::Modifiers {
+            depressed,
+            latched,
+            locked,
+            group,
+        } = input
+        {
+            latest = Some((depressed, latched, locked, group));
+        }
+    }
+    if let Some((depressed, latched, locked, group)) = latest {
+        apply_modifiers(state, depressed, latched, locked, group);
+    }
+}
+
+fn apply_modifiers(state: &mut StateData, depressed: u32, latched: u32, locked: u32, group: u32) {
+    if let Some(keyboard_state) = state.keyboard_state.as_mut() {
+        keyboard_state.update_mask(depressed, latched, locked, 0, 0, group as usize);
+    }
+    // Keep the pass-through keyboard's modifier and layout-group state equal
+    // to the physical keyboard's.
+    if let Some(keyboard) = state.virtual_keyboard.as_ref() {
+        if state.virtual_keyboard_keymap_ready.load(Ordering::Acquire) {
+            keyboard.modifiers(depressed, latched, locked, group);
+        }
+    }
 }
 
 fn apply_grab_input(state: &mut StateData, output: &impl GrabOutput, input: GrabInput) {
@@ -437,18 +468,7 @@ fn apply_grab_input(state: &mut StateData, output: &impl GrabOutput, input: Grab
             latched,
             locked,
             group,
-        } => {
-            if let Some(keyboard_state) = state.keyboard_state.as_mut() {
-                keyboard_state.update_mask(depressed, latched, locked, 0, 0, group as usize);
-            }
-            // Keep the pass-through keyboard's modifier and layout-group
-            // state equal to the physical keyboard's.
-            if let Some(keyboard) = state.virtual_keyboard.as_ref() {
-                if state.virtual_keyboard_keymap_ready.load(Ordering::Acquire) {
-                    keyboard.modifiers(depressed, latched, locked, group);
-                }
-            }
-        }
+        } => apply_modifiers(state, depressed, latched, locked, group),
         GrabInput::MalformedKey => state.queue_event(matcher_event_for_unsupported_key()),
     }
 }

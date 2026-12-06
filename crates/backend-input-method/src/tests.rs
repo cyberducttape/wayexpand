@@ -2552,3 +2552,66 @@ fn modifiers_held_back_with_keys_keep_their_place() {
     assert_eq!(typed, "aBa");
     assert_eq!(output.commits.borrow().concat(), "aBa");
 }
+
+#[test]
+fn keys_typed_behind_a_focus_reset_reach_the_new_field_after_it() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    // A trigger prefix is held back, then focus moves: the reset retires the
+    // old field's keys. The keys typed next, still in the same dispatch,
+    // belong to the new field and must not be lost.
+    state.queue_event(InputEvent::TextChar(';'));
+    receive_tap(&mut state, &output, 39);
+    protocol::discard_deferred_at_boundary(&mut state);
+    receive_tap(&mut state, &output, 30);
+    receive_tap(&mut state, &output, 48);
+
+    let mut delivered = Vec::new();
+    while let Some(event) = next_matcher_event(&mut state, &output, &mut injector) {
+        delivered.push(event);
+    }
+    let reset_at = delivered
+        .iter()
+        .position(|event| matches!(event, InputEvent::FocusChanged { .. }))
+        .expect("the matcher sees the reset");
+    let typed_after: String = delivered[reset_at..]
+        .iter()
+        .filter_map(|event| match event {
+            InputEvent::TextChar(character) => Some(*character),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(typed_after, "ab", "{delivered:?}");
+    assert_eq!(output.commits.borrow().concat(), "ab");
+}
+
+#[test]
+fn retired_input_keeps_the_latest_modifier_state() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    // Shift is pressed while keys are held back, then focus moves. The key
+    // is retired, but Shift is still held: the next letter is upper case.
+    state.queue_event(InputEvent::TextChar(';'));
+    receive_tap(&mut state, &output, 30);
+    protocol::receive_grab_input(
+        &mut state,
+        &output,
+        protocol::GrabInput::Modifiers {
+            depressed: 1,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        },
+    );
+    protocol::discard_deferred_at_boundary(&mut state);
+    while next_matcher_event(&mut state, &output, &mut injector).is_some() {}
+    tap(&mut state, &output, 48);
+
+    assert_eq!(output.commits.borrow().concat(), "B");
+}

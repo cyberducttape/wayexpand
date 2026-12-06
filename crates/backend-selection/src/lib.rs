@@ -905,7 +905,7 @@ mod tests {
         assert_eq!(raw.standing, RouteStanding::RequiresConsent);
         assert!(raw.reason.contains("permission"));
         assert_eq!(raw.assessment.supported, AssessmentEvidence::RequiresAction);
-        assert_eq!(raw.assessment.requires_user_action, true);
+        assert!(raw.assessment.requires_user_action);
         assert_ne!(
             plan.recommended().map(RecommendedRoute::id),
             Some("kde-evdev-libei")
