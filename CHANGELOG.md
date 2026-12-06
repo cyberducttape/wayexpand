@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The daemon decides whether the focused window is a verified insertion
+  target from the tracker event that reported it. The tracker used to
+  publish its identity source separately from the window, and the daemon
+  read the latest one, which could belong to the tracker's next event: a
+  window reported under a launcher or layer could be classed as verified,
+  or a verified one refused. Window and identity source now travel in one
+  update. Which identity sources confirm the keyboard target is an
+  explicit list that every new source must be added to, instead of
+  everything but three known-weak ones.
 - Setup checks that the service it starts actually works. After enabling
   `wayexpand-input-method.service` or `wayexpand-evdev.service`, setup
   restarts it and waits up to 20 seconds for the daemon to report this build,
