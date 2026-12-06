@@ -95,7 +95,7 @@ pub(crate) fn environment_changes(
         }
     }
     for name in SESSION_SPECIFIC_VARIABLES {
-        if session(name).is_none() && manager.contains_key(name) {
+        if session(name).is_none_or(|value| value.is_empty()) && manager.contains_key(name) {
             changes.unset.push(name);
         }
     }
@@ -331,6 +331,19 @@ mod tests {
         let changes =
             environment_changes(session(&[("WAYLAND_DISPLAY", "wayland-0")]), &manager).unwrap();
         assert_eq!(changes.unset, ["XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE"]);
+    }
+
+    #[test]
+    fn empty_session_values_clear_stale_manager_values() {
+        let manager = parse_manager_environment(
+            "WAYLAND_DISPLAY=wayland-0\nSWAYSOCK=/run/user/1000/old.sock\n",
+        );
+        let changes = environment_changes(
+            session(&[("WAYLAND_DISPLAY", "wayland-0"), ("SWAYSOCK", "")]),
+            &manager,
+        )
+        .unwrap();
+        assert_eq!(changes.unset, ["SWAYSOCK"]);
     }
 
     #[test]
