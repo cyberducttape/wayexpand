@@ -13,6 +13,12 @@ pub(crate) struct FocusState {
     generation: u64,
     identity_source: wayexpand_core::WindowIdentitySource,
     published_identity_source: wayexpand_core::WindowIdentitySource,
+    /// The core focus stamp of the last consumed update. The channel
+    /// coalesces updates, so A → B → A can arrive as one update for A;
+    /// its stamp has still moved, and that alone invalidates every insert
+    /// target issued under the old generation.
+    stamp: Option<wayexpand_core::FocusStamp>,
+    stamp_moved: bool,
 }
 
 impl FocusState {
@@ -23,7 +29,70 @@ impl FocusState {
             generation: 0,
             identity_source: wayexpand_core::WindowIdentitySource::Unavailable,
             published_identity_source: wayexpand_core::WindowIdentitySource::Unavailable,
+            stamp: None,
+            stamp_moved: false,
         }
+    }
+
+    /// Record the focus stamp of a consumed tracker update.
+    fn note_update(
+        &mut self,
+        identity_source: wayexpand_core::WindowIdentitySource,
+        stamp: wayexpand_core::FocusStamp,
+    ) -> bool {
+        let source_changed = self.identity_source != identity_source;
+        self.identity_source = identity_source;
+        let stamp_changed = self.stamp != Some(stamp);
+        if stamp_changed {
+            self.stamp = Some(stamp);
+            self.stamp_moved = true;
+        }
+        source_changed || stamp_changed
+    }
+
+    /// Advance the generation when the focused window, its identity
+    /// source, or the core focus stamp changed since the last publication.
+    /// Returns whether a new snapshot must be published.
+    fn advance(&mut self, current: Option<&WindowContext>) -> bool {
+        let stamp_moved = std::mem::take(&mut self.stamp_moved);
+        let same_identity = same_window_identity(self.previous.as_ref(), current);
+        if same_identity && self.published_identity_source == self.identity_source && !stamp_moved {
+            // Keep the newest title for diagnostics and title-based app
+            // filters without treating a retitle as a new insertion target.
+            self.previous = current.cloned();
+            return false;
+        }
+        self.previous = current.cloned();
+        self.generation = self.generation.wrapping_add(1);
+        self.published_identity_source = self.identity_source;
+        true
+    }
+}
+
+/// Titles change during ordinary editing and are useful to app filters, but
+/// do not identify a new insertion target. The application and compositor
+/// instance identify the target; the focus stamp separately catches a
+/// coalesced round trip that returns to this same identity.
+fn same_window_identity(previous: Option<&WindowContext>, current: Option<&WindowContext>) -> bool {
+    match (previous, current) {
+        (None, None) => true,
+        (Some(previous), Some(current)) => {
+            if previous.app_id != current.app_id {
+                return false;
+            }
+            match (
+                previous.instance_id.as_deref().filter(|id| !id.is_empty()),
+                current.instance_id.as_deref().filter(|id| !id.is_empty()),
+            ) {
+                (Some(previous), Some(current)) => previous == current,
+                // When a tracker cannot provide a stable instance ID, the
+                // title is the only remaining window discriminator. Keep it
+                // conservative in that case; with a stable ID, titles are
+                // mutable metadata and do not invalidate the target.
+                _ => previous.instance_id == current.instance_id && previous.title == current.title,
+            }
+        }
+        _ => false,
     }
 }
 
@@ -176,7 +245,7 @@ pub(crate) fn drain_pending_window_events(
         // it always describes this event. A weak activated-toplevel
         // identifier can invalidate output without authorizing a verified
         // keyboard insertion target.
-        focus_state.identity_source = update.identity_source;
+        let focus_transition = focus_state.note_update(update.identity_source, stamp);
         crate::status::record_window_tracker_update(window_opt.as_ref());
         // Process the new identity before moving the output guard's baseline.
         // While this event is being applied, any in-flight output still
@@ -186,10 +255,10 @@ pub(crate) fn drain_pending_window_events(
             &crate::assurance::GuardState::global(),
             stamp,
             || {
-                process_event(
+                apply_focus_update_to_engine(
                     engine,
-                    InputEvent::WindowChanged(window_opt),
-                    None,
+                    window_opt,
+                    focus_transition,
                     policy,
                     active_backend,
                 )
@@ -200,13 +269,8 @@ pub(crate) fn drain_pending_window_events(
     crate::paste::update_focused_mode(engine);
     // Runs on every loop iteration: compare by reference and publish only on
     // an actual focus change.
-    if focus_state.previous.as_ref() != engine.current_window()
-        || focus_state.published_identity_source != focus_state.identity_source
-    {
-        focus_state.previous = engine.current_window().cloned();
-        focus_state.generation = focus_state.generation.wrapping_add(1);
+    if focus_state.advance(engine.current_window()) {
         publish_focus_snapshot(control, focus_state);
-        focus_state.published_identity_source = focus_state.identity_source;
     }
     let focus_known = window_tracker
         .as_ref()
@@ -221,6 +285,28 @@ pub(crate) fn drain_pending_window_events(
         !engine.terminal_apps_only() || engine.focused_app_is_terminal(),
     );
     Ok(())
+}
+
+/// Apply a coalesced tracker snapshot without allowing matcher state from an
+/// earlier focus generation to survive merely because the final identity is
+/// unchanged (for example, A → B → A between reactor iterations).
+fn apply_focus_update_to_engine(
+    engine: &mut ExpansionEngine,
+    window: Option<WindowContext>,
+    focus_transition: bool,
+    policy: &wayexpand_core::OrganizationPolicy,
+    active_backend: &str,
+) -> std::result::Result<(), Box<EventError>> {
+    if focus_transition {
+        process_event(engine, InputEvent::Reset, None, policy, active_backend)?;
+    }
+    process_event(
+        engine,
+        InputEvent::WindowChanged(window),
+        None,
+        policy,
+        active_backend,
+    )
 }
 
 /// Keep output checkpoints invalidated until the input engine has applied the
@@ -278,6 +364,142 @@ fn is_profile_path(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn coalesced_focus_round_trips_still_advance_the_insert_generation() {
+        use wayexpand_core::WindowIdentitySource::{ResourceClass, ToplevelMayNotOwnKeyboardFocus};
+        let window = |id: &str| {
+            Some(WindowContext {
+                app_id: Some("editor".into()),
+                title: None,
+                instance_id: Some(id.into()),
+            })
+        };
+        let (sender, receiver) = wayexpand_core::window_update_channel();
+        let mut state = super::FocusState::new(None);
+        let consume = |state: &mut super::FocusState| {
+            let update = receiver.try_recv_update().unwrap();
+            state.note_update(update.identity_source, update.stamp);
+            state.advance(update.window.as_ref())
+        };
+        sender
+            .send_with_identity(window("a"), ResourceClass)
+            .unwrap();
+        assert!(consume(&mut state));
+        let issued = state.generation;
+
+        // A → B → A before the daemon drains: one coalesced update for A.
+        sender
+            .send_with_identity(window("b"), ResourceClass)
+            .unwrap();
+        sender
+            .send_with_identity(window("a"), ResourceClass)
+            .unwrap();
+        assert!(
+            consume(&mut state),
+            "the round trip must not keep the old generation"
+        );
+        assert_ne!(state.generation, issued);
+        let issued = state.generation;
+
+        // Confirmed → unconfirmed → confirmed for the same window.
+        sender
+            .send_with_identity(window("a"), ToplevelMayNotOwnKeyboardFocus)
+            .unwrap();
+        sender
+            .send_with_identity(window("a"), ResourceClass)
+            .unwrap();
+        assert!(consume(&mut state));
+        assert_ne!(state.generation, issued);
+        let issued = state.generation;
+
+        // A title-only update moves nothing.
+        sender
+            .send_with_identity(
+                Some(WindowContext {
+                    title: Some("draft *".into()),
+                    ..window("a").unwrap()
+                }),
+                ResourceClass,
+            )
+            .unwrap();
+        let update = receiver.try_recv_update().unwrap();
+        state.note_update(update.identity_source, update.stamp);
+        assert!(!state.advance(update.window.as_ref()));
+        assert_eq!(state.generation, issued);
+        assert_eq!(
+            state
+                .previous
+                .as_ref()
+                .and_then(|window| window.title.as_deref()),
+            Some("draft *")
+        );
+    }
+
+    #[test]
+    fn coalesced_focus_round_trip_clears_the_real_engine_match_buffer() {
+        use std::sync::Arc;
+        use wayexpand_core::{Config, ExpansionEngine, InputEvent};
+
+        let config = Config::parse(
+            r#"[[expansion]]
+trigger = ";ab"
+replacement = "expanded"
+
+[[expansion]]
+trigger = ";cmd"
+replacement = "command result"
+command = { program = "/usr/bin/true" }
+"#,
+        )
+        .unwrap();
+        let mut engine =
+            ExpansionEngine::from_validated(Arc::new(config.validate_snapshot().unwrap()));
+        let (sender, receiver) = wayexpand_core::window_update_channel();
+        let mut focus = super::FocusState::new(None);
+        let policy = wayexpand_core::OrganizationPolicy::default();
+        let apply_latest = |focus: &mut super::FocusState, engine: &mut ExpansionEngine| {
+            let update = receiver.try_recv_update().unwrap();
+            let transition = focus.note_update(update.identity_source, update.stamp);
+            super::apply_focus_update_to_engine(engine, update.window, transition, &policy, "test")
+                .unwrap();
+        };
+
+        sender
+            .send_with_identity(window("a"), WindowIdentitySource::ResourceClass)
+            .unwrap();
+        apply_latest(&mut focus, &mut engine);
+        assert!(engine.process(InputEvent::Text(";a".into())).is_empty());
+
+        // The receiver sees only A, but the channel's stamp records the
+        // intervening B focus and return to A.
+        sender
+            .send_with_identity(window("b"), WindowIdentitySource::ResourceClass)
+            .unwrap();
+        sender
+            .send_with_identity(window("a"), WindowIdentitySource::ResourceClass)
+            .unwrap();
+        apply_latest(&mut focus, &mut engine);
+
+        assert!(
+            engine.process(InputEvent::Text("b".into())).is_empty(),
+            "a trigger prefix typed before the focus round trip must not complete afterward"
+        );
+
+        let mut pending = engine.process_deferred(InputEvent::Text(";cmd".into()));
+        assert_eq!(pending.len(), 1);
+        sender
+            .send_with_identity(window("b"), WindowIdentitySource::ResourceClass)
+            .unwrap();
+        sender
+            .send_with_identity(window("a"), WindowIdentitySource::ResourceClass)
+            .unwrap();
+        apply_latest(&mut focus, &mut engine);
+        assert!(matches!(
+            engine.dispatch_pending_with_policy(pending.remove(0), 0),
+            Err(wayexpand_core::CommandError::StaleInput)
+        ));
+    }
     use super::{
         apply_focus_change_before_advancing_guard, exact_target_identity, focus_token,
         is_profile_path, profile_path, sanitize_diagnostic_app_id,
