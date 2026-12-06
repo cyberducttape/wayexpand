@@ -181,18 +181,21 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
     let config_path = wayexpand_core::default_config_path();
     let config_result =
         wayexpand_core::Config::load_read_only(&config_path).map(|loaded| loaded.config);
-    let (config_valid, expansion_count, enabled_count, config_reason) = match config_result {
-        Ok(config) => {
-            let count = config.expansion.len();
-            let enabled = config
-                .expansion
-                .iter()
-                .filter(|expansion| expansion.is_keyboard_matchable())
-                .count();
-            (true, count, enabled, None)
-        }
-        Err(error) => (false, 0, 0, Some(error.safe_summary().to_owned())),
-    };
+    let (config_valid, expansion_count, enabled_count, config_reason, test_snippet_available) =
+        match config_result {
+            Ok(config) => {
+                let count = config.expansion.len();
+                let enabled = config
+                    .expansion
+                    .iter()
+                    .filter(|expansion| expansion.is_keyboard_matchable())
+                    .count();
+                let testable =
+                    crate::commands::debug::safe_default_desktop_test_trigger(&config).is_some();
+                (true, count, enabled, None, testable)
+            }
+            Err(error) => (false, 0, 0, Some(error.safe_summary().to_owned()), false),
+        };
     let policy = crate::doctor::policy::load_policy().ok();
     let capabilities = wayexpand_backend_selection::probe_capabilities();
     let recommendation = policy.as_ref().map(|policy| {
@@ -553,6 +556,7 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
         "version":{"version":crate::build_info::VERSION,"commit":crate::build_info::COMMIT},
         "desktop":{"session":crate::doctor::backends::session_description(),"recommendation":recommendation},
         "configuration":{"valid":config_valid,"expansions":expansion_count,"enabled_expansions":enabled_count},
+        "first_run_test":{"available":test_snippet_available},
         "installation":checks,
         "input":{"daemon":daemon,"ibus":ibus.readiness()},
         "output":output,
@@ -818,6 +822,13 @@ fn concise_summary(report: &serde_json::Value) -> String {
     } else if !route_available || insertion_mode == "not available" {
         output.push_str("WayExpand is configured, but the live route is not ready.\n");
         output.push_str("Next: run `wayexpand setup --check` for the exact missing step.\n");
+    } else if report["first_run_test"]["available"] == false {
+        output.push_str(
+            "WayExpand is ready for a real-app test, but no safe tutorial snippet is available.\n",
+        );
+        output.push_str(
+            "Next: create a harmless static snippet in the GUI Test Expansion flow, then rerun `wayexpand debug --test`.\n",
+        );
     } else {
         output
             .push_str("WayExpand is ready for a real-app test; insertion has not been verified.\n");
@@ -1157,6 +1168,21 @@ mod tests {
         assert!(summary.contains("insertion has not been verified"));
         assert!(summary.contains("debug --test"));
         assert!(!summary.contains("inserted successfully"));
+    }
+
+    #[test]
+    fn concise_debug_does_not_recommend_unavailable_tutorial_test() {
+        let summary = concise_summary(&serde_json::json!({
+            "configuration": {"valid": true},
+            "input": {"daemon": {"route_available": true}},
+            "output": {"insertion_mode": "clipboard"},
+            "first_run_test": {"available": false},
+            "findings": []
+        }));
+
+        assert!(summary.contains("no safe tutorial snippet is available"));
+        assert!(summary.contains("create a harmless static snippet"));
+        assert!(!summary.contains("Next: run `wayexpand debug --test`"));
     }
 
     #[test]

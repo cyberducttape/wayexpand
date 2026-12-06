@@ -583,7 +583,7 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
 /// The argument-free test may only choose a known harmless tutorial. Arbitrary
 /// user snippets can contain private or surprising text, so they require an
 /// explicit trigger choice even when they are otherwise static and global.
-fn safe_default_desktop_test_trigger(config: &wayexpand_core::Config) -> Option<String> {
+pub(crate) fn safe_default_desktop_test_trigger(config: &wayexpand_core::Config) -> Option<String> {
     config
         .expansion
         .iter()
