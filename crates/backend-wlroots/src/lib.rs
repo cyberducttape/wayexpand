@@ -15,8 +15,8 @@ use std::{
 use thiserror::Error;
 use unicode_segmentation::UnicodeSegmentation;
 use wayexpand_core::{
-    select_wayland_seat, InjectorCapabilities, InjectorError, OutputCheckpoint, TextInjector,
-    WaylandSeatCandidate, WaylandSeatSelectionError,
+    select_wayland_seat, InjectorCapabilities, InjectorError, KeyEventState, Modifiers,
+    OutputCheckpoint, TextInjector, WaylandSeatCandidate, WaylandSeatSelectionError,
 };
 use wayland_client::{
     protocol::{wl_callback, wl_keyboard, wl_registry, wl_seat::WlSeat},
@@ -624,6 +624,38 @@ impl TextInjector for WlrootsInjector {
                 message: error.to_string(),
                 retryable: error.is_retryable(),
             })
+    }
+
+    fn inject_key_event(
+        &mut self,
+        keycode: u32,
+        _modifiers: Modifiers,
+        state: KeyEventState,
+    ) -> Result<(), InjectorError> {
+        let result = (|| {
+            self.send_minimal_keymap()?;
+            self.keyboard.key(
+                0,
+                wire_keycode(keycode),
+                match state {
+                    KeyEventState::Pressed => wl_keyboard::KeyState::Pressed.into(),
+                    KeyEventState::Released => wl_keyboard::KeyState::Released.into(),
+                },
+            );
+            self.connection
+                .flush()
+                .map_err(|error| WlrootsError::Flush(error.to_string()))?;
+            self.event_queue.dispatch_pending(&mut self.state)?;
+            if self.state.seat_lost {
+                return Err(WlrootsError::SeatRemoved);
+            }
+            Ok(())
+        })();
+        result.map_err(|error: WlrootsError| InjectorError {
+            backend: BACKEND_NAME,
+            message: error.to_string(),
+            retryable: error.is_retryable(),
+        })
     }
 }
 

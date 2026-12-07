@@ -21,7 +21,7 @@
 use anyhow::{bail, Context, Result};
 use wayexpand_backend_libei::{ActiveKeyboardLayout, LibeiInjector, LibeiOptions};
 use wayexpand_backend_wlroots::WlrootsInjector;
-use wayexpand_core::TextInjector;
+use wayexpand_core::{KeyEventState, Modifiers, TextInjector};
 
 const TYPIST_LINGER: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -135,6 +135,17 @@ fn connect() -> Result<Box<dyn TextInjector>> {
     }
 }
 
+fn hold_key(injector: &mut dyn TextInjector, keycode: u32, duration_ms: u64) -> Result<()> {
+    injector
+        .inject_key_event(keycode, Modifiers::default(), KeyEventState::Pressed)
+        .map_err(|error| anyhow::anyhow!("key press failed: {}", error.message))?;
+    std::thread::sleep(std::time::Duration::from_millis(duration_ms));
+    injector
+        .inject_key_event(keycode, Modifiers::default(), KeyEventState::Released)
+        .map_err(|error| anyhow::anyhow!("key release failed: {}", error.message))?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let mut injector = connect()?;
@@ -161,6 +172,18 @@ fn main() -> Result<()> {
                 .move_cursor_left(count)
                 .map_err(|error| error.message)
         }
+        [mode, name, duration] if mode == "hold" => {
+            let Some(code) = key_code(name) else {
+                bail!("unknown key {name:?}");
+            };
+            let duration_ms: u64 = duration
+                .parse()
+                .map_err(|_| anyhow::anyhow!("DURATION_MS must be a number"))?;
+            if !(100..=5_000).contains(&duration_ms) {
+                bail!("DURATION_MS must be between 100 and 5000");
+            }
+            hold_key(&mut *injector, code, duration_ms).map_err(|error| error.to_string())
+        }
         [mode, text] if mode == "keys" => text.chars().try_for_each(|character| {
             let code = ascii_key_code(character)
                 .ok_or_else(|| format!("unsupported test key {character:?}"))?;
@@ -178,7 +201,9 @@ fn main() -> Result<()> {
             };
             (0..count).try_for_each(|_| injector.inject_key(code).map_err(|error| error.message))
         }
-        _ => bail!("usage: wx-e2e-type text TEXT | keys ASCII | key NAME [COUNT]"),
+        _ => bail!(
+            "usage: wx-e2e-type text TEXT | keys ASCII | key NAME [COUNT] | hold NAME DURATION_MS"
+        ),
     };
     let outcome = result.map_err(|message| anyhow::anyhow!("typing failed: {message}"));
     if injector.name() == "wlroots-virtual-keyboard" {

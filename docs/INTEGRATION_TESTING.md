@@ -45,13 +45,29 @@ scenarios. GNOME's IBus acceptance uses GTK/IBus-specific clients and has its
 own application coverage.
 
 The shared output profile checks replacement in an empty field, consecutive
-and long expansions, synthetic-output suppression, delimiter handling,
-cursor and multiline behavior, app-filter refusal, command completion, focus
-changes, target closure, reload/restart, clipboard-template handling, and
-refusal without consent. The input-method profile checks consecutive and long
-expansions, delimiter, cursor, multiline, pass-through, Backspace, sensitive
-fields, and synthetic-output suppression. Unicode is marked unverified when a
-route does not claim exact Unicode insertion; that does not count as a pass.
+and long expansions, delimiter handling, cursor and multiline behavior,
+app-filter refusal, command completion, focus changes, target closure,
+reload/restart, clipboard-template handling, and refusal without consent. The
+input-method profile checks consecutive and long expansions, delimiter,
+cursor, multiline, pass-through, held-key Backspace repeat, sensitive fields,
+and synthetic-output suppression. Unicode is marked unverified when a route
+does not claim exact Unicode insertion; that does not count as a pass.
+
+Keep these evidence categories separate in reviews and release reports:
+
+| Test category | What it establishes |
+|---|---|
+| stdin-simulated capture → production output | Output and transaction behavior after a trigger is supplied; it does not test keyboard capture or synthetic-event recursion. |
+| virtual keyboard → production input-method capture → output | The real input-method protocol capture path with compositor-delivered virtual-keyboard events. |
+| physical keyboard/evdev capture → production output | Real raw-capture behavior; the standard headless suite does not establish this. |
+| GUI setup → user-confirmed expansion | First-time installation and route verification; not established by backend conformance alone. |
+| logout/login → user-confirmed expansion | Persistent session configuration and recovery; not established by a single-session E2E run. |
+
+The recursion-prevention scenario reports unverified in the stdin-simulated
+profile because stdin cannot receive the daemon's synthetic output. The
+input-method profile retains the check. Its Backspace repeat case holds one
+key down and waits for compositor repeat; two separate taps are not treated as
+held-key coverage.
 
 Inside each compositor session:
 

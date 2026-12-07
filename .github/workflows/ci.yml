@@ -662,14 +662,17 @@ jobs:
       - name: Install headless compositor dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus-daemon jq kwin-common kwin-wayland libglib2.0-bin libwayland-dev libxkbcommon-dev pkg-config wl-clipboard
       - name: Test production output and KWin focus tracking
-        run: bash scripts/test-kwin-e2e.sh --keep
+        # Unicode through libei's keysym fallback is an explicitly unverified
+        # capability on hosts without compositor text input. Keep that result
+        # visible while still failing every actual scenario failure.
+        run: bash scripts/test-kwin-e2e.sh --keep --allow-unverified-unicode
       - name: Test keyboard layouts (de, fr, us altgr-intl, us intl, ru, us+de switching)
         run: |
           # KWin applies its layout at start-up, so each layout gets its own
           # private session. ASCII must be typed exactly; text a keystroke
           # route cannot type exactly must be refused before erasing.
           for layout in de fr us:altgr-intl us:intl ru 'us,de:,'; do
-            bash scripts/test-kwin-e2e.sh --keep --layout "$layout"
+            bash scripts/test-kwin-e2e.sh --keep --allow-unverified-unicode --layout "$layout"
           done
       - name: Lifecycle soak against real output (2 min)
         run: |

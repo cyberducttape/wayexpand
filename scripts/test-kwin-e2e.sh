@@ -282,8 +282,5 @@ fi
 printf '\n%s passed, %s failed, %s unverified (KWin %s, headless, capture %s%s)\n' \
     "$pass" "$fail" "$unverified" "$(kwin_wayland --version 2>/dev/null | awk '{print $2}')" \
     "$capture_label" "${layout:+, layout $layout}"
-[ "$fail" -eq 0 ] && {
-    [ "$unverified" -eq 0 ] || {
-        [ "$allow_unicode_unverified" = true ] && [ "$required_unverified" -eq 0 ]
-    }
-}
+kwin_e2e_results_acceptable \
+    "$fail" "$unverified" "$required_unverified" "$allow_unicode_unverified"
