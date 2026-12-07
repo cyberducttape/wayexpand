@@ -65,7 +65,10 @@ fn ibus_field_cannot_replace_finding() -> DiagnosticFinding {
 /// Explain a terminal-only capture refusal without publishing application
 /// identity. The focus CLI can provide more detail on request, but the normal
 /// debug report must remain safe to attach to support tickets.
-fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding> {
+fn focused_scope_finding(
+    daemon: &serde_json::Value,
+    ibus_engine_owns_primary_route: bool,
+) -> Option<DiagnosticFinding> {
     if matches!(
         daemon
             .get("window_tracker_identity_source")
@@ -86,6 +89,14 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
         .get("capture_app_scope_state")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown");
+    // An active IBus engine can own ordinary text fields while this evdev
+    // route is only an optional companion. Keep the companion limitation
+    // visible, but don't let it outrank a failure in the selected IBus path.
+    let severity = if ibus_engine_owns_primary_route {
+        Severity::Warning
+    } else {
+        Severity::Error
+    };
     if daemon
         .get("window_process_identity_state")
         .and_then(serde_json::Value::as_str)
@@ -93,7 +104,7 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
     {
         return Some(finding(
             "WX-EVDEV-FOCUS-006",
-            Severity::Error,
+            severity,
             Component::Input,
             "Terminal-only matching is suppressed because KWin reported a compositor surface",
             ["The reported process ID belongs to KWin, not to a focused application."],
@@ -119,7 +130,7 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
         }
         "outside_allowlist" => Some(finding(
             "WX-EVDEV-FOCUS-002",
-            Severity::Error,
+            severity,
             Component::Input,
             "Terminal-only matching is suppressed for the focused application",
             ["The focused application does not match the configured capture scope."],
@@ -132,7 +143,7 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
         {
             Some(finding(
                 "WX-EVDEV-FOCUS-003",
-                Severity::Error,
+                severity,
                 Component::Input,
                 "The focused window cannot be authorized for terminal-only matching",
                 ["KWin provided a window process ID, but WayExpand could not verify its executable identity."],
@@ -141,7 +152,7 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
         }
         _ => Some(finding(
             "WX-EVDEV-FOCUS-001",
-            Severity::Error,
+            severity,
             Component::Input,
             "Terminal-only matching is suppressed because focused application identity is unknown",
             ["The daemon cannot confirm that the focused window is in the configured application scope."],
@@ -405,7 +416,9 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
         findings.push(ibus_field_cannot_replace_finding());
     }
     if let Some(daemon) = &daemon {
-        if let Some(scope_finding) = focused_scope_finding(daemon) {
+        let ibus_engine_owns_primary_route =
+            ibus_readiness.selected && ibus_readiness.engine_running;
+        if let Some(scope_finding) = focused_scope_finding(daemon, ibus_engine_owns_primary_route) {
             findings.push(scope_finding);
         }
         let route_state = daemon.get("state").and_then(serde_json::Value::as_str);
@@ -1072,7 +1085,7 @@ mod tests {
                 .expect("known compositor focus limitation should be visible");
             assert_eq!(finding.id, problem);
             assert!(finding.summary.contains(phrase));
-            assert!(focused_scope_finding(&daemon).is_none());
+            assert!(focused_scope_finding(&daemon, false).is_none());
         }
     }
 
@@ -1209,10 +1222,13 @@ mod tests {
 
     #[test]
     fn terminal_scope_diagnostics_distinguish_unknown_allowlist_and_host_denial() {
-        let unknown = focused_scope_finding(&serde_json::json!({
-            "terminal_apps_only": true,
-            "capture_app_scope_state": "unknown"
-        }))
+        let unknown = focused_scope_finding(
+            &serde_json::json!({
+                "terminal_apps_only": true,
+                "capture_app_scope_state": "unknown"
+            }),
+            false,
+        )
         .unwrap();
         assert_eq!(unknown.id, "WX-EVDEV-FOCUS-001");
         assert_eq!(unknown.component, Component::Input);
@@ -1221,13 +1237,16 @@ mod tests {
             .iter()
             .any(|action| action.contains("debug --focused-app-id --json")));
 
-        let denied = focused_scope_finding(&serde_json::json!({
-            "terminal_apps_only": true,
-            "capture_app_scope_state": "unknown",
-            "window_tracker_identity_source": "process-executable-unavailable",
-            "focused_app_id": "process-executable-exact:/home/user/private-terminal",
-            "window_title": "secret production session"
-        }))
+        let denied = focused_scope_finding(
+            &serde_json::json!({
+                "terminal_apps_only": true,
+                "capture_app_scope_state": "unknown",
+                "window_tracker_identity_source": "process-executable-unavailable",
+                "focused_app_id": "process-executable-exact:/home/user/private-terminal",
+                "window_title": "secret production session"
+            }),
+            false,
+        )
         .unwrap();
         assert_eq!(denied.id, "WX-EVDEV-FOCUS-003");
         assert!(denied
@@ -1238,18 +1257,24 @@ mod tests {
         assert!(!serialized.contains("private-terminal"));
         assert!(!serialized.contains("secret production session"));
 
-        let outside = focused_scope_finding(&serde_json::json!({
-            "terminal_apps_only": true,
-            "capture_app_scope_state": "outside_allowlist"
-        }))
+        let outside = focused_scope_finding(
+            &serde_json::json!({
+                "terminal_apps_only": true,
+                "capture_app_scope_state": "outside_allowlist"
+            }),
+            false,
+        )
         .unwrap();
         assert_eq!(outside.id, "WX-EVDEV-FOCUS-002");
 
-        let process_name = focused_scope_finding(&serde_json::json!({
-            "terminal_apps_only": true,
-            "capture_app_scope_state": "outside_allowlist",
-            "window_tracker_identity_source": "process-name"
-        }))
+        let process_name = focused_scope_finding(
+            &serde_json::json!({
+                "terminal_apps_only": true,
+                "capture_app_scope_state": "outside_allowlist",
+                "window_tracker_identity_source": "process-name"
+            }),
+            false,
+        )
         .unwrap();
         assert_eq!(process_name.id, "WX-EVDEV-FOCUS-004");
         let serialized = serde_json::to_string(&process_name).unwrap();
@@ -1257,11 +1282,14 @@ mod tests {
         assert!(serialized.contains("process_name_exact:<name>"));
         assert!(!serialized.contains("konsole"));
 
-        let compositor = focused_scope_finding(&serde_json::json!({
-            "terminal_apps_only": true,
-            "capture_app_scope_state": "unknown",
-            "window_process_identity_state": "compositor-process-id"
-        }))
+        let compositor = focused_scope_finding(
+            &serde_json::json!({
+                "terminal_apps_only": true,
+                "capture_app_scope_state": "unknown",
+                "window_process_identity_state": "compositor-process-id"
+            }),
+            false,
+        )
         .unwrap();
         assert_eq!(compositor.id, "WX-EVDEV-FOCUS-006");
         assert!(compositor
@@ -1276,15 +1304,48 @@ mod tests {
         let serialized = serde_json::to_string(&compositor).unwrap();
         assert!(!serialized.contains("focused-window-pid"));
 
-        assert!(focused_scope_finding(&serde_json::json!({
-            "terminal_apps_only": false,
-            "capture_app_scope_state": "unknown"
-        }))
+        assert!(focused_scope_finding(
+            &serde_json::json!({
+                "terminal_apps_only": false,
+                "capture_app_scope_state": "unknown"
+            }),
+            false
+        )
         .is_none());
-        assert!(focused_scope_finding(&serde_json::json!({
-            "terminal_apps_only": true,
-            "capture_app_scope_state": "allowed"
-        }))
+        assert!(focused_scope_finding(
+            &serde_json::json!({
+                "terminal_apps_only": true,
+                "capture_app_scope_state": "allowed"
+            }),
+            false
+        )
         .is_none());
+    }
+
+    #[test]
+    fn ibus_companion_focus_problem_is_a_warning_not_the_primary_route_error() {
+        let companion = focused_scope_finding(
+            &serde_json::json!({
+                "terminal_apps_only": true,
+                "capture_app_scope_state": "unknown",
+                "window_process_identity_state": "compositor-process-id"
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(companion.id, "WX-EVDEV-FOCUS-006");
+        assert_eq!(companion.severity, Severity::Warning);
+
+        let summary = concise_summary(&serde_json::json!({
+            "configuration":{"valid":true},
+            "input":{"daemon":{"route_available":true}},
+            "output":{"insertion_mode":"ibus"},
+            "findings":[
+                {"id":"WX-IBUS-008","severity":"warning","summary":"This text field does not let WayExpand safely replace the trigger","suggested_actions":["Try another text field"]},
+                serde_json::to_value(companion).unwrap()
+            ]
+        }));
+        assert!(summary.contains("does not let WayExpand safely replace the trigger"));
+        assert!(!summary.contains("KWin reported a compositor surface"));
     }
 }
