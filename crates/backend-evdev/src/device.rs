@@ -220,7 +220,7 @@ fn denied_node_keyboard_identity(path: &Path) -> KeyboardIdentity {
     }
 }
 
-fn selected_seat_name(configured: Option<&str>) -> &str {
+fn selected_seat_name_from(configured: Option<&str>) -> &str {
     configured
         .filter(|seat| !seat.trim().is_empty())
         .unwrap_or("seat0")
@@ -279,7 +279,7 @@ pub fn discover_keyboards() -> Discovery {
     // Match Wayland's automatic default-seat behavior. Reading every evdev
     // seat while injection targets one compositor seat could let another
     // user's keyboard trigger output into the selected seat's focused app.
-    let selected_seat = selected_seat_name(configured_seat.as_deref());
+    let selected_seat = selected_seat_name_from(configured_seat.as_deref());
     for (path, device) in evdev::enumerate() {
         if !is_keyboard(&device) {
             continue;
@@ -384,9 +384,9 @@ mod tests {
 
     #[test]
     fn evdev_capture_defaults_to_the_wayland_default_seat() {
-        assert_eq!(selected_seat_name(None), "seat0");
-        assert_eq!(selected_seat_name(Some("  ")), "seat0");
-        assert_eq!(selected_seat_name(Some("desk-seat")), "desk-seat");
+        assert_eq!(selected_seat_name_from(None), "seat0");
+        assert_eq!(selected_seat_name_from(Some("  ")), "seat0");
+        assert_eq!(selected_seat_name_from(Some("desk-seat")), "desk-seat");
     }
 
     #[test]

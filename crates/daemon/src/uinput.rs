@@ -41,7 +41,21 @@ fn held_modifier(pressed: &evdev::AttributeSetRef<KeyCode>, keys: &HashSet<u32>)
 }
 
 fn active_text_lock(leds: &evdev::AttributeSetRef<LedCode>) -> bool {
-    leds.contains(LedCode::LED_CAPSL) || leds.contains(LedCode::LED_NUML)
+    // Caps Lock changes alphabetic output on ordinary keycodes. Num Lock is
+    // handled by never selecting numeric-keypad keycodes for text output.
+    leds.contains(LedCode::LED_CAPSL)
+}
+
+fn is_numeric_keypad_key(key: u32) -> bool {
+    // Linux input-event-codes: KP Asterisk, KP 0-9 and decimal/operators.
+    matches!(key, 55 | 71..=83 | 96 | 98 | 117 | 121)
+}
+
+fn uinput_output_seat_supported(seat: &str) -> bool {
+    // A newly-created Linux uinput device is assigned to seat0 by the current
+    // platform integration. Refuse non-default seats until we can establish
+    // and verify a matching assignment for the virtual device.
+    seat == "seat0"
 }
 
 fn move_cursor_checked(
@@ -118,6 +132,12 @@ pub(crate) struct UinputInjector {
 
 impl UinputInjector {
     pub(crate) fn connect(layout: Box<dyn KeyboardLayoutProvider>) -> Result<Self, InjectorError> {
+        let seat = wayexpand_backend_evdev::selected_seat_name();
+        if !uinput_output_seat_supported(&seat) {
+            return Err(error(format!(
+                "uinput cannot verify that its virtual keyboard belongs to selected seat {seat:?}; use seat0 or another output route"
+            )));
+        }
         let mut keys = AttributeSet::<KeyCode>::new();
         for code in 1..=0x2ff {
             keys.insert(KeyCode(code));
@@ -207,7 +227,11 @@ impl UinputInjector {
                 let Some(key) = xkb_code.checked_sub(XKB_OFFSET) else {
                     continue;
                 };
-                if modifier_keys.contains(&key) || key == LEFT || key == BACKSPACE {
+                if modifier_keys.contains(&key)
+                    || key == LEFT
+                    || key == BACKSPACE
+                    || is_numeric_keypad_key(key)
+                {
                     continue;
                 }
                 for sym in state.key_get_syms(xkb_code) {
@@ -234,8 +258,11 @@ impl UinputInjector {
     fn ensure_physical_modifiers_clear(&self) -> Result<(), InjectorError> {
         let mut keyboards = 0usize;
         let mut caps_lock_observable = false;
-        let mut num_lock_observable = false;
-        for (_, device) in evdev::enumerate() {
+        let mut caps_lock_unobservable = false;
+        for (path, device) in evdev::enumerate() {
+            if !wayexpand_backend_evdev::device_belongs_to_selected_seat(&path) {
+                continue;
+            }
             if device
                 .name()
                 .is_some_and(|name| name.starts_with(UINPUT_DEVICE_PREFIX))
@@ -258,19 +285,17 @@ impl UinputInjector {
                 ));
             }
             let Some(leds) = device.supported_leds() else {
+                caps_lock_unobservable = true;
                 continue;
             };
             let caps = leds.contains(LedCode::LED_CAPSL);
-            let num = leds.contains(LedCode::LED_NUML);
             caps_lock_observable |= caps;
-            num_lock_observable |= num;
+            caps_lock_unobservable |= !caps;
             if active_text_lock(leds) {
                 let state = device
                     .get_led_state()
                     .map_err(|e| error(format!("reading physical keyboard lock state: {e}")))?;
-                if (caps && state.contains(LedCode::LED_CAPSL))
-                    || (num && state.contains(LedCode::LED_NUML))
-                {
+                if caps && state.contains(LedCode::LED_CAPSL) {
                     return Err(error(
                         "a keyboard lock is active; uinput replacement is paused to avoid altered text",
                     ));
@@ -285,19 +310,10 @@ impl UinputInjector {
         if self
             .modifier_keys
             .contains(&(KeyCode::KEY_CAPSLOCK.0 as u32))
-            && !caps_lock_observable
+            && (!caps_lock_observable || caps_lock_unobservable)
         {
             return Err(error(
                 "Caps Lock state cannot be verified; uinput replacement is paused",
-            ));
-        }
-        if self
-            .modifier_keys
-            .contains(&(KeyCode::KEY_NUMLOCK.0 as u32))
-            && !num_lock_observable
-        {
-            return Err(error(
-                "Num Lock state cannot be verified; uinput replacement is paused",
             ));
         }
         Ok(())
@@ -496,6 +512,23 @@ impl TextInjector for UinputInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uinput_refuses_seats_without_a_verified_virtual_device_assignment() {
+        assert!(uinput_output_seat_supported("seat0"));
+        assert!(!uinput_output_seat_supported("seat1"));
+        assert!(!uinput_output_seat_supported("desk-seat"));
+    }
+
+    #[test]
+    fn text_mapping_never_uses_numlock_sensitive_keypad_keys() {
+        for key in [55, 71, 82, 83, 96, 98, 117, 121] {
+            assert!(is_numeric_keypad_key(key), "keycode {key}");
+        }
+        for key in [2, 9, 30, 57] {
+            assert!(!is_numeric_keypad_key(key), "ordinary keycode {key}");
+        }
+    }
 
     #[test]
     fn key_tap_retries_release_after_press_error() {
