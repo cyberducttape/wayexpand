@@ -97,7 +97,7 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
             Component::Input,
             "Terminal-only matching is suppressed because KWin reported a compositor surface",
             ["The reported process ID belongs to KWin, not to a focused application."],
-            ["Focus the actual terminal or browser window and rerun `wayexpand debug --focused-app-id --json`; do not allowlist `kwin_wayland` or use a window title as a substitute for client identity."],
+            ["Use `wayexpand-gui --picker --copy-only` and paste the snippet manually. KWin reported its own process ID rather than the terminal's identity, so another focus query will not make app-scoped matching safe. Do not allowlist `kwin_wayland` or use a window title; automatic matching can resume when KWin supplies the client application identity."],
         ));
     }
     match scope {
@@ -806,6 +806,11 @@ fn concise_summary(report: &serde_json::Value) -> String {
                 .iter()
                 .find(|finding| finding["id"] == "WX-VERSION-001")
         })
+        .or_else(|| {
+            findings
+                .iter()
+                .find(|finding| finding["severity"] == "warning")
+        })
         .or_else(|| findings.first());
     if let Some(primary) = primary {
         let heading = match primary["severity"].as_str() {
@@ -821,13 +826,12 @@ fn concise_summary(report: &serde_json::Value) -> String {
                 .unwrap_or("A setup check needs attention."),
         );
         output.push('\n');
-        if let Some(action) = primary["suggested_actions"]
+        let action = primary["suggested_actions"]
             .as_array()
             .and_then(|actions| actions.first())
             .and_then(serde_json::Value::as_str)
-        {
-            output.push_str(&format!("Next: {action}\n"));
-        }
+            .unwrap_or("Run `wayexpand debug --details` for safe recovery steps.");
+        output.push_str(&format!("Next: {action}\n"));
     } else if !config_valid {
         output.push_str("WayExpand needs attention: configuration is invalid.\n");
         output.push_str(
@@ -1136,6 +1140,32 @@ mod tests {
     }
 
     #[test]
+    fn concise_debug_skips_info_when_a_warning_needs_attention() {
+        let summary = concise_summary(&serde_json::json!({
+            "configuration": {"valid": true},
+            "input": {"daemon": {"route_available": true}},
+            "output": {"insertion_mode": "clipboard"},
+            "findings": [
+                {"severity": "info", "summary": "All good", "suggested_actions": ["None"]},
+                {"severity": "warning", "summary": "Session environment missing", "suggested_actions": ["Repair the service"]}
+            ]
+        }));
+        assert!(summary.contains("WayExpand has one thing to check"));
+        assert!(summary.contains("Session environment missing"));
+        assert!(summary.contains("Next: Repair the service"));
+        assert!(!summary.contains("All good"));
+    }
+
+    #[test]
+    fn concise_debug_always_gives_a_recovery_direction() {
+        let summary = concise_summary(&serde_json::json!({
+            "configuration": {"valid": true},
+            "findings": [{"severity": "error", "summary": "Route blocked"}]
+        }));
+        assert!(summary.contains("Next: Run `wayexpand debug --details`"));
+    }
+
+    #[test]
     fn ibus_field_diagnostic_uses_plain_language_and_a_manual_fallback() {
         let finding = ibus_field_cannot_replace_finding();
         assert!(finding.summary.contains("text field"));
@@ -1237,7 +1267,12 @@ mod tests {
         assert!(compositor
             .suggested_actions
             .iter()
-            .any(|action| action.contains("do not allowlist `kwin_wayland`")));
+            .any(|action| action.contains("wayexpand-gui --picker --copy-only")));
+        assert!(compositor
+            .suggested_actions
+            .iter()
+            .any(|action| action
+                .contains("another focus query will not make app-scoped matching safe")));
         let serialized = serde_json::to_string(&compositor).unwrap();
         assert!(!serialized.contains("focused-window-pid"));
 
