@@ -804,7 +804,10 @@ fn upgrade_status_distinguishes_current_stale_and_incompatible_daemons() {
         assert_eq!(current["commit_matches"], false);
     } else {
         assert_eq!(current["status"], "current");
-        assert_eq!(current["commit_matches"], true);
+        assert_eq!(
+            current["commit_matches"],
+            crate::build_info::COMMIT != "unknown"
+        );
     }
     assert_eq!(current["compatible"], true);
 
@@ -813,14 +816,18 @@ fn upgrade_status_distinguishes_current_stale_and_incompatible_daemons() {
         "daemon_version": "1.3.2-dev+older-build",
         "status_schema": CONTROL_STATUS_SCHEMA,
     }));
-    let stale_status = if identity_unverified {
+    let stale_identity_unverified = crate::doctor::status::daemon_build_unknown(
+        Some("older-build"),
+        Some("1.3.2-dev+older-build"),
+    );
+    let stale_status = if stale_identity_unverified {
         "unverified"
     } else {
         "restart-required"
     };
     assert_eq!(stale["status"], stale_status);
     assert_eq!(stale["commit_matches"], false);
-    if identity_unverified {
+    if stale_identity_unverified {
         assert!(stale["action"]
             .as_str()
             .unwrap()

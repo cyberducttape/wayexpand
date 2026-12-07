@@ -813,34 +813,55 @@ pub fn route_allowed_by_policy_in(
         && setup_capabilities_allowed(policy, &route.setup_backend)
 }
 
-/// The route setup starts for `backend` in a session on `compositor`.
-fn setup_route_for(
-    backend: &str,
-    compositor: Compositor,
-    has_direct_libei_socket: bool,
-) -> Option<&'static RouteContract> {
+/// The native input route setup starts for `backend`.
+fn setup_route_for(backend: &str) -> Option<&'static RouteContract> {
     let id = match backend {
         "ibus" => "ibus",
         "input-method" => "input-method-v2",
-        "evdev" if compositor == Compositor::X11 => "x11-evdev-xtest",
-        "evdev" => match input_method_pass_through_backend(compositor, has_direct_libei_socket) {
-            "wlroots" => "sway-evdev-wlroots",
-            _ => "kde-evdev-libei",
-        },
         _ => return None,
     };
     route_contract_by_id(id)
 }
 
-/// [`setup_backend_allowed`] for a session on `compositor`.
+/// [`setup_backend_allowed`] for a resolved session capability snapshot.
 pub fn setup_backend_allowed_in(
     policy: &wayexpand_core::OrganizationPolicy,
     backend: &str,
-    compositor: Compositor,
-    has_direct_libei_socket: bool,
+    capabilities: &crate::Capabilities,
 ) -> bool {
-    setup_route_for(backend, compositor, has_direct_libei_socket).is_some_and(|route| {
-        route_allowed_by_policy_in(policy, route, compositor, has_direct_libei_socket)
+    setup_backend_allowed_for_session(policy, backend, capabilities, None)
+}
+
+/// Check the policy for the route the daemon will actually resolve from this
+/// session's capabilities and optional explicit injector. This prevents raw
+/// evdev policy from being inferred from input-method pass-through behavior.
+pub fn setup_backend_allowed_for_session(
+    policy: &wayexpand_core::OrganizationPolicy,
+    backend: &str,
+    capabilities: &crate::Capabilities,
+    requested_output: Option<&str>,
+) -> bool {
+    if backend == "evdev" {
+        let Ok(output) = crate::resolve_evdev_output(capabilities, requested_output) else {
+            return false;
+        };
+        let Some(route) = route_contract_for("evdev", output.name()) else {
+            return false;
+        };
+        return route_allowed_by_policy_in(
+            policy,
+            route,
+            capabilities.compositor,
+            capabilities.has_direct_libei_socket,
+        );
+    }
+    setup_route_for(backend).is_some_and(|route| {
+        route_allowed_by_policy_in(
+            policy,
+            route,
+            capabilities.compositor,
+            capabilities.has_direct_libei_socket,
+        )
     })
 }
 
@@ -851,18 +872,26 @@ pub fn evdev_setup_allowed_with_output(
     policy: &wayexpand_core::OrganizationPolicy,
     output: &str,
 ) -> bool {
+    let policy_backend = match output {
+        "libei" => "libei",
+        "wlroots" | "wlroots-virtual-keyboard" => "wlroots",
+        "uinput" => "uinput",
+        "xtest" => "xtest",
+        _ => return false,
+    };
     let enforcement = policy.effective_enforcement_policy();
-    enforcement.backend_allowed(output) && setup_capabilities_allowed(policy, "evdev")
+    enforcement.backend_allowed(policy_backend) && setup_capabilities_allowed(policy, "evdev")
 }
 
 /// Whether policy allows the route `wayexpand setup --backend <backend>`
 /// would start in this session, with every backend it needs.
 pub fn setup_backend_allowed(policy: &wayexpand_core::OrganizationPolicy, backend: &str) -> bool {
-    setup_backend_allowed_in(
+    let capabilities = crate::probe_capabilities();
+    setup_backend_allowed_for_session(
         policy,
         backend,
-        Compositor::detect(),
-        wayexpand_core::direct_libei_socket_discovered(),
+        &capabilities,
+        std::env::var("WAYEXPAND_BACKEND").ok().as_deref(),
     )
 }
 
@@ -931,7 +960,10 @@ pub(super) fn catalog_for_tests() -> &'static [RouteContract] {
 
 #[cfg(test)]
 mod resolved_route_tests {
-    use super::{injection_policy_name, route_availability_with_layout_fallback};
+    use super::{
+        injection_policy_name, route_availability_with_layout_fallback,
+        setup_backend_allowed_for_session,
+    };
     use crate::{
         default_evdev_output, input_method_uses_virtual_keyboard_pass_through,
         raw_evdev_layout_available, route_contract_by_id, Capabilities, Compositor, IbusReadiness,
@@ -1008,5 +1040,33 @@ mod resolved_route_tests {
             assert!(!raw_evdev_layout_available(compositor, false));
             assert!(raw_evdev_layout_available(compositor, true));
         }
+    }
+
+    #[test]
+    fn evdev_setup_policy_checks_the_resolved_output_not_imv2_passthrough() {
+        let policy = wayexpand_core::OrganizationPolicy {
+            safe_mode: true,
+            allowed_backends: vec!["wlroots".into()],
+            ..wayexpand_core::OrganizationPolicy::default()
+        };
+        let capabilities = Capabilities {
+            has_dev_input: true,
+            has_virtual_keyboard: true,
+            compositor: Compositor::Sway,
+            ..Capabilities::default()
+        };
+
+        assert!(setup_backend_allowed_for_session(
+            &policy,
+            "evdev",
+            &capabilities,
+            None,
+        ));
+        assert!(!setup_backend_allowed_for_session(
+            &policy,
+            "evdev",
+            &capabilities,
+            Some("libei"),
+        ));
     }
 }

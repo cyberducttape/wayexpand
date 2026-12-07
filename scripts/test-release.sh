@@ -354,4 +354,52 @@ grep -Fx 'restored=old "display" \ ünï' "$fresh_systemctl_log" >/dev/null || {
 HOME="$fresh_home" PATH="$fresh_bin:/usr/bin:/bin" wayexpand setup --recover |
     grep -Fx 'No interrupted setup run needs undoing.' >/dev/null
 
+# Login recovery must also start a route that is still enabled but inactive,
+# even when the shared manager already has this session's environment. This is
+# the common standalone-compositor case where graphical-session.target did not
+# activate the unit.
+recovery_bin="$fresh_root/recovery-bin"
+recovery_log="$fresh_root/recovery-systemctl.log"
+mkdir -m 0700 "$recovery_bin"
+cat >"$recovery_bin/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${WAYEXPAND_TEST_SYSTEMCTL_LOG:?}"
+case "${2:-}" in
+    show-environment)
+        printf 'WAYLAND_DISPLAY=%s\n' "${WAYLAND_DISPLAY:?}"
+        ;;
+    show)
+        for unit in wayexpand.service wayexpand-input-method.service wayexpand-evdev.service wayexpand-control.service; do
+            if [ "$unit" = wayexpand-input-method.service ]; then
+                printf 'Id=%s\nLoadState=loaded\nUnitFileState=enabled\nActiveState=inactive\n\n' "$unit"
+            else
+                printf 'Id=%s\nLoadState=not-found\nUnitFileState=\nActiveState=inactive\n\n' "$unit"
+            fi
+        done
+        ;;
+esac
+exit 0
+EOF
+cat >"$recovery_bin/loginctl" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    list-sessions) printf '1 1000 %s seat0 tty2\n' "${USER:?}" ;;
+    show-session) printf 'wayland\n' ;;
+esac
+EOF
+chmod 0755 "$recovery_bin/systemctl" "$recovery_bin/loginctl"
+: >"$recovery_log"
+env -i \
+    HOME="$fresh_home" \
+    XDG_CONFIG_HOME="$fresh_config_home" \
+    XDG_RUNTIME_DIR="$runtime_dir" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus" \
+    WAYLAND_DISPLAY=wayland-0 \
+    USER="$(id -un)" \
+    WAYEXPAND_TEST_SYSTEMCTL_LOG="$recovery_log" \
+    PATH="$recovery_bin:/usr/bin:/bin" \
+        "$fresh_bin/wayexpand" setup --sync-session >"$fresh_root/login-recovery.out" 2>&1
+grep -F -- '--user start wayexpand-input-method.service' "$recovery_log" >/dev/null
+grep -F 'started WayExpand route wayexpand-input-method.service' "$fresh_root/login-recovery.out" >/dev/null
+
 printf '%s\n' "release smoke test passed"

@@ -26,10 +26,10 @@ pub use routes::{
     injection_status_label, input_method_pass_through_backend, plan_routes,
     recommended_mode_description, recommended_route, resolve_route, route_allowed_by_policy,
     route_allowed_by_policy_in, route_contract_by_id, route_contract_for, route_id_for,
-    setup_backend_allowed, setup_backend_allowed_in, AssessmentEvidence, BackendAssessment,
-    BackendLimitation, DesktopIntegrationProfile, IbusReadiness, PlannedRoute, PortalAuthorization,
-    PortalProgress, RecommendedRoute, ResolvedRoute, RouteBackend, RouteContract, RoutePlan,
-    RouteStanding, SensitiveFieldSupport,
+    setup_backend_allowed, setup_backend_allowed_for_session, setup_backend_allowed_in,
+    AssessmentEvidence, BackendAssessment, BackendLimitation, DesktopIntegrationProfile,
+    IbusReadiness, PlannedRoute, PortalAuthorization, PortalProgress, RecommendedRoute,
+    ResolvedRoute, RouteBackend, RouteContract, RoutePlan, RouteStanding, SensitiveFieldSupport,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +453,22 @@ pub fn default_evdev_output(capabilities: &Capabilities) -> InjectorBackend {
         InjectorBackend::Wlroots
     } else {
         InjectorBackend::Libei
+    }
+}
+
+/// Resolve the injector paired with evdev through the same selector used by
+/// daemon startup, including an explicit backend override when one is set.
+pub fn resolve_evdev_output(
+    capabilities: &Capabilities,
+    requested_backend: Option<&str>,
+) -> Result<InjectorBackend, BackendSelectionError> {
+    let selection = select_backend(capabilities, Some("evdev"), requested_backend)?;
+    match selection.pair {
+        ResolvedBackendPair::Evdev(backend) => Ok(backend),
+        _ => Err(BackendSelectionError::Incompatible {
+            source: "evdev".into(),
+            backend: requested_backend.unwrap_or("none").into(),
+        }),
     }
 }
 
@@ -1350,6 +1366,12 @@ mod tests {
             ..wayexpand_core::OrganizationPolicy::default()
         };
         let route = |id: &str| route_contract_by_id(id).unwrap();
+        let sway_capabilities = Capabilities {
+            has_dev_input: true,
+            has_virtual_keyboard: true,
+            compositor: Compositor::Sway,
+            ..Capabilities::default()
+        };
         // Sway: evdev pairs with the wlroots virtual keyboard, and so does
         // input-method-v2's key pass-through.
         let sway = |policy: &wayexpand_core::OrganizationPolicy, id: &str| {
@@ -1360,16 +1382,14 @@ mod tests {
         assert!(setup_backend_allowed_in(
             &policy(&["wlroots"]),
             "evdev",
-            Compositor::Sway,
-            false
+            &sway_capabilities
         ));
         // libei allowed, wlroots denied: the wlroots route is not offered.
         assert!(!sway(&policy(&["libei"]), "sway-evdev-wlroots"));
         assert!(!setup_backend_allowed_in(
             &policy(&["libei"]),
             "evdev",
-            Compositor::Sway,
-            false
+            &sway_capabilities
         ));
         // input-method-v2 allowed, wlroots denied: its pass-through is.
         assert!(!sway(&policy(&["input-method-v2"]), "input-method-v2"));
@@ -1411,14 +1431,20 @@ mod tests {
         assert!(setup_backend_allowed_in(
             &policy(&["xtest"]),
             "evdev",
-            Compositor::X11,
-            false
+            &Capabilities {
+                has_dev_input: true,
+                compositor: Compositor::X11,
+                ..Capabilities::default()
+            }
         ));
         assert!(!setup_backend_allowed_in(
             &policy(&["libei"]),
             "evdev",
-            Compositor::X11,
-            false
+            &Capabilities {
+                has_dev_input: true,
+                compositor: Compositor::X11,
+                ..Capabilities::default()
+            }
         ));
         // Audit mode reports but does not block.
         let audit = wayexpand_core::OrganizationPolicy {

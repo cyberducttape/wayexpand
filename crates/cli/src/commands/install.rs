@@ -188,6 +188,20 @@ fn exec_start_program(value: &str) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
+fn systemd_exec_readiness(load_state: &str, executable_ok: bool) -> (&'static str, &'static str) {
+    if load_state != "loaded" {
+        return (
+            "unavailable",
+            "unit is not loaded; ExecStart check was skipped",
+        );
+    }
+    if executable_ok {
+        ("pass", "loaded unit ExecStart resolves to an executable")
+    } else {
+        ("fail", "loaded unit ExecStart is missing or not executable")
+    }
+}
+
 fn resolved_executable(path: &Path) -> String {
     fs::canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf())
@@ -334,17 +348,20 @@ fn integrated_checks(ibus: &wayexpand_backend_ibus::chain::IbusChainReport) -> V
             },
             serde_json::json!({"load_state":state}),
         ));
-        let exec_start = systemd_property(unit, "ExecStart");
+        let exec_start = (state == "loaded")
+            .then(|| systemd_property(unit, "ExecStart"))
+            .flatten();
         let program = exec_start.as_deref().and_then(exec_start_program);
         let executable_ok = program.as_ref().is_some_and(|path| {
             fs::metadata(path).is_ok_and(|metadata| {
                 metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
             })
         });
+        let (exec_status, exec_detail) = systemd_exec_readiness(&state, executable_ok);
         checks.push(readiness_check(
             format!("systemd_exec:{unit}"),
-            if executable_ok { "pass" } else { "fail" },
-            if executable_ok { "loaded unit ExecStart resolves to an executable" } else { "loaded unit ExecStart is missing or not executable" },
+            exec_status,
+            exec_detail,
             serde_json::json!({"program":program.map(|path| path.display().to_string()),"exec_start":exec_start}),
         ));
     }
@@ -1045,8 +1062,8 @@ fn setup_next_action(
                 .map(crate::commands::shell_single_quote);
             let command = installed_cli
                 .as_deref()
-                .map(|path| format!("{path} setup --check --json"))
-                .unwrap_or_else(|| "wayexpand install-check --json".into());
+                .map(|path| format!("{path} setup --check"))
+                .unwrap_or_else(|| "wayexpand install-check".into());
             return (
                 command,
                 "This command is running from a developer build, which differs from the installed CLI and running daemon. Use the exact installed executable shown here to check the active installation before applying setup.".into(),
@@ -1058,9 +1075,13 @@ fn setup_next_action(
         .find(|check| check.component == "evdev_capture_scope" && check.status != "pass")
     {
         if let Some(remediation) = check.evidence["remediation"].as_str() {
-            let safety_note = if check.evidence["problem_id"] == "WX-EVDEV-FOCUS-006" {
-                "Do not allowlist `kwin_wayland` or a window title. For immediate use, run `wayexpand-gui --picker --copy-only`, copy the snippet, and paste it in the target app."
-            } else if check.evidence["problem_id"] == "WX-EVDEV-SCOPE-001" {
+            if check.evidence["problem_id"] == "WX-EVDEV-FOCUS-006" {
+                return (
+                    "wayexpand-gui --picker --copy-only".into(),
+                    "KWin reported its own process ID for the focused surface, so WayExpand cannot safely identify the terminal. Copy the snippet and paste it manually for now. Do not allowlist `kwin_wayland` or a window title; automatic terminal matching can resume only when KWin supplies the client's application identity.".into(),
+                );
+            }
+            let safety_note = if check.evidence["problem_id"] == "WX-EVDEV-SCOPE-001" {
                 "Only add a verified terminal application ID to `settings.terminal_apps`; use Quick Picker to copy and paste meanwhile."
             } else {
                 "Follow the reported problem ID and suggested action; do not allowlist a compositor or window title. Use Quick Picker to copy and paste meanwhile."
@@ -1107,14 +1128,14 @@ fn setup_next_action(
     }
     if !installation_ready {
         return (
-            "wayexpand install-check --json".into(),
-            "Required installation artifacts are missing; inspect the failed components and install or repair the package before activation.".into(),
+            "wayexpand install-check".into(),
+            "Some required installation files are missing. This shows which part needs repair in plain language; use the package repair instructions it gives before setting up a route.".into(),
         );
     }
     if !route_available {
         return (
-            "wayexpand setup --apply".into(),
-            "No policy-allowed input route is ready; setup will report the missing route prerequisite.".into(),
+            "wayexpand-gui --picker --copy-only".into(),
+            "No safe automatic typing route is available in this session. You can still choose a snippet, copy it, and paste it yourself; run `wayexpand setup --check --details` to see what is blocking automatic setup.".into(),
         );
     }
     if context.activation_active {
@@ -1126,7 +1147,7 @@ fn setup_next_action(
         }
         return (
             "wayexpand-gui".into(),
-            "The selected input route is already running, but there is no enabled global static snippet for the real-application test. Create or enable a harmless text snippet in the GUI, then test it in the target application.".into(),
+            "The selected input route is already running, but there is no known harmless tutorial snippet for an automatic test. Create one with Test Expansion in the GUI, or explicitly review a chosen snippet before testing it.".into(),
         );
     }
     let command = if context.setup_backend == "unavailable" {
@@ -1342,7 +1363,7 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
                 // This command is the test itself. Setup activation is
                 // reported separately above so automation cannot mistake
                 // configuring a route for proving application insertion.
-                "first_run_test":{"command":manual_test_command,"manual_command":manual_test_command,"preview_command":test_preview_command,"selection":"enabled global static snippet selected by first-run order; the command and preview identify the exact trigger","available":first_run_test_available,"real_application_confirmation_required":true,"verified":false}
+                "first_run_test":{"command":manual_test_command,"manual_command":manual_test_command,"preview_command":test_preview_command,"selection":"known harmless tutorial snippet only; arbitrary user expansions are never selected automatically","available":first_run_test_available,"real_application_confirmation_required":true,"verified":false}
             })
         );
     } else if !details {
@@ -1490,7 +1511,7 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
                 if first_run_test_available {
                     "review the preview, then run the test command in a disposable text field and confirm the visible replacement"
                 } else {
-                    "no enabled global static snippet is configured; create one in the GUI for a real-app test"
+                    "no known harmless tutorial snippet is configured; create one in the GUI for a real-app test"
                 }
                 .to_owned(),
             ),
@@ -1884,6 +1905,37 @@ mod tests {
         assert!(!summary.contains("Evidence: installed artifacts"));
     }
 
+    #[test]
+    fn developer_build_mismatch_recommends_a_human_readable_installed_check() {
+        let identity = super::readiness_check(
+            "installation_path_identity",
+            "fail",
+            "developer CLI differs from installed build",
+            serde_json::json!({
+                "cli_method": "developer-build",
+                "path_method": "release",
+                "path_shadow_detected": true,
+                "path_executable": "/opt/Way Expand/bin/wayexpand"
+            }),
+        );
+        let (command, reason) = super::setup_next_action(
+            &[identity],
+            &[],
+            &serde_json::json!({"status": "pass"}),
+            true,
+            true,
+            super::SetupActionContext {
+                activation_active: false,
+                setup_backend: "ibus",
+                recommendation_backend: "ibus",
+                first_run_test_command: None,
+            },
+        );
+        assert_eq!(command, "'/opt/Way Expand/bin/wayexpand' setup --check");
+        assert!(!command.contains("--json"));
+        assert!(reason.contains("exact installed executable"));
+    }
+
     use super::*;
 
     #[test]
@@ -1893,6 +1945,78 @@ mod tests {
             setup_preflight_fields(false),
             (false, "prerequisites_incomplete")
         );
+    }
+
+    #[test]
+    fn missing_installation_uses_the_human_readable_install_check() {
+        let (command, reason) = setup_next_action(
+            &[],
+            &[],
+            &serde_json::json!({"status": "pass"}),
+            false,
+            true,
+            SetupActionContext {
+                activation_active: false,
+                setup_backend: "ibus",
+                recommendation_backend: "ibus",
+                first_run_test_command: None,
+            },
+        );
+
+        assert_eq!(command, "wayexpand install-check");
+        assert!(!command.contains("--json"));
+        assert!(reason.contains("plain language"));
+    }
+
+    #[test]
+    fn no_automatic_route_offers_the_copy_only_picker_instead_of_retrying_setup() {
+        let (command, reason) = setup_next_action(
+            &[],
+            &[],
+            &serde_json::json!({"status": "pass"}),
+            true,
+            false,
+            SetupActionContext {
+                activation_active: false,
+                setup_backend: "unavailable",
+                recommendation_backend: "unavailable",
+                first_run_test_command: None,
+            },
+        );
+
+        assert_eq!(command, "wayexpand-gui --picker --copy-only");
+        assert!(reason.contains("No safe automatic typing route"));
+        assert!(reason.contains("setup --check --details"));
+    }
+
+    #[test]
+    fn known_kwin_compositor_identity_blocker_skips_redundant_debug_step() {
+        let focus_check = readiness_check(
+            "evdev_capture_scope",
+            "unavailable",
+            "KWin reported its own process ID instead of the focused client application ID",
+            serde_json::json!({
+                "problem_id": "WX-EVDEV-FOCUS-006",
+                "remediation": "wayexpand debug --focused-app-id --json"
+            }),
+        );
+        let (command, reason) = setup_next_action(
+            &[],
+            &[focus_check],
+            &serde_json::json!({"status": "pass"}),
+            true,
+            true,
+            SetupActionContext {
+                activation_active: true,
+                setup_backend: "ibus",
+                recommendation_backend: "ibus",
+                first_run_test_command: None,
+            },
+        );
+
+        assert_eq!(command, "wayexpand-gui --picker --copy-only");
+        assert!(!reason.contains("rerun the focus diagnostic"));
+        assert!(reason.contains("Do not allowlist `kwin_wayland`"));
     }
 
     #[test]
@@ -1929,7 +2053,7 @@ mod tests {
             },
         );
         assert_eq!(command, "wayexpand-gui");
-        assert!(reason.contains("no enabled global static snippet"));
+        assert!(reason.contains("no known harmless tutorial snippet"));
 
         let (command, reason) = setup_next_action(
             &[],
@@ -2536,5 +2660,24 @@ mod tests {
             ))
         );
         assert_eq!(exec_start_program(""), None);
+    }
+
+    #[test]
+    fn unloaded_optional_service_does_not_report_a_broken_exec_start() {
+        assert_eq!(
+            systemd_exec_readiness("not-found", false),
+            (
+                "unavailable",
+                "unit is not loaded; ExecStart check was skipped"
+            )
+        );
+        assert_eq!(
+            systemd_exec_readiness("loaded", false),
+            ("fail", "loaded unit ExecStart is missing or not executable")
+        );
+        assert_eq!(
+            systemd_exec_readiness("loaded", true),
+            ("pass", "loaded unit ExecStart resolves to an executable")
+        );
     }
 }
