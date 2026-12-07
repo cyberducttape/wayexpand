@@ -1070,10 +1070,24 @@ fn setup_next_action(
             );
         }
     }
-    if let Some(check) = operational
-        .iter()
-        .find(|check| check.component == "evdev_capture_scope" && check.status != "pass")
+    // An IBus daemon can have an optional evdev companion. A blocked
+    // companion must not hide a limitation in the selected IBus route: users
+    // need the next step for the route that currently owns expansion.
+    if context.setup_backend == "ibus"
+        && operational.iter().any(|check| {
+            check.component == "ibus_replacement_context" && check.status == "unavailable"
+        })
     {
+        return (
+            "wayexpand ibus watch --seconds 15".into(),
+            "IBus received keys, but this field did not provide the surrounding text needed to verify safe replacement. Run this check, switch to the app where you want expansions, and type one harmless trigger. If that field cannot provide surrounding text, WayExpand will leave it unchanged; use Quick Picker to copy and paste, or review the explicitly authorized app-scoped fallback in setup.".into(),
+        );
+    }
+    if let Some(check) = operational.iter().find(|check| {
+        context.setup_backend == "evdev"
+            && check.component == "evdev_capture_scope"
+            && check.status != "pass"
+    }) {
         if let Some(remediation) = check.evidence["remediation"].as_str() {
             if check.evidence["problem_id"] == "WX-EVDEV-FOCUS-006" {
                 return (
@@ -2008,7 +2022,7 @@ mod tests {
             true,
             SetupActionContext {
                 activation_active: true,
-                setup_backend: "ibus",
+                setup_backend: "evdev",
                 recommendation_backend: "ibus",
                 first_run_test_command: None,
             },
@@ -2017,6 +2031,42 @@ mod tests {
         assert_eq!(command, "wayexpand-gui --picker --copy-only");
         assert!(!reason.contains("rerun the focus diagnostic"));
         assert!(reason.contains("Do not allowlist `kwin_wayland`"));
+    }
+
+    #[test]
+    fn ibus_field_problem_precedes_a_blocked_optional_evdev_companion() {
+        let ibus_context = readiness_check(
+            "ibus_replacement_context",
+            "unavailable",
+            "IBus received keys but the field did not provide surrounding text",
+            serde_json::json!({"problem_id":"WX-IBUS-008"}),
+        );
+        let companion_scope = readiness_check(
+            "evdev_capture_scope",
+            "unavailable",
+            "KWin did not provide the focused client identity",
+            serde_json::json!({
+                "problem_id":"WX-EVDEV-FOCUS-006",
+                "remediation":"wayexpand debug --focused-app-id --json"
+            }),
+        );
+        let (command, reason) = setup_next_action(
+            &[],
+            &[ibus_context, companion_scope],
+            &serde_json::json!({"status":"pass"}),
+            true,
+            true,
+            SetupActionContext {
+                activation_active: true,
+                setup_backend: "ibus",
+                recommendation_backend: "ibus",
+                first_run_test_command: Some("wayexpand debug --test ';hello'"),
+            },
+        );
+
+        assert_eq!(command, "wayexpand ibus watch --seconds 15");
+        assert!(reason.contains("this field did not provide the surrounding text"));
+        assert!(!reason.contains("KWin"));
     }
 
     #[test]
