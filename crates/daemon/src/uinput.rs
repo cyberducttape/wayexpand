@@ -105,6 +105,56 @@ fn discover_modifier_keys(
         .ok_or_else(|| error("active XKB map has no Shift key"))
 }
 
+fn character_map(
+    keymap: &Keymap,
+    group: usize,
+    shift_key: u32,
+    level3_key: Option<u32>,
+    modifier_keys: &HashSet<u32>,
+    locked_modifiers: u32,
+) -> HashMap<char, Stroke> {
+    let mut map = HashMap::new();
+    let masks: &[u8] = if level3_key.is_some() {
+        &[0, 1, 2, 3]
+    } else {
+        &[0, 1]
+    };
+    for &mask in masks {
+        let mut state = State::new(keymap.clone());
+        state.update_mask(0, 0, locked_modifiers, 0, 0, group);
+        if mask & 1 != 0 {
+            state.update_key(shift_key + XKB_OFFSET, KeyDirection::Down);
+        }
+        if mask & 2 != 0 {
+            state.update_key(
+                level3_key.expect("level-three masks require a level-three key") + XKB_OFFSET,
+                KeyDirection::Down,
+            );
+        }
+        for &xkb_code in keymap.iter_keycodes() {
+            let Some(key) = xkb_code.checked_sub(XKB_OFFSET) else {
+                continue;
+            };
+            if modifier_keys.contains(&key)
+                || key == LEFT
+                || key == BACKSPACE
+                || is_numeric_keypad_key(key)
+            {
+                continue;
+            }
+            for sym in state.key_get_syms(xkb_code) {
+                if let Some(ch) = sym.key_char() {
+                    map.entry(ch).or_insert(Stroke {
+                        key,
+                        modifiers: mask,
+                    });
+                }
+            }
+        }
+    }
+    map
+}
+
 #[derive(Clone, Copy)]
 struct Stroke {
     key: u32,
@@ -116,6 +166,8 @@ pub(crate) struct UinputInjector {
     layout: Box<dyn KeyboardLayoutProvider>,
     generation: Option<u64>,
     chars: HashMap<char, Stroke>,
+    caps_lock_chars: HashMap<char, Stroke>,
+    caps_lock_active: bool,
     shift_key: Option<u32>,
     level3_key: Option<u32>,
     modifier_keys: HashSet<u32>,
@@ -146,6 +198,8 @@ impl UinputInjector {
             layout,
             generation: None,
             chars: HashMap::new(),
+            caps_lock_chars: HashMap::new(),
+            caps_lock_active: false,
             shift_key: None,
             level3_key: None,
             modifier_keys: COMMON_MODIFIER_KEYS.iter().copied().collect(),
@@ -198,46 +252,26 @@ impl UinputInjector {
         }
         let (shift_key, level3_key, modifier_keys) =
             discover_modifier_keys(&keymap, snapshot.group as usize)?;
-        let mut map = HashMap::new();
-        let masks: &[u8] = if level3_key.is_some() {
-            &[0, 1, 2, 3]
-        } else {
-            &[0, 1]
-        };
-        for &mask in masks {
-            let mut state = State::new(keymap.clone());
-            state.update_mask(0, 0, 0, 0, 0, snapshot.group as usize);
-            if mask & 1 != 0 {
-                state.update_key(shift_key + XKB_OFFSET, KeyDirection::Down);
-            }
-            if mask & 2 != 0 {
-                state.update_key(
-                    level3_key.expect("level-three masks require a level-three key") + XKB_OFFSET,
-                    KeyDirection::Down,
-                );
-            }
-            for &xkb_code in keymap.iter_keycodes() {
-                let Some(key) = xkb_code.checked_sub(XKB_OFFSET) else {
-                    continue;
-                };
-                if modifier_keys.contains(&key)
-                    || key == LEFT
-                    || key == BACKSPACE
-                    || is_numeric_keypad_key(key)
-                {
-                    continue;
-                }
-                for sym in state.key_get_syms(xkb_code) {
-                    if let Some(ch) = sym.key_char() {
-                        map.entry(ch).or_insert(Stroke {
-                            key,
-                            modifiers: mask,
-                        });
-                    }
-                }
-            }
-        }
-        self.chars = map;
+        self.chars = character_map(
+            &keymap,
+            snapshot.group as usize,
+            shift_key,
+            level3_key,
+            &modifier_keys,
+            0,
+        );
+        let caps_mask = keymap
+            .mod_get_index("Lock")
+            .and_then(|index| 1u32.checked_shl(index as u32))
+            .ok_or_else(|| error("active XKB map has no usable Caps Lock modifier"))?;
+        self.caps_lock_chars = character_map(
+            &keymap,
+            snapshot.group as usize,
+            shift_key,
+            level3_key,
+            &modifier_keys,
+            caps_mask,
+        );
         self.shift_key = Some(shift_key);
         self.level3_key = level3_key;
         self.modifier_keys = modifier_keys;
@@ -248,10 +282,11 @@ impl UinputInjector {
     /// A press of a physical modifier would combine with the synthetic key.
     /// Lock LEDs are checked as well: an ordinary modifier-release wait does
     /// not clear Caps Lock or Num Lock. Refuse before erasing the trigger.
-    fn ensure_physical_modifiers_clear(&self) -> Result<(), InjectorError> {
+    fn physical_caps_lock_state(&self) -> Result<bool, InjectorError> {
         let mut keyboards = 0usize;
         let mut caps_lock_observable = false;
         let mut caps_lock_unobservable = false;
+        let mut caps_lock_active: Option<bool> = None;
         for (path, device) in evdev::enumerate() {
             if !wayexpand_backend_evdev::device_belongs_to_selected_seat(&path) {
                 continue;
@@ -288,10 +323,14 @@ impl UinputInjector {
                 let state = device
                     .get_led_state()
                     .map_err(|e| error(format!("reading physical keyboard lock state: {e}")))?;
-                if caps && state.contains(LedCode::LED_CAPSL) {
-                    return Err(error(
-                        "a keyboard lock is active; uinput replacement is paused to avoid altered text",
-                    ));
+                if caps {
+                    let active = state.contains(LedCode::LED_CAPSL);
+                    if caps_lock_active.is_some_and(|previous| previous != active) {
+                        return Err(error(
+                            "selected-seat keyboards disagree about Caps Lock; uinput replacement is paused",
+                        ));
+                    }
+                    caps_lock_active = Some(active);
                 }
             }
         }
@@ -309,6 +348,11 @@ impl UinputInjector {
                 "Caps Lock state cannot be verified; uinput replacement is paused",
             ));
         }
+        Ok(caps_lock_active.unwrap_or(false))
+    }
+
+    fn ensure_physical_modifiers_clear(&mut self) -> Result<(), InjectorError> {
+        self.caps_lock_active = self.physical_caps_lock_state()?;
         Ok(())
     }
 
@@ -392,10 +436,15 @@ impl UinputInjector {
                     "control characters are not supported by uinput typing",
                 ));
             }
-            let stroke =
-                self.chars.get(&ch).copied().ok_or_else(|| {
-                    error(format!("current layout cannot type U+{:04X}", ch as u32))
-                })?;
+            let map = if self.caps_lock_active {
+                &self.caps_lock_chars
+            } else {
+                &self.chars
+            };
+            let stroke = map
+                .get(&ch)
+                .copied()
+                .ok_or_else(|| error(format!("current layout cannot type U+{:04X}", ch as u32)))?;
             self.tap(stroke)?;
         }
         Ok(())
@@ -581,6 +630,32 @@ mod tests {
         let (_, level3_key, modifiers) = discover_modifier_keys(&keymap, 0).unwrap();
         assert_eq!(level3_key, Some(KeyCode::KEY_CAPSLOCK.0 as u32));
         assert!(modifiers.contains(&(KeyCode::KEY_CAPSLOCK.0 as u32)));
+    }
+
+    #[test]
+    fn caps_lock_uses_a_compensating_layout_map_instead_of_refusing_output() {
+        let keymap = Keymap::new_from_names(
+            Context::new(0).unwrap(),
+            Some(RuleNames {
+                rules: None,
+                model: None,
+                layout: Some("us".into()),
+                variant: None,
+                options: None,
+            }),
+            0,
+        )
+        .expect("test keymap should compile");
+        let (shift, level3, modifiers) = discover_modifier_keys(&keymap, 0).unwrap();
+        let normal = character_map(&keymap, 0, shift, level3, &modifiers, 0);
+        let caps_mask = 1u32 << keymap.mod_get_index("Lock").unwrap();
+        let caps = character_map(&keymap, 0, shift, level3, &modifiers, caps_mask);
+        assert_eq!(normal[&'a'].modifiers & 1, 0);
+        assert_eq!(normal[&'A'].modifiers & 1, 1);
+        assert_eq!(caps[&'a'].modifiers & 1, 1);
+        assert_eq!(caps[&'A'].modifiers & 1, 0);
+        assert_eq!(caps[&';'].key, normal[&';'].key);
+        assert_eq!(caps[&';'].modifiers, normal[&';'].modifiers);
     }
 
     #[test]
