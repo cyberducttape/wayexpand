@@ -27,7 +27,7 @@ use wayexpand_core::{DaemonStatus, CONTROL_STATUS_SCHEMA};
 /// Session variables the service reads to reach and identify the desktop.
 /// They are imported when this session has them and the manager does not
 /// (or has another value).
-const SESSION_VARIABLES: [&str; 13] = [
+const SESSION_VARIABLES: [&str; 18] = [
     "WAYLAND_DISPLAY",
     "DISPLAY",
     "XAUTHORITY",
@@ -45,6 +45,15 @@ const SESSION_VARIABLES: [&str; 13] = [
     // Explicit direct EIS configuration takes precedence over portal
     // discovery and must reach the same backend process setup probed.
     "LIBEI_SOCKET",
+    // Explicit single-layout fallback for evdev desktops without a live
+    // compositor layout provider. These are synchronized as a complete set.
+    "WAYEXPAND_XKB_FALLBACK_LAYOUT",
+    "WAYEXPAND_XKB_FALLBACK_VARIANT",
+    "WAYEXPAND_XKB_FALLBACK_MODEL",
+    "WAYEXPAND_XKB_FALLBACK_OPTIONS",
+    // Experimental protocol opt-in for River and otherwise unclassified
+    // compositors; it is never inferred from protocol presence alone.
+    "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH",
 ];
 
 /// Compositor IPC variables that select a window tracker. One left in the
@@ -61,6 +70,17 @@ const SESSION_SPECIFIC_VARIABLES: [&str; 10] = [
     "NIRI_SOCKET",
     "LABWC_PID",
     "MIRACLESOCK",
+];
+
+// These settings are an all-or-nothing WayExpand configuration. If a later
+// setup session omits one, remove the manager's old value so layout variants,
+// models, options, and experimental consent cannot leak across sessions.
+const REPLACE_ON_ABSENCE_VARIABLES: [&str; 5] = [
+    "WAYEXPAND_XKB_FALLBACK_LAYOUT",
+    "WAYEXPAND_XKB_FALLBACK_VARIANT",
+    "WAYEXPAND_XKB_FALLBACK_MODEL",
+    "WAYEXPAND_XKB_FALLBACK_OPTIONS",
+    "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH",
 ];
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -106,6 +126,14 @@ pub(crate) fn environment_changes(
     }
     for name in SESSION_SPECIFIC_VARIABLES {
         if session(name).is_none_or(|value| value.is_empty()) && manager.contains_key(name) {
+            changes.unset.push(name);
+        }
+    }
+    for name in REPLACE_ON_ABSENCE_VARIABLES {
+        if session(name).is_none_or(|value| value.is_empty())
+            && manager.contains_key(name)
+            && !changes.unset.contains(&name)
+        {
             changes.unset.push(name);
         }
     }
@@ -833,6 +861,63 @@ mod tests {
         .unwrap();
         assert_eq!(changes.import, ["WAYEXPAND_CONFIG"]);
         assert!(changes.unset.is_empty());
+    }
+
+    #[test]
+    fn explicit_xkb_fallback_reaches_the_evdev_service_manager() {
+        let manager = parse_manager_environment("WAYLAND_DISPLAY=wayland-0\n");
+        let changes = environment_changes(
+            session(&[
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("WAYEXPAND_XKB_FALLBACK_LAYOUT", "de"),
+                ("WAYEXPAND_XKB_FALLBACK_VARIANT", "nodeadkeys"),
+            ]),
+            &manager,
+        )
+        .unwrap();
+        assert_eq!(
+            changes.import,
+            [
+                "WAYEXPAND_XKB_FALLBACK_LAYOUT",
+                "WAYEXPAND_XKB_FALLBACK_VARIANT"
+            ]
+        );
+        assert!(changes.unset.is_empty());
+    }
+
+    #[test]
+    fn experimental_virtual_keyboard_opt_in_reaches_the_service_manager() {
+        let manager = parse_manager_environment("WAYLAND_DISPLAY=wayland-0\n");
+        let changes = environment_changes(
+            session(&[
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH", "1"),
+            ]),
+            &manager,
+        )
+        .unwrap();
+        assert_eq!(changes.import, ["WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH"]);
+        assert!(changes.unset.is_empty());
+    }
+
+    #[test]
+    fn omitted_static_layout_and_experimental_opt_in_clear_stale_values() {
+        let manager = parse_manager_environment(concat!(
+            "WAYLAND_DISPLAY=wayland-0\n",
+            "WAYEXPAND_XKB_FALLBACK_LAYOUT=de\n",
+            "WAYEXPAND_XKB_FALLBACK_VARIANT=nodeadkeys\n",
+            "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1\n",
+        ));
+        let changes =
+            environment_changes(session(&[("WAYLAND_DISPLAY", "wayland-0")]), &manager).unwrap();
+        assert_eq!(
+            changes.unset,
+            [
+                "WAYEXPAND_XKB_FALLBACK_LAYOUT",
+                "WAYEXPAND_XKB_FALLBACK_VARIANT",
+                "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH"
+            ]
+        );
     }
 
     #[test]

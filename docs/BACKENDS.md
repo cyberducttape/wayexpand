@@ -588,12 +588,26 @@ wlroots output, the configured name must identify both the compositor's
 the route fails closed and needs an explicit seat mapping or another capture
 backend.
 
-The virtual-keyboard pass-through route is enabled only for compositor
-families where same-client keys are known to bypass the input-method grab.
-Discovering `zwp_virtual_keyboard_v1` on River or an unrecognized compositor
-does not establish that property, so WayExpand does not select that route
-there. Do not add a compositor to the pass-through list based on protocol
-availability alone; it needs a controlled self-injection and recursion test.
+The virtual-keyboard pass-through route is enabled by default only for
+compositor families where same-client keys are known to bypass the
+input-method grab. Mir is always excluded. Discovering
+`zwp_virtual_keyboard_v1` on River or an unrecognized compositor does not
+establish that property, so WayExpand does not select that route there by
+default. If you have independently established that your compositor avoids
+same-client feedback, explicitly opt into the unverified path before setup:
+
+```sh
+export WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1
+wayexpand setup --apply --mode experimental --backend input-method
+```
+
+This acknowledges compositor behavior; it does not certify it. The route
+still requires successful input-method-v2 and virtual-keyboard protocol probes.
+Unset the variable in the shell and with
+`systemctl --user unset-environment WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH` to
+disable it. Never add a compositor to the default pass-through set based on
+protocol availability alone; default support requires a controlled
+self-injection and recursion test.
 
 It can be exercised manually in a wlroots session with:
 
@@ -683,6 +697,26 @@ never used. A keyboard whose keymap has not been received yet (for example,
 one not typed on since the daemon started) fails closed until the compositor
 sends it, and a keymap change that keeps the same layout names applies once
 the compositor re-sends that keyboard's keymap.
+
+Other Wayland compositors do not yet have a live layout provider. Their evdev
+route remains unavailable by default. An operator who has verified that every
+captured keyboard uses one fixed layout can opt into a static fallback before
+running setup:
+
+```sh
+export WAYEXPAND_XKB_FALLBACK_LAYOUT=de
+export WAYEXPAND_XKB_FALLBACK_VARIANT=nodeadkeys
+export WAYEXPAND_XKB_FALLBACK_MODEL=pc105
+wayexpand setup --apply --backend evdev
+```
+
+Only `WAYEXPAND_XKB_FALLBACK_LAYOUT` is required; the default model is `pc105`,
+the XKB rules are `evdev`, and variant/options default to empty. The daemon
+compiles the map and refuses it unless it resolves to exactly one layout
+group. This is a manually asserted static map: it does not track compositor
+layout switches or distinguish keyboards with different layouts. If either
+condition applies, unset these variables in the shell and with
+`systemctl --user unset-environment WAYEXPAND_XKB_FALLBACK_LAYOUT WAYEXPAND_XKB_FALLBACK_VARIANT WAYEXPAND_XKB_FALLBACK_MODEL WAYEXPAND_XKB_FALLBACK_OPTIONS`, then use a live-supported route instead. Setup passes the explicitly configured values to the systemd user manager. The route planner recognizes a syntactically valid fallback layout as explicit opt-in; runtime XKB compilation remains the final check.
 
 **Non-exclusive capture and rapid typing:**
 The focused application receives evdev key events independently of WayExpand.

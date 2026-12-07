@@ -22,14 +22,14 @@ mod routes;
 #[cfg(test)]
 use routes::{catalog_for_tests, route_rank};
 pub use routes::{
-    desktop_integration_profile, desktop_integration_profiles, injection_status_label,
-    input_method_pass_through_backend, plan_routes, recommended_mode_description,
-    recommended_route, resolve_route, route_allowed_by_policy, route_allowed_by_policy_in,
-    route_contract_by_id, route_contract_for, route_id_for, setup_backend_allowed,
-    setup_backend_allowed_in, AssessmentEvidence, BackendAssessment, BackendLimitation,
-    DesktopIntegrationProfile, IbusReadiness, PlannedRoute, PortalAuthorization, PortalProgress,
-    RecommendedRoute, ResolvedRoute, RouteBackend, RouteContract, RoutePlan, RouteStanding,
-    SensitiveFieldSupport,
+    desktop_integration_profile, desktop_integration_profiles, evdev_setup_allowed_with_output,
+    injection_status_label, input_method_pass_through_backend, plan_routes,
+    recommended_mode_description, recommended_route, resolve_route, route_allowed_by_policy,
+    route_allowed_by_policy_in, route_contract_by_id, route_contract_for, route_id_for,
+    setup_backend_allowed, setup_backend_allowed_in, AssessmentEvidence, BackendAssessment,
+    BackendLimitation, DesktopIntegrationProfile, IbusReadiness, PlannedRoute, PortalAuthorization,
+    PortalProgress, RecommendedRoute, ResolvedRoute, RouteBackend, RouteContract, RoutePlan,
+    RouteStanding, SensitiveFieldSupport,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +252,23 @@ pub enum Compositor {
     Unknown,
 }
 
+/// Whether the operator explicitly configured a static, single-layout XKB
+/// fallback for raw capture. Runtime compilation and the one-group check are
+/// performed by the daemon before it publishes a usable snapshot.
+pub fn configured_xkb_fallback_requested() -> bool {
+    env::var("WAYEXPAND_XKB_FALLBACK_LAYOUT")
+        .ok()
+        .is_some_and(|layout| xkb_fallback_layout_name_is_valid(&layout))
+}
+
+pub fn xkb_fallback_layout_name_is_valid(layout: &str) -> bool {
+    !layout.is_empty()
+        && layout.len() <= 64
+        && layout
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-+".contains(&byte))
+}
+
 impl Compositor {
     pub fn name(self) -> &'static str {
         match self {
@@ -378,44 +395,84 @@ impl Compositor {
 }
 
 /// Whether input-method-v2 passes unsupported keys through a virtual keyboard
-/// on its own Wayland connection instead of libei. Sway, Hyprland, COSMIC,
-/// niri, labwc and Wayfire give a non-sandboxed client no EIS server (COSMIC's is reserved for
-/// its portal and on-screen keyboard) but exempt an input method's own
-/// virtual keyboard from its grab; an explicitly configured EIS socket keeps the
-/// libei path.
+/// on its own Wayland connection instead of libei. Known compositor families
+/// use this when no direct EIS socket is configured. River and unknown
+/// compositors require `WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1`; Mir remains
+/// excluded because its input-method grab can include the same client's
+/// synthetic keys.
 pub fn input_method_uses_virtual_keyboard_pass_through(
     compositor: Compositor,
     has_direct_libei_socket: bool,
 ) -> bool {
-    matches!(
+    input_method_uses_virtual_keyboard_pass_through_with_opt_in(
         compositor,
-        Compositor::Sway
-            | Compositor::Hyprland
-            | Compositor::Cosmic
-            | Compositor::Niri
-            | Compositor::Labwc
-            | Compositor::Wayfire
-    ) && !has_direct_libei_socket
+        has_direct_libei_socket,
+        env::var("WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH")
+            .ok()
+            .as_deref()
+            .is_some_and(experimental_vk_passthrough_value),
+    )
 }
 
-/// The output paired with raw evdev capture when none is named. In an X11
-/// session it is XTEST. Sway,
-/// Hyprland, COSMIC, niri, labwc and Wayfire offer no EIS server to ordinary clients, so the wlroots virtual keyboard is the only
-/// output there; everywhere else libei (direct socket or portal) is used. A
-/// discovered EIS socket keeps libei, as for input-method pass-through.
+fn experimental_vk_passthrough_value(value: &str) -> bool {
+    matches!(value, "1" | "true" | "yes")
+}
+
+/// Resolve the input-method pass-through transport with an explicit
+/// acknowledgement for unverified compositor behavior. Capability probing
+/// must still confirm the virtual-keyboard protocol before this route starts.
+pub fn input_method_uses_virtual_keyboard_pass_through_with_opt_in(
+    compositor: Compositor,
+    has_direct_libei_socket: bool,
+    experimental_unknown_opt_in: bool,
+) -> bool {
+    !has_direct_libei_socket
+        && (matches!(
+            compositor,
+            Compositor::Sway
+                | Compositor::Hyprland
+                | Compositor::Cosmic
+                | Compositor::Niri
+                | Compositor::Labwc
+                | Compositor::Wayfire
+        ) || (experimental_unknown_opt_in
+            && matches!(compositor, Compositor::River | Compositor::Unknown)))
+}
+
+/// The output paired with raw evdev capture when none is named. X11 uses
+/// XTEST; an explicitly discovered EIS socket prefers libei; otherwise any
+/// advertised virtual-keyboard protocol can serve raw evdev capture. This
+/// protocol choice is independent of the stricter input-method pass-through
+/// policy below.
 pub fn default_evdev_output(capabilities: &Capabilities) -> InjectorBackend {
     if capabilities.compositor == Compositor::X11 {
         InjectorBackend::Xtest
-    } else if capabilities.has_virtual_keyboard
-        && input_method_uses_virtual_keyboard_pass_through(
-            capabilities.compositor,
-            capabilities.has_direct_libei_socket,
-        )
-    {
+    } else if capabilities.has_direct_libei_socket {
+        InjectorBackend::Libei
+    // Raw evdev capture is independent of an input-method keyboard grab.
+    // Same-client virtual-keyboard feedback is a concern only when the
+    // input-method itself owns the grab; evdev observes physical devices.
+    } else if capabilities.has_virtual_keyboard {
         InjectorBackend::Wlroots
     } else {
         InjectorBackend::Libei
     }
+}
+
+/// Whether runtime can obtain a keyboard layout for evdev, either from a
+/// known live provider or an explicitly configured static fallback.
+pub fn raw_evdev_layout_available(
+    compositor: Compositor,
+    configured_layout_fallback: bool,
+) -> bool {
+    matches!(
+        compositor,
+        Compositor::KdePlasma
+            | Compositor::Gnome
+            | Compositor::Sway
+            | Compositor::Hyprland
+            | Compositor::X11
+    ) || configured_layout_fallback
 }
 
 /// Probe for actual capabilities available in the session.
@@ -678,7 +735,7 @@ impl BackendSelection {
             ResolvedBackendPair::InputMethod => {
                 writeln!(
                     output,
-                    "  experimental opt-in only: key pass-through (libei, or the input method's own virtual keyboard on Sway, Hyprland, COSMIC, niri, labwc and Wayfire) exists but still requires compositor certification"
+                    "  experimental opt-in only: key pass-through (libei or the compositor's virtual keyboard) exists but still requires compositor certification"
                 )
                 .unwrap();
                 writeln!(
@@ -824,7 +881,7 @@ mod tests {
         kde.compositor = Compositor::KdePlasma;
         assert_eq!(
             select_backend(&kde, Some("evdev"), None).unwrap().pair,
-            ResolvedBackendPair::Evdev(InjectorBackend::Libei)
+            ResolvedBackendPair::Evdev(InjectorBackend::Wlroots)
         );
     }
 
@@ -834,7 +891,7 @@ mod tests {
             select_backend(&capabilities(false, true, false), Some("evdev"), None)
                 .unwrap()
                 .pair,
-            ResolvedBackendPair::Evdev(InjectorBackend::Libei)
+            ResolvedBackendPair::Evdev(InjectorBackend::Wlroots)
         );
         assert_eq!(
             select_backend(&capabilities(false, true, false), None, Some("wlroots"))
@@ -874,6 +931,25 @@ mod tests {
 
     fn allow_all(_: &RouteContract) -> bool {
         true
+    }
+
+    #[test]
+    fn configured_static_layout_requires_one_explicit_xkb_name() {
+        assert!(xkb_fallback_layout_name_is_valid("de"));
+        assert!(xkb_fallback_layout_name_is_valid("us+intl"));
+        assert!(!xkb_fallback_layout_name_is_valid(""));
+        assert!(!xkb_fallback_layout_name_is_valid("us,de"));
+        assert!(!xkb_fallback_layout_name_is_valid("../../us"));
+    }
+
+    #[test]
+    fn experimental_virtual_keyboard_opt_in_requires_an_explicit_true_value() {
+        assert!(experimental_vk_passthrough_value("1"));
+        assert!(experimental_vk_passthrough_value("true"));
+        assert!(experimental_vk_passthrough_value("yes"));
+        assert!(!experimental_vk_passthrough_value("0"));
+        assert!(!experimental_vk_passthrough_value("TRUE"));
+        assert!(!experimental_vk_passthrough_value(""));
     }
 
     #[test]
@@ -950,6 +1026,31 @@ mod tests {
         let plan = plan_routes(&river, true, allow_all);
         assert_eq!(plan.recommended().map(RecommendedRoute::id), Some("ibus"));
         assert_eq!(standing(&river), RouteStanding::Unavailable);
+
+        assert!(input_method_uses_virtual_keyboard_pass_through_with_opt_in(
+            Compositor::River,
+            false,
+            true,
+        ));
+        assert!(input_method_uses_virtual_keyboard_pass_through_with_opt_in(
+            Compositor::Unknown,
+            false,
+            true,
+        ));
+        assert!(
+            !input_method_uses_virtual_keyboard_pass_through_with_opt_in(
+                Compositor::Mir,
+                false,
+                true,
+            )
+        );
+        assert!(
+            !input_method_uses_virtual_keyboard_pass_through_with_opt_in(
+                Compositor::Unknown,
+                true,
+                true,
+            )
+        );
 
         // Sway, Hyprland, COSMIC and niri pass keys through the input
         // method's own virtual keyboard, which needs that protocol.

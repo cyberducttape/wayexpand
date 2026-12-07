@@ -207,9 +207,10 @@ pub fn connect_input_method_session(
     attach_key_pass_through(control, config_path, config_healthy, key_injector)
 }
 
-/// Sway and Hyprland have no libei/EIS server. There the input method
-/// passes unsupported keys through a virtual keyboard on its own Wayland
-/// connection, which both compositors exempt from the input method's grab.
+/// Compositors without a usable direct EIS socket can pass unsupported keys
+/// through a virtual keyboard on the input method's Wayland connection.
+/// River and unknown compositors require the explicit experimental opt-in;
+/// Mir is excluded because synthetic keys can feed back into its grab.
 /// An explicitly configured EIS socket keeps the libei path.
 pub fn uses_virtual_keyboard_pass_through() -> bool {
     wayexpand_backend_selection::input_method_uses_virtual_keyboard_pass_through(
