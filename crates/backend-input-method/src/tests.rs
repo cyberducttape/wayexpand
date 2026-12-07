@@ -2924,3 +2924,44 @@ fn an_overflow_at_a_focus_change_leaves_no_stale_output_or_held_keys() {
     assert!(state.deferred_grab.is_empty());
     assert!(!state.emergency_passthrough);
 }
+
+#[test]
+fn early_emergency_bypass_bounds_burst_and_boundary_discard_is_counted() {
+    let mut state = normal_grab_state();
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+
+    // Hold the matcher behind an unfinished key transaction, then simulate a
+    // single large compositor dispatch batch. At the high-water mark the
+    // backend suspends matching and switches to ordered pass-through.
+    state.queue_event(InputEvent::TextChar(';'));
+    for _ in 0..EMERGENCY_PASSTHROUGH_HIGH_WATER {
+        protocol::receive_grab_input(
+            &mut state,
+            &output,
+            protocol::GrabInput::Key {
+                key: 30,
+                key_state: wl_keyboard::KeyState::Pressed,
+            },
+        );
+    }
+    assert!(state.emergency_passthrough);
+    assert_eq!(state.deferred_grab.len(), EMERGENCY_PASSTHROUGH_HIGH_WATER);
+
+    // If focus changes before the bounded burst can be delivered, never
+    // replay those old-field presses. Count them without retaining any key
+    // values in diagnostics.
+    let discarded = protocol::discard_deferred_at_boundary(&mut state);
+    assert_eq!(discarded, EMERGENCY_PASSTHROUGH_HIGH_WATER as u64);
+    assert!(state.deferred_grab.is_empty());
+    assert!(!state.emergency_passthrough);
+    while next_matcher_event(&mut state, &output, &mut injector).is_some() {}
+    assert!(injector.events.is_empty());
+    assert!(output.commits.borrow().is_empty());
+
+    // Once the reset has been consumed, input in the new field is handled
+    // normally rather than being lost with the retired burst.
+    tap(&mut state, &output, 48);
+    assert_eq!(output.commits.borrow().concat(), "b");
+}

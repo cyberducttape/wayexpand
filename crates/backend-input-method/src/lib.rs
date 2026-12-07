@@ -26,7 +26,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     os::fd::{AsFd, BorrowedFd},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -59,12 +59,29 @@ const MAX_KEYMAP_BYTES: u32 = 4 * 1024 * 1024;
 const MAX_COMMIT_TEXT_BYTES: usize = 4000;
 const MAX_QUEUED_EVENTS: usize = 4096;
 const MAX_PENDING_KEY_PASS_THROUGH: usize = 512;
-// Keep half of the bounded queue available after matching is suspended. A
-// compositor can deliver a large dispatch batch before the matcher gets a
-// chance to acknowledge the emergency reset; that headroom lets the complete
-// batch remain ordered and pass through instead of failing on its next event.
-const EMERGENCY_PASSTHROUGH_HIGH_WATER: usize = MAX_QUEUED_EVENTS / 2;
+// Stop matching a burst before it can hold a large amount of ordinary input
+// behind one unfinished matcher event. At 64 raw events, suspend expansion
+// and pass through the bounded backlog; the remaining capacity absorbs a
+// compositor dispatch batch that was already in flight.
+const EMERGENCY_PASSTHROUGH_HIGH_WATER: usize = 64;
 const INITIAL_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(5);
+
+static BOUNDARY_DISCARDED_KEY_PRESSES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Number of grabbed key presses retired because focus, sensitivity, or the
+/// keymap changed before the matcher could safely deliver them. Content-free
+/// and process-wide so status snapshots retain the count across reconnects.
+pub fn boundary_discarded_key_presses_total() -> u64 {
+    BOUNDARY_DISCARDED_KEY_PRESSES_TOTAL.load(Ordering::Relaxed)
+}
+
+fn note_boundary_discarded_key_presses(count: u64) {
+    let _ = BOUNDARY_DISCARDED_KEY_PRESSES_TOTAL.fetch_update(
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |total| Some(total.saturating_add(count)),
+    );
+}
 
 fn connection_poll_failed(flags: rustix::event::PollFlags) -> bool {
     flags.intersects(

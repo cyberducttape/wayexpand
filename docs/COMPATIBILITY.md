@@ -778,6 +778,7 @@ legacy same-commit daemon as verified. Builds without Git metadata report
   "output_connection_failures_total": 0,
   "input_overflow_total": 0,
   "evdev_quarantined_events_total": 0,
+  "input_method_boundary_discarded_key_presses_total": 0,
   "control_rejected_total": 0,
   "memory_rss_kib": 18432,
   "memory_high_water_kib": 20480
@@ -904,6 +905,7 @@ legacy same-commit daemon as verified. Builds without Git metadata report
 - `input_connection_failures_total`, `output_connection_failures_total` (integers): Retryable initial connection and reconnect attempts that failed. These are attempt failures; successful reconnect totals remain separately available above.
 - `input_overflow_total` (integer): Times evdev input arrived faster than it could be applied and the queue (4,096 events) was dropped, resetting the matcher; always 0 for other sources. Added in 1.2.x without a schema change.
 - `evdev_quarantined_events_total` (integer): Captured evdev events discarded after serialized output until 40 ms of input quiet, preventing queued input from being replayed as stale triggers. The GUI diagnostics displays the count and explains that a skipped trigger may need to be retried after output settles. This does not prevent physical input from interleaving in the target application. Additive status field; no schema change.
+- `input_method_boundary_discarded_key_presses_total` (integer): Grabbed key presses discarded because a focus, sensitive-field, or keymap boundary arrived before safe delivery. The counter contains no key values and resets when the backend process restarts. A rising value indicates input-method processing is holding keys long enough for users to change context before delivery; WayExpand discards those ambiguous presses to prevent them reaching another or sensitive field. Additive status field; no schema change.
 - `control_rejected_total` (integer): Control requests answered `error=busy` because all control workers were occupied. Added in 1.2.x without a schema change.
 - `memory_rss_kib`, `memory_high_water_kib` (integers): The daemon's current and peak resident memory (`VmRSS`, `VmHWM`), in KiB; 0 where `/proc` is unavailable. For soak tests: a peak that keeps rising under a steady workload is a leak. Added in 1.2.x without a schema change.
 

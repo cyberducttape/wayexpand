@@ -504,7 +504,7 @@ fn pass_emergency_grab_input(state: &mut StateData, input: GrabInput) {
 /// when the protocol changes focus, sensitivity, or keymap. Replaying at
 /// these boundaries can send stale text to a different field; silently
 /// retaining it can also leak sensitive text into later matching.
-pub(super) fn discard_deferred_at_boundary(state: &mut StateData) {
+pub(super) fn discard_deferred_at_boundary(state: &mut StateData) -> u64 {
     if !state.deferred_grab.is_empty() {
         tracing::debug!(
             code = "input_method_protocol_boundary",
@@ -512,9 +512,11 @@ pub(super) fn discard_deferred_at_boundary(state: &mut StateData) {
             "deferred keyboard input discarded at a focus, sensitivity, or keymap boundary"
         );
     }
+    let discarded = retire_deferred_grab_input(state);
     state.queue_event(crate::InputEvent::FocusChanged {
         sensitive: state.sensitive_content,
     });
+    discarded
 }
 
 /// Drop held-back keys, but keep the keyboard's modifier state. A modifier
@@ -523,23 +525,38 @@ pub(super) fn discard_deferred_at_boundary(state: &mut StateData) {
 /// pass-through keyboard with the wrong modifiers until the next change:
 /// letters typed with Shift held across a focus change would come out
 /// lowercase.
-pub(super) fn retire_deferred_grab_input(state: &mut StateData) {
+pub(super) fn retire_deferred_grab_input(state: &mut StateData) -> u64 {
     let mut latest = None;
+    let mut discarded_key_presses = 0u64;
     for input in state.deferred_grab.drain(..) {
-        if let GrabInput::Modifiers {
-            depressed,
-            latched,
-            locked,
-            group,
-            keymap_generation,
-        } = input
-        {
-            latest = Some((depressed, latched, locked, group, keymap_generation));
+        match input {
+            GrabInput::Modifiers {
+                depressed,
+                latched,
+                locked,
+                group,
+                keymap_generation,
+            } => latest = Some((depressed, latched, locked, group, keymap_generation)),
+            GrabInput::Key {
+                key_state: wl_keyboard::KeyState::Pressed,
+                ..
+            } => discarded_key_presses = discarded_key_presses.saturating_add(1),
+            GrabInput::Key { .. } | GrabInput::MalformedKey => {}
         }
+    }
+    if discarded_key_presses > 0 {
+        super::note_boundary_discarded_key_presses(discarded_key_presses);
+        tracing::warn!(
+            code = "input_method_boundary_discarded_key_presses",
+            discarded_key_presses,
+            total = super::boundary_discarded_key_presses_total(),
+            "physical key presses were dropped because the input target changed before safe delivery"
+        );
     }
     if let Some((depressed, latched, locked, group, keymap_generation)) = latest {
         apply_modifiers(state, depressed, latched, locked, group, keymap_generation);
     }
+    discarded_key_presses
 }
 
 fn apply_modifiers(
