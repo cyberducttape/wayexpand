@@ -82,6 +82,12 @@ const REPLACEMENT_EDITOR_SALT: &str = "wayexpand-replacement-editor";
 // Includes administrator authorization (up to five minutes), a possible
 // desktop portal prompt (two minutes), and bounded service startup work.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(480);
+/// Time spent waiting for a person to answer a desktop permission prompt
+/// does not count against SETUP_TIMEOUT, up to this much.
+const SETUP_AUTHORIZATION_ALLOWANCE: Duration = Duration::from_secs(300);
+/// How long a cancelled or timed-out setup may take to undo its changes
+/// before the GUI stops it forcibly.
+const SETUP_ROLLBACK_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RouteRecommendation {
@@ -848,6 +854,10 @@ struct SetupTask {
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Option<SetupProgress>>>,
     success_message: String,
+    running_message: String,
+    /// Whether the status line currently shows the permission prompt, so it
+    /// can return to the running message once the prompt is answered.
+    permission_shown: std::cell::Cell<bool>,
     is_setup: bool,
 }
 

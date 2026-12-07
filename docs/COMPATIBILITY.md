@@ -24,10 +24,15 @@ of build inputs. If Git marks the worktree dirty but that digest cannot be
 computed, the version ends in `.dirty-unknown` and runtime matching remains
 unverified. `wayexpand doctor --json` exposes the same values as
 `wayexpand_version` and `wayexpand_commit`; certification evidence records them
-as well. Builds made from source archives without Git metadata use the package
-version and report the commit as `unknown`, unless the packaging source carries
-an explicit source revision. Debian, Launchpad, and RPM packaging paths include
-that revision so their CLI and daemon binaries can identify the same build.
+as well. Builds made from source archives without Git metadata cannot be
+compared with a commit, so they are identified by a digest of every build
+input: `<VERSION>-src+<digest>` with the commit reported as `unknown`, or
+`<VERSION>-dev+<short-sha>.src.<digest>` when the packaging source carries an
+explicit source revision (Debian, Launchpad, and RPM packaging paths do). A
+CLI and daemon built from the same unpacked tree report the same digest, so
+`wayexpand setup` accepts the pair; a daemon built from a different or edited
+tree reports a different one and is treated as another build. An exact release
+build with a verified commit stamp reports `<VERSION>`.
 Clean vendored archives created from an exact `v<version>` release tag also
 carry the release version; development snapshots retain the `-dev+<commit>`
 suffix.

@@ -31,6 +31,9 @@ wayexpand-backend-toplevel-window = { path = "../backend-toplevel-window" }
 wayexpand-backend-x11 = { path = "../backend-x11" }
 wayexpand-backend-kwin-window = { path = "../backend-kwin-window" }
 
+[build-dependencies]
+wayexpand-build-info = { path = "../build-info" }
+
 [dev-dependencies]
 criterion = "0.8"
 toml.workspace = true

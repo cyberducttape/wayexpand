@@ -39,16 +39,20 @@ static EVDEV_HEALTH_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
 
 pub(crate) struct EvdevFallbackReadiness {
     last_healthy_millis: std::sync::atomic::AtomicU64,
+    last_config_generation: std::sync::atomic::AtomicU64,
+    config_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl EvdevFallbackReadiness {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(config_generation: Arc<std::sync::atomic::AtomicU64>) -> Self {
         Self {
             last_healthy_millis: std::sync::atomic::AtomicU64::new(0),
+            last_config_generation: std::sync::atomic::AtomicU64::new(0),
+            config_generation,
         }
     }
 
-    pub(crate) fn update(&self, healthy: bool) {
+    pub(crate) fn update(&self, healthy: bool, generation: u64) {
         use std::sync::atomic::Ordering;
         let timestamp = if healthy {
             EVDEV_HEALTH_EPOCH
@@ -60,18 +64,25 @@ impl EvdevFallbackReadiness {
         } else {
             0
         };
+        self.last_config_generation
+            .store(generation, Ordering::Relaxed);
         self.last_healthy_millis.store(timestamp, Ordering::Release);
     }
 
     fn is_fresh(&self) -> bool {
         use std::sync::atomic::Ordering;
         let timestamp = self.last_healthy_millis.load(Ordering::Acquire);
+        let generation = self
+            .last_config_generation
+            .load(std::sync::atomic::Ordering::Relaxed);
         let now = EVDEV_HEALTH_EPOCH
             .get_or_init(std::time::Instant::now)
             .elapsed()
             .as_millis()
             .min(u64::MAX as u128) as u64;
-        timestamp != 0 && now.saturating_sub(timestamp) <= 1_500
+        timestamp != 0
+            && generation == self.config_generation.load(Ordering::Acquire)
+            && now.saturating_sub(timestamp) <= 1_500
     }
 
     #[cfg(test)]
@@ -79,7 +90,14 @@ impl EvdevFallbackReadiness {
         let timestamp = self
             .last_healthy_millis
             .load(std::sync::atomic::Ordering::Acquire);
-        timestamp != 0 && now_millis.saturating_sub(timestamp) <= 1_500
+        timestamp != 0
+            && self
+                .last_config_generation
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == self
+                    .config_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+            && now_millis.saturating_sub(timestamp) <= 1_500
     }
 }
 
@@ -1130,13 +1148,21 @@ mod tests {
 
     #[test]
     fn evdev_handoff_health_expires_without_refresh() {
-        let readiness = EvdevFallbackReadiness::new();
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let readiness = EvdevFallbackReadiness::new(Arc::clone(&generation));
         readiness
             .last_healthy_millis
             .store(10, std::sync::atomic::Ordering::Release);
+        readiness
+            .last_config_generation
+            .store(7, std::sync::atomic::Ordering::Relaxed);
         assert!(readiness.is_fresh_at(1_510));
         assert!(!readiness.is_fresh_at(1_511));
-        readiness.update(false);
+        readiness.update(false, 7);
+        assert!(!readiness.is_fresh_at(10));
+        readiness.update(true, 7);
+        assert!(readiness.is_fresh_at(10));
+        generation.store(8, std::sync::atomic::Ordering::Release);
         assert!(!readiness.is_fresh_at(10));
     }
 
@@ -1388,8 +1414,10 @@ replacement = "browser fallback"
         };
         adapter.bind_gnome_focus(Some(&browser));
         assert!(adapter.engine().raw_capture_app_owns_focus());
-        let fallback_ready = Arc::new(EvdevFallbackReadiness::new());
-        fallback_ready.update(true);
+        let fallback_ready = Arc::new(EvdevFallbackReadiness::new(Arc::new(
+            std::sync::atomic::AtomicU64::new(1),
+        )));
+        fallback_ready.update(true, 1);
         adapter.set_evdev_fallback_readiness(Arc::clone(&fallback_ready));
         for character in ";;browser ".chars() {
             let result = adapter.process_key_event(character as u32, 0, 0);
@@ -1517,11 +1545,13 @@ replacement = "terminal fallback"
             instance_id: Some("kwin:terminal-window".into()),
         };
         ibus.bind_gnome_focus(Some(&terminal));
-        let fallback_ready = Arc::new(EvdevFallbackReadiness::new());
+        let fallback_ready = Arc::new(EvdevFallbackReadiness::new(Arc::new(
+            std::sync::atomic::AtomicU64::new(1),
+        )));
         ibus.set_evdev_fallback_readiness(Arc::clone(&fallback_ready));
         assert!(ibus.engine().evdev_fallback_owns_focus());
         assert!(!ibus.evdev_fallback_owns_focus());
-        fallback_ready.update(true);
+        fallback_ready.update(true, 1);
         assert!(ibus.evdev_fallback_owns_focus());
         // Model a terminal client that does advertise surrounding text. It
         // must still have exactly one matcher owner: the scoped evdev route.

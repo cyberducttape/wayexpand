@@ -8,10 +8,12 @@ mod errors;
 mod gnome_extension;
 mod gnome_input_sources;
 mod help;
+mod route_topology;
 mod services;
 mod setup;
 mod setup_ibus;
 mod setup_service;
+mod setup_transaction;
 mod sync;
 
 use anyhow::{bail, Context, Error, Result};

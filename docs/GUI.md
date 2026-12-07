@@ -267,7 +267,9 @@ configures only the Recommended mode (the route planner's choice, which may be
 an experimental route such as input-method-v2 and is labelled as such) and
 never grants raw keyboard access. Setup may wait for an administrator password
 (installing the IBus component) or for the desktop to start IBus, so it is
-allowed three minutes. *Test it* runs a real-application test: switch to a
+allowed three minutes. A completed setup reports the route as configured,
+not verified; service readiness does not prove that a target application
+received text. *Test it* runs a separate real-application test: switch to a
 plain text field in another app within 30 seconds, type the trigger once, and
 confirm whether the exact text appeared.
 

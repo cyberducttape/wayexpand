@@ -101,29 +101,42 @@ fn spawn_session_focus_tracker(
 /// leaves the IBus engine as the sole owner.
 fn spawn_evdev_fallback_health(
     ready: Arc<super::EvdevFallbackReadiness>,
+    config_generation: Arc<AtomicU64>,
 ) -> Result<(), IbusServiceError> {
     std::thread::Builder::new()
         .name("wayexpand-ibus-evdev-health".into())
         .spawn(move || loop {
+            let generation_before = config_generation.load(Ordering::Acquire);
             let healthy = wayexpand_core::DaemonClient::from_environment()
                 .and_then(|client| client.status())
-                .is_ok_and(|status| evdev_fallback_status_is_healthy(&status));
-            ready.update(healthy);
+                .is_ok_and(|status| evdev_fallback_status_is_healthy(&status, generation_before));
+            let generation_after = config_generation.load(Ordering::Acquire);
+            ready.update(
+                healthy && generation_before == generation_after,
+                generation_after,
+            );
             std::thread::sleep(Duration::from_millis(500));
         })
         .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
     Ok(())
 }
 
-fn evdev_fallback_status_is_healthy(status: &str) -> bool {
+fn evdev_fallback_status_is_healthy(status: &str, expected_generation: u64) -> bool {
     let field = |name: &str| {
         status
             .lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
     };
     field("source") == Some("evdev")
+        && field("status_schema").and_then(|value| value.parse::<u32>().ok())
+            == Some(wayexpand_core::CONTROL_STATUS_SCHEMA)
+        && field("daemon_commit") == Some(env!("WAYEXPAND_COMMIT"))
+        && field("daemon_version") == Some(env!("WAYEXPAND_BUILD_VERSION"))
         && field("state") == Some("connected")
+        && field("paused") == Some("false")
         && field("config_state") == Some("ok")
+        && field("config_generation").and_then(|value| value.parse::<u64>().ok())
+            == Some(expected_generation)
         && field("matching_available") == Some("true")
         && field("output_connection_state") == Some("connected")
         && field("raw_capture_fallback_enabled") == Some("true")
@@ -1028,6 +1041,7 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     let initial_status = store.status();
     let connection_slot = Arc::new(Mutex::new(None));
     let telemetry = Arc::new(IbusTelemetry::new());
+    telemetry.set_config_active_path(&path);
     let (initial_validated, initial_fleet_signature) = if fleet {
         build_effective_config(&initial_snapshot, true, &policy).map_err(IbusServiceError::Fleet)?
     } else {
@@ -1046,8 +1060,13 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     start_status_writer(Arc::clone(&telemetry))?;
     let factory_config = Arc::new(Mutex::new(initial_validated));
     let config_generation = Arc::new(AtomicU64::new(initial_snapshot.generation));
-    let evdev_fallback_ready = Arc::new(crate::EvdevFallbackReadiness::new());
-    spawn_evdev_fallback_health(Arc::clone(&evdev_fallback_ready))?;
+    let evdev_fallback_ready = Arc::new(crate::EvdevFallbackReadiness::new(Arc::clone(
+        &config_generation,
+    )));
+    spawn_evdev_fallback_health(
+        Arc::clone(&evdev_fallback_ready),
+        Arc::clone(&config_generation),
+    )?;
     let instances: Instances = Arc::new(Mutex::new(HashMap::new()));
     let gnome_focus = Arc::new(Mutex::new(None));
     // App-scoped evdev ownership and app-filtered snippets require a live,
@@ -1441,11 +1460,19 @@ mod tests {
 
     #[test]
     fn evdev_handoff_requires_live_matching_output_and_raw_scope() {
-        let healthy = "source=evdev\nstate=connected\nconfig_state=ok\nmatching_available=true\noutput_connection_state=connected\nraw_capture_fallback_enabled=true\n";
-        assert!(evdev_fallback_status_is_healthy(healthy));
+        let healthy = format!(
+            "source=evdev\nstatus_schema={}\ndaemon_commit={}\ndaemon_version={}\nstate=connected\npaused=false\nconfig_state=ok\nconfig_generation=42\nmatching_available=true\noutput_connection_state=connected\nraw_capture_fallback_enabled=true\nraw_capture_app_count=0\n",
+            wayexpand_core::CONTROL_STATUS_SCHEMA,
+            env!("WAYEXPAND_COMMIT"),
+            env!("WAYEXPAND_BUILD_VERSION"),
+        );
+        assert!(evdev_fallback_status_is_healthy(&healthy, 42));
 
         for stale in [
             healthy.replace("state=connected", "state=disconnected"),
+            healthy.replace("paused=false", "paused=true"),
+            healthy.replace("config_generation=42", "config_generation=41"),
+            healthy.replace("daemon_commit=", "daemon_commit=stale-"),
             healthy.replace("matching_available=true", "matching_available=false"),
             healthy.replace(
                 "output_connection_state=connected",
@@ -1457,7 +1484,7 @@ mod tests {
                 "raw_capture_fallback_enabled=false",
             ),
         ] {
-            assert!(!evdev_fallback_status_is_healthy(&stale), "{stale}");
+            assert!(!evdev_fallback_status_is_healthy(&stale, 42), "{stale}");
         }
     }
 
@@ -1605,7 +1632,9 @@ mod tests {
                 validate_config_for_policy(&config, &policy).unwrap(),
             )),
             config_generation: Arc::new(AtomicU64::new(1)),
-            evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new()),
+            evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new(Arc::new(
+                AtomicU64::new(1),
+            ))),
             policy,
             instances: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
@@ -1645,7 +1674,9 @@ mod tests {
                 validate_config_for_policy(&config, &policy).unwrap(),
             )),
             config_generation: Arc::new(AtomicU64::new(1)),
-            evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new()),
+            evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new(Arc::new(
+                AtomicU64::new(1),
+            ))),
             policy,
             instances: Arc::clone(&instances),
             next_id: AtomicU64::new(1),
@@ -1965,7 +1996,9 @@ replacement = "signature"
                     validate_config_for_policy(&config, &policy).unwrap(),
                 )),
                 config_generation: Arc::new(AtomicU64::new(1)),
-                evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new()),
+                evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new(Arc::new(
+                    AtomicU64::new(1),
+                ))),
                 policy,
                 instances: Arc::clone(&instances),
                 next_id: AtomicU64::new(1),
