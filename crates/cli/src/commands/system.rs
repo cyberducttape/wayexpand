@@ -213,6 +213,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut accept_unverified = false;
     let mut rollback_unverified = false;
     let mut trial_status = false;
+    let mut clear_experimental_settings = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--check" => check_only = true,
@@ -224,6 +225,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--remove-session-integration" => remove_session_integration = true,
             "--sync-session" => sync_session = true,
             "--session-integration-status" => session_integration_status = true,
+            "--clear-experimental-settings" => clear_experimental_settings = true,
             "--recover" => recover = true,
             "--accept-unverified" => accept_unverified = true,
             "--rollback-unverified" => rollback_unverified = true,
@@ -254,7 +256,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --recover | --accept-unverified | --rollback-unverified | --trial-status]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --recover | --accept-unverified | --rollback-unverified | --trial-status]"
                 )
             }
         }
@@ -268,6 +270,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         accept_unverified,
         rollback_unverified,
         trial_status,
+        clear_experimental_settings,
     ];
     if standalone_setup_modes
         .iter()
@@ -322,6 +325,17 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     }
     if session_integration_status {
         crate::setup_service::print_login_integration_status();
+        return Ok(());
+    }
+    if clear_experimental_settings {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        if crate::setup_service::clear_persistent_experimental_setting()? {
+            println!("Removed the saved experimental virtual-keyboard opt-in. It will stay disabled after the next login refresh if your session does not export WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1.");
+            println!("The current daemon keeps its startup setting until it is restarted. This command did not change its running route.");
+        } else {
+            println!("No saved experimental virtual-keyboard opt-in was present.");
+        }
         return Ok(());
     }
     if persist_session_integration {

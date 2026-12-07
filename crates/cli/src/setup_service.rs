@@ -167,6 +167,25 @@ fn persist_session_settings_at(
     Ok(values.len())
 }
 
+pub(crate) fn clear_persistent_experimental_setting() -> Result<bool> {
+    let Some(path) = session_settings_path() else {
+        bail!("could not resolve the user's absolute XDG config directory");
+    };
+    clear_persistent_experimental_setting_at(&path)
+}
+
+fn clear_persistent_experimental_setting_at(path: &Path) -> Result<bool> {
+    let mut values = read_persistent_session_settings_at(path)?;
+    if values
+        .remove("WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH")
+        .is_none()
+    {
+        return Ok(false);
+    }
+    write_persistent_session_settings_at(path, &values)?;
+    Ok(true)
+}
+
 fn write_persistent_session_settings_at(
     path: &std::path::Path,
     values: &BTreeMap<String, String>,
@@ -2269,6 +2288,35 @@ mod tests {
         });
         assert!(!cleared.contains_key("WAYEXPAND_XKB_FALLBACK_LAYOUT"));
         assert!(!cleared.contains_key("WAYEXPAND_XKB_FALLBACK_VARIANT"));
+    }
+
+    #[test]
+    fn clearing_experimental_preference_preserves_static_layout_settings() {
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-clear-experimental-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = directory.join("wayexpand/session-settings.json");
+        let values = BTreeMap::from([
+            ("WAYEXPAND_XKB_FALLBACK_LAYOUT".to_owned(), "de".to_owned()),
+            (
+                "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH".to_owned(),
+                "1".to_owned(),
+            ),
+        ]);
+        write_persistent_session_settings_at(&path, &values).unwrap();
+
+        assert!(clear_persistent_experimental_setting_at(&path).unwrap());
+        assert_eq!(
+            read_persistent_session_settings_at(&path).unwrap(),
+            BTreeMap::from([("WAYEXPAND_XKB_FALLBACK_LAYOUT".to_owned(), "de".to_owned())])
+        );
+        assert!(!clear_persistent_experimental_setting_at(&path).unwrap());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
