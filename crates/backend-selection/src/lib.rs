@@ -766,6 +766,13 @@ impl BackendSelection {
 mod tests {
     use super::*;
 
+    fn setup_allowed(policy: &wayexpand_core::OrganizationPolicy, backend: &str) -> bool {
+        // Setup policy tests describe an explicit, capability-complete GNOME
+        // session. Do not query the CI runner's real keyboard devices here.
+        let session = capabilities(true, true, false);
+        setup_backend_allowed_for_session(policy, backend, &session, None)
+    }
+
     fn capabilities(
         has_input_method_v2: bool,
         has_dev_input: bool,
@@ -1479,9 +1486,9 @@ mod tests {
             require_exclusive_capture: true,
             ..wayexpand_core::OrganizationPolicy::default()
         };
-        assert!(setup_backend_allowed(&policy, "input-method"));
-        assert!(setup_backend_allowed(&policy, "ibus"));
-        assert!(!setup_backend_allowed(&policy, "evdev"));
+        assert!(setup_allowed(&policy, "input-method"));
+        assert!(setup_allowed(&policy, "ibus"));
+        assert!(!setup_allowed(&policy, "evdev"));
 
         let evdev = catalog_for_tests()
             .iter()
@@ -1495,7 +1502,7 @@ mod tests {
             allowed_backends: vec!["input-method-v2".into()],
             ..policy
         };
-        assert!(setup_backend_allowed(&audit, "evdev"));
+        assert!(setup_allowed(&audit, "evdev"));
     }
 
     #[test]
@@ -1507,7 +1514,7 @@ mod tests {
         };
         for backend in ["input-method", "ibus", "evdev"] {
             assert!(
-                !setup_backend_allowed(&policy, backend),
+                !setup_allowed(&policy, backend),
                 "{backend} does not currently report active external IME/preedit state"
             );
         }
@@ -1517,7 +1524,7 @@ mod tests {
             ..policy
         };
         for backend in ["input-method", "ibus", "evdev"] {
-            assert!(setup_backend_allowed(&audit, backend));
+            assert!(setup_allowed(&audit, backend));
         }
     }
 
@@ -1528,9 +1535,9 @@ mod tests {
             require_atomic_replace: true,
             ..wayexpand_core::OrganizationPolicy::default()
         };
-        assert!(!setup_backend_allowed(&policy, "evdev"));
-        assert!(!setup_backend_allowed(&policy, "ibus"));
-        assert!(setup_backend_allowed(&policy, "input-method"));
+        assert!(!setup_allowed(&policy, "evdev"));
+        assert!(!setup_allowed(&policy, "ibus"));
+        assert!(setup_allowed(&policy, "input-method"));
     }
 
     #[test]
