@@ -85,6 +85,12 @@ const REPLACE_ON_ABSENCE_VARIABLES: [&str; 5] = [
 ];
 
 const PERSISTENT_SESSION_SETTING_VARIABLES: [&str; 5] = REPLACE_ON_ABSENCE_VARIABLES;
+const XKB_FALLBACK_VARIABLES: [&str; 4] = [
+    "WAYEXPAND_XKB_FALLBACK_LAYOUT",
+    "WAYEXPAND_XKB_FALLBACK_VARIANT",
+    "WAYEXPAND_XKB_FALLBACK_MODEL",
+    "WAYEXPAND_XKB_FALLBACK_OPTIONS",
+];
 const SESSION_SETTINGS_FILE: &str = "session-settings.json";
 
 fn session_settings_path() -> Option<PathBuf> {
@@ -206,9 +212,20 @@ fn write_persistent_session_settings_at(
 
 fn session_value_with_preferences(
     name: &str,
-    session: impl FnOnce(&str) -> Option<String>,
+    session: impl Fn(&str) -> Option<String>,
     preferences: &BTreeMap<String, String>,
 ) -> Option<String> {
+    if XKB_FALLBACK_VARIABLES.contains(&name) {
+        // XKB names describe one compiled map. If this session supplies any
+        // part of that map, its omitted fields must stay omitted instead of
+        // being filled from an older saved layout.
+        let session_replaces_layout = XKB_FALLBACK_VARIABLES
+            .iter()
+            .any(|variable| session(variable).is_some_and(|value| !value.is_empty()));
+        if session_replaces_layout {
+            return session(name).filter(|value| !value.is_empty());
+        }
+    }
     session(name).or_else(|| {
         PERSISTENT_SESSION_SETTING_VARIABLES
             .contains(&name)
@@ -264,7 +281,61 @@ fn validate_persistent_session_settings(values: &BTreeMap<String, String>) -> Re
     if has_xkb_detail && !values.contains_key("WAYEXPAND_XKB_FALLBACK_LAYOUT") {
         bail!("the saved XKB fallback is incomplete: set WAYEXPAND_XKB_FALLBACK_LAYOUT with its variant/model/options, or clear the fallback layout before saving login settings");
     }
+    if let Some(layout) = values.get("WAYEXPAND_XKB_FALLBACK_LAYOUT") {
+        let variant = values
+            .get("WAYEXPAND_XKB_FALLBACK_VARIANT")
+            .map(String::as_str)
+            .unwrap_or("");
+        let model = values
+            .get("WAYEXPAND_XKB_FALLBACK_MODEL")
+            .map(String::as_str)
+            .unwrap_or("pc105");
+        let options = values
+            .get("WAYEXPAND_XKB_FALLBACK_OPTIONS")
+            .map(String::as_str)
+            .unwrap_or("");
+        if !valid_xkb_name(layout)
+            || !valid_xkb_name(model)
+            || !valid_xkb_component(variant, b"_-+")
+            || (!options.is_empty()
+                && options
+                    .split(',')
+                    .any(|option| !valid_xkb_component(option, b"_+:-")))
+        {
+            bail!("the saved XKB fallback contains invalid names");
+        }
+        let context = xkbcommon_rs::Context::new(0)
+            .map_err(|error| anyhow::anyhow!("cannot initialize XKB: {error}"))?;
+        let keymap = xkbcommon_rs::Keymap::new_from_names(
+            context,
+            Some(xkbcommon_rs::xkb_keymap::RuleNames {
+                rules: Some("evdev".into()),
+                model: Some(model.into()),
+                layout: Some(layout.into()),
+                variant: Some(variant.into()),
+                options: Some(options.into()),
+            }),
+            0,
+        )
+        .map_err(|error| anyhow::anyhow!("cannot compile the saved XKB fallback: {error:?}"))?;
+        if keymap.num_layouts() != 1 {
+            bail!("the saved XKB fallback must resolve to exactly one layout group");
+        }
+    }
     Ok(())
+}
+
+fn valid_xkb_name(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-+".contains(&byte))
+}
+
+fn valid_xkb_component(value: &str, extra: &[u8]) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -468,11 +539,23 @@ fn environment_changes_with_preferences(
     session: impl Fn(&str) -> Option<String>,
     manager: &BTreeMap<String, String>,
     preferences: &BTreeMap<String, String>,
-) -> Option<EnvironmentChanges> {
-    environment_changes(
-        |name| session_value_with_preferences(name, |key| session(key), preferences),
+) -> Result<Option<EnvironmentChanges>> {
+    let mut effective_settings = BTreeMap::new();
+    for name in PERSISTENT_SESSION_SETTING_VARIABLES {
+        if let Some(value) = session_value_with_preferences(name, &session, preferences) {
+            effective_settings.insert(name.to_owned(), value);
+        }
+    }
+    validate_persistent_session_settings(&effective_settings)?;
+    Ok(environment_changes(
+        |name| {
+            effective_settings
+                .get(name)
+                .cloned()
+                .or_else(|| session(name))
+        },
         manager,
-    )
+    ))
 }
 
 fn session_value(name: &str) -> Option<String> {
@@ -512,7 +595,8 @@ pub(crate) fn plan_session_environment() -> Result<Option<EnvironmentPlan>> {
     if has_unconfirmed_direct_libei_socket(session_value("LIBEI_SOCKET").as_deref(), &manager) {
         bail!("the systemd user manager has an explicit LIBEI_SOCKET, but this setup session does not. WayExpand preserved that setting; set LIBEI_SOCKET in this session to confirm it or remove it deliberately with `systemctl --user unset-environment LIBEI_SOCKET` before setup. This prevents setup and the service from silently selecting different EIS endpoints");
     }
-    let Some(changes) = environment_changes_with_preferences(session_value, &manager, &preferences)
+    let Some(changes) =
+        environment_changes_with_preferences(session_value, &manager, &preferences)?
     else {
         return Ok(None);
     };
@@ -2215,6 +2299,69 @@ mod tests {
     }
 
     #[test]
+    fn current_xkb_layout_replaces_the_saved_map_as_one_unit() {
+        let preferences = BTreeMap::from([
+            ("WAYEXPAND_XKB_FALLBACK_LAYOUT".to_owned(), "de".to_owned()),
+            (
+                "WAYEXPAND_XKB_FALLBACK_VARIANT".to_owned(),
+                "nodeadkeys".to_owned(),
+            ),
+            (
+                "WAYEXPAND_XKB_FALLBACK_MODEL".to_owned(),
+                "pc105".to_owned(),
+            ),
+        ]);
+        let manager = parse_manager_environment(concat!(
+            "WAYLAND_DISPLAY=wayland-1\n",
+            "WAYEXPAND_XKB_FALLBACK_LAYOUT=de\n",
+            "WAYEXPAND_XKB_FALLBACK_VARIANT=nodeadkeys\n",
+            "WAYEXPAND_XKB_FALLBACK_MODEL=pc105\n",
+        ));
+        let changes = environment_changes_with_preferences(
+            |name| match name {
+                "WAYLAND_DISPLAY" => Some("wayland-1".to_owned()),
+                "WAYEXPAND_XKB_FALLBACK_LAYOUT" => Some("us".to_owned()),
+                _ => None,
+            },
+            &manager,
+            &preferences,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(changes.import, ["WAYEXPAND_XKB_FALLBACK_LAYOUT"]);
+        assert_eq!(
+            changes.unset,
+            [
+                "WAYEXPAND_XKB_FALLBACK_VARIANT",
+                "WAYEXPAND_XKB_FALLBACK_MODEL"
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_effective_xkb_map_is_rejected_before_manager_mutation() {
+        let preferences = BTreeMap::from([
+            ("WAYEXPAND_XKB_FALLBACK_LAYOUT".to_owned(), "de".to_owned()),
+            (
+                "WAYEXPAND_XKB_FALLBACK_VARIANT".to_owned(),
+                "nodeadkeys".to_owned(),
+            ),
+        ]);
+        let manager = parse_manager_environment("WAYLAND_DISPLAY=wayland-1\n");
+        let result = environment_changes_with_preferences(
+            |name| match name {
+                "WAYLAND_DISPLAY" => Some("wayland-1".to_owned()),
+                "WAYEXPAND_XKB_FALLBACK_LAYOUT" => Some("not-a-real-layout".to_owned()),
+                _ => None,
+            },
+            &manager,
+            &preferences,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn incomplete_persisted_xkb_fallback_is_rejected() {
         let values = BTreeMap::from([(
             "WAYEXPAND_XKB_FALLBACK_VARIANT".to_owned(),
@@ -2266,6 +2413,7 @@ mod tests {
             &manager,
             &loaded,
         )
+        .unwrap()
         .unwrap();
         assert_eq!(
             changes.import,
