@@ -564,14 +564,30 @@ fn roll_back_cancelled(
 pub(crate) fn expected_setup_route(
     source: &str,
 ) -> Result<crate::setup_service::ExpectedSetupRoute> {
+    expected_setup_route_with_backend(source, None)
+}
+
+pub(crate) fn expected_setup_route_with_backend(
+    source: &str,
+    expected_backend: Option<&str>,
+) -> Result<crate::setup_service::ExpectedSetupRoute> {
     let capabilities = wayexpand_backend_selection::probe_capabilities();
     let injection = match source {
         "input-method" => "input-method-v2",
-        "evdev" => wayexpand_backend_selection::default_evdev_output(&capabilities).name(),
+        "evdev" => expected_backend.unwrap_or_else(|| {
+            wayexpand_backend_selection::default_evdev_output(&capabilities).name()
+        }),
         _ => bail!("setup cannot resolve expected output for source {source:?}"),
     };
     let backend = wayexpand_backend_selection::injection_status_label(injection);
-    let route_id = wayexpand_backend_selection::route_id_for(source, backend);
+    // The uinput route is introduced by the stacked backend PR. Keep its
+    // stable ID available here so this setup branch can be validated against
+    // that route when the branches are integrated.
+    let route_id = if source == "evdev" && backend == "uinput" {
+        "evdev-uinput"
+    } else {
+        wayexpand_backend_selection::route_id_for(source, backend)
+    };
     if route_id == "unknown" {
         bail!("setup could not resolve a catalog route for {source}/{backend}");
     }

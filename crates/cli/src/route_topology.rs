@@ -6,6 +6,7 @@
 //! any topology.
 
 use anyhow::Result;
+use std::{env, fs, path::PathBuf};
 
 use crate::services::UserService;
 use crate::setup_service::{ReadinessPoll, RouteReadiness};
@@ -92,6 +93,47 @@ pub(crate) fn evdev_scoped() -> bool {
     crate::setup_ibus::terminal_drop_in().is_some_and(|path| path.exists())
 }
 
+/// Read the output choice written by setup for wayexpand-evdev.service.
+/// An absent or empty value means that systemd should use the automatically
+/// selected backend; a named value is an explicit persistent route choice.
+pub(crate) fn configured_evdev_output_backend() -> Result<Option<String>> {
+    let Some(config_home) = env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    else {
+        return Ok(None);
+    };
+    let path = config_home
+        .join("systemd/user/wayexpand-evdev.service.d")
+        .join("20-output-backend.conf");
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    evdev_output_backend_from_drop_in(&contents)
+}
+
+fn evdev_output_backend_from_drop_in(contents: &str) -> Result<Option<String>> {
+    let mut selected = None;
+    for line in contents.lines().map(str::trim) {
+        let Some(value) = line.strip_prefix("Environment=WAYEXPAND_BACKEND=") else {
+            continue;
+        };
+        let value = value.trim_matches('"');
+        if value.is_empty() {
+            selected = None;
+            continue;
+        }
+        if !matches!(value, "libei" | "wlroots" | "uinput" | "xtest") {
+            anyhow::bail!("unknown persisted evdev output backend in setup drop-in");
+        }
+        selected = Some(value.to_owned());
+    }
+    Ok(selected)
+}
+
 /// How a topology is judged ready. IBus capture is evaluated independently
 /// from its optional output/capture companion.
 pub(crate) enum ReadinessCheck {
@@ -108,7 +150,13 @@ impl ReadinessCheck {
             Topology::InputMethod => {
                 Self::Route(crate::setup::expected_setup_route("input-method")?)
             }
-            Topology::GlobalEvdev => Self::Route(crate::setup::expected_setup_route("evdev")?),
+            Topology::GlobalEvdev => {
+                let backend = configured_evdev_output_backend()?;
+                Self::Route(crate::setup::expected_setup_route_with_backend(
+                    "evdev",
+                    backend.as_deref(),
+                )?)
+            }
             Topology::ScopedEvdev => Self::Ibus {
                 companion: Some(UserService::Evdev),
                 last_engine_check: None,
@@ -222,6 +270,40 @@ impl ReadinessCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_evdev_output_selection_is_read_without_guessing() {
+        assert_eq!(
+            evdev_output_backend_from_drop_in("[Service]\n").unwrap(),
+            None
+        );
+        assert_eq!(
+            evdev_output_backend_from_drop_in("[Service]\nEnvironment=WAYEXPAND_BACKEND=uinput\n")
+                .unwrap(),
+            Some("uinput".into())
+        );
+        assert_eq!(
+            evdev_output_backend_from_drop_in(
+                "[Service]\nEnvironment=WAYEXPAND_BACKEND=uinput\nEnvironment=WAYEXPAND_BACKEND=\n"
+            )
+            .unwrap(),
+            None,
+            "the later empty assignment restores automatic selection"
+        );
+        assert!(evdev_output_backend_from_drop_in(
+            "[Service]\nEnvironment=WAYEXPAND_BACKEND=unknown\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn expected_login_route_keeps_persisted_uinput_selection() {
+        let expected =
+            crate::setup::expected_setup_route_with_backend("evdev", Some("uinput")).unwrap();
+        assert_eq!(expected.source, "evdev");
+        assert_eq!(expected.backend, "uinput");
+        assert_eq!(expected.route_id, "evdev-uinput");
+    }
 
     #[test]
     fn the_test_harness_is_never_an_onboarding_route() {
