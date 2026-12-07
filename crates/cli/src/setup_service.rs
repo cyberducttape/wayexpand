@@ -1851,6 +1851,30 @@ mod tests {
     }
 
     #[test]
+    fn archive_build_identity_is_checked_by_the_setup_readiness_path() {
+        let mut expected = expected_input_method();
+        expected.build_commit = "unknown".into();
+        expected.build_version = "1.3.7-src+0123456789abcdef0123456789abcdef".into();
+        let ready = status(&ready_status(&expected));
+        assert_eq!(
+            assess_route_status(&ready, &expected),
+            RouteReadiness::Ready {
+                matching_note: None
+            }
+        );
+
+        let stale = status(&ready_status(&expected).replace(
+            &expected.build_version,
+            "1.3.7-src+fedcba9876543210fedcba9876543210",
+        ));
+        assert!(matches!(
+            assess_route_status(&stale, &expected),
+            RouteReadiness::Waiting { reason, .. }
+                if reason == "the running daemon is not this WayExpand build"
+        ));
+    }
+
+    #[test]
     fn application_scopes_wait_for_a_compatible_test_application() {
         let expected = expected_input_method();
         for reason in ["application_scope_unknown", "application_scope_denied"] {
