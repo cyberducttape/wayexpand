@@ -419,6 +419,10 @@ EOF
 }
 
 scenario_synthetic_output_is_not_rematched() {
+    [ "$e2e_input_source" != stdin ] || {
+        printf 'capture is stdin-simulated; synthetic output cannot re-enter this capture path'
+        return 2
+    }
     write_config <<'EOF'
 [[expansion]]
 trigger = ";a"
@@ -1203,9 +1207,12 @@ EOF
     wait_until 50 sink_text_input_active e2e-a || return 2
     user_types e2e-a "sikk" "sikk" || return 2
     wait_until 30 sink_text_is e2e-a "sikk" || return 1
-    "$bin/wx-e2e-type" key BackSpace 2 >>"$case_dir/type.log" 2>&1 || return 2
-    wait_until 30 sink_text_is e2e-a "si" || {
-        printf 'repeated Backspace presses were not passed through: '
+    # Keep one real key-down outstanding long enough for compositor repeat;
+    # this exercises the transition from locally consumed deletion to
+    # pass-through when surrounding text reaches its reported boundary.
+    "$bin/wx-e2e-type" hold BackSpace 1200 >>"$case_dir/type.log" 2>&1 || return 2
+    wait_until 30 sink_text_is e2e-a "" || {
+        printf 'held Backspace did not repeat through the surrounding-text boundary: '
         describe e2e-a
         return 1
     }
@@ -1326,6 +1333,43 @@ EOF
     result=$?
     describe e2e-a
     return "$result"
+}
+
+scenario_cursor_placeholder_fails_closed() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";t"
+replacement = "a{{cursor}}b"
+EOF
+    start_sink e2e-a && start_daemon || return 2
+    status=$(daemon_status) || return 2
+    if [ "$(status_field "$status" inject_cursor_reposition)" = true ]; then
+        expand_in e2e-a "" ";t" || return 2
+        if ! wait_until 30 sink_text_is e2e-a "ab" ||
+            ! wait_until 10 sink_cursor_is e2e-a 1; then
+            describe e2e-a
+            return 1
+        fi
+        describe e2e-a
+        return 0
+    fi
+
+    # Input-method-v2 can atomically replace text but cannot move the cursor
+    # within committed text. Its correct behavior is a clean refusal before
+    # deletion; test that safety contract instead of requiring an impossible
+    # cursor operation from this route.
+    expand_in e2e-a "" ";t" || return 2
+    wait_until 30 expansion_rejection_reported || {
+        printf 'route lacks cursor movement but did not report a clean refusal; '
+        describe e2e-a
+        return 1
+    }
+    if ! sink_text_is e2e-a ";t"; then
+        printf 'unsupported cursor placement changed the field; '
+        describe e2e-a
+        return 1
+    fi
+    printf 'input-method-v2 cannot reposition cursor; trigger preserved after preflight refusal'
 }
 
 scenario_multiline_replacement() {
@@ -2231,7 +2275,7 @@ config-reload daemon-restart keystroke-route-refuses-without-consent'
         input-method)
             suite='expansion-replaces-trigger consecutive-expansions long-replacement
 synthetic-output-is-not-rematched input-method-expansion
-word-boundary-reinserts-delimiter cursor-placement multiline-replacement
+word-boundary-reinserts-delimiter cursor-placeholder-fails-closed multiline-replacement
 input-method-pass-through input-method-backspace
 input-method-backspace-repeat
 input-method-password-field input-method-pin-field'
@@ -2241,5 +2285,20 @@ input-method-password-field input-method-pin-field'
             return 2
             ;;
     esac
+    # Stdin supplies trigger text directly to the daemon, so synthetic output
+    # cannot re-enter the capture path. Keep this scenario for real capture
+    # profiles (input-method or evdev), but do not count an impossible check.
+    if [ "$profile" != input-method ] && [ "$e2e_input_source" = stdin ]; then
+        filtered_suite=
+        for scenario in $suite; do
+            [ "$scenario" = synthetic-output-is-not-rematched ] && continue
+            if [ -n "$filtered_suite" ]; then
+                filtered_suite="$filtered_suite $scenario"
+            else
+                filtered_suite=$scenario
+            fi
+        done
+        suite=$filtered_suite
+    fi
     run_scenarios "$suite $*"
 }

@@ -6,6 +6,19 @@ project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 . "$project_dir/scripts/kwin-e2e-report.sh"
 [[ "$(kwin_e2e_capture_label stdin)" == stdin-simulated ]]
 [[ "$(kwin_e2e_capture_label input-method)" == input-method-v2-requested ]]
+kwin_e2e_results_acceptable 0 1 0 true
+if kwin_e2e_results_acceptable 0 1 1 true; then
+    printf '%s\n' 'the KWin E2E policy allowed an unverified required scenario' >&2
+    exit 1
+fi
+if kwin_e2e_results_acceptable 1 1 0 true; then
+    printf '%s\n' 'the KWin E2E policy allowed a failed scenario' >&2
+    exit 1
+fi
+if kwin_e2e_results_acceptable 0 1 0 false; then
+    printf '%s\n' 'the KWin E2E policy allowed Unicode without explicit opt-in' >&2
+    exit 1
+fi
 if kwin_e2e_capture_label unknown >/dev/null 2>&1; then
     printf '%s\n' 'unknown KWin capture source received a report label' >&2
     exit 1

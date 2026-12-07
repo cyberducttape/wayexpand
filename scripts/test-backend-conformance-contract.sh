@@ -33,6 +33,39 @@ for profile in output output-x11 input-method; do
     done
 done
 
+output_profile=$(run_backend_conformance_suite output)
+case "$output_profile" in
+    *synthetic-output-is-not-rematched*)
+        printf '%s\n' 'stdin-simulated output profile must not claim synthetic recursion coverage' >&2
+        exit 1
+        ;;
+esac
+input_method_profile=$(run_backend_conformance_suite input-method)
+case "$input_method_profile" in
+    *synthetic-output-is-not-rematched*) ;;
+    *)
+        printf '%s\n' 'input-method profile must retain the synthetic-output scenario' >&2
+        exit 1
+        ;;
+esac
+case "$input_method_profile" in
+    *input-method-backspace-repeat*) ;;
+    *)
+        printf '%s\n' 'input-method profile must include held-key Backspace repeat' >&2
+        exit 1
+        ;;
+esac
+e2e_input_source=evdev
+evdev_output_profile=$(run_backend_conformance_suite output)
+case "$evdev_output_profile" in
+    *synthetic-output-is-not-rematched*) ;;
+    *)
+        printf '%s\n' 'real evdev capture profile must retain the synthetic-output scenario' >&2
+        exit 1
+        ;;
+esac
+e2e_input_source=stdin
+
 for session in kwin sway hyprland cosmic labwc niri wayfire; do
     path="$project_dir/scripts/${session}-e2e-session.sh"
     grep -F 'run_backend_conformance_suite output' "$path" >/dev/null || {
@@ -49,5 +82,12 @@ grep -F 'run_backend_conformance_suite output-x11' "$project_dir/scripts/x11-e2e
     printf '%s\n' 'X11 does not run the shared non-clipboard output profile' >&2
     exit 1
 }
+case "$input_method_profile" in
+    *cursor-placeholder-fails-closed*) ;;
+    *)
+        printf '%s\n' 'input-method profile must verify safe refusal of unsupported cursor placeholders' >&2
+        exit 1
+        ;;
+esac
 
 printf '%s\n' 'backend conformance profiles reference real scenarios and are wired into compositor sessions'
