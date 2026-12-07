@@ -205,8 +205,7 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
             if !wayexpand_backend_selection::setup_backend_allowed_in(
                 policy,
                 "input-method",
-                capabilities.compositor,
-                capabilities.has_direct_libei_socket,
+                capabilities,
             ) {
                 let pass_through = wayexpand_backend_selection::input_method_pass_through_backend(
                     capabilities.compositor,

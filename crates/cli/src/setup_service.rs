@@ -16,8 +16,8 @@ use std::{
     env,
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -138,22 +138,26 @@ pub(crate) fn persist_session_settings() -> Result<usize> {
     let Some(path) = session_settings_path() else {
         bail!("could not resolve the user's absolute XDG config directory");
     };
+    persist_session_settings_at(&path, session_value)
+}
+
+fn persist_session_settings_at(
+    path: &Path,
+    current_session: impl Fn(&str) -> Option<String>,
+) -> Result<usize> {
     let mut session = BTreeMap::new();
     for name in PERSISTENT_SESSION_SETTING_VARIABLES {
-        if let Some(raw) = env::var_os(name) {
-            let value = raw.into_string().map_err(|_| {
-                anyhow::anyhow!("{name} is not valid Unicode and cannot be persisted")
-            })?;
+        if let Some(value) = current_session(name) {
             if value.chars().any(char::is_control) {
                 bail!("{name} contains control characters and cannot be persisted");
             }
             session.insert(name.to_owned(), (!value.is_empty()).then_some(value));
         }
     }
-    let previous = read_persistent_session_settings()?;
+    let previous = read_persistent_session_settings_at(path)?;
     let values = merge_session_settings(&previous, |name| session.get(name).cloned());
     validate_persistent_session_settings(&values)?;
-    write_persistent_session_settings_at(&path, &values)?;
+    write_persistent_session_settings_at(path, &values)?;
     Ok(values.len())
 }
 
@@ -460,6 +464,17 @@ pub(crate) fn environment_changes(
     Some(changes)
 }
 
+fn environment_changes_with_preferences(
+    session: impl Fn(&str) -> Option<String>,
+    manager: &BTreeMap<String, String>,
+    preferences: &BTreeMap<String, String>,
+) -> Option<EnvironmentChanges> {
+    environment_changes(
+        |name| session_value_with_preferences(name, |key| session(key), preferences),
+        manager,
+    )
+}
+
 fn session_value(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
@@ -493,10 +508,12 @@ pub(crate) fn plan_session_environment() -> Result<Option<EnvironmentPlan>> {
         return Ok(None);
     }
     let manager = read_manager_environment()?;
+    let preferences = read_persistent_session_settings()?;
     if has_unconfirmed_direct_libei_socket(session_value("LIBEI_SOCKET").as_deref(), &manager) {
         bail!("the systemd user manager has an explicit LIBEI_SOCKET, but this setup session does not. WayExpand preserved that setting; set LIBEI_SOCKET in this session to confirm it or remove it deliberately with `systemctl --user unset-environment LIBEI_SOCKET` before setup. This prevents setup and the service from silently selecting different EIS endpoints");
     }
-    let Some(changes) = environment_changes(session_value, &manager) else {
+    let Some(changes) = environment_changes_with_preferences(session_value, &manager, &preferences)
+    else {
         return Ok(None);
     };
     if changes.is_empty() {
@@ -729,22 +746,47 @@ pub(crate) fn install_session_autostart() -> Result<PathBuf> {
     if executable.chars().any(char::is_control) {
         bail!("the WayExpand executable path contains control characters and cannot be written safely to a desktop entry");
     }
+    let settings_path = session_settings_path().ok_or_else(|| {
+        anyhow::anyhow!("could not resolve the user's absolute XDG config directory")
+    })?;
+    let settings_existed = settings_path.exists();
+    let previous_settings = read_persistent_session_settings_at(&settings_path)?;
+    let saved_settings = persist_session_settings()?;
     let contents = format!(
         "[Desktop Entry]\nType=Application\nName=WayExpand session environment\nComment=Refresh WayExpand's compositor connection at login\nX-GNOME-Autostart-enabled=true\n{SESSION_AUTOSTART_MARKER}\nExec={} setup --sync-session\nTerminal=false\n",
         desktop_exec_quote(executable)
     );
-    let temporary = path.with_extension(format!("desktop.tmp.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))?;
-    if let Err(error) = fs::rename(&temporary, &path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error.into());
+    let write_entry = (|| -> Result<()> {
+        let temporary = path.with_extension(format!("desktop.tmp.{}", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))?;
+        if let Err(error) = fs::rename(&temporary, &path) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        Ok(())
+    })();
+    if let Err(error) = write_entry {
+        let restore = if settings_existed {
+            write_persistent_session_settings_at(&settings_path, &previous_settings)
+        } else {
+            match fs::remove_file(&settings_path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        };
+        if let Err(restore_error) = restore {
+            bail!("could not install the session login entry ({error:#}); restoring saved session preferences also failed ({restore_error:#})");
+        }
+        return Err(error);
     }
+    println!("Saved {saved_settings} explicit keyboard-layout and experimental-route settings for future logins.");
     Ok(path)
 }
 
@@ -2118,7 +2160,7 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        let persisted = BTreeMap::from([
+        let current = BTreeMap::from([
             ("WAYEXPAND_XKB_FALLBACK_LAYOUT".to_owned(), "de".to_owned()),
             (
                 "WAYEXPAND_XKB_FALLBACK_VARIANT".to_owned(),
@@ -2129,7 +2171,8 @@ mod tests {
                 "1".to_owned(),
             ),
         ]);
-        write_persistent_session_settings_at(&path, &persisted).unwrap();
+        persist_session_settings_at(&path, |name| current.get(name).cloned()).unwrap();
+        let persisted = current;
         let loaded = read_persistent_session_settings_at(&path).unwrap();
         assert_eq!(loaded, persisted);
         assert_eq!(
@@ -2140,15 +2183,10 @@ mod tests {
         // Simulate a later compositor login whose session environment omits
         // the saved choices and whose systemd manager has not imported them.
         let manager = parse_manager_environment("WAYLAND_DISPLAY=wayland-2\n");
-        let changes = environment_changes(
-            |name| {
-                session_value_with_preferences(
-                    name,
-                    |key| (key == "WAYLAND_DISPLAY").then(|| "wayland-2".to_owned()),
-                    &loaded,
-                )
-            },
+        let changes = environment_changes_with_preferences(
+            |key| (key == "WAYLAND_DISPLAY").then(|| "wayland-2".to_owned()),
             &manager,
+            &loaded,
         )
         .unwrap();
         assert_eq!(
