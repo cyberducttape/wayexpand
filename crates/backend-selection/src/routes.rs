@@ -421,6 +421,20 @@ fn route_availability(
     capabilities: &Capabilities,
     ibus: IbusReadiness,
 ) -> Result<(), &'static str> {
+    route_availability_with_layout_fallback(
+        route,
+        capabilities,
+        ibus,
+        crate::configured_xkb_fallback_requested(),
+    )
+}
+
+fn route_availability_with_layout_fallback(
+    route: &RouteContract,
+    capabilities: &Capabilities,
+    ibus: IbusReadiness,
+    configured_layout_fallback: bool,
+) -> Result<(), &'static str> {
     let libei_reachable = capabilities.has_direct_libei_socket;
     let virtual_keyboard_pass_through = crate::input_method_uses_virtual_keyboard_pass_through(
         capabilities.compositor,
@@ -453,19 +467,16 @@ fn route_availability(
         _ if route.requires_raw_input() && !capabilities.has_dev_input => {
             Err("no readable /dev/input keyboard")
         }
-        // The daemon has no keyboard layout source for these desktops, so raw
-        // keys would stay untranslated and nothing would ever match.
+        // Protocol discovery alone is not a keyboard-layout source. Refuse
+        // raw capture on desktops without a live provider unless an operator
+        // explicitly supplies the limited single-layout XKB fallback.
         _ if route.requires_raw_input()
-            && matches!(
+            && !crate::raw_evdev_layout_available(
                 capabilities.compositor,
-                Compositor::Cosmic
-                    | Compositor::Niri
-                    | Compositor::Labwc
-                    | Compositor::Wayfire
-                    | Compositor::Mir
+                configured_layout_fallback,
             ) =>
         {
-            Err("raw evdev capture has no keyboard layout source for this desktop yet")
+            Err("raw evdev capture has no live keyboard layout source; configure an explicit single-layout XKB fallback to use this route")
         }
         // XTEST exists only in an X11 session; there, no Wayland route does.
         "x11-evdev-xtest" if capabilities.compositor != Compositor::X11 => {
@@ -833,6 +844,17 @@ pub fn setup_backend_allowed_in(
     })
 }
 
+/// Policy gate for explicitly requested raw capture with the output that
+/// capability probing actually selected. This is separate from native
+/// input-method pass-through, whose transport can differ from evdev output.
+pub fn evdev_setup_allowed_with_output(
+    policy: &wayexpand_core::OrganizationPolicy,
+    output: &str,
+) -> bool {
+    let enforcement = policy.effective_enforcement_policy();
+    enforcement.backend_allowed(output) && setup_capabilities_allowed(policy, "evdev")
+}
+
 /// Whether policy allows the route `wayexpand setup --backend <backend>`
 /// would start in this session, with every backend it needs.
 pub fn setup_backend_allowed(policy: &wayexpand_core::OrganizationPolicy, backend: &str) -> bool {
@@ -909,11 +931,82 @@ pub(super) fn catalog_for_tests() -> &'static [RouteContract] {
 
 #[cfg(test)]
 mod resolved_route_tests {
-    use super::injection_policy_name;
+    use super::{injection_policy_name, route_availability_with_layout_fallback};
+    use crate::{
+        default_evdev_output, input_method_uses_virtual_keyboard_pass_through,
+        raw_evdev_layout_available, route_contract_by_id, Capabilities, Compositor, IbusReadiness,
+        InjectorBackend, RouteContract,
+    };
 
     #[test]
     fn unknown_injection_backend_keeps_its_policy_identity() {
         assert_eq!(injection_policy_name("libei"), "libei");
         assert_eq!(injection_policy_name("future-output"), "future-output");
+    }
+
+    #[test]
+    fn unsupported_desktop_raw_route_requires_explicit_static_layout() {
+        let route: &'static RouteContract = route_contract_by_id("sway-evdev-wlroots").unwrap();
+        let capabilities = Capabilities {
+            has_virtual_keyboard: true,
+            has_dev_input: true,
+            compositor: Compositor::Cosmic,
+            ..Capabilities::default()
+        };
+        assert!(route_availability_with_layout_fallback(
+            route,
+            &capabilities,
+            IbusReadiness::Unavailable,
+            false,
+        )
+        .is_err());
+        assert!(route_availability_with_layout_fallback(
+            route,
+            &capabilities,
+            IbusReadiness::Unavailable,
+            true,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn raw_evdev_virtual_keyboard_output_is_independent_of_imv2_pass_through() {
+        for compositor in [Compositor::River, Compositor::Unknown, Compositor::Mir] {
+            let capabilities = Capabilities {
+                has_virtual_keyboard: true,
+                compositor,
+                ..Capabilities::default()
+            };
+            assert_eq!(
+                default_evdev_output(&capabilities),
+                InjectorBackend::Wlroots
+            );
+        }
+        let direct_eis = Capabilities {
+            has_direct_libei_socket: true,
+            has_virtual_keyboard: true,
+            compositor: Compositor::Unknown,
+            ..Capabilities::default()
+        };
+        assert_eq!(default_evdev_output(&direct_eis), InjectorBackend::Libei);
+        assert!(!input_method_uses_virtual_keyboard_pass_through(
+            Compositor::Mir,
+            false
+        ));
+    }
+
+    #[test]
+    fn static_layout_fallback_covers_desktops_without_live_provider() {
+        for compositor in [
+            Compositor::Cosmic,
+            Compositor::Niri,
+            Compositor::Labwc,
+            Compositor::Wayfire,
+            Compositor::Mir,
+            Compositor::Unknown,
+        ] {
+            assert!(!raw_evdev_layout_available(compositor, false));
+            assert!(raw_evdev_layout_available(compositor, true));
+        }
     }
 }

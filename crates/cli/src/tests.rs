@@ -14,6 +14,7 @@ use crate::doctor::policy::{
 use crate::doctor::status::{
     runtime_capabilities_from_status, status_as_json, status_schema_compatible,
 };
+use crate::setup::setup_backend_for_mode_with_layout_fallback;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
@@ -1600,11 +1601,37 @@ fn setup_modes_do_not_promote_unavailable_paths() {
 }
 
 #[test]
+fn maximum_setup_accepts_static_layout_fallback_on_new_desktops() {
+    let policy = OrganizationPolicy::default();
+    for compositor in [
+        wayexpand_backend_selection::Compositor::Cosmic,
+        wayexpand_backend_selection::Compositor::Niri,
+        wayexpand_backend_selection::Compositor::Labwc,
+        wayexpand_backend_selection::Compositor::Wayfire,
+        wayexpand_backend_selection::Compositor::Mir,
+        wayexpand_backend_selection::Compositor::Unknown,
+    ] {
+        let capabilities = wayexpand_backend_selection::Capabilities {
+            has_virtual_keyboard: true,
+            has_dev_input: true,
+            compositor,
+            ..Default::default()
+        };
+        assert!(
+            setup_backend_for_mode_with_layout_fallback("maximum", &capabilities, &policy, true,)
+                .is_ok(),
+            "{compositor:?}"
+        );
+    }
+}
+
+#[test]
 fn setup_modes_respect_runtime_backend_policy_names() {
     let capabilities = wayexpand_backend_selection::Capabilities {
         has_input_method_v2: true,
         has_direct_libei_socket: true,
         has_dev_input: true,
+        compositor: wayexpand_backend_selection::Compositor::Gnome,
         ..Default::default()
     };
     // Input-method-v2 cannot run without its key pass-through (libei
