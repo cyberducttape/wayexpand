@@ -299,10 +299,10 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         let lock = crate::setup_transaction::acquire_setup_lock()?;
         crate::setup_transaction::recover_interrupted(&lock)?;
         if crate::setup_service::clear_persistent_experimental_setting()? {
-            println!("Removed the saved experimental virtual-keyboard opt-in. It will stay disabled after the next login refresh if your session does not export WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1.");
-            println!("The current daemon keeps its startup setting until it is restarted. This command did not change its running route.");
+            println!("Removed the saved experimental virtual-keyboard opt-in and cleared its systemd user-manager value.");
+            println!("The current daemon keeps its startup setting until restarted. A later session refresh will re-enable the opt-in only if that session exports WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1; remove any shell startup export to keep it disabled.");
         } else {
-            println!("No saved experimental virtual-keyboard opt-in was present.");
+            println!("No saved experimental virtual-keyboard opt-in was present; its systemd user-manager value was cleared.");
         }
         return Ok(());
     }
