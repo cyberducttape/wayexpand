@@ -147,7 +147,11 @@ if HOME="$setup_home" XDG_CONFIG_HOME="$setup_home/.config" \
     printf '%s\n' 'setup enabled evdev without the consent marker' >&2
     exit 1
 fi
-grep -F 'evdev-sensitive-fields-ack' "$test_root/setup-evdev.out" >/dev/null
+grep -F 'WX-EVDEV-CONSENT-REQUIRED' "$test_root/setup-evdev.out" >/dev/null
+if grep -F 'WX-EVDEV-DEVICE-PERMISSION-REQUIRED' "$test_root/setup-evdev.out" >/dev/null; then
+    printf '%s\n' 'setup requested raw keyboard permissions before the user acknowledged global capture' >&2
+    exit 1
+fi
 if grep -F 'Enabled and started' "$test_root/setup-evdev.out" >/dev/null; then
     printf '%s\n' 'setup reported starting evdev without the consent marker' >&2
     exit 1

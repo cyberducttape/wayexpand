@@ -313,13 +313,6 @@ pub(crate) fn configure_setup_backend(
             );
             println!("  - libei may request desktop portal authorization. A KDE/GNOME desktop name only identifies a possible provider; it does not prove the portal is available or authorized.");
             println!("Recommended for operators who understand and accept these limitations.");
-            if wayexpand_backend_evdev::keyboard_access()
-                == wayexpand_backend_evdev::KeyboardAccess::PermissionRequired
-            {
-                bail!(
-                    "WayExpand found input event devices it cannot inspect. One may be your keyboard, but that cannot be confirmed without access. Raw capture is opt-in and observes keys globally, including password fields. To continue, review docs/SECURITY.md, preview the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`, then explicitly apply it with `sudo wayexpand-install-evdev-access` (release archives: `scripts/install-evdev-permissions.sh`). Log out and back in, then rerun setup. WayExpand will not grant this permission automatically."
-                );
-            }
             if options.evdev_apps {
                 println!("The requested browser scope limits matching by tracked application ID, not by individual browser field.");
             }
@@ -332,11 +325,18 @@ pub(crate) fn configure_setup_backend(
                 .context("cannot locate the evdev consent marker: HOME is not set")?;
             if !marker.exists() {
                 bail!(
-                    "wayexpand-evdev.service only starts after you accept that it captures password fields.\n\
+                    "WX-EVDEV-CONSENT-REQUIRED: wayexpand-evdev.service only starts after you accept that it captures password fields.\n\
                      Review docs/BACKENDS_SENSITIVE_FIELDS.md, then create the consent marker and rerun setup:\n  \
                      install -d -m 0700 {}\n  install -m 0600 /dev/null {}",
                     marker.parent().unwrap_or(&marker).display(),
                     marker.display()
+                );
+            }
+            if wayexpand_backend_evdev::keyboard_access()
+                == wayexpand_backend_evdev::KeyboardAccess::PermissionRequired
+            {
+                bail!(
+                    "WX-EVDEV-DEVICE-PERMISSION-REQUIRED: WayExpand found input event devices it cannot inspect. One may be your keyboard, but that cannot be confirmed without access. Raw capture is opt-in and observes keys globally, including password fields. To continue, review docs/SECURITY.md, preview the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`, then explicitly apply it with `sudo wayexpand-install-evdev-access` (release archives: `scripts/install-evdev-permissions.sh`). Log out and back in, then rerun setup. WayExpand will not grant this permission automatically."
                 );
             }
             if options.evdev_apps {
