@@ -102,6 +102,7 @@ fn spawn_session_focus_tracker(
 fn spawn_evdev_fallback_health(
     ready: Arc<super::EvdevFallbackReadiness>,
     config_generation: Arc<AtomicU64>,
+    config_path: std::path::PathBuf,
 ) -> Result<(), IbusServiceError> {
     std::thread::Builder::new()
         .name("wayexpand-ibus-evdev-health".into())
@@ -109,7 +110,7 @@ fn spawn_evdev_fallback_health(
             let generation_before = config_generation.load(Ordering::Acquire);
             let healthy = wayexpand_core::DaemonClient::from_environment()
                 .and_then(|client| client.status())
-                .is_ok_and(|status| evdev_fallback_status_is_healthy(&status, generation_before));
+                .is_ok_and(|status| evdev_fallback_status_is_healthy(&status, &config_path));
             let generation_after = config_generation.load(Ordering::Acquire);
             ready.update(
                 healthy && generation_before == generation_after,
@@ -121,7 +122,7 @@ fn spawn_evdev_fallback_health(
     Ok(())
 }
 
-fn evdev_fallback_status_is_healthy(status: &str, expected_generation: u64) -> bool {
+fn evdev_fallback_status_is_healthy(status: &str, expected_config_path: &std::path::Path) -> bool {
     let field = |name: &str| {
         status
             .lines()
@@ -134,9 +135,8 @@ fn evdev_fallback_status_is_healthy(status: &str, expected_generation: u64) -> b
         && field("daemon_version") == Some(env!("WAYEXPAND_BUILD_VERSION"))
         && field("state") == Some("connected")
         && field("paused") == Some("false")
+        && field("config_active_path") == Some(expected_config_path.to_string_lossy().as_ref())
         && field("config_state") == Some("ok")
-        && field("config_generation").and_then(|value| value.parse::<u64>().ok())
-            == Some(expected_generation)
         && field("matching_available") == Some("true")
         && field("output_connection_state") == Some("connected")
         && field("raw_capture_fallback_enabled") == Some("true")
@@ -1066,6 +1066,7 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     spawn_evdev_fallback_health(
         Arc::clone(&evdev_fallback_ready),
         Arc::clone(&config_generation),
+        path.clone(),
     )?;
     let instances: Instances = Arc::new(Mutex::new(HashMap::new()));
     let gnome_focus = Arc::new(Mutex::new(None));
@@ -1461,18 +1462,24 @@ mod tests {
     #[test]
     fn evdev_handoff_requires_live_matching_output_and_raw_scope() {
         let healthy = format!(
-            "source=evdev\nstatus_schema={}\ndaemon_commit={}\ndaemon_version={}\nstate=connected\npaused=false\nconfig_state=ok\nconfig_generation=42\nmatching_available=true\noutput_connection_state=connected\nraw_capture_fallback_enabled=true\nraw_capture_app_count=0\n",
+            "source=evdev\nstatus_schema={}\ndaemon_commit={}\ndaemon_version={}\nstate=connected\npaused=false\nconfig_active_path=/tmp/wayexpand.toml\nconfig_state=ok\nconfig_generation=42\nmatching_available=true\noutput_connection_state=connected\nraw_capture_fallback_enabled=true\nraw_capture_app_count=0\n",
             wayexpand_core::CONTROL_STATUS_SCHEMA,
             env!("WAYEXPAND_COMMIT"),
             env!("WAYEXPAND_BUILD_VERSION"),
         );
-        assert!(evdev_fallback_status_is_healthy(&healthy, 42));
+        assert!(evdev_fallback_status_is_healthy(
+            &healthy,
+            std::path::Path::new("/tmp/wayexpand.toml")
+        ));
 
         for stale in [
             healthy.replace("state=connected", "state=disconnected"),
             healthy.replace("paused=false", "paused=true"),
-            healthy.replace("config_generation=42", "config_generation=41"),
             healthy.replace("daemon_commit=", "daemon_commit=stale-"),
+            healthy.replace(
+                "config_active_path=/tmp/wayexpand.toml",
+                "config_active_path=/tmp/other.toml",
+            ),
             healthy.replace("matching_available=true", "matching_available=false"),
             healthy.replace(
                 "output_connection_state=connected",
@@ -1484,8 +1491,18 @@ mod tests {
                 "raw_capture_fallback_enabled=false",
             ),
         ] {
-            assert!(!evdev_fallback_status_is_healthy(&stale, 42), "{stale}");
+            assert!(
+                !evdev_fallback_status_is_healthy(
+                    &stale,
+                    std::path::Path::new("/tmp/wayexpand.toml")
+                ),
+                "{stale}"
+            );
         }
+        assert!(evdev_fallback_status_is_healthy(
+            &healthy.replace("config_generation=42", "config_generation=7"),
+            std::path::Path::new("/tmp/wayexpand.toml")
+        ));
     }
 
     #[test]
