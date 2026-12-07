@@ -913,16 +913,6 @@ mod tests {
     }
 
     #[test]
-    fn observed_clipboard_transfer_is_acknowledged_and_non_retryable() {
-        let outcome = wayexpand_core::TransactionOutcome::ClipboardTransferObserved;
-        assert!(outcome.is_output_acknowledged());
-        assert!(!outcome.is_safe_to_retry());
-        assert!(outcome
-            .to_string()
-            .contains("consuming application unverified"));
-    }
-
-    #[test]
     fn every_reported_paste_failure_has_a_status_name() {
         for (code, expected) in [
             (23, "clipboard_transfer_unobserved"),
@@ -932,5 +922,15 @@ mod tests {
             assert_eq!(failure_code(code), Some(expected));
         }
         assert_eq!(failure_code(0), None);
+    }
+
+    #[test]
+    fn observed_clipboard_transfer_is_acknowledged_and_non_retryable() {
+        let outcome = wayexpand_core::TransactionOutcome::ClipboardTransferObserved;
+        assert!(outcome.is_output_acknowledged());
+        assert!(!outcome.is_safe_to_retry());
+        assert!(outcome
+            .to_string()
+            .contains("consuming application unverified"));
     }
 }

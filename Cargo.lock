@@ -4494,6 +4494,7 @@ version = "1.3.7"
 dependencies = [
  "rustix 1.1.6",
  "thiserror 2.0.21",
+ "tracing",
  "unicode-segmentation",
  "wayexpand-core",
  "wayland-client",

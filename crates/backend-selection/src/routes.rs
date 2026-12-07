@@ -464,7 +464,10 @@ fn route_availability_with_layout_fallback(
             Err("libei key pass-through is unavailable for the exclusive input-method grab")
         }
         "input-method-v2" => Ok(()),
-        _ if route.requires_raw_input() && !capabilities.has_dev_input => {
+        _ if route.requires_raw_input()
+            && !capabilities.has_dev_input
+            && !capabilities.dev_input_permission_required =>
+        {
             Err("no readable /dev/input keyboard")
         }
         // Protocol discovery alone is not a keyboard-layout source. Refuse
@@ -532,7 +535,11 @@ pub fn plan_routes(
                     ),
                     Ok(()) if contract.requires_raw_input() => (
                         RouteStanding::RequiresConsent,
-                        if uses_libei_passthrough(contract, capabilities)
+                        if !capabilities.has_dev_input
+                            && capabilities.dev_input_permission_required
+                        {
+                            "raw keyboard device access may need administrator permission; setup will explain the explicit, opt-in step"
+                        } else if uses_libei_passthrough(contract, capabilities)
                             && !capabilities.has_direct_libei_socket
                         {
                             "portal authorization has not been requested; desktop name is only a provider candidate"
@@ -640,6 +647,8 @@ fn assess_route(
         } else {
             AssessmentEvidence::No
         }
+    } else if evdev && capabilities.dev_input_permission_required {
+        AssessmentEvidence::RequiresAction
     } else if evdev && !capabilities.has_dev_input {
         AssessmentEvidence::No
     } else if contract.injection == "wlroots-virtual-keyboard" {

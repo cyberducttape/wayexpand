@@ -22,4 +22,5 @@ xkeysym = "0.2.1"
 rustix = { version = "1", features = ["event", "fs"] }
 unicode-segmentation.workspace = true
 zeroize.workspace = true
+tracing.workspace = true
 wayexpand-core = { path = "../core" }

@@ -175,9 +175,10 @@ impl Dispatch<ZwpInputMethodV2, ()> for StateData {
     ) {
         match event {
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event::Activate => {
-                // Keys held back for the matcher were typed into the field
-                // that is losing focus: handle them there first.
-                flush_deferred_grab_input(state, connection);
+                // Deferred keys belong to the old focus transaction. Once
+                // activation changes, submitting them could commit into the
+                // new field. Reset the matcher and release virtual keys.
+                discard_deferred_at_boundary(state);
                 // The compositor may activate without an intervening
                 // Deactivate; release the outgoing grab object so it does not
                 // leak on the compositor side.
@@ -189,7 +190,7 @@ impl Dispatch<ZwpInputMethodV2, ()> for StateData {
                 state.activate();
             }
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event::Deactivate => {
-                flush_deferred_grab_input(state, connection);
+                discard_deferred_at_boundary(state);
                 if let Some(previous) = state.keyboard.take() {
                     previous.release();
                     let _ = connection.flush();
@@ -207,13 +208,13 @@ impl Dispatch<ZwpInputMethodV2, ()> for StateData {
                 state.set_surrounding_text(text, cursor, anchor);
             }
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::Event::Done => {
-                // Keys held back were typed before a change of sensitivity
-                // takes effect; handle them under the old classification.
+                // Never carry held keys across a sensitivity change. They
+                // may contain text typed into a newly sensitive field.
                 if state
                     .pending_sensitive
                     .is_some_and(|sensitive| sensitive != state.sensitive_content)
                 {
-                    flush_deferred_grab_input(state, connection);
+                    discard_deferred_at_boundary(state);
                 }
                 state.finish_protocol_batch();
             }
@@ -244,6 +245,9 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
         use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::Event;
         match event {
             Event::Keymap { format, fd, size } => {
+                // Any keymap transition, including NoKeymap, ends the
+                // translation context for deferred input.
+                begin_keymap_generation(state);
                 // A seat without a keyboard yet (headless sessions, or before
                 // the first device appears) announces "no keymap"; a real one
                 // follows when a keyboard becomes active. Until then no key
@@ -263,8 +267,6 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                     )));
                     return;
                 }
-                // Keys held back were decoded with the outgoing keymap.
-                flush_deferred_grab_input(state, connection);
                 match decode_keymap(fd, size) {
                     Ok((keymap, text)) => {
                         state.key_repeat = None;
@@ -296,6 +298,7 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
                     latched: mods_latched,
                     locked: mods_locked,
                     group,
+                    keymap_generation: state.keymap_generation,
                 },
             ),
             Event::Key {
@@ -336,8 +339,18 @@ pub(super) enum GrabInput {
         latched: u32,
         locked: u32,
         group: u32,
+        /// The keymap these masks refer to (`StateData::keymap_generation`).
+        keymap_generation: u64,
     },
     MalformedKey,
+}
+
+/// End the deferred input of the old keymap, then start a new keymap
+/// generation. Modifier updates of the old keymap are applied (to the old
+/// keymap's state) before the switch; none can be applied after it.
+pub(super) fn begin_keymap_generation(state: &mut StateData) {
+    discard_deferred_at_boundary(state);
+    state.keymap_generation = state.keymap_generation.wrapping_add(1);
 }
 
 /// Take keyboard-grab input, or hold it back while the matcher has not yet
@@ -356,25 +369,66 @@ pub(super) fn receive_grab_input(
     output: &impl GrabOutput,
     input: GrabInput,
 ) {
-    // Once an overflow is recorded, the source is going to be retired by
-    // next_ready_event(). Do not keep retaining more input while the rest of
-    // the current Wayland dispatch batch is delivered.
+    // A prior error is being handled by the source; do not retain more input
+    // while the current Wayland dispatch batch is delivered.
     if state.error.is_some() {
         return;
     }
+    // Input behind a queued focus reset is held like any other: it is only
+    // replayed once the event queue is empty, so after the matcher has
+    // acknowledged the reset, and it then belongs to the new context.
+    // Dropping it instead would lose what the user typed in the new field.
     if !state.events.is_empty() || !state.deferred_grab.is_empty() {
-        if state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
-            state.deferred_grab.clear();
-            state.error = Some(super::InputMethodError::PassThrough {
+        if state.emergency_passthrough && state.deferred_grab.len() >= super::MAX_QUEUED_EVENTS {
+            state.emergency_queue_exhaustions = state.emergency_queue_exhaustions.saturating_add(1);
+            tracing::error!(
+                code = "input_method_emergency_queue_overflow",
+                limit = super::MAX_QUEUED_EVENTS,
+                activations = state.emergency_passthrough_activations,
+                exhaustions = state.emergency_queue_exhaustions,
+                "emergency keyboard queue exhausted; input method is failing closed"
+            );
+            state.error = Some(InputMethodError::PassThrough {
                 message: format!(
-                    "deferred keyboard event queue overflow (max {} events)",
+                    "emergency keyboard queue overflow (max {} events)",
                     super::MAX_QUEUED_EVENTS
                 ),
                 retryable: true,
             });
             return;
         }
+        // Reserve a bounded slot for the current event. If this fills the
+        // queue, stop matching the backlog and pass it to the client in order
+        // after a matcher reset. It is discarded instead if a policy boundary
+        // arrives first, so no old-field text can cross into a new field.
         state.deferred_grab.push_back(input);
+        if !state.emergency_passthrough
+            && state.deferred_grab.len() >= super::EMERGENCY_PASSTHROUGH_HIGH_WATER
+        {
+            state.emergency_passthrough = true;
+            state.emergency_passthrough_activations =
+                state.emergency_passthrough_activations.saturating_add(1);
+            state.key_repeat = None;
+            super::reset_local_composition(state);
+            super::clear_input_events(&mut state.events);
+            // Preserve already queued virtual-key transitions before the
+            // deferred raw events. Reset the matcher first, then drain every
+            // transition through the same bounded pass-through queue.
+            state.events.push_back(crate::InputEvent::Reset);
+            let pending = state.pending_key_pass_through.len();
+            for _ in 0..pending {
+                state.events.push_back(crate::InputEvent::Reset);
+            }
+            tracing::warn!(
+                code = "input_method_emergency_passthrough",
+                deferred_events = state.deferred_grab.len(),
+                limit = super::MAX_QUEUED_EVENTS,
+                high_water = super::EMERGENCY_PASSTHROUGH_HIGH_WATER,
+                activations = state.emergency_passthrough_activations,
+                exhaustions = state.emergency_queue_exhaustions,
+                "matcher reset; forwarding deferred keyboard input without expansion"
+            );
+        }
         return;
     }
     apply_grab_input(state, output, input);
@@ -385,17 +439,152 @@ pub(super) fn receive_grab_input(
 pub(super) fn replay_deferred_grab_input(state: &mut StateData, output: &impl GrabOutput) {
     while state.events.is_empty() && state.error.is_none() {
         let Some(input) = state.deferred_grab.pop_front() else {
+            state.emergency_passthrough = false;
             return;
         };
-        apply_grab_input(state, output, input);
+        if state.emergency_passthrough {
+            pass_emergency_grab_input(state, input);
+        } else {
+            apply_grab_input(state, output, input);
+        }
+    }
+}
+
+/// Forward one deferred key without interpreting it as text. This mode is
+/// entered only after resetting the matcher; any focus/sensitivity boundary
+/// clears the deferred queue before this function can deliver it.
+fn pass_emergency_grab_input(state: &mut StateData, input: GrabInput) {
+    match input {
+        GrabInput::Key { key, key_state } => {
+            if !matches!(
+                key_state,
+                wl_keyboard::KeyState::Pressed | wl_keyboard::KeyState::Released
+            ) {
+                return;
+            }
+            let modifiers = state
+                .keyboard_state
+                .as_ref()
+                .map(active_modifiers)
+                .unwrap_or_default();
+            if let Some(keyboard_state) = state.keyboard_state.as_mut() {
+                let _ = key_action_and_update(keyboard_state, key, key_state);
+            }
+            state.queue_virtual_key_event_as(
+                key,
+                modifiers,
+                match key_state {
+                    wl_keyboard::KeyState::Pressed => KeyEventState::Pressed,
+                    wl_keyboard::KeyState::Released => KeyEventState::Released,
+                    _ => unreachable!(),
+                },
+                PassThroughMatcher::Quiet,
+                PassThroughSurrounding::Invalidate,
+            );
+        }
+        GrabInput::Modifiers {
+            depressed,
+            latched,
+            locked,
+            group,
+            keymap_generation,
+        } => apply_modifiers(state, depressed, latched, locked, group, keymap_generation),
+        GrabInput::MalformedKey => {
+            tracing::warn!(
+                code = "input_method_malformed_emergency_key",
+                "malformed grabbed key could not be passed through"
+            );
+        }
     }
 }
 
 /// Handle all held-back input now, before a focus, sensitivity or keymap
 /// change that it predates.
-pub(super) fn flush_deferred_grab_input(state: &mut StateData, output: &impl GrabOutput) {
-    while let Some(input) = state.deferred_grab.pop_front() {
-        apply_grab_input(state, output, input);
+/// Retire keyboard input buffered behind an unfinished matcher transaction
+/// when the protocol changes focus, sensitivity, or keymap. Replaying at
+/// these boundaries can send stale text to a different field; silently
+/// retaining it can also leak sensitive text into later matching.
+pub(super) fn discard_deferred_at_boundary(state: &mut StateData) -> u64 {
+    if !state.deferred_grab.is_empty() {
+        tracing::debug!(
+            code = "input_method_protocol_boundary",
+            deferred_events = state.deferred_grab.len(),
+            "deferred keyboard input discarded at a focus, sensitivity, or keymap boundary"
+        );
+    }
+    let discarded = retire_deferred_grab_input(state);
+    state.queue_event(crate::InputEvent::FocusChanged {
+        sensitive: state.sensitive_content,
+    });
+    discarded
+}
+
+/// Drop held-back keys, but keep the keyboard's modifier state. A modifier
+/// update carries no text, only Shift, Ctrl, Caps Lock and the layout group
+/// as absolute masks. Dropping one would leave the key decoder and the
+/// pass-through keyboard with the wrong modifiers until the next change:
+/// letters typed with Shift held across a focus change would come out
+/// lowercase.
+pub(super) fn retire_deferred_grab_input(state: &mut StateData) -> u64 {
+    let mut latest = None;
+    let mut discarded_key_presses = 0u64;
+    for input in state.deferred_grab.drain(..) {
+        match input {
+            GrabInput::Modifiers {
+                depressed,
+                latched,
+                locked,
+                group,
+                keymap_generation,
+            } => latest = Some((depressed, latched, locked, group, keymap_generation)),
+            GrabInput::Key {
+                key_state: wl_keyboard::KeyState::Pressed,
+                ..
+            } => discarded_key_presses = discarded_key_presses.saturating_add(1),
+            GrabInput::Key { .. } | GrabInput::MalformedKey => {}
+        }
+    }
+    if discarded_key_presses > 0 {
+        super::note_boundary_discarded_key_presses(discarded_key_presses);
+        tracing::warn!(
+            code = "input_method_boundary_discarded_key_presses",
+            discarded_key_presses,
+            total = super::boundary_discarded_key_presses_total(),
+            "physical key presses were dropped because the input target changed before safe delivery"
+        );
+    }
+    if let Some((depressed, latched, locked, group, keymap_generation)) = latest {
+        apply_modifiers(state, depressed, latched, locked, group, keymap_generation);
+    }
+    discarded_key_presses
+}
+
+fn apply_modifiers(
+    state: &mut StateData,
+    depressed: u32,
+    latched: u32,
+    locked: u32,
+    group: u32,
+    keymap_generation: u64,
+) {
+    // Masks from another keymap would name other modifiers and groups. The
+    // compositor sends a fresh modifiers event with every new keymap.
+    if keymap_generation != state.keymap_generation {
+        tracing::debug!(
+            code = "input_method_stale_modifiers",
+            "ignored modifier state that belongs to a replaced keymap"
+        );
+        return;
+    }
+    if let Some(keyboard_state) = state.keyboard_state.as_mut() {
+        keyboard_state.update_mask(depressed, latched, locked, 0, 0, group as usize);
+    }
+    // Keep the pass-through keyboard's modifier and layout-group state equal
+    // to the physical keyboard's.
+    if let Some(keyboard) = state.virtual_keyboard.as_ref() {
+        if state.virtual_keyboard_keymap_ready.load(Ordering::Acquire) {
+            keyboard.modifiers(depressed, latched, locked, group);
+        }
     }
 }
 
@@ -407,18 +596,8 @@ fn apply_grab_input(state: &mut StateData, output: &impl GrabOutput, input: Grab
             latched,
             locked,
             group,
-        } => {
-            if let Some(keyboard_state) = state.keyboard_state.as_mut() {
-                keyboard_state.update_mask(depressed, latched, locked, 0, 0, group as usize);
-            }
-            // Keep the pass-through keyboard's modifier and layout-group
-            // state equal to the physical keyboard's.
-            if let Some(keyboard) = state.virtual_keyboard.as_ref() {
-                if state.virtual_keyboard_keymap_ready.load(Ordering::Acquire) {
-                    keyboard.modifiers(depressed, latched, locked, group);
-                }
-            }
-        }
+            keymap_generation,
+        } => apply_modifiers(state, depressed, latched, locked, group, keymap_generation),
         GrabInput::MalformedKey => state.queue_event(matcher_event_for_unsupported_key()),
     }
 }
@@ -749,7 +928,23 @@ pub(super) fn fire_key_repeat(
             let Some((before, after)) = backspace_delete_lengths(state.surrounding_text.as_ref())
             else {
                 state.key_repeat = None;
-                return false;
+                // A repeated Backspace can reach the edge of the reported
+                // surrounding-text window after earlier repeats were
+                // consumed locally. Resume delivery to the client from this
+                // point and let it decide what lies beyond that window.
+                let modifiers = state
+                    .keyboard_state
+                    .as_ref()
+                    .map(active_modifiers)
+                    .unwrap_or_default();
+                state.queue_virtual_key_event_as(
+                    repeat.key,
+                    modifiers,
+                    KeyEventState::Pressed,
+                    PassThroughMatcher::Reset,
+                    PassThroughSurrounding::Invalidate,
+                );
+                return true;
             };
             output.delete(state, before, after);
             state.queue_event(matcher_event_for_deletion(before, after, selected));
