@@ -992,6 +992,7 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     let initial_status = store.status();
     let connection_slot = Arc::new(Mutex::new(None));
     let telemetry = Arc::new(IbusTelemetry::new());
+    telemetry.set_config_active_path(&path);
     let (initial_validated, initial_fleet_signature) = if fleet {
         build_effective_config(&initial_snapshot, true, &policy).map_err(IbusServiceError::Fleet)?
     } else {

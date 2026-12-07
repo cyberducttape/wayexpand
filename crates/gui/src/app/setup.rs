@@ -150,16 +150,81 @@ fn redact_setup_text(text: &str) -> String {
 fn visible_setup_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .lines()
-        .filter(|line| !line.trim_start().starts_with("WAYEXPAND_SETUP_PROGRESS="))
+        .filter(|line| !line.trim_start().starts_with("WAYEXPAND_SETUP_"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The last value the CLI printed for an internal `WAYEXPAND_SETUP_<name>=`
+/// marker.
+fn last_setup_marker<'a>(output: &'a str, name: &str) -> Option<&'a str> {
+    output
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix('='))
+}
+
+/// The setup stage the CLI reported last. A stage other than waiting for
+/// the person ends the permission state: progress is reversible.
+fn latest_setup_progress(stdout: &[u8]) -> Option<SetupProgress> {
+    match last_setup_marker(&String::from_utf8_lossy(stdout), "WAYEXPAND_SETUP_PROGRESS")? {
+        "desktop_permission_required" => Some(SetupProgress::DesktopPermissionRequired),
+        _ => None,
+    }
+}
+
+/// Time spent in the permission stage, which is the person's time rather
+/// than service startup time.
+#[derive(Debug, Default)]
+struct AuthorizationClock {
+    since: Option<Instant>,
+    total: Duration,
+}
+
+impl AuthorizationClock {
+    fn observe(&mut self, waiting: bool, now: Instant) {
+        match (waiting, self.since) {
+            (true, None) => self.since = Some(now),
+            (false, Some(since)) => {
+                self.total += now.saturating_duration_since(since);
+                self.since = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn total(&self, now: Instant) -> Duration {
+        self.total
+            + self
+                .since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+}
+
+/// Whether setup ran out of time: the person's time on a permission prompt
+/// is not counted, up to SETUP_AUTHORIZATION_ALLOWANCE, so the overall
+/// maximum is the sum of the two.
+fn setup_deadline_passed(elapsed: Duration, authorization: Duration) -> bool {
+    elapsed.saturating_sub(authorization.min(SETUP_AUTHORIZATION_ALLOWANCE)) >= SETUP_TIMEOUT
+}
+
+/// Describe how a stopped setup left the system, from the rollback result
+/// the CLI reported.
+fn stopped_setup_reason(reason: &str, stdout: &[u8]) -> String {
+    match last_setup_marker(&String::from_utf8_lossy(stdout), "WAYEXPAND_SETUP_ROLLBACK") {
+        Some("restored") => format!("{reason}. Setup undid its changes and restored the previous WayExpand service and its environment."),
+        Some("committed") => format!("{reason} too late: setup had already finished, and the new WayExpand route stays enabled."),
+        Some("not_needed") => format!("{reason}. Setup had not changed the WayExpand service yet."),
+        Some("incomplete") => format!("{reason}. Setup could not undo all of its changes; run `wayexpand setup --recover`, then check `wayexpand status`."),
+        _ => reason.to_owned(),
+    }
 }
 
 fn setup_failure_report(stdout: &[u8], stderr: &[u8], reason: &str) -> String {
     let stdout = visible_setup_output(stdout);
     let stderr = visible_setup_output(stderr);
     let combined = format!("{stdout}\n{stderr}\n{reason}");
-    let summary = if reason == "Setup cancelled" {
+    let summary = if reason.starts_with("Setup cancelled") {
         "Setup was cancelled."
     } else {
         stderr
@@ -986,6 +1051,7 @@ impl GuiApp {
                         .stderr
                         .take()
                         .ok_or_else(|| "setup stderr was not captured".to_owned())?;
+                    let child_pid = child.id();
                     let mut supervisor = ChildSupervisor::new(child);
                     set_nonblocking(&stdout)?;
                     set_nonblocking(&stderr)?;
@@ -993,8 +1059,12 @@ impl GuiApp {
                     let mut stderr_bytes = Vec::new();
                     let mut stdout_eof = false;
                     let mut stderr_eof = false;
-                    let mut permission_progress_seen = false;
-                    let deadline = Instant::now() + SETUP_TIMEOUT;
+                    let started = Instant::now();
+                    let mut authorization = AuthorizationClock::default();
+                    // When setup was asked to stop, and why. Setup is asked
+                    // with SIGTERM so it can undo its changes; it is only
+                    // killed if that takes longer than SETUP_ROLLBACK_GRACE.
+                    let mut stop_requested: Option<(Instant, String)> = None;
                     let status = loop {
                         if !stdout_eof {
                             stdout_eof = drain_setup_output(&mut stdout, &mut stdout_bytes)?;
@@ -1002,35 +1072,50 @@ impl GuiApp {
                         if !stderr_eof {
                             stderr_eof = drain_setup_output(&mut stderr, &mut stderr_bytes)?;
                         }
-                        const PERMISSION_PROGRESS_MARKER: &[u8] =
-                            b"WAYEXPAND_SETUP_PROGRESS=desktop_permission_required";
-                        if worker_is_setup
-                            && !permission_progress_seen
-                            && stdout_bytes
-                                .windows(PERMISSION_PROGRESS_MARKER.len())
-                                .any(|window| window == PERMISSION_PROGRESS_MARKER)
-                        {
-                            permission_progress_seen = true;
+                        let now = Instant::now();
+                        let mut authorization_time = Duration::ZERO;
+                        if worker_is_setup {
+                            let progress = latest_setup_progress(&stdout_bytes);
+                            authorization.observe(
+                                progress == Some(SetupProgress::DesktopPermissionRequired),
+                                now,
+                            );
+                            authorization_time = authorization.total(now);
                             *worker_progress
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                Some(SetupProgress::DesktopPermissionRequired);
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = progress;
                         }
-                        if worker_cancel.load(Ordering::Acquire) {
-                            supervisor.kill_group();
-                            let _ = supervisor.reap();
-                            return Err(if worker_is_setup {
-                                setup_failure_report(
-                                    &stdout_bytes,
-                                    &stderr_bytes,
-                                    "Setup cancelled",
-                                )
+                        let cancelled = worker_cancel.load(Ordering::Acquire);
+                        let timed_out = setup_deadline_passed(
+                            now.saturating_duration_since(started),
+                            authorization_time,
+                        );
+                        if (cancelled || timed_out) && stop_requested.is_none() {
+                            let reason = if cancelled {
+                                if worker_is_setup { "Setup cancelled" } else { "Command cancelled" }
+                                    .to_owned()
                             } else {
-                                "Command cancelled".into()
-                            });
+                                format!(
+                                    "Command timed out after {} seconds",
+                                    now.saturating_duration_since(started).as_secs()
+                                )
+                            };
+                            if !worker_is_setup {
+                                supervisor.kill_group();
+                                let _ = supervisor.reap();
+                                return Err(reason);
+                            }
+                            // Ask the CLI itself, not its process group, to
+                            // stop: it undoes the service changes it made.
+                            if let Ok(pid) = libc::pid_t::try_from(child_pid) {
+                                // SAFETY: the child is not reaped yet, so the
+                                // pid still names it.
+                                unsafe { libc::kill(pid, libc::SIGTERM) };
+                            }
+                            stop_requested = Some((now, reason));
                         }
                         if supervisor.has_exited().map_err(|error| error.to_string())? {
-                            break finish_setup_process(
+                            let status = finish_setup_process(
                                 &mut supervisor,
                                 &mut stdout,
                                 &mut stderr,
@@ -1039,19 +1124,28 @@ impl GuiApp {
                                 stdout_eof,
                                 stderr_eof,
                             )?;
+                            if let Some((_, reason)) = &stop_requested {
+                                return Err(setup_failure_report(
+                                    &stdout_bytes,
+                                    &stderr_bytes,
+                                    &stopped_setup_reason(reason, &stdout_bytes),
+                                ));
+                            }
+                            break status;
                         }
-                        if Instant::now() >= deadline {
-                            supervisor.kill_group();
-                            let _ = supervisor.reap();
-                            let timeout = format!(
-                                "Command timed out after {} seconds",
-                                SETUP_TIMEOUT.as_secs()
-                            );
-                            return Err(if worker_is_setup {
-                                setup_failure_report(&stdout_bytes, &stderr_bytes, &timeout)
-                            } else {
-                                timeout
-                            });
+                        if let Some((requested_at, reason)) = &stop_requested {
+                            if now.saturating_duration_since(*requested_at) >= SETUP_ROLLBACK_GRACE {
+                                supervisor.kill_group();
+                                let _ = supervisor.reap();
+                                return Err(setup_failure_report(
+                                    &stdout_bytes,
+                                    &stderr_bytes,
+                                    &format!(
+                                        "{reason}. Setup did not finish undoing its changes within {} seconds and was stopped; WayExpand finishes undoing them the next time setup runs, or run `wayexpand setup --recover`.",
+                                        SETUP_ROLLBACK_GRACE.as_secs()
+                                    ),
+                                ));
+                            }
                         }
                         thread::sleep(Duration::from_millis(50));
                     };
@@ -1073,14 +1167,16 @@ impl GuiApp {
             });
         match spawned {
             Ok(_) => {
+                self.status = Status::info(running_message.clone());
                 self.setup_task = Some(SetupTask {
                     receiver,
                     cancel,
                     progress: task_progress,
                     success_message,
+                    running_message,
+                    permission_shown: std::cell::Cell::new(false),
                     is_setup,
                 });
-                self.status = Status::info(running_message);
             }
             Err(error) => {
                 if is_setup {
@@ -1383,7 +1479,10 @@ impl GuiApp {
         // checked exactly without recording them. Diagnostics lets the user
         // choose a browser, terminal, or other application; that test must
         // observe the selected application instead of silently opening GTK.
-        if self.desktop_test_dialog_required && !self.active_route_is_terminal_scoped() {
+        if should_use_controlled_setup_test(
+            self.desktop_test_dialog_required,
+            self.active_route_is_application_scoped(),
+        ) {
             arguments.push("--controlled-client".into());
         }
         self.pending_desktop_test = Some(DesktopTestReview {
@@ -1454,6 +1553,13 @@ impl GuiApp {
                             self.finish_installation_repair_check(&output)
                         } else if task_kind.as_deref() == Some("repair-apply") {
                             self.finish_installation_repair_apply(&output)
+                        } else if task_kind.as_deref() == Some("login-integration") {
+                            match crate::app::first_run::login_integration_startup_line(&output) {
+                                Some(line) => Status::warning(
+                                    self.strings.login_integration_unsupported_session(&line),
+                                ),
+                                None => Status::success(success_message),
+                            }
                         } else if task_kind.as_deref() == Some("picker-shortcut") {
                             self.picker_shortcut_error = None;
                             Status::success(success_message)
@@ -1636,14 +1742,19 @@ impl GuiApp {
                 self.refresh_diagnostics(false);
             }
             Err(mpsc::TryRecvError::Empty) => {
-                if task.is_setup
+                let waiting_for_permission = task.is_setup
                     && *task
                         .progress
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        == Some(SetupProgress::DesktopPermissionRequired)
-                {
+                        == Some(SetupProgress::DesktopPermissionRequired);
+                if waiting_for_permission {
                     self.status = Status::info(self.strings.status_setup_permission_required());
+                    task.permission_shown.set(true);
+                } else if task.permission_shown.replace(false)
+                    && !task.cancel.load(Ordering::Acquire)
+                {
+                    self.status = Status::info(task.running_message.clone());
                 }
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
@@ -1732,6 +1843,8 @@ impl GuiApp {
                     cancel,
                     progress: Arc::new(Mutex::new(None)),
                     success_message: format!("{unit} restarted; refreshing diagnostics."),
+                    running_message: String::new(),
+                    permission_shown: std::cell::Cell::new(false),
                     is_setup: false,
                 });
                 self.status = Status::info(self.strings.status_restarting_unit(&unit));
@@ -1874,6 +1987,8 @@ impl GuiApp {
                     cancel,
                     progress: Arc::new(Mutex::new(None)),
                     success_message: self.strings.portal_reconnect_reset_done().into(),
+                    running_message: String::new(),
+                    permission_shown: std::cell::Cell::new(false),
                     is_setup: false,
                 });
                 self.status = Status::info(self.strings.portal_reconnect_resetting());
@@ -2412,6 +2527,10 @@ impl GuiApp {
     }
 }
 
+fn should_use_controlled_setup_test(first_run: bool, application_scoped: bool) -> bool {
+    first_run && !application_scoped
+}
+
 /// A numbered onboarding step heading, with a check mark once it is done.
 pub(crate) fn onboarding_step(
     ui: &mut egui::Ui,
@@ -2443,6 +2562,13 @@ pub(crate) fn onboarding_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_scoped_first_run_does_not_force_the_gtk_test_client() {
+        assert!(!should_use_controlled_setup_test(true, true));
+        assert!(should_use_controlled_setup_test(true, false));
+        assert!(!should_use_controlled_setup_test(false, false));
+    }
 
     #[test]
     fn copyable_package_command_accepts_only_known_ibus_commands() {
@@ -2604,6 +2730,95 @@ mod tests {
         assert_eq!(visible, "Waiting for permission");
         let report = setup_failure_report(output, b"", "setup command failed");
         assert!(!report.contains("WAYEXPAND_SETUP_PROGRESS="));
+    }
+
+    #[test]
+    fn the_login_integration_reports_the_compositor_line_when_autostart_may_not_run() {
+        let output = "Installed a reversible WayExpand login integration at /h/.config/autostart/x.desktop.\nThis session does not appear to run XDG autostart entries, so the entry may never run.\nAdd this to your compositor's startup configuration instead (WayExpand does not edit it for you):\n  in ~/.config/sway/config:  exec /usr/bin/wayexpand setup --sync-session\n";
+        assert_eq!(
+            crate::app::first_run::login_integration_startup_line(output).as_deref(),
+            Some("in ~/.config/sway/config:  exec /usr/bin/wayexpand setup --sync-session")
+        );
+        assert_eq!(
+            crate::app::first_run::login_integration_startup_line(
+                "This session should run it at login: GNOME.\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn setup_progress_is_the_last_reported_stage() {
+        assert_eq!(latest_setup_progress(b"Starting\n"), None);
+        assert_eq!(
+            latest_setup_progress(b"WAYEXPAND_SETUP_PROGRESS=desktop_permission_required\n"),
+            Some(SetupProgress::DesktopPermissionRequired)
+        );
+        // Answering the prompt ends the permission stage.
+        assert_eq!(
+            latest_setup_progress(
+                b"WAYEXPAND_SETUP_PROGRESS=desktop_permission_required\nWAYEXPAND_SETUP_PROGRESS=service_starting\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn time_on_a_permission_prompt_does_not_use_up_the_setup_deadline() {
+        let start = Instant::now();
+        let mut clock = AuthorizationClock::default();
+        clock.observe(true, start + Duration::from_secs(100));
+        clock.observe(true, start + Duration::from_secs(150));
+        clock.observe(false, start + Duration::from_secs(200));
+        assert_eq!(
+            clock.total(start + Duration::from_secs(300)),
+            Duration::from_secs(100)
+        );
+        clock.observe(true, start + Duration::from_secs(300));
+        assert_eq!(
+            clock.total(start + Duration::from_secs(310)),
+            Duration::from_secs(110)
+        );
+
+        assert!(!setup_deadline_passed(
+            SETUP_TIMEOUT - Duration::from_secs(1),
+            Duration::ZERO
+        ));
+        assert!(setup_deadline_passed(SETUP_TIMEOUT, Duration::ZERO));
+        assert!(!setup_deadline_passed(
+            SETUP_TIMEOUT + Duration::from_secs(100),
+            Duration::from_secs(120)
+        ));
+        // The allowance bounds the overall maximum.
+        let maximum = SETUP_TIMEOUT + SETUP_AUTHORIZATION_ALLOWANCE;
+        assert!(setup_deadline_passed(maximum, maximum));
+    }
+
+    #[test]
+    fn a_stopped_setup_reports_how_it_left_the_service() {
+        assert!(
+            stopped_setup_reason("Setup cancelled", b"WAYEXPAND_SETUP_ROLLBACK=restored\n")
+                .contains("restored the previous WayExpand service")
+        );
+        assert!(
+            stopped_setup_reason("Setup cancelled", b"WAYEXPAND_SETUP_ROLLBACK=incomplete\n")
+                .contains("wayexpand setup --recover")
+        );
+        assert!(
+            stopped_setup_reason("Setup cancelled", b"WAYEXPAND_SETUP_ROLLBACK=committed\n")
+                .contains("new WayExpand route stays enabled")
+        );
+        assert_eq!(
+            stopped_setup_reason("Setup cancelled", b"Checking\n"),
+            "Setup cancelled"
+        );
+        let report = setup_failure_report(
+            b"WAYEXPAND_SETUP_ROLLBACK=restored\n",
+            b"",
+            &stopped_setup_reason("Setup cancelled", b"WAYEXPAND_SETUP_ROLLBACK=restored\n"),
+        );
+        assert!(!report.contains("WAYEXPAND_SETUP_ROLLBACK="));
+        assert!(report.contains("Setup was cancelled."));
     }
 
     #[test]

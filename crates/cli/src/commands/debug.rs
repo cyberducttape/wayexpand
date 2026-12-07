@@ -3,7 +3,7 @@ use super::Args;
 use anyhow::{bail, Result};
 use std::{
     collections::{HashSet, VecDeque},
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
@@ -660,6 +660,25 @@ pub(crate) fn desktop_test(trigger: &str) -> Result<DesktopTestResult> {
     desktop_test_for(trigger, false, DesktopTestOptions::default())
 }
 
+/// Setup runs from both a terminal and the GUI's noninteractive worker. The
+/// latter must not wait for stdin; use the bounded GTK test field and require
+/// its content-verification result instead.
+pub(crate) fn setup_desktop_test(trigger: &str) -> Result<DesktopTestResult> {
+    if std::io::stdin().is_terminal() {
+        return desktop_test(trigger);
+    }
+    desktop_test_for(
+        trigger,
+        false,
+        DesktopTestOptions {
+            application_class: Some("GTK 3 controlled test field".into()),
+            focus_confirmed: true,
+            observe_only: true,
+            controlled_client: true,
+        },
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlledClientResult {
     Verified,
@@ -837,6 +856,17 @@ fn desktop_test_for(
                 result => result,
             }
         };
+        if options.controlled_client
+            && !io::stdin().is_terminal()
+            && matches!(
+                controlled_result,
+                ControlledClientResult::CannotCorrelate | ControlledClientResult::Unavailable
+            )
+        {
+            println!("The controlled GTK test field is unavailable or cannot distinguish the typed trigger from its replacement. Setup did not commit the route.");
+            println!("DESKTOP TEST RESULT: CONTROLLED CLIENT UNAVAILABLE");
+            return Ok(DesktopTestResult::Failed);
+        }
         match controlled_result {
             ControlledClientResult::CannotCorrelate => {
                 println!("This trigger cannot be distinguished from its expected output in the controlled field. Continuing with visual confirmation in your selected application.");

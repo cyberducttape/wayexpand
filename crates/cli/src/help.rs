@@ -99,15 +99,17 @@ pub(crate) const COMMANDS: &[Command] = &[
         "setup [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--details]",
         "setup --check [--details] [--json]",
         "setup --apply [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--details]",
-        "setup --persist-session-environment | --remove-session-integration",
+        "setup --persist-session-environment | --remove-session-integration | --session-integration-status",
+        "setup --recover",
     ])
-    .details("Without options, setup keeps the current route or selects one recommendation, shows the actions, and asks once before applying them. Use --mode or --backend to choose a different route. --details shows the full ranked route assessment. --check prints one next action by default; add --details or --json for installed components, desktop integration, runtime readiness, and target insertion separately. It never claims that text was verified in an application. --apply configures the chosen route; --mode picks how much compatibility to trade for safety, and --backend picks the input route directly. --terminals or --evdev-apps limit raw keyboard capture to the apps listed in settings. `--persist-session-environment` installs a reversible login helper for compositor variables; it refuses to change the shared user manager when multiple graphical sessions are active. Setup never grants raw keyboard access or portal consent without asking.")
+    .details("Without options, setup keeps the current route or selects one recommendation, shows the actions, and asks once before applying them. Use --mode or --backend to choose a different route. --details shows the full ranked route assessment. --check prints one next action by default; add --details or --json for installed components, desktop integration, runtime readiness, and target insertion separately. It never claims that text was verified in an application. --apply configures the chosen route; --yes is suitable for automation and configures/checks service readiness without claiming that a real insertion was tested. The GUI then offers its separate target-application test. --mode picks how much compatibility to trade for safety, and --backend picks the input route directly. --terminals or --evdev-apps limit raw keyboard capture to the apps listed in settings. `--persist-session-environment` installs a reversible login helper for compositor variables; it refuses to change the shared user manager when multiple graphical sessions are active, and --session-integration-status shows whether it has been seen running at login. When setup switches the service route, it records each change first and undoes exactly those changes if the new route fails or setup is cancelled; --recover finishes undoing a setup run that was killed before it could. Setup never grants raw keyboard access or portal consent without asking.")
     .examples(&[
         ("wayexpand setup", "Review and apply the detected route with one confirmation"),
         ("wayexpand setup --check", "Get the next setup action"),
         ("wayexpand setup --apply", "Apply the detected route without plan confirmation"),
         ("wayexpand setup --apply --backend ibus --terminals", "IBus for apps, evdev only in terminals"),
         ("wayexpand setup --persist-session-environment", "Refresh compositor variables in the user service at each graphical login"),
+        ("wayexpand setup --session-integration-status", "Check whether the login integration has run since it was installed"),
     ]),
     command("doctor", Start, "Diagnose your configuration, desktop and service", &[
         "doctor [--json] [config]",

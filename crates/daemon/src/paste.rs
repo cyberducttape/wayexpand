@@ -154,31 +154,7 @@ pub(crate) fn totals() -> PasteTotals {
         pasted: PASTED.load(Ordering::Relaxed),
         fallbacks: FALLBACKS.load(Ordering::Relaxed),
         unread: UNREAD.load(Ordering::Relaxed),
-        last_failure: match LAST_FAILURE.load(Ordering::Relaxed) {
-            1 => "trigger_erase_focus_changed",
-            2 => "trigger_erase_focus_unconfirmed",
-            3 => "trigger_erase_input_interrupted",
-            4 => "trigger_erase_output_cancelled",
-            5 => "trigger_erase_event_backlog",
-            6 => "trigger_erase_device_unavailable",
-            7 => "trigger_erase_disconnected",
-            8 => "trigger_erase_flush_failed",
-            9 => "trigger_erase_other",
-            10 => "focus_changed",
-            11 => "focus_unconfirmed",
-            12 => "input_interrupted",
-            13 => "output_cancelled",
-            14 => "safety_checkpoint_failed",
-            15 => "paste_key_failed",
-            16 => "clipboard_rich_content",
-            17 => "clipboard_sensitive_metadata",
-            18 => "clipboard_mime_limit",
-            19 => "clipboard_not_restorable",
-            20 => "clipboard_selection_changed",
-            21 => "clipboard_preparation_unavailable",
-            22 => "terminal_control_keys_refused",
-            _ => "none",
-        },
+        last_failure: failure_code(LAST_FAILURE.load(Ordering::Relaxed)).unwrap_or("none"),
     }
 }
 
@@ -944,5 +920,17 @@ mod tests {
         assert!(outcome
             .to_string()
             .contains("consuming application unverified"));
+    }
+
+    #[test]
+    fn every_reported_paste_failure_has_a_status_name() {
+        for (code, expected) in [
+            (23, "clipboard_transfer_unobserved"),
+            (24, "clipboard_transfer_incomplete"),
+            (25, "clipboard_ownership_uncertain"),
+        ] {
+            assert_eq!(failure_code(code), Some(expected));
+        }
+        assert_eq!(failure_code(0), None);
     }
 }

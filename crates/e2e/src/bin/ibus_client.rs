@@ -44,6 +44,12 @@ const PURPOSE_PASSWORD: u32 = 8;
 const RELEASE_MASK: u32 = 1 << 30;
 const TRIGGER: &str = ";e2e";
 const REPLACEMENT: &str = "expanded";
+
+/// Verify that typed content is absent without matching generic test-workspace
+/// labels that also appear in the diagnostic configuration path.
+fn telemetry_omits_input_content(raw: &str) -> bool {
+    !raw.contains(TRIGGER) && !raw.contains(REPLACEMENT)
+}
 const LAYER_TRIGGER: &str = ";lyr";
 const LAYER_REPLACEMENT: &str = "layered";
 const ADDED_LAYER_TRIGGER: &str = ";lyz";
@@ -519,7 +525,7 @@ fn main() -> Result<()> {
                 );
                 results.check(
                     "telemetry-content-free",
-                    !raw.contains(TRIGGER) && !raw.contains(REPLACEMENT) && !raw.contains("e2e"),
+                    telemetry_omits_input_content(&raw),
                     "status file contains no typed text, trigger, or replacement",
                 );
             }
@@ -647,7 +653,7 @@ fn main() -> Result<()> {
             );
             results.check(
                 "telemetry-content-free",
-                !raw.contains(TRIGGER) && !raw.contains(REPLACEMENT) && !raw.contains("e2e"),
+                telemetry_omits_input_content(&raw),
                 "status file contains no typed text, trigger, or replacement",
             );
         }
@@ -662,4 +668,23 @@ fn main() -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod telemetry_privacy_tests {
+    use super::telemetry_omits_input_content;
+
+    #[test]
+    fn workspace_path_is_not_mistaken_for_typed_telemetry() {
+        let status = r#"{"config_active_path":"/tmp/wayexpand-ibus-e2e/config/expansions.toml","totals":{"expansions":1},"recent_fields":[]}"#;
+        assert!(telemetry_omits_input_content(status));
+    }
+
+    #[test]
+    fn actual_input_content_still_fails_the_telemetry_assertion() {
+        let status = r#"{"config_active_path":"/tmp/wayexpand-ibus-e2e/config/expansions.toml","recent_fields":[{"last_refusal":";e2e"}]}"#;
+        assert!(!telemetry_omits_input_content(status));
+        let replacement = r#"{"recent_outputs":[{"replacement":"expanded"}]}"#;
+        assert!(!telemetry_omits_input_content(replacement));
+    }
 }

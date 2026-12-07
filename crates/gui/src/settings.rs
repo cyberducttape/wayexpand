@@ -346,19 +346,28 @@ pub(crate) fn write_gui_state_atomic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_directory() -> PathBuf {
+        static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "wayexpand-gui-prefs-{}-{suffix}",
-            std::process::id()
-        ));
-        fs::create_dir(&path).unwrap();
-        path
+        for _ in 0..100 {
+            let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "wayexpand-gui-prefs-{}-{suffix}-{sequence}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("could not create test directory: {error}"),
+            }
+        }
+        panic!("could not allocate a unique GUI preferences test directory")
     }
 
     #[test]
