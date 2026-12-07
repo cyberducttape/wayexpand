@@ -339,6 +339,26 @@ impl SessionIdentity {
             && self.compositor_signature == current.compositor_signature
             && self.sockets == current.sockets
     }
+
+    /// Return true only when available session evidence positively identifies
+    /// a different session. Missing metadata is inconclusive, not proof of a
+    /// session change (common in headless setup and CI environments).
+    fn is_definitely_different(&self, current: &Self) -> bool {
+        fn differs<T: PartialEq>(left: &Option<T>, right: &Option<T>) -> bool {
+            matches!((left, right), (Some(left), Some(right)) if left != right)
+        }
+
+        differs(&self.boot_id, &current.boot_id)
+            || differs(&self.session_id, &current.session_id)
+            || differs(&self.session_type, &current.session_type)
+            || differs(&self.runtime_dir, &current.runtime_dir)
+            || differs(&self.wayland_display, &current.wayland_display)
+            || differs(&self.display, &current.display)
+            || differs(&self.compositor_signature, &current.compositor_signature)
+            || (!self.sockets.is_empty()
+                && !current.sockets.is_empty()
+                && self.sockets != current.sockets)
+    }
 }
 
 fn current_journal_path() -> Result<PathBuf> {
@@ -857,7 +877,7 @@ impl RouteTransaction {
     /// Reverse the recorded changes. The journal is removed only when every
     /// reversal succeeded, so `--recover` can retry the rest.
     pub(crate) fn roll_back(self) -> Result<RollbackOutcome> {
-        let outcome = roll_back_journal_at(&self.path, &self.journal);
+        let outcome = roll_back_journal_at(&self.path, &self.journal, RollbackContext::Immediate);
         TRANSACTION_STATE.store(IDLE, Ordering::SeqCst);
         outcome
     }
@@ -872,10 +892,21 @@ pub(crate) enum RollbackOutcome {
     Restored,
 }
 
-fn roll_back_journal_at(path: &Path, journal: &RouteJournal) -> Result<RollbackOutcome> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackContext {
+    Immediate,
+    InterruptedRecovery,
+}
+
+fn roll_back_journal_at(
+    path: &Path,
+    journal: &RouteJournal,
+    context: RollbackContext,
+) -> Result<RollbackOutcome> {
     let current_session = SessionIdentity::capture();
     let graphical_session = crate::setup_service::in_graphical_session();
-    let (same_session, mut reversals) = recovery_plan(journal, &current_session, graphical_session);
+    let (same_session, mut reversals) =
+        recovery_plan(journal, &current_session, graphical_session, context);
     let must_restart_previous = reversals
         .iter()
         .any(|reversal| matches!(reversal, Reversal::StartPrevious(_)));
@@ -972,13 +1003,21 @@ fn recovery_plan(
     journal: &RouteJournal,
     current_session: &SessionIdentity,
     graphical_session: bool,
+    context: RollbackContext,
 ) -> (bool, Vec<Reversal>) {
     let same_session = journal
         .session_identity
         .as_ref()
         .is_some_and(|recorded| recorded.is_same_session(current_session));
     let mut reversals = journal.reversals();
-    if !same_session {
+    let restore_environment = match context {
+        RollbackContext::Immediate => journal
+            .session_identity
+            .as_ref()
+            .is_none_or(|recorded| !recorded.is_definitely_different(current_session)),
+        RollbackContext::InterruptedRecovery => same_session,
+    };
+    if !restore_environment {
         reversals.retain(|reversal| !matches!(reversal, Reversal::RestoreEnvironment));
     }
     if !same_session && !graphical_session {
@@ -1135,7 +1174,7 @@ fn recover_at(path: &Path) -> Result<bool> {
         journal.target
     );
     install_cancellation_handler();
-    roll_back_journal_at(path, &journal)
+    roll_back_journal_at(path, &journal, RollbackContext::InterruptedRecovery)
         .context("could not finish undoing the interrupted setup run")?;
     Ok(true)
 }
@@ -1230,7 +1269,12 @@ mod tests {
             sockets: BTreeMap::new(),
         };
 
-        let (same_session, offline) = recovery_plan(&transaction, &current, false);
+        let (same_session, offline) = recovery_plan(
+            &transaction,
+            &current,
+            false,
+            RollbackContext::InterruptedRecovery,
+        );
         assert!(!same_session);
         assert!(!offline
             .iter()
@@ -1243,7 +1287,12 @@ mod tests {
             "enabled".into(),
         )));
 
-        let (_, graphical) = recovery_plan(&transaction, &current, true);
+        let (_, graphical) = recovery_plan(
+            &transaction,
+            &current,
+            true,
+            RollbackContext::InterruptedRecovery,
+        );
         assert!(graphical
             .iter()
             .any(|step| matches!(step, Reversal::StartPrevious(_))));
@@ -1251,6 +1300,65 @@ mod tests {
             .iter()
             .any(|step| matches!(step, Reversal::VerifyPrevious)));
         assert!(!graphical
+            .iter()
+            .any(|step| matches!(step, Reversal::RestoreEnvironment)));
+    }
+
+    #[test]
+    fn immediate_rollback_restores_environment_when_session_identity_is_unavailable() {
+        let mut transaction = journal(Vec::new(), &[Step::EnvironmentChanged, Step::TargetEnabled]);
+        transaction.session_identity = None;
+        let current = SessionIdentity {
+            boot_id: None,
+            session_id: None,
+            session_type: None,
+            runtime_dir: None,
+            wayland_display: None,
+            display: None,
+            compositor_signature: None,
+            sockets: BTreeMap::new(),
+        };
+
+        let (_, immediate) =
+            recovery_plan(&transaction, &current, false, RollbackContext::Immediate);
+        assert!(immediate
+            .iter()
+            .any(|step| matches!(step, Reversal::RestoreEnvironment)));
+
+        let (_, interrupted) = recovery_plan(
+            &transaction,
+            &current,
+            false,
+            RollbackContext::InterruptedRecovery,
+        );
+        assert!(!interrupted
+            .iter()
+            .any(|step| matches!(step, Reversal::RestoreEnvironment)));
+    }
+
+    #[test]
+    fn immediate_rollback_skips_environment_restore_when_session_change_is_proven() {
+        let mut transaction = journal(Vec::new(), &[Step::EnvironmentChanged, Step::TargetEnabled]);
+        let mut recorded = transaction.session_identity.clone().unwrap();
+        recorded.session_id = Some("session-before".into());
+        transaction.session_identity = Some(recorded);
+        let current = SessionIdentity {
+            boot_id: transaction
+                .session_identity
+                .as_ref()
+                .and_then(|identity| identity.boot_id.clone()),
+            session_id: Some("session-after".into()),
+            session_type: None,
+            runtime_dir: None,
+            wayland_display: None,
+            display: None,
+            compositor_signature: None,
+            sockets: BTreeMap::new(),
+        };
+
+        let (_, immediate) =
+            recovery_plan(&transaction, &current, false, RollbackContext::Immediate);
+        assert!(!immediate
             .iter()
             .any(|step| matches!(step, Reversal::RestoreEnvironment)));
     }
@@ -1282,7 +1390,12 @@ mod tests {
             sockets: BTreeMap::new(),
         };
 
-        let (_, mut reversals) = recovery_plan(&transaction, &current, true);
+        let (_, mut reversals) = recovery_plan(
+            &transaction,
+            &current,
+            true,
+            RollbackContext::InterruptedRecovery,
+        );
         let deferred = defer_cross_session_restart(&mut reversals, false);
 
         assert!(deferred);
@@ -1737,7 +1850,12 @@ mod tests {
         value.as_object_mut().unwrap().remove("session_identity");
         let legacy: RouteJournal = serde_json::from_value(value).unwrap();
         let current = SessionIdentity::capture();
-        let (same_session, plan) = recovery_plan(&legacy, &current, false);
+        let (same_session, plan) = recovery_plan(
+            &legacy,
+            &current,
+            false,
+            RollbackContext::InterruptedRecovery,
+        );
         assert!(!same_session);
         assert!(!plan
             .iter()
