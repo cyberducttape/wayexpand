@@ -330,7 +330,7 @@ pub(crate) fn configure_setup_backend(
             // reports a failed condition as a successful start. Setup does
             // not create the marker: that would let a scripted rollout opt a
             // fleet into raw capture.
-            require_evdev_consent()?;
+            require_evdev_consent("wayexpand setup --backend evdev")?;
             if options.evdev_apps {
                 crate::setup_ibus::configure_evdev_apps_only(
                     test_trigger,
@@ -355,15 +355,24 @@ pub(crate) fn configure_setup_backend(
 /// permissions. This keeps consent, permission repair, and runtime readiness
 /// as separate steps and prevents a missing /dev/input permission from hiding
 /// the privacy decision the user must make first.
-pub(crate) fn require_evdev_consent() -> Result<()> {
-    let marker = evdev_consent_marker()
-        .context("cannot locate the evdev consent marker: HOME is not set")?;
+pub(crate) const EVDEV_CONSENT_REQUIRED: &str = "WX-EVDEV-CONSENT-REQUIRED";
+
+pub(crate) fn require_evdev_consent(next_step: &str) -> Result<()> {
+    let marker = evdev_consent_marker().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{EVDEV_CONSENT_REQUIRED}: cannot locate the consent marker because HOME is not set"
+        )
+    })?;
+    require_evdev_consent_at(&marker, next_step)
+}
+
+fn require_evdev_consent_at(marker: &Path, next_step: &str) -> Result<()> {
     if marker.exists() {
         return Ok(());
     }
     bail!(
-        "WX-SETUP-EVDEV-CONSENT-001: wayexpand-evdev.service only starts after you accept that it captures password fields.\n\
-         Review docs/BACKENDS_SENSITIVE_FIELDS.md, then create the consent marker and rerun setup:\n  \
+        "{EVDEV_CONSENT_REQUIRED}: wayexpand-evdev.service only starts after you accept that raw capture observes every key, including keys typed into password fields.\n\
+         Review docs/BACKENDS_SENSITIVE_FIELDS.md, then create the consent marker and rerun `{next_step}`:\n  \
          install -d -m 0700 {}\n  install -m 0600 /dev/null {}",
         marker.parent().unwrap_or(&marker).display(),
         marker.display()
@@ -644,7 +653,9 @@ pub(crate) fn expected_setup_route_with_backend(
 
 #[cfg(test)]
 mod timeout_tests {
-    use super::{setup_command_timeout, verify_route_trial};
+    use super::{
+        require_evdev_consent_at, setup_command_timeout, verify_route_trial, EVDEV_CONSENT_REQUIRED,
+    };
     use std::time::Duration;
 
     #[test]
@@ -669,6 +680,28 @@ mod timeout_tests {
             setup_command_timeout("pkexec", &["/usr/bin/install", "-D"]),
             Duration::from_secs(300)
         );
+    }
+
+    #[test]
+    fn missing_raw_capture_consent_has_one_stable_actionable_error() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-consent-contract-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("wayexpand/evdev-sensitive-fields-ack");
+        let error = require_evdev_consent_at(&marker, "wayexpand setup --backend ibus --terminals")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(EVDEV_CONSENT_REQUIRED));
+        assert!(error.contains("password fields"));
+        assert!(error.contains("wayexpand setup --backend ibus --terminals"));
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

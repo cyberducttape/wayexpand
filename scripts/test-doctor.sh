@@ -143,7 +143,7 @@ if HOME="$setup_home" XDG_CONFIG_HOME="$setup_home/.config" \
     printf '%s\n' 'setup enabled evdev without the consent marker' >&2
     exit 1
 fi
-grep -F 'WX-SETUP-EVDEV-CONSENT-001' "$test_root/setup-evdev.out" >/dev/null
+grep -F 'WX-EVDEV-CONSENT-REQUIRED' "$test_root/setup-evdev.out" >/dev/null
 grep -F 'evdev-sensitive-fields-ack' "$test_root/setup-evdev.out" >/dev/null
 test ! -e "$setup_home/.config/wayexpand/expansions.toml"
 if grep -F 'Enabled and started' "$test_root/setup-evdev.out" >/dev/null; then
@@ -159,7 +159,7 @@ if HOME="$setup_home" XDG_CONFIG_HOME="$setup_home/.config" \
     printf '%s\n' 'maximum setup proceeded without explicit raw-capture consent' >&2
     exit 1
 fi
-grep -F 'WX-SETUP-EVDEV-CONSENT-001' "$test_root/setup-maximum.out" >/dev/null
+grep -F 'WX-EVDEV-CONSENT-REQUIRED' "$test_root/setup-maximum.out" >/dev/null
 test ! -e "$setup_home/.config/wayexpand/expansions.toml"
 if grep -E 'readable /dev/input|no readable keyboard' "$test_root/setup-maximum.out" >/dev/null; then
     printf '%s\n' 'maximum setup reported device access before consent' >&2

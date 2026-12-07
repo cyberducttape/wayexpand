@@ -6,7 +6,7 @@
 //! an engine whose layout is `default`).
 
 use crate::services::{ServiceInventory, UnitState, UserService};
-use crate::setup::{enable_user_service, evdev_consent_marker, run_setup_command};
+use crate::setup::{enable_user_service, require_evdev_consent, run_setup_command};
 use crate::*;
 use sha2::{Digest, Sha256};
 use std::{
@@ -2733,23 +2733,12 @@ fn preflight(options: IbusSetupOptions, inventory: &ServiceInventory) -> Result<
         if !inventory.installed(UserService::Evdev) {
             bail!("wayexpand-evdev.service is not installed; reinstall WayExpand, then rerun setup with --terminals");
         }
-        let marker = evdev_consent_marker()
-            .context("cannot locate the evdev consent marker: HOME is not set")?;
-        if !marker.exists() {
-            let follow_up = if options.evdev_apps {
-                "wayexpand setup --backend ibus --evdev-apps"
-            } else {
-                "wayexpand setup --backend ibus --terminals"
-            };
-            bail!(
-                "evdev fallback reads every keystroke (matching is restricted to configured terminal_apps and raw_capture_apps).\n\
-                 After reviewing docs/BACKENDS_SENSITIVE_FIELDS.md, accept that with:\n  \
-                 install -d -m 0700 {}\n  install -m 0600 /dev/null {}\n\
-                 then rerun `{follow_up}`. Nothing was changed.",
-                marker.parent().unwrap_or(&marker).display(),
-                marker.display()
-            );
-        }
+        let next_step = if options.evdev_apps {
+            "wayexpand setup --backend ibus --evdev-apps"
+        } else {
+            "wayexpand setup --backend ibus --terminals"
+        };
+        require_evdev_consent(next_step)?;
         if keep_terminals {
             step("Keeping the app-scoped evdev fallback set up earlier (wayexpand-evdev.service)");
         }
@@ -2847,11 +2836,7 @@ pub(crate) fn configure_evdev_apps_only(
     if !inventory.installed(UserService::Evdev) {
         bail!("wayexpand-evdev.service is not installed; reinstall WayExpand before enabling the browser fallback");
     }
-    let marker = evdev_consent_marker()
-        .context("cannot locate the evdev consent marker: HOME is not set")?;
-    if !marker.exists() {
-        bail!("evdev browser matching requires the existing raw-capture consent marker. Review docs/BACKENDS_SENSITIVE_FIELDS.md, then use the consent instructions from `wayexpand setup --backend evdev`; no changes were made.");
-    }
+    require_evdev_consent("wayexpand setup --backend evdev --evdev-apps")?;
 
     let active_config = Config::load(default_config_path())?;
     if active_config.settings.compatibility_mode == wayexpand_core::CompatibilityMode::Off {

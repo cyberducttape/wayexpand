@@ -536,7 +536,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             std::io::stdin().is_terminal(),
         )
     {
-        crate::setup::require_evdev_consent()?;
+        crate::setup::require_evdev_consent("wayexpand setup --mode maximum --apply")?;
     }
     if setup_should_stop_for_no_automatic_route(
         &automatic.backend,
@@ -667,7 +667,11 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // recovery inside start_route_service() is too late for those paths.
     let setup_lock = crate::setup_transaction::acquire_recovered_setup_lock()?;
     if backend == "evdev" {
-        crate::setup::require_evdev_consent()?;
+        crate::setup::require_evdev_consent(if evdev_apps {
+            "wayexpand setup --backend evdev --evdev-apps"
+        } else {
+            "wayexpand setup --backend evdev"
+        })?;
     }
     if let Some(blocker) = gnome_shell_blocker {
         eprintln!("SETUP RESULT: ACTION REQUIRED");

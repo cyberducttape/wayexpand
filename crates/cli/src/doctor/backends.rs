@@ -28,7 +28,10 @@ pub(crate) fn print_evdev_consent_diagnostics() -> bool {
     match crate::setup::evdev_consent_marker() {
         Some(marker) if marker.exists() => true,
         marker => {
-            println!("evdev service: enabled but inert; its consent marker is missing");
+            println!(
+                "{}: evdev service is enabled but inert because its raw-capture consent marker is missing",
+                crate::setup::EVDEV_CONSENT_REQUIRED
+            );
             let legacy = crate::setup::legacy_evdev_consent_marker()
                 .filter(|legacy| Some(legacy) != marker.as_ref() && legacy.exists());
             match (&marker, legacy) {
