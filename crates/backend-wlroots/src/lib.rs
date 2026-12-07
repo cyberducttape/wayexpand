@@ -32,6 +32,7 @@ const BACKEND_NAME: &str = "wlroots-virtual-keyboard";
 // protocol's `key` request carries Linux evdev codes, which every client
 // turns back into XKB keycodes by adding 8; `wire_keycode` does the reverse.
 const XKB_EVDEV_OFFSET: u32 = 8;
+const BACKSPACE_EVDEV_KEYCODE: u32 = 14;
 // XKB keycode 8 would go out as evdev 0 (KEY_RESERVED), so the fixed keys
 // start at 9.
 const BACKSPACE_KEYCODE: u32 = 9;
@@ -86,6 +87,20 @@ pub enum WlrootsError {
     Transport(String),
     #[error("output interrupted by a failed safety checkpoint: {0}")]
     Interrupted(String),
+    #[error("raw key-event output supports only unmodified Backspace")]
+    UnsupportedKeyEvent,
+}
+
+fn validate_raw_key_event(keycode: u32, modifiers: Modifiers) -> Result<(), WlrootsError> {
+    if keycode != BACKSPACE_EVDEV_KEYCODE
+        || modifiers.ctrl
+        || modifiers.alt
+        || modifiers.shift
+        || modifiers.super_key
+    {
+        return Err(WlrootsError::UnsupportedKeyEvent);
+    }
+    Ok(())
 }
 
 impl WlrootsError {
@@ -646,10 +661,11 @@ impl TextInjector for WlrootsInjector {
     fn inject_key_event(
         &mut self,
         keycode: u32,
-        _modifiers: Modifiers,
+        modifiers: Modifiers,
         state: KeyEventState,
     ) -> Result<(), InjectorError> {
         let result = (|| {
+            validate_raw_key_event(keycode, modifiers)?;
             self.send_minimal_keymap()?;
             self.keyboard.key(
                 0,
@@ -748,6 +764,25 @@ mod tests {
         {
             assert_eq!(erase_grapheme_count(grapheme), 1, "{grapheme:?}");
         }
+    }
+
+    #[test]
+    fn raw_key_event_support_is_limited_to_unmodified_backspace() {
+        assert!(validate_raw_key_event(BACKSPACE_EVDEV_KEYCODE, Modifiers::default()).is_ok());
+        assert!(matches!(
+            validate_raw_key_event(30, Modifiers::default()),
+            Err(WlrootsError::UnsupportedKeyEvent)
+        ));
+        assert!(matches!(
+            validate_raw_key_event(
+                BACKSPACE_EVDEV_KEYCODE,
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                }
+            ),
+            Err(WlrootsError::UnsupportedKeyEvent)
+        ));
     }
 
     #[test]
