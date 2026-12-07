@@ -531,14 +531,13 @@ fn start_route_service(
                 .context("cannot locate the systemd user directory")?;
             let scope_path = crate::setup_ibus::terminal_drop_in()
                 .context("cannot locate the systemd user directory")?;
-            transaction.record_managed_files(&[output_path.clone(), scope_path.clone()])?;
-            if let Some(parent) = output_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(
-                output_path,
-                crate::setup_ibus::render_evdev_output_drop_in(expected_backend),
-            )?;
+            let output_contents =
+                crate::setup_ibus::render_evdev_output_drop_in(expected_backend).into_bytes();
+            transaction.record_managed_files(&[
+                (output_path.clone(), Some(output_contents.clone())),
+                (scope_path.clone(), None),
+            ])?;
+            crate::setup_transaction::write_managed_file(&output_path, &output_contents)?;
             // A global route must not inherit an older application-scope
             // restriction; the prior file is in the durable route journal.
             match std::fs::remove_file(scope_path) {

@@ -129,6 +129,7 @@ pub(crate) enum Step {
 pub(crate) struct ManagedFileState {
     path: PathBuf,
     contents: Option<Vec<u8>>,
+    expected_after: Option<Vec<u8>>,
     mode: u32,
 }
 
@@ -832,9 +833,12 @@ impl RouteTransaction {
     /// Snapshot service drop-ins before changing them. The paths are fixed by
     /// setup code; contents and mode are retained so crash recovery restores
     /// the exact prior output selection and application scope.
-    pub(crate) fn record_managed_files(&mut self, paths: &[PathBuf]) -> Result<()> {
+    pub(crate) fn record_managed_files(
+        &mut self,
+        changes: &[(PathBuf, Option<Vec<u8>>)],
+    ) -> Result<()> {
         check_cancelled()?;
-        self.journal.managed_files = capture_managed_files(paths)?;
+        self.journal.managed_files = capture_managed_files(changes)?;
         self.journal.steps.push(Step::ManagedFilesChanged);
         write_journal_at(&self.path, &self.journal)
     }
@@ -910,28 +914,71 @@ impl RouteTransaction {
     }
 }
 
-fn capture_managed_files(paths: &[PathBuf]) -> Result<Vec<ManagedFileState>> {
-    paths
+fn capture_managed_files(changes: &[(PathBuf, Option<Vec<u8>>)]) -> Result<Vec<ManagedFileState>> {
+    changes
         .iter()
-        .map(|path| {
-            let (contents, mode) = match fs::read(path) {
-                Ok(contents) => {
-                    let mode = fs::metadata(path)?.permissions().mode() & 0o777;
-                    (Some(contents), mode)
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, 0o600),
+        .map(|(path, expected_after)| {
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
+                Ok(_) => anyhow::bail!(
+                    "managed route file {} is not a regular file",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("cannot snapshot {}", path.display()))
+                    return Err(error).with_context(|| format!("cannot inspect {}", path.display()))
                 }
+            };
+            let contents = match metadata {
+                Some(ref metadata) if metadata.len() <= 1024 * 1024 => Some(fs::read(path)?),
+                Some(_) => anyhow::bail!(
+                    "managed route file {} exceeds the setup transaction limit",
+                    path.display()
+                ),
+                None => None,
             };
             Ok(ManagedFileState {
                 path: path.clone(),
                 contents,
-                mode,
+                expected_after: expected_after.clone(),
+                mode: metadata.map_or(0o600, |metadata| metadata.permissions().mode() & 0o777),
             })
         })
         .collect()
+}
+
+pub(crate) fn write_managed_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("managed file has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
+        Ok(_) => bail!(
+            "managed route file {} is not a regular file",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()))
+        }
+    };
+    let mode = metadata.map_or(0o644, |metadata| metadata.permissions().mode() & 0o777);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = parent.join(format!(".wayexpand-setup-{}-{nonce}", std::process::id()));
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(mode)
+        .open(&temporary)?;
+    output.write_all(contents)?;
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(mode))?;
+    output.sync_all()?;
+    fs::rename(&temporary, path)?;
+    sync_directory(parent)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1053,6 +1100,29 @@ fn roll_back_journal_at(
 
 fn restore_managed_files(files: &[ManagedFileState]) -> Result<()> {
     for file in files {
+        let current = match fs::symlink_metadata(&file.path) {
+            Ok(metadata) if metadata.file_type().is_file() && metadata.len() <= 1024 * 1024 => {
+                Some(fs::read(&file.path)?)
+            }
+            Ok(_) => bail!(
+                "managed route file {} changed type during setup; leaving it untouched",
+                file.path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot inspect {}", file.path.display()))
+            }
+        };
+        if current == file.contents {
+            continue;
+        }
+        if current != file.expected_after {
+            bail!(
+                "managed route file {} changed after setup; leaving the newer contents untouched",
+                file.path.display()
+            );
+        }
         let Some(contents) = &file.contents else {
             match fs::remove_file(&file.path) {
                 Ok(()) => {}
@@ -1315,28 +1385,65 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let output = directory.join("20-output-backend.conf");
         let scope = directory.join("30-terminal-apps-only.conf");
+        let created = directory.join("new-output.conf");
         let original = b"[Service]\nEnvironment=WAYEXPAND_BACKEND=libei\n";
+        let original_scope = b"[Service]\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n";
+        let replacement = b"[Service]\nEnvironment=WAYEXPAND_BACKEND=uinput\n";
         fs::write(&output, original).unwrap();
+        fs::write(&scope, original_scope).unwrap();
         fs::set_permissions(&output, fs::Permissions::from_mode(0o640)).unwrap();
-        let snapshots = capture_managed_files(&[output.clone(), scope.clone()]).unwrap();
-        fs::write(
-            &output,
-            b"[Service]\nEnvironment=WAYEXPAND_BACKEND=uinput\n",
-        )
+        let snapshots = capture_managed_files(&[
+            (output.clone(), Some(replacement.to_vec())),
+            (scope.clone(), None),
+            (created.clone(), Some(replacement.to_vec())),
+        ])
         .unwrap();
+        let mut interrupted = journal(Vec::new(), &[Step::ManagedFilesChanged]);
+        interrupted.managed_files = snapshots;
+        let interrupted: RouteJournal =
+            serde_json::from_slice(&serde_json::to_vec(&interrupted).unwrap()).unwrap();
+        assert!(interrupted
+            .reversals()
+            .contains(&Reversal::RestoreManagedFiles));
+        write_managed_file(&output, replacement).unwrap();
+        write_managed_file(&created, replacement).unwrap();
         fs::write(
             &scope,
             b"[Service]\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n",
         )
         .unwrap();
-        restore_managed_files(&snapshots).unwrap();
+        restore_managed_files(&interrupted.managed_files).unwrap();
 
         assert_eq!(fs::read(&output).unwrap(), original);
         assert_eq!(
             fs::metadata(&output).unwrap().permissions().mode() & 0o777,
             0o640
         );
-        assert!(!scope.exists());
+        assert_eq!(fs::read(&scope).unwrap(), original_scope);
+        assert!(!created.exists());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn rollback_preserves_a_drop_in_changed_by_the_user_after_setup_started() {
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-managed-file-conflict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("20-output-backend.conf");
+        let original = b"original";
+        let expected = b"uinput";
+        fs::write(&path, original).unwrap();
+        let snapshots = capture_managed_files(&[(path.clone(), Some(expected.to_vec()))]).unwrap();
+        fs::write(&path, b"user edit").unwrap();
+
+        assert!(restore_managed_files(&snapshots).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"user edit");
         let _ = fs::remove_dir_all(directory);
     }
 
