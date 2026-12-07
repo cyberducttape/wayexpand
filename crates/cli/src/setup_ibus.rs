@@ -3244,6 +3244,10 @@ pub(crate) fn repair_gnome_input_source() -> Result<()> {
     if !wayexpand_backend_ibus::engine_available() {
         bail!("the WayExpand IBus engine is not registered; run `wayexpand setup --backend ibus` first");
     }
+    // This command changes both the persistent GNOME source list and the
+    // active session source. Serialize it with route setup and recover an
+    // interrupted setup before taking the rollback snapshot.
+    let _setup_lock = crate::setup_transaction::acquire_recovered_setup_lock()?;
     // `ibus engine` can print the active default-layout engine and still exit
     // nonzero; use the route probe for WayExpand before relying on exit status.
     let previous_engine = if wayexpand_backend_ibus::global_engine_selected() {

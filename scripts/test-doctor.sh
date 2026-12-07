@@ -7,7 +7,24 @@ project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 # be group-writable on developer machines and would correctly fail that check.
 test_tmp_root=${HOME:?HOME must be set for doctor integration tests}
 test_root=$(mktemp -d "$test_tmp_root/wayexpand-doctor-test.XXXXXX")
-trap 'rm -rf "$test_root"' EXIT INT TERM
+cleanup() {
+    result=$?
+    trap - EXIT INT TERM
+    if [ "$result" -ne 0 ]; then
+        printf '%s\n' "doctor integration artifacts retained at: $test_root" >&2
+        for output in "$test_root"/*.out "$test_root"/*.json; do
+            [ -f "$output" ] || continue
+            printf '\n--- %s ---\n' "${output##*/}" >&2
+            cat "$output" >&2
+        done
+    else
+        rm -rf "$test_root"
+    fi
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 config_path="$test_root/expansions.toml"
 printf '%s\n' \
@@ -126,9 +143,26 @@ if HOME="$setup_home" XDG_CONFIG_HOME="$setup_home/.config" \
     printf '%s\n' 'setup enabled evdev without the consent marker' >&2
     exit 1
 fi
+grep -F 'WX-SETUP-EVDEV-CONSENT-001' "$test_root/setup-evdev.out" >/dev/null
 grep -F 'evdev-sensitive-fields-ack' "$test_root/setup-evdev.out" >/dev/null
+test ! -e "$setup_home/.config/wayexpand/expansions.toml"
 if grep -F 'Enabled and started' "$test_root/setup-evdev.out" >/dev/null; then
     printf '%s\n' 'setup reported starting evdev without the consent marker' >&2
+    exit 1
+fi
+
+# Consent must be the first blocker for an applying maximum-mode route, even
+# on CI hosts where no /dev/input keyboard is readable.
+if HOME="$setup_home" XDG_CONFIG_HOME="$setup_home/.config" \
+    "$project_dir/target/debug/wayexpand" setup --mode maximum --apply \
+    >"$test_root/setup-maximum.out" 2>&1; then
+    printf '%s\n' 'maximum setup proceeded without explicit raw-capture consent' >&2
+    exit 1
+fi
+grep -F 'WX-SETUP-EVDEV-CONSENT-001' "$test_root/setup-maximum.out" >/dev/null
+test ! -e "$setup_home/.config/wayexpand/expansions.toml"
+if grep -E 'readable /dev/input|no readable keyboard' "$test_root/setup-maximum.out" >/dev/null; then
+    printf '%s\n' 'maximum setup reported device access before consent' >&2
     exit 1
 fi
 
