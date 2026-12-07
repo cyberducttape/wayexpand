@@ -571,7 +571,9 @@ fn roll_back_cancelled(
 pub(crate) fn expected_setup_route(
     source: &str,
 ) -> Result<crate::setup_service::ExpectedSetupRoute> {
-    expected_setup_route_with_backend(source, None)
+    let capabilities = wayexpand_backend_selection::probe_capabilities();
+    let requested_output = std::env::var("WAYEXPAND_BACKEND").ok();
+    expected_setup_route_for(source, &capabilities, requested_output.as_deref())
 }
 
 pub(crate) fn expected_setup_route_with_backend(
@@ -579,11 +581,20 @@ pub(crate) fn expected_setup_route_with_backend(
     expected_backend: Option<&str>,
 ) -> Result<crate::setup_service::ExpectedSetupRoute> {
     let capabilities = wayexpand_backend_selection::probe_capabilities();
+    expected_setup_route_for(source, &capabilities, expected_backend)
+}
+
+fn expected_setup_route_for(
+    source: &str,
+    capabilities: &wayexpand_backend_selection::Capabilities,
+    requested_output: Option<&str>,
+) -> Result<crate::setup_service::ExpectedSetupRoute> {
     let injection = match source {
         "input-method" => "input-method-v2",
-        "evdev" => expected_backend.unwrap_or_else(|| {
-            wayexpand_backend_selection::default_evdev_output(&capabilities).name()
-        }),
+        "evdev" => {
+            wayexpand_backend_selection::resolve_evdev_output(capabilities, requested_output)?
+                .name()
+        }
         _ => bail!("setup cannot resolve expected output for source {source:?}"),
     };
     let backend = wayexpand_backend_selection::injection_status_label(injection);
@@ -610,8 +621,24 @@ pub(crate) fn expected_setup_route_with_backend(
 
 #[cfg(test)]
 mod timeout_tests {
-    use super::{setup_command_timeout, verify_route_trial};
+    use super::{expected_setup_route_for, setup_command_timeout, verify_route_trial};
     use std::time::Duration;
+
+    #[test]
+    fn readiness_uses_the_explicit_evdev_output_backend() {
+        let capabilities = wayexpand_backend_selection::Capabilities {
+            compositor: wayexpand_backend_selection::Compositor::Sway,
+            has_dev_input: true,
+            has_virtual_keyboard: true,
+            ..Default::default()
+        };
+        let route = expected_setup_route_for("evdev", &capabilities, Some("libei")).unwrap();
+        assert_eq!(route.backend, "libei");
+        assert_eq!(
+            route.route_id,
+            wayexpand_backend_selection::route_id_for("evdev", "libei")
+        );
+    }
 
     #[test]
     fn setup_deadlines_follow_operation_cost() {
