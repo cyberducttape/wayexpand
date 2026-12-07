@@ -161,6 +161,59 @@ fn focused_scope_finding(
     }
 }
 
+fn is_ibus_evdev_companion(
+    ibus: wayexpand_backend_ibus::chain::IbusReadiness,
+    daemon: &serde_json::Value,
+) -> bool {
+    ibus.selected
+        && ibus.engine_running
+        && daemon.get("source").and_then(serde_json::Value::as_str) == Some("evdev")
+        && daemon
+            .get("terminal_apps_only")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
+fn matching_unavailable_finding(
+    daemon: &serde_json::Value,
+    ibus_evdev_companion: bool,
+) -> Option<DiagnosticFinding> {
+    if daemon
+        .get("route_available")
+        .and_then(serde_json::Value::as_bool)
+        != Some(false)
+        && daemon
+            .get("matching_available")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+    {
+        return None;
+    }
+    let reason = daemon
+        .get("matching_unavailable_reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("route reports matching unavailable");
+    if ibus_evdev_companion {
+        Some(finding(
+            "WX-INPUT-001",
+            Severity::Warning,
+            Component::Input,
+            "The optional terminal fallback cannot match this focused application",
+            [reason],
+            ["IBus remains selected for fields it can safely handle. For this terminal, use Quick Picker or restore a verified terminal application identity; keep the application allowlist in place."],
+        ))
+    } else {
+        Some(finding(
+            "WX-INPUT-001",
+            Severity::Error,
+            Component::Input,
+            "The active capture route cannot currently match text",
+            [reason],
+            ["Run `wayexpand explain-backend` and inspect the active route's layout and capture requirements."],
+        ))
+    }
+}
+
 fn compositor_focus_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding> {
     match daemon
         .get("window_tracker_identity_source")
@@ -416,9 +469,8 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
         findings.push(ibus_field_cannot_replace_finding());
     }
     if let Some(daemon) = &daemon {
-        let ibus_engine_owns_primary_route =
-            ibus_readiness.selected && ibus_readiness.engine_running;
-        if let Some(scope_finding) = focused_scope_finding(daemon, ibus_engine_owns_primary_route) {
+        let ibus_evdev_companion = is_ibus_evdev_companion(ibus_readiness, daemon);
+        if let Some(scope_finding) = focused_scope_finding(daemon, ibus_evdev_companion) {
             findings.push(scope_finding);
         }
         let route_state = daemon.get("state").and_then(serde_json::Value::as_str);
@@ -436,23 +488,8 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
                 ["Review the expected desktop portal prompt; run `wayexpand backend test --injection` to request a harmless test session."],
             ));
         }
-        if daemon
-            .get("route_available")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false)
-            || daemon
-                .get("matching_available")
-                .and_then(serde_json::Value::as_bool)
-                == Some(false)
-        {
-            findings.push(finding(
-                "WX-INPUT-001",
-                Severity::Error,
-                Component::Input,
-                "The active capture route cannot currently match text",
-                [daemon.get("matching_unavailable_reason").and_then(serde_json::Value::as_str).unwrap_or("route reports matching unavailable")],
-                ["Run `wayexpand explain-backend` and inspect the active route's layout and capture requirements."],
-            ));
+        if let Some(finding) = matching_unavailable_finding(daemon, ibus_evdev_companion) {
+            findings.push(finding);
         }
         if !crate::doctor::status::daemon_build_matches(
             daemon
@@ -986,8 +1023,8 @@ mod tests {
     use super::{
         compositor_focus_finding, concise_summary, focused_scope_finding,
         ibus_field_cannot_replace_finding, ipc_window_tracker_environment_finding,
-        kwin_bridge_finding, wayfire_input_method_finding, wayfire_layer_focus_finding, Component,
-        Severity,
+        is_ibus_evdev_companion, kwin_bridge_finding, matching_unavailable_finding,
+        wayfire_input_method_finding, wayfire_layer_focus_finding, Component, Severity,
     };
     use wayexpand_backend_ibus::chain::{IbusCheck, IbusCheckState};
 
@@ -1324,17 +1361,31 @@ mod tests {
 
     #[test]
     fn ibus_companion_focus_problem_is_a_warning_not_the_primary_route_error() {
-        let companion = focused_scope_finding(
-            &serde_json::json!({
-                "terminal_apps_only": true,
-                "capture_app_scope_state": "unknown",
-                "window_process_identity_state": "compositor-process-id"
-            }),
-            true,
-        )
-        .unwrap();
+        let daemon = serde_json::json!({
+            "source": "evdev",
+            "terminal_apps_only": true,
+            "capture_app_scope_state": "unknown",
+            "window_process_identity_state": "compositor-process-id",
+            "route_available": true,
+            "matching_available": false,
+            "matching_unavailable_reason": "application_scope_unknown"
+        });
+        let ibus = wayexpand_backend_ibus::chain::IbusReadiness {
+            selected: true,
+            engine_running: true,
+            ..Default::default()
+        };
+        assert!(is_ibus_evdev_companion(ibus, &daemon));
+
+        let companion = focused_scope_finding(&daemon, true).unwrap();
         assert_eq!(companion.id, "WX-EVDEV-FOCUS-006");
         assert_eq!(companion.severity, Severity::Warning);
+        let matching = matching_unavailable_finding(&daemon, true).unwrap();
+        assert_eq!(matching.id, "WX-INPUT-001");
+        assert_eq!(matching.severity, Severity::Warning);
+
+        let primary_route_blocker = matching_unavailable_finding(&daemon, false).unwrap();
+        assert_eq!(primary_route_blocker.severity, Severity::Error);
 
         let summary = concise_summary(&serde_json::json!({
             "configuration":{"valid":true},
@@ -1342,7 +1393,8 @@ mod tests {
             "output":{"insertion_mode":"ibus"},
             "findings":[
                 {"id":"WX-IBUS-008","severity":"warning","summary":"This text field does not let WayExpand safely replace the trigger","suggested_actions":["Try another text field"]},
-                serde_json::to_value(companion).unwrap()
+                serde_json::to_value(companion).unwrap(),
+                serde_json::to_value(matching).unwrap()
             ]
         }));
         assert!(summary.contains("does not let WayExpand safely replace the trigger"));
