@@ -210,6 +210,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut sync_session = false;
     let mut session_integration_status = false;
     let mut recover = false;
+    let mut clear_experimental_settings = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--check" => check_only = true,
@@ -221,6 +222,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--remove-session-integration" => remove_session_integration = true,
             "--sync-session" => sync_session = true,
             "--session-integration-status" => session_integration_status = true,
+            "--clear-experimental-settings" => clear_experimental_settings = true,
             "--recover" => recover = true,
             "--terminals" => terminals = true,
             "--evdev-apps" => evdev_apps = true,
@@ -248,7 +250,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --recover]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --recover]"
                 )
             }
         }
@@ -259,6 +261,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         sync_session,
         session_integration_status,
         recover,
+        clear_experimental_settings,
     ];
     if session_integration_modes
         .iter()
@@ -290,6 +293,17 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     }
     if session_integration_status {
         crate::setup_service::print_login_integration_status();
+        return Ok(());
+    }
+    if clear_experimental_settings {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        if crate::setup_service::clear_persistent_experimental_setting()? {
+            println!("Removed the saved experimental virtual-keyboard opt-in. It will stay disabled after the next login refresh if your session does not export WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1.");
+            println!("The current daemon keeps its startup setting until it is restarted. This command did not change its running route.");
+        } else {
+            println!("No saved experimental virtual-keyboard opt-in was present.");
+        }
         return Ok(());
     }
     if persist_session_integration {
