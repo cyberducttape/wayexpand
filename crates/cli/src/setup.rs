@@ -374,7 +374,7 @@ fn require_evdev_consent_at(marker: &Path, next_step: &str) -> Result<()> {
         "{EVDEV_CONSENT_REQUIRED}: wayexpand-evdev.service only starts after you accept that raw capture observes every key, including keys typed into password fields.\n\
          Review docs/BACKENDS_SENSITIVE_FIELDS.md, then create the consent marker and rerun `{next_step}`:\n  \
          install -d -m 0700 {}\n  install -m 0600 /dev/null {}",
-        marker.parent().unwrap_or(&marker).display(),
+        marker.parent().unwrap_or(marker).display(),
         marker.display()
     );
 }

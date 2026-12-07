@@ -119,8 +119,23 @@ impl ServedRoute {
                 && now.connected
                 && now.output_available
                 && now.config_ok
+                && matching_ready_or_waiting_on_application_scope(status)
         })
     }
+}
+
+fn matching_ready_or_waiting_on_application_scope(status: &wayexpand_core::DaemonStatus) -> bool {
+    matches!(
+        (
+            status.bool_field("matching_available"),
+            status.field("matching_unavailable_reason"),
+        ),
+        (Some(true), Some("none"))
+            | (
+                Some(false),
+                Some("application_scope_unknown" | "application_scope_denied")
+            )
+    )
 }
 
 /// A change setup has started to make. Each is journaled before it is made,
@@ -1304,7 +1319,14 @@ pub(crate) fn accept_unverified_trial(_lock: &SetupLock) -> Result<bool> {
 /// route that has not passed a real insertion test.
 pub(crate) fn rollback_unverified_trial(_lock: &SetupLock) -> Result<bool> {
     let path = journal_path()?;
-    let Some(journal) = read_journal_at(&path)? else {
+    rollback_unverified_trial_at(&path, roll_back_journal_at)
+}
+
+fn rollback_unverified_trial_at(
+    path: &Path,
+    rollback: impl FnOnce(&Path, &RouteJournal, RollbackContext) -> Result<RollbackOutcome>,
+) -> Result<bool> {
+    let Some(journal) = read_journal_at(path)? else {
         return Ok(false);
     };
     if !journal.committed || !journal.unverified_trial {
@@ -1314,12 +1336,12 @@ pub(crate) fn rollback_unverified_trial(_lock: &SetupLock) -> Result<bool> {
     // journal before changing system state. If rollback itself is killed or
     // only partially succeeds, ordinary `--recover` must resume it instead
     // of mistaking the record for a still-committed trial.
-    let rolling_back = mark_unverified_trial_rollback(&path, journal)?;
+    let rolling_back = mark_unverified_trial_rollback(path, journal)?;
     println!("Restoring the route that was active before the unverified setup trial.");
-    // This is an explicit rollback in the current process, not recovery after
-    // a crash. Restore the captured environment unless we can positively
-    // establish that the graphical session changed since the trial began.
-    roll_back_journal_at(&path, &rolling_back, RollbackContext::Immediate)?;
+    // This command runs after the original setup process. The retained trial
+    // journal may outlive a login or reboot, so restore session variables
+    // only when the recorded and current session identities match.
+    rollback(path, &rolling_back, RollbackContext::InterruptedRecovery)?;
     Ok(true)
 }
 
@@ -1563,6 +1585,45 @@ mod tests {
     }
 
     #[test]
+    fn retained_trial_rollback_does_not_restore_unknown_session_environment() {
+        use std::cell::Cell;
+
+        let mut transaction = journal(
+            vec![state("wayexpand-input-method.service", "enabled", true)],
+            &[Step::EnvironmentChanged, Step::TargetRestarted],
+        );
+        transaction.committed = true;
+        transaction.unverified_trial = true;
+        transaction.trial_route = Some(served());
+        transaction.session_identity = None;
+        let directory = scratch("retained-trial-session");
+        let path = directory.join("journal.json");
+        write_journal_at(&path, &transaction).unwrap();
+        let current = SessionIdentity {
+            boot_id: None,
+            session_id: None,
+            session_type: None,
+            runtime_dir: None,
+            wayland_display: None,
+            display: None,
+            compositor_signature: None,
+            sockets: BTreeMap::new(),
+        };
+        let observed_safe_plan = Cell::new(false);
+        assert!(rollback_unverified_trial_at(&path, |_, journal, context| {
+            let plan = recovery_plan(journal, &current, true, context);
+            observed_safe_plan.set(
+                !plan.restore_environment
+                    && !plan.reversals.contains(&Reversal::RestoreEnvironment),
+            );
+            Ok(RollbackOutcome::Restored)
+        })
+        .unwrap());
+        assert!(observed_safe_plan.get());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn immediate_rollback_preserves_new_session_environment_on_positive_change() {
         let mut transaction = journal(
             vec![state("wayexpand-input-method.service", "enabled", true)],
@@ -1662,7 +1723,7 @@ mod tests {
         );
     }
 
-    const READY: &str = "source=evdev\nroute_id=kde-evdev-libei\nbackend=libei\nstate=connected\nroute_available=true\nmatching_available=true\nconfig_state=ok\nconfig_active_path=/home/u/.config/wayexpand/expansions.toml\ndaemon_commit=0123456789ab\ndaemon_version=1.3.7-dev+0123456789ab\n";
+    const READY: &str = "source=evdev\nroute_id=kde-evdev-libei\nbackend=libei\nstate=connected\nroute_available=true\nmatching_available=true\nmatching_unavailable_reason=none\nconfig_state=ok\nconfig_active_path=/home/u/.config/wayexpand/expansions.toml\ndaemon_commit=0123456789ab\ndaemon_version=1.3.7-dev+0123456789ab\n";
 
     fn served() -> ServedRoute {
         ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(READY)).unwrap()
@@ -1720,6 +1781,37 @@ mod tests {
                 &READY.replace("route_id=kde-evdev-libei", "route_id=input-method-v2")
             ))
         );
+    }
+
+    #[test]
+    fn accepting_trial_allows_only_healthy_matching_or_application_scope_wait() {
+        for reason in ["application_scope_unknown", "application_scope_denied"] {
+            let scoped = READY
+                .replace("matching_available=true", "matching_available=false")
+                .replace(
+                    "matching_unavailable_reason=none",
+                    &format!("matching_unavailable_reason={reason}"),
+                );
+            assert!(served().still_served_by(&wayexpand_core::DaemonStatus::parse(&scoped)));
+        }
+
+        for reason in [
+            "paused",
+            "replacement_not_admitted",
+            "organization_policy_route_incompatible",
+            "keyboard_layout_unavailable",
+        ] {
+            let blocked = READY
+                .replace("matching_available=true", "matching_available=false")
+                .replace(
+                    "matching_unavailable_reason=none",
+                    &format!("matching_unavailable_reason={reason}"),
+                );
+            assert!(
+                !served().still_served_by(&wayexpand_core::DaemonStatus::parse(&blocked)),
+                "{reason} must keep the rollback snapshot"
+            );
+        }
     }
 
     #[test]
