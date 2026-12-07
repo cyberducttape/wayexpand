@@ -583,7 +583,7 @@ pub(crate) fn expected_setup_route_with_backend(
     expected_setup_route_for(source, &capabilities, expected_backend)
 }
 
-fn expected_setup_route_for(
+pub(crate) fn expected_setup_route_for(
     source: &str,
     capabilities: &wayexpand_backend_selection::Capabilities,
     requested_output: Option<&str>,

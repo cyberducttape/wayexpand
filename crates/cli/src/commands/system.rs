@@ -157,6 +157,7 @@ pub(crate) fn existing_setup_backend_from_status(
         response,
         policy,
         wayexpand_backend_ibus::global_engine_selected,
+        setup_backend_allowed,
     )
 }
 
@@ -164,6 +165,7 @@ fn existing_setup_backend_with(
     response: &str,
     policy: &OrganizationPolicy,
     ibus_selected: impl FnOnce() -> bool,
+    backend_allowed: impl Fn(&OrganizationPolicy, &str) -> bool,
 ) -> Option<&'static str> {
     let status = wayexpand_core::DaemonStatus::parse(response);
     if status.status_schema() != Some(CONTROL_STATUS_SCHEMA) || !status.field_is_unique("source") {
@@ -176,7 +178,7 @@ fn existing_setup_backend_with(
         // keeps the companion.
         "evdev"
             if status.bool_field("terminal_apps_only") == Some(true)
-                && setup_backend_allowed(policy, "ibus")
+                && backend_allowed(policy, "ibus")
                 && ibus_selected() =>
         {
             "ibus"
@@ -189,7 +191,7 @@ fn existing_setup_backend_with(
         "stdin" => return None,
         _ => return None,
     };
-    setup_backend_allowed(policy, backend).then_some(backend)
+    backend_allowed(policy, backend).then_some(backend)
 }
 
 pub(crate) fn setup_command(mut args: Args) -> Result<()> {
@@ -1716,6 +1718,10 @@ mod existing_route_tests {
     use super::existing_setup_backend_with;
     use wayexpand_core::{OrganizationPolicy, CONTROL_STATUS_SCHEMA};
 
+    fn backend_allowed(_: &OrganizationPolicy, _: &str) -> bool {
+        true
+    }
+
     #[test]
     fn scoped_evdev_beside_selected_ibus_is_repaired_as_the_ibus_route() {
         let policy = OrganizationPolicy::default();
@@ -1724,17 +1730,17 @@ mod existing_route_tests {
         );
         let global = format!("status_schema={CONTROL_STATUS_SCHEMA}\nsource=evdev\n");
         assert_eq!(
-            existing_setup_backend_with(&scoped, &policy, || true),
+            existing_setup_backend_with(&scoped, &policy, || true, backend_allowed),
             Some("ibus")
         );
         // A scoped evdev route set up without IBus stays the evdev route.
         assert_eq!(
-            existing_setup_backend_with(&scoped, &policy, || false),
+            existing_setup_backend_with(&scoped, &policy, || false, backend_allowed),
             Some("evdev")
         );
         // IBus is only consulted for an app-scoped daemon.
         assert_eq!(
-            existing_setup_backend_with(&global, &policy, || unreachable!()),
+            existing_setup_backend_with(&global, &policy, || unreachable!(), backend_allowed),
             Some("evdev")
         );
     }
