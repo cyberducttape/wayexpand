@@ -505,7 +505,24 @@ fn tempfile_keymap() -> Result<File, WlrootsError> {
 }
 
 fn create_minimal_keymap() -> Result<File, WlrootsError> {
-    let (keymap, _) = build_keymap(std::iter::empty())?;
+    let (mut keymap, _) = build_keymap(std::iter::empty())?;
+    // `inject_key_event` accepts Linux evdev codes. A BackSpace event is
+    // evdev 14, which clients decode as XKB keycode 22. Keep that physical
+    // key in the small map used by the E2E held-key path; the synthetic text
+    // map's reserved XKB keycode 9 is only for generated output.
+    let keycodes_end = keymap.find("\n };\nxkb_symbols").ok_or_else(|| {
+        WlrootsError::Transport("generated keymap has no keycodes section".into())
+    })?;
+    keymap.insert_str(keycodes_end, " <K22> = 22;\n");
+    let symbols_start = keymap
+        .find("xkb_symbols")
+        .map(|start| start + "xkb_symbols".len())
+        .ok_or_else(|| WlrootsError::Transport("generated keymap has no symbols section".into()))?;
+    let symbols_end = keymap[symbols_start..]
+        .find("\n };\n xkb_types")
+        .map(|index| symbols_start + index)
+        .ok_or_else(|| WlrootsError::Transport("generated keymap has no symbols section".into()))?;
+    keymap.insert_str(symbols_end, " key <K22> { [ BackSpace ] };\n");
     let mut file = tempfile_keymap()?;
     file.write_all(keymap.as_bytes())
         .map_err(WlrootsError::Keymap)?;
@@ -636,7 +653,10 @@ impl TextInjector for WlrootsInjector {
             self.send_minimal_keymap()?;
             self.keyboard.key(
                 0,
-                wire_keycode(keycode),
+                // TextInjector's low-level key-event API uses Linux evdev
+                // keycodes. Unlike generated XKB output keycodes above, the
+                // protocol request must not subtract the XKB offset.
+                keycode,
                 match state {
                     KeyEventState::Pressed => wl_keyboard::KeyState::Pressed.into(),
                     KeyEventState::Released => wl_keyboard::KeyState::Released.into(),
@@ -825,6 +845,26 @@ mod tests {
             0,
         );
         assert!(compiled.is_ok(), "generated XKB keymap must compile");
+    }
+
+    #[test]
+    fn minimal_keymap_decodes_raw_evdev_backspace() {
+        let mut file = create_minimal_keymap().unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert!(text.contains("<K22> = 22;"));
+        assert!(text.contains("key <K22> { [ BackSpace ] };"));
+        let result = xkbcommon_rs::Keymap::new_from_string(
+            xkbcommon_rs::Context::new(0).unwrap(),
+            &text,
+            xkbcommon_rs::KeymapFormat::TextV1,
+            0,
+        );
+        assert!(
+            result.is_ok(),
+            "minimal pass-through keymap: {:?}",
+            result.err()
+        );
     }
 
     #[test]
