@@ -876,6 +876,24 @@ fn concise_summary(report: &serde_json::Value) -> String {
                 .unwrap_or("A setup check needs attention."),
         );
         output.push('\n');
+        if primary["id"] == "WX-IBUS-008"
+            && findings.iter().any(|finding| {
+                finding["severity"] == "warning"
+                    && matches!(
+                        finding["id"].as_str(),
+                        Some("WX-INPUT-001")
+                            | Some("WX-EVDEV-FOCUS-001")
+                            | Some("WX-EVDEV-FOCUS-002")
+                            | Some("WX-EVDEV-FOCUS-003")
+                            | Some("WX-EVDEV-FOCUS-004")
+                            | Some("WX-EVDEV-FOCUS-006")
+                    )
+            })
+        {
+            output.push_str(
+                "The optional terminal route is also unavailable because WayExpand cannot verify that application's identity.\n",
+            );
+        }
         let action = primary["suggested_actions"]
             .as_array()
             .and_then(|actions| actions.first())
@@ -1398,6 +1416,7 @@ mod tests {
             ]
         }));
         assert!(summary.contains("does not let WayExpand safely replace the trigger"));
+        assert!(summary.contains("optional terminal route is also unavailable"));
         assert!(!summary.contains("KWin reported a compositor surface"));
     }
 }
