@@ -106,13 +106,20 @@ fn seat_matches_udev_result(selected: &str, properties: Result<&str, ErrorKind>)
     }
 }
 
-fn selected_seat_name(configured: Option<&str>) -> &str {
+fn selected_seat_name_from(configured: Option<&str>) -> &str {
     configured
         .filter(|seat| !seat.trim().is_empty())
         .unwrap_or("seat0")
 }
 
-fn belongs_to_selected_seat(path: &Path, selected: &str) -> bool {
+/// The seat used by both raw capture and output. Linux assigns newly created
+/// uinput devices to seat0 unless a compositor-specific integration moves
+/// them, which this backend does not currently perform.
+pub fn selected_seat_name() -> String {
+    selected_seat_name_from(std::env::var("WAYEXPAND_SEAT").ok().as_deref()).to_owned()
+}
+
+fn belongs_to_seat(path: &Path, selected: &str) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
@@ -124,6 +131,13 @@ fn belongs_to_selected_seat(path: &Path, selected: &str) -> bool {
         Ok(properties) => seat_matches_udev_result(selected, Ok(&properties)),
         Err(error) => seat_matches_udev_result(selected, Err(error.kind())),
     }
+}
+
+/// Whether an event node is assigned to the same seat as WayExpand's raw
+/// capture. Injection backends use this before reading keyboard state so an
+/// unrelated seat cannot suppress or alter output.
+pub fn device_belongs_to_selected_seat(path: &Path) -> bool {
+    belongs_to_seat(path, &selected_seat_name())
 }
 
 /// Discovery outcome, distinguishing "no keyboard hardware present" from
@@ -144,9 +158,9 @@ pub fn discover_keyboards() -> Discovery {
     // Match Wayland's automatic default-seat behavior. Reading every evdev
     // seat while injection targets one compositor seat could let another
     // user's keyboard trigger output into the selected seat's focused app.
-    let selected_seat = selected_seat_name(configured_seat.as_deref());
+    let selected_seat = selected_seat_name_from(configured_seat.as_deref());
     for (path, device) in evdev::enumerate() {
-        if !is_keyboard(&device) || !belongs_to_selected_seat(&path, selected_seat) {
+        if !is_keyboard(&device) || !belongs_to_seat(&path, selected_seat) {
             continue;
         }
         keyboards.push(KeyboardDevice { path, device });
@@ -180,15 +194,16 @@ pub fn discover_keyboards() -> Discovery {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_wayexpand_virtual_device, seat_matches, seat_matches_udev_result, selected_seat_name,
+        is_wayexpand_virtual_device, seat_matches, seat_matches_udev_result,
+        selected_seat_name_from,
     };
     use std::io::ErrorKind;
 
     #[test]
     fn evdev_capture_defaults_to_the_wayland_default_seat() {
-        assert_eq!(selected_seat_name(None), "seat0");
-        assert_eq!(selected_seat_name(Some("  ")), "seat0");
-        assert_eq!(selected_seat_name(Some("desk-seat")), "desk-seat");
+        assert_eq!(selected_seat_name_from(None), "seat0");
+        assert_eq!(selected_seat_name_from(Some("  ")), "seat0");
+        assert_eq!(selected_seat_name_from(Some("desk-seat")), "desk-seat");
     }
 
     #[test]
