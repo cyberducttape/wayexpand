@@ -9,6 +9,23 @@ test_tmp_root=${HOME:?HOME must be set for doctor integration tests}
 test_root=$(mktemp -d "$test_tmp_root/wayexpand-doctor-test.XXXXXX")
 trap 'rm -rf "$test_root"' EXIT INT TERM
 
+# This test checks configuration diagnostics, not the developer or CI
+# machine's installed IBus engine, systemd manager, or compositor session.
+# Keep helper discovery and runtime sockets inside a private temporary home so
+# a stale per-user installation cannot make `doctor --json` fail for reasons
+# unrelated to the isolated config under test.
+test_home="$test_root/home"
+test_runtime="$test_home/runtime"
+mkdir -m 0700 "$test_home" "$test_runtime"
+export HOME="$test_home"
+export XDG_CONFIG_HOME="$test_home/.config"
+export XDG_DATA_HOME="$test_home/.local/share"
+export XDG_STATE_HOME="$test_home/.local/state"
+export XDG_RUNTIME_DIR="$test_runtime"
+unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+unset XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE
+unset SWAYSOCK NIRI_SOCKET LABWC_PID MIRACLESOCK IBUS_ADDRESS WAYEXPAND_SOCKET
+
 config_path="$test_root/expansions.toml"
 printf '%s\n' \
     '[[expansion]]' \
@@ -29,8 +46,12 @@ if ! grep -F 'Config validation: OK' "$test_root/valid.out" >/dev/null; then
 fi
 
 WAYEXPAND_CONFIG="$config_path" "$project_dir/target/debug/wayexpand" doctor --json \
-    >"$test_root/doctor.json" || :
-jq -e '.desktop | type == "string" and length > 0' "$test_root/doctor.json" >/dev/null
+    >"$test_root/doctor.json" 2>"$test_root/doctor.stderr" || :
+if ! jq -e '.desktop | type == "string" and length > 0' "$test_root/doctor.json" >/dev/null; then
+    printf '%s\n' 'doctor --json did not return the expected desktop field; output:' >&2
+    cat "$test_root/doctor.stderr" "$test_root/doctor.json" >&2
+    exit 1
+fi
 
 "$project_dir/target/debug/wayexpand" set-mode :doctor word-boundary "$config_path" \
     >"$test_root/set-mode.out"
