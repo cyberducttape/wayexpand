@@ -956,6 +956,7 @@ has advertised the protocol. The probe lines are the decision:
 | `ActionRequired` / `permission=NotApplicable` | A setup step such as IBus registration, input-source selection, or replacement consent remains | Follow the named guided setup action; no operating-system permission is implied |
 | `Unavailable` / `NotImplemented` | The path cannot be used in this session | Choose another path or compositor |
 | `Capture readiness: NOT READY` | No complete source + output pair was found | Resolve the first unavailable probe; do not keep restarting the daemon |
+| `Capture readiness: RAW KEYBOARD PERMISSION REQUIRED` | Input event nodes are inaccessible; they may include a keyboard, but WayExpand cannot verify that yet | Only if you deliberately choose maximum compatibility, inspect the active-seat rule with `sudo wayexpand-install-evdev-access --dry-run`; apply it only after reviewing the global keyboard-observation and sensitive-field tradeoffs, then log out and back in |
 | `Capture readiness: AUTHORIZATION REQUIRED` | A backend such as libei was detected heuristically but requires interactive portal consent; doctor remains unhealthy | Start it deliberately only after reviewing the authorization requirements; treat connection failure as unresolved |
 | `Capture readiness: AVAILABLE TO TRY` | A non-invasive protocol or component probe succeeded, but client typing is not end-to-end verified | Start it deliberately only after reviewing the backend limitations; run certification before treating it as supported |
 

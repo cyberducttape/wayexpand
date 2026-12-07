@@ -8,7 +8,7 @@
 use std::{env, fmt};
 use tracing::{debug, warn};
 use wayexpand_backend_cosmic_window::CosmicWindowTracker;
-use wayexpand_backend_evdev::readable_keyboard_available;
+use wayexpand_backend_evdev::{keyboard_access, KeyboardAccess};
 use wayexpand_backend_gnome_window::GnomeWindowTracker;
 use wayexpand_backend_input_method::InputMethodSource;
 use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker};
@@ -149,6 +149,9 @@ pub struct Capabilities {
     pub has_virtual_keyboard: bool,
     pub has_direct_libei_socket: bool,
     pub has_dev_input: bool,
+    /// At least one /dev/input node denies access. Device type is unknown, so
+    /// setup may offer an explicit permission step but must not enable capture.
+    pub dev_input_permission_required: bool,
     pub has_window_tracker: bool,
     /// X11 XTEST/XKEYBOARD output and active layout have been probed.
     pub has_x11_output: bool,
@@ -476,7 +479,9 @@ pub fn raw_evdev_layout_available(
 pub fn probe_capabilities() -> Capabilities {
     let is_wayland =
         env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("WAYLAND_SOCKET").is_some();
-    let has_dev_input = readable_keyboard_available();
+    let keyboard_access = keyboard_access();
+    let has_dev_input = keyboard_access == KeyboardAccess::Available;
+    let dev_input_permission_required = keyboard_access == KeyboardAccess::PermissionRequired;
     let has_input_method_v2 = is_wayland && InputMethodSource::probe().is_ok();
     let has_virtual_keyboard = is_wayland && WlrootsInjector::probe().is_ok();
     // Portal probing would show a consent dialog. An existing direct EIS
@@ -497,6 +502,7 @@ pub fn probe_capabilities() -> Capabilities {
         has_virtual_keyboard,
         has_direct_libei_socket,
         has_dev_input,
+        dev_input_permission_required,
         has_window_tracker,
         has_x11_output,
         compositor,
@@ -760,6 +766,7 @@ mod tests {
             has_virtual_keyboard: true,
             has_direct_libei_socket,
             has_dev_input,
+            dev_input_permission_required: false,
             has_window_tracker: false,
             has_x11_output: false,
             compositor: Compositor::Gnome,
@@ -958,6 +965,27 @@ mod tests {
             None
         );
         assert_eq!(recommended_route(&capabilities, false, allow_all), None);
+    }
+
+    #[test]
+    fn raw_keyboard_permission_is_provisionable_but_never_implicitly_ready() {
+        let mut capabilities = capabilities(false, false, false);
+        capabilities.compositor = Compositor::KdePlasma;
+        capabilities.dev_input_permission_required = true;
+        let plan = plan_routes(&capabilities, true, allow_all);
+        let raw = plan
+            .routes
+            .iter()
+            .find(|route| route.contract.id == "kde-evdev-libei")
+            .expect("KDE raw route is catalogued");
+        assert_eq!(raw.standing, RouteStanding::RequiresConsent);
+        assert!(raw.reason.contains("permission"));
+        assert_eq!(raw.assessment.supported, AssessmentEvidence::RequiresAction);
+        assert!(raw.assessment.requires_user_action);
+        assert_ne!(
+            plan.recommended().map(RecommendedRoute::id),
+            Some("kde-evdev-libei")
+        );
     }
 
     #[test]
