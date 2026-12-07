@@ -171,7 +171,20 @@ pub(crate) fn clear_persistent_experimental_setting() -> Result<bool> {
     let Some(path) = session_settings_path() else {
         bail!("could not resolve the user's absolute XDG config directory");
     };
-    clear_persistent_experimental_setting_at(&path)
+    let removed = clear_persistent_experimental_setting_at(&path)?;
+    if !crate::setup::run_setup_command(
+        "systemctl",
+        &[
+            "--user",
+            "unset-environment",
+            "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH",
+        ],
+    )?
+    .success()
+    {
+        bail!("the saved experimental preference was removed, but systemd did not clear WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH; retry `wayexpand setup --clear-experimental-settings` before restarting WayExpand");
+    }
+    Ok(removed)
 }
 
 fn clear_persistent_experimental_setting_at(path: &Path) -> Result<bool> {

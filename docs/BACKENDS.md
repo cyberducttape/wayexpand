@@ -604,9 +604,10 @@ wayexpand setup --apply --mode experimental --backend input-method
 This acknowledges compositor behavior; it does not certify it. The route
 still requires successful input-method-v2 and virtual-keyboard protocol probes.
 Use `wayexpand setup --clear-experimental-settings` to remove the saved
-login preference. The current daemon keeps the setting with which it started
-until restarted. A later login refresh clears the user-manager value when the
-session does not export the opt-in; remove any shell startup export as well.
+login preference and clear the systemd user-manager value. The current daemon
+keeps the setting with which it started until restarted. A later login refresh
+re-enables the opt-in only if that session exports it; remove any shell startup
+export as well.
 Never add a compositor to the default pass-through set based on protocol
 availability alone; default support requires a controlled self-injection and
 recursion test.
