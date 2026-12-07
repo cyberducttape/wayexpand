@@ -738,6 +738,15 @@ status_real_app_test_state_unsaved = "A real-app test is still required, but the
 status_picker_executable_missing = "Could not locate the Quick Picker executable: {error}"
 status_picker_open_failed = "Could not open Quick Picker: {error}"
 confirmed_in_application = "You confirmed the exact test replacement in {application}. This verifies that application and session only."
+login_integration_title = "Reconnect automatically when you sign in"
+login_integration_body = "WayExpand can refresh its connection to this desktop at each sign-in and restart the typing route you just tested. You can turn this off again at any time."
+login_integration_enable = "Start WayExpand automatically at login"
+login_integration_disable = "Turn off automatic start at login"
+login_integration_installing = "Setting up automatic start at login…"
+login_integration_installed = "Automatic start at login is set up. It is confirmed the first time it runs after you sign in again."
+login_integration_unsupported_session = "Automatic start was added, but this desktop may not run it at sign-in. Add this to your compositor's startup configuration: {line}"
+login_integration_removing = "Turning off automatic start at login…"
+login_integration_removed = "Automatic start at login is turned off."
 machine_verified_in_application = "WayExpand observed the exact replacement in {application}. This verifies that controlled field and session only."
 
 [picker]

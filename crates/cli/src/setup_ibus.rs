@@ -10,6 +10,7 @@ use crate::setup::{enable_user_service, evdev_consent_marker, run_setup_command}
 use crate::*;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -120,6 +121,9 @@ pub(crate) struct IbusSetupOptions {
     /// The core IBus route passed the interactive target-app check in this
     /// setup invocation; terminal activation is only allowed after this.
     pub(crate) real_insertion_verified: bool,
+    /// Ask for a real insertion check before committing a route trial. False
+    /// means setup records a technically ready but unverified route.
+    pub(crate) verify_insertion: bool,
     /// Explicit authorization to attempt the one-time privileged component
     /// registration. `--yes` does not imply this authorization.
     pub(crate) install_system_integration: bool,
@@ -684,6 +688,33 @@ impl PreparedFileJournal {
         Ok(())
     }
 
+    /// Remove a captured file as part of a setup transaction. The file must
+    /// still match the captured revision; a concurrent replacement is never
+    /// deleted. `restore()` can then put the original bytes back on failure.
+    fn remove(&mut self) -> Result<bool> {
+        let Some(original) = self.original.as_ref() else {
+            return Ok(false);
+        };
+        let current = ComponentFileState::read(&self.target)?;
+        if current.as_ref() != Some(original) {
+            bail!(
+                "file {} changed after setup captured it; leaving the newer file untouched",
+                self.target.display()
+            );
+        }
+        self.attempted = true;
+        if let Err(error) = fs::remove_file(&self.target) {
+            self.written = ComponentFileState::read(&self.target)?;
+            self.written_state_known = true;
+            return Err(error).context("could not remove the captured setup file");
+        }
+        self.written_state_known = false;
+        self.written = ComponentFileState::read(&self.target)?;
+        self.written_state_known = true;
+        fs::File::open(self.target.parent().expect("captured file has parent"))?.sync_all()?;
+        Ok(true)
+    }
+
     fn restore(&self) -> Result<bool> {
         if !self.attempted {
             return Ok(false);
@@ -758,6 +789,116 @@ impl PreparedFileJournal {
             }
         }
         Ok(restored || !self.created_directories.is_empty())
+    }
+}
+
+/// The obsolete Plasma login file and the matching values in systemd's user
+/// manager are one setup change. Capture both before touching either so an
+/// ordinary setup failure cannot leave Plasma with only half of the cleanup.
+#[derive(Debug)]
+struct LegacyPlasmaEnvironmentJournal {
+    file: PreparedFileJournal,
+    manager_values: BTreeMap<String, String>,
+    manager_unset_attempted: bool,
+}
+
+impl LegacyPlasmaEnvironmentJournal {
+    fn capture() -> Result<Option<Self>> {
+        if IbusDesktop::detect() != IbusDesktop::KdeWayland {
+            return Ok(None);
+        }
+        let Some(path) = plasma_ibus_environment_path() else {
+            return Ok(None);
+        };
+        let Some(original) = ComponentFileState::read(&path)? else {
+            return Ok(None);
+        };
+        if original.bytes.len() > 8 * 1024 || !is_legacy_plasma_ibus_environment(&original.bytes) {
+            return Ok(None);
+        }
+        let manager = crate::setup_service::read_manager_environment()
+            .context("could not snapshot the systemd environment before removing the old Plasma IBus settings")?;
+        let manager_values = [
+            ("GTK_IM_MODULE", "ibus"),
+            ("QT_IM_MODULE", "ibus"),
+            ("XMODIFIERS", "@im=ibus"),
+        ]
+        .into_iter()
+        .filter_map(|(name, expected)| {
+            manager
+                .get(name)
+                .filter(|value| value.as_str() == expected)
+                .map(|value| (name.to_owned(), value.clone()))
+        })
+        .collect();
+        Ok(Some(Self {
+            file: PreparedFileJournal::capture(path)?,
+            manager_values,
+            manager_unset_attempted: false,
+        }))
+    }
+
+    fn apply(&mut self) -> Result<bool> {
+        let file_removed = self.file.remove()?;
+        if !self.manager_values.is_empty() {
+            self.manager_unset_attempted = true;
+            let mut arguments = vec!["--user", "unset-environment"];
+            arguments.extend(self.manager_values.keys().map(String::as_str));
+            let status = run_setup_command("systemctl", &arguments)?;
+            if !status.success() {
+                bail!("the obsolete Plasma IBus login file was removed, but systemd could not clear its matching session values");
+            }
+        }
+        Ok(file_removed || !self.manager_values.is_empty())
+    }
+
+    fn rollback(&mut self) -> Result<Vec<String>> {
+        let mut restored = Vec::new();
+        let mut failures = Vec::new();
+        if let Err(error) = self.file.restore() {
+            failures.push(format!("legacy Plasma IBus environment file: {error}"));
+        } else if self.file.attempted {
+            restored.push("legacy Plasma IBus environment file".to_owned());
+        }
+        if self.manager_unset_attempted {
+            match crate::setup_service::read_manager_environment() {
+                Ok(current) => {
+                    let mut restore = Vec::new();
+                    for (name, original) in &self.manager_values {
+                        match current.get(name) {
+                            Some(value) if value == original => {}
+                            None => restore.push(format!("{name}={original}")),
+                            Some(_) => failures.push(format!(
+                                "systemd {name} changed after setup; leaving the newer value untouched"
+                            )),
+                        }
+                    }
+                    if !restore.is_empty() {
+                        let mut arguments = vec!["--user", "set-environment"];
+                        arguments.extend(restore.iter().map(String::as_str));
+                        match run_setup_command("systemctl", &arguments) {
+                            Ok(status) if status.success() => {
+                                restored.push("systemd Plasma IBus environment values".into());
+                            }
+                            Ok(status) => failures.push(format!(
+                                "systemd could not restore Plasma IBus environment values (exit {status})"
+                            )),
+                            Err(error) => failures.push(format!(
+                                "systemd could not restore Plasma IBus environment values: {error}"
+                            )),
+                        }
+                    }
+                }
+                Err(error) => failures.push(format!(
+                    "could not inspect systemd environment during Plasma rollback: {error}"
+                )),
+            }
+        }
+        if failures.is_empty() {
+            Ok(restored)
+        } else {
+            bail!("{}", failures.join("; "))
+        }
     }
 }
 
@@ -1229,28 +1370,43 @@ fn service_active(service: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn companion_readiness_error(service: UserService, status: &serde_json::Value) -> Option<String> {
+pub(crate) fn companion_readiness(
+    service: UserService,
+    status: &serde_json::Value,
+) -> crate::setup_service::RouteReadiness {
+    use crate::setup_service::RouteReadiness;
+
+    let waiting = |reason: String| RouteReadiness::Waiting {
+        reason,
+        authorization_required: false,
+    };
+    let blocked = |reason: String| RouteReadiness::ConnectedButBlocked {
+        reason,
+        remediation:
+            "run `wayexpand status --json` and resolve the reported service or configuration issue"
+                .into(),
+    };
     let expected_source = match service {
         UserService::Evdev => "evdev",
         UserService::Control => "stdin",
-        UserService::InputMethod => return Some("IBus is not a companion service".into()),
+        UserService::InputMethod => return blocked("IBus is not a companion service".into()),
     };
     let field = |name: &str| status.get(name).and_then(serde_json::Value::as_str);
     if !crate::doctor::status::status_schema_compatible(status) {
-        return Some("daemon status schema is incompatible".into());
+        return waiting("daemon status schema is incompatible".into());
     }
     if !crate::doctor::status::daemon_build_matches(field("daemon_commit"), field("daemon_version"))
     {
-        return Some("daemon build identity does not match the setup CLI".into());
+        return waiting("daemon build identity does not match the setup CLI".into());
     }
     if field("source") != Some(expected_source) {
-        return Some(format!(
+        return waiting(format!(
             "expected source {expected_source}, found {:?}",
             field("source")
         ));
     }
     if field("backend") != Some("libei") {
-        return Some(format!(
+        return waiting(format!(
             "expected libei output, found {:?}",
             field("backend")
         ));
@@ -1262,39 +1418,152 @@ fn companion_readiness_error(service: UserService, status: &serde_json::Value) -
             .is_none_or(|generation| generation == 0)
         || field("config_active_path") != Some(default_config_path().to_string_lossy().as_ref())
     {
-        return Some("expected configuration is not loaded and healthy".into());
+        return waiting("expected configuration is not loaded and healthy".into());
     }
     if field("output_connection_state") != Some("connected") || field("output_health") != Some("ok")
     {
-        return Some("libei output is not operational".into());
+        return waiting("libei output is not operational".into());
     }
     match service {
-        UserService::Evdev
+        UserService::Evdev => {
             if field("state") != Some("connected")
                 || status.get("route_available") != Some(&serde_json::Value::Bool(true))
-                || status.get("matching_available") != Some(&serde_json::Value::Bool(true))
-                || field("input_connection_state") != Some("connected") =>
-        {
-            Some("evdev capture or matching is not operational".into())
+                || field("input_connection_state") != Some("connected")
+            {
+                return waiting("evdev capture or output route is not operational".into());
+            }
+            let scoped = status.get("terminal_apps_only") == Some(&serde_json::Value::Bool(true))
+                || (status.get("raw_capture_fallback_enabled")
+                    == Some(&serde_json::Value::Bool(true))
+                    && status
+                        .get("raw_capture_app_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|count| count > 0));
+            if !scoped {
+                return blocked(
+                    "the evdev companion is not restricted to its configured application scope"
+                        .into(),
+                );
+            }
+            if status.get("matching_available") == Some(&serde_json::Value::Bool(true)) {
+                return RouteReadiness::Ready {
+                    matching_note: None,
+                };
+            }
+            let reason = field("matching_unavailable_reason").unwrap_or("unknown");
+            if matches!(
+                reason,
+                "application_scope_unknown" | "application_scope_denied"
+            ) {
+                return RouteReadiness::AwaitingCompatibleApplication {
+                    reason: if reason == "application_scope_unknown" {
+                        "the focused application's identity is not available".into()
+                    } else {
+                        "the focused application is outside the configured application scope".into()
+                    },
+                };
+            }
+            blocked(format!("evdev matching is unavailable ({reason})"))
         }
         UserService::Control if field("state") != Some("running") => {
-            Some("control service is not running".into())
+            waiting("control service is not running".into())
         }
-        _ => None,
+        _ => RouteReadiness::Ready {
+            matching_note: None,
+        },
     }
 }
 
-fn companion_status_error(service: UserService) -> Result<()> {
-    let response = crate::doctor::status::read_daemon_status()
-        .map_err(|error| anyhow::anyhow!("daemon control status is unavailable: {error}"))?;
-    let status = crate::doctor::status::status_as_json(&response)?;
-    if let Some(problem) = companion_readiness_error(service, &status) {
-        bail!("{problem}");
+#[cfg(test)]
+pub(crate) fn companion_readiness_error(
+    service: UserService,
+    status: &serde_json::Value,
+) -> Option<String> {
+    use crate::setup_service::RouteReadiness;
+    match companion_readiness(service, status) {
+        RouteReadiness::Ready { .. } | RouteReadiness::AwaitingCompatibleApplication { .. } => None,
+        RouteReadiness::ConnectedButBlocked { reason, .. }
+        | RouteReadiness::Waiting { reason, .. } => Some(reason),
     }
-    Ok(())
 }
 
-fn terminal_drop_in() -> Option<PathBuf> {
+/// Verify the IBus capture side independently of any output companion. The
+/// first real-application expansion remains an explicit user test; this only
+/// requires a registered, selected, live engine on a healthy configuration.
+pub(crate) fn ibus_engine_readiness_error(
+    report: &wayexpand_backend_ibus::chain::IbusChainReport,
+) -> Option<String> {
+    use wayexpand_backend_ibus::chain::{IbusCheckState, IbusDesktop};
+
+    let Some(engine) = report.activity.as_ref().filter(|reading| reading.live) else {
+        return Some("the selected IBus engine has no live process identity".into());
+    };
+    if engine.status.build_commit.as_deref() != Some(crate::build_info::COMMIT)
+        || engine.status.build_version.as_deref() != Some(crate::build_info::VERSION)
+    {
+        return Some(
+            "the selected IBus engine is running a different or unidentified WayExpand build; restart IBus or reinstall the matching WayExpand package".into(),
+        );
+    }
+
+    let mut required = vec![
+        "tools",
+        "component",
+        "manifest",
+        "manifest-scope",
+        "registered",
+        "daemon",
+        "selected",
+        "engine",
+        "config-generation",
+        "consent",
+    ];
+    match report.desktop {
+        IbusDesktop::Gnome => {
+            required.extend([
+                "gnome-session",
+                "gnome-source-registered",
+                "gnome-source-active",
+            ]);
+        }
+        IbusDesktop::KdeWayland => {
+            required.extend([
+                "desktop",
+                "toolkit-environment",
+                "desktop-shell-environment",
+            ]);
+        }
+        IbusDesktop::OtherWayland | IbusDesktop::X11 | IbusDesktop::Unknown => {}
+    }
+    required.into_iter().find_map(|id| {
+        let check = report.check(id);
+        if check.is_some_and(|check| check.state == IbusCheckState::Pass) {
+            return None;
+        }
+        Some(match check {
+            Some(check) if id == "selected" && check.state != IbusCheckState::Fail => {
+                "WayExpand is registered, but another IBus input source is selected. WayExpand left that choice unchanged; select WayExpand in the desktop input-source controls if you want it to receive typing.".into()
+            }
+            Some(check) if id == "gnome-source-active" => format!(
+                "{} — {}. WayExpand did not change the selected GNOME input source.",
+                check.title, check.detail
+            ),
+            Some(check) => format!(
+                "IBus engine readiness: {} — {}{}",
+                check.title,
+                check.detail,
+                check
+                    .fix
+                    .as_deref()
+                    .map(|fix| format!("; {fix}"))
+                    .unwrap_or_default()
+            ),
+            None => format!("IBus engine readiness did not report required check `{id}`"),
+        })
+    })
+}
+
+pub(crate) fn terminal_drop_in() -> Option<PathBuf> {
     let config_home = env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -1352,56 +1621,6 @@ fn is_legacy_plasma_ibus_environment(bytes: &[u8]) -> bool {
         }
     }
     gtk && qt && xim
-}
-
-/// Remove only the obsolete login script written by earlier WayExpand setup
-/// versions. KWin's IBus Wayland integration is compositor-managed and must
-/// not inherit GTK_IM_MODULE=ibus or QT_IM_MODULE=ibus.
-fn remove_legacy_plasma_ibus_environment() -> Result<bool> {
-    let Some(path) = plasma_ibus_environment_path() else {
-        return Ok(false);
-    };
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_file() => metadata,
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error).context("could not inspect the old Plasma IBus environment file")
-        }
-    };
-    if metadata.len() > 8 * 1024 || !is_legacy_plasma_ibus_environment(&fs::read(&path)?) {
-        return Ok(false);
-    }
-    fs::remove_file(&path)
-        .context("could not remove the obsolete WayExpand Plasma IBus environment file")?;
-
-    let Some(manager_environment) = command_output("systemctl", &["--user", "show-environment"])
-    else {
-        return Ok(true);
-    };
-    let mut variables = Vec::new();
-    for (name, expected) in [
-        ("GTK_IM_MODULE", "ibus"),
-        ("QT_IM_MODULE", "ibus"),
-        ("XMODIFIERS", "@im=ibus"),
-    ] {
-        if manager_environment
-            .lines()
-            .any(|line| line == format!("{name}={expected}"))
-        {
-            variables.push(name);
-        }
-    }
-    if variables.is_empty() {
-        return Ok(true);
-    }
-    let mut arguments = vec!["--user", "unset-environment"];
-    arguments.extend(variables);
-    let status = run_setup_command("systemctl", &arguments)?;
-    if !status.success() {
-        bail!("removed the obsolete Plasma IBus environment file, but could not clear its values from the user service manager; log out of Plasma to reset the D-Bus session environment");
-    }
-    Ok(true)
 }
 
 #[derive(Debug)]
@@ -1730,6 +1949,7 @@ struct SetupTransaction {
     shared_engine: ComponentInstallJournal,
     config: ConfigMutationJournal,
     prepared_file: Option<PreparedFileJournal>,
+    legacy_plasma_environment: Option<LegacyPlasmaEnvironmentJournal>,
     gnome_input_sources_original: Option<crate::gnome_input_sources::Snapshot>,
     session: Option<SessionSnapshot>,
     gnome_extension: Option<crate::gnome_extension::GnomeExtensionTransaction>,
@@ -1836,6 +2056,7 @@ impl SetupTransaction {
             )?,
             config: ConfigMutationJournal::capture()?,
             prepared_file,
+            legacy_plasma_environment: LegacyPlasmaEnvironmentJournal::capture()?,
             // GNOME's live source snapshot requires the Shell bridge. Capture
             // it later, after extension preflight has proved that bridge is
             // loaded, but before setup activates or changes the source.
@@ -1860,6 +2081,14 @@ impl SetupTransaction {
 
     fn rollback(&mut self) -> TransactionRollback {
         let mut report = TransactionRollback::default();
+        if let Some(legacy) = self.legacy_plasma_environment.as_mut() {
+            match legacy.rollback() {
+                Ok(restored) => report.restored.extend(restored),
+                Err(error) => report
+                    .remaining
+                    .push(format!("legacy Plasma IBus environment rollback: {error}")),
+            }
+        }
         if let Some(session) = &self.session {
             let failures = session.rollback();
             if failures.is_empty() {
@@ -1995,11 +2224,12 @@ fn transaction_rollback_summary(report: TransactionRollback) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct OriginalServiceState {
     service: UserService,
     installed: bool,
     enabled: bool,
+    unit_file_state: String,
     active: bool,
 }
 
@@ -2009,6 +2239,15 @@ impl OriginalServiceState {
             service,
             installed: state.installed,
             enabled: state.enabled,
+            unit_file_state: if state.unit_file_state.is_empty() {
+                if state.enabled {
+                    "enabled".into()
+                } else {
+                    "disabled".into()
+                }
+            } else {
+                state.unit_file_state
+            },
             active: state.active,
         }
     }
@@ -2073,15 +2312,18 @@ impl SessionSnapshot {
             let actual = restored.state(original.service);
             if actual.installed != original.installed
                 || actual.enabled != original.enabled
+                || actual.unit_file_state != original.unit_file_state
                 || actual.active != original.active
             {
                 failures.push(format!(
-                    "{} expected installed={}, enabled={}, active={} but found installed={}, enabled={}, active={}",
+                    "{} expected installed={}, enablement={}, enabled={}, active={} but found installed={}, enablement={}, enabled={}, active={}",
                     original.service.unit(),
                     original.installed,
+                    original.unit_file_state,
                     original.enabled,
                     original.active,
                     actual.installed,
+                    actual.unit_file_state,
                     actual.enabled,
                     actual.active
                 ));
@@ -2115,13 +2357,15 @@ impl SessionSnapshot {
                 continue;
             }
             let unit = original.service.unit();
-            let enable_action = if original.enabled {
-                "enable"
-            } else {
-                "disable"
-            };
-            if !run("systemctl", &["--user", enable_action, unit]) {
-                failures.push(format!("{unit} enabled={}", original.enabled));
+            if let Some(commands) =
+                crate::setup_transaction::enablement_commands(unit, &original.unit_file_state)
+            {
+                for arguments in commands {
+                    let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+                    if !run("systemctl", &arguments) {
+                        failures.push(format!("{unit} enablement={}", original.unit_file_state));
+                    }
+                }
             }
             let active_action = if original.active { "start" } else { "stop" };
             if !run("systemctl", &["--user", active_action, unit]) {
@@ -2595,7 +2839,10 @@ fn prepare_evdev_apps(
 /// Configure browser-scoped evdev independently of IBus. This supports
 /// applications whose input method does not expose verifiable surrounding
 /// text, while retaining the explicit raw-capture consent and app-ID scope.
-pub(crate) fn configure_evdev_apps_only() -> Result<()> {
+pub(crate) fn configure_evdev_apps_only(
+    test_trigger: Option<&str>,
+    verify_insertion: bool,
+) -> Result<()> {
     let inventory = ServiceInventory::probe();
     if !inventory.installed(UserService::Evdev) {
         bail!("wayexpand-evdev.service is not installed; reinstall WayExpand before enabling the browser fallback");
@@ -2627,7 +2874,15 @@ pub(crate) fn configure_evdev_apps_only() -> Result<()> {
             wait_for_ibus_evdev_handoff(ibus_generation_before, config_changed)?;
         }
         enable_user_service(UserService::Evdev.unit())?;
-        start_companion(UserService::Evdev)
+        start_companion(UserService::Evdev)?;
+        if verify_insertion {
+            let trigger = test_trigger.ok_or_else(|| {
+                anyhow::anyhow!("no bundled harmless tutorial is available for the optional evdev insertion test")
+            })?;
+            println!("The evdev route is technically ready. Setup will keep its configuration and service changes reversible until a real expansion is confirmed.");
+            crate::setup::verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)?;
+        }
+        Ok(())
     });
     if let Err(error) = applied {
         let mut rollback_errors = Vec::new();
@@ -2722,20 +2977,55 @@ fn start_companion(service: UserService) -> Result<()> {
     if !restart.success() {
         bail!("systemd failed to restart {unit}; see `journalctl --user -u {unit} -n 50`");
     }
-    let mut readiness_detail = "service has not become active".to_owned();
-    if !wait_until(Duration::from_secs(8), || {
+    // The companion's libei output may wait on the same desktop permission
+    // prompt as any other route, so it gets the same allowance.
+    use crate::setup_service::{ReadinessPoll, RouteReadiness};
+    let outcome = crate::setup_service::wait_for_readiness(|| {
+        if crate::setup_service::unit_failed(unit) {
+            return ReadinessPoll::GaveUp("the service exited".into());
+        }
         if !service_active(unit) {
-            readiness_detail = "service is not active".to_owned();
-            return false;
+            return ReadinessPoll::Waiting {
+                reason: "service is not active".to_owned(),
+                authorization_required: false,
+            };
         }
-        match companion_status_error(service) {
-            Ok(()) => true,
+        let response = match crate::doctor::status::read_daemon_status() {
+            Ok(response) => response,
             Err(error) => {
-                readiness_detail = error.to_string();
-                false
+                return ReadinessPoll::Waiting {
+                    reason: format!("daemon control status is unavailable: {error}"),
+                    authorization_required: false,
+                }
             }
+        };
+        let authorization_required = crate::setup_service::status_awaits_authorization(
+            &wayexpand_core::DaemonStatus::parse(&response),
+        );
+        let status = match crate::doctor::status::status_as_json(&response) {
+            Ok(status) => status,
+            Err(error) => {
+                return ReadinessPoll::Waiting {
+                    reason: error.to_string(),
+                    authorization_required,
+                }
+            }
+        };
+        match companion_readiness(service, &status) {
+            RouteReadiness::Ready { .. } | RouteReadiness::AwaitingCompatibleApplication { .. } => {
+                ReadinessPoll::Ready(())
+            }
+            RouteReadiness::ConnectedButBlocked {
+                reason,
+                remediation,
+            } => ReadinessPoll::Failed(anyhow::anyhow!("{reason}; {remediation}")),
+            RouteReadiness::Waiting { reason, .. } => ReadinessPoll::Waiting {
+                reason,
+                authorization_required,
+            },
         }
-    }) {
+    })?;
+    if let Err(readiness_detail) = outcome {
         bail!(
             "{unit} restart completed, but daemon readiness verification failed: {readiness_detail}; see `journalctl --user -u {unit} -n 50`{}",
             if service == UserService::Evdev {
@@ -2745,37 +3035,119 @@ fn start_companion(service: UserService) -> Result<()> {
             }
         );
     }
+
+    let mut checked_at: Option<std::time::Instant> = None;
+    let mut engine_error: Option<String> = None;
+    let engine_outcome = crate::setup_service::wait_for_readiness(|| {
+        if checked_at.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(2)) {
+            engine_error = ibus_engine_readiness_error(&chain::diagnose());
+            checked_at = Some(std::time::Instant::now());
+        }
+        match &engine_error {
+            None => crate::setup_service::ReadinessPoll::Ready(()),
+            Some(reason) => crate::setup_service::ReadinessPoll::Waiting {
+                reason: reason.clone(),
+                authorization_required: false,
+            },
+        }
+    })?;
+    if let Err(reason) = engine_outcome {
+        bail!("{unit} is connected, but the IBus capture engine is not ready: {reason}; select WayExpand in the desktop input-source controls and rerun `wayexpand ibus status`");
+    }
+
+    if service == UserService::Evdev {
+        if let Ok(response) = crate::doctor::status::read_daemon_status() {
+            if let Ok(status) = crate::doctor::status::status_as_json(&response) {
+                if let crate::setup_service::RouteReadiness::AwaitingCompatibleApplication {
+                    reason,
+                } = companion_readiness(service, &status)
+                {
+                    println!("WayExpand is connected. Open one of your configured applications to test your first expansion ({reason}).");
+                }
+            }
+        }
+    }
     Ok(())
 }
 
 /// Stop capture daemons that would expand everywhere next to IBus.
+fn ibus_companion_is(service: UserService, companion: CompanionService) -> bool {
+    matches!(
+        (service, companion),
+        (UserService::Evdev, CompanionService::Terminals)
+            | (UserService::Control, CompanionService::Control)
+    )
+}
+
+fn ibus_services_to_disable(
+    inventory: &ServiceInventory,
+    companion: CompanionService,
+) -> Vec<(UserService, crate::services::UnitState)> {
+    UserService::ALL
+        .into_iter()
+        .filter(|service| !ibus_companion_is(*service, companion))
+        .filter_map(|service| {
+            let state = inventory.state(service);
+            (state.installed && (state.enabled || state.active)).then_some((service, state))
+        })
+        .collect()
+}
+
+fn disable_competing_unit(
+    service: UserService,
+    state: &crate::services::UnitState,
+    mut run: impl FnMut(&[&str]) -> Result<bool>,
+) -> Result<()> {
+    let unit = service.unit();
+    if state.active {
+        let command = if state.enabled {
+            vec!["--user", "disable", "--now", unit]
+        } else {
+            vec!["--user", "stop", unit]
+        };
+        if !run(&command)? {
+            bail!("could not stop {unit}");
+        }
+    } else if !run(&["--user", "disable", unit])? {
+        bail!("could not disable inactive but enabled {unit}");
+    }
+    // `enabled-runtime` is a real next-login topology choice. Clear both
+    // scopes for enabled units; this also removes a runtime override when
+    // systemd reports only persistent enablement.
+    if state.enabled && !run(&["--user", "disable", "--runtime", unit])? {
+        bail!("could not remove runtime enablement for {unit}");
+    }
+    Ok(())
+}
+
+/// Reconcile every installed daemon to the IBus companion topology. This
+/// includes inactive-but-enabled services and the control-only unit, whose
+/// Conflicts= relationship stops it at runtime but does not disable it.
 fn stop_global_capture(options: IbusSetupOptions, companion: CompanionService) -> Result<()> {
-    for service in [UserService::Evdev, UserService::InputMethod] {
+    let inventory = ServiceInventory::probe();
+    for (service, state) in ibus_services_to_disable(&inventory, companion) {
         let unit = service.unit();
-        if !service_active(unit) {
-            continue;
+        if state.active {
+            println!("  {unit} conflicts with the selected IBus setup and is currently active.");
+        } else {
+            println!(
+                "  {unit} is inactive but enabled; disabling it prevents a second route starting at login."
+            );
         }
-        // The app-scoped evdev daemon is the companion, not a conflict.
-        if service == UserService::Evdev && companion == CompanionService::Terminals {
-            continue;
-        }
-        println!(
-            "  {unit} captures keys in every app; with IBus active, snippets would expand twice."
-        );
-        let stop = options.assume_yes
+        let stop = !state.active
+            || options.assume_yes
             || prompt_yes_no(&format!("  Stop and disable {unit}? [Y/n] "), true)?;
         if stop {
-            let result = run_setup_command("systemctl", &["--user", "disable", "--now", unit])?;
-            if !result.success() {
-                bail!("could not stop and disable {unit}; refusing to activate IBus beside an active capture route");
-            }
+            disable_competing_unit(service, &state, |arguments| {
+                run_setup_command("systemctl", arguments).map(|status| status.success())
+            })?;
             let after = ServiceInventory::probe().state(service);
             if after.active || after.enabled {
-                bail!("{unit} did not become inactive and disabled; refusing to activate IBus beside an active capture route");
+                bail!("{unit} did not become inactive and disabled; refusing to activate the selected IBus topology");
             }
-            step(&format!("Stopped {unit}"));
+            step(&format!("Disabled conflicting service {unit}"));
         } else {
-            bail!("{unit} would expand snippets a second time beside IBus; stop it or use `--terminals`");
+            bail!("{unit} conflicts with the selected IBus topology; stop it or cancel setup");
         }
     }
     Ok(())
@@ -2843,6 +3215,9 @@ fn activate_and_verify(
                 failed.join("; ")
             );
         }
+    }
+    if let Some(readiness_error) = ibus_engine_readiness_error(&report) {
+        bail!("IBus engine readiness failed: {readiness_error}");
     }
     if let Some(failure) = report.first_failure() {
         bail!(
@@ -2926,20 +3301,20 @@ pub(crate) fn repair_gnome_input_source() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn configure_ibus(options: IbusSetupOptions) -> Result<()> {
+pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&str>) -> Result<()> {
     let inventory = ServiceInventory::probe();
     println!("Checking what the IBus route needs…");
     let companion = preflight(options, &inventory)?;
     step("Preflight passed");
-    if IbusDesktop::detect() == IbusDesktop::KdeWayland && remove_legacy_plasma_ibus_environment()?
-    {
-        println!("Removed the obsolete WayExpand GTK/Qt overrides for Plasma Wayland; log out and back in before testing so KWin and the D-Bus session restart with clean input-method settings.");
-    }
-
     // Journal installation and persistent configuration before the first
     // mutation; activation state is captured immediately before it changes.
     let mut transaction = SetupTransaction::capture(companion == CompanionService::Terminals)?;
     let preparation = (|| -> Result<bool> {
+        if let Some(legacy) = transaction.legacy_plasma_environment.as_mut() {
+            if legacy.apply()? {
+                println!("Removed the obsolete WayExpand GTK/Qt overrides for Plasma Wayland; log out and back in before testing so KWin and the D-Bus session restart with clean input-method settings.");
+            }
+        }
         let authorization_required = ensure_replacement_consent(options, &mut transaction.config)?;
         if authorization_required {
             return Ok(true);
@@ -3114,17 +3489,36 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions) -> Result<()> {
         }
         bail!("{problem_id}: IBus setup did not pass route verification. {summary}")
     }
-    println!(
-        "IBus is configured and active; actual target-app insertion: {}.",
-        if options.real_insertion_verified {
-            "user-confirmed for the tested application"
-        } else {
-            "NOT TESTED"
-        }
-    );
-    println!("To complete the first-run check, run `wayexpand ibus watch`, switch to a test application, and type a harmless trigger.");
+    if !options.verify_insertion && !options.real_insertion_verified {
+        println!(
+            "IBus is configured and active; awaiting the first real target-app insertion test."
+        );
+        println!("To complete the first-run check, run `wayexpand ibus watch`, switch to a test application, and type a harmless trigger.");
+    }
     if companion != CompanionService::Terminals {
         println!("An app-scoped evdev fallback is optional and is offered separately after the real IBus insertion test.");
+    }
+    if options.verify_insertion && !options.real_insertion_verified {
+        let Some(trigger) = test_trigger else {
+            let rollback = transaction.rollback();
+            let summary = transaction_rollback_summary(rollback);
+            bail!("WX-SETUP-TEST-001: no bundled harmless tutorial is available for the optional first-run test; IBus activation was rolled back.\n{summary}");
+        };
+        println!("IBus is technically ready. It will replace the previous route only after a real expansion is confirmed.");
+        if let Err(error) =
+            crate::setup::verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)
+        {
+            let rollback = transaction.rollback();
+            let summary = transaction_rollback_summary(rollback);
+            bail!("{error:#}; IBus setup was rolled back.\n{summary}");
+        }
+    }
+    if options.real_insertion_verified || options.verify_insertion {
+        println!("IBus actual target-app insertion: user-confirmed for the tested application.");
+    } else {
+        println!(
+            "IBus configured and technically ready; actual text insertion remains unverified."
+        );
     }
     transaction.commit()?;
     Ok(())
@@ -3151,6 +3545,97 @@ fn setup_route_failure_problem_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn enabled_service(active: bool, unit_file_state: &str) -> (UserService, UnitState) {
+        (
+            UserService::Control,
+            UnitState {
+                installed: true,
+                enabled: true,
+                unit_file_state: unit_file_state.into(),
+                active,
+                failed: false,
+            },
+        )
+    }
+
+    #[test]
+    fn ibus_service_topology_disables_inactive_enabled_conflicts_but_keeps_its_companion() {
+        let inventory = ServiceInventory::from_states(vec![
+            (
+                UserService::InputMethod,
+                UnitState {
+                    installed: true,
+                    enabled: true,
+                    unit_file_state: "enabled".into(),
+                    active: false,
+                    failed: false,
+                },
+            ),
+            (
+                UserService::Evdev,
+                UnitState {
+                    installed: true,
+                    enabled: true,
+                    unit_file_state: "enabled-runtime".into(),
+                    active: false,
+                    failed: false,
+                },
+            ),
+            enabled_service(false, "enabled"),
+        ]);
+
+        let control_topology = ibus_services_to_disable(&inventory, CompanionService::Control);
+        assert_eq!(
+            control_topology
+                .iter()
+                .map(|(service, _)| *service)
+                .collect::<Vec<_>>(),
+            [UserService::InputMethod, UserService::Evdev]
+        );
+        let terminal_topology = ibus_services_to_disable(&inventory, CompanionService::Terminals);
+        assert_eq!(
+            terminal_topology
+                .iter()
+                .map(|(service, _)| *service)
+                .collect::<Vec<_>>(),
+            [UserService::InputMethod, UserService::Control]
+        );
+    }
+
+    #[test]
+    fn disabling_an_inactive_enabled_competitor_clears_both_enablement_scopes() {
+        let state = UnitState {
+            installed: true,
+            enabled: true,
+            unit_file_state: "enabled-runtime".into(),
+            active: false,
+            failed: false,
+        };
+        let mut calls = Vec::new();
+        disable_competing_unit(UserService::InputMethod, &state, |arguments| {
+            calls.push(
+                arguments
+                    .iter()
+                    .map(|word| (*word).to_owned())
+                    .collect::<Vec<_>>(),
+            );
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["--user", "disable", "wayexpand-input-method.service"],
+                vec![
+                    "--user",
+                    "disable",
+                    "--runtime",
+                    "wayexpand-input-method.service"
+                ],
+            ]
+        );
+    }
 
     #[test]
     fn private_staging_manifest_is_removed_when_scope_ends() {
@@ -3229,6 +3714,52 @@ mod tests {
               export XMODIFIERS=@im=ibus\n\
               echo user-command\n"
         ));
+    }
+
+    #[test]
+    fn prepared_file_removal_is_revision_checked_and_rollback_restores_original() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-prepared-remove-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("legacy.sh");
+        fs::write(&path, b"old managed environment\n").unwrap();
+
+        let mut journal = PreparedFileJournal::capture(path.clone()).unwrap();
+        assert!(journal.remove().unwrap());
+        assert!(!path.exists());
+        assert!(journal.restore().unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"old managed environment\n");
+
+        fs::remove_file(path).unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn prepared_file_removal_does_not_delete_a_concurrent_replacement() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-prepared-remove-conflict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("legacy.sh");
+        fs::write(&path, b"old managed environment\n").unwrap();
+
+        let mut journal = PreparedFileJournal::capture(path.clone()).unwrap();
+        fs::write(&path, b"new user environment\n").unwrap();
+        assert!(journal.remove().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new user environment\n");
+
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -3343,8 +3874,136 @@ mod tests {
             "state": if source == "evdev" { "connected" } else { "running" },
             "route_available": source == "evdev",
             "matching_available": source == "evdev",
+            "matching_unavailable_reason": if source == "evdev" { "none" } else { "unknown" },
+            "terminal_apps_only": source == "evdev",
+            "raw_capture_fallback_enabled": false,
+            "raw_capture_app_count": 0,
             "input_connection_state": if source == "evdev" { "connected" } else { "unknown" },
         })
+    }
+
+    #[test]
+    fn scoped_evdev_is_ready_while_waiting_for_a_configured_application() {
+        let mut status = healthy_companion_status("evdev");
+        status["matching_available"] = false.into();
+        status["matching_unavailable_reason"] = "application_scope_denied".into();
+        status["terminal_apps_only"] = true.into();
+        assert!(matches!(
+            companion_readiness(UserService::Evdev, &status),
+            crate::setup_service::RouteReadiness::AwaitingCompatibleApplication { .. }
+        ));
+        assert_eq!(companion_readiness_error(UserService::Evdev, &status), None);
+    }
+
+    #[test]
+    fn raw_capture_application_scope_is_accepted_as_a_scoped_companion() {
+        let mut status = healthy_companion_status("evdev");
+        status["terminal_apps_only"] = false.into();
+        status["raw_capture_fallback_enabled"] = true.into();
+        status["raw_capture_app_count"] = 2.into();
+        assert!(matches!(
+            companion_readiness(UserService::Evdev, &status),
+            crate::setup_service::RouteReadiness::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn scoped_evdev_does_not_treat_pause_or_an_unconfigured_scope_as_ready() {
+        let mut status = healthy_companion_status("evdev");
+        status["matching_available"] = false.into();
+        status["matching_unavailable_reason"] = "paused".into();
+        status["terminal_apps_only"] = true.into();
+        assert!(matches!(
+            companion_readiness(UserService::Evdev, &status),
+            crate::setup_service::RouteReadiness::ConnectedButBlocked { .. }
+        ));
+
+        status["matching_unavailable_reason"] = "application_scope_denied".into();
+        status["terminal_apps_only"] = false.into();
+        assert!(matches!(
+            companion_readiness(UserService::Evdev, &status),
+            crate::setup_service::RouteReadiness::ConnectedButBlocked { .. }
+        ));
+    }
+
+    fn ready_ibus_report(desktop: chain::IbusDesktop) -> chain::IbusChainReport {
+        let ids = [
+            "tools",
+            "component",
+            "manifest",
+            "manifest-scope",
+            "registered",
+            "daemon",
+            "selected",
+            "engine",
+            "config-generation",
+            "consent",
+            "gnome-session",
+            "gnome-source-registered",
+            "gnome-source-active",
+            "desktop",
+            "toolkit-environment",
+            "desktop-shell-environment",
+        ];
+        chain::IbusChainReport {
+            desktop,
+            checks: ids
+                .into_iter()
+                .map(|id| chain::IbusCheck {
+                    id,
+                    title: id,
+                    state: chain::IbusCheckState::Pass,
+                    problem_id: None,
+                    detail: "ready".into(),
+                    fix: None,
+                })
+                .collect(),
+            activity: Some(wayexpand_backend_ibus::telemetry::IbusStatusReading {
+                status: wayexpand_backend_ibus::telemetry::IbusTelemetry::new().snapshot(),
+                live: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn ibus_readiness_requires_engine_selection_and_healthy_generation_but_not_a_prior_expansion() {
+        let mut report = ready_ibus_report(chain::IbusDesktop::Gnome);
+        assert_eq!(ibus_engine_readiness_error(&report), None);
+        // Field input and an actual application insertion are intentionally
+        // absent: onboarding performs those as an explicit user test.
+        report
+            .checks
+            .retain(|check| !matches!(check.id, "field-input" | "target-insertion"));
+        assert_eq!(ibus_engine_readiness_error(&report), None);
+
+        report
+            .checks
+            .iter_mut()
+            .find(|check| check.id == "selected")
+            .unwrap()
+            .state = chain::IbusCheckState::Warn;
+        assert!(ibus_engine_readiness_error(&report)
+            .unwrap()
+            .contains("selected"));
+    }
+
+    #[test]
+    fn ibus_readiness_requires_the_exact_running_engine_build() {
+        let mut report = ready_ibus_report(chain::IbusDesktop::Gnome);
+        report.activity.as_mut().unwrap().status.build_version = Some("1.3.7-dev+older".into());
+        assert!(ibus_engine_readiness_error(&report)
+            .unwrap()
+            .contains("different or unidentified WayExpand build"));
+
+        report.activity.as_mut().unwrap().status.build_version = None;
+        assert!(ibus_engine_readiness_error(&report)
+            .unwrap()
+            .contains("different or unidentified WayExpand build"));
+
+        report.activity = None;
+        assert!(ibus_engine_readiness_error(&report)
+            .unwrap()
+            .contains("no live process identity"));
     }
 
     #[test]
@@ -3384,7 +4043,7 @@ mod tests {
         status["matching_available"] = false.into();
         assert!(companion_readiness_error(UserService::Evdev, &status)
             .unwrap()
-            .contains("capture or matching"));
+            .contains("matching is unavailable"));
     }
 
     #[test]
@@ -3832,6 +4491,7 @@ replacement = "y"
                 UnitState {
                     installed: true,
                     enabled: false,
+                    unit_file_state: "disabled".into(),
                     active: true,
                     failed: false,
                 },
@@ -3841,6 +4501,7 @@ replacement = "y"
                 UnitState {
                     installed: true,
                     enabled: true,
+                    unit_file_state: "enabled-runtime".into(),
                     active: false,
                     failed: false,
                 },
@@ -3888,11 +4549,18 @@ replacement = "y"
         assert!(failures.is_empty(), "rollback failures: {failures:?}");
 
         assert_eq!(
-            &actions[..4],
+            &actions[..6],
             [
                 (
                     "systemctl".into(),
                     vec!["--user", "disable", "wayexpand-evdev.service"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                (
+                    "systemctl".into(),
+                    vec!["--user", "disable", "--runtime", "wayexpand-evdev.service"]
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
@@ -3906,7 +4574,14 @@ replacement = "y"
                 ),
                 (
                     "systemctl".into(),
-                    vec!["--user", "enable", "wayexpand-control.service"]
+                    vec!["--user", "disable", "wayexpand-control.service"]
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                (
+                    "systemctl".into(),
+                    vec!["--user", "enable", "--runtime", "wayexpand-control.service"]
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
@@ -3921,7 +4596,7 @@ replacement = "y"
             ]
         );
         assert_eq!(
-            &actions[4..],
+            &actions[6..],
             [
                 (
                     "kwriteconfig6".into(),

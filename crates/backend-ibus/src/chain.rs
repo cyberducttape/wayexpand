@@ -1181,9 +1181,14 @@ fn config_generation_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             Some("restart the WayExpand IBus engine from the desktop input-source controls, then rerun `wayexpand ibus status`".into()),
         );
     }
+    let expected_path = wayexpand_core::default_config_path();
+    let expected_path_text = expected_path.to_string_lossy();
+    let path_matches = status.config_active_path.as_deref() == Some(expected_path_text.as_ref());
     let detail = format!(
-        "reload {:?}; effective generation {}, requested generation {}, {} context(s) out of date, {} failed attempt(s){}",
+        "reload {:?}; active configuration {}, expected {}; effective generation {}, requested generation {}, {} context(s) out of date, {} failed attempt(s){}",
         status.config_reload_outcome,
+        status.config_active_path.as_deref().unwrap_or("unknown"),
+        expected_path.display(),
         status.config_generation,
         status.config_generation_requested,
         status.config_generation_mismatches,
@@ -1194,7 +1199,8 @@ fn config_generation_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             .map(|error| format!(", last error {error}"))
             .unwrap_or_default(),
     );
-    let healthy = status.config_generation == status.config_generation_requested
+    let healthy = path_matches
+        && status.config_generation == status.config_generation_requested
         && status.config_generation_mismatches == 0
         && status.config_reload_error.is_none();
     let mut result = check(
@@ -1207,7 +1213,7 @@ fn config_generation_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
         },
         detail,
         (!healthy).then(|| {
-            "restart the WayExpand IBus engine from the desktop input-source controls, then rerun `wayexpand doctor --gnome` or `wayexpand ibus status`".into()
+            "ensure the IBus engine uses the intended configuration path, restart WayExpand from the desktop input-source controls, then rerun `wayexpand ibus status`".into()
         }),
     );
     if !healthy {
@@ -2626,6 +2632,29 @@ mod tests {
             Some(("xkb", "de")),
         );
         assert_eq!(active.state, IbusCheckState::Warn);
+    }
+
+    #[test]
+    fn configuration_generation_requires_the_expected_source_path() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        let expected_path = wayexpand_core::default_config_path();
+        telemetry.set_config_active_path(&expected_path);
+        telemetry.config_generation_published(7, 0);
+        let mut status = telemetry.snapshot();
+        let reading = IbusStatusReading {
+            status: status.clone(),
+            live: true,
+        };
+        assert_eq!(
+            config_generation_check(Some(&reading)).state,
+            IbusCheckState::Pass
+        );
+
+        status.config_active_path = Some("/tmp/another-expansions.toml".into());
+        let reading = IbusStatusReading { status, live: true };
+        let check = config_generation_check(Some(&reading));
+        assert_eq!(check.state, IbusCheckState::Fail);
+        assert!(check.detail.contains("expected"));
     }
 
     #[test]

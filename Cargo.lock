@@ -4479,6 +4479,7 @@ dependencies = [
  "wayexpand-backend-kwin-window",
  "wayexpand-backend-toplevel-window",
  "wayexpand-backend-x11",
+ "wayexpand-build-info",
  "wayexpand-core",
  "wayexpand-process-supervisor",
  "xkeysym",

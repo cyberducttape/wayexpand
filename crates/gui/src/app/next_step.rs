@@ -567,6 +567,15 @@ impl GuiApp {
         terminal_route_is_scoped(&self.daemon_status) && !self.ibus_route_active()
     }
 
+    /// A controlled GTK field is not a valid test target when evdev matching
+    /// is restricted to an application allowlist. In that case the user must
+    /// choose and test an application that the active route actually serves.
+    pub(crate) fn active_route_is_application_scoped(&self) -> bool {
+        self.active_route_is_terminal_scoped()
+            || (self.config.settings.raw_capture_fallback_enabled
+                && !self.config.settings.raw_capture_apps.is_empty())
+    }
+
     /// Offer an explicit alternative when terminal-scoped evdev cannot
     /// establish the focused client identity and setup recommends IBus. The
     /// guided setup begins with a read-only preflight; switching still

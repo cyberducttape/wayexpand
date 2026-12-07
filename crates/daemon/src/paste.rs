@@ -933,4 +933,16 @@ mod tests {
             .to_string()
             .contains("consuming application unverified"));
     }
+
+    #[test]
+    fn every_reported_paste_failure_has_a_status_name() {
+        for (code, expected) in [
+            (23, "clipboard_transfer_unobserved"),
+            (24, "clipboard_transfer_incomplete"),
+            (25, "clipboard_ownership_uncertain"),
+        ] {
+            assert_eq!(failure_code(code), Some(expected));
+        }
+        assert_eq!(failure_code(0), None);
+    }
 }

@@ -944,12 +944,6 @@ pub(crate) fn build_identities_match(
     !cli_version.contains(".dirty.") && commits_match(daemon_commit, cli_commit)
 }
 
-fn is_source_tree_version(version: &str) -> bool {
-    version.split_once("-src+").is_some_and(|(_, digest)| {
-        digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })
-}
-
 pub(crate) fn daemon_build_unknown(
     daemon_commit: Option<&str>,
     daemon_version: Option<&str>,
@@ -964,6 +958,14 @@ pub(crate) fn daemon_build_unknown(
         || (daemon_version.is_none()
             && crate::build_info::VERSION.contains(".dirty.")
             && daemon_commit == Some(crate::build_info::COMMIT))
+}
+
+/// Whether `version` identifies its build by a digest of the whole source
+/// tree (`X.Y.Z-src+<32 hex digits>`).
+fn is_source_tree_version(version: &str) -> bool {
+    version.split_once("-src+").is_some_and(|(_, digest)| {
+        digest.len() == 32 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 fn commit_unknown(daemon: Option<&str>, cli: &str) -> bool {
@@ -1245,6 +1247,52 @@ mod commit_tests {
 
 #[cfg(test)]
 mod scoped_route_wording_tests {
+
+    #[test]
+    fn archive_builds_match_only_with_the_same_source_tree() {
+        let tree = "1.3.7-src+0123456789abcdef0123456789abcdef";
+        let other = "1.3.7-src+fedcba9876543210fedcba9876543210";
+        assert!(super::build_identities_match(
+            Some("unknown"),
+            Some(tree),
+            "unknown",
+            tree
+        ));
+        assert!(!super::build_identities_match(
+            Some("unknown"),
+            Some(other),
+            "unknown",
+            tree
+        ));
+        // A bare package version carries no source identity.
+        assert!(!super::build_identities_match(
+            Some("unknown"),
+            Some("1.3.7"),
+            "unknown",
+            "1.3.7"
+        ));
+        // A daemon without a published version cannot be matched this way.
+        assert!(!super::build_identities_match(
+            Some("unknown"),
+            None,
+            "unknown",
+            tree
+        ));
+        // A stamped archive is compared by commit and its full version.
+        let stamped = "1.3.7-dev+0123456789ab.src.0123456789abcdef0123456789abcdef";
+        assert!(super::build_identities_match(
+            Some("0123456789ab"),
+            Some(stamped),
+            "0123456789ab",
+            stamped
+        ));
+        assert!(!super::build_identities_match(
+            Some("0123456789ab"),
+            Some("1.3.7-dev+0123456789ab.src.fedcba9876543210fedcba9876543210"),
+            "0123456789ab",
+            stamped
+        ));
+    }
     use super::{keysym_warning, scoped_app_lists};
 
     #[test]

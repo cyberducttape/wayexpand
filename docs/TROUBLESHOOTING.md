@@ -396,6 +396,47 @@ systemctl --user enable wayexpand-input-method.service  # if needed
 systemctl --user restart wayexpand-input-method.service
 ```
 
+### Setup was cancelled or stopped part-way
+
+When setup switches the service route, it records each change in
+`~/.local/state/wayexpand/setup-route-transaction.json` before making it. If
+the new route fails, or you cancel setup in the GUI or with Ctrl+C, setup
+undoes exactly what it changed: it stops the new unit, restores its
+enablement and the systemd user environment, then starts the previous
+service again and checks that it serves its previous route. If setup was
+killed before it could finish, the next `wayexpand setup` finishes the undo
+first; to do only that, run:
+
+```sh
+wayexpand setup --recover
+```
+
+### Service does not reconnect after signing in
+
+The service runs under the systemd user manager, which does not always have
+the new session's display variables at login. `wayexpand setup
+--persist-session-environment` (or "Start WayExpand automatically at login"
+in the GUI after the first expansion works) installs a reversible login
+entry that refreshes them and restarts, or recovers, the route you enabled.
+Check whether it has run since it was installed:
+
+```sh
+wayexpand setup --session-integration-status
+```
+
+It reports four things separately. `Installed` means the entry exists, and
+`Executed` names the outcome of its last run. `Service ready after login:
+verified` means a run after installation found this build serving, with the
+configuration loaded and an output route available. `Expansion verified` is
+never claimed at login, because nothing types into an application then. Type
+a snippet, or run `wayexpand doctor --certify`. If the service is still
+unverified after a new login, `Executed` says whether the entry did not run,
+found no enabled route, or started a service that did not become ready.
+Standalone compositors such as Sway, Hyprland, niri, labwc and Wayfire do not
+run XDG autostart entries by themselves; setup prints the line to add to the
+compositor's startup configuration. Remove the entry with
+`wayexpand setup --remove-session-integration`.
+
 ### Control socket unavailable
 
 **Error:** `control socket unavailable`
