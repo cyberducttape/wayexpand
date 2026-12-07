@@ -187,6 +187,41 @@ pub(crate) fn clear_persistent_experimental_setting() -> Result<bool> {
     Ok(removed)
 }
 
+pub(crate) fn clear_persistent_static_layout() -> Result<bool> {
+    let Some(path) = session_settings_path() else {
+        bail!("could not resolve the user's absolute XDG config directory");
+    };
+    let removed = clear_persistent_static_layout_at(&path)?;
+    if !crate::setup::run_setup_command(
+        "systemctl",
+        &[
+            "--user",
+            "unset-environment",
+            "WAYEXPAND_XKB_FALLBACK_LAYOUT",
+            "WAYEXPAND_XKB_FALLBACK_VARIANT",
+            "WAYEXPAND_XKB_FALLBACK_MODEL",
+            "WAYEXPAND_XKB_FALLBACK_OPTIONS",
+        ],
+    )?
+    .success()
+    {
+        bail!("the saved static keyboard layout was removed, but systemd could not clear its session values; retry `wayexpand setup --clear-static-layout` before restarting WayExpand");
+    }
+    Ok(removed)
+}
+
+fn clear_persistent_static_layout_at(path: &Path) -> Result<bool> {
+    let mut values = read_persistent_session_settings_at(path)?;
+    let mut removed = false;
+    for name in XKB_FALLBACK_VARIABLES {
+        removed |= values.remove(name).is_some();
+    }
+    if removed {
+        write_persistent_session_settings_at(path, &values)?;
+    }
+    Ok(removed)
+}
+
 fn clear_persistent_experimental_setting_at(path: &Path) -> Result<bool> {
     let mut values = read_persistent_session_settings_at(path)?;
     if values
@@ -2330,6 +2365,49 @@ mod tests {
         );
         assert!(!clear_persistent_experimental_setting_at(&path).unwrap());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn clearing_static_layout_removes_the_whole_map_but_preserves_experimental_consent() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-clear-layout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = directory.join("wayexpand/session-settings.json");
+        write_persistent_session_settings_at(
+            &path,
+            &BTreeMap::from([
+                ("WAYEXPAND_XKB_FALLBACK_LAYOUT".to_owned(), "de".to_owned()),
+                (
+                    "WAYEXPAND_XKB_FALLBACK_VARIANT".to_owned(),
+                    "nodeadkeys".to_owned(),
+                ),
+                (
+                    "WAYEXPAND_XKB_FALLBACK_MODEL".to_owned(),
+                    "pc105".to_owned(),
+                ),
+                (
+                    "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH".to_owned(),
+                    "1".to_owned(),
+                ),
+            ]),
+        )
+        .unwrap();
+
+        assert!(clear_persistent_static_layout_at(&path).unwrap());
+        assert_eq!(
+            read_persistent_session_settings_at(&path).unwrap(),
+            BTreeMap::from([(
+                "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH".to_owned(),
+                "1".to_owned(),
+            )])
+        );
+        assert!(!clear_persistent_static_layout_at(&path).unwrap());
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
