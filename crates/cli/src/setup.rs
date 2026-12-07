@@ -153,22 +153,32 @@ pub(crate) fn setup_backend_for_mode(
     capabilities: &wayexpand_backend_selection::Capabilities,
     policy: &OrganizationPolicy,
 ) -> Result<String> {
+    setup_backend_for_mode_with_layout_fallback(
+        mode,
+        capabilities,
+        policy,
+        wayexpand_backend_selection::configured_xkb_fallback_requested(),
+    )
+}
+
+pub(crate) fn setup_backend_for_mode_with_layout_fallback(
+    mode: &str,
+    capabilities: &wayexpand_backend_selection::Capabilities,
+    policy: &OrganizationPolicy,
+    configured_layout_fallback: bool,
+) -> Result<String> {
     match mode {
         "recommended" => Ok(recommended_setup_backend(capabilities, policy).backend),
         "maximum" => {
             if !capabilities.has_dev_input {
                 bail!("Maximum compatibility requires a readable /dev/input keyboard")
             }
-            if matches!(
+            if !wayexpand_backend_selection::raw_evdev_layout_available(
                 capabilities.compositor,
-                wayexpand_backend_selection::Compositor::Cosmic
-                    | wayexpand_backend_selection::Compositor::Niri
-                    | wayexpand_backend_selection::Compositor::Labwc
-                    | wayexpand_backend_selection::Compositor::Wayfire
-                    | wayexpand_backend_selection::Compositor::Mir
+                configured_layout_fallback,
             ) {
                 bail!(
-                    "Maximum compatibility (raw evdev capture) is unavailable on {}: WayExpand has no keyboard layout source for it yet; use the recommended input-method route",
+                    "Maximum compatibility (raw evdev capture) is unavailable on {}: WayExpand has no live keyboard layout source; configure an explicit single-layout XKB fallback to use this route",
                     capabilities.compositor.name()
                 )
             }
@@ -186,12 +196,9 @@ pub(crate) fn setup_backend_for_mode(
                     "Maximum compatibility needs a direct EIS socket, a desktop provider candidate, the wlroots virtual keyboard (Sway, Hyprland) or an X11 session; a candidate is not proof that the portal is installed, available, or authorized"
                 )
             }
-            if !wayexpand_backend_selection::setup_backend_allowed_in(
-                policy,
-                "evdev",
-                capabilities.compositor,
-                capabilities.has_direct_libei_socket,
-            ) {
+            let output = wayexpand_backend_selection::default_evdev_output(capabilities);
+            if !wayexpand_backend_selection::evdev_setup_allowed_with_output(policy, output.name())
+            {
                 bail!("Maximum compatibility is disallowed by organization policy (it needs its output backend allowed)")
             }
             Ok("evdev".into())
