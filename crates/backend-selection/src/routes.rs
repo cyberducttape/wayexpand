@@ -470,6 +470,9 @@ fn route_availability_with_layout_fallback(
         "evdev-uinput" if !capabilities.has_uinput => {
             Err("/dev/uinput is unavailable or not writable by this user")
         }
+        "evdev-uinput" if !capabilities.uinput_seat_supported => Err(
+            "uinput cannot verify that its virtual keyboard targets the selected seat; use seat0 or another output route",
+        ),
         "evdev-uinput"
             if !capabilities.has_keyboard_layout_provider && !configured_layout_fallback =>
         {
@@ -1041,6 +1044,7 @@ mod resolved_route_tests {
         let capabilities = Capabilities {
             has_dev_input: true,
             has_uinput: true,
+            uinput_seat_supported: true,
             has_keyboard_layout_provider: true,
             compositor: Compositor::Gnome,
             ..Capabilities::default()
@@ -1079,6 +1083,7 @@ mod resolved_route_tests {
         let baseline = Capabilities {
             has_dev_input: true,
             has_uinput: true,
+            uinput_seat_supported: true,
             has_keyboard_layout_provider: true,
             compositor: Compositor::Gnome,
             ..Capabilities::default()
@@ -1086,6 +1091,15 @@ mod resolved_route_tests {
         assert_eq!(
             route_availability(route, &baseline, IbusReadiness::Unavailable),
             Ok(())
+        );
+
+        let unsupported_seat = Capabilities {
+            uinput_seat_supported: false,
+            ..baseline.clone()
+        };
+        assert_eq!(
+            route_availability(route, &unsupported_seat, IbusReadiness::Unavailable),
+            Err("uinput cannot verify that its virtual keyboard targets the selected seat; use seat0 or another output route")
         );
 
         let no_capture = Capabilities {
@@ -1117,6 +1131,7 @@ mod resolved_route_tests {
             has_keyboard_layout_provider: false,
             has_dev_input: true,
             has_uinput: true,
+            uinput_seat_supported: true,
             compositor: Compositor::Niri,
             ..Capabilities::default()
         };

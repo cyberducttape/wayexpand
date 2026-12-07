@@ -119,6 +119,17 @@ pub fn selected_seat_name() -> String {
     selected_seat_name_from(std::env::var("WAYEXPAND_SEAT").ok().as_deref()).to_owned()
 }
 
+fn uinput_seat_supported(seat: &str) -> bool {
+    seat == "seat0"
+}
+
+/// Whether a uinput virtual device can be assigned to the selected seat by
+/// the current platform integration. At present only the default seat is
+/// established; other seats must fail closed.
+pub fn uinput_output_seat_supported() -> bool {
+    uinput_seat_supported(&selected_seat_name())
+}
+
 fn belongs_to_seat(path: &Path, selected: &str) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -195,7 +206,7 @@ pub fn discover_keyboards() -> Discovery {
 mod tests {
     use super::{
         is_wayexpand_virtual_device, seat_matches, seat_matches_udev_result,
-        selected_seat_name_from,
+        selected_seat_name_from, uinput_seat_supported,
     };
     use std::io::ErrorKind;
 
@@ -204,6 +215,13 @@ mod tests {
         assert_eq!(selected_seat_name_from(None), "seat0");
         assert_eq!(selected_seat_name_from(Some("  ")), "seat0");
         assert_eq!(selected_seat_name_from(Some("desk-seat")), "desk-seat");
+    }
+
+    #[test]
+    fn uinput_output_is_only_verified_for_the_default_seat() {
+        assert!(uinput_seat_supported("seat0"));
+        assert!(!uinput_seat_supported("seat1"));
+        assert!(!uinput_seat_supported("desk-seat"));
     }
 
     #[test]

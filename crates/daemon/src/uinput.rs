@@ -51,13 +51,6 @@ fn is_numeric_keypad_key(key: u32) -> bool {
     matches!(key, 55 | 71..=83 | 96 | 98 | 117 | 121)
 }
 
-fn uinput_output_seat_supported(seat: &str) -> bool {
-    // A newly-created Linux uinput device is assigned to seat0 by the current
-    // platform integration. Refuse non-default seats until we can establish
-    // and verify a matching assignment for the virtual device.
-    seat == "seat0"
-}
-
 fn move_cursor_checked(
     count: usize,
     checkpoint: Option<&OutputCheckpoint>,
@@ -133,7 +126,7 @@ pub(crate) struct UinputInjector {
 impl UinputInjector {
     pub(crate) fn connect(layout: Box<dyn KeyboardLayoutProvider>) -> Result<Self, InjectorError> {
         let seat = wayexpand_backend_evdev::selected_seat_name();
-        if !uinput_output_seat_supported(&seat) {
+        if !wayexpand_backend_evdev::uinput_output_seat_supported() {
             return Err(error(format!(
                 "uinput cannot verify that its virtual keyboard belongs to selected seat {seat:?}; use seat0 or another output route"
             )));
@@ -512,13 +505,6 @@ impl TextInjector for UinputInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn uinput_refuses_seats_without_a_verified_virtual_device_assignment() {
-        assert!(uinput_output_seat_supported("seat0"));
-        assert!(!uinput_output_seat_supported("seat1"));
-        assert!(!uinput_output_seat_supported("desk-seat"));
-    }
 
     #[test]
     fn text_mapping_never_uses_numlock_sensitive_keypad_keys() {

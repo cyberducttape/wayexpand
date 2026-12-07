@@ -152,6 +152,9 @@ pub struct Capabilities {
     /// `/dev/uinput` can be opened for writing by this user. Probing this
     /// opens the node only; it never creates a virtual device.
     pub has_uinput: bool,
+    /// The current uinput integration can establish that its virtual device
+    /// and evdev capture target the same selected seat.
+    pub uinput_seat_supported: bool,
     /// A compositor-backed provider for the active keyboard map is known for
     /// this session. The daemon still verifies that a live snapshot exists
     /// before matching or output.
@@ -622,6 +625,7 @@ pub fn probe_capabilities() -> Capabilities {
         has_direct_libei_socket,
         has_dev_input,
         has_uinput,
+        uinput_seat_supported: wayexpand_backend_evdev::uinput_output_seat_supported(),
         has_keyboard_layout_provider: compositor.has_keyboard_layout_provider(),
         has_window_tracker,
         has_x11_output,
@@ -887,6 +891,7 @@ mod tests {
             has_direct_libei_socket,
             has_dev_input,
             has_uinput: false,
+            uinput_seat_supported: true,
             has_keyboard_layout_provider: true,
             has_window_tracker: false,
             has_x11_output: false,

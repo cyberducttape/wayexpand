@@ -45,7 +45,9 @@ mod device;
 mod poll;
 mod translation;
 
-pub use device::{device_belongs_to_selected_seat, selected_seat_name};
+pub use device::{
+    device_belongs_to_selected_seat, selected_seat_name, uinput_output_seat_supported,
+};
 
 /// Return whether at least one actual keyboard event device is readable.
 /// This is the same capability test used by [`EvdevSource::connect`], exposed
