@@ -213,6 +213,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut session_integration_status = false;
     let mut recover = false;
     let mut clear_experimental_settings = false;
+    let mut clear_static_layout = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--check" => check_only = true,
@@ -225,6 +226,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--sync-session" => sync_session = true,
             "--session-integration-status" => session_integration_status = true,
             "--clear-experimental-settings" => clear_experimental_settings = true,
+            "--clear-static-layout" => clear_static_layout = true,
             "--recover" => recover = true,
             "--terminals" => terminals = true,
             "--evdev-apps" => evdev_apps = true,
@@ -252,7 +254,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --recover]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --recover]"
                 )
             }
         }
@@ -264,6 +266,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         session_integration_status,
         recover,
         clear_experimental_settings,
+        clear_static_layout,
     ];
     if session_integration_modes
         .iter()
@@ -305,6 +308,17 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             println!("The current daemon keeps its startup setting until restarted. A later session refresh will re-enable the opt-in only if that session exports WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1; remove any shell startup export to keep it disabled.");
         } else {
             println!("No saved experimental virtual-keyboard opt-in was present; its systemd user-manager value was cleared.");
+        }
+        return Ok(());
+    }
+    if clear_static_layout {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        if crate::setup_service::clear_persistent_static_layout()? {
+            println!("Removed the saved fixed keyboard layout and cleared its systemd user-manager values.");
+            println!("A running daemon keeps its current layout snapshot until its route is restarted. The layout will stay cleared at later logins unless you configure and save a new fixed layout.");
+        } else {
+            println!("No saved fixed keyboard layout was present; its systemd user-manager values were cleared.");
         }
         return Ok(());
     }
