@@ -767,8 +767,10 @@ on another keyboard, including WayExpand's own virtual keyboard, does not make
 the captured keyboard ambiguous. Missing or duplicate device-name matches and
 invalid compositor data fail closed for that device. Layout changes reset
 matcher state and replay that device's held keys under its new group. Sway
-currently has no evdev layout provider
-because its input query does not expose sufficient effective XKB settings.
+uses the compiled keymap delivered over `wl_keyboard`, associating it with
+physical keyboards by compositor-reported layout names and active group.
+This path is implemented and unit-tested but still needs live session
+certification; a keyboard without a matching received keymap fails closed.
 
 **Hotplug and layout limitations:**
 Device discovery refreshes every five seconds, so a newly attached keyboard

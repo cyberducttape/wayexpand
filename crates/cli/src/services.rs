@@ -190,6 +190,7 @@ mod resource_tests {
 pub(crate) struct UnitState {
     pub(crate) installed: bool,
     pub(crate) enabled: bool,
+    pub(crate) unit_file_state: String,
     pub(crate) active: bool,
     pub(crate) failed: bool,
 }
@@ -245,6 +246,7 @@ impl ServiceInventory {
                 service,
                 UnitState {
                     installed,
+                    unit_file_state: field("UnitFileState").to_owned(),
                     // A linked user-install unit reads "enabled" once enabled.
                     enabled: installed
                         && matches!(field("UnitFileState"), "enabled" | "enabled-runtime"),

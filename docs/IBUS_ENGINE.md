@@ -369,6 +369,16 @@ mode, focus checks, and partial-write limitations. Browser and compositor
 combinations still require real-session certification; this configuration
 does not claim universal browser support.
 
+IBus readiness is checked separately from optional control or evdev companion
+services. The engine must be installed, registered, selected where the desktop
+requires it, live, and using the expected healthy configuration. A companion
+being connected does not prove that IBus is capturing input. Login checks do
+not change the selected keyboard source and do not claim that an application
+accepted an expansion; use the guided first-expansion test for that. With a
+scoped evdev companion, setup may report that WayExpand is connected and ask
+you to open an application in its configured scope. That is an expected
+waiting state, not a broken installation.
+
 ## Protocol notes
 
 - IBus sets an engine's content type through the write-only `ContentType`

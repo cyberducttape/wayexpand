@@ -16,6 +16,12 @@ isolated_runtime="$test_root/runtime"
 mkdir -m 0700 "$isolated_runtime"
 export XDG_RUNTIME_DIR="$isolated_runtime"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$isolated_runtime/bus"
+# This smoke test exercises configuration and setup in a fresh, non-graphical
+# environment. Do not let the desktop session running the test suite change
+# route discovery or leak a stale compositor socket into setup's transaction.
+unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY XAUTHORITY SWAYSOCK \
+    HYPRLAND_INSTANCE_SIGNATURE NIRI_SOCKET LABWC_PID MIRACLESOCK \
+    XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP
 
 # The source archive is used by release packaging and by PKGBUILD's checksum.
 # Keep gzip and archive entry timestamps fixed so rebuilding the same tree is
@@ -200,8 +206,16 @@ wayexpand validate "$config_path" >/dev/null
 wayexpand test ';;hello' "$config_path" | grep -Fx 'Hello from Wayland!'
 wayexpand test-hotkey Ctrl+Alt+M --json "$config_path" | grep -F '"matched":false'
 doctor_json=$(env -u XDG_RUNTIME_DIR wayexpand doctor --json "$config_path" 2>/dev/null || true)
-printf '%s' "$doctor_json" | grep -F "\"config\":{\"error\":null,\"path\":\"$config_path\",\"valid\":true}" >/dev/null
-printf '%s' "$doctor_json" | grep -F '"policy":{"exists":' >/dev/null
+if ! printf '%s' "$doctor_json" | grep -F "\"config\":{\"error\":null,\"path\":\"$config_path\",\"valid\":true}" >/dev/null; then
+    printf '%s\n' 'doctor JSON did not report the fixture configuration as valid:' >&2
+    printf '%s\n' "$doctor_json" >&2
+    exit 1
+fi
+if ! printf '%s' "$doctor_json" | grep -F '"policy":{"exists":' >/dev/null; then
+    printf '%s\n' 'doctor JSON omitted organization-policy presence:' >&2
+    printf '%s\n' "$doctor_json" >&2
+    exit 1
+fi
 
 [ "$(stat -c '%a' "$config_path")" = 600 ]
 
@@ -241,19 +255,103 @@ if HOME="$fresh_home" \
     printf '%s\n' 'setup reported success although the service never became ready' >&2
     exit 1
 fi
-grep -F 'WX-SETUP-SERVICE-001' "$fresh_root/setup.out" >/dev/null
-grep -F 'SETUP RESULT: ACTION REQUIRED' "$fresh_root/setup.out" >/dev/null
+grep -F 'WX-SETUP-SERVICE-001' "$fresh_root/setup.out" >/dev/null || {
+    printf '%s\n' 'fresh setup did not identify the expected service-readiness failure:' >&2
+    cat "$fresh_root/setup.out" >&2
+    exit 1
+}
+grep -F 'SETUP RESULT: ACTION REQUIRED' "$fresh_root/setup.out" >/dev/null || {
+    printf '%s\n' 'fresh setup did not report its incomplete route as action required:' >&2
+    cat "$fresh_root/setup.out" >&2
+    exit 1
+}
 fresh_config="$fresh_config_home/wayexpand/expansions.toml"
-[ -f "$fresh_config" ]
-[ "$(stat -c '%a' "$fresh_config")" = 600 ]
+[ -f "$fresh_config" ] || {
+    printf 'first-run setup did not create its configuration at %s\n' "$fresh_config" >&2
+    cat "$fresh_root/setup.out" >&2
+    exit 1
+}
+[ "$(stat -c '%a' "$fresh_config")" = 600 ] || {
+    printf '%s\n' 'first-run setup did not create a private configuration file' >&2
+    stat -c '%a %n' "$fresh_config" >&2
+    exit 1
+}
 HOME="$fresh_home" \
 XDG_CONFIG_HOME="$fresh_config_home" \
 PATH="$fresh_bin:/usr/bin:/bin" \
     wayexpand validate >/dev/null
-grep -F -- '--user enable wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
-grep -F -- '--user restart wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
+grep -F -- '--user enable wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null || {
+    printf '%s\n' 'setup did not enable the requested input-method service:' >&2
+    cat "$fresh_systemctl_log" >&2
+    exit 1
+}
+grep -F -- '--user restart wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null || {
+    printf '%s\n' 'setup did not restart the requested input-method service:' >&2
+    cat "$fresh_systemctl_log" >&2
+    exit 1
+}
 # The route was not installed before setup, so the failed attempt must not
 # stay enabled for the next login.
-grep -F -- '--user disable wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null
+grep -F -- '--user disable wayexpand-input-method.service' "$fresh_systemctl_log" >/dev/null || {
+    printf '%s\n' 'failed setup did not disable the route it had just enabled:' >&2
+    cat "$fresh_systemctl_log" >&2
+    exit 1
+}
+
+# Rollback restores the systemd user environment exactly, including a value
+# `systemctl show-environment` would print escaped. The manager is read over
+# D-Bus (stubbed busctl); the restore imports the original value through the
+# child environment, which the stub records.
+cat >"$fresh_bin/busctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' '{"type":"as","data":["WAYLAND_DISPLAY=old \"display\" \\ ünï"]}'
+EOF
+cat >"$fresh_bin/loginctl" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat >"$fresh_bin/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${WAYEXPAND_TEST_SYSTEMCTL_LOG:?}"
+case "$*" in
+    "--user import-environment WAYLAND_DISPLAY")
+        printf 'restored=%s\n' "$WAYLAND_DISPLAY" >>"$WAYEXPAND_TEST_SYSTEMCTL_LOG" ;;
+esac
+case "${2:-}" in
+    is-failed) printf '%s\n' failed ;;
+    show) printf '%s\n' LoadState=not-found UnitFileState= ActiveState=inactive ;;
+esac
+exit 0
+EOF
+chmod 0755 "$fresh_bin/busctl" "$fresh_bin/loginctl" "$fresh_bin/systemctl"
+: >"$fresh_systemctl_log"
+fresh_state="$fresh_home/.local/state/wayexpand"
+if env -u DISPLAY HOME="$fresh_home" \
+    USER=release-test \
+    XDG_CONFIG_HOME="$fresh_config_home" \
+    WAYLAND_DISPLAY=wayland-new \
+    WAYEXPAND_TEST_SYSTEMCTL_LOG="$fresh_systemctl_log" \
+    PATH="$fresh_bin:/usr/bin:/bin" \
+    wayexpand setup --backend=input-method --yes >"$fresh_root/rollback.out" 2>&1; then
+    printf '%s\n' 'setup reported success although the service never became ready' >&2
+    exit 1
+fi
+grep -Fx 'WAYEXPAND_SETUP_ROLLBACK=restored' "$fresh_root/rollback.out" >/dev/null || {
+    printf '%s\n' 'setup did not report successful rollback:' >&2
+    cat "$fresh_root/rollback.out" >&2
+    exit 1
+}
+grep -Fx 'restored=old "display" \ ünï' "$fresh_systemctl_log" >/dev/null || {
+    printf '%s\n' 'rollback did not restore the original systemd session environment:' >&2
+    cat "$fresh_systemctl_log" >&2
+    exit 1
+}
+[ ! -e "$fresh_state/setup-route-transaction.json" ] || {
+    printf '%s\n' 'successful rollback left a setup transaction journal behind' >&2
+    ls -l "$fresh_state/setup-route-transaction.json" >&2
+    exit 1
+}
+HOME="$fresh_home" PATH="$fresh_bin:/usr/bin:/bin" wayexpand setup --recover |
+    grep -Fx 'No interrupted setup run needs undoing.' >/dev/null
 
 printf '%s\n' "release smoke test passed"
