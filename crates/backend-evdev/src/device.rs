@@ -390,6 +390,13 @@ mod tests {
     }
 
     #[test]
+    fn uinput_output_is_only_verified_for_the_default_seat() {
+        assert!(uinput_seat_supported("seat0"));
+        assert!(!uinput_seat_supported("seat1"));
+        assert!(!uinput_seat_supported("desk-seat"));
+    }
+
+    #[test]
     fn capture_excludes_wayexpand_uinput_device_but_not_other_keyboards() {
         assert!(is_wayexpand_virtual_device(Some(
             "WayExpand virtual keyboard (seat0)"
