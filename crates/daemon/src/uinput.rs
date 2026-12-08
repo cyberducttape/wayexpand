@@ -385,16 +385,9 @@ impl UinputInjector {
         } else {
             Err(first_error.take().expect("error was set"))
         };
-        for code in held.into_iter().rev() {
-            let release = self.key(code, 0);
-            if first_error.is_none() {
-                if let Err(release_error) = release {
-                    // A failed release may have reached the kernel. Retry
-                    // key-up before returning the original failure.
-                    let _ = self.key(code, 0);
-                    first_error = Some(release_error);
-                }
-            }
+        let release_error = release_modifier_keys(held, |code| self.key(code, 0));
+        if first_error.is_none() {
+            first_error = release_error;
         }
         if let Err(error) = result {
             if first_error.is_none() {
@@ -475,6 +468,26 @@ fn checked_key_tap(
         return Err(release_error);
     }
     Ok(())
+}
+
+/// Release every modifier that may have been pressed, retrying failed
+/// releases even when another part of the output transaction already failed.
+fn release_modifier_keys(
+    held: Vec<u32>,
+    mut release: impl FnMut(u32) -> Result<(), InjectorError>,
+) -> Option<InjectorError> {
+    let mut first_error = None;
+    for key in held.into_iter().rev() {
+        if let Err(error) = release(key) {
+            // A failed write may still have reached the kernel. Always retry
+            // the key-up, while preserving the first cleanup error to report.
+            let _ = release(key);
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    first_error
 }
 
 impl TextInjector for UinputInjector {
@@ -597,6 +610,24 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(events, [(30, 1), (30, 0), (30, 0)]);
+    }
+
+    #[test]
+    fn modifier_cleanup_retries_each_release_after_an_earlier_failure() {
+        let mut events = Vec::new();
+        let mut failed_shift_release = false;
+        let cleanup_error = release_modifier_keys(vec![42, 100], |key| {
+            events.push(key);
+            if key == 100 && !failed_shift_release {
+                failed_shift_release = true;
+                Err(error("injected prior modifier cleanup failure"))
+            } else {
+                Ok(())
+            }
+        });
+
+        assert!(cleanup_error.is_some());
+        assert_eq!(events, [100, 100, 42]);
     }
 
     #[test]
