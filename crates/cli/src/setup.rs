@@ -158,13 +158,12 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
     match mode {
         "recommended" => Ok(recommended_setup_backend(capabilities, policy).backend),
         "maximum" => {
-            if !capabilities.has_dev_input && !capabilities.dev_input_permission_required {
-                if wayexpand_backend_evdev::keyboard_access()
-                    == wayexpand_backend_evdev::KeyboardAccess::PermissionCheckIncomplete
-                {
-                    bail!("WX-EVDEV-DEVICE-METADATA-UNKNOWN: WayExpand found an inaccessible input event device on the selected seat, but could not read enough sysfs metadata to tell whether it is a keyboard. No permission change was suggested. Check that the keyboard is attached and that /sys/class/input metadata and active-seat udev data are available; then run `wayexpand doctor`.")
-                }
-                bail!("Maximum compatibility needs a detected, readable /dev/input keyboard. No permission-blocked input nodes were found; connect a keyboard and run `wayexpand doctor` again.")
+            if let Some(message) = maximum_evdev_access_error(
+                capabilities.has_dev_input,
+                capabilities.dev_input_permission_required,
+                wayexpand_backend_evdev::keyboard_access(),
+            ) {
+                bail!("{message}")
             }
             if !wayexpand_backend_selection::raw_evdev_layout_available(
                 capabilities.compositor,
@@ -252,6 +251,22 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
             "unknown compatibility mode {other:?}; choose recommended, maximum, or experimental"
         ),
     }
+}
+
+pub(crate) fn maximum_evdev_access_error(
+    has_readable_keyboard: bool,
+    permission_required: bool,
+    access: wayexpand_backend_evdev::KeyboardAccess,
+) -> Option<&'static str> {
+    if has_readable_keyboard || permission_required {
+        return None;
+    }
+    Some(match access {
+        wayexpand_backend_evdev::KeyboardAccess::PermissionCheckIncomplete => {
+            "WX-EVDEV-DEVICE-METADATA-UNKNOWN: WayExpand found an inaccessible input event device on the selected seat, but could not read enough sysfs metadata to tell whether it is a keyboard. No permission change was suggested. Check that the keyboard is attached and that /sys/class/input metadata and active-seat udev data are available; then run `wayexpand doctor`."
+        }
+        _ => "Maximum compatibility needs a detected, readable /dev/input keyboard. No permission-blocked input nodes were found; connect a keyboard and run `wayexpand doctor` again.",
+    })
 }
 
 pub(crate) fn libei_portal_candidate() -> bool {

@@ -14,7 +14,7 @@ use crate::doctor::policy::{
 use crate::doctor::status::{
     runtime_capabilities_from_status, status_as_json, status_schema_compatible,
 };
-use crate::setup::setup_backend_for_mode_with_layout_fallback;
+use crate::setup::{maximum_evdev_access_error, setup_backend_for_mode_with_layout_fallback};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
@@ -1607,6 +1607,40 @@ fn setup_modes_do_not_promote_unavailable_paths() {
         ..experimental
     };
     assert!(setup_backend_for_mode("experimental", &unsupported_compositor, &policy).is_err());
+}
+
+#[test]
+fn maximum_setup_distinguishes_unknown_keyboard_identity_from_missing_hardware() {
+    let unknown = maximum_evdev_access_error(
+        false,
+        false,
+        wayexpand_backend_evdev::KeyboardAccess::PermissionCheckIncomplete,
+    )
+    .expect("unknown device metadata needs an actionable diagnosis");
+    assert!(unknown.starts_with("WX-EVDEV-DEVICE-METADATA-UNKNOWN:"));
+    assert!(unknown.contains("No permission change was suggested"));
+    assert!(!unknown.contains("install-evdev-permissions"));
+
+    let absent = maximum_evdev_access_error(
+        false,
+        false,
+        wayexpand_backend_evdev::KeyboardAccess::NoKeyboardDetected,
+    )
+    .expect("missing keyboard should be diagnosed");
+    assert!(absent.contains("No permission-blocked input nodes were found"));
+
+    assert!(maximum_evdev_access_error(
+        false,
+        true,
+        wayexpand_backend_evdev::KeyboardAccess::PermissionRequired,
+    )
+    .is_none());
+    assert!(maximum_evdev_access_error(
+        true,
+        false,
+        wayexpand_backend_evdev::KeyboardAccess::Available,
+    )
+    .is_none());
 }
 
 #[test]
