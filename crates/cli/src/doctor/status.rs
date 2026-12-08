@@ -166,6 +166,7 @@ pub(crate) fn status_as_json(response: &str) -> Result<serde_json::Value> {
                         | "input_reconnect_total"
                         | "input_overflow_total"
                         | "evdev_quarantined_events_total"
+                        | "input_method_boundary_discarded_key_presses_total"
                         | "control_rejected_total"
                         | "memory_rss_kib"
                         | "memory_high_water_kib"

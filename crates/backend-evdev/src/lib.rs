@@ -45,12 +45,27 @@ mod device;
 mod poll;
 mod translation;
 
+/// Raw keyboard access state used by setup and route assessment. A denied
+/// event node is only evidence that permissions may need configuration; its
+/// keyboard identity cannot be established without opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyboardAccess {
+    Available,
+    PermissionRequired,
+    #[default]
+    NoKeyboardDetected,
+    UnsupportedEnvironment,
+}
+
+pub fn keyboard_access() -> KeyboardAccess {
+    device::discover_keyboards().access_state()
+}
+
 /// Return whether at least one actual keyboard event device is readable.
-/// This is the same capability test used by [`EvdevSource::connect`], exposed
-/// so setup and doctor do not mistake a readable mouse or touchpad node for a
-/// usable keyboard.
+/// Setup and doctor use the richer [`keyboard_access`] state when they need
+/// to distinguish permissions from missing hardware.
 pub fn readable_keyboard_available() -> bool {
-    !device::discover_keyboards().keyboards.is_empty()
+    keyboard_access() == KeyboardAccess::Available
 }
 
 use std::{
@@ -275,11 +290,11 @@ impl EvdevSource {
             .map_err(|error| EvdevError::HotplugMonitor(error.to_string()))?;
         let discovery = device::discover_keyboards();
         if discovery.keyboards.is_empty() {
-            return Err(if discovery.unreadable_event_paths.is_empty() {
+            return Err(if discovery.permission_denied_event_count == 0 {
                 EvdevError::NoKeyboard
             } else {
                 EvdevError::PermissionDenied {
-                    count: discovery.unreadable_event_paths.len(),
+                    count: discovery.permission_denied_event_count,
                 }
             });
         }

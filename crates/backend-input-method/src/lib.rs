@@ -26,7 +26,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     os::fd::{AsFd, BorrowedFd},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -59,7 +59,29 @@ const MAX_KEYMAP_BYTES: u32 = 4 * 1024 * 1024;
 const MAX_COMMIT_TEXT_BYTES: usize = 4000;
 const MAX_QUEUED_EVENTS: usize = 4096;
 const MAX_PENDING_KEY_PASS_THROUGH: usize = 512;
+// Stop matching a burst before it can hold a large amount of ordinary input
+// behind one unfinished matcher event. At 64 raw events, suspend expansion
+// and pass through the bounded backlog; the remaining capacity absorbs a
+// compositor dispatch batch that was already in flight.
+const EMERGENCY_PASSTHROUGH_HIGH_WATER: usize = 64;
 const INITIAL_ROUNDTRIP_TIMEOUT: Duration = Duration::from_secs(5);
+
+static BOUNDARY_DISCARDED_KEY_PRESSES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Number of grabbed key presses retired because focus, sensitivity, or the
+/// keymap changed before the matcher could safely deliver them. Content-free
+/// and process-wide so status snapshots retain the count across reconnects.
+pub fn boundary_discarded_key_presses_total() -> u64 {
+    BOUNDARY_DISCARDED_KEY_PRESSES_TOTAL.load(Ordering::Relaxed)
+}
+
+fn note_boundary_discarded_key_presses(count: u64) {
+    let _ = BOUNDARY_DISCARDED_KEY_PRESSES_TOTAL.fetch_update(
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |total| Some(total.saturating_add(count)),
+    );
+}
 
 fn connection_poll_failed(flags: rustix::event::PollFlags) -> bool {
     flags.intersects(
@@ -314,6 +336,18 @@ struct StateData {
     /// an earlier event, in arrival order. See
     /// [`protocol::receive_grab_input`].
     deferred_grab: VecDeque<protocol::GrabInput>,
+    /// After deferred-input pressure, forward the bounded backlog through
+    /// the virtual keyboard without matching it. A policy boundary retires
+    /// this queue before it can reach another focus target.
+    emergency_passthrough: bool,
+    /// Content-free counters for diagnosing queue pressure in one source
+    /// lifetime. Activation and hard exhaustion are intentionally distinct.
+    emergency_passthrough_activations: u64,
+    emergency_queue_exhaustions: u64,
+    /// Incremented for every keymap the grab announces. Modifier masks and
+    /// layout groups mean something only relative to one keymap, so held
+    /// modifier updates carry the generation they arrived under.
+    keymap_generation: u64,
     keyboard_state: Option<State>,
     surrounding_text: Option<SurroundingText>,
     /// Surrounding text of the batch in progress. The protocol applies a
@@ -370,6 +404,10 @@ impl StateData {
             virtual_keyboard_keymap_ready: Arc::new(AtomicBool::new(false)),
             events: VecDeque::new(),
             deferred_grab: VecDeque::new(),
+            emergency_passthrough: false,
+            emergency_passthrough_activations: 0,
+            emergency_queue_exhaustions: 0,
+            keymap_generation: 0,
             keyboard_state: None,
             surrounding_text: None,
             pending_surrounding_text: None,
@@ -473,9 +511,55 @@ impl StateData {
         // prevents stale text from being processed across activation,
         // deactivation, or a sensitive-field transition.
         if matches!(event, InputEvent::FocusChanged { .. }) {
+            if self.emergency_passthrough && !self.deferred_grab.is_empty() {
+                tracing::warn!(
+                    code = "input_method_emergency_input_retired_at_boundary",
+                    deferred_events = self.deferred_grab.len(),
+                    "emergency keyboard input retired at a focus or sensitivity boundary"
+                );
+            }
+            self.emergency_passthrough = false;
+            // A matcher reset ends every earlier input transaction, including
+            // keys deferred behind queued events (their modifier state is
+            // kept).
+            protocol::retire_deferred_grab_input(self);
             clear_input_events(&mut self.events);
-            // Preserve queued virtual transitions, then release every key
-            // still held before the focus transition reaches the daemon.
+            // A key press still waiting to be passed through was typed in
+            // the old field. Sent now, it would land in whatever has focus
+            // next: Enter could submit the new form, Ctrl+W close the new
+            // tab. Drop such presses (and the queued release of the same
+            // key), keep releases of keys the old field already received,
+            // then release every key still held.
+            let mut kept = VecDeque::with_capacity(self.pending_key_pass_through.len());
+            let mut dropped_presses = Vec::new();
+            for pending in self.pending_key_pass_through.drain(..) {
+                match pending.state {
+                    KeyEventState::Pressed => dropped_presses.push(pending.keycode),
+                    KeyEventState::Released => {
+                        if let Some(index) = dropped_presses
+                            .iter()
+                            .rposition(|keycode| *keycode == pending.keycode)
+                        {
+                            dropped_presses.remove(index);
+                        } else {
+                            kept.push_back(pending);
+                        }
+                    }
+                }
+            }
+            // A dropped press never reached the client, so it is not held
+            // there and must not be released either. Its physical release
+            // later finds no held virtual key and is not passed through.
+            for keycode in dropped_presses {
+                if let Some(index) = self
+                    .virtual_held_keys
+                    .iter()
+                    .rposition(|held| *held == keycode)
+                {
+                    self.virtual_held_keys.remove(index);
+                }
+            }
+            self.pending_key_pass_through = kept;
             let pending_count = self.pending_key_pass_through.len();
             for _ in 0..pending_count {
                 self.events.push_back(InputEvent::Reset);
@@ -792,6 +876,13 @@ fn backspace_delete_lengths(surrounding: Option<&SurroundingText>) -> Option<(u3
         } else {
             Some((0, u32::try_from(anchor - cursor).ok()?))
         };
+    }
+    // Surrounding text may be a truncated window into a larger document.
+    // At its left edge we cannot know whether Backspace is a no-op or should
+    // delete text just outside the reported window, so let the client handle
+    // the physical key instead of swallowing it with delete(0, 0).
+    if cursor == 0 {
+        return None;
     }
     let previous = surrounding.text[..cursor]
         .grapheme_indices(true)
@@ -1364,6 +1455,7 @@ impl InputMethodSource {
                 continue;
             }
             if self.state.deferred_grab.is_empty() {
+                self.state.emergency_passthrough = false;
                 return Ok(None);
             }
             protocol::replay_deferred_grab_input(

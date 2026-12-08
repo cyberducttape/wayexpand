@@ -158,8 +158,8 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
     match mode {
         "recommended" => Ok(recommended_setup_backend(capabilities, policy).backend),
         "maximum" => {
-            if !capabilities.has_dev_input {
-                bail!("Maximum compatibility requires a readable /dev/input keyboard")
+            if !capabilities.has_dev_input && !capabilities.dev_input_permission_required {
+                bail!("Maximum compatibility needs a detected, readable /dev/input keyboard. No permission-blocked input nodes were found; connect a keyboard and run `wayexpand doctor` again.")
             }
             if !wayexpand_backend_selection::raw_evdev_layout_available(
                 capabilities.compositor,
@@ -331,6 +331,13 @@ pub(crate) fn configure_setup_backend(
             // not create the marker: that would let a scripted rollout opt a
             // fleet into raw capture.
             require_evdev_consent("wayexpand setup --backend evdev")?;
+            if wayexpand_backend_evdev::keyboard_access()
+                == wayexpand_backend_evdev::KeyboardAccess::PermissionRequired
+            {
+                bail!(
+                    "WX-EVDEV-DEVICE-PERMISSION-REQUIRED: WayExpand found input event devices it cannot inspect. One may be your keyboard, but that cannot be confirmed without access. Raw capture is opt-in and observes keys globally, including password fields. To continue, review docs/SECURITY.md, preview the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`, then explicitly apply it with `sudo wayexpand-install-evdev-access` (release archives: `scripts/install-evdev-permissions.sh`). Log out and back in, then rerun setup. WayExpand will not grant this permission automatically."
+                );
+            }
             if options.evdev_apps {
                 crate::setup_ibus::configure_evdev_apps_only(
                     test_trigger,

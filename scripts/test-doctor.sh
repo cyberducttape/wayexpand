@@ -26,6 +26,23 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# This test checks configuration diagnostics, not the developer or CI
+# machine's installed IBus engine, systemd manager, or compositor session.
+# Keep helper discovery and runtime sockets inside a private temporary home so
+# a stale per-user installation cannot make `doctor --json` fail for reasons
+# unrelated to the isolated config under test.
+test_home="$test_root/home"
+test_runtime="$test_home/runtime"
+mkdir -m 0700 "$test_home" "$test_runtime"
+export HOME="$test_home"
+export XDG_CONFIG_HOME="$test_home/.config"
+export XDG_DATA_HOME="$test_home/.local/share"
+export XDG_STATE_HOME="$test_home/.local/state"
+export XDG_RUNTIME_DIR="$test_runtime"
+unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+unset XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE
+unset SWAYSOCK NIRI_SOCKET LABWC_PID MIRACLESOCK IBUS_ADDRESS WAYEXPAND_SOCKET
+
 config_path="$test_root/expansions.toml"
 printf '%s\n' \
     '[[expansion]]' \
@@ -46,8 +63,12 @@ if ! grep -F 'Config validation: OK' "$test_root/valid.out" >/dev/null; then
 fi
 
 WAYEXPAND_CONFIG="$config_path" "$project_dir/target/debug/wayexpand" doctor --json \
-    >"$test_root/doctor.json" || :
-jq -e '.desktop | type == "string" and length > 0' "$test_root/doctor.json" >/dev/null
+    >"$test_root/doctor.json" 2>"$test_root/doctor.stderr" || :
+if ! jq -e '.desktop | type == "string" and length > 0' "$test_root/doctor.json" >/dev/null; then
+    printf '%s\n' 'doctor --json did not return the expected desktop field; output:' >&2
+    cat "$test_root/doctor.stderr" "$test_root/doctor.json" >&2
+    exit 1
+fi
 
 "$project_dir/target/debug/wayexpand" set-mode :doctor word-boundary "$config_path" \
     >"$test_root/set-mode.out"
@@ -145,6 +166,10 @@ if HOME="$setup_home" XDG_CONFIG_HOME="$setup_home/.config" \
 fi
 grep -F 'WX-EVDEV-CONSENT-REQUIRED' "$test_root/setup-evdev.out" >/dev/null
 grep -F 'evdev-sensitive-fields-ack' "$test_root/setup-evdev.out" >/dev/null
+if grep -F 'WX-EVDEV-DEVICE-PERMISSION-REQUIRED' "$test_root/setup-evdev.out" >/dev/null; then
+    printf '%s\n' 'setup requested raw keyboard permissions before the user acknowledged global capture' >&2
+    exit 1
+fi
 test ! -e "$setup_home/.config/wayexpand/expansions.toml"
 if grep -F 'Enabled and started' "$test_root/setup-evdev.out" >/dev/null; then
     printf '%s\n' 'setup reported starting evdev without the consent marker' >&2

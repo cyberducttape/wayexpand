@@ -130,15 +130,30 @@ fn belongs_to_selected_seat(path: &Path, selected: &str) -> bool {
 /// can give an actionable permission message instead of a generic failure.
 pub struct Discovery {
     pub keyboards: Vec<KeyboardDevice>,
-    /// Event nodes that could not be opened. Their device capabilities are
-    /// unknown, so this is evidence of a possible permission problem rather
-    /// than a count of confirmed keyboards.
-    pub unreadable_event_paths: Vec<PathBuf>,
+    /// Whether at least one event node returned PermissionDenied. This is
+    /// only a possible raw-device permission blocker, not proof that the
+    /// inaccessible node is a keyboard.
+    pub permission_denied_event_count: usize,
+    pub input_directory_present: bool,
+}
+
+impl Discovery {
+    pub fn access_state(&self) -> super::KeyboardAccess {
+        if !self.keyboards.is_empty() {
+            super::KeyboardAccess::Available
+        } else if self.permission_denied_event_count > 0 {
+            super::KeyboardAccess::PermissionRequired
+        } else if self.input_directory_present {
+            super::KeyboardAccess::NoKeyboardDetected
+        } else {
+            super::KeyboardAccess::UnsupportedEnvironment
+        }
+    }
 }
 
 pub fn discover_keyboards() -> Discovery {
     let mut keyboards = Vec::new();
-    let mut unreadable_event_paths = Vec::new();
+    let mut permission_denied_event_count = 0;
     let configured_seat = std::env::var("WAYEXPAND_SEAT").ok();
     // Match Wayland's automatic default-seat behavior. Reading every evdev
     // seat while injection targets one compositor seat could let another
@@ -164,22 +179,56 @@ pub fn discover_keyboards() -> Discovery {
                 if !name.starts_with("event") {
                     continue;
                 }
-                if std::fs::File::open(&path).is_err() {
-                    unreadable_event_paths.push(path);
+                if let Err(error) = std::fs::File::open(&path) {
+                    if error.kind() == ErrorKind::PermissionDenied {
+                        permission_denied_event_count += 1;
+                    }
                 }
             }
         }
     }
     Discovery {
         keyboards,
-        unreadable_event_paths,
+        permission_denied_event_count,
+        input_directory_present: Path::new("/dev/input").is_dir(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{seat_matches, seat_matches_udev_result, selected_seat_name};
+    use super::{seat_matches, seat_matches_udev_result, selected_seat_name, Discovery};
     use std::io::ErrorKind;
+
+    #[test]
+    fn discovery_distinguishes_permission_hardware_and_environment_states() {
+        let inaccessible = Discovery {
+            keyboards: Vec::new(),
+            permission_denied_event_count: 1,
+            input_directory_present: true,
+        };
+        assert_eq!(
+            inaccessible.access_state(),
+            super::super::KeyboardAccess::PermissionRequired
+        );
+        let empty = Discovery {
+            keyboards: Vec::new(),
+            permission_denied_event_count: 0,
+            input_directory_present: true,
+        };
+        assert_eq!(
+            empty.access_state(),
+            super::super::KeyboardAccess::NoKeyboardDetected
+        );
+        let unsupported = Discovery {
+            keyboards: Vec::new(),
+            permission_denied_event_count: 0,
+            input_directory_present: false,
+        };
+        assert_eq!(
+            unsupported.access_state(),
+            super::super::KeyboardAccess::UnsupportedEnvironment
+        );
+    }
 
     #[test]
     fn evdev_capture_defaults_to_the_wayland_default_seat() {
