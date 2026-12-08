@@ -2027,6 +2027,19 @@ impl GuiApp {
                         self.strings.dg_if_the_matcher_succeeds_but_desktop(),
                     );
                 }
+                if first_run_verification && self.setup_unverified_rollback_available {
+                    ui.label(self.strings.setup_unverified_route_can_be_restored());
+                    if ui
+                        .add_enabled(
+                            self.setup_task.is_none(),
+                            egui::Button::new(self.strings.setup_restore_previous_route()),
+                        )
+                        .clicked()
+                    {
+                        self.rollback_unverified_setup();
+                        close = true;
+                    }
+                }
                 if ui
                     .button(if first_run_verification {
                         self.strings.dg_continue_later_setup_stays_unverified()
@@ -2161,14 +2174,18 @@ impl GuiApp {
             self.setup_record_saved = save_error.is_none();
             self.setup_record = Some(record);
             self.desktop_test_review = None;
-            if self.desktop_test_dialog_required || self.onboarding_visible {
+            let success = Status::success(crate::lang::fill(
+                self.strings.dg_user_confirmed_exact_insertion_in_this(),
+                &[&application_class],
+            ));
+            if self.setup_record_saved {
+                self.status = self.finish_confirmed_setup_test(success);
+            } else if self.desktop_test_dialog_required || self.onboarding_visible {
                 self.onboarding_visible = true;
                 self.finish_onboarding();
+                self.status = success;
             } else {
-                self.status = Status::success(crate::lang::fill(
-                    self.strings.dg_user_confirmed_exact_insertion_in_this(),
-                    &[&application_class],
-                ));
+                self.status = success;
             }
         } else if rejected {
             self.desktop_test_verified = false;

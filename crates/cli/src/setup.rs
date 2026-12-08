@@ -330,17 +330,7 @@ pub(crate) fn configure_setup_backend(
             // reports a failed condition as a successful start. Setup does
             // not create the marker: that would let a scripted rollout opt a
             // fleet into raw capture.
-            let marker = evdev_consent_marker()
-                .context("cannot locate the evdev consent marker: HOME is not set")?;
-            if !marker.exists() {
-                bail!(
-                    "WX-EVDEV-CONSENT-REQUIRED: wayexpand-evdev.service only starts after you accept that it captures password fields.\n\
-                     Review docs/BACKENDS_SENSITIVE_FIELDS.md, then create the consent marker and rerun setup:\n  \
-                     install -d -m 0700 {}\n  install -m 0600 /dev/null {}",
-                    marker.parent().unwrap_or(&marker).display(),
-                    marker.display()
-                );
-            }
+            require_evdev_consent("wayexpand setup --backend evdev")?;
             if wayexpand_backend_evdev::keyboard_access()
                 == wayexpand_backend_evdev::KeyboardAccess::PermissionRequired
             {
@@ -368,6 +358,34 @@ pub(crate) fn configure_setup_backend(
     Ok(())
 }
 
+/// Check the explicit raw-capture acknowledgment before setup diagnoses device
+/// permissions. This keeps consent, permission repair, and runtime readiness
+/// as separate steps and prevents a missing /dev/input permission from hiding
+/// the privacy decision the user must make first.
+pub(crate) const EVDEV_CONSENT_REQUIRED: &str = "WX-EVDEV-CONSENT-REQUIRED";
+
+pub(crate) fn require_evdev_consent(next_step: &str) -> Result<()> {
+    let marker = evdev_consent_marker().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{EVDEV_CONSENT_REQUIRED}: cannot locate the consent marker because HOME is not set"
+        )
+    })?;
+    require_evdev_consent_at(&marker, next_step)
+}
+
+fn require_evdev_consent_at(marker: &Path, next_step: &str) -> Result<()> {
+    if marker.exists() {
+        return Ok(());
+    }
+    bail!(
+        "{EVDEV_CONSENT_REQUIRED}: wayexpand-evdev.service only starts after you accept that raw capture observes every key, including keys typed into password fields.\n\
+         Review docs/BACKENDS_SENSITIVE_FIELDS.md, then create the consent marker and rerun `{next_step}`:\n  \
+         install -d -m 0700 {}\n  install -m 0600 /dev/null {}",
+        marker.parent().unwrap_or(marker).display(),
+        marker.display()
+    );
+}
+
 /// A route trial commits only after the real desktop test reports an exact,
 /// user-confirmed insertion. Keeping this gate injectable makes its outcome
 /// contract testable without a compositor session.
@@ -375,12 +393,31 @@ pub(crate) fn verify_route_trial(
     trigger: &str,
     verify: impl FnOnce(&str) -> Result<crate::commands::debug::DesktopTestResult>,
 ) -> Result<()> {
+    verify_route_trial_with_confirmation(trigger, verify, || {
+        crate::prompt_yes_no(
+            "The test observed the expected text but could not correlate a unique transaction. Did it appear exactly once in the intended field? [y/N] ",
+            false,
+        )
+    })
+}
+
+fn verify_route_trial_with_confirmation(
+    trigger: &str,
+    verify: impl FnOnce(&str) -> Result<crate::commands::debug::DesktopTestResult>,
+    confirm_observed_output: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
     match verify(trigger)? {
         crate::commands::debug::DesktopTestResult::Verified => Ok(()),
         crate::commands::debug::DesktopTestResult::NotTested
-        | crate::commands::debug::DesktopTestResult::Failed
-        | crate::commands::debug::DesktopTestResult::AwaitingReview => {
+        | crate::commands::debug::DesktopTestResult::Failed => {
             bail!("WX-SETUP-TEST-002: first-run insertion was not verified")
+        }
+        crate::commands::debug::DesktopTestResult::AwaitingReview => {
+            if confirm_observed_output()? {
+                Ok(())
+            } else {
+                bail!("WX-SETUP-TEST-002: the target text was not confirmed; the previous route will be restored")
+            }
         }
     }
 }
@@ -538,9 +575,15 @@ fn start_route_service(
         Ok(())
     })();
     match result {
-        Ok(()) => match transaction.commit() {
+        Ok(()) => match transaction.commit_for_route(&expected, !verify_insertion) {
             CommitOutcome::Committed => {
                 print_enabled(service);
+                Ok(())
+            }
+            CommitOutcome::UnverifiedTrialPending => {
+                print_enabled(service);
+                println!("SETUP RESULT: CONFIGURED, UNVERIFIED");
+                println!("After checking a harmless expansion, run `wayexpand setup --accept-unverified` to clear the rollback snapshot. If it does not work, run `wayexpand setup --rollback-unverified` to restore the previous route.");
                 Ok(())
             }
             // Cancelled after the route became ready but before the commit:
@@ -617,7 +660,9 @@ pub(crate) fn expected_setup_route_with_backend(
 
 #[cfg(test)]
 mod timeout_tests {
-    use super::{setup_command_timeout, verify_route_trial};
+    use super::{
+        require_evdev_consent_at, setup_command_timeout, verify_route_trial, EVDEV_CONSENT_REQUIRED,
+    };
     use std::time::Duration;
 
     #[test]
@@ -645,6 +690,28 @@ mod timeout_tests {
     }
 
     #[test]
+    fn missing_raw_capture_consent_has_one_stable_actionable_error() {
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-consent-contract-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("wayexpand/evdev-sensitive-fields-ack");
+        let error = require_evdev_consent_at(&marker, "wayexpand setup --backend ibus --terminals")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(EVDEV_CONSENT_REQUIRED));
+        assert!(error.contains("password fields"));
+        assert!(error.contains("wayexpand setup --backend ibus --terminals"));
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn setup_trial_commits_only_an_exactly_verified_result() {
         let mut received_trigger = None;
         verify_route_trial(";;hello", |trigger| {
@@ -657,11 +724,28 @@ mod timeout_tests {
         for result in [
             crate::commands::debug::DesktopTestResult::NotTested,
             crate::commands::debug::DesktopTestResult::Failed,
-            crate::commands::debug::DesktopTestResult::AwaitingReview,
         ] {
             let error = verify_route_trial(";;hello", |_| Ok(result)).unwrap_err();
             assert!(error.to_string().contains("WX-SETUP-TEST-002"));
         }
+    }
+
+    #[test]
+    fn setup_trial_can_accept_visible_exact_output_after_user_confirmation() {
+        let confirmed = super::verify_route_trial_with_confirmation(
+            ";;hello",
+            |_| Ok(crate::commands::debug::DesktopTestResult::AwaitingReview),
+            || Ok(true),
+        );
+        assert!(confirmed.is_ok());
+
+        let declined = super::verify_route_trial_with_confirmation(
+            ";;hello",
+            |_| Ok(crate::commands::debug::DesktopTestResult::AwaitingReview),
+            || Ok(false),
+        )
+        .unwrap_err();
+        assert!(declined.to_string().contains("will be restored"));
     }
 
     #[test]

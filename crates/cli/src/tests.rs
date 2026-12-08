@@ -894,6 +894,7 @@ fn status_json_matches_documented_stable_contract() {
          status_schema=43\n\
          daemon_commit=test-commit\n\
          daemon_version=1.3.3-dev+test-commit\n\
+         daemon_instance_id=1234-5678\n\
          state=connected\n\
          route_available=true\n\
          matching_available=true\n\
@@ -905,6 +906,7 @@ fn status_json_matches_documented_stable_contract() {
          config_active_path=/home/user/.config/wayexpand/expansions.toml\n\
          config_generation=1\n\
          config_loaded_at_unix=1\n\
+         config_fingerprint=sha256:abc123\n\
          config_last_successful_reload_unix=1\n\
          config_enabled_expansions=1\n\
          config_disabled_expansions=0\n\
@@ -1076,7 +1078,7 @@ fn status_json_matches_documented_stable_contract() {
     let contract: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/contracts/status-json.json"))
             .expect("status contract fixture must be valid JSON");
-    assert_eq!(contract["schema_version"], 26);
+    assert_eq!(contract["schema_version"], 27);
     assert_eq!(contract["daemon_control_schema"], CONTROL_STATUS_SCHEMA);
     assert_ne!(
         contract["schema_version"],

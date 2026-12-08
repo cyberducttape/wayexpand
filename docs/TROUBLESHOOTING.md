@@ -411,6 +411,19 @@ first; to do only that, run:
 wayexpand setup --recover
 ```
 
+If setup completed service checks but you skipped the first real expansion,
+WayExpand keeps the previous-route snapshot. After a harmless expansion
+works, confirm it with `wayexpand setup --accept-unverified`. If it fails,
+restore the previous route with:
+
+```sh
+wayexpand setup --rollback-unverified
+```
+
+The GUI clears this snapshot after its controlled test succeeds. A later
+route change is blocked until the unverified route is accepted or rolled
+back.
+
 ### Service does not reconnect after signing in
 
 The service runs under the systemd user manager, which does not always have

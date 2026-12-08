@@ -166,6 +166,7 @@ pub(crate) fn paste_text<E>(
                 | data_control::PasteEvent::TransferFailed(_)
                 | data_control::PasteEvent::DispatchUncertain,
             )
+            | Ok(data_control::PasteEvent::ReadyConfirmed)
             | Err(_) => {
                 let _ = commands.send(data_control::PasteCommand::Abort);
                 if !restoration_terminal {
@@ -173,6 +174,64 @@ pub(crate) fn paste_text<E>(
                 }
                 return Ok(preparation_timeout_outcome(mutation_started));
             }
+        }
+    }
+    if commands
+        .send(data_control::PasteCommand::ConfirmReady)
+        .is_err()
+    {
+        *previous = Some(events);
+        return Ok(PasteOutcome::ClipboardUncertain(
+            "the clipboard worker disconnected before ownership could be reconfirmed",
+        ));
+    }
+    let ownership_check_deadline = Instant::now() + data_control::OWNERSHIP_CHECK_TIMEOUT;
+    match events.recv_timeout(ownership_check_deadline.saturating_duration_since(Instant::now())) {
+        Ok(data_control::PasteEvent::ReadyConfirmed) => {}
+        Ok(data_control::PasteEvent::OwnershipChanged) => {
+            return Ok(PasteOutcome::Unavailable(
+                    "another clipboard owner replaced the temporary selection before the paste shortcut",
+                ));
+        }
+        Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
+            if !restoration_terminal {
+                *previous = Some(events);
+            }
+            return Ok(PasteOutcome::ClipboardUncertain(reason));
+        }
+        Ok(data_control::PasteEvent::DeviceFinished) => {
+            return Ok(PasteOutcome::ClipboardUncertain(
+                    "the compositor finished the clipboard data device before the paste shortcut; inspect the clipboard before retrying",
+                ));
+        }
+        Ok(data_control::PasteEvent::RestoreFailed) => {
+            return Ok(PasteOutcome::ClipboardUncertain(
+                "the previous clipboard selection could not be restored before the paste shortcut",
+            ));
+        }
+        Ok(data_control::PasteEvent::Restored) => {
+            return Ok(PasteOutcome::Unavailable(
+                "the original clipboard was restored before the paste shortcut",
+            ));
+        }
+        Ok(data_control::PasteEvent::MutationStarted)
+        | Ok(data_control::PasteEvent::Ready)
+        | Ok(data_control::PasteEvent::Served(_))
+        | Ok(data_control::PasteEvent::TransferFailed(_))
+        | Ok(data_control::PasteEvent::DispatchUncertain)
+        | Ok(data_control::PasteEvent::Unavailable(_)) => {
+            let _ = commands.send(data_control::PasteCommand::Abort);
+            if !restoration_terminal {
+                *previous = Some(events);
+            }
+            return Ok(preparation_timeout_outcome(true));
+        }
+        Err(_) => {
+            let _ = commands.send(data_control::PasteCommand::Abort);
+            if !restoration_terminal {
+                *previous = Some(events);
+            }
+            return Ok(preparation_timeout_outcome(true));
         }
     }
     paste_dispatch_phase.store(
@@ -1200,6 +1259,7 @@ mod tests {
         for event in [
             data_control::PasteEvent::MutationStarted,
             data_control::PasteEvent::Ready,
+            data_control::PasteEvent::ReadyConfirmed,
             data_control::PasteEvent::Unavailable("unavailable"),
             data_control::PasteEvent::Served(data_control::TransferTiming::AfterBarrier),
             data_control::PasteEvent::DispatchUncertain,
