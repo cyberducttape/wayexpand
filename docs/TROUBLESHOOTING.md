@@ -420,6 +420,12 @@ restore the previous route with:
 wayexpand setup --rollback-unverified
 ```
 
+If the daemon or its configuration changed since that test, run
+`wayexpand setup --verify-unverified` to perform a fresh test against the
+current route before clearing the snapshot. It uses only a known harmless
+tutorial expansion and keeps the rollback available if the test fails or the
+route changes during the test.
+
 The GUI clears this snapshot after its controlled test succeeds. A later
 route change is blocked until the unverified route is accepted or rolled
 back.

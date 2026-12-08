@@ -530,6 +530,7 @@ fn start_route_service(
 
     let mut transaction =
         RouteTransaction::begin(RouteJournal::new(service, previous, previous_route))?;
+    let mut tested_route = None;
     let result = (|| {
         if let Some(plan) = &environment {
             transaction.record_environment(&plan.previous)?;
@@ -567,6 +568,9 @@ fn start_route_service(
             let trigger = test_trigger.ok_or_else(|| {
                 anyhow::anyhow!("no bundled harmless tutorial is available for the optional first-run insertion test; the previous route will be restored")
             })?;
+            let status = crate::doctor::status::read_daemon_status()
+                .context("could not record the active daemon before the insertion test")?;
+            tested_route = ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(&status));
             println!("The new route is ready. It will replace the previous route only after a real expansion is confirmed.");
             verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)
                 .context("restoring the previous route after an unverified setup trial")?;
@@ -574,7 +578,11 @@ fn start_route_service(
         Ok(())
     })();
     match result {
-        Ok(()) => match transaction.commit_for_route(&expected, !verify_insertion) {
+        Ok(()) => match transaction.commit_for_route(
+            &expected,
+            !verify_insertion,
+            tested_route.as_ref(),
+        ) {
             CommitOutcome::Committed => {
                 print_enabled(service);
                 Ok(())

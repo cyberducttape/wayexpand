@@ -213,6 +213,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut session_integration_status = false;
     let mut recover = false;
     let mut accept_unverified = false;
+    let mut verify_unverified = false;
+    let mut verified_daemon_instance: Option<String> = None;
+    let mut verified_config_fingerprint: Option<String> = None;
     let mut rollback_unverified = false;
     let mut trial_status = false;
     let mut clear_experimental_settings = false;
@@ -234,6 +237,17 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--quarantine-session-settings" => quarantine_session_settings = true,
             "--recover" => recover = true,
             "--accept-unverified" => accept_unverified = true,
+            "--verify-unverified" => verify_unverified = true,
+            "--verified-daemon-instance" => {
+                verified_daemon_instance = Some(args.next().ok_or_else(|| {
+                    usage_error("--verified-daemon-instance requires the instance ID from the insertion test")
+                })?);
+            }
+            "--verified-config-fingerprint" => {
+                verified_config_fingerprint = Some(args.next().ok_or_else(|| {
+                    usage_error("--verified-config-fingerprint requires the configuration fingerprint from the insertion test")
+                })?);
+            }
             "--rollback-unverified" => rollback_unverified = true,
             "--trial-status" => trial_status = true,
             "--terminals" => terminals = true,
@@ -262,7 +276,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --recover | --accept-unverified | --rollback-unverified | --trial-status]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --recover | --verify-unverified | --accept-unverified [--verified-daemon-instance ID --verified-config-fingerprint HASH] | --rollback-unverified | --trial-status]"
                 )
             }
         }
@@ -273,6 +287,8 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         sync_session,
         session_integration_status,
         recover,
+        quarantine_session_settings,
+        verify_unverified,
         accept_unverified,
         rollback_unverified,
         trial_status,
@@ -285,6 +301,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         .filter(|enabled| **enabled)
         .count()
         > 1
+        || ((verified_daemon_instance.is_some() || verified_config_fingerprint.is_some())
+            && !accept_unverified)
+        || (verified_daemon_instance.is_some() != verified_config_fingerprint.is_some())
         || (standalone_setup_modes.iter().any(|enabled| *enabled)
             && (requested_backend.is_some()
                 || requested_mode.is_some()
@@ -308,9 +327,38 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         }
         return Ok(());
     }
+    if verify_unverified {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        let config_path = wayexpand_core::default_config_path();
+        let config = wayexpand_core::Config::load_read_only(&config_path)
+            .map(|loaded| loaded.config)
+            .context("could not load the configuration for the harmless trial test")?;
+        let trigger = setup_test_trigger(&config).ok_or_else(|| {
+            anyhow::anyhow!("no known harmless tutorial expansion is available; create one in the GUI Test Expansion flow, then retry `wayexpand setup --verify-unverified`")
+        })?;
+        if !crate::setup_transaction::verify_and_accept_unverified_trial(
+            &lock,
+            &trigger,
+            crate::commands::debug::setup_desktop_test,
+        )? {
+            println!("No configured-but-unverified route needs a fresh insertion test.");
+        }
+        return Ok(());
+    }
     if accept_unverified {
         let lock = crate::setup_transaction::acquire_setup_lock()?;
-        if !crate::setup_transaction::accept_unverified_trial(&lock)? {
+        let verification_identity = verified_daemon_instance
+            .zip(verified_config_fingerprint)
+            .map(|(daemon_instance_id, config_fingerprint)| {
+                crate::setup_transaction::TrialVerificationIdentity {
+                    daemon_instance_id,
+                    config_fingerprint,
+                }
+            });
+        if !crate::setup_transaction::accept_unverified_trial(
+            &lock,
+            verification_identity.as_ref(),
+        )? {
             println!("No configured-but-unverified route needs acceptance.");
         }
         return Ok(());
