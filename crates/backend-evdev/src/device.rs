@@ -158,11 +158,35 @@ fn sysfs_bitmap_keyboard_state(bitmap: &str) -> Option<bool> {
     if words.is_empty() {
         return None;
     }
+    let word_bits = kernel_word_bits()?;
     Some(
         [KeyCode::KEY_A, KeyCode::KEY_Z, KeyCode::KEY_SPACE]
             .into_iter()
-            .all(|key| bitmap_contains(bitmap, key.0 as u32, usize::BITS)),
+            .all(|key| bitmap_contains(bitmap, key.0 as u32, word_bits)),
     )
+}
+
+fn kernel_word_bits() -> Option<u32> {
+    let mut utsname: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut utsname) } != 0 {
+        return None;
+    }
+    let machine = unsafe { std::ffi::CStr::from_ptr(utsname.machine.as_ptr()) }
+        .to_str()
+        .ok()?;
+    kernel_word_bits_for_machine(machine)
+}
+
+fn kernel_word_bits_for_machine(machine: &str) -> Option<u32> {
+    match machine {
+        "x86_64" | "aarch64" | "aarch64_be" | "arm64" | "ia64" | "loongarch64" | "mips64"
+        | "mips64el" | "ppc64" | "ppc64le" | "powerpc64" | "powerpc64le" | "riscv64" | "s390x"
+        | "sparc64" => Some(64),
+        "i386" | "i486" | "i586" | "i686" | "arm" | "riscv32" | "mips" | "mipsel" | "ppc"
+        | "powerpc" | "sparc" | "s390" => Some(32),
+        value if value.starts_with("armv") => Some(32),
+        _ => None,
+    }
 }
 
 /// Parse Linux's space-separated, most-significant-word-first sysfs bitmap.
@@ -266,8 +290,9 @@ pub fn discover_keyboards() -> Discovery {
 #[cfg(test)]
 mod tests {
     use super::{
-        bitmap_contains, denied_node_keyboard_state_from_metadata, seat_matches,
-        seat_matches_udev_result, selected_seat_name, sysfs_bitmap_keyboard_state, Discovery,
+        bitmap_contains, denied_node_keyboard_state_from_metadata, kernel_word_bits_for_machine,
+        seat_matches, seat_matches_udev_result, selected_seat_name, sysfs_bitmap_keyboard_state,
+        Discovery,
     };
     use std::io::ErrorKind;
 
@@ -351,6 +376,15 @@ mod tests {
             ),
             Some(false)
         );
+    }
+
+    #[test]
+    fn kernel_word_width_uses_kernel_architecture_not_userspace_width() {
+        assert_eq!(kernel_word_bits_for_machine("x86_64"), Some(64));
+        assert_eq!(kernel_word_bits_for_machine("i686"), Some(32));
+        assert_eq!(kernel_word_bits_for_machine("aarch64"), Some(64));
+        assert_eq!(kernel_word_bits_for_machine("armv7l"), Some(32));
+        assert_eq!(kernel_word_bits_for_machine("unknown-arch"), None);
     }
 
     #[test]
