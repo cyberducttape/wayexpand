@@ -438,7 +438,8 @@ const PASTE_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
 /// period. Individual MIME requests share this deadline rather than each
 /// starting a fresh transaction timeout.
 const PASTE_TRANSACTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-const OWNERSHIP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+pub(super) const OWNERSHIP_CHECK_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(250);
 /// Read budget for the best-effort snapshot taken when clipboard loss is
 /// allowed, so a slow owner cannot use up the whole preparation deadline.
 const LOSSY_SNAPSHOT_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
@@ -451,6 +452,9 @@ pub(super) enum PasteEvent {
     MutationStarted,
     /// The snippet is now the clipboard selection; press the paste key.
     Ready,
+    /// A fresh compositor round trip confirmed the temporary selection still
+    /// belongs to this transaction.
+    ReadyConfirmed,
     /// Paste mode cannot be used; nothing on the clipboard was changed.
     Unavailable(&'static str),
     /// A complete text payload was written to a reader. The timing is
@@ -485,6 +489,10 @@ pub(super) enum PasteEvent {
 /// completes remain ambiguous and cannot start delivery accounting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PasteCommand {
+    /// Re-sync and confirm that WayExpand still owns the temporary offer
+    /// after the caller observed `Ready` and immediately before it erases the
+    /// trigger and sends the paste key.
+    ConfirmReady,
     PasteDispatched,
     Abort,
 }
@@ -525,6 +533,17 @@ struct PasteDeliveryState {
     dispatch_window_transfer: bool,
     ambiguous_transfer: bool,
     served_at: Option<Instant>,
+}
+
+struct PasteCommandContext<'a> {
+    events: &'a std::sync::mpsc::Sender<PasteEvent>,
+    delivery: &'a mut PasteDeliveryState,
+    connection: &'a Connection,
+    queue: &'a mut EventQueue<State>,
+    state: &'a mut State,
+    dispatch_phase: &'a AtomicU8,
+    transaction_deadline: Instant,
+    owned_generation: u64,
 }
 
 impl PasteDeliveryState {
@@ -1006,12 +1025,16 @@ pub(super) fn paste_session(
         }
         if let Err(termination) = drain_paste_commands(
             &commands,
-            &mut delivery,
-            &connection,
-            &mut queue,
-            &mut state,
-            &paste_dispatch_phase,
-            transaction_deadline,
+            &mut PasteCommandContext {
+                events: &events,
+                delivery: &mut delivery,
+                connection: &connection,
+                queue: &mut queue,
+                state: &mut state,
+                dispatch_phase: &paste_dispatch_phase,
+                transaction_deadline,
+                owned_generation,
+            },
         ) {
             break termination;
         }
@@ -1042,12 +1065,16 @@ pub(super) fn paste_session(
                 ) => {
                     if let Err(termination) = drain_paste_commands(
                         &commands,
-                        &mut delivery,
-                        &connection,
-                        &mut queue,
-                        &mut state,
-                        &paste_dispatch_phase,
-                        transaction_deadline,
+                        &mut PasteCommandContext {
+                            events: &events,
+                            delivery: &mut delivery,
+                            connection: &connection,
+                            queue: &mut queue,
+                            state: &mut state,
+                            dispatch_phase: &paste_dispatch_phase,
+                            transaction_deadline,
+                            owned_generation,
+                        },
                     ) {
                         batch_termination = Some(termination);
                         break;
@@ -1180,25 +1207,49 @@ pub(super) fn paste_session(
 
 fn drain_paste_commands(
     commands: &std::sync::mpsc::Receiver<PasteCommand>,
-    delivery: &mut PasteDeliveryState,
-    connection: &Connection,
-    queue: &mut EventQueue<State>,
-    state: &mut State,
-    dispatch_phase: &AtomicU8,
-    transaction_deadline: Instant,
+    context: &mut PasteCommandContext<'_>,
 ) -> Result<(), PasteTermination> {
     loop {
         match commands.try_recv() {
+            Ok(PasteCommand::ConfirmReady) => {
+                let ownership = confirm_paste_ownership(
+                    context.connection,
+                    context.queue,
+                    context.state,
+                    (Instant::now() + OWNERSHIP_CHECK_TIMEOUT).min(context.transaction_deadline),
+                    context.owned_generation,
+                );
+                match ownership {
+                    ClipboardSelectionState::Owned => {
+                        if context.events.send(PasteEvent::ReadyConfirmed).is_err() {
+                            return Err(PasteTermination::InternalAbort);
+                        }
+                    }
+                    ClipboardSelectionState::OwnershipChanged => {
+                        return Err(PasteTermination::ExternalOwnershipChange);
+                    }
+                    ClipboardSelectionState::OwnershipUncertain => {
+                        let _ = context.events.send(PasteEvent::ClipboardUncertain(
+                            "clipboard ownership could not be reconfirmed before the paste shortcut",
+                        ));
+                        return Err(PasteTermination::DispatchUncertain);
+                    }
+                    _ => unreachable!("ownership confirmation returned an invalid state"),
+                }
+            }
             Ok(PasteCommand::PasteDispatched) => {
                 // The sync callback orders already-emitted Wayland events
                 // before any later request can be attributed to the paste.
-                let deadline = (Instant::now() + OWNERSHIP_CHECK_TIMEOUT).min(transaction_deadline);
-                if !sync_offer_events(connection, queue, state, deadline) {
-                    delivery.ambiguous_transfer = true;
+                let deadline =
+                    (Instant::now() + OWNERSHIP_CHECK_TIMEOUT).min(context.transaction_deadline);
+                if !sync_offer_events(context.connection, context.queue, context.state, deadline) {
+                    context.delivery.ambiguous_transfer = true;
                     return Err(PasteTermination::DispatchUncertain);
                 }
-                dispatch_phase.store(PasteDispatchPhase::AfterDispatch as u8, Ordering::Release);
-                delivery.note_dispatch();
+                context
+                    .dispatch_phase
+                    .store(PasteDispatchPhase::AfterDispatch as u8, Ordering::Release);
+                context.delivery.note_dispatch();
             }
             Ok(PasteCommand::Abort) => return Err(PasteTermination::InternalAbort),
             Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
@@ -1314,7 +1365,15 @@ fn confirm_paste_ownership(
     deadline: Instant,
     expected_generation: u64,
 ) -> ClipboardSelectionState {
-    if !sync_offer_events(connection, queue, state, deadline) || state.finished {
+    if !sync_offer_events(connection, queue, state, deadline) {
+        ClipboardSelectionState::OwnershipUncertain
+    } else {
+        paste_ownership_after_sync(state, expected_generation)
+    }
+}
+
+fn paste_ownership_after_sync(state: &State, expected_generation: u64) -> ClipboardSelectionState {
+    if state.finished {
         ClipboardSelectionState::OwnershipUncertain
     } else if paste_source_was_cancelled(state) || state.selection_generation > expected_generation
     {
@@ -2037,6 +2096,48 @@ mod tests {
         assert_eq!(
             selection_state_after_sync(true, false, 8, 8),
             ClipboardSelectionState::OwnershipUncertain
+        );
+    }
+
+    #[test]
+    fn pre_dispatch_ownership_confirmation_rejects_replaced_or_finished_clipboards() {
+        let expected_generation = 8;
+        let still_owned = State {
+            selection_generation: expected_generation,
+            ..State::default()
+        };
+        assert_eq!(
+            paste_ownership_after_sync(&still_owned, expected_generation),
+            ClipboardSelectionState::Owned
+        );
+
+        let replaced = State {
+            selection_generation: expected_generation + 1,
+            ..State::default()
+        };
+        assert_eq!(
+            paste_ownership_after_sync(&replaced, expected_generation),
+            ClipboardSelectionState::OwnershipChanged
+        );
+
+        let finished = State {
+            selection_generation: expected_generation,
+            finished: true,
+            ..State::default()
+        };
+        assert_eq!(
+            paste_ownership_after_sync(&finished, expected_generation),
+            ClipboardSelectionState::OwnershipUncertain
+        );
+
+        let cancelled_source = State {
+            selection_generation: expected_generation,
+            source_events: vec![(SourceTag::Paste, SourceEvent::Cancelled)],
+            ..State::default()
+        };
+        assert_eq!(
+            paste_ownership_after_sync(&cancelled_source, expected_generation),
+            ClipboardSelectionState::OwnershipChanged
         );
     }
 
