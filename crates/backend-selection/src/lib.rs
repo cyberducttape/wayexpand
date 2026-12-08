@@ -1320,7 +1320,7 @@ mod tests {
         assert_eq!(portal.injection_verified, AssessmentEvidence::Unknown);
         assert!(route
             .reason
-            .contains("raw keyboard capture needs explicit consent"));
+            .contains("portal authorization has not been requested"));
 
         let input_method_capabilities = capabilities(true, false, false);
         let input_method_plan = plan_routes(&input_method_capabilities, false, allow_all);
