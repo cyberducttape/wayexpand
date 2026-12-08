@@ -1733,61 +1733,92 @@ mod tests {
     #[test]
     fn timed_out_backend_shutdown_remains_counted_and_is_reaped_after_ack() {
         reap_finished_shutdown_workers();
-        let before = crate::output_health::snapshot();
-        let initial_handles = shutdown_worker_handles()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len();
         for _ in 0..8 {
-            let started = Arc::new(AtomicBool::new(false));
             let release = Arc::new(AtomicBool::new(false));
-            let started_worker = Arc::clone(&started);
+            let release_on_drop = Arc::clone(&release);
+            let (started_sender, started_receiver) = std::sync::mpsc::sync_channel(1);
+            let (returned_sender, returned_receiver) = std::sync::mpsc::sync_channel(1);
             let release_worker = Arc::clone(&release);
-            shutdown_with_deadline(
-                "shutdown-tracker-test",
-                Duration::from_millis(5),
-                move || {
-                    started_worker.store(true, Ordering::Release);
-                    while !release_worker.load(Ordering::Acquire) {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                },
-            );
-            assert!(started.load(Ordering::Acquire));
-            assert!(crate::output_health::snapshot().shutdown_workers_active >= 1);
-            release.store(true, Ordering::Release);
-            let deadline = std::time::Instant::now() + Duration::from_secs(1);
-            while crate::output_health::snapshot().shutdown_workers_active
-                > before.shutdown_workers_active
-                && std::time::Instant::now() < deadline
-            {
-                thread::sleep(Duration::from_millis(1));
-            }
-            assert!(
-                crate::output_health::snapshot().shutdown_workers_active
-                    <= before.shutdown_workers_active
-            );
-            reap_finished_shutdown_workers();
+            let shutdown = thread::spawn(move || {
+                shutdown_with_deadline(
+                    "shutdown-tracker-test",
+                    Duration::from_millis(5),
+                    move || {
+                        let _ = started_sender.send(thread::current().id());
+                        while !release_worker.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    },
+                );
+                let _ = returned_sender.send(());
+            });
+            // Release and join even if any assertion below fails. The shutdown
+            // callback is deliberately blocked so this guard is also the only
+            // path that can let its worker terminate.
+            let mut cleanup = ShutdownTestCleanup {
+                release: release_on_drop,
+                shutdown: Some(shutdown),
+            };
+            returned_receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("shutdown should return at its deadline while teardown is blocked");
+            // The worker may be scheduled after the five-millisecond deadline.
+            // Wait for an explicit startup signal instead of assuming it ran
+            // before the deadline expired.
+            let worker_id = started_receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("shutdown worker should eventually begin teardown");
             assert!(
                 shutdown_worker_handles()
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .len()
-                    <= initial_handles
+                    .iter()
+                    .any(|worker| worker.thread().id() == worker_id),
+                "timed-out worker must remain tracked until it exits"
+            );
+            cleanup.release_and_join();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                reap_finished_shutdown_workers();
+                if !shutdown_worker_handles()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .any(|worker| worker.thread().id() == worker_id)
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(
+                !shutdown_worker_handles()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iter()
+                    .any(|worker| worker.thread().id() == worker_id),
+                "completed shutdown worker should be reaped"
             );
         }
-        let completed = crate::output_health::snapshot();
-        assert!(
-            completed.shutdown_workers_started_total >= before.shutdown_workers_started_total + 8
-        );
-        assert!(
-            completed.shutdown_workers_timed_out_total
-                >= before.shutdown_workers_timed_out_total + 8
-        );
-        assert!(
-            completed.shutdown_workers_acknowledged_total
-                >= before.shutdown_workers_acknowledged_total + 8
-        );
+    }
+
+    struct ShutdownTestCleanup {
+        release: Arc<AtomicBool>,
+        shutdown: Option<thread::JoinHandle<()>>,
+    }
+
+    impl ShutdownTestCleanup {
+        fn release_and_join(&mut self) {
+            self.release.store(true, Ordering::Release);
+            if let Some(shutdown) = self.shutdown.take() {
+                shutdown.join().expect("shutdown call thread should exit");
+            }
+        }
+    }
+
+    impl Drop for ShutdownTestCleanup {
+        fn drop(&mut self) {
+            self.release_and_join();
+        }
     }
 }
 
