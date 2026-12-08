@@ -117,8 +117,12 @@ pub(super) fn consent_guided_setup_backend(
         .routes
         .iter()
         .find(|route| {
-            route.standing == wayexpand_backend_selection::RouteStanding::RequiresConsent
-                && route.assessment.policy_allowed
+            matches!(
+                route.standing,
+                wayexpand_backend_selection::RouteStanding::RequiresConsent
+                    | wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
+                    | wayexpand_backend_selection::RouteStanding::RequiresAuthorization
+            ) && route.assessment.policy_allowed
                 && route.contract.setup_backend != "evdev"
         })
         .map(|route| route.contract.setup_backend.clone())

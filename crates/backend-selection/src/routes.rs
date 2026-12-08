@@ -274,7 +274,11 @@ impl RecommendedRoute {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteStanding {
     Recommended,
+    /// Best automatic route once the desktop permission prompt is approved.
+    RecommendedAfterAuthorization,
     Available,
+    /// Technically plausible, but needs a desktop authorization step.
+    RequiresAuthorization,
     RequiresConsent,
     BlockedByPolicy,
     Unavailable,
@@ -284,7 +288,9 @@ impl RouteStanding {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Recommended => "recommended",
+            Self::RecommendedAfterAuthorization => "recommended-after-authorization",
             Self::Available => "available",
+            Self::RequiresAuthorization => "requires-authorization",
             Self::RequiresConsent => "requires-consent",
             Self::BlockedByPolicy => "blocked-by-policy",
             Self::Unavailable => "unavailable",
@@ -402,7 +408,12 @@ impl RoutePlan {
     pub fn recommended(&self) -> Option<RecommendedRoute> {
         self.routes
             .iter()
-            .find(|route| route.standing == RouteStanding::Recommended)
+            .find(|route| {
+                matches!(
+                    route.standing,
+                    RouteStanding::Recommended | RouteStanding::RecommendedAfterAuthorization
+                )
+            })
             .map(|route| RecommendedRoute(route.contract))
     }
 }
@@ -553,7 +564,7 @@ pub fn plan_routes(
                             && matches!(capabilities.compositor, Compositor::KdePlasma | Compositor::Gnome) =>
                     {
                         (
-                            RouteStanding::RequiresConsent,
+                            RouteStanding::RequiresAuthorization,
                             "portal authorization has not been requested; desktop name is only a provider candidate",
                         )
                     }
@@ -576,9 +587,10 @@ pub fn plan_routes(
         .collect();
     let standing_rank = |standing: RouteStanding| match standing {
         RouteStanding::Recommended | RouteStanding::Available => 0,
-        RouteStanding::RequiresConsent => 1,
-        RouteStanding::BlockedByPolicy => 2,
-        RouteStanding::Unavailable => 3,
+        RouteStanding::RecommendedAfterAuthorization | RouteStanding::RequiresAuthorization => 1,
+        RouteStanding::RequiresConsent => 2,
+        RouteStanding::BlockedByPolicy => 3,
+        RouteStanding::Unavailable => 4,
     };
     routes.sort_by_key(|route| (standing_rank(route.standing), route_rank(route.contract)));
     if let Some(best) = routes
@@ -591,6 +603,12 @@ pub fn plan_routes(
         } else {
             "highest-ranked available route; experimental until certified"
         };
+    } else if let Some(best) = routes
+        .iter_mut()
+        .find(|route| route.standing == RouteStanding::RequiresAuthorization)
+    {
+        best.standing = RouteStanding::RecommendedAfterAuthorization;
+        best.reason = "highest-ranked route; desktop authorization is required";
     }
     RoutePlan { routes }
 }
@@ -710,7 +728,10 @@ fn assess_route(
         certified: contract.is_certified(),
         requires_user_action: evdev
             || (ibus_route && !ibus.registered())
-            || standing == RouteStanding::RequiresConsent
+            || matches!(
+                standing,
+                RouteStanding::RequiresConsent | RouteStanding::RequiresAuthorization
+            )
             || portal
                 .as_ref()
                 .is_some_and(|p| p.authorization == PortalAuthorization::NotRequested),

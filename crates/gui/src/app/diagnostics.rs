@@ -501,7 +501,9 @@ impl GuiApp {
                                 | wayexpand_backend_selection::RouteStanding::Available => {
                                     palette.success
                                 }
-                                wayexpand_backend_selection::RouteStanding::RequiresConsent => {
+                                wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
+                                | wayexpand_backend_selection::RouteStanding::RequiresAuthorization
+                                | wayexpand_backend_selection::RouteStanding::RequiresConsent => {
                                     palette.warning
                                 }
                                 wayexpand_backend_selection::RouteStanding::BlockedByPolicy

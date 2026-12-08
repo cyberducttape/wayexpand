@@ -95,6 +95,78 @@ fn spawn_session_focus_tracker(
     Ok(())
 }
 
+/// Keep IBus's app-scoped handoff tied to a live evdev companion. The daemon
+/// status request is bounded by DaemonClient's absolute I/O deadline. Any
+/// missing, stale, paused, disconnected, unhealthy, or out-of-scope status
+/// leaves the IBus engine as the sole owner.
+fn spawn_evdev_fallback_health(
+    ready: Arc<super::EvdevFallbackReadiness>,
+    config_generation: Arc<AtomicU64>,
+    validated_config: Arc<Mutex<Arc<ValidatedConfig>>>,
+    config_path: std::path::PathBuf,
+) -> Result<(), IbusServiceError> {
+    std::thread::Builder::new()
+        .name("wayexpand-ibus-evdev-health".into())
+        .spawn(move || {
+            let mut fingerprint_generation = None;
+            let mut expected_fingerprint = None;
+            loop {
+                let generation_before = config_generation.load(Ordering::Acquire);
+                if fingerprint_generation != Some(generation_before) {
+                    expected_fingerprint = validated_config.lock().ok().and_then(|config| {
+                        wayexpand_core::config_fingerprint(config.config()).ok()
+                    });
+                    fingerprint_generation = Some(generation_before);
+                }
+                let healthy = expected_fingerprint.as_deref().is_some_and(|fingerprint| {
+                    wayexpand_core::DaemonClient::from_environment()
+                        .and_then(|client| client.status())
+                        .is_ok_and(|status| {
+                            evdev_fallback_status_is_healthy(&status, &config_path, fingerprint)
+                        })
+                });
+                let generation_after = config_generation.load(Ordering::Acquire);
+                ready.update(
+                    healthy && generation_before == generation_after,
+                    generation_after,
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        })
+        .map_err(|error| IbusServiceError::Thread(error.to_string()))?;
+    Ok(())
+}
+
+fn evdev_fallback_status_is_healthy(
+    status: &str,
+    expected_config_path: &std::path::Path,
+    expected_config_fingerprint: &str,
+) -> bool {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    };
+    field("source") == Some("evdev")
+        && field("status_schema").and_then(|value| value.parse::<u32>().ok())
+            == Some(wayexpand_core::CONTROL_STATUS_SCHEMA)
+        && field("daemon_commit") == Some(env!("WAYEXPAND_COMMIT"))
+        && field("daemon_version") == Some(env!("WAYEXPAND_BUILD_VERSION"))
+        && field("daemon_instance_id").is_some_and(|value| !value.is_empty())
+        && field("state") == Some("connected")
+        && field("paused") == Some("false")
+        && field("config_active_path") == Some(expected_config_path.to_string_lossy().as_ref())
+        && field("config_state") == Some("ok")
+        && field("config_fingerprint") == Some(expected_config_fingerprint)
+        && field("config_generation")
+            .is_some_and(|value| value.parse::<u64>().is_ok_and(|generation| generation > 0))
+        && field("matching_available") == Some("true")
+        && field("output_connection_state") == Some("connected")
+        && field("raw_capture_fallback_enabled") == Some("true")
+        && field("raw_capture_app_count")
+            .is_some_and(|value| value.parse::<usize>().is_ok_and(|count| count > 0))
+}
+
 /// Select a compositor bridge by probing its real endpoint. Sway, Hyprland
 /// and niri are recognized by the IPC socket they hand their own clients,
 /// COSMIC by its desktop name and toplevel protocols; otherwise the KWin probe (side-effect free) decides between KWin and the
@@ -164,6 +236,7 @@ struct Factory {
     connection: Arc<Mutex<Option<Connection>>>,
     validated_config: Arc<Mutex<Arc<ValidatedConfig>>>,
     config_generation: Arc<AtomicU64>,
+    evdev_fallback_ready: Arc<super::EvdevFallbackReadiness>,
     policy: Arc<OrganizationPolicy>,
     instances: Arc<Mutex<HashMap<OwnedObjectPath, EngineInstance>>>,
     next_id: AtomicU64,
@@ -245,6 +318,7 @@ impl Factory {
         };
         let mut adapter =
             IbusEngineAdapter::with_validated_config(validated, (*self.policy).clone());
+        adapter.set_evdev_fallback_readiness(Arc::clone(&self.evdev_fallback_ready));
         let completions = self.completions.clone();
         let completed_path = path.clone();
         adapter.set_completion_notifier(Some(Arc::new(move || {
@@ -1011,6 +1085,15 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     start_status_writer(Arc::clone(&telemetry))?;
     let factory_config = Arc::new(Mutex::new(initial_validated));
     let config_generation = Arc::new(AtomicU64::new(initial_snapshot.generation));
+    let evdev_fallback_ready = Arc::new(crate::EvdevFallbackReadiness::new(Arc::clone(
+        &config_generation,
+    )));
+    spawn_evdev_fallback_health(
+        Arc::clone(&evdev_fallback_ready),
+        Arc::clone(&config_generation),
+        Arc::clone(&factory_config),
+        path.clone(),
+    )?;
     let instances: Instances = Arc::new(Mutex::new(HashMap::new()));
     let gnome_focus = Arc::new(Mutex::new(None));
     // App-scoped evdev ownership and app-filtered snippets require a live,
@@ -1022,6 +1105,7 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
         connection: Arc::clone(&connection_slot),
         validated_config: Arc::clone(&factory_config),
         config_generation: Arc::clone(&config_generation),
+        evdev_fallback_ready,
         policy: Arc::clone(&policy),
         instances: Arc::clone(&instances),
         next_id: AtomicU64::new(1),
@@ -1402,6 +1486,66 @@ mod tests {
     use wayexpand_core::ExpansionEngine;
 
     #[test]
+    fn evdev_handoff_requires_live_matching_output_and_raw_scope() {
+        let healthy = format!(
+            "source=evdev\nstatus_schema={}\ndaemon_commit={}\ndaemon_version={}\ndaemon_instance_id=100-abc\nstate=connected\npaused=false\nconfig_active_path=/tmp/wayexpand.toml\nconfig_state=ok\nconfig_fingerprint=hmac:effective-config\nconfig_generation=42\nmatching_available=true\noutput_connection_state=connected\nraw_capture_fallback_enabled=true\nraw_capture_app_count=1\n",
+            wayexpand_core::CONTROL_STATUS_SCHEMA,
+            env!("WAYEXPAND_COMMIT"),
+            env!("WAYEXPAND_BUILD_VERSION"),
+        );
+        assert!(evdev_fallback_status_is_healthy(
+            &healthy,
+            std::path::Path::new("/tmp/wayexpand.toml"),
+            "hmac:effective-config"
+        ));
+
+        for stale in [
+            healthy.replace("state=connected", "state=disconnected"),
+            healthy.replace("paused=false", "paused=true"),
+            healthy.replace("daemon_commit=", "daemon_commit=stale-"),
+            healthy.replace("daemon_instance_id=100-abc", "daemon_instance_id="),
+            healthy.replace(
+                "config_active_path=/tmp/wayexpand.toml",
+                "config_active_path=/tmp/other.toml",
+            ),
+            healthy.replace(
+                "config_fingerprint=hmac:effective-config",
+                "config_fingerprint=hmac:other",
+            ),
+            healthy.replace("config_generation=42", "config_generation=0"),
+            healthy.replace("matching_available=true", "matching_available=false"),
+            healthy.replace(
+                "output_connection_state=connected",
+                "output_connection_state=disconnected",
+            ),
+            healthy.replace("config_state=ok", "config_state=invalid"),
+            healthy.replace(
+                "raw_capture_fallback_enabled=true",
+                "raw_capture_fallback_enabled=false",
+            ),
+        ] {
+            assert!(
+                !evdev_fallback_status_is_healthy(
+                    &stale,
+                    std::path::Path::new("/tmp/wayexpand.toml"),
+                    "hmac:effective-config"
+                ),
+                "{stale}"
+            );
+        }
+        assert!(evdev_fallback_status_is_healthy(
+            &healthy.replace("config_generation=42", "config_generation=7"),
+            std::path::Path::new("/tmp/wayexpand.toml"),
+            "hmac:effective-config"
+        ));
+        assert!(!evdev_fallback_status_is_healthy(
+            &healthy,
+            std::path::Path::new("/tmp/wayexpand.toml"),
+            "hmac:another-config"
+        ));
+    }
+
+    #[test]
     fn cache_maintenance_skips_busy_contexts_and_does_not_gate_other_completions() {
         let config: Config =
             toml::from_str("[[expansion]]\ntrigger = \":x\"\nreplacement = \"x\"\n").unwrap();
@@ -1545,6 +1689,9 @@ mod tests {
                 validate_config_for_policy(&config, &policy).unwrap(),
             )),
             config_generation: Arc::new(AtomicU64::new(1)),
+            evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new(Arc::new(
+                AtomicU64::new(1),
+            ))),
             policy,
             instances: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
@@ -1584,6 +1731,9 @@ mod tests {
                 validate_config_for_policy(&config, &policy).unwrap(),
             )),
             config_generation: Arc::new(AtomicU64::new(1)),
+            evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new(Arc::new(
+                AtomicU64::new(1),
+            ))),
             policy,
             instances: Arc::clone(&instances),
             next_id: AtomicU64::new(1),
@@ -1903,6 +2053,9 @@ replacement = "signature"
                     validate_config_for_policy(&config, &policy).unwrap(),
                 )),
                 config_generation: Arc::new(AtomicU64::new(1)),
+                evdev_fallback_ready: Arc::new(crate::EvdevFallbackReadiness::new(Arc::new(
+                    AtomicU64::new(1),
+                ))),
                 policy,
                 instances: Arc::clone(&instances),
                 next_id: AtomicU64::new(1),

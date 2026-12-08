@@ -1320,7 +1320,7 @@ mod tests {
         assert_eq!(portal.injection_verified, AssessmentEvidence::Unknown);
         assert!(route
             .reason
-            .contains("desktop name is only a provider candidate"));
+            .contains("raw keyboard capture needs explicit consent"));
 
         let input_method_capabilities = capabilities(true, false, false);
         let input_method_plan = plan_routes(&input_method_capabilities, false, allow_all);
@@ -1329,7 +1329,17 @@ mod tests {
             .iter()
             .find(|route| route.contract.id == "input-method-v2")
             .unwrap();
-        assert_eq!(input_method.standing, RouteStanding::RequiresConsent);
+        assert_eq!(
+            input_method.standing,
+            RouteStanding::RecommendedAfterAuthorization
+        );
+        assert_eq!(
+            input_method_plan.recommended().map(RecommendedRoute::id),
+            Some("input-method-v2")
+        );
+        assert!(input_method
+            .reason
+            .contains("desktop authorization is required"));
         assert_eq!(
             input_method.assessment.supported,
             AssessmentEvidence::Unknown
