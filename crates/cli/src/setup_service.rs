@@ -106,11 +106,47 @@ fn session_settings_path() -> Option<PathBuf> {
         .then(|| base.join("wayexpand").join(SESSION_SETTINGS_FILE))
 }
 
-fn read_persistent_session_settings() -> Result<BTreeMap<String, String>> {
+/// Preferences here describe optional compatibility routes. A damaged file or
+/// unusable static map must not prevent setup from choosing a native route.
+/// Keep strict reads for edits; only planning degrades this optional state.
+fn read_session_settings_for_planning() -> BTreeMap<String, String> {
     let Some(path) = session_settings_path() else {
-        return Ok(BTreeMap::new());
+        return BTreeMap::new();
     };
-    read_persistent_session_settings_at(&path)
+    read_session_settings_for_planning_at(&path)
+}
+
+fn read_session_settings_for_planning_at(path: &Path) -> BTreeMap<String, String> {
+    let mut values = match read_persistent_session_settings_at(path) {
+        Ok(values) => values,
+        Err(error) => {
+            eprintln!("WayExpand ignored unreadable saved session preferences ({error:#}). To move the file aside without parsing it, run `wayexpand setup --quarantine-session-settings`.");
+            return BTreeMap::new();
+        }
+    };
+
+    let layout = XKB_FALLBACK_VARIABLES
+        .iter()
+        .filter_map(|name| {
+            values
+                .get(*name)
+                .map(|value| ((*name).to_owned(), value.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if !layout.is_empty() && validate_persistent_session_settings(&layout).is_err() {
+        for name in XKB_FALLBACK_VARIABLES {
+            values.remove(name);
+        }
+        eprintln!("WayExpand ignored the invalid saved fixed keyboard layout and continued setup without that optional fallback. Run `wayexpand setup --quarantine-session-settings` to move all saved session preferences aside without parsing them, or `wayexpand setup --clear-static-layout` if the settings file is readable.");
+    }
+    if values
+        .get("WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH")
+        .is_some_and(|value| value != "1")
+    {
+        values.remove("WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH");
+        eprintln!("WayExpand ignored an invalid saved experimental pass-through setting. Run `wayexpand setup --quarantine-session-settings` to move saved preferences aside without parsing them.");
+    }
+    values
 }
 
 fn read_persistent_session_settings_at(path: &std::path::Path) -> Result<BTreeMap<String, String>> {
@@ -208,6 +244,51 @@ pub(crate) fn clear_persistent_static_layout() -> Result<bool> {
         bail!("the saved static keyboard layout was removed, but systemd could not clear its session values; retry `wayexpand setup --clear-static-layout` before restarting WayExpand");
     }
     Ok(removed)
+}
+
+/// Move the complete preference file aside without reading or parsing it.
+/// This is the recovery path for malformed JSON and preferences that cannot
+/// be decoded by the current version.
+pub(crate) fn quarantine_persistent_session_settings() -> Result<Option<PathBuf>> {
+    let Some(path) = session_settings_path() else {
+        bail!("could not resolve the user's absolute XDG config directory");
+    };
+    let quarantined = quarantine_session_settings_at(&path)?;
+    let mut arguments = vec!["--user", "unset-environment"];
+    arguments.extend(PERSISTENT_SESSION_SETTING_VARIABLES);
+    if !crate::setup::run_setup_command("systemctl", &arguments)?.success() {
+        bail!("saved session preferences were quarantined, but systemd could not clear their session values; retry `wayexpand setup --quarantine-session-settings` before restarting WayExpand");
+    }
+    Ok(quarantined)
+}
+
+fn quarantine_session_settings_at(path: &Path) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            bail!(
+                "{} is not a regular session-preferences file; it was left untouched",
+                path.display()
+            );
+        }
+        Ok(_) => {}
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("invalid session settings path"))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let destination = path.with_file_name(format!(
+        "{SESSION_SETTINGS_FILE}.quarantined.{}.{}",
+        std::process::id(),
+        nonce
+    ));
+    fs::rename(path, &destination)?;
+    OpenOptions::new().read(true).open(parent)?.sync_all()?;
+    Ok(Some(destination))
 }
 
 fn clear_persistent_static_layout_at(path: &Path) -> Result<bool> {
@@ -613,6 +694,8 @@ fn environment_changes_with_preferences(
             effective_settings.insert(name.to_owned(), value);
         }
     }
+    // Saved optional preferences have already been sanitized. Values supplied
+    // by the current session remain explicit operator input and are validated.
     validate_persistent_session_settings(&effective_settings)?;
     Ok(environment_changes(
         |name| {
@@ -658,7 +741,7 @@ pub(crate) fn plan_session_environment() -> Result<Option<EnvironmentPlan>> {
         return Ok(None);
     }
     let manager = read_manager_environment()?;
-    let preferences = read_persistent_session_settings()?;
+    let preferences = read_session_settings_for_planning();
     if has_unconfirmed_direct_libei_socket(session_value("LIBEI_SOCKET").as_deref(), &manager) {
         bail!("the systemd user manager has an explicit LIBEI_SOCKET, but this setup session does not. WayExpand preserved that setting; set LIBEI_SOCKET in this session to confirm it or remove it deliberately with `systemctl --user unset-environment LIBEI_SOCKET` before setup. This prevents setup and the service from silently selecting different EIS endpoints");
     }
@@ -2408,6 +2491,72 @@ mod tests {
         );
         assert!(!clear_persistent_static_layout_at(&path).unwrap());
         let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn malformed_preferences_do_not_block_planning_and_can_be_quarantined_unparsed() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-bad-session-settings-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = directory.join("config/wayexpand/session-settings.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let malformed = b"{ this is intentionally not JSON";
+        fs::write(&path, malformed).unwrap();
+
+        assert!(read_session_settings_for_planning_at(&path).is_empty());
+        assert_eq!(fs::read(&path).unwrap(), malformed);
+
+        let quarantined = quarantine_session_settings_at(&path).unwrap().unwrap();
+        assert!(!path.exists());
+        assert_eq!(fs::read(quarantined).unwrap(), malformed);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn invalid_saved_layout_is_ignored_without_blocking_other_route_settings() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-invalid-layout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = directory.join("session-settings.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{
+  "WAYEXPAND_XKB_FALLBACK_LAYOUT": "not-a-real-layout",
+  "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH": "1"
+}"#,
+        )
+        .unwrap();
+
+        let preferences = read_session_settings_for_planning_at(&path);
+        assert_eq!(
+            preferences,
+            BTreeMap::from([(
+                "WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH".to_owned(),
+                "1".to_owned()
+            )])
+        );
+        let manager = parse_manager_environment("WAYLAND_DISPLAY=wayland-1\n");
+        let changes = environment_changes_with_preferences(
+            |name| (name == "WAYLAND_DISPLAY").then(|| "wayland-1".to_owned()),
+            &manager,
+            &preferences,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(changes.import, ["WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH"]);
+
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
