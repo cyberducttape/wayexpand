@@ -1817,7 +1817,13 @@ mod tests {
 
     impl Drop for ShutdownTestCleanup {
         fn drop(&mut self) {
-            self.release_and_join();
+            self.release.store(true, Ordering::Release);
+            if let Some(shutdown) = self.shutdown.take() {
+                // Destructors can run during assertion unwinding. A failed
+                // worker join must not trigger a second panic and abort the
+                // entire test process.
+                let _ = shutdown.join();
+            }
         }
     }
 }
