@@ -2159,6 +2159,9 @@ impl GuiApp {
         } else if confirmed {
             self.desktop_test_verified = true;
             self.desktop_test_verified_application = Some(application_class.clone());
+            self.verified_trial_identity = review
+                .as_ref()
+                .and_then(|review| review.trial_identity.clone());
             // Persist exactly the environment used by the test. The earlier
             // staleness check establishes that it still matches current
             // route/config/session state; never retag an old result as a
@@ -2190,6 +2193,7 @@ impl GuiApp {
         } else if rejected {
             self.desktop_test_verified = false;
             self.desktop_test_verified_application = None;
+            self.verified_trial_identity = None;
             if let Some(scope) = review_scope.as_ref() {
                 let mut report_record = self
                     .setup_record
@@ -3584,6 +3588,7 @@ app_filter = ["app_id_exact:org.example.Editor"]
             session: None,
             build: "test build".into(),
             config_revision: "sha256:test-config".into(),
+            trial_identity: None,
             capture_activity_observed: true,
             output_activity_observed: true,
         };

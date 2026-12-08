@@ -547,6 +547,7 @@ struct GuiApp {
     guided_setup_waiting_for_route: bool,
     desktop_test_verified: bool,
     desktop_test_verified_application: Option<String>,
+    verified_trial_identity: Option<(String, String)>,
     daemon_status: String,
     daemon_capabilities: Option<runtime::DaemonCapabilities>,
     installation_audit: runtime::InstallationAudit,
@@ -876,6 +877,7 @@ struct DesktopTestReview {
     session: Option<String>,
     build: String,
     config_revision: String,
+    trial_identity: Option<(String, String)>,
     capture_activity_observed: bool,
     output_activity_observed: bool,
 }
@@ -1111,6 +1113,7 @@ impl GuiApp {
             guided_setup_waiting_for_route: false,
             desktop_test_verified: false,
             desktop_test_verified_application: None,
+            verified_trial_identity: None,
             daemon_status: strings.not_checked().into(),
             daemon_capabilities: None,
             installation_audit: runtime::InstallationAudit::default(),

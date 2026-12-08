@@ -11,8 +11,8 @@ use std::{
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
-    io::Read,
-    os::unix::fs::MetadataExt,
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -328,18 +328,18 @@ fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
     use std::fmt::Write as _;
     static FINGERPRINT_KEY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
     let key = FINGERPRINT_KEY.get_or_init(|| {
-        let mut key = [0; 32];
-        getrandom::fill(&mut key)
-            .map(|()| key)
+        fingerprint_key_path()
             .map_err(|error| error.to_string())
+            .and_then(|path| load_or_create_fingerprint_key(&path).map_err(|e| e.to_string()))
     });
     let key = key
         .as_ref()
         .map_err(|error| anyhow::anyhow!("could not initialize config fingerprint: {error}"))?;
     let serialized = serde_json::to_vec(config)?;
-    // HMAC keeps status diagnostics from becoming an offline dictionary oracle
-    // for short snippets or other low-entropy private config values. The
-    // random key is process-local, matching the daemon-instance trial scope.
+    // The private per-user key keeps status diagnostics from becoming an
+    // offline dictionary oracle for short snippets or other low-entropy
+    // private config values. Persisting it makes config identity stable across
+    // daemon restarts; daemon_instance_id separately scopes live test evidence.
     let mut inner = [0x36; 64];
     let mut outer = [0x5c; 64];
     for (index, byte) in key.iter().enumerate() {
@@ -359,6 +359,90 @@ fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
         let _ = write!(encoded, "{byte:02x}");
     }
     Ok(format!("sha256:{encoded}"))
+}
+
+fn fingerprint_key_path() -> anyhow::Result<PathBuf> {
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|path| !path.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })
+        .ok_or_else(|| anyhow::anyhow!("neither XDG_STATE_HOME nor HOME is available"))?;
+    Ok(state_home.join("wayexpand").join("config-fingerprint.key"))
+}
+
+fn load_or_create_fingerprint_key(path: &Path) -> std::io::Result<[u8; 32]> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "fingerprint key has no parent",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    if !parent_metadata.file_type().is_dir()
+        || parent_metadata.uid() != unsafe { libc::geteuid() }
+        || parent_metadata.permissions().mode() & 0o022 != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "config fingerprint directory must be owned by this user and not writable by others",
+        ));
+    }
+    match read_fingerprint_key(path) {
+        Ok(key) => return Ok(key),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        Err(_) => {}
+    }
+
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).map_err(std::io::Error::other)?;
+    let mut options = fs::OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    match options.open(path) {
+        Ok(mut file) => {
+            if let Err(error) = file.write_all(&key).and_then(|()| file.sync_all()) {
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+            drop(file);
+            fs::File::open(parent)?.sync_all()?;
+            Ok(key)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_fingerprint_key(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_fingerprint_key(path: &Path) -> std::io::Result<[u8; 32]> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.len() != 32
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "config fingerprint key must be an owner-only regular file",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let mut file = options.open(path)?;
+    let mut key = [0; 32];
+    file.read_exact(&mut key)?;
+    Ok(key)
 }
 
 fn source_revision(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> SourceRevision {

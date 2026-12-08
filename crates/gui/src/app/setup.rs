@@ -13,6 +13,24 @@ use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
 const MAX_SETUP_OUTPUT_BYTES: usize = 128 * 1024;
 const SETUP_OUTPUT_READS_PER_DRAIN: usize = 64;
 
+pub(crate) fn trial_verification_identity(status: &str) -> Option<(String, String)> {
+    crate::runtime::status_field(status, "daemon_instance_id")
+        .zip(crate::runtime::status_field(status, "config_fingerprint"))
+}
+
+pub(crate) fn unverified_accept_arguments(identity: Option<&(String, String)>) -> Vec<String> {
+    let mut arguments = vec!["setup".into(), "--accept-unverified".into()];
+    if let Some((instance, fingerprint)) = identity {
+        arguments.extend([
+            "--verified-daemon-instance".into(),
+            instance.clone(),
+            "--verified-config-fingerprint".into(),
+            fingerprint.clone(),
+        ]);
+    }
+    arguments
+}
+
 fn copyable_ibus_package_command(fix: &str) -> Option<&'static str> {
     let command = fix
         .strip_prefix("Install IBus with: `")?
@@ -1432,6 +1450,7 @@ impl GuiApp {
 
         self.desktop_test_verified = true;
         self.desktop_test_verified_application = Some(review.application_class.clone());
+        self.verified_trial_identity = review.trial_identity.clone();
         self.setup_record_saved = crate::setup_record::save(&record).is_ok();
         self.setup_record = Some(record);
         let message = crate::lang::fill(
@@ -1456,18 +1475,8 @@ impl GuiApp {
     /// must leave the rollback action visible and onboarding incomplete.
     pub(crate) fn finish_confirmed_setup_test(&mut self, success: Status) -> Status {
         if self.setup_unverified_rollback_available {
-            let mut accept_arguments = vec!["setup".into(), "--accept-unverified".into()];
-            if let (Some(instance), Some(fingerprint)) = (
-                crate::runtime::status_field(&self.daemon_status, "daemon_instance_id"),
-                crate::runtime::status_field(&self.daemon_status, "config_fingerprint"),
-            ) {
-                accept_arguments.extend([
-                    "--verified-daemon-instance".into(),
-                    instance,
-                    "--verified-config-fingerprint".into(),
-                    fingerprint,
-                ]);
-            }
+            let accept_arguments =
+                unverified_accept_arguments(self.verified_trial_identity.as_ref());
             self.start_cli_task(
                 accept_arguments,
                 self.strings.setup_desktop_test_running().into(),
@@ -1529,6 +1538,7 @@ impl GuiApp {
         }
         self.desktop_test_verified = false;
         self.desktop_test_verified_application = None;
+        self.verified_trial_identity = None;
         let mut arguments = vec![
             "debug".into(),
             "--test".into(),
@@ -1558,6 +1568,7 @@ impl GuiApp {
             session: crate::setup_record::current_session(),
             build: crate::setup_record::current_build(),
             config_revision: self.config_revision.fingerprint(),
+            trial_identity: trial_verification_identity(&self.daemon_status),
             capture_activity_observed: false,
             output_activity_observed: false,
         });

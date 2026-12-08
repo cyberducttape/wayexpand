@@ -19,6 +19,8 @@ mod runtime_events;
 mod saving;
 mod settings;
 mod setup;
+#[cfg(test)]
+pub(crate) use setup::{trial_verification_identity, unverified_accept_arguments};
 mod snippets;
 mod status_bar;
 mod sync;
