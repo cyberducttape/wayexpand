@@ -54,14 +54,38 @@ fn effective_config_fingerprint_is_content_free_and_changes_with_content() {
 fn config_fingerprint_key_persists_and_is_owner_only() {
     let (directory, _) = isolated_temporary_config();
     let key_path = directory.join("config-fingerprint.key");
+    let config = Config::parse(&config_text("private but stable")).unwrap();
 
     let first = load_or_create_fingerprint_key(&key_path).unwrap();
     let second = load_or_create_fingerprint_key(&key_path).unwrap();
 
     assert_eq!(first, second);
     assert_eq!(
+        fingerprint_config_with_key(&config, &first).unwrap(),
+        fingerprint_config_with_key(&config, &second).unwrap()
+    );
+    assert_eq!(
         fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
         0o600
+    );
+
+    let insecure_path = directory.join("insecure.key");
+    fs::write(&insecure_path, [0u8; 32]).unwrap();
+    fs::set_permissions(&insecure_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        load_or_create_fingerprint_key(&insecure_path)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    let symlink_path = directory.join("linked.key");
+    std::os::unix::fs::symlink(&key_path, &symlink_path).unwrap();
+    assert_eq!(
+        load_or_create_fingerprint_key(&symlink_path)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
     );
     fs::remove_dir_all(directory).unwrap();
 }
