@@ -215,6 +215,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut clear_experimental_settings = false;
     let mut clear_static_layout = false;
     let mut quarantine_session_settings = false;
+    let mut accept_unverified = false;
+    let mut rollback_unverified = false;
+    let mut trial_status = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--check" => check_only = true,
@@ -230,6 +233,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--clear-static-layout" => clear_static_layout = true,
             "--quarantine-session-settings" => quarantine_session_settings = true,
             "--recover" => recover = true,
+            "--accept-unverified" => accept_unverified = true,
+            "--rollback-unverified" => rollback_unverified = true,
+            "--trial-status" => trial_status = true,
             "--terminals" => terminals = true,
             "--evdev-apps" => evdev_apps = true,
             "--experimental-input-method-v2" => {
@@ -256,12 +262,12 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --recover]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --recover | --accept-unverified | --rollback-unverified | --trial-status]"
                 )
             }
         }
     }
-    let session_integration_modes = [
+    let standalone_setup_modes = [
         persist_session_integration,
         remove_session_integration,
         sync_session,
@@ -270,13 +276,16 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         clear_experimental_settings,
         clear_static_layout,
         quarantine_session_settings,
+        accept_unverified,
+        rollback_unverified,
+        trial_status,
     ];
-    if session_integration_modes
+    if standalone_setup_modes
         .iter()
         .filter(|enabled| **enabled)
         .count()
         > 1
-        || (session_integration_modes.iter().any(|enabled| *enabled)
+        || (standalone_setup_modes.iter().any(|enabled| *enabled)
             && (requested_backend.is_some()
                 || requested_mode.is_some()
                 || assume_yes
@@ -290,12 +299,35 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                 || details
                 || cancel_resume))
     {
-        usage_bail!("session environment integration options and --recover must be used alone");
+        usage_bail!("setup recovery and login-integration options must be used alone");
     }
     if recover {
         let lock = crate::setup_transaction::acquire_setup_lock()?;
         if !crate::setup_transaction::recover_interrupted(&lock)? {
             println!("No interrupted setup run needs undoing.");
+        }
+        return Ok(());
+    }
+    if accept_unverified {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        if !crate::setup_transaction::accept_unverified_trial(&lock)? {
+            println!("No configured-but-unverified route needs acceptance.");
+        }
+        return Ok(());
+    }
+    if rollback_unverified {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        if !crate::setup_transaction::rollback_unverified_trial(&lock)? {
+            println!("No configured-but-unverified route needs rollback.");
+        }
+        return Ok(());
+    }
+    if trial_status {
+        let _lock = crate::setup_transaction::acquire_setup_lock()?;
+        if crate::setup_transaction::has_unverified_trial()? {
+            println!("WAYEXPAND_SETUP_TRIAL=unverified");
+        } else {
+            println!("WAYEXPAND_SETUP_TRIAL=none");
         }
         return Ok(());
     }
@@ -336,6 +368,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         return Ok(());
     }
     if persist_session_integration {
+        let _setup_lock = crate::setup_transaction::acquire_recovered_setup_lock()?;
         let path = crate::setup_service::install_session_autostart()?;
         println!(
             "Installed a reversible WayExpand login integration at {}.",
@@ -346,6 +379,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         return Ok(());
     }
     if remove_session_integration {
+        let _setup_lock = crate::setup_transaction::acquire_recovered_setup_lock()?;
         if crate::setup_service::remove_session_autostart()? {
             println!("Removed the WayExpand session environment integration.");
         } else {
@@ -372,6 +406,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         {
             usage_bail!("`wayexpand setup --cancel-resume` cannot be combined with other options");
         }
+        let _setup_lock = crate::setup_transaction::acquire_recovered_setup_lock()?;
         wayexpand_core::clear_gnome_ibus_setup_resume(&default_config_path())
             .map_err(|error| anyhow::anyhow!("could not cancel setup continuation: {error}"))?;
         println!("GNOME setup continuation cancelled. No backend or configuration was changed.");
@@ -533,6 +568,19 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "\nFor route details, run `wayexpand setup --details` or `wayexpand explain-backend`."
         );
     }
+    // For an applying maximum-mode setup, surface the explicit privacy
+    // decision before backend planning can stop on unreadable /dev/input.
+    // Read-only checks and plans must remain usable without prior consent.
+    if requested_mode.as_deref() == Some("maximum")
+        && !check_only
+        && setup_can_apply_without_prompt(
+            assume_yes,
+            apply_requested,
+            std::io::stdin().is_terminal(),
+        )
+    {
+        crate::setup::require_evdev_consent("wayexpand setup --mode maximum --apply")?;
+    }
     if setup_should_stop_for_no_automatic_route(
         &automatic.backend,
         existing_backend,
@@ -657,11 +705,17 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // One lock for the whole run, taken before the first change: the
     // configuration, IBus, browser scope and route switch below all happen
     // under it, so no other setup, recovery or login refresh interleaves.
-    let setup_lock = crate::setup_transaction::acquire_setup_lock()?;
     // Recover before *any* setup path mutates configuration. In particular,
     // IBus and app-scoped evdev do work before starting a route service, so
     // recovery inside start_route_service() is too late for those paths.
-    crate::setup_transaction::recover_interrupted(&setup_lock)?;
+    let setup_lock = crate::setup_transaction::acquire_recovered_setup_lock()?;
+    if backend == "evdev" {
+        crate::setup::require_evdev_consent(if evdev_apps {
+            "wayexpand setup --backend evdev --evdev-apps"
+        } else {
+            "wayexpand setup --backend evdev"
+        })?;
+    }
     if let Some(blocker) = gnome_shell_blocker {
         eprintln!("SETUP RESULT: ACTION REQUIRED");
         eprintln!("WX-GNOME-SHELL-UNSUPPORTED-001: {blocker}");

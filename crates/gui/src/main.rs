@@ -637,6 +637,9 @@ struct GuiApp {
     /// The post-setup desktop test must be completed before onboarding can
     /// persist a successful first-run state.
     desktop_test_dialog_required: bool,
+    /// A standard daemon route has a durable previous-route snapshot while
+    /// its first real-app test is pending.
+    setup_unverified_rollback_available: bool,
     gnome_setup_resume_pending: bool,
     onboarding_show_troubleshooting: bool,
     language: Language,
@@ -1187,6 +1190,7 @@ impl GuiApp {
             legacy_onboarding_completed: prefs.onboarding_completed,
             legacy_onboarding_test_snippet_created_for: prefs.onboarding_test_snippet_created_for,
             desktop_test_dialog_required,
+            setup_unverified_rollback_available: false,
             gnome_setup_resume_pending,
             onboarding_show_troubleshooting: false,
             language: prefs.language,
@@ -1500,6 +1504,7 @@ fn main() -> Result<()> {
         app.daemon_reachable = None;
     }
     app.ensure_onboarding_test_snippet();
+    app.check_unverified_route_trial();
     if app.runtime_unavailable {
         app.status = Status::error(app.strings.background_runtime_unavailable(
             app.clipboard_fallback_allowed(),

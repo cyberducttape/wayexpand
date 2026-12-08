@@ -22,7 +22,7 @@ use std::{
 };
 
 use crate::route_topology::{Selection, Topology};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use wayexpand_core::{DaemonStatus, CONTROL_STATUS_SCHEMA};
 
 /// Session variables the service reads to reach and identify the desktop.
@@ -961,11 +961,16 @@ pub(crate) fn install_session_autostart() -> Result<PathBuf> {
     let path = session_autostart_path().ok_or_else(|| {
         anyhow::anyhow!("could not resolve the user's absolute XDG config directory")
     })?;
+    let executable = desktop_cli_executable()?;
+    write_session_autostart(&path, &executable)
+}
+
+fn write_session_autostart(path: &Path, executable: &Path) -> Result<PathBuf> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     if path.exists() {
-        let existing = fs::read_to_string(&path)?;
+        let existing = fs::read_to_string(path)?;
         if !existing.contains(SESSION_AUTOSTART_MARKER) {
             bail!(
                 "{} already exists and is not managed by WayExpand; leaving it untouched",
@@ -973,7 +978,6 @@ pub(crate) fn install_session_autostart() -> Result<PathBuf> {
             );
         }
     }
-    let executable = desktop_cli_executable()?;
     let executable = executable
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("the WayExpand executable path is not valid UTF-8"))?;
@@ -990,22 +994,24 @@ pub(crate) fn install_session_autostart() -> Result<PathBuf> {
         "[Desktop Entry]\nType=Application\nName=WayExpand session environment\nComment=Refresh WayExpand's compositor connection at login\nX-GNOME-Autostart-enabled=true\n{SESSION_AUTOSTART_MARKER}\nExec={} setup --sync-session\nTerminal=false\n",
         desktop_exec_quote(executable)
     );
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = path.with_extension(format!("desktop.tmp.{}.{}", std::process::id(), nonce));
     let write_entry = (|| -> Result<()> {
-        let temporary = path.with_extension(format!("desktop.tmp.{}", std::process::id()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temporary)?;
         file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644))?;
-        if let Err(error) = fs::rename(&temporary, &path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(error.into());
-        }
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
         Ok(())
     })();
     if let Err(error) = write_entry {
+        let _ = fs::remove_file(&temporary);
         let restore = if settings_existed {
             write_persistent_session_settings_at(&settings_path, &previous_settings)
         } else {
@@ -1020,8 +1026,14 @@ pub(crate) fn install_session_autostart() -> Result<PathBuf> {
         }
         return Err(error);
     }
+    if let Err(error) = sync_session_autostart_directory(path) {
+        // The new entry is already visible. Keep the matching preference
+        // snapshot rather than rolling it back into a possibly orphaned login
+        // helper; report the durability uncertainty explicitly.
+        bail!("the login entry and its session preferences were replaced, but their directory change could not be confirmed durable ({error:#}); rerun setup --persist-session-environment to verify it");
+    }
     println!("Saved {saved_settings} explicit keyboard-layout and experimental-route settings for future logins.");
-    Ok(path)
+    Ok(path.to_path_buf())
 }
 
 pub(crate) fn remove_session_autostart() -> Result<bool> {
@@ -1031,7 +1043,14 @@ pub(crate) fn remove_session_autostart() -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    let existing = fs::read_to_string(&path)?;
+    remove_session_autostart_at(&path)
+}
+
+fn remove_session_autostart_at(path: &Path) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(path)?;
     if !existing.contains(SESSION_AUTOSTART_MARKER) {
         bail!(
             "{} is not managed by WayExpand; leaving it untouched",
@@ -1039,7 +1058,18 @@ pub(crate) fn remove_session_autostart() -> Result<bool> {
         );
     }
     fs::remove_file(path)?;
+    sync_session_autostart_directory(path).context(
+        "the login entry was removed, but the directory could not confirm that change is durable",
+    )?;
     Ok(true)
+}
+
+fn sync_session_autostart_directory(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("login integration path has no parent directory"))?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 /// What the login integration does with the selected route after giving
@@ -1136,7 +1166,7 @@ pub(crate) fn sync_session_and_restart() -> Result<()> {
     let result = crate::setup_transaction::acquire_setup_lock().and_then(|lock| {
         // A setup run killed earlier is finished first, so the route chosen
         // below is the one the person had, not a half-switched one.
-        crate::setup_transaction::recover_interrupted(&lock)?;
+        crate::setup_transaction::recover_interrupted_for_session_refresh(&lock)?;
         sync_session_and_recover()
     });
     record_login_sync(match &result {
@@ -1560,6 +1590,42 @@ pub(crate) struct ExpectedSetupRoute {
     pub(crate) config_path: PathBuf,
     pub(crate) build_commit: String,
     pub(crate) build_version: String,
+}
+
+/// Check the identity and technical readiness of the route immediately
+/// before setup commits it. Matching may be temporarily unavailable because
+/// the setup window is outside an application scope; that does not change
+/// which route is running.
+pub(crate) fn committed_route_matches(
+    status: &DaemonStatus,
+    expected: &ExpectedSetupRoute,
+) -> bool {
+    if status.status_schema() != Some(CONTROL_STATUS_SCHEMA)
+        || !crate::doctor::status::build_identities_match(
+            status.field("daemon_commit"),
+            status.field("daemon_version"),
+            &expected.build_commit,
+            &expected.build_version,
+        )
+        || status.field("source") != Some(expected.source.as_str())
+        || status.field("route_id") != Some(expected.route_id.as_str())
+        || status.field("backend") != Some(expected.backend.as_str())
+        || status.field("state") != Some("connected")
+        || status.bool_field("backend_policy_blocked") != Some(false)
+        || status.field("config_state") != Some("ok")
+        || status.bool_field("route_available") != Some(true)
+        || status
+            .u64_field("config_generation")
+            .is_none_or(|generation| generation == 0)
+        || status
+            .u64_field("config_loaded_at_unix")
+            .is_none_or(|loaded_at| loaded_at == 0)
+    {
+        return false;
+    }
+
+    let expected_path = escape_status_value(&expected.config_path.to_string_lossy());
+    status.field("config_active_path") == Some(expected_path.as_str())
 }
 
 fn escape_status_value(value: &str) -> String {
@@ -2694,6 +2760,55 @@ mod tests {
         );
     }
 
+    #[test]
+    fn session_login_entry_is_atomically_installed_and_removed() {
+        let root = env::temp_dir().join(format!(
+            "wayexpand-session-entry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("autostart/wayexpand-session-environment.desktop");
+        let installed =
+            write_session_autostart(&path, Path::new("/home/alice/My App/wayexpand")).unwrap();
+        assert_eq!(installed, path);
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.contains(SESSION_AUTOSTART_MARKER));
+        assert!(contents.contains("Exec=\"/home/alice/My App/wayexpand\" setup --sync-session"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        write_session_autostart(&path, Path::new("/home/alice/My App/wayexpand")).unwrap();
+        assert!(remove_session_autostart_at(&path).unwrap());
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn session_login_entry_never_replaces_or_removes_an_unmanaged_file() {
+        let root = env::temp_dir().join(format!(
+            "wayexpand-session-entry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = root.join("autostart/wayexpand-session-environment.desktop");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "[Desktop Entry]\nName=User entry\n").unwrap();
+        assert!(write_session_autostart(&path, Path::new("/usr/bin/wayexpand")).is_err());
+        assert!(remove_session_autostart_at(&path).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[Desktop Entry]\nName=User entry\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn status(fields: &str) -> DaemonStatus {
         DaemonStatus::parse(&format!("status_schema={CONTROL_STATUS_SCHEMA}\n{fields}"))
     }
@@ -2746,6 +2861,38 @@ mod tests {
             assess_route_status(&status(&paused), &expected),
             RouteReadiness::ConnectedButBlocked { .. }
         ));
+    }
+
+    #[test]
+    fn final_setup_commit_requires_the_exact_active_route_and_config() {
+        let expected = expected_input_method();
+        let active = status(&ready_status(&expected));
+        assert!(committed_route_matches(&active, &expected));
+
+        // A scoped route remains the expected route while setup's own
+        // window is outside its application allowlist.
+        let scoped = status(
+            &ready_status(&expected)
+                .replace("matching_available=true", "matching_available=false")
+                .replace(
+                    "matching_unavailable_reason=none",
+                    "matching_unavailable_reason=application_scope_denied",
+                ),
+        );
+        assert!(committed_route_matches(&scoped, &expected));
+
+        for changed in [
+            ready_status(&expected).replace("route_id=input-method-v2", "route_id=other"),
+            ready_status(&expected).replace("backend=input-method-v2", "backend=other"),
+            ready_status(&expected).replace("config_active_path=", "config_active_path=/other/"),
+            ready_status(&expected).replace("daemon_version=", "daemon_version=old-"),
+            ready_status(&expected).replace("route_available=true", "route_available=false"),
+        ] {
+            assert!(
+                !committed_route_matches(&status(&changed), &expected),
+                "unexpectedly accepted changed route status: {changed}"
+            );
+        }
     }
 
     #[test]

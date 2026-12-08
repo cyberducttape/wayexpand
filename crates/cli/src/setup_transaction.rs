@@ -70,6 +70,13 @@ pub(crate) struct ServedRoute {
     pub(crate) daemon_commit: Option<String>,
     #[serde(default)]
     pub(crate) daemon_version: Option<String>,
+    /// Exact daemon process used to test this route. Acceptance must not rely
+    /// on insertion evidence from a process that has since restarted.
+    #[serde(default)]
+    pub(crate) daemon_instance_id: Option<String>,
+    /// Content-free hash of the effective validated config used by the trial.
+    #[serde(default)]
+    pub(crate) config_fingerprint: Option<String>,
 }
 
 impl ServedRoute {
@@ -86,6 +93,8 @@ impl ServedRoute {
             config_path: status.field("config_active_path").map(str::to_owned),
             daemon_commit: status.field("daemon_commit").map(str::to_owned),
             daemon_version: status.field("daemon_version").map(str::to_owned),
+            daemon_instance_id: status.field("daemon_instance_id").map(str::to_owned),
+            config_fingerprint: status.field("config_fingerprint").map(str::to_owned),
         })
     }
 
@@ -101,12 +110,49 @@ impl ServedRoute {
                 && now.daemon_commit == self.daemon_commit
                 && now.daemon_version == self.daemon_version
                 && now.config_path == self.config_path
+                && self
+                    .config_fingerprint
+                    .as_ref()
+                    .is_none_or(|expected| now.config_fingerprint.as_ref() == Some(expected))
                 && (now.connected || !self.connected)
                 && (now.output_available || !self.output_available)
                 && (now.matching_available || !self.matching_available)
                 && (now.config_ok || !self.config_ok)
         })
     }
+
+    fn still_served_by(&self, status: &wayexpand_core::DaemonStatus) -> bool {
+        Self::from_status(status).is_some_and(|now| {
+            now.source == self.source
+                && now.route_id == self.route_id
+                && now.backend == self.backend
+                && now.daemon_commit == self.daemon_commit
+                && now.daemon_version == self.daemon_version
+                && now.config_path == self.config_path
+                && self.daemon_instance_id.is_some()
+                && now.daemon_instance_id == self.daemon_instance_id
+                && self.config_fingerprint.is_some()
+                && now.config_fingerprint == self.config_fingerprint
+                && now.connected
+                && now.output_available
+                && now.config_ok
+                && matching_ready_or_waiting_on_application_scope(status)
+        })
+    }
+}
+
+fn matching_ready_or_waiting_on_application_scope(status: &wayexpand_core::DaemonStatus) -> bool {
+    matches!(
+        (
+            status.bool_field("matching_available"),
+            status.field("matching_unavailable_reason"),
+        ),
+        (Some(true), Some("none"))
+            | (
+                Some(false),
+                Some("application_scope_unknown" | "application_scope_denied")
+            )
+    )
 }
 
 /// A change setup has started to make. Each is journaled before it is made,
@@ -142,6 +188,13 @@ pub(crate) struct RouteJournal {
     /// recovery removes it and undoes nothing.
     #[serde(default)]
     pub(crate) committed: bool,
+    /// A committed route whose first real insertion has not yet been
+    /// confirmed. Keep its previous-route snapshot until the user confirms
+    /// the route or explicitly rolls it back.
+    #[serde(default)]
+    pub(crate) unverified_trial: bool,
+    #[serde(default)]
+    pub(crate) trial_route: Option<ServedRoute>,
 }
 
 /// The reversals a rollback of `journal` performs, in order. Kept separate
@@ -154,6 +207,20 @@ pub(crate) enum Reversal {
     RestoreEnvironment,
     StartPrevious(String),
     VerifyPrevious,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackContext {
+    /// The process that captured the prior environment is still running.
+    Immediate,
+    /// Recovery is running after an earlier setup process stopped.
+    InterruptedRecovery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecoveryPlan {
+    restore_environment: bool,
+    reversals: Vec<Reversal>,
 }
 
 impl RouteJournal {
@@ -171,6 +238,8 @@ impl RouteJournal {
             session_identity: Some(SessionIdentity::capture()),
             steps: Vec::new(),
             committed: false,
+            unverified_trial: false,
+            trial_route: None,
         }
     }
 
@@ -187,7 +256,7 @@ impl RouteJournal {
     }
 
     pub(crate) fn reversals(&self) -> Vec<Reversal> {
-        if self.committed {
+        if self.committed && !self.unverified_trial {
             return Vec::new();
         }
         let touched_target = self
@@ -340,12 +409,14 @@ impl SessionIdentity {
             && self.sockets == current.sockets
     }
 
-    /// Return true only when available session evidence positively identifies
-    /// a different session. Missing metadata is inconclusive, not proof of a
-    /// session change (common in headless setup and CI environments).
+    /// Whether the available evidence proves that the two snapshots belong
+    /// to different graphical sessions. Missing evidence remains Unknown:
+    /// CI and minimal compositor launchers do not always expose logind IDs or
+    /// IPC socket paths, and that absence alone must not suppress an
+    /// immediate in-process rollback.
     fn is_definitely_different(&self, current: &Self) -> bool {
-        fn differs<T: PartialEq>(left: &Option<T>, right: &Option<T>) -> bool {
-            matches!((left, right), (Some(left), Some(right)) if left != right)
+        fn differs<T: PartialEq>(old: &Option<T>, new: &Option<T>) -> bool {
+            matches!((old, new), (Some(old), Some(new)) if old != new)
         }
 
         differs(&self.boot_id, &current.boot_id)
@@ -597,6 +668,14 @@ pub(crate) fn acquire_setup_lock() -> Result<SetupLock> {
     Ok(lock)
 }
 
+/// Serialize a setup mutation and recover any interrupted route switch before
+/// the caller changes user or desktop configuration.
+pub(crate) fn acquire_recovered_setup_lock() -> Result<SetupLock> {
+    let lock = acquire_setup_lock()?;
+    recover_interrupted(&lock)?;
+    Ok(lock)
+}
+
 /// The canonical lock is anchored in the password-database home, independent
 /// of the process environment. The caller also acquires the previous
 /// runtime-directory lock when it exists to coordinate with an older process.
@@ -764,6 +843,9 @@ pub(crate) struct RouteTransaction {
 pub(crate) enum CommitOutcome {
     /// The commit is on disk; the new route stays.
     Committed,
+    /// The route stays active, and the durable previous-route snapshot is
+    /// retained until insertion is verified or the user rolls it back.
+    UnverifiedTrialPending,
     /// A cancellation came first; the caller rolls back.
     Cancelled(RouteTransaction),
     /// The commit could not be recorded, so recovery would undo the switch
@@ -820,12 +902,60 @@ impl RouteTransaction {
     /// wins: the commit is refused and the caller rolls back. One arriving
     /// while the commit is written is held until it is complete, then the
     /// process ends reporting that setup had already committed.
+    #[cfg(test)]
     pub(crate) fn commit(self) -> CommitOutcome {
-        self.commit_with(|path, journal| write_journal_at_with(path, journal, sync_directory))
+        self.commit_with(false, |path, journal| {
+            write_journal_at_with(path, journal, sync_directory)
+        })
+    }
+
+    /// Commit only if the exact route requested by setup is still the
+    /// connected, output-ready route. This closes the gap between the first
+    /// readiness check (and an optional user insertion test) and the durable
+    /// transaction commit.
+    pub(crate) fn commit_for_route(
+        self,
+        expected: &crate::setup_service::ExpectedSetupRoute,
+        retain_for_trial: bool,
+    ) -> CommitOutcome {
+        let current = crate::doctor::status::read_daemon_status()
+            .map(|response| wayexpand_core::DaemonStatus::parse(&response))
+            .ok();
+        let Some(status) = current else {
+            return CommitOutcome::NotRecorded(
+                self,
+                anyhow::anyhow!(
+                    "the active route could not be verified immediately before setup commit"
+                ),
+            );
+        };
+        if !crate::setup_service::committed_route_matches(&status, expected) {
+            return CommitOutcome::NotRecorded(
+                self,
+                anyhow::anyhow!(
+                    "the active daemon no longer matches the requested route and configuration; setup was not committed"
+                ),
+            );
+        }
+        let mut transaction = self;
+        if retain_for_trial {
+            let Some(route) = ServedRoute::from_status(&status) else {
+                return CommitOutcome::NotRecorded(
+                    transaction,
+                    anyhow::anyhow!("the active route could not be recorded for setup recovery"),
+                );
+            };
+            transaction.journal.unverified_trial = true;
+            transaction.journal.trial_route = Some(route);
+        }
+        transaction.commit_with(retain_for_trial, |path, journal| {
+            write_journal_at_with(path, journal, sync_directory)
+        })
     }
 
     fn commit_with(
         mut self,
+        retain_for_trial: bool,
         write: impl FnOnce(&Path, &RouteJournal) -> std::result::Result<(), JournalWriteError>,
     ) -> CommitOutcome {
         if TRANSACTION_STATE
@@ -856,7 +986,9 @@ impl RouteTransaction {
         }
         println!("WAYEXPAND_SETUP_ROLLBACK=committed");
         TRANSACTION_STATE.store(IDLE, Ordering::SeqCst);
-        if let Err(error) = remove_journal_at(&self.path) {
+        if retain_for_trial {
+            println!("WAYEXPAND_SETUP_ROLLBACK=unverified-trial-pending");
+        } else if let Err(error) = remove_journal_at(&self.path) {
             // Harmless: the record says the switch completed, so recovery
             // only removes it.
             eprintln!("warning: setup completed, but its finished record could not be removed ({error:#}); the next setup removes it without undoing anything");
@@ -871,7 +1003,11 @@ impl RouteTransaction {
             // SAFETY: ends the process as the deferred signal would have.
             unsafe { libc::_exit(128 + signal) };
         }
-        CommitOutcome::Committed
+        if retain_for_trial {
+            CommitOutcome::UnverifiedTrialPending
+        } else {
+            CommitOutcome::Committed
+        }
     }
 
     /// Reverse the recorded changes. The journal is removed only when every
@@ -892,12 +1028,6 @@ pub(crate) enum RollbackOutcome {
     Restored,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RollbackContext {
-    Immediate,
-    InterruptedRecovery,
-}
-
 fn roll_back_journal_at(
     path: &Path,
     journal: &RouteJournal,
@@ -905,13 +1035,14 @@ fn roll_back_journal_at(
 ) -> Result<RollbackOutcome> {
     let current_session = SessionIdentity::capture();
     let graphical_session = crate::setup_service::in_graphical_session();
-    let (same_session, mut reversals) =
-        recovery_plan(journal, &current_session, graphical_session, context);
+    let plan = recovery_plan(journal, &current_session, graphical_session, context);
+    let cross_session = !plan.restore_environment;
+    let mut reversals = plan.reversals;
     let must_restart_previous = reversals
         .iter()
         .any(|reversal| matches!(reversal, Reversal::StartPrevious(_)));
     let mut environment_refresh_error = None;
-    if !same_session && graphical_session && must_restart_previous {
+    if cross_session && graphical_session && must_restart_previous {
         // The values saved in a cross-session journal belong to an obsolete
         // compositor. Publish the current session's values before starting
         // the restored service. If that cannot be done (for example, another
@@ -925,7 +1056,7 @@ fn roll_back_journal_at(
         }
     }
     let current_environment_ready = environment_refresh_error.is_none();
-    let deferred_session_restart = !same_session
+    let deferred_session_restart = cross_session
         && graphical_session
         && defer_cross_session_restart(&mut reversals, current_environment_ready);
     if reversals.is_empty() {
@@ -980,7 +1111,7 @@ fn roll_back_journal_at(
     if failures.is_empty() {
         remove_journal_at(path)?;
         println!("WAYEXPAND_SETUP_ROLLBACK=restored");
-        if !same_session && !graphical_session {
+        if cross_session && !graphical_session {
             println!("The previous route's persistent selection was restored. It will start with the current graphical session at next login.");
         }
         Ok(RollbackOutcome::Restored)
@@ -1004,23 +1135,20 @@ fn recovery_plan(
     current_session: &SessionIdentity,
     graphical_session: bool,
     context: RollbackContext,
-) -> (bool, Vec<Reversal>) {
-    let same_session = journal
-        .session_identity
-        .as_ref()
-        .is_some_and(|recorded| recorded.is_same_session(current_session));
-    let mut reversals = journal.reversals();
+) -> RecoveryPlan {
+    let identity = journal.session_identity.as_ref();
+    let same_session = identity.is_some_and(|recorded| recorded.is_same_session(current_session));
+    let definitely_different =
+        identity.is_some_and(|recorded| recorded.is_definitely_different(current_session));
     let restore_environment = match context {
-        RollbackContext::Immediate => journal
-            .session_identity
-            .as_ref()
-            .is_none_or(|recorded| !recorded.is_definitely_different(current_session)),
+        RollbackContext::Immediate => !definitely_different,
         RollbackContext::InterruptedRecovery => same_session,
     };
+    let mut reversals = journal.reversals();
     if !restore_environment {
         reversals.retain(|reversal| !matches!(reversal, Reversal::RestoreEnvironment));
     }
-    if !same_session && !graphical_session {
+    if !restore_environment && !graphical_session {
         reversals.retain(|reversal| {
             !matches!(
                 reversal,
@@ -1028,7 +1156,10 @@ fn recovery_plan(
             )
         });
     }
-    (same_session, reversals)
+    RecoveryPlan {
+        restore_environment,
+        reversals,
+    }
 }
 
 /// Remove service start/verification from an interrupted rollback when the
@@ -1156,11 +1287,109 @@ pub(crate) fn recover_interrupted(_lock: &SetupLock) -> Result<bool> {
     recover_at(&path)
 }
 
+/// Login environment refresh is not a route change. Keep an unverified
+/// trial's rollback snapshot while allowing the current graphical session
+/// environment to be refreshed so the configured route can be tested.
+pub(crate) fn recover_interrupted_for_session_refresh(_lock: &SetupLock) -> Result<bool> {
+    let path = journal_path()?;
+    recover_interrupted_for_session_refresh_at(&path)
+}
+
+fn recover_interrupted_for_session_refresh_at(path: &Path) -> Result<bool> {
+    let Some(journal) = read_journal_at(path)? else {
+        return Ok(false);
+    };
+    if is_unverified_trial(&journal) {
+        println!("Keeping the unverified route active for this login; its previous-route snapshot remains available. Test it, accept it, or roll it back before changing routes.");
+        return Ok(false);
+    }
+    recover_at(path)
+}
+
+/// Accept an explicitly user-verified route and discard its retained
+/// rollback snapshot. The supplied status must still describe the same
+/// connected route that setup recorded before exposing it as unverified.
+pub(crate) fn accept_unverified_trial(_lock: &SetupLock) -> Result<bool> {
+    let path = journal_path()?;
+    let Some(journal) = read_journal_at(&path)? else {
+        return Ok(false);
+    };
+    if !journal.committed || !journal.unverified_trial {
+        return Ok(false);
+    }
+    let status = crate::doctor::status::read_daemon_status()
+        .context("could not verify the active route before accepting its setup trial")?;
+    let status = wayexpand_core::DaemonStatus::parse(&status);
+    if !journal
+        .trial_route
+        .as_ref()
+        .is_some_and(|expected| expected.still_served_by(&status))
+    {
+        bail!("the active route changed since setup; the unverified rollback record was kept. Inspect `wayexpand status`, then run `wayexpand setup --rollback-unverified` or retry after restoring the tested route");
+    }
+    remove_journal_at(&path).context("could not remove the accepted route rollback record")?;
+    println!("The route's rollback record was cleared after user verification.");
+    Ok(true)
+}
+
+/// Restore the previously working services and environment for a configured
+/// route that has not passed a real insertion test.
+pub(crate) fn rollback_unverified_trial(_lock: &SetupLock) -> Result<bool> {
+    let path = journal_path()?;
+    rollback_unverified_trial_at(&path, roll_back_journal_at)
+}
+
+fn rollback_unverified_trial_at(
+    path: &Path,
+    rollback: impl FnOnce(&Path, &RouteJournal, RollbackContext) -> Result<RollbackOutcome>,
+) -> Result<bool> {
+    let Some(journal) = read_journal_at(path)? else {
+        return Ok(false);
+    };
+    if !journal.committed || !journal.unverified_trial {
+        bail!("there is no configured-but-unverified route to roll back");
+    }
+    // Persist the transition back to an interrupted (rollback-required)
+    // journal before changing system state. If rollback itself is killed or
+    // only partially succeeds, ordinary `--recover` must resume it instead
+    // of mistaking the record for a still-committed trial.
+    let rolling_back = mark_unverified_trial_rollback(path, journal)?;
+    println!("Restoring the route that was active before the unverified setup trial.");
+    // This command runs after the original setup process. The retained trial
+    // journal may outlive a login or reboot, so restore session variables
+    // only when the recorded and current session identities match.
+    rollback(path, &rolling_back, RollbackContext::InterruptedRecovery)?;
+    Ok(true)
+}
+
+/// Report whether a configured route still has a retained first-run rollback
+/// snapshot. This is read-only so the GUI can restore the user's recovery
+/// action after it has been closed or the session has restarted.
+pub(crate) fn has_unverified_trial() -> Result<bool> {
+    let path = journal_path()?;
+    has_unverified_trial_at(&path)
+}
+
+fn has_unverified_trial_at(path: &Path) -> Result<bool> {
+    Ok(read_journal_at(path)?.is_some_and(|journal| is_unverified_trial(&journal)))
+}
+
+fn mark_unverified_trial_rollback(path: &Path, mut journal: RouteJournal) -> Result<RouteJournal> {
+    journal.committed = false;
+    journal.unverified_trial = false;
+    write_journal_at(path, &journal)
+        .context("could not mark the unverified trial rollback as recoverable")?;
+    Ok(journal)
+}
+
 fn recover_at(path: &Path) -> Result<bool> {
     let Some(journal) = read_journal_at(path)? else {
         return Ok(false);
     };
     if journal.committed {
+        if is_unverified_trial(&journal) {
+            bail!("the configured route has not been verified in a real application, so its rollback record is being kept. Run `wayexpand setup --accept-unverified` after checking a harmless expansion, or `wayexpand setup --rollback-unverified` to restore the previous route");
+        }
         // A completed switch whose cleanup was cut short: nothing to undo.
         remove_journal_at(path)
             .context("an earlier setup completed but its record cannot be removed")?;
@@ -1177,6 +1406,10 @@ fn recover_at(path: &Path) -> Result<bool> {
     roll_back_journal_at(path, &journal, RollbackContext::InterruptedRecovery)
         .context("could not finish undoing the interrupted setup run")?;
     Ok(true)
+}
+
+fn is_unverified_trial(journal: &RouteJournal) -> bool {
+    journal.committed && journal.unverified_trial
 }
 
 #[cfg(test)]
@@ -1269,44 +1502,88 @@ mod tests {
             sockets: BTreeMap::new(),
         };
 
-        let (same_session, offline) = recovery_plan(
+        let offline = recovery_plan(
             &transaction,
             &current,
             false,
             RollbackContext::InterruptedRecovery,
         );
-        assert!(!same_session);
+        assert!(!offline.restore_environment);
         assert!(!offline
+            .reversals
             .iter()
             .any(|step| matches!(step, Reversal::RestoreEnvironment)));
         assert!(!offline
+            .reversals
             .iter()
             .any(|step| matches!(step, Reversal::StartPrevious(_) | Reversal::VerifyPrevious)));
-        assert!(offline.contains(&Reversal::RestoreOtherEnablement(
-            "wayexpand-evdev.service".into(),
-            "enabled".into(),
-        )));
+        assert!(offline
+            .reversals
+            .contains(&Reversal::RestoreOtherEnablement(
+                "wayexpand-evdev.service".into(),
+                "enabled".into(),
+            )));
 
-        let (_, graphical) = recovery_plan(
+        let graphical = recovery_plan(
             &transaction,
             &current,
             true,
             RollbackContext::InterruptedRecovery,
         );
         assert!(graphical
+            .reversals
             .iter()
             .any(|step| matches!(step, Reversal::StartPrevious(_))));
         assert!(graphical
+            .reversals
             .iter()
             .any(|step| matches!(step, Reversal::VerifyPrevious)));
         assert!(!graphical
+            .reversals
             .iter()
             .any(|step| matches!(step, Reversal::RestoreEnvironment)));
     }
 
     #[test]
-    fn immediate_rollback_restores_environment_when_session_identity_is_unavailable() {
-        let mut transaction = journal(Vec::new(), &[Step::EnvironmentChanged, Step::TargetEnabled]);
+    fn immediate_rollback_restores_environment_when_session_identity_is_unknown() {
+        let mut transaction = journal(
+            vec![state("wayexpand-input-method.service", "enabled", true)],
+            &[Step::EnvironmentChanged, Step::TargetRestarted],
+        );
+        let unknown = SessionIdentity {
+            boot_id: None,
+            session_id: None,
+            session_type: None,
+            runtime_dir: None,
+            wayland_display: None,
+            display: None,
+            compositor_signature: None,
+            sockets: BTreeMap::new(),
+        };
+        transaction.session_identity = Some(unknown.clone());
+
+        let immediate = recovery_plan(&transaction, &unknown, false, RollbackContext::Immediate);
+        assert!(immediate.restore_environment);
+        assert!(immediate.reversals.contains(&Reversal::RestoreEnvironment));
+
+        let interrupted = recovery_plan(
+            &transaction,
+            &unknown,
+            false,
+            RollbackContext::InterruptedRecovery,
+        );
+        assert!(!interrupted.restore_environment);
+        assert!(!interrupted
+            .reversals
+            .contains(&Reversal::RestoreEnvironment));
+    }
+
+    #[test]
+    fn immediate_rollback_restores_environment_when_session_identity_is_missing() {
+        let mut transaction = journal(
+            vec![state("wayexpand-input-method.service", "enabled", true)],
+            &[Step::EnvironmentChanged, Step::TargetRestarted],
+        );
         transaction.session_identity = None;
         let current = SessionIdentity {
             boot_id: None,
@@ -1319,35 +1596,29 @@ mod tests {
             sockets: BTreeMap::new(),
         };
 
-        let (_, immediate) =
-            recovery_plan(&transaction, &current, false, RollbackContext::Immediate);
-        assert!(immediate
-            .iter()
-            .any(|step| matches!(step, Reversal::RestoreEnvironment)));
-
-        let (_, interrupted) = recovery_plan(
-            &transaction,
-            &current,
-            false,
-            RollbackContext::InterruptedRecovery,
-        );
-        assert!(!interrupted
-            .iter()
-            .any(|step| matches!(step, Reversal::RestoreEnvironment)));
+        let plan = recovery_plan(&transaction, &current, false, RollbackContext::Immediate);
+        assert!(plan.restore_environment);
+        assert!(plan.reversals.contains(&Reversal::RestoreEnvironment));
     }
 
     #[test]
-    fn immediate_rollback_skips_environment_restore_when_session_change_is_proven() {
-        let mut transaction = journal(Vec::new(), &[Step::EnvironmentChanged, Step::TargetEnabled]);
-        let mut recorded = transaction.session_identity.clone().unwrap();
-        recorded.session_id = Some("session-before".into());
-        transaction.session_identity = Some(recorded);
+    fn retained_trial_rollback_does_not_restore_unknown_session_environment() {
+        use std::cell::Cell;
+
+        let mut transaction = journal(
+            vec![state("wayexpand-input-method.service", "enabled", true)],
+            &[Step::EnvironmentChanged, Step::TargetRestarted],
+        );
+        transaction.committed = true;
+        transaction.unverified_trial = true;
+        transaction.trial_route = Some(served());
+        transaction.session_identity = None;
+        let directory = scratch("retained-trial-session");
+        let path = directory.join("journal.json");
+        write_journal_at(&path, &transaction).unwrap();
         let current = SessionIdentity {
-            boot_id: transaction
-                .session_identity
-                .as_ref()
-                .and_then(|identity| identity.boot_id.clone()),
-            session_id: Some("session-after".into()),
+            boot_id: None,
+            session_id: None,
             session_type: None,
             runtime_dir: None,
             wayland_display: None,
@@ -1355,12 +1626,50 @@ mod tests {
             compositor_signature: None,
             sockets: BTreeMap::new(),
         };
+        let observed_safe_plan = Cell::new(false);
+        assert!(rollback_unverified_trial_at(&path, |_, journal, context| {
+            let plan = recovery_plan(journal, &current, true, context);
+            observed_safe_plan.set(
+                !plan.restore_environment
+                    && !plan.reversals.contains(&Reversal::RestoreEnvironment),
+            );
+            Ok(RollbackOutcome::Restored)
+        })
+        .unwrap());
+        assert!(observed_safe_plan.get());
+        let _ = fs::remove_dir_all(directory);
+    }
 
-        let (_, immediate) =
-            recovery_plan(&transaction, &current, false, RollbackContext::Immediate);
-        assert!(!immediate
-            .iter()
-            .any(|step| matches!(step, Reversal::RestoreEnvironment)));
+    #[test]
+    fn immediate_rollback_preserves_new_session_environment_on_positive_change() {
+        let mut transaction = journal(
+            vec![state("wayexpand-input-method.service", "enabled", true)],
+            &[Step::EnvironmentChanged, Step::TargetRestarted],
+        );
+        transaction.session_identity = Some(SessionIdentity {
+            boot_id: Some("boot-old".into()),
+            session_id: Some("session-old".into()),
+            session_type: Some("wayland".into()),
+            runtime_dir: Some("/run/user/1000".into()),
+            wayland_display: Some("wayland-0".into()),
+            display: None,
+            compositor_signature: None,
+            sockets: BTreeMap::new(),
+        });
+        let current = SessionIdentity {
+            boot_id: Some("boot-new".into()),
+            session_id: Some("session-new".into()),
+            session_type: Some("wayland".into()),
+            runtime_dir: Some("/run/user/1000".into()),
+            wayland_display: Some("wayland-0".into()),
+            display: None,
+            compositor_signature: None,
+            sockets: BTreeMap::new(),
+        };
+
+        let plan = recovery_plan(&transaction, &current, true, RollbackContext::Immediate);
+        assert!(!plan.restore_environment);
+        assert!(!plan.reversals.contains(&Reversal::RestoreEnvironment));
     }
 
     #[test]
@@ -1390,12 +1699,13 @@ mod tests {
             sockets: BTreeMap::new(),
         };
 
-        let (_, mut reversals) = recovery_plan(
+        let plan = recovery_plan(
             &transaction,
             &current,
             true,
             RollbackContext::InterruptedRecovery,
         );
+        let mut reversals = plan.reversals;
         let deferred = defer_cross_session_restart(&mut reversals, false);
 
         assert!(deferred);
@@ -1430,7 +1740,7 @@ mod tests {
         );
     }
 
-    const READY: &str = "source=evdev\nroute_id=kde-evdev-libei\nbackend=libei\nstate=connected\nroute_available=true\nmatching_available=true\nconfig_state=ok\nconfig_active_path=/home/u/.config/wayexpand/expansions.toml\ndaemon_commit=0123456789ab\ndaemon_version=1.3.7-dev+0123456789ab\n";
+    const READY: &str = "source=evdev\nroute_id=kde-evdev-libei\nbackend=libei\nstate=connected\nroute_available=true\nmatching_available=true\nmatching_unavailable_reason=none\nconfig_state=ok\nconfig_active_path=/home/u/.config/wayexpand/expansions.toml\ndaemon_commit=0123456789ab\ndaemon_version=1.3.7-dev+0123456789ab\ndaemon_instance_id=4242-123456789\nconfig_fingerprint=sha256:abc123\n";
 
     fn served() -> ServedRoute {
         ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(READY)).unwrap()
@@ -1466,6 +1776,189 @@ mod tests {
         assert!(without_output.restored_by(&status(
             &READY.replace("route_available=true", "route_available=false")
         )));
+    }
+
+    #[test]
+    fn a_committed_unverified_trial_keeps_a_reversible_snapshot() {
+        let mut journal = journal(
+            vec![state("wayexpand-evdev.service", "enabled", true)],
+            &[
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        );
+        journal.committed = true;
+        journal.unverified_trial = true;
+        journal.trial_route = Some(served());
+        assert!(!journal.reversals().is_empty());
+        assert!(served().still_served_by(&wayexpand_core::DaemonStatus::parse(READY)));
+        assert!(
+            !served().still_served_by(&wayexpand_core::DaemonStatus::parse(
+                &READY.replace("route_id=kde-evdev-libei", "route_id=input-method-v2")
+            ))
+        );
+    }
+
+    #[test]
+    fn accepting_a_trial_requires_the_same_daemon_instance_and_config() {
+        let expected = served();
+        assert!(expected.still_served_by(&wayexpand_core::DaemonStatus::parse(READY)));
+
+        for (from, to) in [
+            (
+                "daemon_instance_id=4242-123456789",
+                "daemon_instance_id=4243-987654321",
+            ),
+            (
+                "config_fingerprint=sha256:abc123",
+                "config_fingerprint=sha256:def456",
+            ),
+        ] {
+            let changed = wayexpand_core::DaemonStatus::parse(&READY.replace(from, to));
+            assert!(
+                !expected.still_served_by(&changed),
+                "trial acceptance must reject changed {from}"
+            );
+        }
+
+        let missing_identity = wayexpand_core::DaemonStatus::parse(
+            &READY
+                .replace("daemon_instance_id=4242-123456789\n", "")
+                .replace("config_fingerprint=sha256:abc123\n", ""),
+        );
+        assert!(!expected.still_served_by(&missing_identity));
+    }
+
+    #[test]
+    fn accepting_trial_allows_only_healthy_matching_or_application_scope_wait() {
+        for reason in ["application_scope_unknown", "application_scope_denied"] {
+            let scoped = READY
+                .replace("matching_available=true", "matching_available=false")
+                .replace(
+                    "matching_unavailable_reason=none",
+                    &format!("matching_unavailable_reason={reason}"),
+                );
+            assert!(served().still_served_by(&wayexpand_core::DaemonStatus::parse(&scoped)));
+        }
+
+        for reason in [
+            "paused",
+            "replacement_not_admitted",
+            "organization_policy_route_incompatible",
+            "keyboard_layout_unavailable",
+        ] {
+            let blocked = READY
+                .replace("matching_available=true", "matching_available=false")
+                .replace(
+                    "matching_unavailable_reason=none",
+                    &format!("matching_unavailable_reason={reason}"),
+                );
+            assert!(
+                !served().still_served_by(&wayexpand_core::DaemonStatus::parse(&blocked)),
+                "{reason} must keep the rollback snapshot"
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_recovery_preserves_an_unverified_trial_for_user_choice() {
+        let directory = scratch("unverified-trial-recovery");
+        let path = directory.join("journal.json");
+        let mut journal = journal(
+            vec![state("wayexpand-evdev.service", "enabled", true)],
+            &[
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        );
+        journal.committed = true;
+        journal.unverified_trial = true;
+        journal.trial_route = Some(served());
+        write_journal_at(&path, &journal).unwrap();
+
+        let error = recover_at(&path).unwrap_err();
+        assert!(error.to_string().contains("--rollback-unverified"));
+        assert!(read_journal_at(&path).unwrap().is_some());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn trial_status_reports_only_a_committed_unverified_trial() {
+        let directory = scratch("unverified-trial-status");
+        let path = directory.join("journal.json");
+        assert!(!has_unverified_trial_at(&path).unwrap());
+
+        let mut journal = journal(
+            vec![state("wayexpand-evdev.service", "enabled", true)],
+            &[
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        );
+        journal.committed = true;
+        journal.unverified_trial = true;
+        journal.trial_route = Some(served());
+        write_journal_at(&path, &journal).unwrap();
+        assert!(has_unverified_trial_at(&path).unwrap());
+
+        journal.committed = false;
+        write_journal_at(&path, &journal).unwrap();
+        assert!(!has_unverified_trial_at(&path).unwrap());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn login_refresh_keeps_an_unverified_trial_without_blocking_session_sync() {
+        let directory = scratch("unverified-trial-login-refresh");
+        let path = directory.join("journal.json");
+        let mut journal = journal(
+            vec![state("wayexpand-evdev.service", "enabled", true)],
+            &[
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        );
+        journal.committed = true;
+        journal.unverified_trial = true;
+        journal.trial_route = Some(served());
+        write_journal_at(&path, &journal).unwrap();
+
+        // Exercise the exact login-refresh recovery path without changing
+        // the process-global XDG state path.
+        assert!(!recover_interrupted_for_session_refresh_at(&path).unwrap());
+        assert!(read_journal_at(&path).unwrap().is_some());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn interrupted_explicit_trial_rollback_becomes_recoverable() {
+        let directory = scratch("unverified-trial-rollback-transition");
+        let path = directory.join("journal.json");
+        let mut journal = journal(
+            vec![state("wayexpand-evdev.service", "enabled", true)],
+            &[
+                Step::TargetEnabled,
+                Step::TargetRestarted,
+                Step::OthersDisabled,
+            ],
+        );
+        journal.committed = true;
+        journal.unverified_trial = true;
+        journal.trial_route = Some(served());
+
+        let rolling_back = mark_unverified_trial_rollback(&path, journal).unwrap();
+        assert!(!rolling_back.committed);
+        assert!(!rolling_back.unverified_trial);
+        let saved = read_journal_at(&path).unwrap().unwrap();
+        assert!(!saved.committed);
+        assert!(!saved.unverified_trial);
+        assert!(!saved.reversals().is_empty());
+        assert!(read_journal_at(&path).unwrap().is_some());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1592,6 +2085,9 @@ mod tests {
         let transaction = match transaction.commit() {
             CommitOutcome::NotRecorded(transaction, _) => transaction,
             CommitOutcome::Committed => panic!("reported committed without a durable record"),
+            CommitOutcome::UnverifiedTrialPending => {
+                panic!("reported a pending trial without a durable record")
+            }
             CommitOutcome::Cancelled(_) => panic!("not cancelled"),
             CommitOutcome::DurabilityUncertain(_) => panic!("rename unexpectedly succeeded"),
         };
@@ -1625,7 +2121,7 @@ mod tests {
         );
         assert!(!in_progress.reversals().is_empty());
         let transaction = RouteTransaction::begin_at(path.clone(), in_progress).unwrap();
-        let outcome = transaction.commit_with(|path, journal| {
+        let outcome = transaction.commit_with(false, |path, journal| {
             write_journal_at_with(path, journal, |_| {
                 bail!("injected directory fsync failure after rename")
             })
@@ -1850,17 +2346,18 @@ mod tests {
         value.as_object_mut().unwrap().remove("session_identity");
         let legacy: RouteJournal = serde_json::from_value(value).unwrap();
         let current = SessionIdentity::capture();
-        let (same_session, plan) = recovery_plan(
+        let plan = recovery_plan(
             &legacy,
             &current,
             false,
             RollbackContext::InterruptedRecovery,
         );
-        assert!(!same_session);
+        assert!(!plan.restore_environment);
         assert!(!plan
+            .reversals
             .iter()
             .any(|reversal| matches!(reversal, Reversal::RestoreEnvironment)));
-        assert!(!plan.iter().any(|reversal| matches!(
+        assert!(!plan.reversals.iter().any(|reversal| matches!(
             reversal,
             Reversal::StartPrevious(_) | Reversal::VerifyPrevious
         )));
