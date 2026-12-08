@@ -149,6 +149,33 @@ fn read_session_settings_for_planning_at(path: &Path) -> BTreeMap<String, String
     values
 }
 
+/// Return a content-free explanation when saved optional session preferences
+/// need repair. Planning deliberately ignores these errors so a broken XKB
+/// fallback cannot block an unrelated native route; diagnostics use this to
+/// expose the recovery action instead of leaving the preference silently
+/// stale.
+pub(crate) fn persistent_session_settings_problem() -> Option<&'static str> {
+    let path = session_settings_path()?;
+    persistent_session_settings_problem_at(&path)
+}
+
+fn persistent_session_settings_problem_at(path: &Path) -> Option<&'static str> {
+    let values = match read_persistent_session_settings_at(path) {
+        Ok(values) => values,
+        Err(_) => return Some("saved session preferences cannot be read"),
+    };
+    if validate_persistent_session_settings(&values).is_err() {
+        return Some("saved fixed keyboard layout is invalid");
+    }
+    if values
+        .get("WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH")
+        .is_some_and(|value| value != "1")
+    {
+        return Some("saved experimental input-method setting is invalid");
+    }
+    None
+}
+
 fn read_persistent_session_settings_at(path: &std::path::Path) -> Result<BTreeMap<String, String>> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
@@ -2501,6 +2528,46 @@ mod tests {
         let quarantined = quarantine_session_settings_at(&path).unwrap().unwrap();
         assert!(!path.exists());
         assert_eq!(fs::read(quarantined).unwrap(), malformed);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn preference_health_reports_recovery_without_exposing_saved_values() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-session-preference-health-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(SESSION_SETTINGS_FILE);
+
+        fs::write(&path, b"not-json").unwrap();
+        assert_eq!(
+            persistent_session_settings_problem_at(&path),
+            Some("saved session preferences cannot be read")
+        );
+
+        fs::write(
+            &path,
+            br#"{"WAYEXPAND_XKB_FALLBACK_LAYOUT":"de","WAYEXPAND_XKB_FALLBACK_VARIANT":"definitely-not-a-layout"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            persistent_session_settings_problem_at(&path),
+            Some("saved fixed keyboard layout is invalid")
+        );
+
+        fs::write(&path, br#"{"WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH":"yes"}"#).unwrap();
+        assert_eq!(
+            persistent_session_settings_problem_at(&path),
+            Some("saved experimental input-method setting is invalid")
+        );
+
+        fs::write(&path, br#"{"WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH":"1"}"#).unwrap();
+        assert_eq!(persistent_session_settings_problem_at(&path), None);
         fs::remove_dir_all(directory).unwrap();
     }
 
