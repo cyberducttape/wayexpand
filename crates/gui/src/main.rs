@@ -296,6 +296,8 @@ fn route_component_state(
             |capabilities| {
                 if capabilities.has_dev_input {
                     BackendState::Available
+                } else if capabilities.dev_input_detection_incomplete {
+                    BackendState::ActionRequired
                 } else {
                     match probed_state(wayexpand_core::BackendKind::Evdev) {
                         Some(BackendState::RequiresPermission) => BackendState::RequiresPermission,

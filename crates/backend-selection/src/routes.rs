@@ -464,6 +464,9 @@ fn route_availability_with_layout_fallback(
             Err("libei key pass-through is unavailable for the exclusive input-method grab")
         }
         "input-method-v2" => Ok(()),
+        _ if route.requires_raw_input() && capabilities.dev_input_detection_incomplete => Err(
+            "keyboard access could not be classified because selected-seat sysfs or udev metadata is unavailable; restore that metadata and rerun setup",
+        ),
         _ if route.requires_raw_input()
             && !capabilities.has_dev_input
             && !capabilities.dev_input_permission_required =>
@@ -647,7 +650,10 @@ fn assess_route(
         } else {
             AssessmentEvidence::No
         }
-    } else if evdev && capabilities.dev_input_permission_required {
+    } else if evdev
+        && (capabilities.dev_input_permission_required
+            || capabilities.dev_input_detection_incomplete)
+    {
         AssessmentEvidence::RequiresAction
     } else if evdev && !capabilities.has_dev_input {
         AssessmentEvidence::No

@@ -154,6 +154,11 @@ pub struct Capabilities {
     /// capture automatically. Unclassifiable denied nodes use a separate
     /// diagnostic state and do not set this flag.
     pub dev_input_permission_required: bool,
+    /// At least one inaccessible selected-seat event node could not be
+    /// classified as a keyboard because sysfs or seat metadata was missing.
+    /// This is an investigation blocker, not evidence that permission is
+    /// required.
+    pub dev_input_detection_incomplete: bool,
     pub has_window_tracker: bool,
     /// X11 XTEST/XKEYBOARD output and active layout have been probed.
     pub has_x11_output: bool,
@@ -484,6 +489,8 @@ pub fn probe_capabilities() -> Capabilities {
     let keyboard_access = keyboard_access();
     let has_dev_input = keyboard_access == KeyboardAccess::Available;
     let dev_input_permission_required = keyboard_access == KeyboardAccess::PermissionRequired;
+    let dev_input_detection_incomplete =
+        keyboard_access == KeyboardAccess::PermissionCheckIncomplete;
     let has_input_method_v2 = is_wayland && InputMethodSource::probe().is_ok();
     let has_virtual_keyboard = is_wayland && WlrootsInjector::probe().is_ok();
     // Portal probing would show a consent dialog. An existing direct EIS
@@ -505,6 +512,7 @@ pub fn probe_capabilities() -> Capabilities {
         has_direct_libei_socket,
         has_dev_input,
         dev_input_permission_required,
+        dev_input_detection_incomplete,
         has_window_tracker,
         has_x11_output,
         compositor,
@@ -769,6 +777,7 @@ mod tests {
             has_direct_libei_socket,
             has_dev_input,
             dev_input_permission_required: false,
+            dev_input_detection_incomplete: false,
             has_window_tracker: false,
             has_x11_output: false,
             compositor: Compositor::Gnome,
@@ -988,6 +997,29 @@ mod tests {
             plan.recommended().map(RecommendedRoute::id),
             Some("kde-evdev-libei")
         );
+    }
+
+    #[test]
+    fn unclassified_inaccessible_keyboard_is_an_actionable_diagnostic_not_a_permission_claim() {
+        let mut caps = capabilities(false, false, false);
+        caps.dev_input_detection_incomplete = true;
+
+        let plan = plan_routes(&caps, false, allow_all);
+        let route = plan
+            .routes
+            .iter()
+            .find(|route| route.contract.id == "kde-evdev-libei")
+            .expect("KDE raw route is in the catalog");
+
+        assert_eq!(route.standing, RouteStanding::Unavailable);
+        assert!(route.reason.contains("could not be classified"));
+        assert!(route.reason.contains("restore that metadata"));
+        assert_eq!(
+            route.assessment.supported,
+            AssessmentEvidence::RequiresAction
+        );
+        assert!(route.assessment.requires_user_action);
+        assert!(!route.reason.contains("permission change"));
     }
 
     #[test]

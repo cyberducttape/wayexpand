@@ -1562,6 +1562,7 @@ fn setup_modes_do_not_promote_unavailable_paths() {
         has_direct_libei_socket: false,
         has_dev_input: false,
         dev_input_permission_required: false,
+        dev_input_detection_incomplete: false,
         has_window_tracker: false,
         has_x11_output: false,
         compositor: wayexpand_backend_selection::Compositor::Gnome,
@@ -1648,6 +1649,7 @@ fn maximum_setup_offers_permission_guidance_for_raw_input() {
     let permission_pending = wayexpand_backend_selection::Capabilities {
         has_virtual_keyboard: true,
         dev_input_permission_required: true,
+        dev_input_detection_incomplete: false,
         compositor: wayexpand_backend_selection::Compositor::Sway,
         ..Default::default()
     };
@@ -1694,6 +1696,7 @@ fn setup_modes_respect_runtime_backend_policy_names() {
         has_direct_libei_socket: true,
         has_dev_input: true,
         dev_input_permission_required: false,
+        dev_input_detection_incomplete: false,
         compositor: wayexpand_backend_selection::Compositor::Gnome,
         ..Default::default()
     };
@@ -1783,6 +1786,7 @@ fn recommended_mode_never_selects_evdev_even_when_available() {
         has_direct_libei_socket: true,
         has_dev_input: true,
         dev_input_permission_required: false,
+        dev_input_detection_incomplete: false,
         ..Default::default()
     };
     let recommendation = recommended_setup_backend(&capabilities, &OrganizationPolicy::default());
@@ -1822,6 +1826,7 @@ fn capture_readiness_never_promotes_a_probe_to_verified() {
 fn capture_readiness_reports_raw_keyboard_permission_as_an_optional_action() {
     let capabilities = wayexpand_backend_selection::Capabilities {
         dev_input_permission_required: true,
+        dev_input_detection_incomplete: false,
         ..Default::default()
     };
     let (state, detail) = capture_readiness(&capabilities, false, &OrganizationPolicy::default());
@@ -1917,6 +1922,7 @@ fn capture_readiness_hides_policy_disallowed_paths() {
         has_direct_libei_socket: true,
         has_dev_input: true,
         dev_input_permission_required: false,
+        dev_input_detection_incomplete: false,
         ..Default::default()
     };
     let policy = OrganizationPolicy {

@@ -82,6 +82,7 @@ fn route_recommendation_preserves_ibus_topology() {
     let capabilities = Capabilities {
         has_dev_input: true,
         dev_input_permission_required: false,
+        dev_input_detection_incomplete: false,
         has_direct_libei_socket: true,
         ..Capabilities::default()
     };
@@ -192,6 +193,7 @@ fn route_recommendation_reports_capture_and_insertion_independently() {
     let kde = Capabilities {
         has_dev_input: true,
         dev_input_permission_required: false,
+        dev_input_detection_incomplete: false,
         compositor: Compositor::KdePlasma,
         ..Capabilities::default()
     };
@@ -209,6 +211,7 @@ fn route_recommendation_reports_capture_and_insertion_independently() {
     let sway = Capabilities {
         has_dev_input: true,
         dev_input_permission_required: false,
+        dev_input_detection_incomplete: false,
         compositor: Compositor::Sway,
         ..Capabilities::default()
     };
@@ -255,6 +258,25 @@ fn route_recommendation_preserves_evdev_permission_evidence() {
     // Direct EIS is available for insertion, but that does not grant access
     // to the raw keyboard devices used for capture.
     assert_eq!(route.injection_state, BackendState::Available);
+}
+
+#[test]
+fn route_recommendation_preserves_incomplete_keyboard_identity_without_claiming_permission() {
+    let route = wayexpand_backend_selection::route_contract_by_id("kde-evdev-libei").unwrap();
+    let capabilities = Capabilities {
+        compositor: wayexpand_backend_selection::Compositor::KdePlasma,
+        dev_input_detection_incomplete: true,
+        ..Capabilities::default()
+    };
+    let plan = wayexpand_backend_selection::plan_routes(&capabilities, false, |_| true);
+    let recommendation = route_recommendation(route, Some(&plan), Some(&capabilities), &[], None)
+        .expect("raw evdev route remains diagnosable");
+
+    assert_eq!(recommendation.capture_state, BackendState::ActionRequired);
+    assert_ne!(
+        recommendation.capture_state,
+        BackendState::RequiresPermission
+    );
 }
 
 #[test]
