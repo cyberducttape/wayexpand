@@ -214,6 +214,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut recover = false;
     let mut clear_experimental_settings = false;
     let mut clear_static_layout = false;
+    let mut quarantine_session_settings = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--check" => check_only = true,
@@ -227,6 +228,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--session-integration-status" => session_integration_status = true,
             "--clear-experimental-settings" => clear_experimental_settings = true,
             "--clear-static-layout" => clear_static_layout = true,
+            "--quarantine-session-settings" => quarantine_session_settings = true,
             "--recover" => recover = true,
             "--terminals" => terminals = true,
             "--evdev-apps" => evdev_apps = true,
@@ -254,7 +256,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --recover]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --recover]"
                 )
             }
         }
@@ -267,6 +269,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         recover,
         clear_experimental_settings,
         clear_static_layout,
+        quarantine_session_settings,
     ];
     if session_integration_modes
         .iter()
@@ -320,6 +323,16 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         } else {
             println!("No saved fixed keyboard layout was present; its systemd user-manager values were cleared.");
         }
+        return Ok(());
+    }
+    if quarantine_session_settings {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        match crate::setup_service::quarantine_persistent_session_settings()? {
+            Some(path) => println!("Moved saved WayExpand session preferences to {} without reading them, and cleared their systemd user-manager values.", path.display()),
+            None => println!("No saved WayExpand session-preferences file was present; cleared its systemd user-manager values."),
+        }
+        println!("You can now run setup again; an invalid optional static keyboard layout will not block a native route.");
         return Ok(());
     }
     if persist_session_integration {
