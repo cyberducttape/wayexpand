@@ -51,6 +51,22 @@ fn effective_config_fingerprint_is_content_free_and_changes_with_content() {
 }
 
 #[test]
+fn config_fingerprint_key_persists_and_is_owner_only() {
+    let (directory, _) = isolated_temporary_config();
+    let key_path = directory.join("config-fingerprint.key");
+
+    let first = load_or_create_fingerprint_key(&key_path).unwrap();
+    let second = load_or_create_fingerprint_key(&key_path).unwrap();
+
+    assert_eq!(first, second);
+    assert_eq!(
+        fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn fleet_limit_failures_retry_but_configuration_conflicts_do_not() {
     let limited = anyhow::Error::new(FleetError::LimitExceeded {
         resource: "source files",

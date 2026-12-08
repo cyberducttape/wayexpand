@@ -2252,6 +2252,7 @@ fn dismissing_desktop_test_review_leaves_result_unverified() {
         session: crate::setup_record::current_session(),
         build: crate::setup_record::current_build(),
         config_revision: app.config_revision.fingerprint(),
+        trial_identity: None,
         capture_activity_observed: true,
         output_activity_observed: true,
     });
@@ -2325,6 +2326,7 @@ fn desktop_test_review_stays_inside_a_small_window_for_long_text() {
         session: crate::setup_record::current_session(),
         build: crate::setup_record::current_build(),
         config_revision: app.config_revision.fingerprint(),
+        trial_identity: None,
         capture_activity_observed: true,
         output_activity_observed: true,
     });
@@ -3611,6 +3613,25 @@ fn first_run_requires_a_verified_build_before_offering_live_test() {
         assert!(!semantics.contains("It expanded correctly"));
         let _ = fs::remove_file(path);
     }
+}
+
+#[test]
+fn unverified_route_acceptance_uses_the_daemon_identity_captured_for_the_test() {
+    let tested = current_daemon_status(
+        "daemon_instance_id=before-test\nconfig_fingerprint=hmac:tested-config\n",
+    );
+    let captured = crate::app::trial_verification_identity(&tested);
+    let refreshed = current_daemon_status(
+        "daemon_instance_id=after-restart\nconfig_fingerprint=hmac:reloaded-config\n",
+    );
+    assert_ne!(
+        crate::app::trial_verification_identity(&refreshed),
+        captured
+    );
+
+    let arguments = crate::app::unverified_accept_arguments(captured.as_ref());
+    assert_eq!(arguments[3], "before-test");
+    assert_eq!(arguments[5], "hmac:tested-config");
 }
 
 #[test]
