@@ -173,16 +173,6 @@ fn read_persistent_session_settings_at(path: &std::path::Path) -> Result<BTreeMa
         .collect())
 }
 
-/// Save the explicitly selected static-layout and experimental pass-through
-/// settings when the user opts into login integration. Display and compositor
-/// socket values remain transient and are refreshed from each graphical login.
-pub(crate) fn persist_session_settings() -> Result<usize> {
-    let Some(path) = session_settings_path() else {
-        bail!("could not resolve the user's absolute XDG config directory");
-    };
-    persist_session_settings_at(&path, session_value)
-}
-
 fn persist_session_settings_at(
     path: &Path,
     current_session: impl Fn(&str) -> Option<String>,
@@ -966,6 +956,18 @@ pub(crate) fn install_session_autostart() -> Result<PathBuf> {
 }
 
 fn write_session_autostart(path: &Path, executable: &Path) -> Result<PathBuf> {
+    let settings_path = session_settings_path().ok_or_else(|| {
+        anyhow::anyhow!("could not resolve the user's absolute XDG config directory")
+    })?;
+    write_session_autostart_at(path, executable, &settings_path, |name| env::var(name).ok())
+}
+
+fn write_session_autostart_at(
+    path: &Path,
+    executable: &Path,
+    settings_path: &Path,
+    current_session: impl Fn(&str) -> Option<String>,
+) -> Result<PathBuf> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -984,12 +986,9 @@ fn write_session_autostart(path: &Path, executable: &Path) -> Result<PathBuf> {
     if executable.chars().any(char::is_control) {
         bail!("the WayExpand executable path contains control characters and cannot be written safely to a desktop entry");
     }
-    let settings_path = session_settings_path().ok_or_else(|| {
-        anyhow::anyhow!("could not resolve the user's absolute XDG config directory")
-    })?;
     let settings_existed = settings_path.exists();
-    let previous_settings = read_persistent_session_settings_at(&settings_path)?;
-    let saved_settings = persist_session_settings()?;
+    let previous_settings = read_persistent_session_settings_at(settings_path)?;
+    let saved_settings = persist_session_settings_at(settings_path, current_session)?;
     let contents = format!(
         "[Desktop Entry]\nType=Application\nName=WayExpand session environment\nComment=Refresh WayExpand's compositor connection at login\nX-GNOME-Autostart-enabled=true\n{SESSION_AUTOSTART_MARKER}\nExec={} setup --sync-session\nTerminal=false\n",
         desktop_exec_quote(executable)
@@ -1013,9 +1012,9 @@ fn write_session_autostart(path: &Path, executable: &Path) -> Result<PathBuf> {
     if let Err(error) = write_entry {
         let _ = fs::remove_file(&temporary);
         let restore = if settings_existed {
-            write_persistent_session_settings_at(&settings_path, &previous_settings)
+            write_persistent_session_settings_at(settings_path, &previous_settings)
         } else {
-            match fs::remove_file(&settings_path) {
+            match fs::remove_file(settings_path) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.into()),
@@ -2771,17 +2770,45 @@ mod tests {
                 .as_nanos()
         ));
         let path = root.join("autostart/wayexpand-session-environment.desktop");
-        let installed =
-            write_session_autostart(&path, Path::new("/home/alice/My App/wayexpand")).unwrap();
+        let settings_path = root.join("config/wayexpand/session-settings.json");
+        let installed = write_session_autostart_at(
+            &path,
+            Path::new("/home/alice/My App/wayexpand"),
+            &settings_path,
+            |name| match name {
+                "WAYEXPAND_XKB_FALLBACK_LAYOUT" => Some("de".into()),
+                "WAYEXPAND_XKB_FALLBACK_VARIANT" => Some("nodeadkeys".into()),
+                "WAYEXPAND_XKB_FALLBACK_MODEL" => Some("pc105".into()),
+                _ => None,
+            },
+        )
+        .unwrap();
         assert_eq!(installed, path);
         let contents = fs::read_to_string(&path).unwrap();
         assert!(contents.contains(SESSION_AUTOSTART_MARKER));
         assert!(contents.contains("Exec=\"/home/alice/My App/wayexpand\" setup --sync-session"));
+        let saved_settings = read_persistent_session_settings_at(&settings_path).unwrap();
+        assert_eq!(saved_settings["WAYEXPAND_XKB_FALLBACK_LAYOUT"], "de");
+        assert_eq!(
+            saved_settings["WAYEXPAND_XKB_FALLBACK_VARIANT"],
+            "nodeadkeys"
+        );
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o644
         );
-        write_session_autostart(&path, Path::new("/home/alice/My App/wayexpand")).unwrap();
+        write_session_autostart_at(
+            &path,
+            Path::new("/home/alice/My App/wayexpand"),
+            &settings_path,
+            |name| match name {
+                "WAYEXPAND_XKB_FALLBACK_LAYOUT" => Some("de".into()),
+                "WAYEXPAND_XKB_FALLBACK_VARIANT" => Some("nodeadkeys".into()),
+                "WAYEXPAND_XKB_FALLBACK_MODEL" => Some("pc105".into()),
+                _ => None,
+            },
+        )
+        .unwrap();
         assert!(remove_session_autostart_at(&path).unwrap());
         assert!(!path.exists());
         fs::remove_dir_all(root).unwrap();
