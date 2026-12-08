@@ -45,13 +45,16 @@ mod device;
 mod poll;
 mod translation;
 
-/// Raw keyboard access state used by setup and route assessment. A denied
-/// event node is only evidence that permissions may need configuration; its
-/// keyboard identity cannot be established without opening it.
+/// Raw keyboard access state used by setup and route assessment. Sysfs can
+/// confirm some denied keyboard nodes without opening them; missing metadata
+/// remains a separate unknown state and must not trigger permission advice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeyboardAccess {
     Available,
     PermissionRequired,
+    /// At least one denied event node on the selected seat could not be
+    /// classified because sysfs metadata was unavailable or invalid.
+    PermissionCheckIncomplete,
     #[default]
     NoKeyboardDetected,
     UnsupportedEnvironment,
@@ -182,6 +185,10 @@ pub enum EvdevError {
          (ends all your sessions) or reboot, then retry"
     )]
     PermissionDenied { count: usize },
+    #[error(
+        "could not determine whether {count} inaccessible /dev/input/event* node(s) on the selected seat are keyboards because sysfs metadata is unavailable; verify the attached keyboard and its active-seat device permissions before retrying"
+    )]
+    PermissionCheckIncomplete { count: usize },
     #[error("could not build a keymap for the system keyboard layout: {0}")]
     Keymap(String),
     #[error("polling input devices failed: {0}")]
@@ -291,7 +298,13 @@ impl EvdevSource {
         let discovery = device::discover_keyboards();
         if discovery.keyboards.is_empty() {
             return Err(if discovery.permission_denied_keyboard_count == 0 {
-                EvdevError::NoKeyboard
+                if discovery.permission_check_incomplete_count == 0 {
+                    EvdevError::NoKeyboard
+                } else {
+                    EvdevError::PermissionCheckIncomplete {
+                        count: discovery.permission_check_incomplete_count,
+                    }
+                }
             } else {
                 EvdevError::PermissionDenied {
                     count: discovery.permission_denied_keyboard_count,

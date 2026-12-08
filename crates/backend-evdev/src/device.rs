@@ -128,23 +128,41 @@ fn belongs_to_selected_seat(path: &Path, selected: &str) -> bool {
 /// Permission-denied event nodes cannot be opened through evdev, but the
 /// kernel's sysfs capability bitmap remains readable for distinguishing a
 /// keyboard from an unrelated mouse or touch device.
-fn denied_node_is_keyboard(path: &Path) -> bool {
-    let Some(name) = path.file_name() else {
-        return false;
-    };
+fn denied_node_keyboard_state(path: &Path) -> Option<bool> {
+    let name = path.file_name()?;
+    let sysfs_device = Path::new("/sys/class/input").join(name).join("device");
+    let device_name = std::fs::read_to_string(sysfs_device.join("name")).ok();
     let capabilities = Path::new("/sys/class/input")
         .join(name)
         .join("device/capabilities/key");
-    let Ok(bits) = std::fs::read_to_string(capabilities) else {
-        return false;
-    };
-    sysfs_bitmap_is_keyboard(&bits)
+    let bits = std::fs::read_to_string(capabilities).ok();
+    denied_node_keyboard_state_from_metadata(device_name.as_deref(), bits.as_deref())
 }
 
-fn sysfs_bitmap_is_keyboard(bitmap: &str) -> bool {
-    [KeyCode::KEY_A, KeyCode::KEY_Z, KeyCode::KEY_SPACE]
-        .into_iter()
-        .all(|key| bitmap_contains(bitmap, key.0 as u32, usize::BITS))
+fn denied_node_keyboard_state_from_metadata(
+    device_name: Option<&str>,
+    key_bitmap: Option<&str>,
+) -> Option<bool> {
+    match device_name? {
+        name if name.starts_with("WayExpand virtual keyboard") => return Some(false),
+        _ => {}
+    }
+    sysfs_bitmap_keyboard_state(key_bitmap?)
+}
+
+fn sysfs_bitmap_keyboard_state(bitmap: &str) -> Option<bool> {
+    let mut words = Vec::new();
+    for word in bitmap.split_whitespace() {
+        words.push(u64::from_str_radix(word, 16).ok()?);
+    }
+    if words.is_empty() {
+        return None;
+    }
+    Some(
+        [KeyCode::KEY_A, KeyCode::KEY_Z, KeyCode::KEY_SPACE]
+            .into_iter()
+            .all(|key| bitmap_contains(bitmap, key.0 as u32, usize::BITS)),
+    )
 }
 
 /// Parse Linux's space-separated, most-significant-word-first sysfs bitmap.
@@ -172,6 +190,9 @@ pub struct Discovery {
     /// Number of permission-denied event nodes whose sysfs key bitmap and
     /// udev seat metadata identify them as keyboards on the selected seat.
     pub permission_denied_keyboard_count: usize,
+    /// Denied nodes on the selected seat whose keyboard identity could not be
+    /// determined because sysfs metadata was unavailable or malformed.
+    pub permission_check_incomplete_count: usize,
     pub input_directory_present: bool,
 }
 
@@ -181,6 +202,8 @@ impl Discovery {
             super::KeyboardAccess::Available
         } else if self.permission_denied_keyboard_count > 0 {
             super::KeyboardAccess::PermissionRequired
+        } else if self.permission_check_incomplete_count > 0 {
+            super::KeyboardAccess::PermissionCheckIncomplete
         } else if self.input_directory_present {
             super::KeyboardAccess::NoKeyboardDetected
         } else {
@@ -192,6 +215,7 @@ impl Discovery {
 pub fn discover_keyboards() -> Discovery {
     let mut keyboards = Vec::new();
     let mut permission_denied_keyboard_count = 0;
+    let mut permission_check_incomplete_count = 0;
     let configured_seat = std::env::var("WAYEXPAND_SEAT").ok();
     // Match Wayland's automatic default-seat behavior. Reading every evdev
     // seat while injection targets one compositor seat could let another
@@ -219,10 +243,13 @@ pub fn discover_keyboards() -> Discovery {
                 }
                 if let Err(error) = std::fs::File::open(&path) {
                     if error.kind() == ErrorKind::PermissionDenied
-                        && denied_node_is_keyboard(&path)
                         && belongs_to_selected_seat(&path, selected_seat)
                     {
-                        permission_denied_keyboard_count += 1;
+                        match denied_node_keyboard_state(&path) {
+                            Some(true) => permission_denied_keyboard_count += 1,
+                            Some(false) => {}
+                            None => permission_check_incomplete_count += 1,
+                        }
                     }
                 }
             }
@@ -231,6 +258,7 @@ pub fn discover_keyboards() -> Discovery {
     Discovery {
         keyboards,
         permission_denied_keyboard_count,
+        permission_check_incomplete_count,
         input_directory_present: Path::new("/dev/input").is_dir(),
     }
 }
@@ -238,8 +266,8 @@ pub fn discover_keyboards() -> Discovery {
 #[cfg(test)]
 mod tests {
     use super::{
-        bitmap_contains, seat_matches, seat_matches_udev_result, selected_seat_name,
-        sysfs_bitmap_is_keyboard, Discovery,
+        bitmap_contains, denied_node_keyboard_state_from_metadata, seat_matches,
+        seat_matches_udev_result, selected_seat_name, sysfs_bitmap_keyboard_state, Discovery,
     };
     use std::io::ErrorKind;
 
@@ -248,6 +276,7 @@ mod tests {
         let inaccessible = Discovery {
             keyboards: Vec::new(),
             permission_denied_keyboard_count: 1,
+            permission_check_incomplete_count: 0,
             input_directory_present: true,
         };
         assert_eq!(
@@ -257,6 +286,7 @@ mod tests {
         let empty = Discovery {
             keyboards: Vec::new(),
             permission_denied_keyboard_count: 0,
+            permission_check_incomplete_count: 0,
             input_directory_present: true,
         };
         assert_eq!(
@@ -266,11 +296,22 @@ mod tests {
         let unsupported = Discovery {
             keyboards: Vec::new(),
             permission_denied_keyboard_count: 0,
+            permission_check_incomplete_count: 0,
             input_directory_present: false,
         };
         assert_eq!(
             unsupported.access_state(),
             super::super::KeyboardAccess::UnsupportedEnvironment
+        );
+        let metadata_unavailable = Discovery {
+            keyboards: Vec::new(),
+            permission_denied_keyboard_count: 0,
+            permission_check_incomplete_count: 1,
+            input_directory_present: true,
+        };
+        assert_eq!(
+            metadata_unavailable.access_state(),
+            super::super::KeyboardAccess::PermissionCheckIncomplete
         );
     }
 
@@ -294,8 +335,22 @@ mod tests {
         assert!(bitmap_contains("2001000 40000000", 57, 32));
         assert!(!bitmap_contains("2001000 40000000", 31, 32));
         assert!(!bitmap_contains("invalid", 30, 64));
-        assert!(sysfs_bitmap_is_keyboard("200100040000000"));
-        assert!(!sysfs_bitmap_is_keyboard("200000000000000"));
+        assert_eq!(sysfs_bitmap_keyboard_state("200100040000000"), Some(true));
+        assert_eq!(sysfs_bitmap_keyboard_state("200000000000000"), Some(false));
+        assert_eq!(sysfs_bitmap_keyboard_state("not-a-bitmap"), None);
+        assert_eq!(sysfs_bitmap_keyboard_state(""), None);
+        assert_eq!(denied_node_keyboard_state_from_metadata(None, None), None);
+        assert_eq!(
+            denied_node_keyboard_state_from_metadata(Some("USB Keyboard"), Some("200100040000000")),
+            Some(true)
+        );
+        assert_eq!(
+            denied_node_keyboard_state_from_metadata(
+                Some("WayExpand virtual keyboard (test)"),
+                Some("200100040000000")
+            ),
+            Some(false)
+        );
     }
 
     #[test]

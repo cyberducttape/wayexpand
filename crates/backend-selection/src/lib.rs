@@ -149,8 +149,10 @@ pub struct Capabilities {
     pub has_virtual_keyboard: bool,
     pub has_direct_libei_socket: bool,
     pub has_dev_input: bool,
-    /// At least one /dev/input node denies access. Device type is unknown, so
-    /// setup may offer an explicit permission step but must not enable capture.
+    /// At least one denied node is confirmed as a selected-seat keyboard.
+    /// Setup may explain an explicit permission step but must not enable
+    /// capture automatically. Unclassifiable denied nodes use a separate
+    /// diagnostic state and do not set this flag.
     pub dev_input_permission_required: bool,
     pub has_window_tracker: bool,
     /// X11 XTEST/XKEYBOARD output and active layout have been probed.
