@@ -1456,8 +1456,20 @@ impl GuiApp {
     /// must leave the rollback action visible and onboarding incomplete.
     pub(crate) fn finish_confirmed_setup_test(&mut self, success: Status) -> Status {
         if self.setup_unverified_rollback_available {
+            let mut accept_arguments = vec!["setup".into(), "--accept-unverified".into()];
+            if let (Some(instance), Some(fingerprint)) = (
+                crate::runtime::status_field(&self.daemon_status, "daemon_instance_id"),
+                crate::runtime::status_field(&self.daemon_status, "config_fingerprint"),
+            ) {
+                accept_arguments.extend([
+                    "--verified-daemon-instance".into(),
+                    instance,
+                    "--verified-config-fingerprint".into(),
+                    fingerprint,
+                ]);
+            }
             self.start_cli_task(
-                vec!["setup".into(), "--accept-unverified".into()],
+                accept_arguments,
                 self.strings.setup_desktop_test_running().into(),
                 self.strings.setup_working().into(),
             );

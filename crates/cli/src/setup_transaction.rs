@@ -79,6 +79,12 @@ pub(crate) struct ServedRoute {
     pub(crate) config_fingerprint: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrialVerificationIdentity {
+    pub(crate) daemon_instance_id: String,
+    pub(crate) config_fingerprint: String,
+}
+
 impl ServedRoute {
     pub(crate) fn from_status(status: &wayexpand_core::DaemonStatus) -> Option<Self> {
         let flag = |name| status.field(name) == Some("true");
@@ -123,21 +129,47 @@ impl ServedRoute {
 
     fn still_served_by(&self, status: &wayexpand_core::DaemonStatus) -> bool {
         Self::from_status(status).is_some_and(|now| {
-            now.source == self.source
-                && now.route_id == self.route_id
-                && now.backend == self.backend
-                && now.daemon_commit == self.daemon_commit
-                && now.daemon_version == self.daemon_version
-                && now.config_path == self.config_path
+            self.same_route_and_configuration(&now)
                 && self.daemon_instance_id.is_some()
                 && now.daemon_instance_id == self.daemon_instance_id
-                && self.config_fingerprint.is_some()
-                && now.config_fingerprint == self.config_fingerprint
                 && now.connected
                 && now.output_available
                 && now.config_ok
                 && matching_ready_or_waiting_on_application_scope(status)
         })
+    }
+
+    fn same_route_and_configuration(&self, now: &Self) -> bool {
+        self.same_route_except_configuration(now)
+            && self.config_fingerprint.is_some()
+            && now.config_fingerprint == self.config_fingerprint
+    }
+
+    fn same_route_except_configuration(&self, now: &Self) -> bool {
+        now.source == self.source
+            && now.route_id == self.route_id
+            && now.backend == self.backend
+            && now.daemon_commit == self.daemon_commit
+            && now.daemon_version == self.daemon_version
+            && now.config_path == self.config_path
+    }
+
+    fn same_test_runtime_as(&self, now: &Self) -> bool {
+        self.same_route_and_configuration(now)
+            && self.daemon_instance_id.is_some()
+            && now.daemon_instance_id == self.daemon_instance_id
+    }
+
+    fn refreshed_trial_route(&self, status: &wayexpand_core::DaemonStatus) -> Option<Self> {
+        let current = Self::from_status(status)?;
+        (self.same_route_except_configuration(&current)
+            && current.daemon_instance_id.is_some()
+            && current.config_fingerprint.is_some()
+            && current.connected
+            && current.output_available
+            && current.config_ok
+            && matching_ready_or_waiting_on_application_scope(status))
+        .then_some(current)
     }
 }
 
@@ -153,6 +185,11 @@ fn matching_ready_or_waiting_on_application_scope(status: &wayexpand_core::Daemo
                 Some("application_scope_unknown" | "application_scope_denied")
             )
     )
+}
+
+fn verification_matches_route(identity: &TrialVerificationIdentity, route: &ServedRoute) -> bool {
+    route.daemon_instance_id.as_deref() == Some(identity.daemon_instance_id.as_str())
+        && route.config_fingerprint.as_deref() == Some(identity.config_fingerprint.as_str())
 }
 
 /// A change setup has started to make. Each is journaled before it is made,
@@ -917,6 +954,7 @@ impl RouteTransaction {
         self,
         expected: &crate::setup_service::ExpectedSetupRoute,
         retain_for_trial: bool,
+        tested_route: Option<&ServedRoute>,
     ) -> CommitOutcome {
         let current = crate::doctor::status::read_daemon_status()
             .map(|response| wayexpand_core::DaemonStatus::parse(&response))
@@ -936,6 +974,22 @@ impl RouteTransaction {
                     "the active daemon no longer matches the requested route and configuration; setup was not committed"
                 ),
             );
+        }
+        if let Some(tested_route) = tested_route {
+            let Some(current_route) = ServedRoute::from_status(&status) else {
+                return CommitOutcome::NotRecorded(
+                    self,
+                    anyhow::anyhow!(
+                        "the active route identity could not be checked after the insertion test"
+                    ),
+                );
+            };
+            if !tested_route.same_test_runtime_as(&current_route) {
+                return CommitOutcome::NotRecorded(
+                    self,
+                    anyhow::anyhow!("the daemon or effective configuration changed during the insertion test; the route was not marked verified"),
+                );
+            }
         }
         let mut transaction = self;
         if retain_for_trial {
@@ -1306,10 +1360,13 @@ fn recover_interrupted_for_session_refresh_at(path: &Path) -> Result<bool> {
     recover_at(path)
 }
 
-/// Accept an explicitly user-verified route and discard its retained
-/// rollback snapshot. The supplied status must still describe the same
-/// connected route that setup recorded before exposing it as unverified.
-pub(crate) fn accept_unverified_trial(_lock: &SetupLock) -> Result<bool> {
+/// Accept a user-verified route and discard its retained rollback snapshot.
+/// If the route restarted or reloaded, the fresh test identity must match the
+/// current daemon and effective configuration before the snapshot is cleared.
+pub(crate) fn accept_unverified_trial(
+    _lock: &SetupLock,
+    verification_identity: Option<&TrialVerificationIdentity>,
+) -> Result<bool> {
     let path = journal_path()?;
     let Some(journal) = read_journal_at(&path)? else {
         return Ok(false);
@@ -1320,15 +1377,81 @@ pub(crate) fn accept_unverified_trial(_lock: &SetupLock) -> Result<bool> {
     let status = crate::doctor::status::read_daemon_status()
         .context("could not verify the active route before accepting its setup trial")?;
     let status = wayexpand_core::DaemonStatus::parse(&status);
-    if !journal
-        .trial_route
-        .as_ref()
-        .is_some_and(|expected| expected.still_served_by(&status))
-    {
-        bail!("the active route changed since setup; the unverified rollback record was kept. Inspect `wayexpand status`, then run `wayexpand setup --rollback-unverified` or retry after restoring the tested route");
+    let Some(expected_route) = journal.trial_route.as_ref() else {
+        bail!("the unverified route record has no identity; keep the rollback snapshot and run setup again");
+    };
+    let still_same_instance = expected_route.still_served_by(&status);
+    if !still_same_instance {
+        let Some(refreshed) = verification_identity
+            .and_then(|_| expected_route.refreshed_trial_route(&status))
+            .filter(|current| {
+                verification_identity
+                    .is_some_and(|identity| verification_matches_route(identity, current))
+            })
+        else {
+            bail!("the active route changed since the last insertion test; the rollback snapshot was kept. Run a new desktop insertion test and accept it from the GUI, or provide the exact daemon instance and configuration fingerprint used by that test");
+        };
+        // The GUI or explicit CLI confirmation represents a fresh insertion
+        // on this process/configuration. Persist the refreshed evidence before
+        // discarding the prior-route snapshot so an interruption remains safe.
+        let mut refreshed_journal = journal;
+        refreshed_journal.trial_route = Some(refreshed);
+        write_journal_at(&path, &refreshed_journal)
+            .context("could not save the refreshed insertion-test identity")?;
     }
     remove_journal_at(&path).context("could not remove the accepted route rollback record")?;
     println!("The route's rollback record was cleared after user verification.");
+    Ok(true)
+}
+
+/// Run a fresh harmless insertion test against the currently active daemon,
+/// then bind acceptance to the exact daemon/configuration observed across the
+/// test. The original rollback snapshot remains in the journal until every
+/// check and durable write succeeds.
+pub(crate) fn verify_and_accept_unverified_trial(
+    _lock: &SetupLock,
+    trigger: &str,
+    verify: impl FnOnce(&str) -> Result<crate::commands::debug::DesktopTestResult>,
+) -> Result<bool> {
+    let path = journal_path()?;
+    let Some(mut journal) = read_journal_at(&path)? else {
+        return Ok(false);
+    };
+    if !journal.committed || !journal.unverified_trial {
+        return Ok(false);
+    }
+    let expected = journal
+        .trial_route
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("the unverified route record has no identity"))?;
+    let before_response = crate::doctor::status::read_daemon_status()
+        .context("could not verify the active route before its insertion test")?;
+    let before_status = wayexpand_core::DaemonStatus::parse(&before_response);
+    let before = expected
+        .refreshed_trial_route(&before_status)
+        .ok_or_else(|| anyhow::anyhow!("the active route is not ready for a fresh insertion test; the previous route can still be restored"))?;
+    crate::setup::verify_route_trial(trigger, verify)?;
+    let after_response = crate::doctor::status::read_daemon_status()
+        .context("could not verify the active route after its insertion test")?;
+    let after_status = wayexpand_core::DaemonStatus::parse(&after_response);
+    let after = ServedRoute::from_status(&after_status).ok_or_else(|| {
+        anyhow::anyhow!("the active route identity disappeared after the insertion test")
+    })?;
+    if !before.same_test_runtime_as(&after)
+        || !after.connected
+        || !after.output_available
+        || !after.config_ok
+        || !matching_ready_or_waiting_on_application_scope(&after_status)
+    {
+        bail!("the daemon or effective configuration changed during the insertion test; the route remains unverified and its rollback snapshot was kept");
+    }
+    journal.trial_route = Some(after);
+    write_journal_at(&path, &journal)
+        .context("could not save the freshly verified trial identity")?;
+    remove_journal_at(&path).context("could not remove the verified route rollback record")?;
+    println!(
+        "The route passed a fresh insertion test; its previous-route rollback record was cleared."
+    );
     Ok(true)
 }
 
@@ -1388,7 +1511,7 @@ fn recover_at(path: &Path) -> Result<bool> {
     };
     if journal.committed {
         if is_unverified_trial(&journal) {
-            bail!("the configured route has not been verified in a real application, so its rollback record is being kept. Run `wayexpand setup --accept-unverified` after checking a harmless expansion, or `wayexpand setup --rollback-unverified` to restore the previous route");
+            bail!("the configured route has not been verified in a real application, so its rollback record is being kept. Run `wayexpand setup --verify-unverified` to test a known harmless tutorial expansion and clear the snapshot only when the route stays unchanged; run `wayexpand setup --rollback-unverified` to restore the previous route");
         }
         // A completed switch whose cleanup was cut short: nothing to undo.
         remove_journal_at(path)
@@ -1828,6 +1951,88 @@ mod tests {
                 .replace("config_fingerprint=sha256:abc123\n", ""),
         );
         assert!(!expected.still_served_by(&missing_identity));
+    }
+
+    #[test]
+    fn a_fresh_expansion_can_refresh_trial_identity_after_daemon_restart() {
+        let expected = served();
+        let restarted = wayexpand_core::DaemonStatus::parse(&READY.replace(
+            "daemon_instance_id=4242-123456789",
+            "daemon_instance_id=9001-777",
+        ));
+        assert!(!expected.still_served_by(&restarted));
+        let refreshed = expected
+            .refreshed_trial_route(&restarted)
+            .expect("same route and config should accept fresh verification after restart");
+        assert_eq!(refreshed.daemon_instance_id.as_deref(), Some("9001-777"));
+
+        let restarted_and_reloaded = wayexpand_core::DaemonStatus::parse(
+            &READY
+                .replace(
+                    "daemon_instance_id=4242-123456789",
+                    "daemon_instance_id=9001-777",
+                )
+                .replace(
+                    "config_fingerprint=sha256:abc123",
+                    "config_fingerprint=sha256:new",
+                ),
+        );
+        let refreshed_after_reload = expected
+            .refreshed_trial_route(&restarted_and_reloaded)
+            .expect("a new insertion test may refresh the current config identity");
+        assert_eq!(
+            refreshed_after_reload.config_fingerprint.as_deref(),
+            Some("sha256:new")
+        );
+        let exact_test = TrialVerificationIdentity {
+            daemon_instance_id: "9001-777".into(),
+            config_fingerprint: "sha256:new".into(),
+        };
+        assert!(verification_matches_route(
+            &exact_test,
+            &refreshed_after_reload
+        ));
+        assert!(!verification_matches_route(
+            &TrialVerificationIdentity {
+                daemon_instance_id: "9001-777".into(),
+                config_fingerprint: "sha256:abc123".into(),
+            },
+            &refreshed_after_reload
+        ));
+
+        let blocked = wayexpand_core::DaemonStatus::parse(
+            &READY
+                .replace(
+                    "daemon_instance_id=4242-123456789",
+                    "daemon_instance_id=9001-777",
+                )
+                .replace("matching_available=true", "matching_available=false")
+                .replace(
+                    "matching_unavailable_reason=none",
+                    "matching_unavailable_reason=paused",
+                ),
+        );
+        assert!(expected.refreshed_trial_route(&blocked).is_none());
+    }
+
+    #[test]
+    fn setup_commit_rejects_daemon_or_config_changes_during_insertion_test() {
+        let tested = served();
+        let changed_daemon =
+            ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(&READY.replace(
+                "daemon_instance_id=4242-123456789",
+                "daemon_instance_id=42-2",
+            )))
+            .unwrap();
+        let changed_config =
+            ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(&READY.replace(
+                "config_fingerprint=sha256:abc123",
+                "config_fingerprint=sha256:xyz",
+            )))
+            .unwrap();
+        assert!(tested.same_test_runtime_as(&served()));
+        assert!(!tested.same_test_runtime_as(&changed_daemon));
+        assert!(!tested.same_test_runtime_as(&changed_config));
     }
 
     #[test]
