@@ -118,6 +118,18 @@ fn set_nonblocking<R: AsRawFd>(stream: &R) -> Result<(), String> {
     Ok(())
 }
 
+fn has_durable_unverified_route_snapshot(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim() == "SETUP RESULT: CONFIGURED, UNVERIFIED")
+}
+
+fn has_pending_unverified_trial(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim() == "WAYEXPAND_SETUP_TRIAL=unverified")
+}
+
 fn drain_setup_output<R: Read>(reader: &mut R, output: &mut Vec<u8>) -> Result<bool, String> {
     let mut buffer = [0_u8; 8192];
     for _ in 0..SETUP_OUTPUT_READS_PER_DRAIN {
@@ -669,6 +681,17 @@ fn active_service_portal_token_path(
 }
 
 impl GuiApp {
+    pub(crate) fn check_unverified_route_trial(&mut self) {
+        self.start_cli_task(
+            vec!["setup".into(), "--trial-status".into()],
+            String::new(),
+            String::new(),
+        );
+        if self.setup_task.is_some() {
+            self.cli_task_kind = Some("trial-status".into());
+        }
+    }
+
     /// Run setup off the UI thread. The additional IBus flags are included
     /// only after the user explicitly accepts replacement and, when needed,
     /// system-wide manifest registration.
@@ -1001,9 +1024,14 @@ impl GuiApp {
         if self.setup_task.is_some() {
             return;
         }
+        let is_trial_status = arguments
+            .iter()
+            .map(String::as_str)
+            .eq(["setup", "--trial-status"]);
         let is_setup = arguments
             .first()
-            .is_some_and(|argument| argument == "setup");
+            .is_some_and(|argument| argument == "setup")
+            && !is_trial_status;
         let is_setup_preflight = arguments
             .iter()
             .map(String::as_str)
@@ -1167,7 +1195,9 @@ impl GuiApp {
             });
         match spawned {
             Ok(_) => {
-                self.status = Status::info(running_message.clone());
+                if !is_trial_status {
+                    self.status = Status::info(running_message.clone());
+                }
                 self.setup_task = Some(SetupTask {
                     receiver,
                     cancel,
@@ -1408,21 +1438,42 @@ impl GuiApp {
             self.strings.dg_test_field_observed_exact_output_in_this(),
             &[&review.application_class],
         );
-        if self.setup_record_saved && (self.desktop_test_dialog_required || self.onboarding_visible)
-        {
-            self.onboarding_visible = true;
-            self.finish_onboarding();
-        } else if !self.setup_record_saved && self.desktop_test_dialog_required {
+        if !self.setup_record_saved && self.desktop_test_dialog_required {
             self.onboarding_visible = true;
         }
         if self.setup_record_saved {
-            Status::success(message)
+            self.finish_confirmed_setup_test(Status::success(message))
         } else {
             Status::warning(format!(
                 "{message} {}",
                 self.strings.verification_not_saved()
             ))
         }
+    }
+
+    /// Finalize first-run state only after its durable route-trial record is
+    /// cleared. The UI has observed a real insertion, but a failed cleanup
+    /// must leave the rollback action visible and onboarding incomplete.
+    pub(crate) fn finish_confirmed_setup_test(&mut self, success: Status) -> Status {
+        if self.setup_unverified_rollback_available {
+            self.start_cli_task(
+                vec!["setup".into(), "--accept-unverified".into()],
+                self.strings.setup_desktop_test_running().into(),
+                self.strings.setup_working().into(),
+            );
+            if self.setup_task.is_some() {
+                self.cli_task_kind = Some("accept-unverified".into());
+                return Status::info(self.strings.setup_finalizing_verified_route());
+            }
+            self.onboarding_visible = true;
+            self.test_expansion_dialog_open = true;
+            return Status::warning(self.strings.setup_verified_route_cleanup_pending());
+        }
+        if self.desktop_test_dialog_required || self.onboarding_visible {
+            self.onboarding_visible = true;
+            self.finish_onboarding();
+        }
+        success
     }
 
     /// Show the matcher preview for the same saved snippet used by the
@@ -1511,6 +1562,20 @@ impl GuiApp {
         }
     }
 
+    pub(crate) fn rollback_unverified_setup(&mut self) {
+        if self.setup_task.is_some() || !self.setup_unverified_rollback_available {
+            return;
+        }
+        self.start_cli_task(
+            vec!["setup".into(), "--rollback-unverified".into()],
+            self.strings.setup_restoring_previous_route().into(),
+            self.strings.setup_previous_route_restored().into(),
+        );
+        if self.setup_task.is_some() {
+            self.cli_task_kind = Some("rollback-unverified".into());
+        }
+    }
+
     pub(crate) fn cancel_setup(&mut self) {
         if let Some(task) = self.setup_task.as_ref() {
             task.cancel.store(true, Ordering::Release);
@@ -1527,8 +1592,13 @@ impl GuiApp {
                 let success_message = task.success_message.clone();
                 let is_setup = task.is_setup;
                 self.setup_task = None;
+                let previous_status = self.status.clone();
                 self.status = match result {
                     Ok(output) => {
+                        if is_setup {
+                            self.setup_unverified_rollback_available =
+                                has_durable_unverified_route_snapshot(&output);
+                        }
                         let onboarding_state_error = if is_setup
                             && output.lines().any(|line| {
                                 line.trim() == "SETUP RESULT: CONFIGURED, AWAITING TEST"
@@ -1542,13 +1612,41 @@ impl GuiApp {
                                 crate::gnome_setup_resume_pending_for_current_session(&self.path);
                         }
                         let task_kind = self.cli_task_kind.take();
-                        if task_kind.as_deref() != Some("setup-preflight") {
+                        if !matches!(
+                            task_kind.as_deref(),
+                            Some("setup-preflight" | "trial-status")
+                        ) {
                             self.last_cli_task_output = Some(output.clone());
                         }
                         if task_kind.as_deref() == Some("setup-preflight") {
                             self.setup_preflight_result(&output)
+                        } else if task_kind.as_deref() == Some("trial-status") {
+                            let pending = has_pending_unverified_trial(&output);
+                            self.setup_unverified_rollback_available = pending;
+                            if pending {
+                                self.desktop_test_dialog_required = true;
+                                self.test_expansion_dialog_open = true;
+                                self.onboarding_visible = true;
+                                Status::warning(
+                                    self.strings.setup_unverified_route_can_be_restored(),
+                                )
+                            } else {
+                                previous_status
+                            }
                         } else if task_kind.as_deref() == Some("upgrade-check") {
                             self.finish_upgrade_check(&output)
+                        } else if task_kind.as_deref() == Some("accept-unverified") {
+                            self.setup_unverified_rollback_available = false;
+                            if self.desktop_test_dialog_required || self.onboarding_visible {
+                                self.onboarding_visible = true;
+                                self.finish_onboarding();
+                            }
+                            self.refresh_diagnostics(false);
+                            Status::success(self.strings.setup_working())
+                        } else if task_kind.as_deref() == Some("rollback-unverified") {
+                            self.setup_unverified_rollback_available = false;
+                            self.refresh_diagnostics(false);
+                            Status::success(self.strings.setup_previous_route_restored())
                         } else if task_kind.as_deref() == Some("repair-check") {
                             self.finish_installation_repair_check(&output)
                         } else if task_kind.as_deref() == Some("repair-apply") {
@@ -1660,7 +1758,19 @@ impl GuiApp {
                     Err(detail) => {
                         let task_kind = self.cli_task_kind.take();
                         self.pending_desktop_test = None;
-                        if is_setup {
+                        if task_kind.as_deref() == Some("trial-status") {
+                            self.last_cli_task_output = Some(detail.clone());
+                            Status::error(format!(
+                                "{} {detail}",
+                                self.strings.setup_trial_status_failed()
+                            ))
+                        } else if task_kind.as_deref() == Some("accept-unverified") {
+                            self.setup_unverified_rollback_available = true;
+                            self.onboarding_visible = true;
+                            self.test_expansion_dialog_open = true;
+                            self.last_cli_task_output = Some(detail);
+                            Status::warning(self.strings.setup_verified_route_cleanup_pending())
+                        } else if is_setup {
                             self.gnome_setup_resume_pending =
                                 crate::gnome_setup_resume_pending_for_current_session(&self.path);
                             if self.gnome_setup_resume_pending {
@@ -2568,6 +2678,30 @@ mod tests {
         assert!(!should_use_controlled_setup_test(true, true));
         assert!(should_use_controlled_setup_test(true, false));
         assert!(!should_use_controlled_setup_test(false, false));
+    }
+
+    #[test]
+    fn gui_offers_rollback_only_when_setup_reports_a_durable_trial_snapshot() {
+        assert!(has_durable_unverified_route_snapshot(
+            "SETUP RESULT: CONFIGURED, UNVERIFIED\nSETUP RESULT: CONFIGURED, AWAITING TEST"
+        ));
+        assert!(!has_durable_unverified_route_snapshot(
+            "SETUP RESULT: CONFIGURED, AWAITING TEST"
+        ));
+        assert!(!has_durable_unverified_route_snapshot(
+            "SETUP RESULT: WORKING"
+        ));
+    }
+
+    #[test]
+    fn gui_restores_trial_recovery_action_from_structured_cli_status() {
+        assert!(has_pending_unverified_trial(
+            "WAYEXPAND_SETUP_TRIAL=unverified\n"
+        ));
+        assert!(!has_pending_unverified_trial(
+            "WAYEXPAND_SETUP_TRIAL=none\n"
+        ));
+        assert!(!has_pending_unverified_trial("no trial pending\n"));
     }
 
     #[test]

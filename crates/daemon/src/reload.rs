@@ -41,6 +41,10 @@ pub(crate) struct ConfigDiagnostics {
     pub active_path: String,
     pub generation: u64,
     pub loaded_at_unix: u64,
+    /// Fingerprint of the effective, validated configuration. This is a
+    /// content-free identifier used to bind setup trials to the config that
+    /// was actually loaded.
+    pub config_fingerprint: String,
     pub last_successful_reload_unix: u64,
     pub enabled_expansions: usize,
     pub disabled_expansions: usize,
@@ -67,7 +71,13 @@ fn unix_now() -> u64 {
         .map_or(0, |duration| duration.as_secs())
 }
 
-fn record_initial_config(path: &Path, enabled: usize, disabled: usize, generate_only: usize) {
+fn record_initial_config(
+    path: &Path,
+    fingerprint: String,
+    enabled: usize,
+    disabled: usize,
+    generate_only: usize,
+) {
     let now = unix_now();
     let mut state = diagnostics_store()
         .lock()
@@ -75,6 +85,7 @@ fn record_initial_config(path: &Path, enabled: usize, disabled: usize, generate_
     state.generation = state.generation.saturating_add(1).max(1);
     state.active_path = path.display().to_string();
     state.loaded_at_unix = now;
+    state.config_fingerprint = fingerprint;
     state.last_successful_reload_unix = now;
     state.enabled_expansions = enabled;
     state.disabled_expansions = disabled;
@@ -82,7 +93,13 @@ fn record_initial_config(path: &Path, enabled: usize, disabled: usize, generate_
     state.validation_errors.clear();
 }
 
-fn record_reload_success(path: &Path, enabled: usize, disabled: usize, generate_only: usize) {
+fn record_reload_success(
+    path: &Path,
+    fingerprint: String,
+    enabled: usize,
+    disabled: usize,
+    generate_only: usize,
+) {
     let now = unix_now();
     let mut state = diagnostics_store()
         .lock()
@@ -90,6 +107,7 @@ fn record_reload_success(path: &Path, enabled: usize, disabled: usize, generate_
     state.generation = state.generation.saturating_add(1).max(1);
     state.active_path = path.display().to_string();
     state.loaded_at_unix = now;
+    state.config_fingerprint = fingerprint;
     state.last_successful_reload_unix = now;
     state.enabled_expansions = enabled;
     state.disabled_expansions = disabled;
@@ -199,6 +217,7 @@ impl ReloadRetryState {
 
 struct BuiltConfig {
     engine: ExpansionEngine,
+    config_fingerprint: String,
     expansions: usize,
     enabled_expansions: usize,
     disabled_expansions: usize,
@@ -268,6 +287,7 @@ fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildR
             continue;
         }
         let (config, _) = loaded.map_err(BuildFailure::Load)?;
+        let config_fingerprint = fingerprint_config(&config).map_err(BuildFailure::Load)?;
         let expansions = config.expansion.len();
         let enabled_expansions = config
             .expansion
@@ -293,6 +313,7 @@ fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildR
         let engine = ExpansionEngine::from_validated(Arc::new(snapshot));
         return Ok(BuiltConfig {
             engine,
+            config_fingerprint,
             expansions,
             enabled_expansions,
             disabled_expansions,
@@ -300,6 +321,44 @@ fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildR
         });
     }
     unreachable!("fleet consistency loop returns or fails on every attempt")
+}
+
+fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
+    use sha2::Digest;
+    use std::fmt::Write as _;
+    static FINGERPRINT_KEY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
+    let key = FINGERPRINT_KEY.get_or_init(|| {
+        let mut key = [0; 32];
+        getrandom::fill(&mut key)
+            .map(|()| key)
+            .map_err(|error| error.to_string())
+    });
+    let key = key
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("could not initialize config fingerprint: {error}"))?;
+    let serialized = serde_json::to_vec(config)?;
+    // HMAC keeps status diagnostics from becoming an offline dictionary oracle
+    // for short snippets or other low-entropy private config values. The
+    // random key is process-local, matching the daemon-instance trial scope.
+    let mut inner = [0x36; 64];
+    let mut outer = [0x5c; 64];
+    for (index, byte) in key.iter().enumerate() {
+        inner[index] ^= byte;
+        outer[index] ^= byte;
+    }
+    let mut inner_hash = sha2::Sha256::new();
+    inner_hash.update(inner);
+    inner_hash.update(serialized);
+    let inner_digest = inner_hash.finalize();
+    let mut outer_hash = sha2::Sha256::new();
+    outer_hash.update(outer);
+    outer_hash.update(inner_digest);
+    let digest = outer_hash.finalize();
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    Ok(format!("sha256:{encoded}"))
 }
 
 fn source_revision(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> SourceRevision {
@@ -406,6 +465,7 @@ impl ReloadableConfig {
         let engine = ExpansionEngine::from_validated(Arc::new(snapshot));
         record_initial_config(
             &path,
+            fingerprint_config(&config)?,
             enabled_expansions,
             disabled_expansions,
             generate_only_expansions,
@@ -782,6 +842,7 @@ impl ReloadableConfig {
         match built {
             Ok(BuiltConfig {
                 mut engine,
+                config_fingerprint,
                 expansions,
                 enabled_expansions,
                 disabled_expansions,
@@ -840,6 +901,7 @@ impl ReloadableConfig {
                 self.healthy = true;
                 record_reload_success(
                     &self.path,
+                    config_fingerprint,
                     enabled_expansions,
                     disabled_expansions,
                     generate_only_expansions,

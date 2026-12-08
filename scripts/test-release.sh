@@ -326,9 +326,15 @@ EOF
 chmod 0755 "$fresh_bin/busctl" "$fresh_bin/loginctl" "$fresh_bin/systemctl"
 : >"$fresh_systemctl_log"
 fresh_state="$fresh_home/.local/state/wayexpand"
+# Model a real graphical login so rollback can distinguish this failed switch
+# from recovery after a later login. Without a session ID or Wayland socket,
+# recovery correctly treats the environment as belonging to an unknown session
+# and refuses to publish the previous display back into the shared manager.
 if env -u DISPLAY HOME="$fresh_home" \
     USER=release-test \
     XDG_CONFIG_HOME="$fresh_config_home" \
+    XDG_SESSION_ID=release-test-session \
+    XDG_SESSION_TYPE=wayland \
     WAYLAND_DISPLAY=wayland-new \
     WAYEXPAND_TEST_SYSTEMCTL_LOG="$fresh_systemctl_log" \
     PATH="$fresh_bin:/usr/bin:/bin" \

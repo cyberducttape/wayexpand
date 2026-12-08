@@ -38,6 +38,19 @@ fn config_text(replacement: &str) -> String {
 }
 
 #[test]
+fn effective_config_fingerprint_is_content_free_and_changes_with_content() {
+    let first = Config::parse(&config_text("private one")).unwrap();
+    let second = Config::parse(&config_text("private two")).unwrap();
+    let first_fingerprint = fingerprint_config(&first).unwrap();
+    let second_fingerprint = fingerprint_config(&second).unwrap();
+
+    assert!(first_fingerprint.starts_with("sha256:"));
+    assert!(!first_fingerprint.contains("private one"));
+    assert_eq!(first_fingerprint, fingerprint_config(&first).unwrap());
+    assert_ne!(first_fingerprint, second_fingerprint);
+}
+
+#[test]
 fn fleet_limit_failures_retry_but_configuration_conflicts_do_not() {
     let limited = anyhow::Error::new(FleetError::LimitExceeded {
         resource: "source files",
@@ -443,6 +456,7 @@ fn applying_reload_records_the_worker_source_revision() {
     config.apply_reload(
         Ok(BuiltConfig {
             engine,
+            config_fingerprint: "sha256:test-reload".to_owned(),
             expansions: 1,
             enabled_expansions: 1,
             disabled_expansions: 0,
