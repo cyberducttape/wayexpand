@@ -368,42 +368,25 @@ impl UinputInjector {
 
     fn tap(&mut self, stroke: Stroke) -> Result<(), InjectorError> {
         let mut held = Vec::new();
-        let mut first_error = None;
+        let mut press_error = None;
         let shift = self.shift_key.expect("layout initialized before typing");
         let level3 = self.level3_key;
         for (bit, code) in [(1, shift), (2, level3.unwrap_or(shift))] {
             if stroke.modifiers & bit != 0 {
                 held.push(code);
                 if let Err(error) = self.key(code, 1) {
-                    first_error = Some(error);
+                    press_error = Some(error);
                     break;
                 }
             }
         }
-        let result = if first_error.is_none() {
+        let result = if press_error.is_none() {
             self.tap_key(stroke.key)
         } else {
-            Err(first_error.take().expect("error was set"))
+            Err(press_error.take().expect("error was set"))
         };
-        for code in held.into_iter().rev() {
-            let release = self.key(code, 0);
-            if first_error.is_none() {
-                if let Err(release_error) = release {
-                    // A failed release may have reached the kernel. Retry
-                    // key-up before returning the original failure.
-                    let _ = self.key(code, 0);
-                    first_error = Some(release_error);
-                }
-            }
-        }
-        if let Err(error) = result {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-        }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
+        let cleanup = release_modifier_keys(held, |code| self.key(code, 0));
+        combine_modifier_cleanup(result, cleanup)?;
         std::thread::sleep(Duration::from_micros(800));
         self.progress = self.progress.saturating_add(1);
         if let Some(checkpoint) = &self.checkpoint {
@@ -475,6 +458,75 @@ fn checked_key_tap(
         return Err(release_error);
     }
     Ok(())
+}
+
+/// Release every modifier that may have been pressed, retrying failed
+/// releases even when another part of the output transaction already failed.
+#[derive(Default)]
+struct ModifierCleanup {
+    first_error: Option<InjectorError>,
+    unreleased: Vec<u32>,
+}
+
+fn release_modifier_keys(
+    held: Vec<u32>,
+    mut release: impl FnMut(u32) -> Result<(), InjectorError>,
+) -> ModifierCleanup {
+    let mut cleanup = ModifierCleanup::default();
+    for key in held.into_iter().rev() {
+        if let Err(error) = release(key) {
+            // A failed write may still have reached the kernel. Always retry
+            // the key-up, while retaining whether the retry also failed.
+            if cleanup.first_error.is_none() {
+                cleanup.first_error = Some(error);
+            }
+            if release(key).is_err() {
+                cleanup.unreleased.push(key);
+            }
+        }
+    }
+    cleanup
+}
+
+/// Keep the output failure as the primary cause while retaining cleanup
+/// failure details. A failed modifier release must never hide that the key
+/// being inserted failed first.
+fn combine_modifier_cleanup(
+    output: Result<(), InjectorError>,
+    cleanup: ModifierCleanup,
+) -> Result<(), InjectorError> {
+    match (output, cleanup.first_error) {
+        (Err(mut output), Some(cleanup_error)) => {
+            output.message.push_str(&format!(
+                "; modifier cleanup also failed: {}",
+                cleanup_error.message
+            ));
+            if !cleanup.unreleased.is_empty() {
+                output.retryable = true;
+                output.message.push_str(&format!(
+                    "; modifier key release failed twice for keycodes {:?}; the uinput device must be recreated before more output",
+                    cleanup.unreleased
+                ));
+            }
+            Err(output)
+        }
+        (Err(output), None) => Err(output),
+        (Ok(()), Some(mut cleanup_error)) => {
+            if !cleanup.unreleased.is_empty() {
+                cleanup_error.retryable = true;
+                cleanup_error.message.push_str(&format!(
+                    "; modifier key release failed twice for keycodes {:?}; the uinput device must be recreated before more output",
+                    cleanup.unreleased
+                ));
+            } else {
+                cleanup_error
+                    .message
+                    .push_str("; modifier release was retried successfully");
+            }
+            Err(cleanup_error)
+        }
+        (Ok(()), None) => Ok(()),
+    }
 }
 
 impl TextInjector for UinputInjector {
@@ -597,6 +649,56 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(events, [(30, 1), (30, 0), (30, 0)]);
+    }
+
+    #[test]
+    fn modifier_cleanup_does_not_mask_the_original_output_failure() {
+        let result = combine_modifier_cleanup(
+            Err(error("injected key insertion failure")),
+            ModifierCleanup {
+                first_error: Some(error("injected modifier release failure")),
+                unreleased: vec![42],
+            },
+        );
+        let failure = result.expect_err("both output and cleanup failed");
+        assert!(failure.message.contains("injected key insertion failure"));
+        assert!(failure
+            .message
+            .contains("modifier cleanup also failed: injected modifier release failure"));
+        assert!(failure.retryable);
+        assert!(failure.message.contains("must be recreated"));
+    }
+
+    #[test]
+    fn modifier_cleanup_retries_each_release_after_an_earlier_failure() {
+        let mut events = Vec::new();
+        let mut failed_shift_release = false;
+        let cleanup_error = release_modifier_keys(vec![42, 100], |key| {
+            events.push(key);
+            if key == 100 && !failed_shift_release {
+                failed_shift_release = true;
+                Err(error("injected prior modifier cleanup failure"))
+            } else {
+                Ok(())
+            }
+        });
+
+        assert!(cleanup_error.first_error.is_some());
+        assert!(cleanup_error.unreleased.is_empty());
+        assert_eq!(events, [100, 100, 42]);
+    }
+
+    #[test]
+    fn modifier_cleanup_records_every_key_that_fails_both_release_attempts() {
+        let mut events = Vec::new();
+        let cleanup = release_modifier_keys(vec![42, 100], |key| {
+            events.push(key);
+            Err(error("injected persistent release failure"))
+        });
+
+        assert!(cleanup.first_error.is_some());
+        assert_eq!(cleanup.unreleased, [100, 42]);
+        assert_eq!(events, [100, 100, 42, 42]);
     }
 
     #[test]
