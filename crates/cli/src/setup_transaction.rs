@@ -70,6 +70,13 @@ pub(crate) struct ServedRoute {
     pub(crate) daemon_commit: Option<String>,
     #[serde(default)]
     pub(crate) daemon_version: Option<String>,
+    /// Exact daemon process used to test this route. Acceptance must not rely
+    /// on insertion evidence from a process that has since restarted.
+    #[serde(default)]
+    pub(crate) daemon_instance_id: Option<String>,
+    /// Content-free hash of the effective validated config used by the trial.
+    #[serde(default)]
+    pub(crate) config_fingerprint: Option<String>,
 }
 
 impl ServedRoute {
@@ -86,6 +93,8 @@ impl ServedRoute {
             config_path: status.field("config_active_path").map(str::to_owned),
             daemon_commit: status.field("daemon_commit").map(str::to_owned),
             daemon_version: status.field("daemon_version").map(str::to_owned),
+            daemon_instance_id: status.field("daemon_instance_id").map(str::to_owned),
+            config_fingerprint: status.field("config_fingerprint").map(str::to_owned),
         })
     }
 
@@ -101,6 +110,10 @@ impl ServedRoute {
                 && now.daemon_commit == self.daemon_commit
                 && now.daemon_version == self.daemon_version
                 && now.config_path == self.config_path
+                && self
+                    .config_fingerprint
+                    .as_ref()
+                    .is_none_or(|expected| now.config_fingerprint.as_ref() == Some(expected))
                 && (now.connected || !self.connected)
                 && (now.output_available || !self.output_available)
                 && (now.matching_available || !self.matching_available)
@@ -116,6 +129,10 @@ impl ServedRoute {
                 && now.daemon_commit == self.daemon_commit
                 && now.daemon_version == self.daemon_version
                 && now.config_path == self.config_path
+                && self.daemon_instance_id.is_some()
+                && now.daemon_instance_id == self.daemon_instance_id
+                && self.config_fingerprint.is_some()
+                && now.config_fingerprint == self.config_fingerprint
                 && now.connected
                 && now.output_available
                 && now.config_ok
@@ -1723,7 +1740,7 @@ mod tests {
         );
     }
 
-    const READY: &str = "source=evdev\nroute_id=kde-evdev-libei\nbackend=libei\nstate=connected\nroute_available=true\nmatching_available=true\nmatching_unavailable_reason=none\nconfig_state=ok\nconfig_active_path=/home/u/.config/wayexpand/expansions.toml\ndaemon_commit=0123456789ab\ndaemon_version=1.3.7-dev+0123456789ab\n";
+    const READY: &str = "source=evdev\nroute_id=kde-evdev-libei\nbackend=libei\nstate=connected\nroute_available=true\nmatching_available=true\nmatching_unavailable_reason=none\nconfig_state=ok\nconfig_active_path=/home/u/.config/wayexpand/expansions.toml\ndaemon_commit=0123456789ab\ndaemon_version=1.3.7-dev+0123456789ab\ndaemon_instance_id=4242-123456789\nconfig_fingerprint=sha256:abc123\n";
 
     fn served() -> ServedRoute {
         ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(READY)).unwrap()
@@ -1781,6 +1798,36 @@ mod tests {
                 &READY.replace("route_id=kde-evdev-libei", "route_id=input-method-v2")
             ))
         );
+    }
+
+    #[test]
+    fn accepting_a_trial_requires_the_same_daemon_instance_and_config() {
+        let expected = served();
+        assert!(expected.still_served_by(&wayexpand_core::DaemonStatus::parse(READY)));
+
+        for (from, to) in [
+            (
+                "daemon_instance_id=4242-123456789",
+                "daemon_instance_id=4243-987654321",
+            ),
+            (
+                "config_fingerprint=sha256:abc123",
+                "config_fingerprint=sha256:def456",
+            ),
+        ] {
+            let changed = wayexpand_core::DaemonStatus::parse(&READY.replace(from, to));
+            assert!(
+                !expected.still_served_by(&changed),
+                "trial acceptance must reject changed {from}"
+            );
+        }
+
+        let missing_identity = wayexpand_core::DaemonStatus::parse(
+            &READY
+                .replace("daemon_instance_id=4242-123456789\n", "")
+                .replace("config_fingerprint=sha256:abc123\n", ""),
+        );
+        assert!(!expected.still_served_by(&missing_identity));
     }
 
     #[test]

@@ -645,6 +645,13 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
         queue_latency.p99_us,
         crate::latency::queue_dropped_samples(),
     );
+    // These identifiers bind setup's retained first-expansion trial to the
+    // exact daemon process and validated config that performed the test.
+    body.push_str(&format!(
+        "\ndaemon_instance_id={}\nconfig_fingerprint={}",
+        daemon_instance_id(),
+        config_diagnostics.config_fingerprint
+    ));
     body.push_str(&format!(
         "\nwindow_tracker_updates_total={}\nwindow_context_available={}\nwindow_app_id_available={}\nwindow_process_executable_available={}\nwindow_process_name_available={}\n",
         window_tracker_updates_total(),
@@ -664,6 +671,17 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
         crate::latency::interruption_dropped_samples(),
     ));
     StatusBody(body)
+}
+
+fn daemon_instance_id() -> &'static str {
+    static INSTANCE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE_ID.get_or_init(|| {
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        format!("{}-{started}", std::process::id())
+    })
 }
 
 pub fn set_daemon_status(

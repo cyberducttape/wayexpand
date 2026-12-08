@@ -636,6 +636,12 @@ daemons that do not report `daemon_version`. A dirty client cannot treat a
 legacy same-commit daemon as verified. Builds without Git metadata report
 `unknown`; an unknown commit never counts as a commit match.
 
+`daemon_instance_id` changes whenever the daemon process starts. The
+content-free `config_fingerprint` identifies the effective validated
+configuration currently loaded. Setup uses both to ensure that a retained
+first-expansion trial is accepted only by the process and configuration that
+performed its test.
+
 **Output shape:**
 ```json
 {
@@ -647,6 +653,7 @@ legacy same-commit daemon as verified. Builds without Git metadata report
   "status_schema": 34,
   "daemon_commit": "example-commit",
   "daemon_version": "<VERSION>-dev+example-commit",
+  "daemon_instance_id": "1234-1762388212345678900",
   "client_commit": "example-commit",
   "client_version": "<VERSION>-dev+example-commit",
   "daemon_build_matches_client": true,
@@ -659,6 +666,7 @@ legacy same-commit daemon as verified. Builds without Git metadata report
   "config": "/home/user/.config/wayexpand/expansions.toml",
   "config_state": "ok",
   "config_active_path": "/home/user/.config/wayexpand/expansions.toml",
+  "config_fingerprint": "sha256:<effective-config-digest>",
   "config_generation": 1,
   "config_enabled_expansions": 12,
   "config_disabled_expansions": 0,
