@@ -324,8 +324,6 @@ fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildR
 }
 
 fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
-    use sha2::Digest;
-    use std::fmt::Write as _;
     static FINGERPRINT_KEY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
     let key = FINGERPRINT_KEY.get_or_init(|| {
         fingerprint_key_path()
@@ -335,6 +333,12 @@ fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
     let key = key
         .as_ref()
         .map_err(|error| anyhow::anyhow!("could not initialize config fingerprint: {error}"))?;
+    fingerprint_config_with_key(config, key)
+}
+
+fn fingerprint_config_with_key(config: &Config, key: &[u8; 32]) -> anyhow::Result<String> {
+    use sha2::Digest;
+    use std::fmt::Write as _;
     let serialized = serde_json::to_vec(config)?;
     // The private per-user key keeps status diagnostics from becoming an
     // offline dictionary oracle for short snippets or other low-entropy
