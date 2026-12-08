@@ -1026,14 +1026,16 @@ fn write_session_autostart_at(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let temporary = path.with_extension(format!("desktop.tmp.{}.{}", std::process::id(), nonce));
+        let temporary =
+            path.with_extension(format!("desktop.tmp.{}.{}", std::process::id(), nonce));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o644)
+            .mode(0o600)
             .open(&temporary)?;
         let staged = file
             .write_all(contents.as_bytes())
+            .and_then(|()| fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644)))
             .and_then(|()| file.sync_all());
         if let Err(error) = staged {
             let _ = fs::remove_file(&temporary);
@@ -1056,9 +1058,9 @@ fn write_session_autostart_at(
         }
         Err(error) => {
             let restore = if settings_existed {
-                write_persistent_session_settings_at(&settings_path, &previous_settings)
+                write_persistent_session_settings_at(settings_path, &previous_settings)
             } else {
-                match fs::remove_file(&settings_path) {
+                match fs::remove_file(settings_path) {
                     Ok(()) => Ok(()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     Err(error) => Err(error.into()),

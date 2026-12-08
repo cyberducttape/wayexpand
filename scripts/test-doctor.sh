@@ -55,23 +55,6 @@ require_text() {
     fi
 }
 
-# This test checks configuration diagnostics, not the developer or CI
-# machine's installed IBus engine, systemd manager, or compositor session.
-# Keep helper discovery and runtime sockets inside a private temporary home so
-# a stale per-user installation cannot make `doctor --json` fail for reasons
-# unrelated to the isolated config under test.
-test_home="$test_root/home"
-test_runtime="$test_home/runtime"
-mkdir -m 0700 "$test_home" "$test_runtime"
-export HOME="$test_home"
-export XDG_CONFIG_HOME="$test_home/.config"
-export XDG_DATA_HOME="$test_home/.local/share"
-export XDG_STATE_HOME="$test_home/.local/state"
-export XDG_RUNTIME_DIR="$test_runtime"
-unset DBUS_SESSION_BUS_ADDRESS DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
-unset XDG_SESSION_TYPE XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE
-unset SWAYSOCK NIRI_SOCKET LABWC_PID MIRACLESOCK IBUS_ADDRESS WAYEXPAND_SOCKET
-
 config_path="$test_root/expansions.toml"
 printf '%s\n' \
     '[[expansion]]' \
