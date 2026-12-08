@@ -125,15 +125,53 @@ fn belongs_to_selected_seat(path: &Path, selected: &str) -> bool {
     }
 }
 
+/// Permission-denied event nodes cannot be opened through evdev, but the
+/// kernel's sysfs capability bitmap remains readable for distinguishing a
+/// keyboard from an unrelated mouse or touch device.
+fn denied_node_is_keyboard(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let capabilities = Path::new("/sys/class/input")
+        .join(name)
+        .join("device/capabilities/key");
+    let Ok(bits) = std::fs::read_to_string(capabilities) else {
+        return false;
+    };
+    sysfs_bitmap_is_keyboard(&bits)
+}
+
+fn sysfs_bitmap_is_keyboard(bitmap: &str) -> bool {
+    [KeyCode::KEY_A, KeyCode::KEY_Z, KeyCode::KEY_SPACE]
+        .into_iter()
+        .all(|key| bitmap_contains(bitmap, key.0 as u32, usize::BITS))
+}
+
+/// Parse Linux's space-separated, most-significant-word-first sysfs bitmap.
+/// `word_bits` is the kernel's unsigned-long width (the host word size).
+fn bitmap_contains(bitmap: &str, bit: u32, word_bits: u32) -> bool {
+    if word_bits == 0 || word_bits > 64 {
+        return false;
+    }
+    let words = bitmap.split_whitespace().collect::<Vec<_>>();
+    let word_from_right = (bit / word_bits) as usize;
+    let Some(index) = words.len().checked_sub(word_from_right + 1) else {
+        return false;
+    };
+    let Ok(word) = u64::from_str_radix(words[index], 16) else {
+        return false;
+    };
+    word & (1u64 << (bit % word_bits)) != 0
+}
+
 /// Discovery outcome, distinguishing "no keyboard hardware present" from
 /// "keyboards exist but none were readable" so callers (notably `doctor`)
 /// can give an actionable permission message instead of a generic failure.
 pub struct Discovery {
     pub keyboards: Vec<KeyboardDevice>,
-    /// Whether at least one event node returned PermissionDenied. This is
-    /// only a possible raw-device permission blocker, not proof that the
-    /// inaccessible node is a keyboard.
-    pub permission_denied_event_count: usize,
+    /// Number of permission-denied event nodes whose sysfs key bitmap and
+    /// udev seat metadata identify them as keyboards on the selected seat.
+    pub permission_denied_keyboard_count: usize,
     pub input_directory_present: bool,
 }
 
@@ -141,7 +179,7 @@ impl Discovery {
     pub fn access_state(&self) -> super::KeyboardAccess {
         if !self.keyboards.is_empty() {
             super::KeyboardAccess::Available
-        } else if self.permission_denied_event_count > 0 {
+        } else if self.permission_denied_keyboard_count > 0 {
             super::KeyboardAccess::PermissionRequired
         } else if self.input_directory_present {
             super::KeyboardAccess::NoKeyboardDetected
@@ -153,7 +191,7 @@ impl Discovery {
 
 pub fn discover_keyboards() -> Discovery {
     let mut keyboards = Vec::new();
-    let mut permission_denied_event_count = 0;
+    let mut permission_denied_keyboard_count = 0;
     let configured_seat = std::env::var("WAYEXPAND_SEAT").ok();
     // Match Wayland's automatic default-seat behavior. Reading every evdev
     // seat while injection targets one compositor seat could let another
@@ -180,8 +218,11 @@ pub fn discover_keyboards() -> Discovery {
                     continue;
                 }
                 if let Err(error) = std::fs::File::open(&path) {
-                    if error.kind() == ErrorKind::PermissionDenied {
-                        permission_denied_event_count += 1;
+                    if error.kind() == ErrorKind::PermissionDenied
+                        && denied_node_is_keyboard(&path)
+                        && belongs_to_selected_seat(&path, selected_seat)
+                    {
+                        permission_denied_keyboard_count += 1;
                     }
                 }
             }
@@ -189,21 +230,24 @@ pub fn discover_keyboards() -> Discovery {
     }
     Discovery {
         keyboards,
-        permission_denied_event_count,
+        permission_denied_keyboard_count,
         input_directory_present: Path::new("/dev/input").is_dir(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{seat_matches, seat_matches_udev_result, selected_seat_name, Discovery};
+    use super::{
+        bitmap_contains, seat_matches, seat_matches_udev_result, selected_seat_name,
+        sysfs_bitmap_is_keyboard, Discovery,
+    };
     use std::io::ErrorKind;
 
     #[test]
     fn discovery_distinguishes_permission_hardware_and_environment_states() {
         let inaccessible = Discovery {
             keyboards: Vec::new(),
-            permission_denied_event_count: 1,
+            permission_denied_keyboard_count: 1,
             input_directory_present: true,
         };
         assert_eq!(
@@ -212,7 +256,7 @@ mod tests {
         );
         let empty = Discovery {
             keyboards: Vec::new(),
-            permission_denied_event_count: 0,
+            permission_denied_keyboard_count: 0,
             input_directory_present: true,
         };
         assert_eq!(
@@ -221,7 +265,7 @@ mod tests {
         );
         let unsupported = Discovery {
             keyboards: Vec::new(),
-            permission_denied_event_count: 0,
+            permission_denied_keyboard_count: 0,
             input_directory_present: false,
         };
         assert_eq!(
@@ -235,6 +279,23 @@ mod tests {
         assert_eq!(selected_seat_name(None), "seat0");
         assert_eq!(selected_seat_name(Some("  ")), "seat0");
         assert_eq!(selected_seat_name(Some("desk-seat")), "desk-seat");
+    }
+
+    #[test]
+    fn sysfs_bitmap_parser_handles_kernel_word_widths_and_keyboards() {
+        // KEY_A, KEY_Z, and KEY_SPACE are bits 30, 44, and 57.
+        assert!(bitmap_contains("200100040000000", 30, 64));
+        assert!(bitmap_contains("200100040000000", 44, 64));
+        assert!(bitmap_contains("200100040000000", 57, 64));
+        assert!(!bitmap_contains("200100040000000", 31, 64));
+
+        assert!(bitmap_contains("2001000 40000000", 30, 32));
+        assert!(bitmap_contains("2001000 40000000", 44, 32));
+        assert!(bitmap_contains("2001000 40000000", 57, 32));
+        assert!(!bitmap_contains("2001000 40000000", 31, 32));
+        assert!(!bitmap_contains("invalid", 30, 64));
+        assert!(sysfs_bitmap_is_keyboard("200100040000000"));
+        assert!(!sysfs_bitmap_is_keyboard("200000000000000"));
     }
 
     #[test]

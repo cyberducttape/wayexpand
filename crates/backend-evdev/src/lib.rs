@@ -290,11 +290,11 @@ impl EvdevSource {
             .map_err(|error| EvdevError::HotplugMonitor(error.to_string()))?;
         let discovery = device::discover_keyboards();
         if discovery.keyboards.is_empty() {
-            return Err(if discovery.permission_denied_event_count == 0 {
+            return Err(if discovery.permission_denied_keyboard_count == 0 {
                 EvdevError::NoKeyboard
             } else {
                 EvdevError::PermissionDenied {
-                    count: discovery.permission_denied_event_count,
+                    count: discovery.permission_denied_keyboard_count,
                 }
             });
         }
