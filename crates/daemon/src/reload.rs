@@ -324,16 +324,25 @@ fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildR
 }
 
 fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
-    static FINGERPRINT_KEY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
-    let key = FINGERPRINT_KEY.get_or_init(|| {
-        fingerprint_key_path()
-            .map_err(|error| error.to_string())
-            .and_then(|path| load_or_create_fingerprint_key(&path).map_err(|e| e.to_string()))
-    });
-    let key = key
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("could not initialize config fingerprint: {error}"))?;
-    fingerprint_config_with_key(config, key)
+    static FINGERPRINT_KEY: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
+    let key = FINGERPRINT_KEY.get_or_init(|| Mutex::new(None));
+    let mut key = key
+        .lock()
+        .map_err(|_| anyhow::anyhow!("config fingerprint key lock was poisoned"))?;
+    if key.is_none() {
+        let path = fingerprint_key_path()?;
+        // Do not cache failures. A transient filesystem error or an invalid
+        // key that the user repairs must not poison fingerprinting for the
+        // lifetime of this daemon process.
+        *key = Some(load_or_create_fingerprint_key(&path).map_err(|error| {
+            anyhow::anyhow!("could not initialize config fingerprint: {error}")
+        })?);
+    }
+    fingerprint_config_with_key(
+        config,
+        key.as_ref()
+            .expect("successful initialization stores a fingerprint key"),
+    )
 }
 
 fn fingerprint_config_with_key(config: &Config, key: &[u8; 32]) -> anyhow::Result<String> {
@@ -404,19 +413,37 @@ fn load_or_create_fingerprint_key(path: &Path) -> std::io::Result<[u8; 32]> {
 
     let mut key = [0; 32];
     getrandom::fill(&mut key).map_err(std::io::Error::other)?;
+    let mut suffix = [0; 16];
+    getrandom::fill(&mut suffix).map_err(std::io::Error::other)?;
+    let suffix = suffix
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let temporary = parent.join(format!(
+        ".config-fingerprint.key.{}.{}.tmp",
+        std::process::id(),
+        suffix
+    ));
     let mut options = fs::OpenOptions::new();
     options
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
-    match options.open(path) {
-        Ok(mut file) => {
-            if let Err(error) = file.write_all(&key).and_then(|()| file.sync_all()) {
-                let _ = fs::remove_file(path);
-                return Err(error);
-            }
-            drop(file);
+    let mut file = options.open(&temporary)?;
+    if let Err(error) = file.write_all(&key).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    drop(file);
+
+    // A hard link publishes the fully written inode atomically and refuses
+    // to replace a key another process may already have created.
+    let publish = fs::hard_link(&temporary, path);
+    let _ = fs::remove_file(&temporary);
+    match publish {
+        Ok(()) => {
             fs::File::open(parent)?.sync_all()?;
             Ok(key)
         }

@@ -91,6 +91,52 @@ fn config_fingerprint_key_persists_and_is_owner_only() {
 }
 
 #[test]
+fn config_fingerprint_key_creation_is_atomic_for_competing_processes() {
+    let (directory, _) = isolated_temporary_config();
+    let key_path = directory.join("config-fingerprint.key");
+    let workers = (0..12)
+        .map(|_| {
+            let path = key_path.clone();
+            thread::spawn(move || load_or_create_fingerprint_key(&path).unwrap())
+        })
+        .collect::<Vec<_>>();
+    let keys = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+
+    assert!(keys.iter().all(|key| *key == keys[0]));
+    assert_eq!(fs::metadata(&key_path).unwrap().len(), 32);
+    assert_eq!(
+        fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count(),
+        0
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn incomplete_key_file_does_not_block_recovery_after_it_is_repaired() {
+    let (directory, _) = isolated_temporary_config();
+    let key_path = directory.join("config-fingerprint.key");
+    fs::write(&key_path, [0u8; 7]).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert_eq!(
+        load_or_create_fingerprint_key(&key_path)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    fs::remove_file(&key_path).unwrap();
+    assert_eq!(load_or_create_fingerprint_key(&key_path).unwrap().len(), 32);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn fleet_limit_failures_retry_but_configuration_conflicts_do_not() {
     let limited = anyhow::Error::new(FleetError::LimitExceeded {
         resource: "source files",
