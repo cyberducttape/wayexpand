@@ -365,6 +365,16 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
             ["Enable an expansion with `wayexpand set-enabled <trigger> on`."],
         ));
     }
+    if let Some(problem) = crate::setup_service::persistent_session_settings_problem() {
+        findings.push(finding(
+            "WX-SESSION-SETTINGS-001",
+            Severity::Warning,
+            Component::Configuration,
+            "Saved optional session settings need repair",
+            [problem],
+            ["Run `wayexpand setup --quarantine-session-settings` to preserve the damaged file for troubleshooting and let WayExpand use safe defaults. This does not change your selected expansion route."],
+        ));
+    }
     let plasma_environment = ibus
         .check("toolkit-environment")
         .filter(|check| check.state != wayexpand_backend_ibus::chain::IbusCheckState::Pass)
