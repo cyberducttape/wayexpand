@@ -137,20 +137,22 @@ systemctl --user enable --now wayexpand-input-method.service
 
 ### "I'm on KDE Plasma and need reliable keyboards"
 
-Use evdev only as an explicitly approved exception. The packaged user unit is
-disabled until you create a consent marker; this prevents a default fleet
-deployment from silently enabling raw keyboard capture. The marker is always
+Use evdev only as an explicitly approved exception. WayExpand never enables
+raw keyboard capture by default. The setup command can record the explicit
+consent after you accept its warning; the GUI provides the same confirmation.
+The marker is always
 `~/.config/wayexpand/evdev-sensitive-fields-ack`, even with a custom
 `XDG_CONFIG_HOME`, because systemd evaluates the unit's condition before any
 XDG environment applies; the installers, setup and doctor check the same
 path:
 
 ```bash
-install -d -m 0700 ~/.config/wayexpand
-install -m 0600 /dev/null ~/.config/wayexpand/evdev-sensitive-fields-ack
+wayexpand setup --mode maximum --apply --accept-raw-capture
 sudo ./scripts/install-evdev-permissions.sh --access=active-seat
-systemctl --user enable --now wayexpand-evdev.service
 ```
+
+Setup does not grant device permissions. It reports the next step if access
+to the active-seat keyboard has not been configured.
 
 The unit still requires `--allow-evdev-sensitive-fields` and therefore records
 the limitation in the service definition and journal. Accept that password

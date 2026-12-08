@@ -18,6 +18,19 @@ use crate::setup::setup_backend_for_mode_with_layout_fallback;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn unknown_command_recovery_uses_the_current_installation_path() {
+    let cli = "'/opt/Way Expand/bin/wayexpand'";
+    assert_eq!(
+        unknown_command_message_with("docotr", cli),
+        "unknown command \"docotr\"; did you mean `'/opt/Way Expand/bin/wayexpand' doctor`?"
+    );
+    assert_eq!(
+        unknown_command_message_with("not-a-command", cli),
+        "unknown command \"not-a-command\"; run `'/opt/Way Expand/bin/wayexpand' help` for the list of commands"
+    );
+}
+
+#[test]
 fn doctor_app_filter_support_does_not_overstate_gnome_shell_compatibility() {
     assert!(GNOME_APP_FILTER_SUPPORT_DETAIL.contains("GNOME Shell 46, 48, 50, and 51"));
     assert!(!GNOME_APP_FILTER_SUPPORT_DETAIL.contains("GNOME 45+"));
@@ -891,7 +904,7 @@ fn status_json_matches_documented_stable_contract() {
          backend=input-method-v2\n\
          route_id=input-method-v2\n\
          backend_mode=unknown\n\
-         status_schema=43\n\
+         status_schema=45\n\
          daemon_commit=test-commit\n\
          daemon_version=1.3.3-dev+test-commit\n\
          daemon_instance_id=1234-5678\n\
@@ -1069,6 +1082,7 @@ fn status_json_matches_documented_stable_contract() {
          raw_capture_fallback_enabled=false\n\
          raw_capture_app_count=0\n\
          terminal_paste=off\n\
+         terminal_paste_destination=none\n\
          terminal_paste_total=0\n\
          terminal_paste_fallbacks_total=0\n\
          terminal_paste_unread_total=0\n\
@@ -1078,7 +1092,7 @@ fn status_json_matches_documented_stable_contract() {
     let contract: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/contracts/status-json.json"))
             .expect("status contract fixture must be valid JSON");
-    assert_eq!(contract["schema_version"], 27);
+    assert_eq!(contract["schema_version"], 28);
     assert_eq!(contract["daemon_control_schema"], CONTROL_STATUS_SCHEMA);
     assert_ne!(
         contract["schema_version"],
@@ -1562,6 +1576,7 @@ fn setup_modes_do_not_promote_unavailable_paths() {
         has_direct_libei_socket: false,
         has_dev_input: false,
         dev_input_permission_required: false,
+        dev_input_detection_incomplete: false,
         has_window_tracker: false,
         has_x11_output: false,
         compositor: wayexpand_backend_selection::Compositor::Gnome,
@@ -1569,6 +1584,14 @@ fn setup_modes_do_not_promote_unavailable_paths() {
     let policy = OrganizationPolicy::default();
     assert!(setup_backend_for_mode("maximum", &no_devices, &policy).is_err());
     assert!(setup_backend_for_mode("experimental", &no_devices, &policy).is_err());
+    let incomplete_devices = wayexpand_backend_selection::Capabilities {
+        dev_input_detection_incomplete: true,
+        ..no_devices.clone()
+    };
+    let error = setup_backend_for_mode("maximum", &incomplete_devices, &policy).unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("WX-EVDEV-DEVICE-DETECTION-INCOMPLETE"));
 
     let experimental = wayexpand_backend_selection::Capabilities {
         has_input_method_v2: true,
@@ -1797,6 +1820,17 @@ fn capture_readiness_reports_raw_keyboard_permission_as_an_optional_action() {
 }
 
 #[test]
+fn capture_readiness_does_not_recommend_permissions_for_unknown_devices() {
+    let capabilities = wayexpand_backend_selection::Capabilities {
+        dev_input_detection_incomplete: true,
+        ..Default::default()
+    };
+    let (state, detail) = capture_readiness(&capabilities, false, &OrganizationPolicy::default());
+    assert_eq!(state, "detection-incomplete");
+    assert!(detail.contains("no permission change is recommended"));
+}
+
+#[test]
 fn certification_does_not_call_stdin_only_selection_available() {
     assert_eq!(certification_selection_status("stdin"), "unsupported");
     assert_eq!(certification_selection_status("ibus"), "available");
@@ -2002,6 +2036,8 @@ fn man_page_documents_every_command() {
 #[test]
 fn pack_and_profile_help_list_their_management_actions() {
     let pack = help::plain_command_help(help::find("pack").unwrap(), "x");
+    assert!(pack.contains("pack search <query>"), "{pack}");
+    assert!(pack.contains("<catalog>/<pack-id>"), "{pack}");
     assert!(pack.contains("lint|test|diff|search|inspect"), "{pack}");
     assert!(pack.contains("rollback|import|verify|sign"), "{pack}");
     let profile = help::plain_command_help(help::find("profile").unwrap(), "x");

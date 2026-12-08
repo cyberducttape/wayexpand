@@ -76,6 +76,52 @@ fn compatibility_replacement_is_active(
     route_ready && replacement_admitted && (ibus_route || atomic_replace != Some(true))
 }
 
+/// Whether the active route can proceed to a real application test. A scoped
+/// route waiting for an allowed application is operational, but not currently
+/// matching in the setup window; show the route-aware test instructions
+/// instead of misreporting it as disconnected. Missing or contradictory
+/// telemetry must still fail closed.
+fn matching_ready_or_waiting_for_application(
+    matching_available: Option<&str>,
+    matching_unavailable_reason: Option<&str>,
+) -> bool {
+    matching_available == Some("true") && matching_unavailable_reason == Some("none")
+        || matching_available == Some("false")
+            && matches!(
+                matching_unavailable_reason,
+                Some("application_scope_unknown" | "application_scope_denied")
+            )
+}
+
+fn daemon_route_test_available(
+    route_connected: bool,
+    matching_available: Option<&str>,
+    matching_unavailable_reason: Option<&str>,
+    build_is_current: bool,
+) -> bool {
+    route_connected
+        && build_is_current
+        && matching_ready_or_waiting_for_application(
+            matching_available,
+            matching_unavailable_reason,
+        )
+}
+
+fn awaiting_application_scope(
+    route_ready: bool,
+    application_scoped: bool,
+    matching_available: Option<&str>,
+    matching_unavailable_reason: Option<&str>,
+) -> bool {
+    route_ready
+        && application_scoped
+        && matching_available == Some("false")
+        && matches!(
+            matching_unavailable_reason,
+            Some("application_scope_unknown" | "application_scope_denied")
+        )
+}
+
 /// Whether first-run should judge this desktop by its GNOME IBus route. A
 /// companion daemon runs beside the engine, so it never decides this.
 #[cfg(test)]
@@ -287,19 +333,6 @@ impl GuiApp {
     }
 
     pub(super) fn start_onboarding_desktop_test(&mut self) {
-        if self.active_route_is_terminal_scoped() {
-            // This route cannot capture the controlled GTK field. Default the
-            // test dialog to a terminal, where the active route can actually
-            // receive the test trigger.
-            self.desktop_test_application_class = "Terminal".into();
-        } else if self.active_route_is_application_scoped() {
-            // Seed the destination check from an exact configured app ID when
-            // possible. The user can still edit it in the test dialog; glob
-            // and process-name filters intentionally do not imply identity.
-            if let Some(app_id) = first_exact_app_id(&self.config.settings.raw_capture_apps) {
-                self.desktop_test_application_class = app_id.to_owned();
-            }
-        }
         self.open_desktop_test(true);
     }
 
@@ -310,6 +343,9 @@ impl GuiApp {
     }
 
     fn open_desktop_test(&mut self, require_onboarding: bool) {
+        // Focus confirmation applies to one test attempt only. Reopening the
+        // dialog must not carry an old acknowledgement to a different field.
+        self.desktop_test_target_acknowledged = false;
         if !self.select_default_desktop_test() {
             self.status = Status::warning(self.strings.status_create_test_expansion_first());
             if require_onboarding {
@@ -722,14 +758,9 @@ impl GuiApp {
             && !control_only
             && !self.paused
             && self.route_state == Some(runtime::RouteState::Connected);
-        // A live input/output connection is not usable when the daemon has
-        // explicitly disabled matching (for example, terminal-only capture
-        // without a verified focused-app identity). Keep connection health
-        // visible in details, but do not mark the first onboarding step ready
-        // or offer a desktop insertion test that the current route will refuse.
-        let daemon_matching_unavailable =
-            runtime::status_field(&self.daemon_status, "matching_available").as_deref()
-                == Some("false");
+        // A scoped route waiting for a compatible application remains
+        // operational; the test prompt below directs the user to that app.
+        // Other explicit matching blockers keep the first expansion gated.
         let daemon_build = daemon_running.then(|| runtime::daemon_build_state(&self.daemon_status));
         let terminal_only_daemon =
             daemon_running && super::next_step::terminal_route_is_scoped(&self.daemon_status);
@@ -797,9 +828,13 @@ impl GuiApp {
                     && !self.paused
             } else {
                 ibus_only && !self.paused
-                    || route_connected
-                        && !daemon_matching_unavailable
-                        && daemon_build == Some(runtime::DaemonBuildState::Current)
+                    || daemon_route_test_available(
+                        route_connected,
+                        runtime::status_field(&self.daemon_status, "matching_available").as_deref(),
+                        runtime::status_field(&self.daemon_status, "matching_unavailable_reason")
+                            .as_deref(),
+                        daemon_build == Some(runtime::DaemonBuildState::Current),
+                    )
             });
         let test_snippet = onboarding_test_snippet(&self.config)
             .map(|expansion| (expansion.trigger.clone(), expansion.replacement.clone()));
@@ -911,6 +946,16 @@ impl GuiApp {
             _ if self.paused => detail("paused"),
             // A companion's own route state says nothing about the IBus route.
             _ if route_ready && terminal_scoped_active_route => detail("terminal_only_ready"),
+            _ if awaiting_application_scope(
+                route_ready,
+                self.active_route_is_application_scoped(),
+                runtime::status_field(&self.daemon_status, "matching_available").as_deref(),
+                runtime::status_field(&self.daemon_status, "matching_unavailable_reason")
+                    .as_deref(),
+            ) =>
+            {
+                detail("application_scope_waiting")
+            }
             _ if ibus_only || (gnome_ibus || kde_ibus) && route_ready => detail("typing_ready"),
             Some(runtime::RouteState::PermissionRequired) => detail("permission_required"),
             Some(runtime::RouteState::PortalRevoked) => detail("portal_revoked"),
@@ -1623,6 +1668,8 @@ impl GuiApp {
                             ui.label(
                                 RichText::new(if terminal_scoped_active_route {
                                     self.strings.first_run_terminal_test_help()
+                                } else if self.active_route_is_application_scoped() {
+                                    self.strings.first_run_application_scoped_test_help()
                                 } else {
                                     self.strings.first_run_test_help()
                                 })
@@ -1894,12 +1941,6 @@ impl GuiApp {
     }
 }
 
-fn first_exact_app_id(filters: &[String]) -> Option<&str> {
-    filters
-        .iter()
-        .find_map(|filter| filter.strip_prefix("app_id_exact:"))
-}
-
 #[cfg(test)]
 mod guided_setup_tests {
     use super::{
@@ -2162,21 +2203,114 @@ mod guided_setup_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_exact_app_id, onboarding_test_snippet};
+    use super::{
+        awaiting_application_scope, daemon_route_test_available,
+        matching_ready_or_waiting_for_application, onboarding_test_snippet,
+    };
     use crate::status::StatusTone;
     use wayexpand_core::{Config, ExpansionConfig};
 
     #[test]
-    fn scoped_route_test_defaults_only_from_an_exact_application_id() {
-        let filters = vec![
-            "app_id_glob:org.mozilla.*".to_owned(),
-            "app_id_exact:org.mozilla.firefox".to_owned(),
-        ];
-        assert_eq!(first_exact_app_id(&filters), Some("org.mozilla.firefox"));
-        assert_eq!(
-            first_exact_app_id(&["process_name_exact:firefox".to_owned()]),
-            None
-        );
+    fn desktop_test_requires_complete_positive_matching_status() {
+        assert!(matching_ready_or_waiting_for_application(
+            Some("true"),
+            Some("none")
+        ));
+        assert!(matching_ready_or_waiting_for_application(
+            Some("false"),
+            Some("application_scope_unknown")
+        ));
+        assert!(matching_ready_or_waiting_for_application(
+            Some("false"),
+            Some("application_scope_denied")
+        ));
+        for (available, reason) in [
+            (None, None),
+            (Some("false"), Some("none")),
+            (Some("true"), None),
+            (Some("true"), Some("paused")),
+            (Some("false"), Some("paused")),
+            (Some("false"), Some("capture_disconnected")),
+        ] {
+            assert!(
+                !matching_ready_or_waiting_for_application(available, reason),
+                "available={available:?}, reason={reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn connected_app_scoped_route_can_offer_its_real_application_test() {
+        assert!(daemon_route_test_available(
+            true,
+            Some("false"),
+            Some("application_scope_denied"),
+            true,
+        ));
+        assert!(daemon_route_test_available(
+            true,
+            Some("false"),
+            Some("application_scope_unknown"),
+            true,
+        ));
+        assert!(!daemon_route_test_available(
+            true,
+            Some("false"),
+            Some("paused"),
+            true,
+        ));
+        assert!(!daemon_route_test_available(
+            true,
+            Some("false"),
+            Some("output_unavailable"),
+            true,
+        ));
+        assert!(!daemon_route_test_available(
+            false,
+            Some("false"),
+            Some("application_scope_denied"),
+            true,
+        ));
+        assert!(!daemon_route_test_available(
+            true,
+            Some("false"),
+            Some("application_scope_denied"),
+            false,
+        ));
+    }
+
+    #[test]
+    fn app_scoped_route_status_explains_that_a_selected_app_is_needed() {
+        assert!(awaiting_application_scope(
+            true,
+            true,
+            Some("false"),
+            Some("application_scope_unknown"),
+        ));
+        assert!(awaiting_application_scope(
+            true,
+            true,
+            Some("false"),
+            Some("application_scope_denied"),
+        ));
+        assert!(!awaiting_application_scope(
+            true,
+            false,
+            Some("false"),
+            Some("application_scope_unknown"),
+        ));
+        assert!(!awaiting_application_scope(
+            true,
+            true,
+            Some("false"),
+            Some("paused"),
+        ));
+        assert!(!awaiting_application_scope(
+            false,
+            true,
+            Some("false"),
+            Some("application_scope_denied"),
+        ));
     }
 
     #[test]

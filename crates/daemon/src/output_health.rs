@@ -83,6 +83,25 @@ pub(crate) fn note_shutdown_timeout() {
     SHUTDOWN_TIMED_OUT.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(test)]
+mod shutdown_counter_tests {
+    use super::{note_shutdown_timeout, shutdown_worker_started, snapshot};
+
+    #[test]
+    fn shutdown_health_counters_record_start_timeout_and_acknowledgement() {
+        let before = snapshot();
+        let worker = shutdown_worker_started();
+        note_shutdown_timeout();
+        worker.acknowledge();
+        let after = snapshot();
+        assert!(after.shutdown_workers_started_total > before.shutdown_workers_started_total);
+        assert!(after.shutdown_workers_timed_out_total > before.shutdown_workers_timed_out_total);
+        assert!(
+            after.shutdown_workers_acknowledged_total > before.shutdown_workers_acknowledged_total
+        );
+    }
+}
+
 impl Snapshot {
     /// `ok`, `recovering` (a retired worker is stopping), or `stalled` (it
     /// has outlived [`STALLED_AFTER`] and blocks output reconnection).

@@ -31,9 +31,15 @@ impl Strings {
 
     pub fn portal_reconnect_reset_notice(&self) -> &'static str {
         match self.lang {
-            Language::English => "WayExpand will clear the saved desktop permission and restart the typing service. Your desktop may ask you to approve access again.",
-            Language::Indonesian => "WayExpand akan menghapus izin desktop yang tersimpan dan memulai ulang layanan pengetikan. Desktop mungkin meminta Anda menyetujui akses lagi.",
-            Language::German => "WayExpand löscht die gespeicherte Desktop-Berechtigung und startet den Texteingabedienst neu. Ihr Desktop fragt möglicherweise erneut nach Ihrer Zustimmung.",
+            Language::English => {
+                "WayExpand will clear the saved desktop permission and restart the typing service. Your desktop may ask you to approve access again."
+            }
+            Language::Indonesian => {
+                "WayExpand akan menghapus izin desktop yang tersimpan dan memulai ulang layanan pengetikan. Desktop mungkin meminta Anda menyetujui akses lagi."
+            }
+            Language::German => {
+                "WayExpand löscht die gespeicherte Desktop-Berechtigung und startet den Texteingabedienst neu. Ihr Desktop fragt möglicherweise erneut nach Ihrer Zustimmung."
+            }
         }
     }
 
@@ -168,7 +174,9 @@ impl Strings {
 
     pub fn status_detection_unavailable(&self) -> &'static str {
         match self.lang {
-            Language::English => "Window detection is unavailable here (KDE Plasma, or GNOME with the WayExpand extension: run `wayexpand setup`)",
+            Language::English => {
+                "Window detection is unavailable here (KDE Plasma, or GNOME with the WayExpand extension: run `wayexpand setup`)"
+            }
             Language::Indonesian => {
                 "Deteksi jendela tidak tersedia di sini (KDE Plasma, atau GNOME dengan ekstensi WayExpand: jalankan `wayexpand setup`)"
             }

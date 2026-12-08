@@ -8,7 +8,9 @@ impl Strings {
         use Language::{English as En, German as De, Indonesian as Id};
         match self.lang {
             En => "Trigger match: blocked because focused-app identity is unknown.",
-            De => "Trigger-Abgleich: gesperrt, weil die Identität der fokussierten Anwendung unbekannt ist.",
+            De => {
+                "Trigger-Abgleich: gesperrt, weil die Identität der fokussierten Anwendung unbekannt ist."
+            }
             Id => "Pencocokan pemicu: diblokir karena identitas aplikasi aktif tidak diketahui.",
         }
     }
@@ -16,9 +18,15 @@ impl Strings {
     pub(crate) fn why_app_scope_pattern(&self) -> &'static str {
         use Language::{English as En, German as De, Indonesian as Id};
         match self.lang {
-            En => "Trigger match: blocked because this app is outside the active capture allowlist.",
-            De => "Trigger-Abgleich: gesperrt, weil diese App nicht in der aktiven Erfassungsliste steht.",
-            Id => "Pencocokan pemicu: diblokir karena aplikasi ini tidak ada dalam daftar izin penangkapan aktif.",
+            En => {
+                "Trigger match: blocked because this app is outside the active capture allowlist."
+            }
+            De => {
+                "Trigger-Abgleich: gesperrt, weil diese App nicht in der aktiven Erfassungsliste steht."
+            }
+            Id => {
+                "Pencocokan pemicu: diblokir karena aplikasi ini tidak ada dalam daftar izin penangkapan aktif."
+            }
         }
     }
 
@@ -47,7 +55,9 @@ impl Strings {
         use Language::{English as En, German as De, Indonesian as Id};
         match self.lang {
             En => "Trigger match: not evaluated because the input route is not confirmed ready.",
-            De => "Trigger-Abgleich: nicht geprüft, weil der Eingabeweg nicht als bereit bestätigt ist.",
+            De => {
+                "Trigger-Abgleich: nicht geprüft, weil der Eingabeweg nicht als bereit bestätigt ist."
+            }
             Id => "Pencocokan pemicu: belum diperiksa karena rute input belum dipastikan siap.",
         }
     }
@@ -56,8 +66,12 @@ impl Strings {
         use Language::{English as En, German as De, Indonesian as Id};
         match self.lang {
             En => "Application text: this diagnosis has no replacement attempt to verify.",
-            De => "Anwendungstext: Diese Diagnose enthält keinen Ersetzungsversuch zur Überprüfung.",
-            Id => "Teks aplikasi: diagnosis ini tidak memiliki percobaan penggantian untuk diverifikasi.",
+            De => {
+                "Anwendungstext: Diese Diagnose enthält keinen Ersetzungsversuch zur Überprüfung."
+            }
+            Id => {
+                "Teks aplikasi: diagnosis ini tidak memiliki percobaan penggantian untuk diverifikasi."
+            }
         }
     }
 
@@ -141,9 +155,15 @@ impl Strings {
         let recent_outcome = if ibus_route { None } else { recent_outcome };
         if application_delivery_verified && recent_outcome.is_none() {
             return match self.lang {
-                En => "This route: verified only in the application used for the real test; other apps are not verified.",
-                De => "Dieser Eingabeweg: in dieser Sitzung nur in der getesteten Anwendung bestätigt; andere Apps sind nicht verifiziert.",
-                Id => "Rute ini: sesi ini hanya terverifikasi di aplikasi yang diuji; aplikasi lain belum terverifikasi.",
+                En => {
+                    "This route: verified only in the application used for the real test; other apps are not verified."
+                }
+                De => {
+                    "Dieser Eingabeweg: in dieser Sitzung nur in der getesteten Anwendung bestätigt; andere Apps sind nicht verifiziert."
+                }
+                Id => {
+                    "Rute ini: sesi ini hanya terverifikasi di aplikasi yang diuji; aplikasi lain belum terverifikasi."
+                }
             };
         }
         match (recent_outcome, self.lang) {
@@ -417,13 +437,11 @@ impl Strings {
             (Problem::Connecting, En) => "WayExpand is connecting to your desktop.",
             (Problem::Connecting, De) => "WayExpand verbindet sich mit Ihrem Desktop.",
             (Problem::Connecting, Id) => "WayExpand sedang terhubung ke desktop Anda.",
-            (Problem::RouteFailed, En) => "WayExpand lost its connection to your desktop's typing.",
+            (Problem::RouteFailed, En) => "WayExpand's selected typing route is not ready.",
             (Problem::RouteFailed, De) => {
-                "WayExpand hat die Verbindung zur Texteingabe Ihres Desktops verloren."
+                "Der ausgewählte Texteingabeweg von WayExpand ist nicht bereit."
             }
-            (Problem::RouteFailed, Id) => {
-                "WayExpand kehilangan koneksi ke pengetikan desktop Anda."
-            }
+            (Problem::RouteFailed, Id) => "Rute pengetikan WayExpand yang dipilih belum siap.",
             (Problem::Unsupported, En) => {
                 "This desktop does not let WayExpand replace typed text. You can still insert snippets with the Quick Picker."
             }
@@ -514,6 +532,15 @@ impl Strings {
             (Problem::ApplicationOutsideScope, Id) => {
                 "Ekspansi otomatis untuk aplikasi ini tidak diaktifkan pada rute pengetikan saat ini."
             }
+            (Problem::ApplicationIdentityUnavailable, En) => {
+                "This route cannot identify the focused app, so app-scoped expansion is paused."
+            }
+            (Problem::ApplicationIdentityUnavailable, De) => {
+                "Dieser Eingabeweg kann die aktive App nicht erkennen. App-bezogene Erweiterungen sind deshalb pausiert."
+            }
+            (Problem::ApplicationIdentityUnavailable, Id) => {
+                "Rute ini tidak dapat mengenali aplikasi yang aktif, jadi ekspansi khusus aplikasi dijeda."
+            }
             (Problem::TerminalCompositorIdentity, En) => {
                 "WayExpand cannot verify this terminal, so automatic expansion is paused here."
             }
@@ -559,21 +586,51 @@ impl Strings {
             (Problem::PartialOutput, Id) => {
                 "WayExpand melaporkan bahwa hanya sebagian teks pengganti yang mungkin tertulis."
             }
-            (Problem::OutputNotApplied, En) => "WayExpand refused the most recent expansion before it changed the field.",
-            (Problem::OutputNotApplied, De) => "WayExpand hat die letzte Ersetzung abgelehnt, bevor das Feld geändert wurde.",
-            (Problem::OutputNotApplied, Id) => "WayExpand menolak ekspansi terakhir sebelum mengubah kolom.",
-            (Problem::OutputBlockedByPolicy, En) => "A policy stopped the most recent expansion before output was sent.",
-            (Problem::OutputBlockedByPolicy, De) => "Eine Richtlinie hat die letzte Ersetzung gestoppt, bevor Text gesendet wurde.",
-            (Problem::OutputBlockedByPolicy, Id) => "Kebijakan menghentikan ekspansi terakhir sebelum teks dikirim.",
-            (Problem::OutputInterrupted, En) => "WayExpand stopped the most recent expansion because more typing arrived.",
-            (Problem::OutputInterrupted, De) => "WayExpand hat die letzte Ersetzung abgebrochen, weil weitere Eingaben ankamen.",
-            (Problem::OutputInterrupted, Id) => "WayExpand menghentikan ekspansi terakhir karena ada ketikan tambahan.",
-            (Problem::SnippetActionFailed, En) => "The most recent snippet's form or command failed before output was delivered.",
-            (Problem::SnippetActionFailed, De) => "Das Formular oder der Befehl des letzten Snippets ist vor der Ausgabe fehlgeschlagen.",
-            (Problem::SnippetActionFailed, Id) => "Formulir atau perintah cuplikan terakhir gagal sebelum keluaran dikirim.",
-            (Problem::OutputStatusUnknown, En) => "WayExpand recorded a recent output result that this version cannot classify.",
-            (Problem::OutputStatusUnknown, De) => "WayExpand hat ein aktuelles Ausgabeergebnis aufgezeichnet, das diese Version nicht einordnen kann.",
-            (Problem::OutputStatusUnknown, Id) => "WayExpand mencatat hasil keluaran terbaru yang tidak dapat diklasifikasikan versi ini.",
+            (Problem::OutputNotApplied, En) => {
+                "WayExpand refused the most recent expansion before it changed the field."
+            }
+            (Problem::OutputNotApplied, De) => {
+                "WayExpand hat die letzte Ersetzung abgelehnt, bevor das Feld geändert wurde."
+            }
+            (Problem::OutputNotApplied, Id) => {
+                "WayExpand menolak ekspansi terakhir sebelum mengubah kolom."
+            }
+            (Problem::OutputBlockedByPolicy, En) => {
+                "A policy stopped the most recent expansion before output was sent."
+            }
+            (Problem::OutputBlockedByPolicy, De) => {
+                "Eine Richtlinie hat die letzte Ersetzung gestoppt, bevor Text gesendet wurde."
+            }
+            (Problem::OutputBlockedByPolicy, Id) => {
+                "Kebijakan menghentikan ekspansi terakhir sebelum teks dikirim."
+            }
+            (Problem::OutputInterrupted, En) => {
+                "WayExpand stopped the most recent expansion because more typing arrived."
+            }
+            (Problem::OutputInterrupted, De) => {
+                "WayExpand hat die letzte Ersetzung abgebrochen, weil weitere Eingaben ankamen."
+            }
+            (Problem::OutputInterrupted, Id) => {
+                "WayExpand menghentikan ekspansi terakhir karena ada ketikan tambahan."
+            }
+            (Problem::SnippetActionFailed, En) => {
+                "The most recent snippet's form or command failed before output was delivered."
+            }
+            (Problem::SnippetActionFailed, De) => {
+                "Das Formular oder der Befehl des letzten Snippets ist vor der Ausgabe fehlgeschlagen."
+            }
+            (Problem::SnippetActionFailed, Id) => {
+                "Formulir atau perintah cuplikan terakhir gagal sebelum keluaran dikirim."
+            }
+            (Problem::OutputStatusUnknown, En) => {
+                "WayExpand recorded a recent output result that this version cannot classify."
+            }
+            (Problem::OutputStatusUnknown, De) => {
+                "WayExpand hat ein aktuelles Ausgabeergebnis aufgezeichnet, das diese Version nicht einordnen kann."
+            }
+            (Problem::OutputStatusUnknown, Id) => {
+                "WayExpand mencatat hasil keluaran terbaru yang tidak dapat diklasifikasikan versi ini."
+            }
             (Problem::StatusUnknown, En) => {
                 "WayExpand could not read the current service status, so it cannot tell whether typing is reaching it."
             }
@@ -628,6 +685,9 @@ impl Strings {
             (Action::QuickPicker, En) => "Copy a snippet…",
             (Action::QuickPicker, De) => "Snippet kopieren…",
             (Action::QuickPicker, Id) => "Salin cuplikan…",
+            (Action::EditRawCaptureApps, En) => "Change allowed apps",
+            (Action::EditRawCaptureApps, De) => "Zugelassene Apps ändern",
+            (Action::EditRawCaptureApps, Id) => "Ubah aplikasi yang diizinkan",
             (Action::OpenMatcherPreview, En) => "Open Matcher Preview",
             (Action::OpenMatcherPreview, De) => "Matcher-Vorschau öffnen",
             (Action::OpenMatcherPreview, Id) => "Buka Pratinjau Matcher",
@@ -650,9 +710,7 @@ impl Strings {
     pub(crate) fn user_problem_text(&self, problem: Problem) -> &'static str {
         use Language::{English as En, German as De, Indonesian as Id};
         match (problem, self.lang) {
-            (Problem::InputSourceNotSetUp, En) => {
-                "Add WayExpand to your desktop's typing options."
-            }
+            (Problem::InputSourceNotSetUp, En) => "Add WayExpand to your desktop's typing options.",
             (Problem::InputSourceNotSetUp, De) => {
                 "Fügen Sie WayExpand zu den Eingabeoptionen Ihres Desktops hinzu."
             }
@@ -767,6 +825,15 @@ impl Strings {
             (Problem::TerminalFocusUnknown, Id) => {
                 "WayExpand tidak dapat memastikan aplikasi yang aktif, jadi ekspansi otomatis dijeda. Gunakan Quick Picker untuk menyalin dan menempel."
             }
+            (Problem::ApplicationIdentityUnavailable, En) => {
+                "WayExpand cannot identify the focused app. Automatic expansion stays paused to protect app-specific rules."
+            }
+            (Problem::ApplicationIdentityUnavailable, De) => {
+                "WayExpand kann die aktive App nicht erkennen. Automatische Erweiterungen bleiben zum Schutz der App-Regeln pausiert."
+            }
+            (Problem::ApplicationIdentityUnavailable, Id) => {
+                "WayExpand tidak dapat mengenali aplikasi yang aktif. Ekspansi otomatis tetap dijeda untuk melindungi aturan aplikasi."
+            }
             (Problem::TerminalCompositorIdentity, En) => {
                 "WayExpand cannot confirm which app is active, so automatic expansion is paused in this window."
             }
@@ -869,6 +936,15 @@ impl Strings {
             }
             (Problem::ApplicationOutsideScope, Id) => {
                 "Gunakan Quick Picker untuk menyalin dan menempel di sini. Ekspansi otomatis hanya berlaku pada aplikasi yang dipilih."
+            }
+            (Problem::ApplicationIdentityUnavailable, En) => {
+                "Open an app in your allowed list, then run the real-app test there. If WayExpand still cannot identify it, use Quick Picker to copy and paste and open Diagnostics."
+            }
+            (Problem::ApplicationIdentityUnavailable, De) => {
+                "Öffnen Sie eine App aus Ihrer Zulassungsliste und führen Sie dort den Anwendungstest aus. Erkennt WayExpand sie weiterhin nicht, verwenden Sie den Schnellwähler zum Kopieren und Einfügen und öffnen Sie die Diagnose."
+            }
+            (Problem::ApplicationIdentityUnavailable, Id) => {
+                "Buka aplikasi yang ada dalam daftar izin, lalu jalankan tes aplikasi nyata di sana. Jika WayExpand tetap tidak mengenalinya, gunakan Quick Picker untuk menyalin dan menempel serta buka Diagnostik."
             }
             (Problem::InputSourceNotSelected, En) => {
                 "Choose WayExpand in your desktop's typing settings, then run the test again."
@@ -1060,6 +1136,15 @@ impl Strings {
             (Problem::TerminalFocusUnknown, Id) => {
                 "Solusi sementara: buka Quick Picker, salin cuplikan, lalu tempelkan di terminal. Pencocokan otomatis diblokir sampai WayExpand dapat mengenali aplikasi yang aktif. Untuk mendiagnosisnya, fokuskan terminal dan jalankan `wayexpand debug --focused-app-id --json`; jika `focused_app_id` bernilai null, ikuti ID masalah dan saran tindakannya. Jangan izinkan compositor atau judul jendela. Uji kembali setelah ID aplikasi terminal terverifikasi tersedia."
             }
+            (Problem::ApplicationIdentityUnavailable, En) => {
+                "Open an application selected in the route's allowlist and use Test in Application. If matching remains paused, Quick Picker can copy a snippet for manual paste; open Diagnostics → Focus to inspect the identity result. Do not add a compositor or window title as an app rule."
+            }
+            (Problem::ApplicationIdentityUnavailable, De) => {
+                "Öffnen Sie eine Anwendung aus der Zulassungsliste und verwenden Sie Anwendung testen. Bleibt der Abgleich pausiert, können Sie ein Snippet mit dem Schnellwähler kopieren; Diagnose → Fokus zeigt das Erkennungsergebnis. Nehmen Sie weder Compositor noch Fenstertitel als App-Regel auf."
+            }
+            (Problem::ApplicationIdentityUnavailable, Id) => {
+                "Buka aplikasi dalam daftar izin rute dan pilih Uji di Aplikasi. Jika pencocokan tetap dijeda, Quick Picker dapat menyalin cuplikan untuk ditempel manual; Diagnostik → Fokus menunjukkan hasil identitas. Jangan menambahkan compositor atau judul jendela sebagai aturan aplikasi."
+            }
             (Problem::ApplicationOutsideScope, En) => {
                 "Copy a snippet with Quick Picker and paste it here. The current route only matches apps in its allowlist; raw keyboard capture can still observe keys in other apps, including password fields. If IBus is offered below, guided setup can test whether this app supports safe replacement."
             }
@@ -1213,21 +1298,51 @@ impl Strings {
             (Problem::PartialOutput, Id) => {
                 "Periksa kolom tujuan sebelum mengetik lagi. Perbaiki teks yang tidak lengkap secara manual; WayExpand tidak akan mengulang penyisipan ini. Lalu jalankan tes aman di aplikasi nyata."
             }
-            (Problem::OutputNotApplied, En) => "No replacement was sent; check whether the original trigger is still there. Refresh diagnostics and follow the specific output refusal.",
-            (Problem::OutputNotApplied, De) => "Es wurde kein Ersatz gesendet; prüfen Sie, ob der ursprüngliche Trigger noch vorhanden ist. Aktualisieren Sie die Diagnose und folgen Sie dem konkreten Ablehnungsgrund.",
-            (Problem::OutputNotApplied, Id) => "Teks pengganti tidak dikirim; periksa apakah pemicu asli masih ada. Perbarui diagnostik dan ikuti alasan penolakan keluaran yang ditampilkan.",
-            (Problem::OutputBlockedByPolicy, En) => "Open Diagnostics → Policy to identify the refusing rule. Ask your policy administrator to change it if appropriate; use Quick Picker only if policy permits copying.",
-            (Problem::OutputBlockedByPolicy, De) => "Öffnen Sie Diagnose → Richtlinie, um die ablehnende Regel zu finden. Bitten Sie gegebenenfalls die Richtlinienverwaltung um eine Änderung; nutzen Sie den Schnellwähler nur, wenn Kopieren erlaubt ist.",
-            (Problem::OutputBlockedByPolicy, Id) => "Buka Diagnostik → Kebijakan untuk melihat aturan yang menolak. Minta administrator mengubahnya jika sesuai; gunakan Quick Picker hanya jika kebijakan mengizinkan penyalinan.",
-            (Problem::OutputInterrupted, En) => "Inspect the target field before continuing. Pause briefly after the trigger, then run one harmless test in the affected app. If replacement text may have appeared, do not repeat it.",
-            (Problem::OutputInterrupted, De) => "Prüfen Sie das Zielfeld, bevor Sie fortfahren. Warten Sie nach dem Trigger kurz und testen Sie dann einmal mit harmlosem Text in der betroffenen App. Falls Ersatztext erschienen sein könnte, wiederholen Sie ihn nicht.",
-            (Problem::OutputInterrupted, Id) => "Periksa kolom tujuan sebelum melanjutkan. Berhenti sejenak setelah pemicu, lalu lakukan satu tes aman di aplikasi terkait. Jika teks pengganti mungkin sudah muncul, jangan ulangi.",
-            (Problem::SnippetActionFailed, En) => "Return to the snippet library and select the item you just used to review its form fields or command result. WayExpand does not rerun a failed command automatically.",
-            (Problem::SnippetActionFailed, De) => "Kehren Sie zur Snippet-Bibliothek zurück und wählen Sie das gerade verwendete Element aus, um Formularfelder oder Befehlsausgabe zu prüfen. WayExpand führt einen fehlgeschlagenen Befehl nicht automatisch erneut aus.",
-            (Problem::SnippetActionFailed, Id) => "Kembali ke pustaka cuplikan dan pilih item yang baru digunakan untuk memeriksa kolom formulir atau hasil perintah. WayExpand tidak menjalankan ulang perintah yang gagal secara otomatis.",
-            (Problem::OutputStatusUnknown, En) => "Refresh diagnostics and inspect the latest outcome. Check the target field before retrying anything; use Quick Picker for copy and paste meanwhile.",
-            (Problem::OutputStatusUnknown, De) => "Aktualisieren Sie die Diagnose und prüfen Sie das letzte Ergebnis. Kontrollieren Sie das Zielfeld, bevor Sie etwas wiederholen; nutzen Sie bis dahin den Schnellwähler zum Kopieren und Einfügen.",
-            (Problem::OutputStatusUnknown, Id) => "Perbarui diagnostik dan periksa hasil terakhir. Periksa kolom tujuan sebelum mencoba lagi; sementara itu gunakan Quick Picker untuk salin dan tempel.",
+            (Problem::OutputNotApplied, En) => {
+                "No replacement was sent; check whether the original trigger is still there. Refresh diagnostics and follow the specific output refusal."
+            }
+            (Problem::OutputNotApplied, De) => {
+                "Es wurde kein Ersatz gesendet; prüfen Sie, ob der ursprüngliche Trigger noch vorhanden ist. Aktualisieren Sie die Diagnose und folgen Sie dem konkreten Ablehnungsgrund."
+            }
+            (Problem::OutputNotApplied, Id) => {
+                "Teks pengganti tidak dikirim; periksa apakah pemicu asli masih ada. Perbarui diagnostik dan ikuti alasan penolakan keluaran yang ditampilkan."
+            }
+            (Problem::OutputBlockedByPolicy, En) => {
+                "Open Diagnostics → Policy to identify the refusing rule. Ask your policy administrator to change it if appropriate; use Quick Picker only if policy permits copying."
+            }
+            (Problem::OutputBlockedByPolicy, De) => {
+                "Öffnen Sie Diagnose → Richtlinie, um die ablehnende Regel zu finden. Bitten Sie gegebenenfalls die Richtlinienverwaltung um eine Änderung; nutzen Sie den Schnellwähler nur, wenn Kopieren erlaubt ist."
+            }
+            (Problem::OutputBlockedByPolicy, Id) => {
+                "Buka Diagnostik → Kebijakan untuk melihat aturan yang menolak. Minta administrator mengubahnya jika sesuai; gunakan Quick Picker hanya jika kebijakan mengizinkan penyalinan."
+            }
+            (Problem::OutputInterrupted, En) => {
+                "Inspect the target field before continuing. Pause briefly after the trigger, then run one harmless test in the affected app. If replacement text may have appeared, do not repeat it."
+            }
+            (Problem::OutputInterrupted, De) => {
+                "Prüfen Sie das Zielfeld, bevor Sie fortfahren. Warten Sie nach dem Trigger kurz und testen Sie dann einmal mit harmlosem Text in der betroffenen App. Falls Ersatztext erschienen sein könnte, wiederholen Sie ihn nicht."
+            }
+            (Problem::OutputInterrupted, Id) => {
+                "Periksa kolom tujuan sebelum melanjutkan. Berhenti sejenak setelah pemicu, lalu lakukan satu tes aman di aplikasi terkait. Jika teks pengganti mungkin sudah muncul, jangan ulangi."
+            }
+            (Problem::SnippetActionFailed, En) => {
+                "Return to the snippet library and select the item you just used to review its form fields or command result. WayExpand does not rerun a failed command automatically."
+            }
+            (Problem::SnippetActionFailed, De) => {
+                "Kehren Sie zur Snippet-Bibliothek zurück und wählen Sie das gerade verwendete Element aus, um Formularfelder oder Befehlsausgabe zu prüfen. WayExpand führt einen fehlgeschlagenen Befehl nicht automatisch erneut aus."
+            }
+            (Problem::SnippetActionFailed, Id) => {
+                "Kembali ke pustaka cuplikan dan pilih item yang baru digunakan untuk memeriksa kolom formulir atau hasil perintah. WayExpand tidak menjalankan ulang perintah yang gagal secara otomatis."
+            }
+            (Problem::OutputStatusUnknown, En) => {
+                "Refresh diagnostics and inspect the latest outcome. Check the target field before retrying anything; use Quick Picker for copy and paste meanwhile."
+            }
+            (Problem::OutputStatusUnknown, De) => {
+                "Aktualisieren Sie die Diagnose und prüfen Sie das letzte Ergebnis. Kontrollieren Sie das Zielfeld, bevor Sie etwas wiederholen; nutzen Sie bis dahin den Schnellwähler zum Kopieren und Einfügen."
+            }
+            (Problem::OutputStatusUnknown, Id) => {
+                "Perbarui diagnostik dan periksa hasil terakhir. Periksa kolom tujuan sebelum mencoba lagi; sementara itu gunakan Quick Picker untuk salin dan tempel."
+            }
             (Problem::StatusUnknown | Problem::RouteStatusUnknown, En) => {
                 "Refresh this diagnosis. If status remains unavailable, open Diagnostics → Services and use Quick Picker in copy-only mode meanwhile."
             }
@@ -1298,7 +1413,9 @@ impl Strings {
                 format!("WayExpand last observed exact output in {application} on {date}.")
             }
             (Language::German, true) => {
-                format!("WayExpand hat zuletzt am {date} die exakte Ausgabe in {application} beobachtet.")
+                format!(
+                    "WayExpand hat zuletzt am {date} die exakte Ausgabe in {application} beobachtet."
+                )
             }
             (Language::Indonesian, true) => {
                 format!(

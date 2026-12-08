@@ -128,6 +128,63 @@ sink_text_input_active() {
     [ "$(sink_field "$1" text_input_active)" = true ]
 }
 
+browser_title_is() {
+    if [ -n "${browser_profile:-}" ] &&
+        [ -r "$browser_profile/DevToolsActivePort" ]; then
+        python3 - "$browser_profile" "$1" <<'PY'
+import json
+import sys
+import urllib.request
+from pathlib import Path
+
+profile = Path(sys.argv[1])
+expected_title = sys.argv[2]
+try:
+    port = int((profile / "DevToolsActivePort").read_text().splitlines()[0])
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as response:
+        targets = json.load(response)
+except (OSError, ValueError, IndexError, json.JSONDecodeError):
+    raise SystemExit(1)
+raise SystemExit(0 if any(target.get("title") == expected_title for target in targets) else 1)
+PY
+        return $?
+    fi
+    command -v wmctrl >/dev/null 2>&1 || return 1
+    wmctrl -l 2>/dev/null | grep -Fq -- "$1"
+}
+
+terminal_paste_count_at_least() {
+    status=$(daemon_status 2>/dev/null || true)
+    pasted=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_total=//p')
+    [ "${pasted:-0}" -ge "$1" ]
+}
+
+activate_caption() {
+    script="$case_dir/activate-caption.js"
+    cat >"$script" <<EOF
+const target = workspace.windowList().filter((window) => window.caption.includes("$1")).pop();
+if (target) workspace.activeWindow = target;
+EOF
+    activate_seq=$((${activate_seq:-0} + 1))
+    plugin="wx-e2e-caption-$$-$activate_seq"
+    id=$(gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.loadScript "$script" "$plugin" 2>>"$case_dir/kwin-script.log" |
+        sed -n 's/^(\([0-9-]*\),)$/\1/p')
+    [ -n "$id" ] && [ "$id" -ge 0 ] || return 1
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log" || return 1
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
+        2>>"$case_dir/kwin-script.log" || return 1
+    wait_until 30 focused_app_known
+}
+
+focused_app_known() {
+    "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
+        jq -e '.focused_app_id != null and .window_tracker_connected == true' \
+            >/dev/null 2>&1
+}
+
 start_sink() {
     # The lifecycle soak closes and reopens these sinks in the same case
     # directory. Remove the previous instance's state before launching so the
@@ -202,7 +259,8 @@ daemon_ready() {
 
 terminal_paste_active() {
     status=$(daemon_status) || return 1
-    printf '%s\n' "$status" | grep -Fxq 'terminal_paste=multiline'
+    printf '%s\n' "$status" | grep -Fxq 'terminal_paste=multiline' &&
+        printf '%s\n' "$status" | grep -Fxq 'terminal_paste_destination=listed_terminal'
 }
 
 write_config() {
@@ -345,6 +403,26 @@ file_has_at_least() {
     [ "$(wc -c <"$1")" -ge "$2" ]
 }
 
+terminal_paste_output_timeout() {
+    out=$1
+    expected_bytes=$2
+    status=$3
+    observed_bytes=$(wc -c <"$out")
+    prefix_hex=$(od -An -tx1 -N 48 "$out" | tr '\n' ' ')
+    paste_mode=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste=//p')
+    pasted=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_total=//p')
+    unread=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_unread_total=//p')
+    failure=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_failure=//p')
+    matches=$(printf '%s\n' "$status" | sed -n 's/^matches_found_total=//p')
+    attempts=$(printf '%s\n' "$status" | sed -n 's/^expansion_attempts_total=//p')
+    refused=$(printf '%s\n' "$status" | sed -n 's/^output_refused_total=//p')
+    printf 'terminal output timed out: expected_at_least=%s got=%s bytes (paste_mode=%s pasted=%s unread=%s failure=%s matches=%s attempts=%s refused=%s prefix_hex=%s)' \
+        "$expected_bytes" "$observed_bytes" "${paste_mode:-unknown}" \
+        "${pasted:-unknown}" "${unread:-unknown}" "${failure:-none}" \
+        "${matches:-unknown}" "${attempts:-unknown}" "${refused:-unknown}" \
+        "${prefix_hex:-empty}"
+}
+
 scenario_terminal_paste_multiline() {
     # Opt-in: needs Konsole. A multi-line replacement in a listed terminal
     # arrives through the clipboard and Ctrl+Shift+V, byte for byte, and the
@@ -392,12 +470,20 @@ EOF
     fi
     "$bin/wx-e2e-type" text ";ml" >>"$case_dir/type.log" 2>&1 || return 2
     sleep 0.3
-    daemon_sees ";ml"
+    daemon_sees ";ml" || {
+        printf 'could not deliver the trigger to the simulated capture source'
+        return 2
+    }
     expected="first line
 second line ünïcode"
     # Trigger, three DEL bytes erasing it, then the pasted text.
     expected_len=$(( $(printf '%s' "$expected" | wc -c) + 6 ))
-    wait_until 50 file_has_at_least "$out" "$expected_len"
+    if ! wait_until 50 file_has_at_least "$out" "$expected_len"; then
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-after-input.txt"
+        terminal_paste_output_timeout "$out" "$expected_len" "$status"
+        return 1
+    fi
     sleep 0.5
     tail -c +7 "$out" >"$case_dir/got.txt"
     printf '%s' "$expected" >"$case_dir/expected.txt"
@@ -466,45 +552,228 @@ EOF
     "$bin/wx-e2e-secret-clip" "not-a-real-secret" >>"$case_dir/secret-clip.log" 2>&1 &
     secret_pid=$!
     sink_pids="$sink_pids $secret_pid"
-    wait_until 30 session_clipboard_types_include x-kde-passwordManagerHint || {
-        printf 'could not seed a password-manager clipboard selection'
-        return 2
-    }
     activate org.kde.konsole || :
     start_daemon || return 2
     if ! wait_until 50 terminal_paste_active; then
         printf 'WayExpand did not confirm Konsole paste mode before input'
         return 2
     fi
-    "$bin/wx-e2e-type" text ";ml" >>"$case_dir/type.log" 2>&1 || return 2
-    sleep 0.3
-    daemon_sees ";ml"
     expected="first line
 second line"
-    expected_len=$(( $(printf '%s' "$expected" | wc -c) + 6 ))
-    wait_until 50 file_has_at_least "$out" "$expected_len"
-    sleep 0.5
-    tail -c +7 "$out" >"$case_dir/got.txt"
-    printf '%s' "$expected" >"$case_dir/expected.txt"
-    status=$(daemon_status 2>/dev/null || true)
-    printf '%s\n' "$status" >"$case_dir/status-after-input.txt"
-    if ! cmp -s "$case_dir/expected.txt" "$case_dir/got.txt"; then
-        failure=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_failure=//p')
-        printf 'pasted bytes differ: expected=%s got=%s (terminal_paste_last_failure=%s)' \
-            "$(wc -c <"$case_dir/expected.txt")" "$(wc -c <"$case_dir/got.txt")" \
-            "${failure:-unknown}"
-        return 1
+    expected_bytes=$(printf '%s' "$expected" | wc -c)
+    confirmed_transfer_count=0
+    for iteration in 1 2 3; do
+        if [ "$iteration" -gt 1 ]; then
+            "$bin/wx-e2e-secret-clip" "not-a-real-secret" \
+                >>"$case_dir/secret-clip.log" 2>&1 &
+            secret_pid=$!
+            sink_pids="$sink_pids $secret_pid"
+        fi
+        wait_until 30 session_clipboard_types_include x-kde-passwordManagerHint || {
+            printf 'attempt %s: could not seed a password-manager clipboard selection' "$iteration"
+            return 2
+        }
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-before-attempt-$iteration.txt"
+        if ! printf '%s\n' "$status" | grep -Fxq 'terminal_paste=multiline'; then
+            printf 'attempt %s: terminal paste mode was not active before input (mode=%s)' \
+                "$iteration" \
+                "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste=//p')"
+            return 1
+        fi
+        if ! wait_until 20 focused_app_is org.kde.konsole; then
+            focused=$("$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null || true)
+            printf 'attempt %s: Konsole was not the confirmed focused destination before input (%s)' \
+                "$iteration" "$(printf '%s' "$focused" | cut -c 1-240)"
+            return 1
+        fi
+        output_before=$(wc -c <"$out")
+        "$bin/wx-e2e-type" text ";ml" >>"$case_dir/type.log" 2>&1 || return 2
+        sleep 0.3
+        daemon_sees ";ml" || {
+            printf 'attempt %s: could not deliver the trigger to the simulated capture source' \
+                "$iteration"
+            return 2
+        }
+        expected_len=$((output_before + expected_bytes + 6))
+        if ! wait_until 50 file_has_at_least "$out" "$expected_len"; then
+            status=$(daemon_status 2>/dev/null || true)
+            printf '%s\n' "$status" >"$case_dir/status-after-input.txt"
+            printf 'attempt %s: ' "$iteration"
+            terminal_paste_output_timeout "$out" "$expected_len" "$status"
+            return 1
+        fi
+        sleep 0.5
+        got="$case_dir/got-$iteration.txt"
+        tail -c +$((output_before + 7)) "$out" >"$got"
+        printf '%s' "$expected" >"$case_dir/expected.txt"
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-attempt-$iteration.txt"
+        if ! cmp -s "$case_dir/expected.txt" "$got"; then
+            failure=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_failure=//p')
+            printf 'attempt %s: pasted bytes differ: expected=%s got=%s (terminal_paste_last_failure=%s)' \
+                "$iteration" "$expected_bytes" "$(wc -c <"$got")" "${failure:-unknown}"
+            return 1
+        fi
+        if wait_until 5 terminal_paste_count_at_least "$iteration"; then
+            transfer_confirmed=yes
+            confirmed_transfer_count=$iteration
+        else
+            transfer_confirmed=no
+            status=$(daemon_status 2>/dev/null || true)
+            printf '%s\n' "$status" >"$case_dir/status-attempt-$iteration.txt"
+        fi
+        if wait_until 30 session_clipboard_is_empty; then
+            clipboard_empty=yes
+        else
+            clipboard_empty=no
+        fi
+        if kill -0 "$secret_pid" 2>/dev/null; then
+            secret_replaced=no
+        else
+            secret_replaced=yes
+        fi
+        if [ "$clipboard_empty" != yes ] || [ "$secret_replaced" != yes ]; then
+            status=$(daemon_status 2>/dev/null || true)
+            printf '%s\n' "$status" >"$case_dir/status-attempt-$iteration.txt"
+            printf 'attempt %s: exact_text=yes transfer_confirmed=%s clipboard_empty=%s secret_owner_replaced=%s (pasted=%s fallback=%s failure=%s clipboard_types=%s)' \
+                "$iteration" "$transfer_confirmed" "$clipboard_empty" "$secret_replaced" \
+                "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_total=//p')" \
+                "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_fallbacks_total=//p')" \
+                "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_failure=//p')" \
+                "$(wl-paste --list-types 2>/dev/null | tr '\n' ' ')"
+            return 1
+        fi
+    done
+    printf '3/3 exact replacements delivered %s bytes; each secret selection was replaced and clipboard left empty; daemon confirmed %s/3 clipboard transfers' \
+        "$expected_bytes" "$confirmed_transfer_count"
+}
+
+scenario_browser_expansion_does_not_paste_stale_clipboard() {
+    browser_short_trigger=';;h'
+    browser_multiline_trigger=';;ml'
+    saved_keystroke_max_chars=${e2e_keystroke_max_chars:-}
+    e2e_keystroke_max_chars=8
+    browser_bin=$(command -v google-chrome-stable || command -v google-chrome ||
+        command -v chromium || true)
+    if [ -z "$browser_bin" ] || ! command -v wl-copy >/dev/null 2>&1 ||
+        ! command -v python3 >/dev/null 2>&1; then
+        printf 'Google Chrome or Chromium, wl-copy, or Python 3 is not installed'
+        return 2
     fi
-    wait_until 30 session_clipboard_is_empty || {
-        printf 'the clipboard was not left empty after pasting over the secret: %s' \
-            "$(wl-paste --list-types 2>/dev/null | tr '\n' ' ')"
+    e2e_extra_settings='raw_capture_fallback_enabled = true
+raw_capture_apps = ["app_id_glob:*"]
+terminal_paste = "multiline"'
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";;h"
+replacement = "Hello from Wayland!"
+
+[[expansion]]
+trigger = ";;ml"
+replacement = "first line\nsecond line"
+EOF
+    cp "$WAYEXPAND_CONFIG" "$case_dir/config-under-test.toml"
+    e2e_extra_settings=''
+    e2e_keystroke_max_chars=$saved_keystroke_max_chars
+
+    cat >"$case_dir/browser.html" <<'EOF'
+<!doctype html>
+<meta charset="utf-8">
+<textarea id="short" autofocus></textarea>
+<textarea id="multiline"></textarea>
+<script>
+const shortField = document.querySelector("#short");
+const multilineField = document.querySelector("#multiline");
+function report() {
+  if (multilineField.value === "first line\nsecond line") document.title = "WX-MULTILINE-OK";
+  else if (multilineField.value === "clipboard-sentinel") document.title = "WX-MULTILINE-STALE-CLIPBOARD";
+  else if (multilineField.value === ";;ml") document.title = "WX-MULTILINE-TRIGGER";
+  else if (shortField.value === "Hello from Wayland!") document.title = "WX-SHORT-OK";
+  else if (shortField.value === "clipboard-sentinel") document.title = "WX-SHORT-STALE-CLIPBOARD";
+  else if (shortField.value === ";;h") document.title = "WX-SHORT-TRIGGER";
+  else document.title = "WX-OTHER";
+}
+shortField.addEventListener("input", report);
+multilineField.addEventListener("input", report);
+document.title = "WX-READY";
+shortField.focus();
+</script>
+EOF
+    browser_profile="$case_dir/chromium-profile"
+    profile="$browser_profile"
+    "$browser_bin" --no-sandbox --ozone-platform=wayland --class=org.wayexpand.BrowserPaste \
+        --user-data-dir="$profile" --no-first-run --no-default-browser-check \
+        --disable-features=DialMediaRouteProvider --remote-debugging-port=0 \
+        --remote-allow-origins='*' --app="file://$case_dir/browser.html" \
+        >>"$case_dir/chromium.log" 2>&1 &
+    chromium_pid=$!
+    sink_pids="$sink_pids $chromium_pid"
+    wait_until 100 browser_title_is WX-READY || {
+        printf 'Chromium did not expose the controlled browser field'
+        return 2
+    }
+    start_daemon || return 2
+    activate_caption WX-READY || {
+        printf 'could not focus the controlled browser window'
+        return 2
+    }
+    printf 'clipboard-sentinel' | wl-copy --type='text/plain;charset=utf-8' \
+        2>>"$case_dir/clipboard.log" || return 2
+    wait_until 30 session_clipboard_is 'clipboard-sentinel' || {
+        printf 'could not seed the private session clipboard'
+        return 2
+    }
+    wait_until 50 focused_app_known || {
+        printf 'WayExpand could not confirm browser focus'
+        return 2
+    }
+
+    "$bin/wx-e2e-type" text "$browser_short_trigger" >>"$case_dir/type.log" 2>&1 || return 2
+    daemon_sees "$browser_short_trigger"
+    wait_until 50 browser_title_is WX-SHORT-OK || {
+        if browser_title_is WX-SHORT-STALE-CLIPBOARD; then
+            printf 'short browser expansion pasted the old clipboard selection'
+        else
+            printf 'short browser expansion did not reach the expected field'
+        fi
         return 1
     }
-    if kill -0 "$secret_pid" 2>/dev/null; then
-        printf 'the secret selection was never replaced'
+    wait_until 30 terminal_paste_count_at_least 1 || {
+        printf 'browser expansion over the configured typing limit did not use clipboard paste'
         return 1
-    fi
-    printf 'pasted=%s bytes; secret replaced and clipboard left empty' "$(wc -c <"$case_dir/got.txt")"
+    }
+    session_clipboard_is 'clipboard-sentinel' || {
+        printf 'short browser expansion did not restore the original clipboard'
+        return 1
+    }
+
+    "$bin/wx-e2e-type" key Tab >>"$case_dir/type.log" 2>&1 || return 2
+    "$bin/wx-e2e-type" text "$browser_multiline_trigger" >>"$case_dir/type.log" 2>&1 || return 2
+    daemon_sees "$browser_multiline_trigger"
+    wait_until 50 browser_title_is WX-MULTILINE-OK || {
+        if browser_title_is WX-MULTILINE-STALE-CLIPBOARD; then
+            printf 'multiline browser expansion pasted the old clipboard selection'
+        elif browser_title_is WX-MULTILINE-TRIGGER; then
+            printf 'multiline browser trigger remained in the field'
+        elif browser_title_is WX-SHORT-OK; then
+            printf 'multiline browser field received no input'
+        elif browser_title_is WX-OTHER; then
+            printf 'multiline browser field changed to unexpected content'
+        else
+            printf 'multiline browser expansion did not reach the expected field'
+        fi
+        return 1
+    }
+    wait_until 30 session_clipboard_is 'clipboard-sentinel' || {
+        printf 'clipboard was not restored after browser paste'
+        return 1
+    }
+    wait_until 30 terminal_paste_count_at_least 2 || {
+        printf 'multiline browser replacement did not use clipboard paste'
+        return 1
+    }
+    printf 'long and multiline browser replacements pasted exactly; clipboard restored after each'
 }
 
 scenario_output_latency() {
@@ -1473,7 +1742,14 @@ soak_close_sinks() {
 }
 
 config_generation_changed_from() {
-    [ "$(status_field "$(daemon_status)" config_generation)" != "$1" ]
+    status=$(daemon_status) || return 1
+    schema=$(status_field "$status" status_schema)
+    generation=$(status_field "$status" config_generation)
+    [ -n "$schema" ] || return 1
+    case "$generation" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$generation" != "$1" ]
 }
 
 output_reconnected_since() {
@@ -1516,7 +1792,13 @@ scenario_lifecycle_soak() {
         generation=$(status_field "$(daemon_status)" config_generation)
         soak_config
         wait_until 50 config_generation_changed_from "$generation" || {
-            printf 'cycle %s: the daemon did not load the edited configuration' "$soak_cycle"
+            status=$(daemon_status 2>/dev/null || true)
+            printf 'cycle %s: the daemon did not load the edited configuration (generation %s -> %s, config_state=%s, config_last_reload_failure=%s); ' \
+                "$soak_cycle" "$generation" \
+                "$(status_field "$status" config_generation)" \
+                "$(status_field "$status" config_state)" \
+                "$(status_field "$status" config_last_reload_failure)"
+            describe e2e-b
             return 1
         }
         soak_expand e2e-b reload || return $?

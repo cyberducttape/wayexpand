@@ -218,66 +218,65 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
         && daemon["insertion"]["assurance"].as_str() != Some("blocked")
         && !selected_ibus_has_problem
         && !cleanup_degraded;
-    println!(
-        "{}",
-        serde_json::json!({
-            "wayexpand_version": build_info::VERSION,
-            "wayexpand_commit": build_info::COMMIT,
-            "desktop": live_capabilities.compositor.name(),
-            "healthy": healthy,
-            "wayland": std::env::var_os("WAYLAND_DISPLAY").is_some(),
-            "config": {
-                "path": path,
-                "valid": config_ok,
-                "error": config_result.err().map(|error| error.safe_summary()),
+    let mut report = serde_json::json!({
+        "wayexpand_version": build_info::VERSION,
+        "wayexpand_commit": build_info::COMMIT,
+        "desktop": live_capabilities.compositor.name(),
+        "healthy": healthy,
+        "wayland": std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        "config": {
+            "path": path,
+            "valid": config_ok,
+            "error": config_result.err().map(|error| error.safe_summary()),
+        },
+        "control_socket": {
+            "path": socket_path,
+            "configured": socket_path.is_some(),
+            "exists": socket_exists,
+            "valid": socket_valid,
+        },
+        "daemon": daemon,
+        "command_cleanup": command_cleanup,
+        "production_readiness": production_readiness,
+        "action_broker": broker,
+        "action_broker_resources": action_broker_resources,
+        "daemon_resources": daemon_resources,
+        "ibus": {
+            "installed": ibus_installed,
+            "status": if ibus_installed { "available to configure" } else { "not installed" },
+            "route": ibus_route,
+        },
+        "gnome_window_tracker": crate::gnome_extension::doctor_report(),
+        "feature_support": {
+            "ime_preedit": {
+                "status": "unsupported",
+                "detail": "WayExpand does not observe another IME's active preedit. Finish the composition and wait for committed text before typing a trigger. Local dead-key/Compose tracking is route-specific and does not provide external IME awareness.",
+                "remediation": "Commit or cancel the active composition, then type the trigger. For expansion during composition, use the IME's own phrase feature; composition-aware WayExpand integration is not available yet.",
+                "committed_unicode": "Committed Unicode can be matched and inserted only when the selected capture and output route support that text and the target permits safe replacement. This does not imply active-preedit support or universal application coverage.",
             },
-            "control_socket": {
-                "path": socket_path,
-                "configured": socket_path.is_some(),
-                "exists": socket_exists,
-                "valid": socket_valid,
+            "app_filter": {
+                "status": "kwin_or_gnome_extension",
+                "detail": GNOME_APP_FILTER_SUPPORT_DETAIL,
             },
-            "daemon": daemon,
-            "command_cleanup": command_cleanup,
-            "production_readiness": production_readiness,
-            "action_broker": broker,
-            "action_broker_resources": action_broker_resources,
-            "daemon_resources": daemon_resources,
-            "ibus": {
-                "installed": ibus_installed,
-                "status": if ibus_installed { "available to configure" } else { "not installed" },
-                "route": ibus_route,
-            },
-            "gnome_window_tracker": crate::gnome_extension::doctor_report(),
-            "feature_support": {
-                "ime_preedit": {
-                    "status": "unsupported",
-                    "detail": "WayExpand does not observe another IME's active preedit. Finish the composition and wait for committed text before typing a trigger. Local dead-key/Compose tracking is route-specific and does not provide external IME awareness.",
-                    "remediation": "Commit or cancel the active composition, then type the trigger. For expansion during composition, use the IME's own phrase feature; composition-aware WayExpand integration is not available yet.",
-                    "committed_unicode": "Committed Unicode can be matched and inserted only when the selected capture and output route support that text and the target permits safe replacement. This does not imply active-preedit support or universal application coverage.",
-                },
-                "app_filter": {
-                    "status": "kwin_or_gnome_extension",
-                    "detail": GNOME_APP_FILTER_SUPPORT_DETAIL,
-                },
-            },
-            "policy": policy_json,
-            "backends": backends,
-            "protocol_probes": protocol_probes,
-            "capabilities": capabilities,
-            "automatic_selection": automatic_selection,
-            "setup_recommendation": setup_recommendation,
-            "route_plan": {
-                "selection_basis": "current capabilities, organization policy, and catalog certification status",
-                "routes": ranked_routes,
-            },
-            "capture_readiness": {
-                "state": capture_state,
-                "detail": capture_detail,
-                "end_to_end_verified": false,
-            },
-        })
-    );
+        },
+        "policy": policy_json,
+        "backends": backends,
+        "protocol_probes": protocol_probes,
+        "capabilities": capabilities,
+        "automatic_selection": automatic_selection,
+        "setup_recommendation": setup_recommendation,
+        "route_plan": {
+            "selection_basis": "current capabilities, organization policy, and catalog certification status",
+            "routes": ranked_routes,
+        },
+        "capture_readiness": {
+            "state": capture_state,
+            "detail": capture_detail,
+            "end_to_end_verified": false,
+        },
+    });
+    crate::commands::make_report_actions_runnable(&mut report);
+    println!("{}", serde_json::to_string(&report)?);
     Ok((healthy, failure_hint))
 }
 

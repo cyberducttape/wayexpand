@@ -1865,7 +1865,7 @@ fn collect_pack_review_files(
 }
 
 pub(crate) fn pack_command(args: Args) -> Result<()> {
-    const USAGE: &str = "usage: wayexpand pack lint <directory> [--json] [--require-signature] [--signers FILE]\n       wayexpand pack test <directory> [--json]\n       wayexpand pack inspect <directory-or-id> [--json] [--signers FILE]\n       wayexpand pack search <catalog-directory> [query] [--json] [--signers FILE]\n       wayexpand pack install <directory> [--replace [--allow-downgrade]] [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack diff <installed-id> <candidate-directory> [--json]\n       wayexpand pack rollback-review <installed-id> --json [--signers FILE]\n       wayexpand pack rollback <installed-id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack list [--json] | path <id> | remove <id>\n       wayexpand pack lock [--check [--json]] [--lock FILE]\n       wayexpand pack outdated <catalog-directory> [--json] [--signers FILE]\n       wayexpand pack update <catalog-directory> <id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack sync <catalog-directory> [--lock FILE] [--allow-actions] [--signers FILE]\n       wayexpand pack sign <directory> --key FILE";
+    const USAGE: &str = "usage: wayexpand pack lint <directory> [--json] [--require-signature] [--signers FILE]\n       wayexpand pack test <directory> [--json]\n       wayexpand pack inspect <directory-or-registered-catalog/pack-id> [--json] [--signers FILE]\n       wayexpand pack search <query> | <catalog-directory> [query] [--json] [--signers FILE]\n       wayexpand pack install <directory-or-registered-catalog/pack-id> [--replace [--allow-downgrade]] [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack diff <installed-id> <candidate-directory> [--json]\n       wayexpand pack rollback-review <installed-id> --json [--signers FILE]\n       wayexpand pack rollback <installed-id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack list [--json] | path <id> | remove <id>\n       wayexpand pack lock [--check [--json]] [--lock FILE]\n       wayexpand pack outdated <catalog-directory-or-name> [--json] [--signers FILE]\n       wayexpand pack update <catalog-directory> <id> | <registered-catalog>/<id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack sync <catalog-directory> [--lock FILE] [--allow-actions] [--signers FILE]\n       wayexpand pack sign <directory> --key FILE";
     let mut rest: Vec<String> = args.collect();
     if rest
         .first()
@@ -1915,8 +1915,42 @@ pub(crate) fn pack_command(args: Args) -> Result<()> {
             {
                 usage_bail!("pack outdated accepts only --json and --signers");
             }
-            let catalog = resolve_pack_path(Path::new(&rest[1]));
+            let requested = Path::new(&rest[1]);
+            let catalog = super::library::resolve_registered_catalog(requested)?
+                .unwrap_or_else(|| resolve_pack_path(requested));
             return super::pack_lock::outdated_command(&catalog, signers_override, requested_json);
+        }
+        (Some("update"), 2) => {
+            if key.is_some() || replace || allow_downgrade || requested_json || lock_file.is_some()
+            {
+                usage_bail!("pack update accepts only --allow-actions, --expected-fingerprint and --signers");
+            }
+            let reference = Path::new(&rest[1]);
+            let Some((catalog_name, id)) = rest[1].split_once('/') else {
+                usage_bail!("use `wayexpand pack update <catalog>/<pack-id>`");
+            };
+            let catalog = super::library::resolve_registered_catalog(Path::new(catalog_name))?
+                .ok_or_else(|| {
+                    usage_error("pack update short references require a registered catalog")
+                })?;
+            let candidate =
+                super::library::resolve_registered_reference(reference)?.ok_or_else(|| {
+                    usage_error("pack update requires a registered `catalog/pack-id` reference")
+                })?;
+            let candidate_id = wayexpand_core::inspect_pack(&candidate)
+                .map_err(|error| config_error(format!("catalog pack is invalid: {error}")))?
+                .manifest
+                .id;
+            if candidate_id != id {
+                bail!("pack reference does not match the candidate manifest id");
+            }
+            return super::pack_lock::update_command(
+                &catalog,
+                id,
+                expected_fingerprint.as_deref(),
+                allow_actions,
+                signers_override,
+            );
         }
         (Some("update"), 3) => {
             if key.is_some() || replace || allow_downgrade || requested_json {
@@ -2097,7 +2131,17 @@ pub(crate) fn pack_command(args: Args) -> Result<()> {
             wayexpand_core::trusted_signers_file(signers)
                 .map_err(|error| config_error(format!("pack signer trust is invalid: {error}")))?;
         }
-        let catalog = resolve_pack_path(Path::new(&rest[1]));
+        let requested_catalog = Path::new(&rest[1]);
+        let registered_catalog = super::library::resolve_registered_catalog(requested_catalog)?;
+        // A bare word is the common search form, even if a same-named
+        // directory happens to exist in the current working directory. Use
+        // `./catalog` or an absolute path when the intended argument is a
+        // local catalog.
+        if rest.len() == 2 && !rest[1].contains('/') && registered_catalog.is_none() {
+            search_registered_pack_catalogs(&rest[1], signers, requested_json)?;
+            return Ok(());
+        }
+        let catalog = registered_catalog.unwrap_or_else(|| resolve_pack_path(requested_catalog));
         let query = rest.get(2).map(String::as_str).unwrap_or_default();
         search_pack_catalog(&catalog, query, signers, requested_json)?;
         return Ok(());
@@ -2126,7 +2170,23 @@ pub(crate) fn pack_command(args: Args) -> Result<()> {
     }
     let requested_path = PathBuf::from(path);
     let path = match action.as_str() {
-        "inspect" | "verify" | "sign" | "import" | "install" => resolve_pack_path(&requested_path),
+        "inspect" => {
+            if requested_path.exists() {
+                resolve_pack_path(&requested_path)
+            } else {
+                super::library::resolve_registered_reference(&requested_path)?
+                    .unwrap_or_else(|| resolve_pack_path(&requested_path))
+            }
+        }
+        "verify" | "sign" | "import" => resolve_pack_path(&requested_path),
+        "install" => {
+            if requested_path.exists() {
+                resolve_pack_path(&requested_path)
+            } else {
+                super::library::resolve_registered_reference(&requested_path)?
+                    .unwrap_or_else(|| resolve_pack_path(&requested_path))
+            }
+        }
         _ => requested_path.clone(),
     };
     let trust = super::pack_trust::PackTrust::load(signers_override)?;
@@ -2436,6 +2496,111 @@ pub(crate) fn pack_command(args: Args) -> Result<()> {
         }
         _ => usage_bail!("{USAGE}"),
     }
+    Ok(())
+}
+
+fn search_registered_pack_catalogs(query: &str, signers: &Path, json_output: bool) -> Result<()> {
+    let libraries = super::library::registered_library_paths()?;
+    if libraries.is_empty() {
+        if json_output {
+            println!(
+                "{}",
+                serde_json::json!({"query": query, "sources": [], "packs": []})
+            );
+        } else {
+            println!("No shared catalogs are registered. Add one with `wayexpand library add <git-url>`. ");
+        }
+        return Ok(());
+    }
+    if !json_output {
+        println!(
+            "Searching {} registered catalog(s); results are untrusted until reviewed:",
+            libraries.len()
+        );
+        for (name, catalog) in libraries {
+            println!("\n{name}:");
+            search_pack_catalog(&catalog, query, signers, false)?;
+        }
+        return Ok(());
+    }
+
+    let normalized_query = query.trim().to_lowercase();
+    let mut sources = Vec::new();
+    let mut all_packs = Vec::new();
+    let signature_check_started = std::time::Instant::now();
+    let signature_check_limit = std::time::Duration::from_secs(30);
+    for (name, catalog) in libraries {
+        let scan = scan_pack_catalog(&catalog)?;
+        let pack_root = scan.root.clone();
+        let mut packs = Vec::new();
+        for (path, inspection) in scan.packs {
+            if !pack_matches_query(&inspection, &normalized_query) {
+                continue;
+            }
+            let signature = if signature_check_started.elapsed() >= signature_check_limit {
+                serde_json::json!({
+                    "state": "unverified",
+                    "reason": "catalog signature verification time budget reached"
+                })
+            } else {
+                match wayexpand_core::verify_pack_signature(&path, signers) {
+                    Ok(signer) => serde_json::json!({"state": "verified", "signer": signer}),
+                    Err(wayexpand_core::PackError::Unsigned) => {
+                        serde_json::json!({"state": "unsigned"})
+                    }
+                    Err(error) => {
+                        serde_json::json!({"state": "unverified", "reason": error.to_string()})
+                    }
+                }
+            };
+            let relative_path = path.strip_prefix(&pack_root).unwrap_or(&path);
+            let pack = serde_json::json!({
+                "source": name.clone(),
+                "id": inspection.manifest.id,
+                "version": inspection.manifest.version,
+                "name": inspection.manifest.name,
+                "publisher": inspection.manifest.publisher,
+                "description": inspection.manifest.description,
+                "license": inspection.manifest.license,
+                "attribution": inspection.manifest.attribution,
+                "maintainer": inspection.manifest.maintainer,
+                "compatibility": inspection.manifest.compatibility,
+                "risk": inspection.manifest.risk,
+                "review": inspection.manifest.review,
+                "allowed_actions": inspection.manifest.allowed_actions,
+                "signature": signature,
+                "path": relative_path.display().to_string(),
+                "required_capabilities": inspection.required_capabilities,
+                "commands": inspection.command_count,
+                "hotkeys": inspection.hotkey_count,
+            });
+            packs.push(pack.clone());
+            all_packs.push(pack);
+        }
+        packs.sort_by(|left: &serde_json::Value, right: &serde_json::Value| {
+            left["id"].as_str().cmp(&right["id"].as_str())
+        });
+        sources.push(serde_json::json!({
+            "name": name,
+            "invalid_candidates": scan.invalid,
+            "packs": packs,
+        }));
+    }
+    all_packs.sort_by(|left: &serde_json::Value, right: &serde_json::Value| {
+        left["source"]
+            .as_str()
+            .cmp(&right["source"].as_str())
+            .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+    });
+    println!(
+        "{}",
+        serde_json::json!({
+            "query": query,
+            "signers_file": signers.display().to_string(),
+            "sources": sources,
+            "packs": all_packs,
+        })
+    );
     Ok(())
 }
 

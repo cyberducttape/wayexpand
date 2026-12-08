@@ -159,7 +159,10 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
         "recommended" => Ok(recommended_setup_backend(capabilities, policy).backend),
         "maximum" => {
             if !capabilities.has_dev_input && !capabilities.dev_input_permission_required {
-                bail!("Maximum compatibility needs a detected, readable /dev/input keyboard. No permission-blocked input nodes were found; connect a keyboard and run `wayexpand doctor` again.")
+                if capabilities.dev_input_detection_incomplete {
+                    bail!("WX-EVDEV-DEVICE-DETECTION-INCOMPLETE: WayExpand could not identify an inaccessible input device using keyboard or seat metadata. It will not recommend changing permissions from incomplete information. Check `/sys/class/input` and `/run/udev/data`, then run `wayexpand doctor` again.")
+                }
+                bail!("Maximum compatibility needs a detected, readable keyboard on this seat. WayExpand could not confirm one, so it will not recommend changing permissions yet. Check the keyboard and device-metadata diagnosis with `wayexpand doctor`.")
             }
             if !wayexpand_backend_selection::raw_evdev_layout_available(
                 capabilities.compositor,
@@ -371,6 +374,63 @@ pub(crate) fn require_evdev_consent(next_step: &str) -> Result<()> {
         )
     })?;
     require_evdev_consent_at(&marker, next_step)
+}
+
+/// Persist a user's explicit authorization for global raw keyboard capture.
+/// Callers must obtain consent separately; this helper only records that
+/// decision for the systemd unit's ConditionPathExists gate.
+pub(crate) fn record_evdev_consent() -> Result<()> {
+    let marker = evdev_consent_marker()
+        .ok_or_else(|| anyhow::anyhow!("WX-EVDEV-CONSENT-RECORD-FAILED: HOME is not set"))?;
+    record_evdev_consent_at(&marker)
+}
+
+fn record_evdev_consent_at(marker: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent = marker.parent().ok_or_else(|| {
+        anyhow::anyhow!("WX-EVDEV-CONSENT-RECORD-FAILED: consent path has no parent")
+    })?;
+    std::fs::create_dir_all(parent).map_err(|error| {
+        anyhow::anyhow!(
+            "WX-EVDEV-CONSENT-RECORD-FAILED: could not prepare consent directory: {error}"
+        )
+    })?;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    match options.open(marker) {
+        Ok(file) => {
+            file.sync_all().map_err(|error| {
+                anyhow::anyhow!(
+                    "WX-EVDEV-CONSENT-RECORD-FAILED: could not persist consent: {error}"
+                )
+            })?;
+            std::fs::File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| {
+                    anyhow::anyhow!("WX-EVDEV-CONSENT-RECORD-FAILED: could not persist consent directory: {error}")
+                })?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(marker).map_err(|error| {
+                anyhow::anyhow!(
+                    "WX-EVDEV-CONSENT-RECORD-FAILED: could not inspect existing consent: {error}"
+                )
+            })?;
+            if !metadata.file_type().is_file()
+                || metadata.uid() != unsafe { libc::getuid() }
+                || metadata.mode() & 0o077 != 0
+            {
+                anyhow::bail!("WX-EVDEV-CONSENT-RECORD-FAILED: existing consent marker is not a private file owned by this user");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            anyhow::bail!("WX-EVDEV-CONSENT-RECORD-FAILED: could not record consent: {error}")
+        }
+    }
 }
 
 fn require_evdev_consent_at(marker: &Path, next_step: &str) -> Result<()> {
@@ -603,6 +663,14 @@ fn start_route_service(
     }
 }
 
+const ROLLBACK_INCOMPLETE_GUIDANCE: &str = "WX-SETUP-ROLLBACK-INCOMPLETE-001: Do not switch routes again yet. Run `wayexpand setup --recover`, then `wayexpand doctor`. If recovery still fails, open Setup Recovery in WayExpand and share its diagnostic report.";
+
+fn rollback_incomplete_error(original: &anyhow::Error, rollback: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{original:#}; additionally, setup could not verify that all changes were undone: {rollback:#}. {ROLLBACK_INCOMPLETE_GUIDANCE}"
+    )
+}
+
 fn roll_back_cancelled(
     transaction: crate::setup_transaction::RouteTransaction,
     original: anyhow::Error,
@@ -613,7 +681,7 @@ fn roll_back_cancelled(
             Ok(crate::setup_transaction::RollbackOutcome::Restored) => Err(original).context(
                 "setup undid its changes: the previous WayExpand services and systemd user environment were restored",
             ),
-            Err(rollback) => bail!("{original:#}; additionally, setup could not fully undo its changes: {rollback:#}. Inspect `systemctl --user status` before retrying"),
+            Err(rollback) => Err(rollback_incomplete_error(&original, &rollback)),
         }
     }
 }
@@ -661,7 +729,8 @@ pub(crate) fn expected_setup_route_with_backend(
 #[cfg(test)]
 mod timeout_tests {
     use super::{
-        require_evdev_consent_at, setup_command_timeout, verify_route_trial, EVDEV_CONSENT_REQUIRED,
+        record_evdev_consent_at, require_evdev_consent_at, setup_command_timeout,
+        verify_route_trial, EVDEV_CONSENT_REQUIRED,
     };
     use std::time::Duration;
 
@@ -712,6 +781,26 @@ mod timeout_tests {
     }
 
     #[test]
+    fn explicit_raw_capture_consent_is_private_durable_and_idempotent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-consent-record-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let marker = directory.join("wayexpand/evdev-sensitive-fields-ack");
+        record_evdev_consent_at(&marker).unwrap();
+        let metadata = std::fs::symlink_metadata(&marker).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        record_evdev_consent_at(&marker).unwrap();
+        assert!(require_evdev_consent_at(&marker, "test setup").is_ok());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn setup_trial_commits_only_an_exactly_verified_result() {
         let mut received_trigger = None;
         verify_route_trial(";;hello", |trigger| {
@@ -755,5 +844,20 @@ mod timeout_tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("synthetic desktop test failure"));
+    }
+
+    #[test]
+    fn incomplete_setup_rollback_names_the_guided_recovery_path() {
+        let error = super::rollback_incomplete_error(
+            &anyhow::anyhow!("service start failed"),
+            &anyhow::anyhow!("old session environment could not be restored"),
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("service start failed"));
+        assert!(message.contains("old session environment could not be restored"));
+        assert!(message.contains("WX-SETUP-ROLLBACK-INCOMPLETE-001"));
+        assert!(message.contains("wayexpand setup --recover"));
+        assert!(message.contains("wayexpand doctor"));
+        assert!(!message.contains("systemctl"));
     }
 }

@@ -217,6 +217,14 @@ fn focused_app_diagnostic(
     }
 }
 
+fn focused_app_diagnostic_for_cli(
+    matching_status: &str,
+    focus: &FocusedAppScopeStatus,
+) -> Option<(&'static str, String)> {
+    focused_app_diagnostic(matching_status, focus)
+        .map(|(problem_id, action)| (problem_id, runnable_cli_suggestion(action)))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DesktopTestResult {
     Verified,
@@ -233,11 +241,16 @@ struct DesktopTestOptions {
     controlled_client: bool,
 }
 
+fn desktop_test_target_description(application_class: Option<String>) -> String {
+    application_class
+        .map(|application_class| format!("user-reported {}", application_class.trim()))
+        .unwrap_or_else(|| "the focused application".into())
+}
+
 /// Keep recovery commands usable when this CLI was launched by absolute path
 /// because its install directory is not on PATH.
 fn runnable_cli_suggestion(suggestion: &str) -> String {
-    let cli = crate::commands::install::make_cli_command_runnable("wayexpand".into());
-    suggestion.replace("`wayexpand ", &format!("`{cli} "))
+    crate::commands::runnable_cli_suggestion(suggestion)
 }
 
 pub(crate) fn debug_command(args: Args) -> Result<()> {
@@ -333,7 +346,7 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
         }
     }
     if !values.is_empty() {
-        bail!("usage: wayexpand debug [--json] [--trigger TEXT] [--live [--seconds 1..300]] | --focused-app-id [--json] | --test [TRIGGER] [--controlled-client] [--application-class CLASS --focus-confirmed [--observe-only]]");
+        bail!("usage: wayexpand debug [--json] [--details] [--trigger TEXT] [--live [--seconds 1..300]] | --focused-app-id [--json] | --test [TRIGGER] [--controlled-client] [--application-class CLASS] [--focus-confirmed [--observe-only]]");
     }
     if focused_app_id {
         if live
@@ -380,7 +393,7 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
                 focus.daemon_schema_compatible,
             )
         };
-        let diagnostic = focused_app_diagnostic(matching_status, &focus);
+        let diagnostic = focused_app_diagnostic_for_cli(matching_status, &focus);
         let identity_is_trusted = focus.daemon_status_trusted == Some(true);
         let focused_process_executable = identity_is_trusted
             .then(|| process_executable_from_app_identity(app_id))
@@ -416,8 +429,8 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
                     "window_tracker_identity_source": focus.window_tracker_identity_source.as_deref().filter(|_| identity_is_trusted),
                     "window_process_identity_state": focus.window_process_identity_state.as_deref().filter(|_| identity_is_trusted),
                     "matching_status": matching_status,
-                    "problem_id": diagnostic.map(|(id, _)| id),
-                    "suggested_action": diagnostic.map(|(_, action)| action),
+                    "problem_id": diagnostic.as_ref().map(|(id, _)| id),
+                    "suggested_action": diagnostic.as_ref().map(|(_, action)| action),
                 })
             );
         } else if matches!(
@@ -568,7 +581,8 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
         )
         .map(|_| ());
     }
-    let report = crate::diagnostics::collect(trigger.as_deref());
+    let mut report = crate::diagnostics::collect(trigger.as_deref());
+    crate::commands::make_report_actions_runnable(&mut report);
     if json && live {
         println!("{}", serde_json::to_string(&report)?);
     } else {
@@ -613,11 +627,8 @@ fn validate_desktop_test_options(
     {
         bail!("desktop-test options apply only to --test");
     }
-    if focus_confirmed != application_class.is_some() {
-        bail!("--focus-confirmed and --application-class must be provided together");
-    }
     if observe_only && !focus_confirmed {
-        bail!("--observe-only requires an explicit --application-class and --focus-confirmed");
+        bail!("--observe-only requires --focus-confirmed");
     }
     if let Some(application_class) = application_class {
         if application_class.trim().is_empty()
@@ -916,20 +927,11 @@ fn desktop_test_for(
     ));
     println!("\nReview the expected text with `{preview_command}` first.");
     println!("This test types the configured replacement into the focused application when you type {trigger:?}.");
-    let application_class = if let Some(application_class) = options.application_class.as_deref() {
-        application_class.trim().to_owned()
-    } else {
-        print!(
-            "Target application class (GTK/Qt/Electron/terminal/browser/remote/sandboxed/other): "
-        );
-        io::stdout().flush()?;
-        let mut application_class = String::new();
-        io::stdin().read_line(&mut application_class)?;
-        application_class.trim().to_owned()
-    };
-    if application_class.is_empty() || application_class.chars().any(char::is_control) {
-        bail!("enter a non-empty application class without control characters");
-    }
+    // This is a diagnostic label, not verification evidence. Requiring users
+    // to classify toolkits or sandbox types adds friction without changing the
+    // test's safety or result. The focused target is enough for the default
+    // flow; advanced callers can still provide an explicit label.
+    let test_target = desktop_test_target_description(options.application_class);
     if !options.focus_confirmed {
         print!("Focus a disposable text field, then continue? [y/N] ");
         io::stdout().flush()?;
@@ -1056,7 +1058,7 @@ fn desktop_test_for(
         println!("DESKTOP TEST RESULT: UNCERTAIN OUTPUT");
         println!(
             "Test scope: {}; result requires manual review.",
-            application_class
+            test_target
         );
         return Ok(DesktopTestResult::Failed);
     }
@@ -1072,15 +1074,15 @@ fn desktop_test_for(
     io::stdin().read_line(&mut answer)?;
     let verified = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
     println!(
-        "Replacement [{test_id}]: {} — application class reported by user: {}",
+        "Replacement [{test_id}]: {} — test target: {}",
         if verified {
             "PASS"
         } else {
             "FAIL / NEEDS REVIEW"
         },
-        application_class
+        test_target
     );
-    println!("Test scope: user-reported {} only. This does not certify other toolkits, terminals, browsers, remote sessions, or sandboxed apps.", application_class);
+    println!("Test scope: {test_target} only. This does not certify other toolkits, terminals, browsers, remote sessions, or sandboxed apps.");
     println!(
         "DESKTOP TEST RESULT: {}",
         if verified {
@@ -1182,12 +1184,25 @@ fn diagnostic_test_id() -> String {
 
 #[cfg(test)]
 mod desktop_test_option_tests {
-    use super::validate_desktop_test_options;
+    use super::{desktop_test_target_description, validate_desktop_test_options};
 
     #[test]
-    fn observe_only_requires_a_test_class_and_explicit_focus_acknowledgment() {
+    fn real_app_test_does_not_require_a_toolkit_classification() {
+        assert_eq!(
+            desktop_test_target_description(None),
+            "the focused application"
+        );
+        assert_eq!(
+            desktop_test_target_description(Some("browser".into())),
+            "user-reported browser"
+        );
+        assert!(validate_desktop_test_options(true, None, false, false, false).is_ok());
+    }
+
+    #[test]
+    fn observe_only_requires_explicit_focus_acknowledgment() {
         assert!(validate_desktop_test_options(true, Some("GTK"), true, true, false).is_ok());
-        assert!(validate_desktop_test_options(true, None, true, true, false).is_err());
+        assert!(validate_desktop_test_options(true, None, true, true, false).is_ok());
         assert!(validate_desktop_test_options(true, Some("GTK"), false, true, false).is_err());
         assert!(validate_desktop_test_options(false, Some("GTK"), true, true, false).is_err());
         assert!(validate_desktop_test_options(true, None, false, false, true).is_ok());
@@ -1210,8 +1225,8 @@ mod desktop_test_option_tests {
 #[cfg(test)]
 mod focused_app_scope_tests {
     use super::{
-        focused_app_diagnostic, focused_app_matching_status, focused_app_scope_from_status,
-        FocusedAppScopeStatus,
+        focused_app_diagnostic, focused_app_diagnostic_for_cli, focused_app_matching_status,
+        focused_app_scope_from_status, FocusedAppScopeStatus,
     };
 
     #[test]
@@ -1227,6 +1242,16 @@ mod focused_app_scope_tests {
                 ..FocusedAppScopeStatus::default()
             }
         );
+    }
+
+    #[test]
+    fn focused_app_cli_remediation_uses_the_same_runnable_command_resolver() {
+        let focus = FocusedAppScopeStatus::default();
+        let (_, action) = focused_app_diagnostic_for_cli("daemon_build_unverified", &focus)
+            .expect("unverified daemon needs actionable guidance");
+        let (_, original) = focused_app_diagnostic("daemon_build_unverified", &focus).unwrap();
+        assert_eq!(action, super::runnable_cli_suggestion(original));
+        assert!(action.contains("upgrade --check"));
     }
 
     #[test]

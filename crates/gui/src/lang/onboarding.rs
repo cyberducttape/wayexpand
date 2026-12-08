@@ -9,15 +9,33 @@ impl Strings {
         picker_available: bool,
     ) -> &'static str {
         match (self.lang, clipboard_allowed, picker_available) {
-            (Language::English, true, true) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Quick Picker is ready for copy and paste; use Retry desktop checks below to restore setup.",
-            (Language::German, true, true) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Der Schnellwähler ist zum Kopieren und Einfügen bereit. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“, um die Einrichtung fortzusetzen.",
-            (Language::Indonesian, true, true) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Quick Picker siap untuk menyalin dan menempel; pilih Coba lagi pemeriksaan desktop di bawah untuk memulihkan penyiapan.",
-            (Language::English, true, false) => "Desktop checks are unavailable, so automatic typing cannot be assessed. Copying is allowed; add an eligible snippet or retry desktop checks below.",
-            (Language::German, true, false) => "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Das Kopieren ist erlaubt; fügen Sie ein geeignetes Snippet hinzu oder wiederholen Sie unten die Desktop-Prüfungen.",
-            (Language::Indonesian, true, false) => "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Penyalinan diizinkan; tambahkan cuplikan yang memenuhi syarat atau coba lagi pemeriksaan desktop di bawah.",
-            (Language::English, false, _) => "The current policy blocks copying and pasting, so Quick Picker is unavailable. Retry desktop checks below or ask your administrator.",
-            (Language::German, false, _) => "Die aktuelle Richtlinie verhindert das Kopieren und Einfügen, daher ist der Schnellwähler nicht verfügbar. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“ oder wenden Sie sich an die Administration.",
-            (Language::Indonesian, false, _) => "Kebijakan saat ini melarang penyalinan dan penempelan, sehingga Quick Picker tidak tersedia. Pilih Coba lagi pemeriksaan desktop di bawah atau hubungi administrator.",
+            (Language::English, true, true) => {
+                "Desktop checks are unavailable, so automatic typing cannot be assessed. Quick Picker is ready for copy and paste; use Retry desktop checks below to restore setup."
+            }
+            (Language::German, true, true) => {
+                "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Der Schnellwähler ist zum Kopieren und Einfügen bereit. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“, um die Einrichtung fortzusetzen."
+            }
+            (Language::Indonesian, true, true) => {
+                "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Quick Picker siap untuk menyalin dan menempel; pilih Coba lagi pemeriksaan desktop di bawah untuk memulihkan penyiapan."
+            }
+            (Language::English, true, false) => {
+                "Desktop checks are unavailable, so automatic typing cannot be assessed. Copying is allowed; add an eligible snippet or retry desktop checks below."
+            }
+            (Language::German, true, false) => {
+                "Die Desktop-Prüfungen sind nicht verfügbar, daher kann die automatische Eingabe nicht beurteilt werden. Das Kopieren ist erlaubt; fügen Sie ein geeignetes Snippet hinzu oder wiederholen Sie unten die Desktop-Prüfungen."
+            }
+            (Language::Indonesian, true, false) => {
+                "Pemeriksaan desktop tidak tersedia, sehingga pengetikan otomatis tidak dapat dinilai. Penyalinan diizinkan; tambahkan cuplikan yang memenuhi syarat atau coba lagi pemeriksaan desktop di bawah."
+            }
+            (Language::English, false, _) => {
+                "The current policy blocks copying and pasting, so Quick Picker is unavailable. Retry desktop checks below or ask your administrator."
+            }
+            (Language::German, false, _) => {
+                "Die aktuelle Richtlinie verhindert das Kopieren und Einfügen, daher ist der Schnellwähler nicht verfügbar. Wählen Sie unten „Desktop-Prüfungen erneut versuchen“ oder wenden Sie sich an die Administration."
+            }
+            (Language::Indonesian, false, _) => {
+                "Kebijakan saat ini melarang penyalinan dan penempelan, sehingga Quick Picker tidak tersedia. Pilih Coba lagi pemeriksaan desktop di bawah atau hubungi administrator."
+            }
         }
     }
 
@@ -35,31 +53,61 @@ impl Strings {
         clipboard_allowed: bool,
     ) -> &'static str {
         match (self.lang, quick_picker_available, clipboard_allowed) {
-            (Language::English, true, _) => "Your snippet library and the rest of WayExpand remain available. Use Quick Picker above to copy and paste, or review desktop compatibility details below.",
-            (Language::German, true, _) => "Ihre Snippet-Bibliothek und die übrigen WayExpand-Funktionen bleiben verfügbar. Verwenden Sie oben den Schnellwähler zum Kopieren und Einfügen oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
-            (Language::Indonesian, true, _) => "Pustaka cuplikan dan fitur WayExpand lainnya tetap tersedia. Gunakan Quick Picker di atas untuk menyalin dan menempel, atau periksa detail kompatibilitas desktop di bawah.",
-            (Language::English, false, true) => "Add or import a snippet, or review the desktop compatibility details below.",
-            (Language::German, false, true) => "Fügen Sie ein Snippet hinzu oder importieren Sie eines, oder prüfen Sie unten die Desktop-Kompatibilitätsdetails.",
-            (Language::Indonesian, false, true) => "Tambahkan atau impor cuplikan, atau periksa detail kompatibilitas desktop di bawah.",
-            (Language::English, false, false) => "Current policy blocks copying. Ask your administrator to enable an approved option; your snippet library remains available.",
-            (Language::German, false, false) => "Die aktuelle Richtlinie verhindert das Kopieren. Bitten Sie die Administration um eine genehmigte Option; Ihre Snippet-Bibliothek bleibt verfügbar.",
-            (Language::Indonesian, false, false) => "Kebijakan saat ini memblokir penyalinan. Minta administrator mengaktifkan opsi yang disetujui; pustaka cuplikan Anda tetap tersedia.",
+            (Language::English, true, _) => {
+                "Your snippet library and the rest of WayExpand remain available. Use Quick Picker above to copy and paste, or review desktop compatibility details below."
+            }
+            (Language::German, true, _) => {
+                "Ihre Snippet-Bibliothek und die übrigen WayExpand-Funktionen bleiben verfügbar. Verwenden Sie oben den Schnellwähler zum Kopieren und Einfügen oder prüfen Sie unten die Desktop-Kompatibilitätsdetails."
+            }
+            (Language::Indonesian, true, _) => {
+                "Pustaka cuplikan dan fitur WayExpand lainnya tetap tersedia. Gunakan Quick Picker di atas untuk menyalin dan menempel, atau periksa detail kompatibilitas desktop di bawah."
+            }
+            (Language::English, false, true) => {
+                "Add or import a snippet, or review the desktop compatibility details below."
+            }
+            (Language::German, false, true) => {
+                "Fügen Sie ein Snippet hinzu oder importieren Sie eines, oder prüfen Sie unten die Desktop-Kompatibilitätsdetails."
+            }
+            (Language::Indonesian, false, true) => {
+                "Tambahkan atau impor cuplikan, atau periksa detail kompatibilitas desktop di bawah."
+            }
+            (Language::English, false, false) => {
+                "Current policy blocks copying. Ask your administrator to enable an approved option; your snippet library remains available."
+            }
+            (Language::German, false, false) => {
+                "Die aktuelle Richtlinie verhindert das Kopieren. Bitten Sie die Administration um eine genehmigte Option; Ihre Snippet-Bibliothek bleibt verfügbar."
+            }
+            (Language::Indonesian, false, false) => {
+                "Kebijakan saat ini memblokir penyalinan. Minta administrator mengaktifkan opsi yang disetujui; pustaka cuplikan Anda tetap tersedia."
+            }
         }
     }
 
     pub(crate) fn status_picker_focus_unconfirmed(&self) -> &'static str {
         match self.lang {
-            Language::English => "Quick Picker may be open in another window, but WayExpand could not confirm it came to the front. Switch to it before finishing copy-only setup.",
-            Language::German => "Der Schnellwähler ist möglicherweise in einem anderen Fenster geöffnet, aber WayExpand konnte nicht bestätigen, dass er in den Vordergrund kam. Wechseln Sie zu ihm, bevor Sie die Nur-Kopieren-Einrichtung abschließen.",
-            Language::Indonesian => "Quick Picker mungkin terbuka di jendela lain, tetapi WayExpand tidak dapat memastikan jendela tersebut tampil di depan. Beralihlah ke sana sebelum menyelesaikan penyiapan salin-saja.",
+            Language::English => {
+                "Quick Picker may be open in another window, but WayExpand could not confirm it came to the front. Switch to it before finishing copy-only setup."
+            }
+            Language::German => {
+                "Der Schnellwähler ist möglicherweise in einem anderen Fenster geöffnet, aber WayExpand konnte nicht bestätigen, dass er in den Vordergrund kam. Wechseln Sie zu ihm, bevor Sie die Nur-Kopieren-Einrichtung abschließen."
+            }
+            Language::Indonesian => {
+                "Quick Picker mungkin terbuka di jendela lain, tetapi WayExpand tidak dapat memastikan jendela tersebut tampil di depan. Beralihlah ke sana sebelum menyelesaikan penyiapan salin-saja."
+            }
         }
     }
 
     pub(crate) fn setup_outcome_not_saved(&self) -> &'static str {
         match self.lang {
-            Language::English => "The setup outcome could not be saved and may be asked again after restart.",
-            Language::German => "Das Einrichtungsergebnis konnte nicht gespeichert werden und wird nach einem Neustart möglicherweise erneut abgefragt.",
-            Language::Indonesian => "Hasil penyiapan tidak dapat disimpan dan mungkin akan ditanyakan lagi setelah dimulai ulang.",
+            Language::English => {
+                "The setup outcome could not be saved and may be asked again after restart."
+            }
+            Language::German => {
+                "Das Einrichtungsergebnis konnte nicht gespeichert werden und wird nach einem Neustart möglicherweise erneut abgefragt."
+            }
+            Language::Indonesian => {
+                "Hasil penyiapan tidak dapat disimpan dan mungkin akan ditanyakan lagi setelah dimulai ulang."
+            }
         }
     }
 
@@ -200,18 +248,42 @@ impl Strings {
     pub(crate) fn form_field_error(&self, error: crate::app::FormFieldError) -> &'static str {
         use crate::app::FormFieldError as E;
         match (self.lang, error) {
-            (Language::English, E::InvalidName) => "Use a field name beginning with a lowercase letter, followed by lowercase letters, digits, or underscores (up to 64 characters).",
-            (Language::German, E::InvalidName) => "Verwenden Sie einen Feldnamen, der mit einem Kleinbuchstaben beginnt und danach nur Kleinbuchstaben, Ziffern oder Unterstriche enthält (bis zu 64 Zeichen).",
-            (Language::Indonesian, E::InvalidName) => "Gunakan nama kolom yang diawali huruf kecil, diikuti huruf kecil, angka, atau garis bawah (hingga 64 karakter).",
-            (Language::English, E::UnsafeDefault) => "The default contains characters that cannot be represented safely in a form marker.",
-            (Language::German, E::UnsafeDefault) => "Der Standardwert enthält Zeichen, die sich in einer Formularmarkierung nicht sicher darstellen lassen.",
-            (Language::Indonesian, E::UnsafeDefault) => "Nilai bawaan berisi karakter yang tidak dapat dinyatakan dengan aman dalam penanda formulir.",
-            (Language::English, E::InvalidChoices) => "Enter 2–32 safe dropdown choices separated by commas.",
-            (Language::German, E::InvalidChoices) => "Geben Sie 2–32 sichere Auswahlwerte ein, durch Kommas getrennt.",
-            (Language::Indonesian, E::InvalidChoices) => "Masukkan 2–32 pilihan dropdown yang aman, dipisahkan koma.",
-            (Language::English, E::DefaultNotAChoice) => "The dropdown default must exactly match one of its choices.",
-            (Language::German, E::DefaultNotAChoice) => "Der Standardwert muss genau einem der Auswahlwerte entsprechen.",
-            (Language::Indonesian, E::DefaultNotAChoice) => "Nilai bawaan dropdown harus sama persis dengan salah satu pilihannya.",
+            (Language::English, E::InvalidName) => {
+                "Use a field name beginning with a lowercase letter, followed by lowercase letters, digits, or underscores (up to 64 characters)."
+            }
+            (Language::German, E::InvalidName) => {
+                "Verwenden Sie einen Feldnamen, der mit einem Kleinbuchstaben beginnt und danach nur Kleinbuchstaben, Ziffern oder Unterstriche enthält (bis zu 64 Zeichen)."
+            }
+            (Language::Indonesian, E::InvalidName) => {
+                "Gunakan nama kolom yang diawali huruf kecil, diikuti huruf kecil, angka, atau garis bawah (hingga 64 karakter)."
+            }
+            (Language::English, E::UnsafeDefault) => {
+                "The default contains characters that cannot be represented safely in a form marker."
+            }
+            (Language::German, E::UnsafeDefault) => {
+                "Der Standardwert enthält Zeichen, die sich in einer Formularmarkierung nicht sicher darstellen lassen."
+            }
+            (Language::Indonesian, E::UnsafeDefault) => {
+                "Nilai bawaan berisi karakter yang tidak dapat dinyatakan dengan aman dalam penanda formulir."
+            }
+            (Language::English, E::InvalidChoices) => {
+                "Enter 2–32 safe dropdown choices separated by commas."
+            }
+            (Language::German, E::InvalidChoices) => {
+                "Geben Sie 2–32 sichere Auswahlwerte ein, durch Kommas getrennt."
+            }
+            (Language::Indonesian, E::InvalidChoices) => {
+                "Masukkan 2–32 pilihan dropdown yang aman, dipisahkan koma."
+            }
+            (Language::English, E::DefaultNotAChoice) => {
+                "The dropdown default must exactly match one of its choices."
+            }
+            (Language::German, E::DefaultNotAChoice) => {
+                "Der Standardwert muss genau einem der Auswahlwerte entsprechen."
+            }
+            (Language::Indonesian, E::DefaultNotAChoice) => {
+                "Nilai bawaan dropdown harus sama persis dengan salah satu pilihannya."
+            }
         }
     }
 }

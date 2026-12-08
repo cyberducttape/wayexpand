@@ -1016,6 +1016,7 @@ fn replacement_consent_state(
 /// Choose the first repair that can unblock setup, rather than always
 /// printing `setup --apply` when the first failed check requires a different
 /// command. This is also serialized for automation clients.
+#[derive(Clone, Copy)]
 struct SetupActionContext<'a> {
     activation_active: bool,
     setup_backend: &'a str,
@@ -1053,28 +1054,30 @@ fn setup_next_action(
             );
         }
     }
-    if let Some(check) = operational
-        .iter()
-        .find(|check| check.component == "evdev_capture_scope" && check.status != "pass")
-    {
-        if let Some(remediation) = check.evidence["remediation"].as_str() {
-            let safety_note = if check.evidence["problem_id"] == "WX-EVDEV-FOCUS-006" {
-                "Do not allowlist `kwin_wayland` or a window title. For immediate use, run `wayexpand-gui --picker --copy-only`, copy the snippet, and paste it in the target app."
-            } else if check.evidence["problem_id"] == "WX-EVDEV-SCOPE-001" {
-                "Only add a verified terminal application ID to `settings.terminal_apps`; use Quick Picker to copy and paste meanwhile."
-            } else {
-                "Follow the reported problem ID and suggested action; do not allowlist a compositor or window title. Use Quick Picker to copy and paste meanwhile."
-            };
-            return (
-                remediation.to_owned(),
-                format!(
-                    "{}. {safety_note}",
-                    check.detail.trim().trim_end_matches('.')
-                ),
-            );
+    if context.setup_backend == "evdev" {
+        if let Some(check) = operational
+            .iter()
+            .find(|check| check.component == "evdev_capture_scope" && check.status != "pass")
+        {
+            if let Some(remediation) = check.evidence["remediation"].as_str() {
+                let safety_note = if check.evidence["problem_id"] == "WX-EVDEV-FOCUS-006" {
+                    "Do not allowlist `kwin_wayland` or a window title. For immediate use, run `wayexpand-gui --picker --copy-only`, copy the snippet, and paste it in the target app."
+                } else if check.evidence["problem_id"] == "WX-EVDEV-SCOPE-001" {
+                    "Only add a verified terminal application ID to `settings.terminal_apps`; use Quick Picker to copy and paste meanwhile."
+                } else {
+                    "Follow the reported problem ID and suggested action; do not allowlist a compositor or window title. Use Quick Picker to copy and paste meanwhile."
+                };
+                return (
+                    remediation.to_owned(),
+                    format!(
+                        "{}. {safety_note}",
+                        check.detail.trim().trim_end_matches('.')
+                    ),
+                );
+            }
         }
     }
-    if terminal_match["status"] == "fail" {
+    if context.setup_backend == "evdev" && terminal_match["status"] == "fail" {
         if let Some(remediation) = terminal_match["remediation"].as_str() {
             return (
                 remediation.to_owned(),
@@ -1149,6 +1152,20 @@ fn setup_next_action(
 /// Make setup's copyable next-step commands work when the user launched the
 /// CLI by absolute path because its install directory is not on PATH.
 pub(crate) fn make_cli_command_runnable(command: String) -> String {
+    let Ok(current_executable) = env::current_exe() else {
+        return command;
+    };
+    let path_directories = env::var_os("PATH")
+        .map(|path| env::split_paths(&path).collect::<Vec<_>>())
+        .unwrap_or_default();
+    make_cli_command_runnable_from(command, &current_executable, &path_directories)
+}
+
+fn make_cli_command_runnable_from(
+    command: String,
+    current_executable: &Path,
+    path_directories: &[PathBuf],
+) -> String {
     let (binary, remainder) = if let Some(remainder) = command.strip_prefix("wayexpand ") {
         ("wayexpand", format!(" {remainder}"))
     } else if command == "wayexpand" {
@@ -1161,9 +1178,6 @@ pub(crate) fn make_cli_command_runnable(command: String) -> String {
         return command;
     };
 
-    let Ok(current_executable) = env::current_exe() else {
-        return command;
-    };
     let executable = if binary == "wayexpand" {
         if current_executable
             .file_name()
@@ -1172,23 +1186,23 @@ pub(crate) fn make_cli_command_runnable(command: String) -> String {
         {
             return command;
         }
-        current_executable
+        current_executable.to_path_buf()
     } else {
         let Some(directory) = current_executable.parent() else {
             return command;
         };
         directory.join(binary)
     };
-    if !executable.is_file() {
+    if !fs::metadata(&executable)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    {
         return command;
     }
 
     let canonical_executable = fs::canonicalize(&executable).unwrap_or_else(|_| executable.clone());
-    let available_by_name = env::var_os("PATH").is_some_and(|path| {
-        env::split_paths(&path).any(|directory| {
-            let candidate = directory.join(binary);
-            fs::canonicalize(candidate).is_ok_and(|candidate| candidate == canonical_executable)
-        })
+    let available_by_name = path_directories.iter().any(|directory| {
+        let candidate = directory.join(binary);
+        fs::canonicalize(candidate).is_ok_and(|candidate| candidate == canonical_executable)
     });
     if available_by_name {
         return command;
@@ -1223,7 +1237,7 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
     let first_run_test_available = first_run_test_trigger.is_some();
     let daemon_status_response = crate::doctor::status::read_daemon_status().ok();
     let configured_backend = daemon_status_response.as_deref().and_then(|response| {
-        crate::commands::system::existing_setup_backend_from_status(response, &policy)
+        crate::commands::system::existing_setup_backend_from_status(response, &policy, &caps)
     });
     let setup_backend = configured_backend.unwrap_or(recommendation.backend.as_str());
     let daemon_status = daemon_status_response
@@ -1831,6 +1845,51 @@ pub(crate) fn repair(args: Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn recovery_commands_resolve_cli_and_gui_beside_a_path_without_path() {
+        use std::{fs, path::PathBuf, time::SystemTime};
+
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "wayexpand-executable-path-{}-{unique}",
+            std::process::id()
+        ));
+        let install = root.join("Way Expand Install");
+        fs::create_dir_all(&install).unwrap();
+        let cli = install.join("wayexpand");
+        let gui = install.join("wayexpand-gui");
+        fs::write(&cli, "cli").unwrap();
+        fs::write(&gui, "gui").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&gui, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            super::make_cli_command_runnable_from("wayexpand doctor".into(), &cli, &[],),
+            format!("'{}' doctor", cli.display())
+        );
+        assert_eq!(
+            super::make_cli_command_runnable_from("wayexpand-gui --picker".into(), &cli, &[],),
+            format!("'{}' --picker", gui.display())
+        );
+        assert_eq!(
+            super::make_cli_command_runnable_from(
+                "wayexpand doctor".into(),
+                &cli,
+                &[PathBuf::from(&install)],
+            ),
+            "wayexpand doctor"
+        );
+        fs::set_permissions(&gui, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            super::make_cli_command_runnable_from("wayexpand-gui --picker".into(), &cli, &[],),
+            "wayexpand-gui --picker"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn setup_check_rows_fit_80_columns_and_align_their_details() {
         let short = super::check_row("pass", "cli", "/usr/bin/wayexpand");
         assert_eq!(short, "  PASS            cli — /usr/bin/wayexpand\n");
@@ -1946,6 +2005,69 @@ mod tests {
         );
         assert_eq!(command, "wayexpand setup --backend evdev --apply");
         assert!(reason.contains("Activate the evdev route"));
+    }
+
+    #[test]
+    fn setup_check_does_not_prioritize_evdev_focus_over_an_active_ibus_route() {
+        let operational = [readiness_check(
+            "evdev_capture_scope",
+            "unavailable",
+            "KWin did not identify the focused client application",
+            serde_json::json!({
+                "problem_id":"WX-EVDEV-FOCUS-006",
+                "remediation":"wayexpand debug --focused-app-id --json",
+            }),
+        )];
+        let context = SetupActionContext {
+            activation_active: true,
+            setup_backend: "ibus",
+            recommendation_backend: "ibus",
+            first_run_test_command: Some("wayexpand debug --test ';;hello'"),
+        };
+
+        let (command, reason) = setup_next_action(
+            &[],
+            &operational,
+            &serde_json::json!({"status":"pass"}),
+            true,
+            true,
+            context,
+        );
+
+        assert_eq!(command, "wayexpand debug --test ';;hello'");
+        assert!(reason.contains("selected input route is already running"));
+        assert!(!reason.contains("KWin"));
+
+        let blocked_terminal_match = serde_json::json!({
+            "status":"fail",
+            "remediation":"wayexpand debug --focused-app-id --json",
+            "detail":"terminal-only matching is blocked for the current focus",
+        });
+        let (command, reason) = setup_next_action(
+            &[],
+            &operational,
+            &blocked_terminal_match,
+            true,
+            true,
+            context,
+        );
+        assert_eq!(command, "wayexpand debug --test ';;hello'");
+        assert!(reason.contains("selected input route is already running"));
+        assert!(!reason.contains("terminal-only matching"));
+
+        let (command, reason) = setup_next_action(
+            &[],
+            &operational,
+            &blocked_terminal_match,
+            true,
+            true,
+            SetupActionContext {
+                setup_backend: "evdev",
+                ..context
+            },
+        );
+        assert_eq!(command, "wayexpand debug --focused-app-id --json");
+        assert!(reason.contains("Do not allowlist `kwin_wayland`"));
     }
 
     #[test]

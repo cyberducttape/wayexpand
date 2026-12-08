@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 mod files;
 #[cfg(test)]
 use files::{event_requests_rescan, WatchFilter};
@@ -11,11 +11,11 @@ use std::{
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
-    io::Read,
+    io::{Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, TryRecvError},
         Arc, Mutex, OnceLock,
     },
@@ -287,7 +287,7 @@ fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildR
             continue;
         }
         let (config, _) = loaded.map_err(BuildFailure::Load)?;
-        let config_fingerprint = fingerprint_config(&config).map_err(BuildFailure::Load)?;
+        let config_fingerprint = fingerprint_config(&config, path).map_err(BuildFailure::Load)?;
         let expansions = config.expansion.len();
         let enabled_expansions = config
             .expansion
@@ -323,23 +323,19 @@ fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildR
     unreachable!("fleet consistency loop returns or fails on every attempt")
 }
 
-fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
+fn fingerprint_config(config: &Config, config_path: &Path) -> anyhow::Result<String> {
+    let serialized = serde_json::to_vec(config)?;
+    let key = persistent_fingerprint_key(&fingerprint_key_path(config_path)?)?;
+    Ok(fingerprint_config_with_key(&serialized, &key))
+}
+
+fn fingerprint_config_with_key(serialized: &[u8], key: &[u8; 32]) -> String {
     use sha2::Digest;
     use std::fmt::Write as _;
-    static FINGERPRINT_KEY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
-    let key = FINGERPRINT_KEY.get_or_init(|| {
-        let mut key = [0; 32];
-        getrandom::fill(&mut key)
-            .map(|()| key)
-            .map_err(|error| error.to_string())
-    });
-    let key = key
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("could not initialize config fingerprint: {error}"))?;
-    let serialized = serde_json::to_vec(config)?;
     // HMAC keeps status diagnostics from becoming an offline dictionary oracle
-    // for short snippets or other low-entropy private config values. The
-    // random key is process-local, matching the daemon-instance trial scope.
+    // for short snippets or other low-entropy private config values. The key
+    // is stored per user so a daemon restart does not change configuration
+    // identity; daemon_instance_id separately binds insertion-test evidence.
     let mut inner = [0x36; 64];
     let mut outer = [0x5c; 64];
     for (index, byte) in key.iter().enumerate() {
@@ -348,6 +344,7 @@ fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
     }
     let mut inner_hash = sha2::Sha256::new();
     inner_hash.update(inner);
+    inner_hash.update(b"wayexpand-config-fingerprint:v1\0");
     inner_hash.update(serialized);
     let inner_digest = inner_hash.finalize();
     let mut outer_hash = sha2::Sha256::new();
@@ -358,7 +355,182 @@ fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
     for byte in digest {
         let _ = write!(encoded, "{byte:02x}");
     }
-    Ok(format!("sha256:{encoded}"))
+    format!("hmac-sha256:v1:{encoded}")
+}
+
+/// Keep the key in a stable account-home location rather than a session or
+/// configurable XDG directory. Setup recovery can run with a different
+/// graphical-session environment, but must still compare the same config.
+fn fingerprint_key_path(config_path: &Path) -> anyhow::Result<PathBuf> {
+    #[cfg(test)]
+    {
+        let parent = config_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("test config path has no parent"))?;
+        Ok(parent.join(".wayexpand-test-private/config-fingerprint.key"))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = config_path;
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let home = password_database_home(uid)
+            .ok_or_else(|| anyhow::anyhow!("cannot locate the user's home for config identity"))?;
+        Ok(home.join(".local/state/wayexpand/config-fingerprint.key"))
+    }
+}
+
+#[cfg(not(test))]
+fn password_database_home(uid: libc::uid_t) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: passwd is plain data filled in by getpwuid_r.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut();
+    // SAFETY: every pointer refers to storage that outlives the call.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() || entry.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: getpwuid_r succeeded, so pw_dir is a NUL-terminated string in buffer.
+    let home = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+    let home = PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes()));
+    home.is_absolute().then_some(home)
+}
+
+fn persistent_fingerprint_key(path: &Path) -> anyhow::Result<[u8; 32]> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let directory = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("config fingerprint key path has no parent"))?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .with_context(|| {
+            format!(
+                "could not create config identity directory {}",
+                directory.display()
+            )
+        })?;
+    let directory_metadata = fs::symlink_metadata(directory).with_context(|| {
+        format!(
+            "could not inspect config identity directory {}",
+            directory.display()
+        )
+    })?;
+    // The final private directory is the security boundary even if its XDG
+    // ancestors are searchable. Refuse symlinks, other owners and broad modes.
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    if !directory_metadata.file_type().is_dir()
+        || directory_metadata.uid() != uid
+        || directory_metadata.permissions().mode() & 0o077 != 0
+    {
+        anyhow::bail!(
+            "config identity directory {} is not private to this user",
+            directory.display()
+        );
+    }
+
+    if path.exists() {
+        return read_fingerprint_key(path, uid);
+    }
+
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).context("could not generate config fingerprint key")?;
+    let mut temporary = None;
+    let mut file = None;
+    for _ in 0..16 {
+        let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = directory.join(format!(
+            ".config-fingerprint-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(created) => {
+                temporary = Some(candidate);
+                file = Some(created);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("could not create private config key file"),
+        }
+    }
+    let temporary = temporary.ok_or_else(|| {
+        anyhow::anyhow!("could not reserve a temporary config fingerprint key file")
+    })?;
+    let result = (|| {
+        let mut file = file.expect("temporary key path and file are created together");
+        file.write_all(&key)
+            .context("could not write config fingerprint key")?;
+        file.sync_all()
+            .context("could not synchronize config fingerprint key")?;
+        drop(file);
+        match fs::hard_link(&temporary, path) {
+            Ok(()) => {
+                fs::remove_file(&temporary)
+                    .context("could not remove temporary config fingerprint key")?;
+                fs::File::open(directory)
+                    .and_then(|directory| directory.sync_all())
+                    .context("could not synchronize config identity directory")?;
+                Ok(key)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                fs::remove_file(&temporary)
+                    .context("could not remove losing temporary config fingerprint key")?;
+                read_fingerprint_key(path, uid)
+            }
+            Err(error) => Err(error).context("could not publish config fingerprint key"),
+        }
+    })();
+    if temporary.exists() {
+        let _ = fs::remove_file(&temporary);
+    }
+    // Do not cache a transient I/O failure. A later reload can retry.
+    result
+}
+
+fn read_fingerprint_key(path: &Path, uid: libc::uid_t) -> anyhow::Result<[u8; 32]> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = fs::symlink_metadata(path).with_context(|| {
+        format!(
+            "could not inspect config fingerprint key {}",
+            path.display()
+        )
+    })?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != uid
+        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.len() != 32
+    {
+        anyhow::bail!(
+            "config fingerprint key {} has unsafe ownership, permissions, or contents",
+            path.display()
+        );
+    }
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("could not open config fingerprint key {}", path.display()))?;
+    let mut key = [0; 32];
+    file.read_exact(&mut key)
+        .context("config fingerprint key could not be read completely")?;
+    Ok(key)
 }
 
 fn source_revision(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> SourceRevision {
@@ -465,7 +637,7 @@ impl ReloadableConfig {
         let engine = ExpansionEngine::from_validated(Arc::new(snapshot));
         record_initial_config(
             &path,
-            fingerprint_config(&config)?,
+            fingerprint_config(&config, &path)?,
             enabled_expansions,
             disabled_expansions,
             generate_only_expansions,
@@ -1008,7 +1180,7 @@ fn transient_reload_failure(error: &anyhow::Error) -> bool {
     message.contains("changed while being read") || message.contains("changed while being built")
 }
 
-fn safe_reload_error(error: &anyhow::Error) -> String {
+pub(crate) fn safe_reload_error(error: &anyhow::Error) -> String {
     if let Some(error) = error.downcast_ref::<ConfigError>() {
         return error.safe_summary();
     }

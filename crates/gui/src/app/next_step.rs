@@ -58,6 +58,7 @@ pub(crate) enum Problem {
     SnippetActionFailed,
     OutputStatusUnknown,
     ApplicationOutsideScope,
+    ApplicationIdentityUnavailable,
     TerminalFocusUnknown,
     TerminalCompositorIdentity,
     StatusUnknown,
@@ -77,10 +78,29 @@ pub(crate) enum Action {
     ReviewConsent,
     CheckAgain,
     QuickPicker,
+    EditRawCaptureApps,
     OpenMatcherPreview,
     TestInApplication,
     InspectText,
     ReviewSnippet,
+}
+
+fn test_in_another_application_is_useful(problem: Problem) -> bool {
+    matches!(
+        problem,
+        Problem::TriggerNotMatched
+            | Problem::TriggerMatchUnknown
+            | Problem::FieldTextMismatch
+            | Problem::FieldCannotReplace
+    )
+}
+
+fn application_scope_recovery(raw_capture_fallback_enabled: bool) -> Action {
+    if raw_capture_fallback_enabled {
+        Action::EditRawCaptureApps
+    } else {
+        Action::QuickPicker
+    }
 }
 
 /// One authoritative interpretation of GNOME IBus evidence. Both the
@@ -133,6 +153,10 @@ pub(crate) struct Situation {
     /// The shared component does not execute a user-owned home-directory
     /// binary. This is separate from whether the engine happens to run now.
     pub ibus_manifest_scope: IbusCheckState,
+    /// The live engine's effective config path and generation agree with the
+    /// intended configuration. Missing evidence remains distinct from a
+    /// confirmed path or generation mismatch.
+    pub ibus_config_generation: Option<IbusCheckState>,
     /// KWin's IBus Wayland helper has a distinct route-health check; a recent
     /// helper crash can explain missing input even when the engine is live.
     pub ibus_desktop_state: IbusCheckState,
@@ -144,6 +168,14 @@ pub(crate) struct Situation {
     /// old or belongs to a different IBus engine process.
     pub diagnostics_fresh: Option<bool>,
     pub paused: bool,
+    /// Window-independent blocker reported by the daemon. Keeping the shared
+    /// classification here prevents the GUI from treating a connected but
+    /// non-matching route as ready for an insertion test.
+    pub matching_block: Option<wayexpand_core::MatchingBlock>,
+    /// The daemon's matching fields were absent or contradictory. This must
+    /// stop a first-expansion prompt without being misreported as a failed
+    /// backend or hiding a more specific permission/reconnect state.
+    pub matching_status_unknown: bool,
     pub route_state: Option<runtime::RouteState>,
     pub build: Option<runtime::DaemonBuildState>,
     /// Replacement is admitted: atomic and verified, or explicitly allowed.
@@ -163,6 +195,9 @@ pub(crate) struct Situation {
     /// The live focused application is known but outside the current raw
     /// capture allowlist. This is a route limitation, not a failed expansion.
     pub application_scope_denied: bool,
+    /// The route is restricted to selected applications, but the focused
+    /// application's identity is not currently available.
+    pub application_scope_unknown: bool,
     /// KWin returned its own process ID instead of the focused client ID.
     pub terminal_compositor_identity: bool,
     /// Events accepted by this daemon since startup, when the status schema
@@ -376,7 +411,7 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
     // successful setup test.
     if s.gnome_ibus {
         return match gnome_ibus_readiness(s) {
-            GnomeIbusReadiness::Ready => field(),
+            GnomeIbusReadiness::Ready => ibus_configuration_next_step(s).or_else(field),
             GnomeIbusReadiness::Paused => Some((Problem::Paused, Action::Resume)),
             GnomeIbusReadiness::DiagnosticsPending => {
                 Some((Problem::InputStatusPending, Action::CheckAgain))
@@ -480,6 +515,9 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
             }
             IbusCheckState::Pass => {}
         }
+        if let Some(next) = ibus_configuration_next_step(s) {
+            return Some(next);
+        }
         if !s.replacement_allowed {
             return Some((Problem::ReplacementNotAllowed, Action::ReviewConsent));
         }
@@ -515,6 +553,39 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
     if s.paused {
         return Some((Problem::Paused, Action::Resume));
     }
+    // Preserve the concrete route action when matching is unavailable for a
+    // reason that already has a more useful recovery step.
+    match s.route_state {
+        Some(R::PermissionRequired) => return Some((Problem::PermissionNeeded, Action::RunSetup)),
+        Some(R::PortalRevoked) => {
+            return Some((Problem::PermissionRevoked, Action::ReconnectPortal));
+        }
+        Some(R::Starting | R::Reconnecting) => {
+            return Some((Problem::Connecting, Action::CheckAgain));
+        }
+        Some(R::Failed | R::Stopped) => return Some((Problem::RouteFailed, Action::RunSetup)),
+        Some(R::Unsupported) => return Some((Problem::Unsupported, Action::QuickPicker)),
+        _ => {}
+    }
+    if s.matching_status_unknown {
+        return Some((Problem::InputStatusPending, Action::CheckAgain));
+    }
+    match s.matching_block {
+        Some(wayexpand_core::MatchingBlock::PolicyRoute) => {
+            return Some((Problem::OutputBlockedByPolicy, Action::QuickPicker));
+        }
+        Some(wayexpand_core::MatchingBlock::ReplacementNotAllowed) => {
+            return Some((Problem::ReplacementNotAllowed, Action::ReviewConsent));
+        }
+        Some(
+            wayexpand_core::MatchingBlock::CaptureDisconnected
+            | wayexpand_core::MatchingBlock::KeyboardLayoutUnavailable
+            | wayexpand_core::MatchingBlock::OutputUnavailable
+            | wayexpand_core::MatchingBlock::ConfigurationUnhealthy
+            | wayexpand_core::MatchingBlock::Other,
+        ) => return Some((Problem::RouteFailed, Action::RunSetup)),
+        Some(wayexpand_core::MatchingBlock::Paused) | None => {}
+    }
     // This route limitation is now read only after the daemon build has been
     // trusted above. It is actionable even when there are no input counters.
     if s.terminal_apps_only && s.terminal_focus_unknown && s.recent_outcome.is_none() {
@@ -525,6 +596,16 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
                 Problem::TerminalFocusUnknown
             },
             Action::QuickPicker,
+        ));
+    }
+    // A restricted route cannot match safely until it can identify the
+    // focused app. Do not offer a test that the matcher is guaranteed to
+    // refuse in WayExpand's own window. The route-aware test lets the user
+    // choose an application from the configured scope.
+    if s.application_scope_unknown {
+        return Some((
+            Problem::ApplicationIdentityUnavailable,
+            Action::TestInApplication,
         ));
     }
     // Current app-scope refusal outranks a recent output from a different
@@ -555,8 +636,73 @@ pub(crate) fn next_step(s: &Situation) -> Option<(Problem, Action)> {
     }
 }
 
+fn ibus_configuration_next_step(s: &Situation) -> Option<(Problem, Action)> {
+    match s.ibus_config_generation {
+        Some(IbusCheckState::Fail) => Some((Problem::RouteFailed, Action::RunSetup)),
+        Some(IbusCheckState::Unknown | IbusCheckState::Warn | IbusCheckState::Skip) => {
+            Some((Problem::InputStatusPending, Action::CheckAgain))
+        }
+        Some(IbusCheckState::Pass) | None => None,
+    }
+}
+
+fn matching_block_from_status(
+    matching_available: Option<&str>,
+    reason: Option<&str>,
+) -> Option<wayexpand_core::MatchingBlock> {
+    use wayexpand_core::MatchingBlock;
+
+    match (matching_available, reason) {
+        (Some("true"), Some("none")) => None,
+        // Application scope is a valid waiting state, not a backend failure.
+        // The caller carries separate focus/scope fields that provide the
+        // application-specific recovery action.
+        (Some("false"), Some("application_scope_unknown" | "application_scope_denied")) => None,
+        (None, Some("paused")) => Some(MatchingBlock::Paused),
+        (Some("false"), Some(reason)) if reason != "none" => {
+            Some(MatchingBlock::from_reason(reason).unwrap_or(MatchingBlock::Other))
+        }
+        // The daemon publishes these fields together. Treat incomplete or
+        // contradictory status as unavailable instead of inviting a test
+        // that the matcher may refuse.
+        _ => Some(MatchingBlock::Other),
+    }
+}
+
+fn matching_status_is_unknown(available: Option<&str>, reason: Option<&str>) -> bool {
+    use wayexpand_core::MatchingBlock;
+
+    match (available, reason) {
+        (Some("true"), Some("none")) => false,
+        (Some("false"), Some("application_scope_unknown" | "application_scope_denied")) => false,
+        (Some("false"), Some(reason)) if MatchingBlock::from_reason(reason).is_some() => false,
+        // A known pause remains actionable even when an older or partial
+        // status response omitted the matching_available field.
+        (None, Some("paused")) => false,
+        _ => true,
+    }
+}
+
 fn terminal_route_has_no_input(s: &Situation) -> bool {
     s.terminal_apps_only && s.input_events_total == Some(0) && !s.application_delivery_verified
+}
+
+fn active_route_requires_selected_application(
+    source: Option<&str>,
+    ibus_route_active: bool,
+    evdev_scope_known: Option<bool>,
+    configured_evdev_scope: bool,
+) -> bool {
+    if ibus_route_active {
+        return false;
+    }
+    match source {
+        Some("evdev") => evdev_scope_known.unwrap_or(configured_evdev_scope),
+        Some("input-method" | "input-method-v2" | "stdin") => false,
+        // If the route is not yet identifiable, keep the test conservative
+        // when the user's saved evdev settings restrict matching to apps.
+        _ => configured_evdev_scope,
+    }
 }
 
 impl GuiApp {
@@ -571,9 +717,31 @@ impl GuiApp {
     /// is restricted to an application allowlist. In that case the user must
     /// choose and test an application that the active route actually serves.
     pub(crate) fn active_route_is_application_scoped(&self) -> bool {
-        self.active_route_is_terminal_scoped()
+        let ibus_active = self.ibus_route_active();
+        let status = runtime::parse_daemon_status(&self.daemon_status);
+        let source = (status.status_schema() == Some(wayexpand_core::CONTROL_STATUS_SCHEMA)
+            && status.field_is_unique("source"))
+        .then(|| status.field("source"))
+        .flatten();
+        let reported_scope = match (
+            status.bool_field("terminal_apps_only"),
+            status.bool_field("raw_capture_fallback_enabled"),
+            status.u64_field("raw_capture_app_count"),
+        ) {
+            (Some(terminal_only), Some(fallback_enabled), Some(app_count)) => {
+                Some(terminal_only || fallback_enabled && app_count > 0)
+            }
+            _ => None,
+        };
+        let configured_evdev_scope = self.active_route_is_terminal_scoped()
             || (self.config.settings.raw_capture_fallback_enabled
-                && !self.config.settings.raw_capture_apps.is_empty())
+                && !self.config.settings.raw_capture_apps.is_empty());
+        active_route_requires_selected_application(
+            source,
+            ibus_active,
+            reported_scope,
+            configured_evdev_scope,
+        )
     }
 
     /// Offer an explicit alternative when terminal-scoped evdev cannot
@@ -586,6 +754,7 @@ impl GuiApp {
             Problem::TerminalFocusUnknown
                 | Problem::TerminalCompositorIdentity
                 | Problem::ApplicationOutsideScope
+                | Problem::ApplicationIdentityUnavailable
         ) {
             return false;
         }
@@ -679,10 +848,21 @@ impl GuiApp {
                         .is_some_and(|mode| mode != wayexpand_core::CompatibilityMode::Off)
             })
         };
-        let matching_block =
-            runtime::status_field(&self.daemon_status, "matching_unavailable_reason")
-                .as_deref()
-                .and_then(wayexpand_core::MatchingBlock::from_reason);
+        let matching_available = runtime::status_field(&self.daemon_status, "matching_available");
+        let matching_reason =
+            runtime::status_field(&self.daemon_status, "matching_unavailable_reason");
+        let matching_status_unknown = matches!(
+            self.route_state,
+            Some(runtime::RouteState::Connected | runtime::RouteState::Degraded)
+        ) && matching_status_is_unknown(
+            matching_available.as_deref(),
+            matching_reason.as_deref(),
+        );
+        let matching_block = if matching_status_unknown {
+            None
+        } else {
+            matching_block_from_status(matching_available.as_deref(), matching_reason.as_deref())
+        };
         // The chain-level `surrounding-text` check summarizes several recent
         // IBus fields. It cannot tell us that the currently focused application
         // lacks surrounding text. Use only the focused field that received
@@ -748,6 +928,14 @@ impl GuiApp {
             } else {
                 IbusCheckState::Unknown
             },
+            ibus_config_generation: (ibus_route && self.ibus_diagnostics_fresh() == Some(true))
+                .then(|| {
+                    self.ibus_route
+                        .as_ref()
+                        .and_then(|report| report.check("config-generation"))
+                        .map(|check| check.state)
+                        .unwrap_or(IbusCheckState::Unknown)
+                }),
             ibus_desktop_state: if self.ibus_diagnostics_fresh() == Some(true) {
                 self.ibus_check_state("desktop")
             } else {
@@ -766,6 +954,9 @@ impl GuiApp {
             consent_state: self.ibus_check_state("consent"),
             diagnostics_fresh: self.ibus_diagnostics_fresh(),
             paused: self.paused || matching_block == Some(wayexpand_core::MatchingBlock::Paused),
+            matching_block: matching_block
+                .filter(|block| *block != wayexpand_core::MatchingBlock::Paused),
+            matching_status_unknown,
             route_state: self.route_state,
             // The helper returns Unverified for an incompatible or ambiguous
             // status schema, even if its build strings happen to match.
@@ -789,6 +980,10 @@ impl GuiApp {
             application_scope_denied: daemon_status_trusted
                 && runtime::status_field(&self.daemon_status, "capture_app_scope_state").as_deref()
                     == Some("outside_allowlist"),
+            application_scope_unknown: daemon_status_trusted
+                && runtime::status_field(&self.daemon_status, "matching_unavailable_reason")
+                    .as_deref()
+                    == Some("application_scope_unknown"),
             input_events_total: runtime::status_field(&self.daemon_status, "input_events_total")
                 .and_then(|value| value.parse::<u64>().ok()),
             enabled_expansions: daemon_status_trusted
@@ -852,7 +1047,18 @@ impl GuiApp {
     }
 
     pub(crate) fn current_next_step(&self) -> Option<(Problem, Action)> {
-        next_step(&self.situation())
+        let (problem, action) = next_step(&self.situation())?;
+        // Only offer the app list when its separate, explicit raw-capture
+        // opt-in is already active. Editing an allowlist must never silently
+        // enable global keyboard observation.
+        if problem == Problem::ApplicationOutsideScope {
+            Some((
+                problem,
+                application_scope_recovery(self.config.settings.raw_capture_fallback_enabled),
+            ))
+        } else {
+            Some((problem, action))
+        }
     }
 
     /// Run the concrete repair or verification associated with the finding.
@@ -867,6 +1073,10 @@ impl GuiApp {
             Action::SelectInputSource => self.retry_gnome_source_activation(),
             Action::CheckAgain => self.refresh_diagnostics(true),
             Action::QuickPicker => self.open_copy_only_picker(),
+            Action::EditRawCaptureApps => {
+                self.open_compatibility_settings();
+                self.diagnostics_open = false;
+            }
             Action::OpenMatcherPreview => {
                 if self.onboarding_visible {
                     self.open_onboarding_matcher_preview();
@@ -875,13 +1085,25 @@ impl GuiApp {
                     self.try_live_open = true;
                 }
             }
-            Action::TestInApplication => self.start_desktop_integration_test(),
+            Action::TestInApplication => {
+                if self.onboarding_visible {
+                    self.start_onboarding_desktop_test();
+                } else {
+                    self.start_desktop_integration_test();
+                }
+            }
             Action::InspectText => {
                 self.diagnostics_open = true;
                 self.refresh_diagnostics(true);
             }
             Action::ReviewSnippet => {
                 self.diagnostics_open = false;
+                // The embedded first-run guide replaces the editor, so just
+                // closing Diagnostics does not reveal the snippet list when
+                // this action is shown there. Leave the guide visible state
+                // without marking setup complete; a real expansion test and
+                // the retained rollback record are still required.
+                self.onboarding_visible = false;
             }
         }
     }
@@ -983,18 +1205,17 @@ impl GuiApp {
                     // receives or applies output. Keep the real-app check
                     // available beside matcher review so users can verify
                     // the separate delivery stage without treating preview
-                    // as proof.
-                    if matches!(
-                        problem,
-                        Problem::TriggerNotMatched
-                            | Problem::TriggerMatchUnknown
-                            | Problem::FieldTextMismatch
-                    ) && ui
-                        .add_enabled(
-                            !busy,
-                            egui::Button::new(self.strings.action_label(Action::TestInApplication)),
-                        )
-                        .clicked()
+                    // as proof. A field that does not expose surrounding
+                    // text can still be compared with another ordinary app.
+                    if test_in_another_application_is_useful(problem)
+                        && ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    self.strings.action_label(Action::TestInApplication),
+                                ),
+                            )
+                            .clicked()
                     {
                         self.perform_next_step(Action::TestInApplication);
                     }
@@ -1022,10 +1243,65 @@ impl GuiApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        gnome_ibus_readiness, next_step, Action, GnomeIbusReadiness, IbusCheckState, Problem,
+        active_route_requires_selected_application, application_scope_recovery,
+        gnome_ibus_readiness, matching_block_from_status, matching_status_is_unknown, next_step,
+        test_in_another_application_is_useful, Action, GnomeIbusReadiness, IbusCheckState, Problem,
         Situation,
     };
     use crate::runtime::{DaemonBuildState, RouteState};
+
+    #[test]
+    fn real_test_scope_follows_the_active_typing_route() {
+        assert!(!active_route_requires_selected_application(
+            Some("evdev"),
+            true,
+            Some(true),
+            true,
+        ));
+        assert!(!active_route_requires_selected_application(
+            Some("input-method-v2"),
+            false,
+            Some(true),
+            true,
+        ));
+        assert!(active_route_requires_selected_application(
+            Some("evdev"),
+            false,
+            Some(true),
+            false,
+        ));
+        assert!(!active_route_requires_selected_application(
+            Some("evdev"),
+            false,
+            Some(false),
+            true,
+        ));
+        assert!(active_route_requires_selected_application(
+            None, false, None, true,
+        ));
+    }
+
+    #[test]
+    fn field_without_surrounding_text_offers_a_test_in_another_app() {
+        assert!(test_in_another_application_is_useful(
+            Problem::FieldCannotReplace
+        ));
+        assert!(test_in_another_application_is_useful(
+            Problem::FieldTextMismatch
+        ));
+        assert!(!test_in_another_application_is_useful(
+            Problem::SensitiveField
+        ));
+        assert!(!test_in_another_application_is_useful(
+            Problem::FieldPolicyRefusal
+        ));
+    }
+
+    #[test]
+    fn outside_scope_offers_allowlist_edit_only_after_raw_fallback_opt_in() {
+        assert_eq!(application_scope_recovery(true), Action::EditRawCaptureApps);
+        assert_eq!(application_scope_recovery(false), Action::QuickPicker);
+    }
 
     #[test]
     fn terminal_identity_problem_uses_plain_language_and_an_immediate_workaround() {
@@ -1135,6 +1411,144 @@ mod tests {
     }
 
     #[test]
+    fn shared_matching_blockers_prevent_a_false_ready_test_prompt() {
+        let cases = [
+            (
+                wayexpand_core::MatchingBlock::CaptureDisconnected,
+                Problem::RouteFailed,
+                Action::RunSetup,
+            ),
+            (
+                wayexpand_core::MatchingBlock::KeyboardLayoutUnavailable,
+                Problem::RouteFailed,
+                Action::RunSetup,
+            ),
+            (
+                wayexpand_core::MatchingBlock::OutputUnavailable,
+                Problem::RouteFailed,
+                Action::RunSetup,
+            ),
+            (
+                wayexpand_core::MatchingBlock::ConfigurationUnhealthy,
+                Problem::RouteFailed,
+                Action::RunSetup,
+            ),
+            (
+                wayexpand_core::MatchingBlock::PolicyRoute,
+                Problem::OutputBlockedByPolicy,
+                Action::QuickPicker,
+            ),
+            (
+                wayexpand_core::MatchingBlock::ReplacementNotAllowed,
+                Problem::ReplacementNotAllowed,
+                Action::ReviewConsent,
+            ),
+            (
+                wayexpand_core::MatchingBlock::Other,
+                Problem::RouteFailed,
+                Action::RunSetup,
+            ),
+        ];
+        for (block, problem, action) in cases {
+            let situation = Situation {
+                matching_block: Some(block),
+                ..running(RouteState::Connected)
+            };
+            assert_eq!(next_step(&situation), Some((problem, action)), "{block:?}");
+        }
+    }
+
+    #[test]
+    fn matching_status_integrity_and_scope_wait_are_classified_separately() {
+        for reason in [None, Some("none")] {
+            assert_eq!(
+                matching_block_from_status(Some("false"), reason),
+                Some(wayexpand_core::MatchingBlock::Other)
+            );
+        }
+        assert_eq!(matching_block_from_status(Some("true"), Some("none")), None);
+        assert_eq!(
+            matching_block_from_status(Some("true"), Some("paused")),
+            Some(wayexpand_core::MatchingBlock::Other)
+        );
+        assert_eq!(
+            matching_block_from_status(Some("true"), None),
+            Some(wayexpand_core::MatchingBlock::Other)
+        );
+        assert_eq!(
+            matching_block_from_status(None, None),
+            Some(wayexpand_core::MatchingBlock::Other)
+        );
+        assert_eq!(
+            matching_block_from_status(Some("false"), Some("application_scope_unknown")),
+            None
+        );
+        assert_eq!(
+            matching_block_from_status(Some("false"), Some("application_scope_denied")),
+            None
+        );
+        assert_eq!(
+            matching_block_from_status(None, Some("paused")),
+            Some(wayexpand_core::MatchingBlock::Paused)
+        );
+        assert!(matching_status_is_unknown(None, None));
+        assert!(matching_status_is_unknown(Some("true"), Some("paused")));
+        assert!(matching_status_is_unknown(Some("false"), None));
+        assert!(!matching_status_is_unknown(Some("false"), Some("paused")));
+        assert!(!matching_status_is_unknown(None, Some("paused")));
+        assert!(!matching_status_is_unknown(
+            Some("false"),
+            Some("application_scope_unknown")
+        ));
+    }
+
+    #[test]
+    fn incomplete_matching_status_blocks_testing_without_hiding_route_recovery() {
+        assert_eq!(
+            next_step(&Situation {
+                matching_status_unknown: true,
+                ..running(RouteState::Connected)
+            }),
+            Some((Problem::InputStatusPending, Action::CheckAgain))
+        );
+        assert_eq!(
+            next_step(&Situation {
+                matching_status_unknown: true,
+                ..running(RouteState::PermissionRequired)
+            }),
+            Some((Problem::PermissionNeeded, Action::RunSetup))
+        );
+    }
+
+    #[test]
+    fn app_scoped_route_without_focus_identity_offers_a_route_aware_test() {
+        let unknown = Situation {
+            application_scope_unknown: true,
+            ..running(RouteState::Connected)
+        };
+        assert_eq!(
+            next_step(&unknown),
+            Some((
+                Problem::ApplicationIdentityUnavailable,
+                Action::TestInApplication
+            ))
+        );
+
+        // Preserve the more useful terminal-specific explanation when that
+        // route is the one waiting for a verified application identity.
+        let terminal = Situation {
+            terminal_apps_only: true,
+            terminal_focus_unknown: true,
+            application_scope_unknown: true,
+            ..running(RouteState::Connected)
+        };
+        assert_eq!(
+            next_step(&terminal),
+            Some((Problem::TerminalFocusUnknown, Action::QuickPicker))
+        );
+    }
+
+    #[test]
     fn unknown_general_state_is_not_claimed_but_gnome_diagnostics_get_a_refresh_action() {
         assert_eq!(
             next_step(&Situation::default()),
@@ -1146,6 +1560,43 @@ mod tests {
                 ..Situation::default()
             }),
             Some((Problem::InputStatusPending, Action::CheckAgain))
+        );
+    }
+
+    #[test]
+    fn ibus_config_identity_must_be_known_before_asking_for_an_insertion_test() {
+        let ready_except_config = Situation {
+            ibus_route_expected: true,
+            daemon_reachable: Some(false),
+            ibus_active: true,
+            diagnostics_fresh: Some(true),
+            ibus_engine_registered: IbusCheckState::Pass,
+            ibus_manifest_scope: IbusCheckState::Pass,
+            ibus_selection: IbusCheckState::Pass,
+            engine_state: IbusCheckState::Pass,
+            replacement_allowed: true,
+            ..Situation::default()
+        };
+        assert_eq!(
+            next_step(&Situation {
+                ibus_config_generation: Some(IbusCheckState::Unknown),
+                ..ready_except_config
+            }),
+            Some((Problem::InputStatusPending, Action::CheckAgain))
+        );
+        assert_eq!(
+            next_step(&Situation {
+                ibus_config_generation: Some(IbusCheckState::Fail),
+                ..ready_except_config
+            }),
+            Some((Problem::RouteFailed, Action::RunSetup))
+        );
+        assert_eq!(
+            next_step(&Situation {
+                ibus_config_generation: Some(IbusCheckState::Pass),
+                ..ready_except_config
+            }),
+            Some((Problem::IbusInputNotObserved, Action::TestInApplication))
         );
     }
 

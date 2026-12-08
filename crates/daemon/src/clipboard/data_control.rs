@@ -485,8 +485,9 @@ pub(super) enum PasteEvent {
 
 /// Coordination from the output path. The clipboard worker can be asked for
 /// text before the target receives its paste shortcut. The dispatch
-/// acknowledgment starts a sync barrier; requests captured before it
-/// completes remain ambiguous and cannot start delivery accounting.
+/// acknowledgment starts a sync barrier. Requests captured before it
+/// completes remain ambiguous; they may be reported only after the barrier
+/// and must not start clipboard restoration timing early.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PasteCommand {
     /// Re-sync and confirm that WayExpand still owns the temporary offer
@@ -547,6 +548,10 @@ struct PasteCommandContext<'a> {
 }
 
 impl PasteDeliveryState {
+    /// Mark that the output backend finished sending the paste shortcut and
+    /// that the clipboard connection's post-dispatch sync barrier completed.
+    /// A read during the dispatch window can be a clipboard manager prefetch;
+    /// it cannot start restoration timing or count as delivery evidence.
     fn note_dispatch(&mut self) {
         self.dispatched = true;
     }
@@ -561,19 +566,16 @@ impl PasteDeliveryState {
                 self.before_shortcut_transfer = true;
                 TransferAttribution::BeforeShortcut
             }
-            PasteDispatchPhase::AfterDispatch if self.dispatched && self.served_at.is_none() => {
+            PasteDispatchPhase::AfterDispatch if self.dispatched => {
+                // Some clients request more than one representation. Keep
+                // serving the temporary selection until the last complete
+                // post-barrier read has had its grace period.
                 self.served_at = Some(at);
                 TransferAttribution::AfterBarrier
             }
-            PasteDispatchPhase::Dispatching | PasteDispatchPhase::Settling
-                if self.served_at.is_none() =>
-            {
-                self.dispatch_window_transfer = true;
-                self.served_at = Some(at);
-                TransferAttribution::DispatchWindow
-            }
             PasteDispatchPhase::Dispatching | PasteDispatchPhase::Settling => {
-                TransferAttribution::Unrelated
+                self.dispatch_window_transfer = true;
+                TransferAttribution::DispatchWindow
             }
             PasteDispatchPhase::AfterDispatch => TransferAttribution::Unrelated,
         }
@@ -586,6 +588,10 @@ impl PasteDeliveryState {
     fn grace_elapsed(&self, now: Instant) -> bool {
         self.served_at
             .is_some_and(|at| now.saturating_duration_since(at) >= PASTE_GRACE)
+    }
+
+    fn dispatch_window_unconfirmed(&self) -> bool {
+        self.dispatch_window_transfer && self.served_at.is_none()
     }
 }
 
@@ -1110,7 +1116,8 @@ pub(super) fn paste_session(
                                         Some(TransferTiming::AfterBarrier)
                                     }
                                 };
-                                if let Some(timing) = timing {
+                                let reportable = attribution == TransferAttribution::AfterBarrier;
+                                if let Some(timing) = timing.filter(|_| reportable) {
                                     let _ = events.send(PasteEvent::Served(timing));
                                 }
                             }
@@ -1156,7 +1163,8 @@ pub(super) fn paste_session(
         return;
     }
     if termination == PasteTermination::DispatchUncertain
-        || (delivery.ambiguous_transfer && delivery.served_at.is_none())
+        || ((delivery.ambiguous_transfer || delivery.dispatch_window_unconfirmed())
+            && delivery.served_at.is_none())
     {
         let _ = events.send(PasteEvent::DispatchUncertain);
     }
@@ -1830,7 +1838,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn complete_dispatch_window_transfers_are_observed_without_a_second_read() {
+    fn dispatch_window_transfers_remain_uncertain_until_after_barrier() {
         let start = Instant::now();
         let mut delivery = PasteDeliveryState::default();
 
@@ -1841,9 +1849,9 @@ mod tests {
         assert!(delivery.served_at.is_none());
         assert!(!delivery.grace_elapsed(start + PASTE_GRACE * 2));
 
-        // A request can happen inside the injection call before it returns.
-        // Its complete transfer is observed immediately; no second read is
-        // required after the sync barrier.
+        // A clipboard manager can prefetch while the paste key is still
+        // being sent. It is ambiguous, so it neither proves delivery nor
+        // starts restoration timing.
         assert_eq!(
             delivery.note_complete_text_transfer(
                 start + Duration::from_millis(100),
@@ -1852,7 +1860,11 @@ mod tests {
             TransferAttribution::DispatchWindow
         );
         assert!(delivery.dispatch_window_transfer);
-        assert_eq!(delivery.served_at, Some(start + Duration::from_millis(100)));
+        assert!(delivery.served_at.is_none());
+        assert!(delivery.dispatch_window_unconfirmed());
+        delivery.note_dispatch();
+        assert!(delivery.served_at.is_none());
+        assert!(delivery.dispatch_window_unconfirmed());
 
         // Settling reads are likewise complete dispatch-window transfers.
         let mut settling_delivery = PasteDeliveryState::default();
@@ -1862,13 +1874,27 @@ mod tests {
                 .note_complete_text_transfer(settling_at, PasteDispatchPhase::Settling),
             TransferAttribution::DispatchWindow
         );
-        assert_eq!(settling_delivery.served_at, Some(settling_at));
+        assert!(settling_delivery.served_at.is_none());
 
-        // A request captured after the barrier remains independently
-        // attributable and starts its own grace timer.
+        // A request queued before the barrier can be dispatched from the
+        // Wayland event queue only after the barrier callback runs. It still
+        // retains its pre-barrier classification and remains uncertain.
+        let mut queued_delivery = PasteDeliveryState::default();
+        queued_delivery.note_dispatch();
+        let queued_transfer_at = start + Duration::from_millis(425);
+        assert_eq!(
+            queued_delivery
+                .note_complete_text_transfer(queued_transfer_at, PasteDispatchPhase::Settling),
+            TransferAttribution::DispatchWindow
+        );
+        assert!(queued_delivery.dispatch_window_unconfirmed());
+        assert!(queued_delivery.served_at.is_none());
+
+        // A request captured after the barrier starts (and subsequent
+        // complete reads extend) its own grace timer.
         let mut after_barrier_delivery = PasteDeliveryState::default();
-        let dispatched_at = start + Duration::from_millis(450);
         after_barrier_delivery.note_dispatch();
+        let dispatched_at = start + Duration::from_millis(450);
         let target_read_at = dispatched_at + Duration::from_millis(50);
         assert_eq!(
             after_barrier_delivery
@@ -1876,9 +1902,20 @@ mod tests {
             TransferAttribution::AfterBarrier
         );
         assert_eq!(after_barrier_delivery.served_at, Some(target_read_at));
+        assert!(!after_barrier_delivery.dispatch_window_unconfirmed());
         assert!(!after_barrier_delivery
             .grace_elapsed(target_read_at + PASTE_GRACE - Duration::from_millis(1)));
         assert!(after_barrier_delivery.grace_elapsed(target_read_at + PASTE_GRACE));
+
+        let later_read_at = target_read_at + PASTE_GRACE - Duration::from_millis(20);
+        assert_eq!(
+            after_barrier_delivery
+                .note_complete_text_transfer(later_read_at, PasteDispatchPhase::AfterDispatch),
+            TransferAttribution::AfterBarrier
+        );
+        assert!(!after_barrier_delivery
+            .grace_elapsed(later_read_at + PASTE_GRACE - Duration::from_millis(1)));
+        assert!(after_barrier_delivery.grace_elapsed(later_read_at + PASTE_GRACE));
     }
 
     #[test]

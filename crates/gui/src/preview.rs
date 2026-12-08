@@ -231,7 +231,9 @@ mod tests {
         assert_eq!(
             command_preview_policy_violation(&policy, &direct_command("/usr/bin/git"), true)
                 .as_deref(),
-            Some("direct command previews are prohibited; use an administrator-approved broker action")
+            Some(
+                "direct command previews are prohibited; use an administrator-approved broker action"
+            )
         );
 
         let mut action = direct_command("");

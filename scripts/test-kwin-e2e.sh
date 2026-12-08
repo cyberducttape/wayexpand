@@ -235,13 +235,14 @@ env -i \
     E2E_CONFIG="$runtime/expansions.toml" \
     E2E_RESULTS="$results" \
     E2E_INPUT_SOURCE="$input_source" \
+    RUST_LOG="${E2E_RUST_LOG:-error}" \
     E2E_LAYOUT="$layout" \
     E2E_SOAK_SECONDS="${E2E_SOAK_SECONDS:-90}" \
     E2E_SOAK_RESTART_EVERY="${E2E_SOAK_RESTART_EVERY:-1}" \
     E2E_SOAK_MAX_RSS_GROWTH_KIB="${E2E_SOAK_MAX_RSS_GROWTH_KIB:-65536}" \
     E2E_SCENARIOS="$*" \
     timeout "$session_timeout" dbus-run-session -- \
-    kwin_wayland --virtual --no-lockscreen --no-global-shortcuts \
+    kwin_wayland --virtual --xwayland --no-lockscreen --no-global-shortcuts \
     --width 1280 --height 800 --socket wayexpand-e2e \
     --exit-with-session "$session_driver" \
     >"$work/kwin.log" 2>&1 || session_status=$?

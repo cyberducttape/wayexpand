@@ -17,10 +17,24 @@ pub(crate) enum PendingAction {
 /// Result of the asynchronous "Use current app" detection dialog action.
 #[derive(Debug)]
 pub(crate) enum AppDetection {
-    Found(WindowContext),
+    Found {
+        window: WindowContext,
+        identity_source: wayexpand_core::WindowIdentitySource,
+        /// Some layer-surface and toplevel trackers can report the activated
+        /// window while an overlay owns the keyboard. Keep this separate
+        /// from ordinary snippet filters, which may still use best-effort
+        /// identity for preview.
+        raw_capture_scope_safe: bool,
+    },
     Unavailable,
     /// No other application's window was focused in time.
     TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppDetectionPurpose {
+    SnippetFilter,
+    RawCaptureApps,
 }
 
 /// How long "Use current app" waits for the user to click the target app.
@@ -46,8 +60,14 @@ pub(crate) fn wait_for_other_app(
     cancelled: &std::sync::atomic::AtomicBool,
     mut next: impl FnMut(
         std::time::Duration,
-    )
-        -> Result<Option<Option<WindowContext>>, wayexpand_core::WindowTrackerError>,
+    ) -> Result<
+        (
+            Option<Option<WindowContext>>,
+            wayexpand_core::WindowIdentitySource,
+        ),
+        wayexpand_core::WindowTrackerError,
+    >,
+    raw_capture_scope_safe: bool,
 ) -> AppDetection {
     let deadline = std::time::Instant::now() + window;
     loop {
@@ -60,8 +80,12 @@ pub(crate) fn wait_for_other_app(
         }
         // Short waits so a cancel is noticed promptly.
         match next(remaining.min(std::time::Duration::from_millis(250))) {
-            Ok(Some(Some(focused))) if !is_wayexpand_window(&focused) => {
-                return AppDetection::Found(focused)
+            Ok((Some(Some(focused)), identity_source)) if !is_wayexpand_window(&focused) => {
+                return AppDetection::Found {
+                    window: focused,
+                    identity_source,
+                    raw_capture_scope_safe,
+                };
             }
             Ok(_) => {}
             Err(_) => return AppDetection::Unavailable,

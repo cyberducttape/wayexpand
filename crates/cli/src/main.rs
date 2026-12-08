@@ -261,6 +261,7 @@ fn help_command(mut args: Args) -> Result<()> {
                 "WX-VERSION-001" => ("The CLI and running daemon versions differ.", "Run `wayexpand upgrade --check`; apply only after reviewing configuration validity.", "docs/OPERATIONS.md#operational-health-and-setup-deadlines"),
                 _ => bail!("unknown diagnostic finding ID {id:?}; see `wayexpand debug --json` for current findings"),
             };
+            let action = commands::runnable_cli_suggestion(action);
             println!("{id} · {summary}\nNext step: {action}\nReference: {doc}");
         }
         Some(name) => match help::find(name) {
@@ -301,12 +302,17 @@ fn completions_command(mut args: Args) -> Result<()> {
 }
 
 fn unknown_command_message(command: &str) -> String {
+    let cli = commands::install::make_cli_command_runnable("wayexpand".into());
+    unknown_command_message_with(command, &cli)
+}
+
+fn unknown_command_message_with(command: &str, cli: &str) -> String {
     match help::suggestion(command) {
         Some(suggestion) => {
-            format!("unknown command {command:?}; did you mean `wayexpand {suggestion}`?")
+            format!("unknown command {command:?}; did you mean `{cli} {suggestion}`?")
         }
         None => {
-            format!("unknown command {command:?}; run `wayexpand help` for the list of commands")
+            format!("unknown command {command:?}; run `{cli} help` for the list of commands")
         }
     }
 }

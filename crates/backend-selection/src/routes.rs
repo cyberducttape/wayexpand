@@ -464,6 +464,9 @@ fn route_availability_with_layout_fallback(
             Err("libei key pass-through is unavailable for the exclusive input-method grab")
         }
         "input-method-v2" => Ok(()),
+        _ if route.requires_raw_input() && capabilities.dev_input_detection_incomplete => Err(
+            "keyboard or seat metadata is incomplete; no permission change is recommended until the input device can be identified",
+        ),
         _ if route.requires_raw_input()
             && !capabilities.has_dev_input
             && !capabilities.dev_input_permission_required =>
@@ -942,9 +945,9 @@ pub(super) fn catalog_for_tests() -> &'static [RouteContract] {
 mod resolved_route_tests {
     use super::{injection_policy_name, route_availability_with_layout_fallback};
     use crate::{
-        default_evdev_output, input_method_uses_virtual_keyboard_pass_through,
+        default_evdev_output, input_method_uses_virtual_keyboard_pass_through, plan_routes,
         raw_evdev_layout_available, route_contract_by_id, Capabilities, Compositor, IbusReadiness,
-        InjectorBackend, RouteContract,
+        InjectorBackend, RouteContract, RouteStanding,
     };
 
     #[test]
@@ -976,6 +979,27 @@ mod resolved_route_tests {
             true,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn route_plan_preserves_incomplete_keyboard_metadata_as_its_reason() {
+        let capabilities = Capabilities {
+            has_virtual_keyboard: true,
+            dev_input_detection_incomplete: true,
+            compositor: Compositor::Sway,
+            ..Capabilities::default()
+        };
+        let plan = plan_routes(&capabilities, IbusReadiness::Unavailable, |_| true);
+        let route = plan
+            .routes
+            .iter()
+            .find(|route| route.contract.id == "sway-evdev-wlroots")
+            .expect("catalog route exists");
+        assert_eq!(route.standing, RouteStanding::Unavailable);
+        assert!(route
+            .reason
+            .contains("keyboard or seat metadata is incomplete"));
+        assert!(route.reason.contains("no permission change is recommended"));
     }
 
     #[test]

@@ -184,7 +184,18 @@ review each changed pack before reinstalling it.
 ## Search a shared catalog
 
 A catalog can be a checked-out Git repository or any local directory containing
-pack directories (or a `packs/` subdirectory). Search works offline and reports
+pack directories (or a `packs/` subdirectory). Registered catalogs can be
+searched together with the short form; a catalog can also be named directly:
+
+```bash
+wayexpand library add https://github.com/cyberducttape/wayexpand --name official
+wayexpand pack search nginx
+wayexpand pack search official kubernetes
+```
+
+The short form searches only catalogs already added with `wayexpand library
+add`; it does not contact a hosted service or refresh a Git checkout. Search
+works offline and reports
 the pack version, publisher, review record, declared capabilities, command and
 hotkey counts, and signature status against the configured signer list. It
 does not install or activate results:
@@ -197,6 +208,25 @@ wayexpand pack inspect ~/src/wayexpand-packs/packs/kubernetes
 wayexpand pack diff wayexpand.kubernetes-operations ~/src/wayexpand-packs/packs/kubernetes
 wayexpand pack install ~/src/wayexpand-packs/packs/kubernetes --replace
 ```
+
+An explicitly registered catalog can also be addressed without repeating its
+full path. The final component is the pack's manifest ID:
+
+```bash
+wayexpand pack inspect community/wayexpand.kubernetes-operations
+wayexpand pack install community/wayexpand.kubernetes-operations
+wayexpand pack outdated community
+wayexpand pack update community/wayexpand.kubernetes-operations
+```
+
+The shorthand resolves only within the private local checkout named
+`community`. It never downloads, updates, or trusts a publisher by name. The
+usual review, signature, organization policy, version, and executable-action
+consent gates still apply. To contribute a collection, maintain it as a Git
+catalog, run `wayexpand pack lint` and `wayexpand pack test` for each pack,
+sign reviewed content when the receiving organization requires it, and publish
+the repository through its normal Git hosting workflow. WayExpand does not
+provide a central account-based publishing service.
 
 Catalog search skips invalid pack directories and refuses a symlink as the
 catalog root. It is a discovery aid, not a trust decision: read the diff and

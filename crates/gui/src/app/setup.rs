@@ -124,10 +124,89 @@ fn has_durable_unverified_route_snapshot(output: &str) -> bool {
         .any(|line| line.trim() == "SETUP RESULT: CONFIGURED, UNVERIFIED")
 }
 
+fn setup_result_awaits_verification(output: &str) -> bool {
+    output.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "SETUP RESULT: CONFIGURED, UNVERIFIED" | "SETUP RESULT: CONFIGURED, AWAITING TEST"
+        )
+    })
+}
+
+fn daemon_test_identity(status: &str) -> Option<(String, String)> {
+    Some((
+        crate::runtime::status_field(status, "daemon_instance_id")?,
+        crate::runtime::status_field(status, "config_fingerprint")?,
+    ))
+}
+
+fn unverified_trial_acceptance_arguments(tested_identity: Option<(&str, &str)>) -> Vec<String> {
+    let mut arguments = vec!["setup".into(), "--accept-unverified".into()];
+    if let Some((instance_id, config_fingerprint)) = tested_identity {
+        arguments.extend([
+            "--tested-instance-id".into(),
+            instance_id.to_owned(),
+            "--tested-config-fingerprint".into(),
+            config_fingerprint.to_owned(),
+        ]);
+    }
+    arguments
+}
+
 fn has_pending_unverified_trial(output: &str) -> bool {
     output
         .lines()
         .any(|line| line.trim() == "WAYEXPAND_SETUP_TRIAL=unverified")
+}
+
+fn has_pending_interrupted_setup(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim() == "WAYEXPAND_SETUP_RECOVERY=required")
+}
+
+fn interrupted_setup_failure_report() -> String {
+    "Setup diagnostic report\n\
+     Summary: An earlier setup was interrupted and needs recovery.\n\
+     Failing stage: Restoring changes from the interrupted setup\n\
+     Problem ID: WX-SETUP-RECOVERY-001\n\
+     Suggested remedy: Recover setup before trying another route.\n\
+     Rollback: Recovery required before trying setup again.\n\n\
+     --- stdout ---\n\n\n\
+     --- stderr ---\n"
+        .to_owned()
+}
+
+fn unreadable_setup_recovery_report(detail: &str) -> String {
+    if detail.contains("WX-SETUP-JOURNAL-UNREADABLE-001")
+        || detail.contains("WX-SETUP-JOURNAL-VERSION-001")
+        || detail.contains("WX-SETUP-JOURNAL-UNSAFE-001")
+    {
+        return format!(
+            "Setup diagnostic report\n\
+             Summary: WayExpand cannot safely read the previous setup recovery record.\n\
+             Failing stage: Reading the interrupted setup record\n\
+             Problem ID: WX-SETUP-JOURNAL-UNREADABLE-001\n\
+             Suggested remedy: Preserve the unreadable record, then check the active route with Doctor before changing setup again. Quarantining does not restore services.\n\
+             Rollback: Not applied; current service state is unchanged by this diagnostic.\n\
+             Recovery action: Available; preserve the unreadable record without applying its rollback.\n\n\
+             --- stdout ---\n\n\n\
+             --- stderr ---\n{}",
+            redact_setup_text(detail.trim())
+        );
+    }
+    format!(
+        "Setup diagnostic report\n\
+         Summary: WayExpand could not check whether setup recovery is needed.\n\
+         Failing stage: Checking the interrupted setup record\n\
+         Problem ID: WX-SETUP-RECOVERY-002\n\
+         Suggested remedy: Select Recover setup to safely check and finish any recorded rollback.\n\
+         Rollback: Status could not be verified.\n\
+         Recovery action: Available; safely check and finish any recorded rollback.\n\n\
+         --- stdout ---\n\n\n\
+         --- stderr ---\n{}",
+        redact_setup_text(detail.trim())
+    )
 }
 
 fn drain_setup_output<R: Read>(reader: &mut R, output: &mut Vec<u8>) -> Result<bool, String> {
@@ -224,10 +303,16 @@ fn setup_deadline_passed(elapsed: Duration, authorization: Duration) -> bool {
 /// the CLI reported.
 fn stopped_setup_reason(reason: &str, stdout: &[u8]) -> String {
     match last_setup_marker(&String::from_utf8_lossy(stdout), "WAYEXPAND_SETUP_ROLLBACK") {
-        Some("restored") => format!("{reason}. Setup undid its changes and restored the previous WayExpand service and its environment."),
-        Some("committed") => format!("{reason} too late: setup had already finished, and the new WayExpand route stays enabled."),
+        Some("restored") => format!(
+            "{reason}. Setup undid its changes and restored the previous WayExpand service and its environment."
+        ),
+        Some("committed") => format!(
+            "{reason} too late: setup had already finished, and the new WayExpand route stays enabled."
+        ),
         Some("not_needed") => format!("{reason}. Setup had not changed the WayExpand service yet."),
-        Some("incomplete") => format!("{reason}. Setup could not undo all of its changes; run `wayexpand setup --recover`, then check `wayexpand status`."),
+        Some("incomplete") => format!(
+            "{reason}. Setup could not undo all of its changes; run `wayexpand setup --recover`, then check `wayexpand status`."
+        ),
         _ => reason.to_owned(),
     }
 }
@@ -330,8 +415,11 @@ fn setup_failure_report(stdout: &[u8], stderr: &[u8], reason: &str) -> String {
     let rollback = if lower.contains("rollback was incomplete")
         || lower.contains("rollback failed")
         || lower.contains("rollback issues")
+        || lower.contains("could not undo all of its changes")
+        || lower.contains("recovery did not finish")
+        || lower.contains("storage could not confirm its durability")
     {
-        "Incomplete; review the remaining changes listed below."
+        "Recovery required before trying setup again."
     } else if lower.contains("rollback restored:")
         || lower.contains("rollback completed")
         || lower.contains("no persistent setup changes needed rollback")
@@ -359,12 +447,95 @@ fn setup_failure_report(stdout: &[u8], stderr: &[u8], reason: &str) -> String {
     )
 }
 
-fn setup_failure_summary(report: &str) -> String {
+pub(crate) fn setup_failure_offers_recovery(report: &str) -> bool {
+    report.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "Rollback: Recovery required before trying setup again."
+                | "Recovery action: Available; safely check and finish any recorded rollback."
+        )
+    })
+}
+
+pub(crate) fn setup_failure_offers_quarantine(report: &str) -> bool {
+    [
+        "WX-SETUP-JOURNAL-UNREADABLE-001",
+        "WX-SETUP-JOURNAL-VERSION-001",
+        "WX-SETUP-JOURNAL-UNSAFE-001",
+    ]
+    .iter()
+    .any(|problem| report.contains(problem))
+}
+
+fn quarantined_setup_journal_report(output: &str) -> String {
+    if !output.contains("WAYEXPAND_SETUP_JOURNAL_QUARANTINED=") {
+        return format!(
+            "Setup diagnostic report\n\
+             Summary: No setup recovery record was present to preserve.\n\
+             Failing stage: Checking the interrupted setup record\n\
+             Problem ID: WX-SETUP-JOURNAL-NOT-FOUND-001\n\
+             Suggested remedy: Run Doctor to inspect the active service route.\n\
+             Rollback: Not applied; no recovery record was present.\n\n\
+             --- stdout ---\n{}\n\n\
+             --- stderr ---\n",
+            redact_setup_text(output.trim())
+        );
+    }
+    format!(
+        "Setup diagnostic report\n\
+         Summary: The unreadable setup record was preserved, but its rollback was not applied.\n\
+         Failing stage: The previous setup record could not be interpreted\n\
+         Problem ID: WX-SETUP-JOURNAL-QUARANTINED-001\n\
+         Suggested remedy: Run Doctor to inspect the active service route before trying setup again. Keep the preserved record for troubleshooting.\n\
+         Rollback: Not applied; inspect the service route before proceeding.\n\n\
+         --- stdout ---\n{}\n\n\
+         --- stderr ---\n",
+        redact_setup_text(output.trim())
+    )
+}
+
+fn setup_failure_problem_id(report: &str) -> Option<&str> {
     report
         .lines()
-        .find_map(|line| line.strip_prefix("Summary: "))
-        .unwrap_or("Setup failed; open the diagnostic report for details.")
-        .to_owned()
+        .find_map(|line| line.strip_prefix("Problem ID: "))
+}
+
+pub(crate) fn setup_failure_summary(report: &str, strings: &Strings) -> String {
+    match setup_failure_problem_id(report) {
+        Some("WX-EVDEV-DEVICE-PERMISSION-REQUIRED") => {
+            strings.setup_failure_evdev_permission_summary().to_owned()
+        }
+        Some("WX-EVDEV-DEVICE-DETECTION-INCOMPLETE") => {
+            strings.setup_failure_evdev_metadata_summary().to_owned()
+        }
+        Some("WX-EVDEV-CONSENT-REQUIRED") => {
+            strings.setup_failure_evdev_consent_summary().to_owned()
+        }
+        _ => report
+            .lines()
+            .find_map(|line| line.strip_prefix("Summary: "))
+            .unwrap_or("Setup failed; open the diagnostic report for details.")
+            .to_owned(),
+    }
+}
+
+pub(crate) fn setup_failure_remedy(report: &str, strings: &Strings) -> Option<String> {
+    let localized = match setup_failure_problem_id(report) {
+        Some("WX-EVDEV-DEVICE-PERMISSION-REQUIRED") => {
+            Some(strings.setup_failure_evdev_permission_next())
+        }
+        Some("WX-EVDEV-DEVICE-DETECTION-INCOMPLETE") => {
+            Some(strings.setup_failure_evdev_metadata_next())
+        }
+        Some("WX-EVDEV-CONSENT-REQUIRED") => Some(strings.setup_failure_evdev_consent_next()),
+        _ => None,
+    };
+    localized.map(str::to_owned).or_else(|| {
+        report
+            .lines()
+            .find_map(|line| line.strip_prefix("Suggested remedy: "))
+            .map(str::to_owned)
+    })
 }
 
 fn finish_setup_process(
@@ -1028,6 +1199,10 @@ impl GuiApp {
             .iter()
             .map(String::as_str)
             .eq(["setup", "--trial-status"]);
+        let is_setup_recovery = arguments
+            .first()
+            .is_some_and(|argument| argument == "setup")
+            && arguments.iter().any(|argument| argument == "--recover");
         let is_setup = arguments
             .first()
             .is_some_and(|argument| argument == "setup")
@@ -1036,7 +1211,7 @@ impl GuiApp {
             .iter()
             .map(String::as_str)
             .eq(["ibus", "status", "--json"]);
-        if is_setup {
+        if is_setup && !is_setup_recovery {
             self.setup_failure_report = None;
             self.setup_failure_report_open = false;
             self.setup_failure_report_copied = false;
@@ -1205,17 +1380,24 @@ impl GuiApp {
                     success_message,
                     running_message,
                     permission_shown: std::cell::Cell::new(false),
-                    is_setup,
+                    is_setup: is_setup && !is_setup_recovery,
                 });
             }
             Err(error) => {
-                if is_setup {
+                if is_setup_recovery {
+                    if let Some(report) = &mut self.setup_failure_report {
+                        report.push_str("\n\n--- recovery attempt ---\n");
+                        report.push_str(&redact_setup_text(&error.to_string()));
+                    }
+                    self.setup_failure_report_open = true;
+                    self.status = Status::warning(self.strings.setup_recovery_failed());
+                } else if is_setup {
                     let report = setup_failure_report(
                         &[],
                         error.to_string().as_bytes(),
                         "Could not start the setup worker",
                     );
-                    let summary = setup_failure_summary(&report);
+                    let summary = setup_failure_summary(&report, &self.strings);
                     self.setup_failure_report = Some(report);
                     self.setup_failure_report_open = true;
                     self.setup_failure_report_copied = false;
@@ -1336,10 +1518,7 @@ impl GuiApp {
                 Status::warning(strings.setup_desktop_test_unverified()),
                 true,
             )
-        } else if output
-            .lines()
-            .any(|line| line.trim() == "SETUP RESULT: CONFIGURED, AWAITING TEST")
-        {
+        } else if setup_result_awaits_verification(output) {
             (Status::info(strings.setup_configured_untested()), true)
         } else if output
             .lines()
@@ -1421,7 +1600,20 @@ impl GuiApp {
             session: session.as_deref(),
             build: &build,
         };
-        if let Some(staleness) = record.staleness(&current_scope) {
+        let staleness = record.staleness(&current_scope).or_else(|| {
+            if review.daemon_instance_id
+                != crate::runtime::status_field(&self.daemon_status, "daemon_instance_id")
+            {
+                Some(crate::setup_record::Staleness::RouteRestarted)
+            } else if review.daemon_config_fingerprint
+                != crate::runtime::status_field(&self.daemon_status, "config_fingerprint")
+            {
+                Some(crate::setup_record::Staleness::ConfigurationChanged)
+            } else {
+                None
+            }
+        });
+        if let Some(staleness) = staleness {
             self.desktop_test_verified = false;
             self.desktop_test_verified_application = None;
             return Status::warning(
@@ -1442,7 +1634,13 @@ impl GuiApp {
             self.onboarding_visible = true;
         }
         if self.setup_record_saved {
-            self.finish_confirmed_setup_test(Status::success(message))
+            self.finish_confirmed_setup_test(
+                Status::success(message),
+                review
+                    .daemon_instance_id
+                    .as_deref()
+                    .zip(review.daemon_config_fingerprint.as_deref()),
+            )
         } else {
             Status::warning(format!(
                 "{message} {}",
@@ -1454,10 +1652,14 @@ impl GuiApp {
     /// Finalize first-run state only after its durable route-trial record is
     /// cleared. The UI has observed a real insertion, but a failed cleanup
     /// must leave the rollback action visible and onboarding incomplete.
-    pub(crate) fn finish_confirmed_setup_test(&mut self, success: Status) -> Status {
+    pub(crate) fn finish_confirmed_setup_test(
+        &mut self,
+        success: Status,
+        tested_identity: Option<(&str, &str)>,
+    ) -> Status {
         if self.setup_unverified_rollback_available {
             self.start_cli_task(
-                vec!["setup".into(), "--accept-unverified".into()],
+                unverified_trial_acceptance_arguments(tested_identity),
                 self.strings.setup_desktop_test_running().into(),
                 self.strings.setup_working().into(),
             );
@@ -1506,36 +1708,33 @@ impl GuiApp {
         self.status = Status::info(self.strings.matcher_preview_scope());
     }
 
-    pub(crate) fn start_desktop_test(
-        &mut self,
-        trigger: String,
-        replacement: String,
-        application_class: String,
-    ) {
+    pub(crate) fn start_desktop_test(&mut self, trigger: String, replacement: String) {
         if self.setup_task.is_some() {
             return;
         }
+        // This label is only report metadata. The test records observed focus
+        // separately, so users do not need to classify their toolkit or app.
+        let application_class = "focused application".to_owned();
         self.desktop_test_verified = false;
         self.desktop_test_verified_application = None;
         let mut arguments = vec![
             "debug".into(),
             "--test".into(),
             trigger.clone(),
-            "--application-class".into(),
-            application_class.clone(),
             "--focus-confirmed".into(),
             "--observe-only".into(),
         ];
         // First-run uses the dedicated GTK field, whose contents can be
-        // checked exactly without recording them. Diagnostics lets the user
-        // choose a browser, terminal, or other application; that test must
-        // observe the selected application instead of silently opening GTK.
+        // checked exactly without recording them. Diagnostics leaves focus
+        // with the user and observes the selected application instead of
+        // silently opening GTK.
         if should_use_controlled_setup_test(
             self.desktop_test_dialog_required,
             self.active_route_is_application_scoped(),
         ) {
             arguments.push("--controlled-client".into());
         }
+        let tested_identity = daemon_test_identity(&self.daemon_status);
         self.pending_desktop_test = Some(DesktopTestReview {
             trigger,
             replacement,
@@ -1546,6 +1745,8 @@ impl GuiApp {
             session: crate::setup_record::current_session(),
             build: crate::setup_record::current_build(),
             config_revision: self.config_revision.fingerprint(),
+            daemon_instance_id: tested_identity.as_ref().map(|(id, _)| id.clone()),
+            daemon_config_fingerprint: tested_identity.map(|(_, fingerprint)| fingerprint),
             capture_activity_observed: false,
             output_activity_observed: false,
         });
@@ -1576,6 +1777,69 @@ impl GuiApp {
         }
     }
 
+    pub(crate) fn recover_setup_after_failure(&mut self) {
+        if self.setup_task.is_some()
+            || !self
+                .setup_failure_report
+                .as_deref()
+                .is_some_and(setup_failure_offers_recovery)
+        {
+            return;
+        }
+        self.start_cli_task(
+            vec!["setup".into(), "--recover".into()],
+            self.strings.setup_recovery_running().into(),
+            self.strings.setup_recovery_finished().into(),
+        );
+        if self.setup_task.is_some() {
+            self.cli_task_kind = Some("setup-recover".into());
+        }
+    }
+
+    pub(crate) fn quarantine_unreadable_setup_journal(&mut self) {
+        if self.setup_task.is_some()
+            || !self
+                .setup_failure_report
+                .as_deref()
+                .is_some_and(setup_failure_offers_quarantine)
+        {
+            return;
+        }
+        self.start_cli_task(
+            vec!["setup".into(), "--quarantine-journal".into()],
+            self.strings.setup_quarantine_running().into(),
+            self.strings.setup_journal_preserved().into(),
+        );
+        if self.setup_task.is_some() {
+            self.cli_task_kind = Some("quarantine-journal".into());
+        }
+    }
+
+    /// Start the advanced raw-capture route only after the user has accepted
+    /// the explicit global-keyboard privacy warning in the dialog.
+    pub(crate) fn start_evdev_compatibility_setup(&mut self) {
+        if self.setup_task.is_some() || !self.evdev_setup_acknowledged {
+            return;
+        }
+        self.evdev_setup_open = false;
+        self.start_cli_task(
+            vec![
+                "setup".into(),
+                "--mode".into(),
+                "maximum".into(),
+                "--apply".into(),
+                "--yes".into(),
+                "--accept-raw-capture".into(),
+            ],
+            self.strings.status_setup_running().into(),
+            self.strings.status_setup_done().into(),
+        );
+        if self.setup_task.is_some() {
+            self.cli_task_kind = Some("evdev-setup".into());
+        }
+        self.evdev_setup_acknowledged = false;
+    }
+
     pub(crate) fn cancel_setup(&mut self) {
         if let Some(task) = self.setup_task.as_ref() {
             task.cancel.store(true, Ordering::Release);
@@ -1599,14 +1863,12 @@ impl GuiApp {
                             self.setup_unverified_rollback_available =
                                 has_durable_unverified_route_snapshot(&output);
                         }
-                        let onboarding_state_error = if is_setup
-                            && output.lines().any(|line| {
-                                line.trim() == "SETUP RESULT: CONFIGURED, AWAITING TEST"
-                            }) {
-                            self.require_desktop_test()
-                        } else {
-                            None
-                        };
+                        let onboarding_state_error =
+                            if is_setup && setup_result_awaits_verification(&output) {
+                                self.require_desktop_test()
+                            } else {
+                                None
+                            };
                         if is_setup {
                             self.gnome_setup_resume_pending =
                                 crate::gnome_setup_resume_pending_for_current_session(&self.path);
@@ -1630,6 +1892,12 @@ impl GuiApp {
                                 Status::warning(
                                     self.strings.setup_unverified_route_can_be_restored(),
                                 )
+                            } else if has_pending_interrupted_setup(&output) {
+                                self.setup_failure_report =
+                                    Some(interrupted_setup_failure_report());
+                                self.setup_failure_report_open = true;
+                                self.setup_failure_report_copied = false;
+                                Status::warning(self.strings.setup_recovery_pending())
                             } else {
                                 previous_status
                             }
@@ -1647,6 +1915,23 @@ impl GuiApp {
                             self.setup_unverified_rollback_available = false;
                             self.refresh_diagnostics(false);
                             Status::success(self.strings.setup_previous_route_restored())
+                        } else if task_kind.as_deref() == Some("setup-recover") {
+                            self.setup_failure_report_open = false;
+                            self.refresh_diagnostics(false);
+                            Status::success(self.strings.setup_recovery_finished())
+                        } else if task_kind.as_deref() == Some("quarantine-journal") {
+                            let record_preserved =
+                                output.contains("WAYEXPAND_SETUP_JOURNAL_QUARANTINED=");
+                            self.setup_failure_report =
+                                Some(quarantined_setup_journal_report(&output));
+                            self.setup_failure_report_open = true;
+                            self.setup_failure_report_copied = false;
+                            self.refresh_diagnostics(false);
+                            if record_preserved {
+                                Status::warning(self.strings.setup_journal_preserved())
+                            } else {
+                                Status::info(self.strings.setup_no_recovery_record())
+                            }
                         } else if task_kind.as_deref() == Some("repair-check") {
                             self.finish_installation_repair_check(&output)
                         } else if task_kind.as_deref() == Some("repair-apply") {
@@ -1732,11 +2017,7 @@ impl GuiApp {
                                     &output,
                                     success_message,
                                 );
-                                if is_setup
-                                    && output.lines().any(|line| {
-                                        line.trim() == "SETUP RESULT: CONFIGURED, AWAITING TEST"
-                                    })
-                                {
+                                if is_setup && setup_result_awaits_verification(&output) {
                                     self.select_default_desktop_test();
                                     self.test_expansion_dialog_open = true;
                                     self.diagnostics_open = false;
@@ -1759,17 +2040,34 @@ impl GuiApp {
                         let task_kind = self.cli_task_kind.take();
                         self.pending_desktop_test = None;
                         if task_kind.as_deref() == Some("trial-status") {
-                            self.last_cli_task_output = Some(detail.clone());
-                            Status::error(format!(
-                                "{} {detail}",
-                                self.strings.setup_trial_status_failed()
-                            ))
+                            self.setup_failure_report =
+                                Some(unreadable_setup_recovery_report(&detail));
+                            self.setup_failure_report_open = true;
+                            self.setup_failure_report_copied = false;
+                            self.last_cli_task_output = Some(detail);
+                            Status::warning(self.strings.setup_recovery_status_unavailable())
                         } else if task_kind.as_deref() == Some("accept-unverified") {
                             self.setup_unverified_rollback_available = true;
                             self.onboarding_visible = true;
                             self.test_expansion_dialog_open = true;
                             self.last_cli_task_output = Some(detail);
                             Status::warning(self.strings.setup_verified_route_cleanup_pending())
+                        } else if task_kind.as_deref() == Some("setup-recover") {
+                            if let Some(report) = &mut self.setup_failure_report {
+                                report.push_str("\n\n--- recovery attempt ---\n");
+                                report.push_str(&redact_setup_text(&detail));
+                            }
+                            self.setup_failure_report_open = true;
+                            self.last_cli_task_output = Some(detail);
+                            Status::warning(self.strings.setup_recovery_failed())
+                        } else if task_kind.as_deref() == Some("quarantine-journal") {
+                            if let Some(report) = &mut self.setup_failure_report {
+                                report.push_str("\n\n--- quarantine attempt ---\n");
+                                report.push_str(&redact_setup_text(&detail));
+                            }
+                            self.setup_failure_report_open = true;
+                            self.last_cli_task_output = Some(detail);
+                            Status::warning(self.strings.setup_recovery_failed())
                         } else if is_setup {
                             self.gnome_setup_resume_pending =
                                 crate::gnome_setup_resume_pending_for_current_session(&self.path);
@@ -1785,7 +2083,7 @@ impl GuiApp {
                                     "Setup could not be started",
                                 )
                             };
-                            let summary = setup_failure_summary(&report);
+                            let summary = setup_failure_summary(&report, &self.strings);
                             let outcome = Self::setup_completion_status(
                                 &self.strings,
                                 &report,
@@ -1832,7 +2130,7 @@ impl GuiApp {
                                 detail.as_bytes(),
                                 "GNOME input-source activation failed",
                             );
-                            let summary = setup_failure_summary(&report);
+                            let summary = setup_failure_summary(&report, &self.strings);
                             let outcome = Self::setup_completion_status(
                                 &self.strings,
                                 &report,
@@ -1878,7 +2176,7 @@ impl GuiApp {
                         b"Setup worker stopped unexpectedly",
                         "Setup worker stopped",
                     );
-                    let summary = setup_failure_summary(&report);
+                    let summary = setup_failure_summary(&report, &self.strings);
                     self.setup_failure_report = Some(report);
                     self.setup_failure_report_open = true;
                     self.setup_failure_report_copied = false;
@@ -2615,29 +2913,27 @@ impl GuiApp {
                 );
                 ui.add_space(8.0);
                 ui.label(self.strings.evdev_setup_steps());
-                if self.evdev_setup_acknowledged {
-                    ui.horizontal(|ui| {
-                        ui.monospace("wayexpand setup --mode maximum");
-                        if ui.button(self.strings.copy()).clicked() {
-                            ui.ctx().copy_text("wayexpand setup --mode maximum".into());
-                            self.status = Status::info(self.strings.status_preview_copied());
-                        }
-                    });
-                    ui.label(
-                        RichText::new(self.strings.command_not_run_by_gui())
-                            .small()
-                            .color(palette.muted),
-                    );
-                }
                 ui.add_space(8.0);
-                if ui.button(self.strings.close()).clicked() {
-                    self.evdev_setup_open = false;
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.evdev_setup_acknowledged && self.setup_task.is_none(),
+                            egui::Button::new(self.strings.evdev_setup_continue()),
+                        )
+                        .clicked()
+                    {
+                        self.start_evdev_compatibility_setup();
+                    }
+                    if ui.button(self.strings.close()).clicked() {
+                        self.evdev_setup_open = false;
+                        self.evdev_setup_acknowledged = false;
+                    }
+                });
             });
     }
 }
 
-fn should_use_controlled_setup_test(first_run: bool, application_scoped: bool) -> bool {
+pub(crate) fn should_use_controlled_setup_test(first_run: bool, application_scoped: bool) -> bool {
     first_run && !application_scoped
 }
 
@@ -2681,6 +2977,28 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_trial_acceptance_carries_the_instance_and_config_seen_by_the_test() {
+        let status = "daemon_instance_id=daemon-2\nconfig_fingerprint=hmac-sha256:v1:abc\n";
+        let evidence = daemon_test_identity(status).unwrap();
+        assert_eq!(
+            unverified_trial_acceptance_arguments(Some((&evidence.0, &evidence.1))),
+            [
+                "setup",
+                "--accept-unverified",
+                "--tested-instance-id",
+                "daemon-2",
+                "--tested-config-fingerprint",
+                "hmac-sha256:v1:abc",
+            ]
+        );
+        assert_eq!(
+            unverified_trial_acceptance_arguments(None),
+            ["setup", "--accept-unverified"]
+        );
+        assert!(daemon_test_identity("daemon_instance_id=daemon-2\n").is_none());
+    }
+
+    #[test]
     fn gui_offers_rollback_only_when_setup_reports_a_durable_trial_snapshot() {
         assert!(has_durable_unverified_route_snapshot(
             "SETUP RESULT: CONFIGURED, UNVERIFIED\nSETUP RESULT: CONFIGURED, AWAITING TEST"
@@ -2694,6 +3012,66 @@ mod tests {
     }
 
     #[test]
+    fn gui_opens_the_first_expansion_test_for_both_unverified_setup_results() {
+        assert!(setup_result_awaits_verification(
+            "SETUP RESULT: CONFIGURED, UNVERIFIED\n"
+        ));
+        assert!(setup_result_awaits_verification(
+            "SETUP RESULT: CONFIGURED, AWAITING TEST\n"
+        ));
+        assert!(!setup_result_awaits_verification("SETUP RESULT: WORKING\n"));
+        assert!(!setup_result_awaits_verification(
+            "SETUP RESULT: ACTION REQUIRED\n"
+        ));
+    }
+
+    #[test]
+    fn unverified_setup_completion_opens_the_real_test_and_keeps_rollback_available() {
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-gui-unverified-setup-completion-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let config = wayexpand_core::Config::parse(
+            "[[expansion]]\ntrigger = ';;hello'\nreplacement = 'Hello from Wayland!'",
+        )
+        .unwrap();
+        config.save_atomic(&path).unwrap();
+        let mut app = GuiApp::load(path.clone()).unwrap();
+        app.onboarding_visible = false;
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(Ok("SETUP RESULT: CONFIGURED, UNVERIFIED\n".to_owned()))
+            .unwrap();
+        app.setup_task = Some(SetupTask {
+            receiver,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            success_message: "setup complete".into(),
+            running_message: "setting up".into(),
+            permission_shown: std::cell::Cell::new(false),
+            is_setup: true,
+        });
+
+        app.poll_setup(&egui::Context::default());
+
+        assert!(app.setup_task.is_none());
+        assert!(app.setup_unverified_rollback_available);
+        assert!(app.desktop_test_dialog_required);
+        assert!(app.test_expansion_dialog_open);
+        assert!(app.onboarding_visible);
+        assert!(!app.diagnostics_open);
+        assert_eq!(app.desktop_test_trigger, ";;hello");
+        assert_eq!(
+            app.status.text(),
+            crate::lang::Strings::new(crate::lang::Language::English).setup_configured_unverified()
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn gui_restores_trial_recovery_action_from_structured_cli_status() {
         assert!(has_pending_unverified_trial(
             "WAYEXPAND_SETUP_TRIAL=unverified\n"
@@ -2702,6 +3080,85 @@ mod tests {
             "WAYEXPAND_SETUP_TRIAL=none\n"
         ));
         assert!(!has_pending_unverified_trial("no trial pending\n"));
+        assert!(has_pending_interrupted_setup(
+            "WAYEXPAND_SETUP_RECOVERY=required\n"
+        ));
+        assert!(!has_pending_interrupted_setup(
+            "WAYEXPAND_SETUP_RECOVERY=none\n"
+        ));
+        assert!(setup_failure_offers_recovery(
+            &interrupted_setup_failure_report()
+        ));
+
+        let unreadable = unreadable_setup_recovery_report(
+            "another WayExpand setup, recovery or login refresh is running; wait for it to finish",
+        );
+        assert!(setup_failure_offers_recovery(&unreadable));
+        assert!(unreadable.contains("WX-SETUP-RECOVERY-002"));
+        assert!(unreadable.contains("another WayExpand setup"));
+
+        for problem in [
+            "WX-SETUP-JOURNAL-UNREADABLE-001",
+            "WX-SETUP-JOURNAL-VERSION-001",
+            "WX-SETUP-JOURNAL-UNSAFE-001",
+        ] {
+            let report = unreadable_setup_recovery_report(problem);
+            assert!(setup_failure_offers_quarantine(&report), "{problem}");
+            assert!(!setup_failure_offers_recovery(&report), "{problem}");
+            assert!(report.contains("Quarantining does not restore services"));
+        }
+        assert!(!setup_failure_offers_quarantine(&unreadable));
+
+        let no_record = quarantined_setup_journal_report("No setup recovery record was present.");
+        assert!(no_record.contains("WX-SETUP-JOURNAL-NOT-FOUND-001"));
+        assert!(no_record.contains("no recovery record was present"));
+        assert!(!no_record.contains("was preserved"));
+        let preserved = quarantined_setup_journal_report(
+            "WAYEXPAND_SETUP_JOURNAL_QUARANTINED=/tmp/setup.json.quarantined",
+        );
+        assert!(preserved.contains("WX-SETUP-JOURNAL-QUARANTINED-001"));
+        assert!(preserved.contains("rollback was not applied"));
+    }
+
+    #[test]
+    fn unreadable_startup_recovery_check_keeps_a_direct_recovery_action() {
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-gui-unreadable-recovery-status-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut app = GuiApp::load(path.clone()).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(Err(
+                "another WayExpand setup, recovery or login refresh is running".to_owned(),
+            ))
+            .unwrap();
+        app.setup_task = Some(SetupTask {
+            receiver,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            success_message: String::new(),
+            running_message: String::new(),
+            permission_shown: std::cell::Cell::new(false),
+            is_setup: false,
+        });
+        app.cli_task_kind = Some("trial-status".into());
+
+        app.poll_setup(&egui::Context::default());
+
+        let report = app
+            .setup_failure_report
+            .as_deref()
+            .expect("an unreadable recovery check should be shown as a report");
+        assert!(app.setup_failure_report_open);
+        assert!(setup_failure_offers_recovery(report));
+        assert_eq!(
+            app.status.text(),
+            crate::lang::Strings::new(crate::lang::Language::English)
+                .setup_recovery_status_unavailable()
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -2953,6 +3410,13 @@ mod tests {
         );
         assert!(!report.contains("WAYEXPAND_SETUP_ROLLBACK="));
         assert!(report.contains("Setup was cancelled."));
+
+        let incomplete = setup_failure_report(
+            b"WAYEXPAND_SETUP_ROLLBACK=incomplete\n",
+            b"",
+            &stopped_setup_reason("Setup cancelled", b"WAYEXPAND_SETUP_ROLLBACK=incomplete\n"),
+        );
+        assert!(setup_failure_offers_recovery(&incomplete));
     }
 
     #[test]
@@ -2964,13 +3428,33 @@ mod tests {
         assert!(report.contains("Failing stage: Step 3: activating IBus"));
         assert!(report.contains("Problem ID: WX-GNOME-IBUS-RESTART"));
         assert!(report.contains("Suggested remedy: Fix: run wayexpand setup --check"));
-        assert!(report.contains("Rollback: Incomplete"));
+        assert!(setup_failure_offers_recovery(&report));
         assert!(report.contains("--- stdout ---\nStep 3: activating IBus"));
         assert!(report.contains("--- stderr ---\nError: WX-GNOME-IBUS-RESTART"));
         assert_eq!(
-            setup_failure_summary(&report),
+            setup_failure_summary(&report, &Strings::new(crate::lang::Language::English),),
             "WX-GNOME-IBUS-RESTART: engine did not become available"
         );
+    }
+
+    #[test]
+    fn common_raw_keyboard_setup_failures_show_plain_language_actions_first() {
+        let report = "Summary: WX-EVDEV-DEVICE-PERMISSION-REQUIRED: permission missing\n\
+                      Problem ID: WX-EVDEV-DEVICE-PERMISSION-REQUIRED\n\
+                      Suggested remedy: sudo wayexpand-install-evdev-access\n";
+        let english = Strings::new(crate::lang::Language::English);
+        let summary = setup_failure_summary(report, &english);
+        let remedy = setup_failure_remedy(report, &english).unwrap();
+        assert!(summary.contains("keyboard on this seat"));
+        assert!(remedy.contains("sign out and back in"));
+        assert!(!remedy.contains("sudo"));
+
+        let german = Strings::new(crate::lang::Language::German);
+        assert_ne!(
+            setup_failure_summary(report, &german),
+            setup_failure_summary(report, &english)
+        );
+        assert_ne!(setup_failure_remedy(report, &german).unwrap(), remedy);
     }
 
     #[test]
@@ -2981,7 +3465,7 @@ mod tests {
             "Setup cancelled",
         );
         assert!(report.contains("Summary: Setup was cancelled."));
-        assert!(report.contains("Rollback: Incomplete; review the remaining changes listed below."));
+        assert!(setup_failure_offers_recovery(&report));
         let (status, open_diagnostics) = GuiApp::setup_completion_status(
             &crate::lang::Strings::new(crate::lang::Language::English),
             &report,
@@ -3013,11 +3497,44 @@ mod tests {
     }
 
     #[test]
+    fn unverified_cli_setup_result_is_reported_as_ready_for_a_real_test() {
+        let strings = crate::lang::Strings::new(crate::lang::Language::English);
+        for result in [
+            "SETUP RESULT: CONFIGURED, UNVERIFIED\n",
+            "SETUP RESULT: CONFIGURED, AWAITING TEST\n",
+        ] {
+            let (status, open_diagnostics) =
+                GuiApp::setup_completion_status(&strings, result, "generic setup result".into());
+            assert_eq!(status.text(), strings.setup_configured_untested());
+            assert!(open_diagnostics);
+        }
+    }
+
+    #[test]
     fn failed_setup_without_cli_metadata_gets_stable_problem_id_and_remedy() {
         let report = setup_failure_report(&[], b"permission denied", "setup command failed");
         assert!(report.contains("Problem ID: WX-SETUP-001"));
         assert!(report.contains("Suggested remedy: Run `wayexpand setup --check`"));
         assert!(report.contains("Rollback: Not reported"));
+        assert!(!setup_failure_offers_recovery(&report));
+    }
+
+    #[test]
+    fn durability_uncertainty_offers_recovery_before_retrying_setup() {
+        let report = setup_failure_report(
+            &[],
+            b"Error: storage could not confirm its durability; run `wayexpand setup --recover` before switching routes",
+            "setup command failed",
+        );
+        assert!(setup_failure_offers_recovery(&report));
+        assert!(report.contains("Rollback: Recovery required before trying setup again."));
+
+        let completed = setup_failure_report(
+            b"Rollback completed successfully.\n",
+            &[],
+            "setup command failed",
+        );
+        assert!(!setup_failure_offers_recovery(&completed));
     }
 
     #[test]

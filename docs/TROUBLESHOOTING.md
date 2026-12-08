@@ -147,8 +147,9 @@ arbitrary personal snippet automatically. If no tutorial is available, create
 one in the GUI or replace `TRIGGER` with the exact trigger (keep the quotes for
 punctuation) and review a snippet with `wayexpand preview 'TRIGGER'`. Pass
 that same trigger explicitly. Review the expected text first with
-`wayexpand preview`, select the target application class, and confirm before
-typing the trigger. It waits for sanitized capture/output evidence and then
+`wayexpand preview`, focus the application you want to check, and confirm
+before typing the trigger; you do not need to identify its toolkit or type.
+It waits for sanitized capture/output evidence and then
 asks you to confirm exact visible text. It never presses Enter, never retries
 an uncertain output, and does not claim coverage beyond the one test session.
 The GUI's **Test Expansion → Desktop Test** runs the same observation in a
@@ -411,6 +412,12 @@ first; to do only that, run:
 wayexpand setup --recover
 ```
 
+If an older recovery record used a temporary configuration identity, WayExpand
+may report that the previous route is healthy but its exact configuration
+contents could not be compared after restart. Recovery checks the route, build,
+configuration path and readiness before clearing that record; review your
+expansions if you also edited the configuration during the interrupted setup.
+
 If setup completed service checks but you skipped the first real expansion,
 WayExpand keeps the previous-route snapshot. After a harmless expansion
 works, confirm it with `wayexpand setup --accept-unverified`. If it fails,
@@ -420,9 +427,11 @@ restore the previous route with:
 wayexpand setup --rollback-unverified
 ```
 
-The GUI clears this snapshot after its controlled test succeeds. A later
-route change is blocked until the unverified route is accepted or rolled
-back.
+If the daemon or configuration changes before you test, run the GUI test
+again. It binds the new result to the current daemon while keeping the same
+previous-route snapshot. A test from before a restart cannot accept the route.
+The GUI clears the snapshot after its current test succeeds. A later route
+change is blocked until the unverified route is accepted or rolled back.
 
 ### Service does not reconnect after signing in
 

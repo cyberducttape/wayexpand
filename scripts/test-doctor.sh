@@ -158,7 +158,11 @@ fi
 # as a successful start, so setup must refuse instead of claiming success.
 setup_home="$test_root/setup-home"
 mkdir -m 0700 "$setup_home"
+# Give the policy layer a known route whose output policy is permissive. The
+# test is specifically for the consent gate; Unknown compositor classification
+# correctly has no route contract and would test route availability instead.
 if HOME="$setup_home" XDG_CONFIG_HOME="$setup_home/.config" \
+    XDG_CURRENT_DESKTOP=KDE \
     "$project_dir/target/debug/wayexpand" setup --backend evdev --apply \
     >"$test_root/setup-evdev.out" 2>&1; then
     printf '%s\n' 'setup enabled evdev without the consent marker' >&2
@@ -179,6 +183,7 @@ fi
 # Consent must be the first blocker for an applying maximum-mode route, even
 # on CI hosts where no /dev/input keyboard is readable.
 if HOME="$setup_home" XDG_CONFIG_HOME="$setup_home/.config" \
+    XDG_CURRENT_DESKTOP=KDE \
     "$project_dir/target/debug/wayexpand" setup --mode maximum --apply \
     >"$test_root/setup-maximum.out" 2>&1; then
     printf '%s\n' 'maximum setup proceeded without explicit raw-capture consent' >&2

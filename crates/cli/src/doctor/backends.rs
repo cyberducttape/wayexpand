@@ -265,8 +265,11 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
         trial_combinations.len(),
     ) {
         if live_capabilities.dev_input_permission_required {
-            println!("Capture readiness: RAW KEYBOARD PERMISSION REQUIRED (no input event device could be confirmed as a keyboard without access)");
+            println!("Capture readiness: RAW KEYBOARD PERMISSION REQUIRED (a keyboard on this seat is confirmed, but its event device is inaccessible)");
             println!("  Optional next step: inspect the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`; apply it only if you accept global keyboard observation, including password fields, then log out and back in.");
+        } else if live_capabilities.dev_input_detection_incomplete {
+            println!("Capture readiness: DEVICE DETECTION INCOMPLETE (some inaccessible input-device metadata could not be read)");
+            println!("  Next step: check that `/sys/class/input` and `/run/udev/data` are available, then run `wayexpand doctor` again. No permission change is recommended until a keyboard on this seat is confirmed.");
         } else if evdev_readable && !libei_plausible {
             println!("Capture readiness: NOT READY (no source+backend combination detected)");
             println!(
@@ -461,7 +464,13 @@ pub(crate) fn capture_readiness(
     if capabilities.dev_input_permission_required {
         return (
             "permission-required",
-            "input event devices are inaccessible and may include a keyboard; optional raw capture requires an explicit active-seat permission change and observes keys globally, including password fields",
+            "a keyboard assigned to the selected seat is confirmed but its input event node is inaccessible; raw capture requires an explicit active-seat permission change and observes keys globally, including password fields",
+        );
+    }
+    if capabilities.dev_input_detection_incomplete {
+        return (
+            "detection-incomplete",
+            "inaccessible input devices could not be classified because keyboard or seat metadata is missing; no permission change is recommended until the device can be identified",
         );
     }
     if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("WAYLAND_SOCKET").is_none()

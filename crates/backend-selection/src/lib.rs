@@ -149,9 +149,13 @@ pub struct Capabilities {
     pub has_virtual_keyboard: bool,
     pub has_direct_libei_socket: bool,
     pub has_dev_input: bool,
-    /// At least one /dev/input node denies access. Device type is unknown, so
-    /// setup may offer an explicit permission step but must not enable capture.
+    /// A selected-seat keyboard is confirmed but its /dev/input node denies
+    /// access; setup may offer an explicit permission step but never enables
+    /// capture automatically.
     pub dev_input_permission_required: bool,
+    /// An inaccessible input node could not be classified by available
+    /// keyboard or seat metadata. Do not recommend a permission change.
+    pub dev_input_detection_incomplete: bool,
     pub has_window_tracker: bool,
     /// X11 XTEST/XKEYBOARD output and active layout have been probed.
     pub has_x11_output: bool,
@@ -482,6 +486,7 @@ pub fn probe_capabilities() -> Capabilities {
     let keyboard_access = keyboard_access();
     let has_dev_input = keyboard_access == KeyboardAccess::Available;
     let dev_input_permission_required = keyboard_access == KeyboardAccess::PermissionRequired;
+    let dev_input_detection_incomplete = keyboard_access == KeyboardAccess::DetectionIncomplete;
     let has_input_method_v2 = is_wayland && InputMethodSource::probe().is_ok();
     let has_virtual_keyboard = is_wayland && WlrootsInjector::probe().is_ok();
     // Portal probing would show a consent dialog. An existing direct EIS
@@ -503,6 +508,7 @@ pub fn probe_capabilities() -> Capabilities {
         has_direct_libei_socket,
         has_dev_input,
         dev_input_permission_required,
+        dev_input_detection_incomplete,
         has_window_tracker,
         has_x11_output,
         compositor,
@@ -767,6 +773,7 @@ mod tests {
             has_direct_libei_socket,
             has_dev_input,
             dev_input_permission_required: false,
+            dev_input_detection_incomplete: false,
             has_window_tracker: false,
             has_x11_output: false,
             compositor: Compositor::Gnome,

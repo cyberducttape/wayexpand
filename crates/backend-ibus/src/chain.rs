@@ -1181,6 +1181,17 @@ fn config_generation_check(activity: Option<&IbusStatusReading>) -> IbusCheck {
             Some("restart the WayExpand IBus engine from the desktop input-source controls, then rerun `wayexpand ibus status`".into()),
         );
     }
+    if status.config_active_path.is_none() {
+        let mut result = check(
+            "config-generation",
+            "IBus contexts use one configuration generation",
+            IbusCheckState::Unknown,
+            "the live IBus engine reports generation counters but has not reported which configuration path it loaded; the active configuration cannot be verified",
+            Some("restart the WayExpand IBus engine from the desktop input-source controls, then rerun `wayexpand ibus status`; if the path remains unknown, open a text field once and check again".into()),
+        );
+        result.problem_id = Some("WX-IBUS-RELOAD-001");
+        return result;
+    }
     let expected_path = wayexpand_core::default_config_path();
     let expected_path_text = expected_path.to_string_lossy();
     let path_matches = status.config_active_path.as_deref() == Some(expected_path_text.as_ref());
@@ -2655,6 +2666,27 @@ mod tests {
         let check = config_generation_check(Some(&reading));
         assert_eq!(check.state, IbusCheckState::Fail);
         assert!(check.detail.contains("expected"));
+    }
+
+    #[test]
+    fn missing_active_config_path_is_unknown_not_a_confirmed_mismatch() {
+        let telemetry = crate::telemetry::IbusTelemetry::new();
+        telemetry.config_generation_published(1, 0);
+        let reading = IbusStatusReading {
+            status: telemetry.snapshot(),
+            live: true,
+        };
+
+        let check = config_generation_check(Some(&reading));
+        assert_eq!(check.state, IbusCheckState::Unknown);
+        assert_eq!(check.problem_id, Some("WX-IBUS-RELOAD-001"));
+        assert!(check
+            .detail
+            .contains("has not reported which configuration path"));
+        assert!(check
+            .fix
+            .as_deref()
+            .is_some_and(|step| step.contains("restart the WayExpand IBus engine")));
     }
 
     #[test]

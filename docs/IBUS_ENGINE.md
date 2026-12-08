@@ -348,10 +348,11 @@ your browser uses a different desktop ID or KWin resource class.
 
 When either setup flow first enables this handoff (or `--terminals` does),
 it also sets `terminal_paste = "multiline"` unless a paste mode is already
-configured. Terminals then paste multi-line and long snippets, and the listed
-browsers receive every replacement through one Ctrl+V paste instead of
-synthetic typing. Re-running setup never changes a later explicit
-`terminal_paste = "off"`.
+configured. Terminals paste multi-line and long snippets. In listed browsers,
+short replacements use direct typing, while multi-line, long, or otherwise
+untypable replacements use one Ctrl+V paste. This avoids replacing the
+clipboard for ordinary short browser expansions. Re-running setup never
+changes a later explicit `terminal_paste = "off"`.
 
 The compositor's authenticated focus tracker supplies the app ID to both
 routes. IBus yields matching in those apps, and the evdev companion matches

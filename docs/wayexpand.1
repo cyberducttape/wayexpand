@@ -350,8 +350,10 @@ changed in between is never overwritten.
 .B service status [--json] | service restart --yes
 Inspect the installed user services, or restart only the active route.
 .TP
-.B health [--json]
-Report operational readiness with a stable monitoring exit code.
+.B health [--details] [--json]
+Report the current operational problem and one next step. B--detailsR adds
+backend and route-safety diagnostics; B--jsonR prints the full monitoring
+report with a stable exit code.
 .TP
 .B install-check [--json]
 Check that WayExpand's components are installed.

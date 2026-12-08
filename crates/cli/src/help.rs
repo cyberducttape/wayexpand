@@ -98,13 +98,13 @@ pub(crate) const COMMANDS: &[Command] = &[
     command("setup", Start, "Check or configure how WayExpand reads and types text", &[
         "setup [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--details]",
         "setup --check [--details] [--json]",
-        "setup --apply [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--details]",
+        "setup --apply [--mode recommended|maximum|experimental] [--backend ibus|input-method|evdev] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--details]",
         "setup --persist-session-environment | --remove-session-integration | --session-integration-status",
-        "setup --recover",
+        "setup --recover | --quarantine-journal",
         "setup --accept-unverified | --rollback-unverified",
         "setup --trial-status (read-only)",
     ])
-    .details("Without options, setup keeps the current route or selects one recommendation, shows the actions, and asks once before applying them. Use --mode or --backend to choose a different route. --details shows the full ranked route assessment. --check prints one next action by default; add --details or --json for installed components, desktop integration, runtime readiness, and target insertion separately. It never claims that text was verified in an application. --apply configures the chosen route; --yes is suitable for automation and configures/checks service readiness without claiming that a real insertion was tested. The GUI then offers its separate target-application test. An unverified route keeps a rollback snapshot: after a harmless expansion works, --accept-unverified clears it; if it fails, --rollback-unverified restores the previous route. --mode picks how much compatibility to trade for safety, and --backend picks the input route directly. --terminals or --evdev-apps limit raw keyboard capture to the apps listed in settings. `--persist-session-environment` installs a reversible login helper for compositor variables; it refuses to change the shared user manager when multiple graphical sessions are active, and --session-integration-status shows whether it has been seen running at login. When setup switches the service route, it records each change first and undoes exactly those changes if the new route fails or setup is cancelled; --recover finishes undoing a setup run that was killed before it could. Setup never grants raw keyboard access or portal consent without asking.")
+    .details("Without options, setup keeps the current route or selects one recommendation, shows the actions, and asks once before applying them. Use --mode or --backend to choose a different route. --details shows the full ranked route assessment. --check prints one next action by default; add --details or --json for installed components, desktop integration, runtime readiness, and target insertion separately. It never claims that text was verified in an application. --apply configures the chosen route; --yes is suitable for automation and configures/checks service readiness without claiming that a real insertion was tested. The GUI then offers its separate target-application test. An unverified route keeps a rollback snapshot: after a harmless expansion works, --accept-unverified clears it; if it fails, --rollback-unverified restores the previous route. If the daemon restarts before the test, repeat the GUI test; it refreshes the test identity without discarding the rollback snapshot. --mode picks how much compatibility to trade for safety, and --backend picks the input route directly. --terminals or --evdev-apps limit raw keyboard capture to the apps listed in settings. `--persist-session-environment` installs a reversible login helper for compositor variables; it refuses to change the shared user manager when multiple graphical sessions are active, and --session-integration-status shows whether it has been seen running at login. When setup switches the service route, it records each change first and undoes exactly those changes if the new route fails or setup is cancelled; --recover finishes undoing a setup run that was killed before it could. If a recovery record is unreadable, --quarantine-journal preserves it without applying its rollback; check the route with Doctor before switching again. Setup never grants raw keyboard access or portal consent without asking.")
     .examples(&[
         ("wayexpand setup", "Review and apply the detected route with one confirmation"),
         ("wayexpand setup --check", "Get the next setup action"),
@@ -190,9 +190,12 @@ pub(crate) const COMMANDS: &[Command] = &[
     ]).advanced(),
     command("pack", Snippets, "Lint, test, sign, install and roll back snippet packs", &[
         "pack lint|test|diff|search|inspect|install|outdated|update ...",
-            "pack lock|sync|list|path|remove|rollback|import|verify|sign ...",
+        "pack search <query> | <registered-catalog> [query]",
+        "pack inspect|install <catalog>/<pack-id>",
+        "pack update <catalog>/<pack-id>",
+        "pack lock|sync|list|path|remove|rollback|import|verify|sign ...",
     ])
-    .details("Run `wayexpand pack <action>` without further arguments to see that action's usage.")
+    .details("Search finds packs in catalogs you explicitly registered with `library add`; install and inspect accept a registered `catalog/pack-id` reference. Search results are untrusted until reviewed. Run `wayexpand pack <action>` without further arguments to see that action's usage.")
     .advanced(),
     command("library", Snippets, "Browse and pin offline Git snippet catalogs", &[
         "library add <git-url> [--name NAME] [--branch BRANCH] [--approved-revision FULL_COMMIT] [--json]",
@@ -230,16 +233,18 @@ pub(crate) const COMMANDS: &[Command] = &[
     command("debug", Troubleshoot, "Top issue, next step, or insertion test", &[
         "debug [--json] [--details] [--trigger TEXT] [--live [--seconds 1..300]]",
         "debug --focused-app-id [--json]",
-        "debug --test [TRIGGER] [--controlled-client] [--application-class CLASS --focus-confirmed [--observe-only]]",
+        "debug --test [TRIGGER] [--controlled-client] [--application-class CLASS] [--focus-confirmed [--observe-only]]",
         "debug --gnome --interactive",
     ])
-    .details("The default report gives the most important finding and one next step. --details prints the full installation, input, output and findings report; --json emits the complete machine-readable report. --live watches the service for up to 300 seconds and reports counts only, never typed text. --focused-app-id prints the app ID snippet filters see for the focused window. --test without a trigger uses only a known harmless tutorial snippet; otherwise preview a snippet and pass its trigger explicitly. --controlled-client opens an isolated GTK 3 field that checks the exact test result without logging its contents; it verifies that field only.")
+    .details("The default report gives the most important finding and one next step. --details prints the full installation, input, output and findings report; --json emits the complete machine-readable report. --live watches the service for up to 300 seconds and reports counts only, never typed text. --focused-app-id prints the app ID snippet filters see for the focused window. --test without a trigger uses only a known harmless tutorial snippet; otherwise preview a snippet and pass its trigger explicitly. --application-class is an optional report label. --focus-confirmed records that you chose a disposable text field; --observe-only waits for your visual confirmation. --controlled-client opens an isolated GTK 3 field that checks the exact test result without logging its contents; it verifies that field only.")
     .examples(&[
         ("wayexpand debug", "Get the most useful finding and next step"),
         ("wayexpand debug --focused-app-id", "Which app ID does this window have?"),
         ("wayexpand debug --live --seconds 30", "Watch the service while you type"),
     ]),
-    command("health", Troubleshoot, "Report readiness with a stable monitoring exit code", &["health [--json]"]).advanced(),
+    command("health", Troubleshoot, "Report readiness and one next step", &["health [--details] [--json]"])
+        .details("The default output shows the current problem and one next step. --details adds backend and safety diagnostics; --json prints the complete stable monitoring report.")
+        .advanced(),
     command("install-check", Troubleshoot, "Check that WayExpand's components are installed", &["install-check [--json] [--config PATH]"])
         .details("Read-only audit of the installed files, desktop integration, services, and active configuration. It identifies missing components without changing the installation; use `repair --check` to review safe repairs.")
         .examples(&[("wayexpand install-check", "Check whether the installation is complete")]).advanced(),

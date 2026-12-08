@@ -141,6 +141,11 @@ impl GuiApp {
             &self.config_document,
             wayexpand_core::SettingKey::RefusalNotifications,
         );
+        self.settings_raw_capture_apps = self.config.settings.raw_capture_apps.join("\n");
+        self.settings_raw_capture_apps_inherit = !setting_is_explicit(
+            &self.config_document,
+            wayexpand_core::SettingKey::RawCaptureApps,
+        );
         self.settings_error = None;
         self.settings_open = true;
     }
@@ -279,6 +284,14 @@ impl GuiApp {
         candidate.settings.terminal_paste_allow_multiline_typing =
             self.settings_terminal_paste_allow_multiline_typing;
         candidate.settings.refusal_notifications = self.settings_refusal_notifications;
+        let raw_capture_apps = self
+            .settings_raw_capture_apps
+            .lines()
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        candidate.settings.raw_capture_apps = raw_capture_apps.clone();
         if let Err(error) = candidate.validate_setting_ranges() {
             let detail = error.safe_summary();
             self.status = Status::error(self.strings.status_settings_invalid(&detail));
@@ -330,6 +343,16 @@ impl GuiApp {
                 self.settings_refusal_notifications_inherit,
                 toml::Value::Boolean(self.settings_refusal_notifications),
             ),
+            setting_preference_mutation(
+                wayexpand_core::SettingKey::RawCaptureApps,
+                self.settings_raw_capture_apps_inherit,
+                toml::Value::Array(
+                    raw_capture_apps
+                        .into_iter()
+                        .map(toml::Value::String)
+                        .collect(),
+                ),
+            ),
         ]);
         if self.queue_save_config_with_setting_mutation(
             candidate,
@@ -380,7 +403,18 @@ impl GuiApp {
                         SettingsTab::Engine => self.render_engine_settings(ui, palette),
                     });
             });
+        let was_open = self.settings_open;
         self.settings_open = open && self.settings_open;
+        if was_open && !self.settings_open {
+            if let Some(task) = self
+                .app_detection
+                .as_ref()
+                .filter(|task| task.purpose == crate::dialogs::AppDetectionPurpose::RawCaptureApps)
+            {
+                task.cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     /// Display preferences. Everything here applies and persists on click:
@@ -486,6 +520,73 @@ impl GuiApp {
                 .color(palette.muted),
         );
         ui.add_space(10.0);
+
+        ui.label(self.strings.raw_capture_apps_label());
+        ui.checkbox(
+            &mut self.settings_raw_capture_apps_inherit,
+            self.strings.compatibility_inherit_option(),
+        );
+        if ui
+            .add(
+                TextEdit::multiline(&mut self.settings_raw_capture_apps)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("app_id_exact:org.mozilla.firefox"),
+            )
+            .changed()
+        {
+            self.settings_raw_capture_apps_inherit = false;
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(self.strings.raw_capture_apps_help())
+                    .small()
+                    .color(palette.warning),
+            )
+            .wrap(),
+        );
+        let mut detect_raw_app = false;
+        let mut cancel_detection = false;
+        let raw_detection_running = self.app_detection.as_ref().is_some_and(|task| {
+            task.purpose == crate::dialogs::AppDetectionPurpose::RawCaptureApps
+                && !task.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        });
+        ui.horizontal(|ui| {
+            detect_raw_app = ui
+                .add_enabled(
+                    self.app_detection.is_none(),
+                    egui::Button::new(self.strings.raw_capture_detect_button()),
+                )
+                .on_hover_text(self.strings.raw_capture_detect_help())
+                .clicked();
+            if raw_detection_running {
+                cancel_detection =
+                    theme::secondary_button(ui, palette, self.strings.cancel()).clicked();
+            }
+        });
+        if raw_detection_running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(self.strings.raw_capture_detect_help());
+            });
+        }
+        if cancel_detection {
+            if let Some(task) = self
+                .app_detection
+                .as_ref()
+                .filter(|task| task.purpose == crate::dialogs::AppDetectionPurpose::RawCaptureApps)
+            {
+                task.cancelled
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.handle_app_detection(
+            ui,
+            detect_raw_app,
+            crate::dialogs::AppDetectionPurpose::RawCaptureApps,
+        );
+
+        ui.add_space(14.0);
 
         ui.label(self.strings.buffer_limit());
         ui.checkbox(

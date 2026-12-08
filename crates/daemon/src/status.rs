@@ -433,6 +433,7 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
     let route_id = wayexpand_backend_selection::route_id_for(source, backend);
     let terminal_apps_only = TERMINAL_APPS_ONLY.load(std::sync::atomic::Ordering::Relaxed);
     let terminal_paste = crate::paste::active_mode().as_str();
+    let terminal_paste_destination = crate::paste::active_destination();
     let paste_totals = crate::paste::totals();
     let terminal_paste_total = paste_totals.pasted;
     let terminal_paste_fallbacks_total = paste_totals.fallbacks;
@@ -646,6 +647,9 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
         queue_latency.p99_us,
         crate::latency::queue_dropped_samples(),
     );
+    body.push_str(&format!(
+        "\nterminal_paste_destination={terminal_paste_destination}\n"
+    ));
     // These identifiers bind setup's retained first-expansion trial to the
     // exact daemon process and validated config that performed the test.
     body.push_str(&format!(

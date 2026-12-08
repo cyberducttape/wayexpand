@@ -2,6 +2,36 @@
 
 use crate::*;
 
+fn raw_capture_scope_tracker_is_trustworthy(
+    kind: wayexpand_backend_selection::WindowTrackerKind,
+) -> bool {
+    use wayexpand_backend_selection::WindowTrackerKind as K;
+    matches!(kind, K::Kwin | K::Sway | K::Hyprland | K::Niri | K::X11)
+}
+
+fn detected_raw_capture_app_filter(
+    window: &wayexpand_core::WindowContext,
+    identity_source: wayexpand_core::WindowIdentitySource,
+    tracker_is_trustworthy: bool,
+) -> Option<String> {
+    if !tracker_is_trustworthy || !identity_source.confirms_keyboard_target() {
+        return None;
+    }
+    let app_id = window.app_id.as_deref()?;
+    if app_id.is_empty()
+        || app_id.starts_with(wayexpand_core::PROCESS_EXECUTABLE_APP_ID_PREFIX)
+        || app_id.starts_with(wayexpand_core::PROCESS_NAME_APP_ID_PREFIX)
+    {
+        return None;
+    }
+    let filter = format!("app_id_exact:{app_id}");
+    matches!(
+        wayexpand_core::AppFilter::parse(&filter),
+        Some(wayexpand_core::AppFilter::AppIdExact(_))
+    )
+    .then_some(filter)
+}
+
 impl GuiApp {
     fn reusable_snippet_choices(&mut self) -> Vec<(String, String)> {
         let query = self.reusable_snippet_filter.trim().to_lowercase();
@@ -51,12 +81,14 @@ impl GuiApp {
     /// example after deleting the last snippet). Reap its result here so the
     /// task does not pin the receiver or block a future detection forever.
     pub(crate) fn reap_app_detection_without_editor(&mut self, ctx: &egui::Context) {
-        if self.selected_index().is_some() {
-            return;
-        }
         let Some(task) = self.app_detection.as_ref() else {
             return;
         };
+        if self.selected_index().is_some()
+            || task.purpose == AppDetectionPurpose::RawCaptureApps && self.settings_open
+        {
+            return;
+        }
         match task.receiver.try_recv() {
             Ok(_) | Err(mpsc::TryRecvError::Disconnected) => self.app_detection = None,
             Err(mpsc::TryRecvError::Empty) => {
@@ -836,7 +868,7 @@ impl GuiApp {
                     }
                 }
             });
-        self.handle_app_detection(ui, detect_app_clicked);
+        self.handle_app_detection(ui, detect_app_clicked, AppDetectionPurpose::SnippetFilter);
         if variable_inserted {
             self.invalidate_preview();
         }
@@ -960,7 +992,12 @@ impl GuiApp {
     }
 
     /// Start app-ID detection when requested and apply a finished detection.
-    fn handle_app_detection(&mut self, ui: &mut egui::Ui, detect_app_clicked: bool) {
+    pub(crate) fn handle_app_detection(
+        &mut self,
+        ui: &mut egui::Ui,
+        detect_app_clicked: bool,
+        purpose: AppDetectionPurpose,
+    ) {
         if detect_app_clicked && self.app_detection.is_none() {
             // Run entirely off the UI thread. Tracker setup has
             // bounded D-Bus calls and a total readiness deadline,
@@ -979,6 +1016,7 @@ impl GuiApp {
             fn detect_with<T: WindowTracker>(
                 tracker: Result<T, impl std::fmt::Display>,
                 cancelled: &AtomicBool,
+                raw_capture_scope_safe: bool,
             ) -> AppDetection {
                 match tracker {
                     Ok(mut tracker) => {
@@ -991,7 +1029,11 @@ impl GuiApp {
                         crate::dialogs::wait_for_other_app(
                             crate::dialogs::APP_DETECTION_WINDOW,
                             cancelled,
-                            |wait| tracker.next_window_timeout(wait),
+                            |wait| {
+                                let update = tracker.next_window_timeout(wait)?;
+                                Ok((update, tracker.identity_source()))
+                            },
+                            raw_capture_scope_safe,
                         )
                     }
                     Err(_) => AppDetection::Unavailable,
@@ -1003,6 +1045,7 @@ impl GuiApp {
             self.app_detection = Some(AppDetectionTask {
                 receiver,
                 cancelled,
+                purpose,
             });
             let spawned = thread::Builder::new()
                 .name("wayexpand-app-detection".into())
@@ -1011,34 +1054,44 @@ impl GuiApp {
                     // compositor's IPC socket on Sway, Hyprland and niri, and
                     // COSMIC's toplevel protocols on COSMIC, and the wlr
                     // foreign-toplevel protocol on labwc.
-                    let detection = match WindowTrackerKind::for_session() {
+                    let kind = WindowTrackerKind::for_session();
+                    let raw_capture_scope_safe =
+                        kind.is_some_and(raw_capture_scope_tracker_is_trustworthy);
+                    let detection = match kind {
                         Some(WindowTrackerKind::Kwin) => detect_with(
                             KwinWindowTracker::new_cancellable(Some(&worker_cancel)),
                             &worker_cancel,
+                            raw_capture_scope_safe,
                         ),
                         Some(WindowTrackerKind::GnomeShell) => detect_with(
                             GnomeWindowTracker::new_cancellable(Some(&worker_cancel)),
                             &worker_cancel,
+                            raw_capture_scope_safe,
                         ),
                         Some(WindowTrackerKind::Sway) => detect_with(
                             SwayWindowTracker::new_cancellable(Some(&worker_cancel)),
                             &worker_cancel,
+                            raw_capture_scope_safe,
                         ),
                         Some(WindowTrackerKind::Hyprland) => detect_with(
                             HyprlandWindowTracker::new_cancellable(Some(&worker_cancel)),
                             &worker_cancel,
+                            raw_capture_scope_safe,
                         ),
                         Some(WindowTrackerKind::X11) => detect_with(
                             X11WindowTracker::new_cancellable(Some(&worker_cancel)),
                             &worker_cancel,
+                            raw_capture_scope_safe,
                         ),
                         Some(WindowTrackerKind::WlrToplevel) => detect_with(
                             ToplevelWindowTracker::new_cancellable(Some(&worker_cancel)),
                             &worker_cancel,
+                            raw_capture_scope_safe,
                         ),
                         Some(WindowTrackerKind::Niri) => detect_with(
                             NiriWindowTracker::new_cancellable(Some(&worker_cancel)),
                             &worker_cancel,
+                            raw_capture_scope_safe,
                         ),
                         Some(WindowTrackerKind::Cosmic) => detect_with(
                             CosmicWindowTracker::new_cancellable_with_titles(
@@ -1046,6 +1099,7 @@ impl GuiApp {
                                 false,
                             ),
                             &worker_cancel,
+                            raw_capture_scope_safe,
                         ),
                         None => AppDetection::Unavailable,
                     };
@@ -1063,29 +1117,70 @@ impl GuiApp {
             .app_detection
             .as_ref()
             .is_some_and(|task| task.cancelled.load(Ordering::Acquire));
+        let detection_purpose = self
+            .app_detection
+            .as_ref()
+            .map(|task| task.purpose)
+            .unwrap_or(purpose);
         let detection_result = self
             .app_detection
             .as_ref()
             .map(|task| task.receiver.try_recv());
         if let Some(detection_result) = detection_result {
             match detection_result {
-                Ok(AppDetection::Found(window)) => {
+                Ok(AppDetection::Found {
+                    window,
+                    identity_source,
+                    raw_capture_scope_safe,
+                }) => {
                     self.app_detection = None;
                     if !detection_cancelled {
-                        let value = window.app_id.or(window.title).unwrap_or_default();
-                        if value.is_empty() {
-                            self.status =
-                                Status::warning(self.strings.status_window_unidentified());
-                        } else {
-                            if let Some(draft) = self.draft.as_mut() {
-                                if !draft.app_filter.contains(&value) {
-                                    draft.app_filter.push(value.clone());
-                                    self.invalidate_preview();
-                                    self.playground.invalidate();
+                        match detection_purpose {
+                            AppDetectionPurpose::SnippetFilter => {
+                                let value = window.app_id.or(window.title).unwrap_or_default();
+                                if value.is_empty() {
+                                    self.status =
+                                        Status::warning(self.strings.status_window_unidentified());
+                                } else {
+                                    if let Some(draft) = self.draft.as_mut() {
+                                        if !draft.app_filter.contains(&value) {
+                                            draft.app_filter.push(value.clone());
+                                            self.invalidate_preview();
+                                            self.playground.invalidate();
+                                        }
+                                    }
+                                    self.status = Status::success(
+                                        self.strings.status_app_filter_added(&value),
+                                    );
                                 }
                             }
-                            self.status =
-                                Status::success(self.strings.status_app_filter_added(&value));
+                            AppDetectionPurpose::RawCaptureApps => {
+                                let filter = detected_raw_capture_app_filter(
+                                    &window,
+                                    identity_source,
+                                    raw_capture_scope_safe,
+                                );
+                                if let Some(filter) = filter {
+                                    let mut filters = self
+                                        .settings_raw_capture_apps
+                                        .lines()
+                                        .map(str::trim)
+                                        .filter(|entry| !entry.is_empty())
+                                        .map(str::to_owned)
+                                        .collect::<Vec<_>>();
+                                    if !filters.contains(&filter) {
+                                        filters.push(filter.clone());
+                                    }
+                                    self.settings_raw_capture_apps = filters.join("\n");
+                                    self.settings_raw_capture_apps_inherit = false;
+                                    self.status = Status::success(
+                                        self.strings.status_app_filter_added(&filter),
+                                    );
+                                } else {
+                                    self.status =
+                                        Status::warning(self.strings.status_capture_app_not_safe());
+                                }
+                            }
                         }
                     }
                 }
@@ -1546,6 +1641,75 @@ mod form_builder_tests {
             FormBuilderKind::Choice,
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod raw_capture_detection_tests {
+    use super::{detected_raw_capture_app_filter, raw_capture_scope_tracker_is_trustworthy};
+    use wayexpand_backend_selection::WindowTrackerKind as Tracker;
+    use wayexpand_core::{WindowContext, WindowIdentitySource as Identity};
+
+    fn window(app_id: Option<&str>, title: Option<&str>) -> WindowContext {
+        WindowContext {
+            app_id: app_id.map(str::to_owned),
+            title: title.map(str::to_owned),
+            instance_id: Some("window-1".into()),
+        }
+    }
+
+    #[test]
+    fn raw_scope_detection_uses_only_stable_ids_from_keyboard_focus_trackers() {
+        let browser = window(Some("org.mozilla.firefox"), Some("Browser"));
+        assert_eq!(
+            detected_raw_capture_app_filter(&browser, Identity::DesktopFileName, true).as_deref(),
+            Some("app_id_exact:org.mozilla.firefox")
+        );
+        assert_eq!(
+            detected_raw_capture_app_filter(
+                &browser,
+                Identity::ToplevelMayNotOwnKeyboardFocus,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            detected_raw_capture_app_filter(&browser, Identity::DesktopFileName, false),
+            None
+        );
+        assert_eq!(
+            detected_raw_capture_app_filter(
+                &window(None, Some("Browser")),
+                Identity::DesktopFileName,
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            detected_raw_capture_app_filter(
+                &window(Some("process-executable:/usr/bin/firefox"), None),
+                Identity::ProcessExecutable,
+                true,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn launcher_ambiguous_trackers_are_not_used_to_expand_raw_capture_scope() {
+        assert!(!raw_capture_scope_tracker_is_trustworthy(Tracker::Cosmic));
+        assert!(!raw_capture_scope_tracker_is_trustworthy(
+            Tracker::WlrToplevel
+        ));
+        for tracker in [
+            Tracker::Kwin,
+            Tracker::Sway,
+            Tracker::Hyprland,
+            Tracker::Niri,
+            Tracker::X11,
+        ] {
+            assert!(raw_capture_scope_tracker_is_trustworthy(tracker));
+        }
     }
 }
 

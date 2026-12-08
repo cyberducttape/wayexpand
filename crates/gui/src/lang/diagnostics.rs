@@ -63,9 +63,7 @@ impl Strings {
             (Language::Indonesian, S::Limited, true) => {
                 "Ekspansi berfungsi dengan beberapa pengaman tidak tersedia di penyiapan ini. Detail teknis di bawah."
             }
-            (Language::Indonesian, S::Paused, _) => {
-                "Ekspansi dijeda. Lanjutkan dari menu."
-            }
+            (Language::Indonesian, S::Paused, _) => "Ekspansi dijeda. Lanjutkan dari menu.",
             (Language::Indonesian, S::Off | S::NotSetUp, _) => {
                 "WayExpand mati. Nyalakan dari kepala jendela atau panduan penyiapan."
             }
@@ -137,23 +135,43 @@ impl Strings {
         match (self.lang, state) {
             (_, "allowed") => match self.lang {
                 Language::English => "Focused application matches the configured capture scope.",
-                Language::Indonesian => "Aplikasi yang difokuskan cocok dengan cakupan tangkapan yang dikonfigurasi.",
-                Language::German => "Die fokussierte Anwendung entspricht dem konfigurierten Erfassungsbereich.",
+                Language::Indonesian => {
+                    "Aplikasi yang difokuskan cocok dengan cakupan tangkapan yang dikonfigurasi."
+                }
+                Language::German => {
+                    "Die fokussierte Anwendung entspricht dem konfigurierten Erfassungsbereich."
+                }
             },
             (_, "outside_allowlist") => match self.lang {
-                Language::English => "Focused application is outside the capture allowlist; expansions are suppressed.",
-                Language::Indonesian => "Aplikasi yang difokuskan tidak termasuk dalam daftar izin tangkapan; ekspansi ditekan.",
-                Language::German => "Die fokussierte Anwendung steht nicht auf der Erfassungsliste; Expansionen werden unterdrückt.",
+                Language::English => {
+                    "Focused application is outside the capture allowlist; expansions are suppressed."
+                }
+                Language::Indonesian => {
+                    "Aplikasi yang difokuskan tidak termasuk dalam daftar izin tangkapan; ekspansi ditekan."
+                }
+                Language::German => {
+                    "Die fokussierte Anwendung steht nicht auf der Erfassungsliste; Expansionen werden unterdrückt."
+                }
             },
             (_, "unrestricted") => match self.lang {
                 Language::English => "This daemon route has no focused-application allowlist.",
-                Language::Indonesian => "Rute daemon ini tidak memiliki daftar izin aplikasi yang difokuskan.",
-                Language::German => "Diese Daemon-Route hat keine Allowlist für fokussierte Anwendungen.",
+                Language::Indonesian => {
+                    "Rute daemon ini tidak memiliki daftar izin aplikasi yang difokuskan."
+                }
+                Language::German => {
+                    "Diese Daemon-Route hat keine Allowlist für fokussierte Anwendungen."
+                }
             },
             _ => match self.lang {
-                Language::English => "Focused application is unknown; scoped expansion fails closed.",
-                Language::Indonesian => "Aplikasi yang difokuskan tidak diketahui; ekspansi dengan cakupan diblokir secara aman.",
-                Language::German => "Die fokussierte Anwendung ist unbekannt; begrenzte Expansionen werden sicher blockiert.",
+                Language::English => {
+                    "Focused application is unknown; scoped expansion fails closed."
+                }
+                Language::Indonesian => {
+                    "Aplikasi yang difokuskan tidak diketahui; ekspansi dengan cakupan diblokir secara aman."
+                }
+                Language::German => {
+                    "Die fokussierte Anwendung ist unbekannt; begrenzte Expansionen werden sicher blockiert."
+                }
             },
         }
     }
@@ -161,14 +179,26 @@ impl Strings {
     pub fn focus_target_limitation(&self, identity_source: &str) -> Option<&'static str> {
         match (self.lang, identity_source) {
             (_, "layer-may-own-keyboard-focus") => Some(match self.lang {
-                Language::English => "Hyprland has a mapped layer surface whose keyboard interactivity cannot be confirmed. App-scoped matching is paused to avoid typing into the wrong surface. Close the launcher or popup and retry; older configurations may also suppress matching while ordinary panels are open.",
-                Language::Indonesian => "Hyprland memiliki permukaan layer yang interaktivitas papan ketiknya tidak dapat dipastikan. Pencocokan khusus aplikasi dijeda agar teks tidak dikirim ke permukaan yang salah. Tutup peluncur atau popup lalu coba lagi; konfigurasi lama juga dapat menahan pencocokan saat panel biasa terbuka.",
-                Language::German => "Hyprland hat eine Layer-Oberfläche, deren Tastaturinteraktivität nicht bestätigt werden kann. Anwendungsspezifische Zuordnungen sind pausiert, damit Text nicht im falschen Fenster landet. Schließen Sie den Starter oder das Popup und versuchen Sie es erneut; ältere Konfigurationen können auch bei normalen Panels pausieren.",
+                Language::English => {
+                    "Hyprland has a mapped layer surface whose keyboard interactivity cannot be confirmed. App-scoped matching is paused to avoid typing into the wrong surface. Close the launcher or popup and retry; older configurations may also suppress matching while ordinary panels are open."
+                }
+                Language::Indonesian => {
+                    "Hyprland memiliki permukaan layer yang interaktivitas papan ketiknya tidak dapat dipastikan. Pencocokan khusus aplikasi dijeda agar teks tidak dikirim ke permukaan yang salah. Tutup peluncur atau popup lalu coba lagi; konfigurasi lama juga dapat menahan pencocokan saat panel biasa terbuka."
+                }
+                Language::German => {
+                    "Hyprland hat eine Layer-Oberfläche, deren Tastaturinteraktivität nicht bestätigt werden kann. Anwendungsspezifische Zuordnungen sind pausiert, damit Text nicht im falschen Fenster landet. Schließen Sie den Starter oder das Popup und versuchen Sie es erneut; ältere Konfigurationen können auch bei normalen Panels pausieren."
+                }
             }),
             (_, "toplevel-may-not-own-keyboard-focus") => Some(match self.lang {
-                Language::English => "COSMIC cannot confirm that the active application owns keyboard focus. App-scoped snippets are disabled on this route; unscoped snippets remain available. Use Quick Picker copy and paste for scoped text.",
-                Language::Indonesian => "COSMIC tidak dapat memastikan aplikasi aktif memiliki fokus papan ketik. Snippet khusus aplikasi dinonaktifkan pada rute ini; snippet tanpa cakupan tetap tersedia. Gunakan salin-tempel Quick Picker untuk teks dengan cakupan.",
-                Language::German => "COSMIC kann nicht bestätigen, dass die aktive Anwendung den Tastaturfokus besitzt. Anwendungsspezifische Snippets sind auf dieser Route deaktiviert; Snippets ohne App-Filter bleiben verfügbar. Verwenden Sie für gefilterten Text den Quick Picker zum Kopieren und Einfügen.",
+                Language::English => {
+                    "COSMIC cannot confirm that the active application owns keyboard focus. App-scoped snippets are disabled on this route; unscoped snippets remain available. Use Quick Picker copy and paste for scoped text."
+                }
+                Language::Indonesian => {
+                    "COSMIC tidak dapat memastikan aplikasi aktif memiliki fokus papan ketik. Snippet khusus aplikasi dinonaktifkan pada rute ini; snippet tanpa cakupan tetap tersedia. Gunakan salin-tempel Quick Picker untuk teks dengan cakupan."
+                }
+                Language::German => {
+                    "COSMIC kann nicht bestätigen, dass die aktive Anwendung den Tastaturfokus besitzt. Anwendungsspezifische Snippets sind auf dieser Route deaktiviert; Snippets ohne App-Filter bleiben verfügbar. Verwenden Sie für gefilterten Text den Quick Picker zum Kopieren und Einfügen."
+                }
             }),
             _ => None,
         }
@@ -213,10 +243,14 @@ impl Strings {
                 format!("Active capture route {source} is connected and captures keys exclusively.")
             }
             (Language::English, Some(wayexpand_core::DaemonRouteState::Connected), Some(false)) => {
-                format!("Active capture route {source} is connected but non-exclusive; keys reach the app before WayExpand can react.")
+                format!(
+                    "Active capture route {source} is connected but non-exclusive; keys reach the app before WayExpand can react."
+                )
             }
             (Language::English, Some(wayexpand_core::DaemonRouteState::Connected), None) => {
-                format!("Active capture route {source} is connected; capture exclusivity is unreported.")
+                format!(
+                    "Active capture route {source} is connected; capture exclusivity is unreported."
+                )
             }
             (
                 Language::Indonesian,
@@ -232,19 +266,27 @@ impl Strings {
                 Some(wayexpand_core::DaemonRouteState::Connected),
                 Some(false),
             ) => {
-                format!("Rute tangkap aktif {source} terhubung tetapi tidak eksklusif; tombol mencapai aplikasi sebelum WayExpand dapat merespons.")
+                format!(
+                    "Rute tangkap aktif {source} terhubung tetapi tidak eksklusif; tombol mencapai aplikasi sebelum WayExpand dapat merespons."
+                )
             }
             (Language::Indonesian, Some(wayexpand_core::DaemonRouteState::Connected), None) => {
-                format!("Rute tangkap aktif {source} terhubung; status eksklusivitas tangkapan tidak dilaporkan.")
+                format!(
+                    "Rute tangkap aktif {source} terhubung; status eksklusivitas tangkapan tidak dilaporkan."
+                )
             }
             (Language::German, Some(wayexpand_core::DaemonRouteState::Connected), Some(true)) => {
                 format!("Aktive Eingaberoute {source} ist verbunden und erfasst Tasten exklusiv.")
             }
             (Language::German, Some(wayexpand_core::DaemonRouteState::Connected), Some(false)) => {
-                format!("Aktive Eingaberoute {source} ist verbunden, erfasst aber nicht exklusiv; Tasten erreichen die Anwendung, bevor WayExpand reagieren kann.")
+                format!(
+                    "Aktive Eingaberoute {source} ist verbunden, erfasst aber nicht exklusiv; Tasten erreichen die Anwendung, bevor WayExpand reagieren kann."
+                )
             }
             (Language::German, Some(wayexpand_core::DaemonRouteState::Connected), None) => {
-                format!("Aktive Eingaberoute {source} ist verbunden; die Exklusivität der Erfassung ist nicht bekannt.")
+                format!(
+                    "Aktive Eingaberoute {source} ist verbunden; die Exklusivität der Erfassung ist nicht bekannt."
+                )
             }
             (_, Some(wayexpand_core::DaemonRouteState::PermissionRequired), _) => {
                 self.permission_required_route_detail(source)

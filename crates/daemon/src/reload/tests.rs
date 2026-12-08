@@ -41,13 +41,77 @@ fn config_text(replacement: &str) -> String {
 fn effective_config_fingerprint_is_content_free_and_changes_with_content() {
     let first = Config::parse(&config_text("private one")).unwrap();
     let second = Config::parse(&config_text("private two")).unwrap();
-    let first_fingerprint = fingerprint_config(&first).unwrap();
-    let second_fingerprint = fingerprint_config(&second).unwrap();
+    let key = [0x5a; 32];
+    let first_fingerprint = fingerprint_config_with_key(&serde_json::to_vec(&first).unwrap(), &key);
+    let second_fingerprint =
+        fingerprint_config_with_key(&serde_json::to_vec(&second).unwrap(), &key);
 
-    assert!(first_fingerprint.starts_with("sha256:"));
+    assert!(first_fingerprint.starts_with("hmac-sha256:v1:"));
     assert!(!first_fingerprint.contains("private one"));
-    assert_eq!(first_fingerprint, fingerprint_config(&first).unwrap());
+    assert_eq!(
+        first_fingerprint,
+        fingerprint_config_with_key(&serde_json::to_vec(&first).unwrap(), &key)
+    );
     assert_ne!(first_fingerprint, second_fingerprint);
+}
+
+#[test]
+fn config_fingerprint_key_is_private_stable_and_atomic_across_creators() {
+    let (directory, _) = isolated_temporary_config();
+    let key_path = directory.join("config-fingerprint.key");
+    let mut workers = Vec::new();
+    for _ in 0..8 {
+        let path = key_path.clone();
+        workers.push(thread::spawn(move || {
+            persistent_fingerprint_key(&path).unwrap()
+        }));
+    }
+    let keys = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    assert!(keys.iter().all(|key| key == &keys[0]));
+
+    let metadata = fs::symlink_metadata(&key_path).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(metadata.len(), 32);
+    assert_eq!(persistent_fingerprint_key(&key_path).unwrap(), keys[0]);
+
+    let config = Config::parse(&config_text("private after restart")).unwrap();
+    let serialized = serde_json::to_vec(&config).unwrap();
+    assert_eq!(
+        fingerprint_config_with_key(&serialized, &keys[0]),
+        fingerprint_config_with_key(&serialized, &persistent_fingerprint_key(&key_path).unwrap()),
+        "a new daemon process must retain the same config identity"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn interrupted_key_temporary_files_do_not_become_the_published_identity() {
+    let (directory, _) = isolated_temporary_config();
+    fs::write(
+        directory.join(".config-fingerprint-interrupted.tmp"),
+        [1, 2, 3],
+    )
+    .unwrap();
+    let key_path = directory.join("config-fingerprint.key");
+    let key = persistent_fingerprint_key(&key_path).unwrap();
+    assert_eq!(key.len(), 32);
+    assert_eq!(fs::metadata(&key_path).unwrap().len(), 32);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn invalid_config_fingerprint_key_can_be_recovered_without_cached_failure() {
+    let (directory, _) = isolated_temporary_config();
+    let key_path = directory.join("config-fingerprint.key");
+    fs::write(&key_path, [1, 2, 3]).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(persistent_fingerprint_key(&key_path).is_err());
+    fs::remove_file(&key_path).unwrap();
+    assert_eq!(persistent_fingerprint_key(&key_path).unwrap().len(), 32);
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -935,7 +999,7 @@ fn unchanged_configuration_does_not_scan_until_integrity_deadline() {
     let _ = fs::remove_file(&path);
     let filename = path.file_name().unwrap().to_string_lossy();
     let _ = fs::remove_file(directory.join(format!(".{filename}.wayexpand.lock")));
-    fs::remove_dir(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

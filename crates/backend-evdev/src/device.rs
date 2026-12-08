@@ -2,7 +2,9 @@
 //! separate from `lib.rs` so the event-translation state machine in `lib.rs`
 //! stays unit-testable without a real device.
 
+use std::ffi::CStr;
 use std::io::ErrorKind;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -80,28 +82,144 @@ fn is_keyboard(device: &Device) -> bool {
         && keys.contains(KeyCode::KEY_SPACE)
 }
 
-/// Resolve the logind/udev seat assigned to an evdev node. On Linux, devices
-/// without an explicit ID_SEAT belong to the default seat0. An explicit
-/// WAYEXPAND_SEAT must match this assignment so capture cannot silently read
-/// keyboards belonging to a different user seat than Wayland injection.
-fn seat_matches(selected: &str, udev_properties: Option<&str>) -> bool {
-    let assigned = udev_properties
-        .and_then(|data| {
-            data.lines()
-                .find_map(|line| line.strip_prefix("E:ID_SEAT="))
-        })
-        .unwrap_or("seat0");
-    assigned == selected
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeatMembership {
+    Selected,
+    Other,
+    Unknown,
 }
 
-fn seat_matches_udev_result(selected: &str, properties: Result<&str, ErrorKind>) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyboardIdentity {
+    Keyboard,
+    NotKeyboard,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeniedNodeAccess {
+    PermissionRequired,
+    DetectionIncomplete,
+    Ignore,
+}
+
+fn classify_denied_node(identity: KeyboardIdentity, seat: SeatMembership) -> DeniedNodeAccess {
+    match (identity, seat) {
+        (KeyboardIdentity::Keyboard, SeatMembership::Selected) => {
+            DeniedNodeAccess::PermissionRequired
+        }
+        (KeyboardIdentity::NotKeyboard, _) | (_, SeatMembership::Other) => DeniedNodeAccess::Ignore,
+        _ => DeniedNodeAccess::DetectionIncomplete,
+    }
+}
+
+fn seat_membership(selected: &str, properties: Result<&str, ErrorKind>) -> SeatMembership {
     match properties {
-        Ok(properties) => seat_matches(selected, Some(properties)),
-        // An absent udev record means no explicit ID_SEAT, which Linux
-        // assigns to seat0. Other read errors leave the device's seat
-        // unknown and must not make it eligible for capture.
-        Err(ErrorKind::NotFound) => seat_matches(selected, None),
-        Err(_) => false,
+        Ok(properties) => {
+            let assigned = properties
+                .lines()
+                .find_map(|line| line.strip_prefix("E:ID_SEAT="))
+                .unwrap_or("seat0");
+            if assigned == selected {
+                SeatMembership::Selected
+            } else {
+                SeatMembership::Other
+            }
+        }
+        // An existing udev record without ID_SEAT means the default seat, but
+        // a missing record can be a hotplug or restricted-runtime race. Do not
+        // authorize capture from that incomplete evidence.
+        Err(ErrorKind::NotFound) => SeatMembership::Unknown,
+        Err(_) => SeatMembership::Unknown,
+    }
+}
+
+fn kernel_word_bits() -> Option<u32> {
+    // `usize::BITS` belongs to this process and can disagree with the kernel
+    // that formats sysfs bitmaps (for example, 32-bit userspace on a 64-bit
+    // kernel). uname reports the running kernel architecture.
+    let mut uts = MaybeUninit::<libc::utsname>::zeroed();
+    // SAFETY: uname initializes the provided utsname on success.
+    if unsafe { libc::uname(uts.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: uname returned success, so the structure and NUL-terminated
+    // machine field are initialized.
+    let machine = unsafe { CStr::from_ptr(uts.assume_init_ref().machine.as_ptr()) }
+        .to_str()
+        .ok()?;
+    if matches!(machine, "x86_64" | "s390x" | "loongarch64")
+        || machine.starts_with("aarch64")
+        || machine.starts_with("riscv64")
+        || machine.starts_with("ppc64")
+        || machine.starts_with("mips64")
+    {
+        Some(64)
+    } else if matches!(machine, "i386" | "i486" | "i586" | "i686")
+        || machine.starts_with("arm")
+        || machine.starts_with("riscv32")
+        || machine.starts_with("mips")
+        || machine.starts_with("ppc")
+    {
+        Some(32)
+    } else {
+        None
+    }
+}
+
+fn bitmap_contains_key(bitmap: &str, key: u16, kernel_word_bits: u32) -> Option<bool> {
+    // sysfs prints one hexadecimal word per kernel `unsigned long`; use the
+    // kernel word width rather than inferring it from the userspace process.
+    let mut offset = 0u32;
+    for word in bitmap.split_ascii_whitespace().rev() {
+        if !matches!(kernel_word_bits, 32 | 64) {
+            return None;
+        }
+        let value = u64::from_str_radix(word, 16).ok()?;
+        if word.len() > usize::try_from(kernel_word_bits / 4).ok()? {
+            return None;
+        }
+        let key = u32::from(key);
+        if key >= offset && key < offset.saturating_add(kernel_word_bits) {
+            return Some(value & (1u64 << (key - offset)) != 0);
+        }
+        offset = offset.saturating_add(kernel_word_bits);
+    }
+    Some(false)
+}
+
+fn denied_node_keyboard_identity(path: &Path) -> KeyboardIdentity {
+    let Some(event_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return KeyboardIdentity::Unknown;
+    };
+    let sysfs = Path::new("/sys/class/input")
+        .join(event_name)
+        .join("device");
+    let Ok(name) = std::fs::read_to_string(sysfs.join("name")) else {
+        return KeyboardIdentity::Unknown;
+    };
+    if name.trim().starts_with("WayExpand virtual keyboard") {
+        return KeyboardIdentity::NotKeyboard;
+    }
+    let Ok(bitmap) = std::fs::read_to_string(sysfs.join("capabilities/key")) else {
+        return KeyboardIdentity::Unknown;
+    };
+    let Some(kernel_word_bits) = kernel_word_bits() else {
+        return KeyboardIdentity::Unknown;
+    };
+    match [KeyCode::KEY_A, KeyCode::KEY_Z, KeyCode::KEY_SPACE]
+        .into_iter()
+        .map(|key| bitmap_contains_key(&bitmap, key.code(), kernel_word_bits))
+        .collect::<Option<Vec<_>>>()
+    {
+        Some(keys) => {
+            if keys.into_iter().all(|supported| supported) {
+                KeyboardIdentity::Keyboard
+            } else {
+                KeyboardIdentity::NotKeyboard
+            }
+        }
+        None => KeyboardIdentity::Unknown,
     }
 }
 
@@ -111,29 +229,32 @@ fn selected_seat_name(configured: Option<&str>) -> &str {
         .unwrap_or("seat0")
 }
 
-fn belongs_to_selected_seat(path: &Path, selected: &str) -> bool {
+fn device_seat(path: &Path, selected: &str) -> SeatMembership {
     let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
+        return SeatMembership::Unknown;
     };
     let device = metadata.rdev();
     let major = ((device >> 8) & 0x0fff) | ((device >> 32) & 0xffff_f000);
     let minor = (device & 0x00ff) | ((device >> 12) & 0xffff_ff00);
     let udev_path = format!("/run/udev/data/c{major}:{minor}");
-    match std::fs::read_to_string(udev_path) {
-        Ok(properties) => seat_matches_udev_result(selected, Ok(&properties)),
-        Err(error) => seat_matches_udev_result(selected, Err(error.kind())),
-    }
+    let properties = std::fs::read_to_string(udev_path);
+    seat_membership(
+        selected,
+        properties.as_deref().map_err(|error| error.kind()),
+    )
 }
 
-/// Discovery outcome, distinguishing "no keyboard hardware present" from
-/// "keyboards exist but none were readable" so callers (notably `doctor`)
-/// can give an actionable permission message instead of a generic failure.
+/// Discovery outcome, distinguishing confirmed keyboards, possible permission
+/// blockers, incomplete device metadata, and no keyboard hardware so callers
+/// can give an accurate recovery action.
 pub struct Discovery {
     pub keyboards: Vec<KeyboardDevice>,
-    /// Whether at least one event node returned PermissionDenied. This is
-    /// only a possible raw-device permission blocker, not proof that the
-    /// inaccessible node is a keyboard.
+    /// Number of selected-seat keyboards confirmed from sysfs whose event
+    /// nodes returned PermissionDenied.
     pub permission_denied_event_count: usize,
+    /// At least one inaccessible event node had missing or unreadable
+    /// keyboard/seat metadata, so its relevance to this seat is unknown.
+    pub detection_incomplete: bool,
     pub input_directory_present: bool,
 }
 
@@ -143,6 +264,8 @@ impl Discovery {
             super::KeyboardAccess::Available
         } else if self.permission_denied_event_count > 0 {
             super::KeyboardAccess::PermissionRequired
+        } else if self.detection_incomplete {
+            super::KeyboardAccess::DetectionIncomplete
         } else if self.input_directory_present {
             super::KeyboardAccess::NoKeyboardDetected
         } else {
@@ -154,16 +277,21 @@ impl Discovery {
 pub fn discover_keyboards() -> Discovery {
     let mut keyboards = Vec::new();
     let mut permission_denied_event_count = 0;
+    let mut detection_incomplete = false;
     let configured_seat = std::env::var("WAYEXPAND_SEAT").ok();
     // Match Wayland's automatic default-seat behavior. Reading every evdev
     // seat while injection targets one compositor seat could let another
     // user's keyboard trigger output into the selected seat's focused app.
     let selected_seat = selected_seat_name(configured_seat.as_deref());
     for (path, device) in evdev::enumerate() {
-        if !is_keyboard(&device) || !belongs_to_selected_seat(&path, selected_seat) {
+        if !is_keyboard(&device) {
             continue;
         }
-        keyboards.push(KeyboardDevice { path, device });
+        match device_seat(&path, selected_seat) {
+            SeatMembership::Selected => keyboards.push(KeyboardDevice { path, device }),
+            SeatMembership::Other => {}
+            SeatMembership::Unknown => detection_incomplete = true,
+        }
     }
     // evdev::enumerate() silently skips paths it could not open (including
     // ones denied by permissions), so re-scan the directory ourselves to
@@ -181,7 +309,17 @@ pub fn discover_keyboards() -> Discovery {
                 }
                 if let Err(error) = std::fs::File::open(&path) {
                     if error.kind() == ErrorKind::PermissionDenied {
-                        permission_denied_event_count += 1;
+                        let identity = denied_node_keyboard_identity(&path);
+                        let seat = device_seat(&path, selected_seat);
+                        match classify_denied_node(identity, seat) {
+                            DeniedNodeAccess::PermissionRequired => {
+                                permission_denied_event_count += 1;
+                            }
+                            DeniedNodeAccess::DetectionIncomplete => {
+                                detection_incomplete = true;
+                            }
+                            DeniedNodeAccess::Ignore => {}
+                        }
                     }
                 }
             }
@@ -190,13 +328,17 @@ pub fn discover_keyboards() -> Discovery {
     Discovery {
         keyboards,
         permission_denied_event_count,
+        detection_incomplete,
         input_directory_present: Path::new("/dev/input").is_dir(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{seat_matches, seat_matches_udev_result, selected_seat_name, Discovery};
+    use super::{
+        bitmap_contains_key, classify_denied_node, seat_membership, selected_seat_name,
+        DeniedNodeAccess, Discovery, KeyboardIdentity, SeatMembership,
+    };
     use std::io::ErrorKind;
 
     #[test]
@@ -204,6 +346,7 @@ mod tests {
         let inaccessible = Discovery {
             keyboards: Vec::new(),
             permission_denied_event_count: 1,
+            detection_incomplete: false,
             input_directory_present: true,
         };
         assert_eq!(
@@ -213,6 +356,7 @@ mod tests {
         let empty = Discovery {
             keyboards: Vec::new(),
             permission_denied_event_count: 0,
+            detection_incomplete: false,
             input_directory_present: true,
         };
         assert_eq!(
@@ -222,11 +366,22 @@ mod tests {
         let unsupported = Discovery {
             keyboards: Vec::new(),
             permission_denied_event_count: 0,
+            detection_incomplete: false,
             input_directory_present: false,
         };
         assert_eq!(
             unsupported.access_state(),
             super::super::KeyboardAccess::UnsupportedEnvironment
+        );
+        let incomplete = Discovery {
+            keyboards: Vec::new(),
+            permission_denied_event_count: 0,
+            detection_incomplete: true,
+            input_directory_present: true,
+        };
+        assert_eq!(
+            incomplete.access_state(),
+            super::super::KeyboardAccess::DetectionIncomplete
         );
     }
 
@@ -239,22 +394,92 @@ mod tests {
 
     #[test]
     fn evdev_capture_matches_configured_udev_seat() {
-        assert!(seat_matches("desk-seat", Some("E:ID_SEAT=desk-seat\n")));
-        assert!(!seat_matches("seat0", Some("E:ID_SEAT=seat1\n")));
-        assert!(seat_matches("seat0", None));
-        assert!(!seat_matches("desk-seat", None));
+        assert_eq!(
+            seat_membership("desk-seat", Ok("E:ID_SEAT=desk-seat\n")),
+            SeatMembership::Selected
+        );
+        assert_eq!(
+            seat_membership("seat0", Ok("E:ID_SEAT=seat1\n")),
+            SeatMembership::Other
+        );
+        assert_eq!(
+            seat_membership("seat0", Err(ErrorKind::NotFound)),
+            SeatMembership::Unknown
+        );
+        assert_eq!(
+            seat_membership("desk-seat", Err(ErrorKind::NotFound)),
+            SeatMembership::Unknown
+        );
     }
 
     #[test]
-    fn udev_lookup_errors_do_not_default_unknown_devices_to_seat0() {
-        assert!(seat_matches_udev_result("seat0", Err(ErrorKind::NotFound)));
-        assert!(!seat_matches_udev_result(
-            "seat0",
-            Err(ErrorKind::PermissionDenied)
-        ));
-        assert!(!seat_matches_udev_result(
-            "desk-seat",
-            Err(ErrorKind::NotFound)
-        ));
+    fn missing_udev_records_do_not_authorize_default_seat_capture() {
+        assert_eq!(
+            seat_membership("seat0", Err(ErrorKind::NotFound)),
+            SeatMembership::Unknown
+        );
+        assert_eq!(
+            seat_membership("seat0", Err(ErrorKind::PermissionDenied)),
+            SeatMembership::Unknown
+        );
+        assert_eq!(
+            seat_membership("desk-seat", Err(ErrorKind::NotFound)),
+            SeatMembership::Unknown
+        );
+    }
+
+    #[test]
+    fn inaccessible_device_seat_is_three_valued() {
+        assert_eq!(
+            seat_membership("seat0", Ok("E:ID_SEAT=seat0\n")),
+            SeatMembership::Selected
+        );
+        assert_eq!(
+            seat_membership("seat0", Ok("E:ID_SEAT=seat1\n")),
+            SeatMembership::Other
+        );
+        assert_eq!(
+            seat_membership("seat0", Err(ErrorKind::PermissionDenied)),
+            SeatMembership::Unknown
+        );
+    }
+
+    #[test]
+    fn permission_guidance_requires_a_confirmed_keyboard_on_selected_seat() {
+        assert_eq!(
+            classify_denied_node(KeyboardIdentity::Keyboard, SeatMembership::Selected),
+            DeniedNodeAccess::PermissionRequired
+        );
+        assert_eq!(
+            classify_denied_node(KeyboardIdentity::NotKeyboard, SeatMembership::Selected),
+            DeniedNodeAccess::Ignore
+        );
+        assert_eq!(
+            classify_denied_node(KeyboardIdentity::Keyboard, SeatMembership::Other),
+            DeniedNodeAccess::Ignore
+        );
+        assert_eq!(
+            classify_denied_node(KeyboardIdentity::Keyboard, SeatMembership::Unknown),
+            DeniedNodeAccess::DetectionIncomplete
+        );
+        assert_eq!(
+            classify_denied_node(KeyboardIdentity::Unknown, SeatMembership::Selected),
+            DeniedNodeAccess::DetectionIncomplete
+        );
+    }
+
+    #[test]
+    fn sysfs_key_bitmap_handles_kernel_word_width_not_userspace_width() {
+        // KEY_A (30) is in the low 32-bit word; KEY_Z (44) and SPACE (57)
+        // are in the adjacent high word.
+        assert_eq!(bitmap_contains_key("02001000 40000000", 30, 32), Some(true));
+        assert_eq!(bitmap_contains_key("02001000 40000000", 44, 32), Some(true));
+        assert_eq!(bitmap_contains_key("02001000 40000000", 57, 32), Some(true));
+        // The same bits in a single 64-bit kernel word.
+        assert_eq!(bitmap_contains_key("200100040000000", 30, 64), Some(true));
+        assert_eq!(bitmap_contains_key("200100040000000", 44, 64), Some(true));
+        assert_eq!(bitmap_contains_key("200100040000000", 57, 64), Some(true));
+        assert_eq!(bitmap_contains_key("2000000", 57, 64), Some(false));
+        assert_eq!(bitmap_contains_key("not-hex", 30, 64), None);
     }
 }

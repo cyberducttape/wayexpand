@@ -84,21 +84,51 @@ impl Strings {
     /// Explain exactly what the active route can establish before erasing.
     pub fn replacement_explanation(&self, assurance: ReplacementAssurance) -> &'static str {
         match (self.lang, assurance) {
-            (Language::English, ReplacementAssurance::Verified) => "The active route advertises an atomic replacement contract, so trigger deletion and replacement are submitted as one operation. This route-level guarantee does not confirm that this specific application rendered the expected text; recent output acknowledgements remain unverified until an application test confirms the result.",
-            (Language::English, ReplacementAssurance::FocusTrackedBestEffort) => "The window tracker confirms focus immediately before typing, but the route cannot verify that the text at the cursor is still the trigger; deletion and insertion are separate, non-atomic steps. Physical typing can interleave, delete surrounding text, corrupt nearby text, or leave partial output. Already-delivered text cannot be rolled back, and WayExpand never retries uncertain output. This route has no accepted physical-session target-integrity certification. A detected focus change stops output.",
-            (Language::English, ReplacementAssurance::Unverified) => "This explicitly allowed keystroke route cannot verify the target field, focus, or trigger text it erases; deletion and insertion are separate, non-atomic steps. Physical typing can interleave, delete surrounding text, corrupt nearby text, or leave partial output. Already-delivered text cannot be rolled back, and WayExpand never retries uncertain output. This route has no accepted physical-session target-integrity certification. Strict mode refuses this operation.",
-            (Language::English, ReplacementAssurance::Blocked) => "Strict mode refuses keystroke replacement because the route cannot verify what it erases. Choose a verified route or explicitly allow a compatibility mode in Settings → Engine.",
-            (Language::English, ReplacementAssurance::Unavailable) => "No output route is connected.",
-            (Language::German, ReplacementAssurance::Verified) => "Der aktive Weg bietet einen atomaren Ersetzungsvertrag: Löschen des Auslösers und Einfügen des Ersatzes werden als ein Vorgang übermittelt. Diese Routengarantie bestätigt nicht, dass diese konkrete Anwendung den erwarteten Text dargestellt hat; Ausgabe-Bestätigungen bleiben unverifiziert, bis ein Anwendungstest das Ergebnis bestätigt.",
-            (Language::German, ReplacementAssurance::FocusTrackedBestEffort) => "Der Fenster-Tracker bestätigt den Fokus direkt vor dem Tippen, aber der Weg kann nicht prüfen, ob am Cursor noch der Auslöser steht; Löschen und Einfügen sind getrennte, nicht atomare Schritte. Physische Eingaben können sich überlagern, umliegenden Text löschen oder beschädigen oder eine unvollständige Ausgabe hinterlassen. Bereits gesendeter Text kann nicht zurückgenommen werden; WayExpand wiederholt unsichere Ausgaben nie. Für diesen Weg gibt es keine anerkannte Integritätszertifizierung in einer realen Desktop-Sitzung. Ein erkannter Fokuswechsel stoppt die Ausgabe.",
-            (Language::German, ReplacementAssurance::Unverified) => "Dieser ausdrücklich erlaubte Tastenanschlag-Weg kann Zielfeld, Fokus oder Auslösertext nicht verifizieren; Löschen und Einfügen sind getrennte, nicht atomare Schritte. Physische Eingaben können sich überlagern, umliegenden Text löschen oder beschädigen oder eine unvollständige Ausgabe hinterlassen. Bereits gesendeter Text kann nicht zurückgenommen werden; WayExpand wiederholt unsichere Ausgaben nie. Für diesen Weg gibt es keine anerkannte Integritätszertifizierung in einer realen Desktop-Sitzung. Der strikte Modus verweigert diesen Vorgang.",
-            (Language::German, ReplacementAssurance::Blocked) => "Der strikte Modus verweigert die Ersetzung per Tastenanschlag, weil der Weg den gelöschten Text nicht prüfen kann. Wählen Sie einen verifizierten Weg oder erlauben Sie ausdrücklich einen Kompatibilitätsmodus unter Einstellungen → Engine.",
-            (Language::German, ReplacementAssurance::Unavailable) => "Kein Ausgabeweg ist verbunden.",
-            (Language::Indonesian, ReplacementAssurance::Verified) => "Jalur aktif menawarkan kontrak penggantian atomik: penghapusan pemicu dan pengiriman pengganti dilakukan sebagai satu operasi. Jaminan tingkat rute ini tidak memastikan bahwa aplikasi ini menampilkan teks yang diharapkan; pengakuan keluaran tetap belum terverifikasi sampai pengujian aplikasi mengonfirmasi hasilnya.",
-            (Language::Indonesian, ReplacementAssurance::FocusTrackedBestEffort) => "Pelacak jendela memastikan fokus tepat sebelum mengetik, tetapi jalur ini tidak dapat memastikan teks di kursor masih berupa pemicu; penghapusan dan penyisipan adalah langkah terpisah yang tidak atomik. Ketikan fisik dapat bercampur, menghapus teks di sekitarnya, merusak teks, atau meninggalkan keluaran yang tidak lengkap. Teks yang sudah terkirim tidak dapat dibatalkan, dan WayExpand tidak pernah mengulang keluaran yang hasilnya tidak pasti. Jalur ini belum memiliki sertifikasi integritas target dari sesi desktop fisik yang diterima. Perubahan fokus yang terdeteksi akan menghentikan keluaran.",
-            (Language::Indonesian, ReplacementAssurance::Unverified) => "Jalur tombol yang diizinkan secara eksplisit ini tidak dapat memastikan kolom tujuan, fokus, atau teks pemicu yang dihapus; penghapusan dan penyisipan adalah langkah terpisah yang tidak atomik. Ketikan fisik dapat bercampur, menghapus teks di sekitarnya, merusak teks, atau meninggalkan keluaran yang tidak lengkap. Teks yang sudah terkirim tidak dapat dibatalkan, dan WayExpand tidak pernah mengulang keluaran yang hasilnya tidak pasti. Jalur ini belum memiliki sertifikasi integritas target dari sesi desktop fisik yang diterima. Mode ketat menolak operasi ini.",
-            (Language::Indonesian, ReplacementAssurance::Blocked) => "Mode ketat menolak penggantian melalui tombol karena jalur ini tidak dapat memastikan teks yang dihapus. Pilih jalur terverifikasi atau izinkan mode kompatibilitas secara eksplisit di Pengaturan → Mesin.",
-            (Language::Indonesian, ReplacementAssurance::Unavailable) => "Tidak ada jalur keluaran yang terhubung.",
+            (Language::English, ReplacementAssurance::Verified) => {
+                "The active route advertises an atomic replacement contract, so trigger deletion and replacement are submitted as one operation. This route-level guarantee does not confirm that this specific application rendered the expected text; recent output acknowledgements remain unverified until an application test confirms the result."
+            }
+            (Language::English, ReplacementAssurance::FocusTrackedBestEffort) => {
+                "The window tracker confirms focus immediately before typing, but the route cannot verify that the text at the cursor is still the trigger; deletion and insertion are separate, non-atomic steps. Physical typing can interleave, delete surrounding text, corrupt nearby text, or leave partial output. Already-delivered text cannot be rolled back, and WayExpand never retries uncertain output. This route has no accepted physical-session target-integrity certification. A detected focus change stops output."
+            }
+            (Language::English, ReplacementAssurance::Unverified) => {
+                "This explicitly allowed keystroke route cannot verify the target field, focus, or trigger text it erases; deletion and insertion are separate, non-atomic steps. Physical typing can interleave, delete surrounding text, corrupt nearby text, or leave partial output. Already-delivered text cannot be rolled back, and WayExpand never retries uncertain output. This route has no accepted physical-session target-integrity certification. Strict mode refuses this operation."
+            }
+            (Language::English, ReplacementAssurance::Blocked) => {
+                "Strict mode refuses keystroke replacement because the route cannot verify what it erases. Choose a verified route or explicitly allow a compatibility mode in Settings → Engine."
+            }
+            (Language::English, ReplacementAssurance::Unavailable) => {
+                "No output route is connected."
+            }
+            (Language::German, ReplacementAssurance::Verified) => {
+                "Der aktive Weg bietet einen atomaren Ersetzungsvertrag: Löschen des Auslösers und Einfügen des Ersatzes werden als ein Vorgang übermittelt. Diese Routengarantie bestätigt nicht, dass diese konkrete Anwendung den erwarteten Text dargestellt hat; Ausgabe-Bestätigungen bleiben unverifiziert, bis ein Anwendungstest das Ergebnis bestätigt."
+            }
+            (Language::German, ReplacementAssurance::FocusTrackedBestEffort) => {
+                "Der Fenster-Tracker bestätigt den Fokus direkt vor dem Tippen, aber der Weg kann nicht prüfen, ob am Cursor noch der Auslöser steht; Löschen und Einfügen sind getrennte, nicht atomare Schritte. Physische Eingaben können sich überlagern, umliegenden Text löschen oder beschädigen oder eine unvollständige Ausgabe hinterlassen. Bereits gesendeter Text kann nicht zurückgenommen werden; WayExpand wiederholt unsichere Ausgaben nie. Für diesen Weg gibt es keine anerkannte Integritätszertifizierung in einer realen Desktop-Sitzung. Ein erkannter Fokuswechsel stoppt die Ausgabe."
+            }
+            (Language::German, ReplacementAssurance::Unverified) => {
+                "Dieser ausdrücklich erlaubte Tastenanschlag-Weg kann Zielfeld, Fokus oder Auslösertext nicht verifizieren; Löschen und Einfügen sind getrennte, nicht atomare Schritte. Physische Eingaben können sich überlagern, umliegenden Text löschen oder beschädigen oder eine unvollständige Ausgabe hinterlassen. Bereits gesendeter Text kann nicht zurückgenommen werden; WayExpand wiederholt unsichere Ausgaben nie. Für diesen Weg gibt es keine anerkannte Integritätszertifizierung in einer realen Desktop-Sitzung. Der strikte Modus verweigert diesen Vorgang."
+            }
+            (Language::German, ReplacementAssurance::Blocked) => {
+                "Der strikte Modus verweigert die Ersetzung per Tastenanschlag, weil der Weg den gelöschten Text nicht prüfen kann. Wählen Sie einen verifizierten Weg oder erlauben Sie ausdrücklich einen Kompatibilitätsmodus unter Einstellungen → Engine."
+            }
+            (Language::German, ReplacementAssurance::Unavailable) => {
+                "Kein Ausgabeweg ist verbunden."
+            }
+            (Language::Indonesian, ReplacementAssurance::Verified) => {
+                "Jalur aktif menawarkan kontrak penggantian atomik: penghapusan pemicu dan pengiriman pengganti dilakukan sebagai satu operasi. Jaminan tingkat rute ini tidak memastikan bahwa aplikasi ini menampilkan teks yang diharapkan; pengakuan keluaran tetap belum terverifikasi sampai pengujian aplikasi mengonfirmasi hasilnya."
+            }
+            (Language::Indonesian, ReplacementAssurance::FocusTrackedBestEffort) => {
+                "Pelacak jendela memastikan fokus tepat sebelum mengetik, tetapi jalur ini tidak dapat memastikan teks di kursor masih berupa pemicu; penghapusan dan penyisipan adalah langkah terpisah yang tidak atomik. Ketikan fisik dapat bercampur, menghapus teks di sekitarnya, merusak teks, atau meninggalkan keluaran yang tidak lengkap. Teks yang sudah terkirim tidak dapat dibatalkan, dan WayExpand tidak pernah mengulang keluaran yang hasilnya tidak pasti. Jalur ini belum memiliki sertifikasi integritas target dari sesi desktop fisik yang diterima. Perubahan fokus yang terdeteksi akan menghentikan keluaran."
+            }
+            (Language::Indonesian, ReplacementAssurance::Unverified) => {
+                "Jalur tombol yang diizinkan secara eksplisit ini tidak dapat memastikan kolom tujuan, fokus, atau teks pemicu yang dihapus; penghapusan dan penyisipan adalah langkah terpisah yang tidak atomik. Ketikan fisik dapat bercampur, menghapus teks di sekitarnya, merusak teks, atau meninggalkan keluaran yang tidak lengkap. Teks yang sudah terkirim tidak dapat dibatalkan, dan WayExpand tidak pernah mengulang keluaran yang hasilnya tidak pasti. Jalur ini belum memiliki sertifikasi integritas target dari sesi desktop fisik yang diterima. Mode ketat menolak operasi ini."
+            }
+            (Language::Indonesian, ReplacementAssurance::Blocked) => {
+                "Mode ketat menolak penggantian melalui tombol karena jalur ini tidak dapat memastikan teks yang dihapus. Pilih jalur terverifikasi atau izinkan mode kompatibilitas secara eksplisit di Pengaturan → Mesin."
+            }
+            (Language::Indonesian, ReplacementAssurance::Unavailable) => {
+                "Tidak ada jalur keluaran yang terhubung."
+            }
         }
     }
 
@@ -285,9 +315,15 @@ impl Strings {
 
     pub fn terminal_paste_clipboard_loss_help(&self) -> &'static str {
         match self.lang {
-            Language::English => "Off by default. When enabled, rich or otherwise unrestorable clipboard data may be discarded and the clipboard cleared after paste. WayExpand still refuses selections marked sensitive or offers whose MIME list is incomplete.",
-            Language::German => "Standardmäßig aus. Wenn aktiviert, können umfangreiche oder anderweitig nicht wiederherstellbare Zwischenablagedaten verloren gehen; nach dem Einfügen kann die Zwischenablage geleert werden. Als sensibel markierte Inhalte und unvollständige MIME-Listen werden weiterhin abgelehnt.",
-            Language::Indonesian => "Nonaktif secara default. Jika diaktifkan, data papan klip berformat kaya atau yang tidak dapat dipulihkan dapat hilang dan papan klip dapat dikosongkan setelah ditempel. Konten bertanda sensitif dan daftar MIME yang tidak lengkap tetap ditolak.",
+            Language::English => {
+                "Off by default. When enabled, rich or otherwise unrestorable clipboard data may be discarded and the clipboard cleared after paste. WayExpand still refuses selections marked sensitive or offers whose MIME list is incomplete."
+            }
+            Language::German => {
+                "Standardmäßig aus. Wenn aktiviert, können umfangreiche oder anderweitig nicht wiederherstellbare Zwischenablagedaten verloren gehen; nach dem Einfügen kann die Zwischenablage geleert werden. Als sensibel markierte Inhalte und unvollständige MIME-Listen werden weiterhin abgelehnt."
+            }
+            Language::Indonesian => {
+                "Nonaktif secara default. Jika diaktifkan, data papan klip berformat kaya atau yang tidak dapat dipulihkan dapat hilang dan papan klip dapat dikosongkan setelah ditempel. Konten bertanda sensitif dan daftar MIME yang tidak lengkap tetap ditolak."
+            }
         }
     }
 
@@ -301,9 +337,15 @@ impl Strings {
 
     pub fn terminal_paste_multiline_typing_help(&self) -> &'static str {
         match self.lang {
-            Language::English => "Off by default, even when terminal paste is off. Enabling this can send Enter for each line and Tab for completion; a shell may execute commands before the whole snippet arrives.",
-            Language::German => "Standardmäßig aus, auch wenn Terminal-Einfügen deaktiviert ist. Aktiviert kann jede Zeile mit Enter gesendet und Tab zur Vervollständigung verwendet werden; eine Shell kann Befehle ausführen, bevor das ganze Snippet ankommt.",
-            Language::Indonesian => "Nonaktif secara default, termasuk saat tempel terminal nonaktif. Jika diaktifkan, setiap baris dapat mengirim Enter dan Tab dapat memicu pelengkapan; shell dapat menjalankan perintah sebelum seluruh snippet tiba.",
+            Language::English => {
+                "Off by default, even when terminal paste is off. Enabling this can send Enter for each line and Tab for completion; a shell may execute commands before the whole snippet arrives."
+            }
+            Language::German => {
+                "Standardmäßig aus, auch wenn Terminal-Einfügen deaktiviert ist. Aktiviert kann jede Zeile mit Enter gesendet und Tab zur Vervollständigung verwendet werden; eine Shell kann Befehle ausführen, bevor das ganze Snippet ankommt."
+            }
+            Language::Indonesian => {
+                "Nonaktif secara default, termasuk saat tempel terminal nonaktif. Jika diaktifkan, setiap baris dapat mengirim Enter dan Tab dapat memicu pelengkapan; shell dapat menjalankan perintah sebelum seluruh snippet tiba."
+            }
         }
     }
 }

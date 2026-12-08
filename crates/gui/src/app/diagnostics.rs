@@ -1852,6 +1852,10 @@ impl GuiApp {
         let mut open = self.test_expansion_dialog_open;
         let mut close = false;
         let first_run_verification = self.desktop_test_dialog_required;
+        let controlled_test = super::setup::should_use_controlled_setup_test(
+            first_run_verification,
+            self.active_route_is_application_scoped(),
+        );
         // First-run tests only the dedicated harmless example. Other saved
         // snippets remain available as choices for non-first-run diagnostics.
         let desktop_tests = self.cached_desktop_tests(first_run_verification);
@@ -1875,12 +1879,6 @@ impl GuiApp {
             let trigger = self.config.expansion[index].trigger.replace('\'', "'\\''");
             format!("wayexpand debug --test '{trigger}'")
         });
-        let application_class_valid = !self.desktop_test_application_class.trim().is_empty()
-            && self.desktop_test_application_class.chars().count() <= 64
-            && !self
-                .desktop_test_application_class
-                .chars()
-                .any(char::is_control);
         egui::Window::new(self.strings.dg_test_expansion())
             .id(egui::Id::new("test_expansion_mode_picker"))
             .order(egui::Order::Foreground)
@@ -1950,24 +1948,18 @@ impl GuiApp {
                             .desired_width(f32::INFINITY),
                     );
                 }
-                ui.horizontal(|ui| {
-                    ui.label(self.strings.dg_application_type_for_the_test_report());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.desktop_test_application_class)
-                            .hint_text("e.g. Kate, Konsole, Firefox"),
+                if !controlled_test {
+                    ui.checkbox(
+                        &mut self.desktop_test_target_acknowledged,
+                        self.strings.dg_i_am_focused_on_a_disposable(),
                     );
-                });
-                ui.checkbox(
-                    &mut self.desktop_test_target_acknowledged,
-                    self.strings.dg_i_am_focused_on_a_disposable(),
-                );
+                }
                 // The desktop test runs the saved configuration, so only
                 // unsaved edits block it. Showing a saved snippet always
                 // creates a clean draft; requiring no draft at all disabled
                 // the test whenever the editor showed a snippet.
                 let can_run_test = desktop_test.is_some()
-                    && application_class_valid
-                    && self.desktop_test_target_acknowledged
+                    && (controlled_test || self.desktop_test_target_acknowledged)
                     && !self.desktop_test_blocked_by_draft()
                     && self.setup_task.is_none();
                 if ui
@@ -1981,11 +1973,7 @@ impl GuiApp {
                         let expansion = &self.config.expansion[index];
                         let (trigger, replacement) =
                             (expansion.trigger.clone(), expansion.replacement.clone());
-                        self.start_desktop_test(
-                            trigger,
-                            replacement,
-                            self.desktop_test_application_class.trim().to_owned(),
-                        );
+                        self.start_desktop_test(trigger, replacement);
                         self.desktop_test_target_acknowledged = false;
                         close = true;
                     }
@@ -2145,6 +2133,25 @@ impl GuiApp {
             (Some(review), Some(scope)) => {
                 crate::setup_record::SetupRecord::verified(&review.application_class, scope)
                     .staleness(&current_scope)
+                    .or_else(|| {
+                        if review.daemon_instance_id
+                            != crate::runtime::status_field(
+                                &self.daemon_status,
+                                "daemon_instance_id",
+                            )
+                        {
+                            Some(crate::setup_record::Staleness::RouteRestarted)
+                        } else if review.daemon_config_fingerprint
+                            != crate::runtime::status_field(
+                                &self.daemon_status,
+                                "config_fingerprint",
+                            )
+                        {
+                            Some(crate::setup_record::Staleness::ConfigurationChanged)
+                        } else {
+                            None
+                        }
+                    })
             }
             _ => Some(crate::setup_record::Staleness::Incomplete),
         };
@@ -2173,13 +2180,19 @@ impl GuiApp {
             save_error = crate::setup_record::save(&record).err();
             self.setup_record_saved = save_error.is_none();
             self.setup_record = Some(record);
+            let tested_identity = review.as_ref().and_then(|review| {
+                review
+                    .daemon_instance_id
+                    .as_deref()
+                    .zip(review.daemon_config_fingerprint.as_deref())
+            });
             self.desktop_test_review = None;
             let success = Status::success(crate::lang::fill(
                 self.strings.dg_user_confirmed_exact_insertion_in_this(),
                 &[&application_class],
             ));
             if self.setup_record_saved {
-                self.status = self.finish_confirmed_setup_test(success);
+                self.status = self.finish_confirmed_setup_test(success, tested_identity);
             } else if self.desktop_test_dialog_required || self.onboarding_visible {
                 self.onboarding_visible = true;
                 self.finish_onboarding();
@@ -2575,21 +2588,11 @@ impl GuiApp {
         let summary = self
             .setup_failure_report
             .as_deref()
-            .and_then(|report| {
-                report
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Summary: "))
-            })
-            .map(str::to_owned);
+            .map(|report| super::setup::setup_failure_summary(report, &self.strings));
         let remedy = self
             .setup_failure_report
             .as_deref()
-            .and_then(|report| {
-                report
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Suggested remedy: "))
-            })
-            .map(str::to_owned);
+            .and_then(|report| super::setup::setup_failure_remedy(report, &self.strings));
         let mut open = self.setup_failure_report_open;
         let mut close_requested = false;
         egui::Window::new(self.strings.dg_setup_diagnostic_report())
@@ -2615,6 +2618,35 @@ impl GuiApp {
                 if let Some(remedy) = &remedy {
                     ui.strong(self.strings.dg_suggested_remedy());
                     ui.label(remedy);
+                }
+                let recovery_needed = self
+                    .setup_failure_report
+                    .as_deref()
+                    .is_some_and(super::setup::setup_failure_offers_recovery);
+                let quarantine_needed = self
+                    .setup_failure_report
+                    .as_deref()
+                    .is_some_and(super::setup::setup_failure_offers_quarantine);
+                if quarantine_needed {
+                    ui.label(
+                        RichText::new(self.strings.dg_quarantine_setup_record_warning())
+                            .small()
+                            .color(palette.warning),
+                    );
+                    ui.add_enabled_ui(self.setup_task.is_none(), |ui| {
+                        if ui
+                            .button(self.strings.dg_quarantine_setup_record())
+                            .clicked()
+                        {
+                            self.quarantine_unreadable_setup_journal();
+                        }
+                    });
+                } else if recovery_needed {
+                    ui.add_enabled_ui(self.setup_task.is_none(), |ui| {
+                        if ui.button(self.strings.dg_recover_setup()).clicked() {
+                            self.recover_setup_after_failure();
+                        }
+                    });
                 }
                 ui.horizontal(|ui| {
                     if ui
@@ -3584,6 +3616,8 @@ app_filter = ["app_id_exact:org.example.Editor"]
             session: None,
             build: "test build".into(),
             config_revision: "sha256:test-config".into(),
+            daemon_instance_id: None,
+            daemon_config_fingerprint: None,
             capture_activity_observed: true,
             output_activity_observed: true,
         };

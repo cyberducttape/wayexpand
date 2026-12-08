@@ -52,7 +52,7 @@ EOF
         --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log"
     gdbus call --session --dest org.kde.KWin --object-path /Scripting \
         --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null 2>>"$case_dir/kwin-script.log"
-    wait_until 30 sink_focused "$1"
+    wait_until 30 focused_app_is "$1" || wait_until 30 sink_focused "$1"
 }
 
 # --- keyboard layout --------------------------------------------------
@@ -190,6 +190,6 @@ multiline-replacement unreachable-character-is-refused app-filter-follows-focus
 command-expansion-completes focus-change-during-expansion target-closes-during-expansion config-reload daemon-restart
 clipboard-variable clipboard-empty-fails-closed output-latency paced-output-over-limit-refuses-before-erasing
 paced-output-raised-limit-applies paced-refusal-preserves-follow-up-input
-batched-stdin-lines-are-not-quarantined
+batched-stdin-lines-are-not-quarantined browser-expansion-does-not-paste-stale-clipboard
 keystroke-route-refuses-without-consent"
 fi
