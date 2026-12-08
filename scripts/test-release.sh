@@ -369,13 +369,12 @@ case "${2:-}" in
         printf 'WAYLAND_DISPLAY=%s\n' "${WAYLAND_DISPLAY:?}"
         ;;
     show)
-        for unit in wayexpand.service wayexpand-input-method.service wayexpand-evdev.service wayexpand-control.service; do
-            if [ "$unit" = wayexpand-input-method.service ]; then
-                printf 'Id=%s\nLoadState=loaded\nUnitFileState=enabled\nActiveState=inactive\n\n' "$unit"
-            else
-                printf 'Id=%s\nLoadState=not-found\nUnitFileState=\nActiveState=inactive\n\n' "$unit"
-            fi
-        done
+        unit=${3:-}
+        if [ "$unit" = wayexpand-input-method.service ]; then
+            printf 'Id=%s\nLoadState=loaded\nUnitFileState=enabled\nActiveState=inactive\n' "$unit"
+        else
+            printf 'Id=%s\nLoadState=not-found\nUnitFileState=\nActiveState=inactive\n' "$unit"
+        fi
         ;;
 esac
 exit 0
@@ -399,7 +398,17 @@ env -i \
     WAYEXPAND_TEST_SYSTEMCTL_LOG="$recovery_log" \
     PATH="$recovery_bin:/usr/bin:/bin" \
         "$fresh_bin/wayexpand" setup --sync-session >"$fresh_root/login-recovery.out" 2>&1
-grep -F -- '--user start wayexpand-input-method.service' "$recovery_log" >/dev/null
-grep -F 'started WayExpand route wayexpand-input-method.service' "$fresh_root/login-recovery.out" >/dev/null
+grep -F -- '--user start wayexpand-input-method.service' "$recovery_log" >/dev/null || {
+    printf '%s\n' 'login recovery did not start the enabled, inactive input-method route:' >&2
+    cat "$recovery_log" >&2
+    cat "$fresh_root/login-recovery.out" >&2
+    exit 1
+}
+grep -F 'Started wayexpand-input-method.service, the selected route for this graphical login.' \
+    "$fresh_root/login-recovery.out" >/dev/null || {
+    printf '%s\n' 'login recovery did not report the selected route start:' >&2
+    cat "$fresh_root/login-recovery.out" >&2
+    exit 1
+}
 
 printf '%s\n' "release smoke test passed"

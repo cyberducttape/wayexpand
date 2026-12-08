@@ -9,6 +9,18 @@ test_tmp_root=${HOME:?HOME must be set for doctor integration tests}
 test_root=$(mktemp -d "$test_tmp_root/wayexpand-doctor-test.XXXXXX")
 trap 'rm -rf "$test_root"' EXIT INT TERM
 
+require_text() {
+    expected=$1
+    output_file=$2
+    context=$3
+    if ! grep -F "$expected" "$output_file" >/dev/null; then
+        printf 'doctor smoke assertion failed: %s\nexpected: %s\noutput:\n' \
+            "$context" "$expected" >&2
+        cat "$output_file" >&2
+        exit 1
+    fi
+}
+
 # This test checks configuration diagnostics, not the developer or CI
 # machine's installed IBus engine, systemd manager, or compositor session.
 # Keep helper discovery and runtime sockets inside a private temporary home so
@@ -55,16 +67,16 @@ fi
 
 "$project_dir/target/debug/wayexpand" set-mode :doctor word-boundary "$config_path" \
     >"$test_root/set-mode.out"
-grep -F 'word-boundary :doctor' "$test_root/set-mode.out" >/dev/null
-grep -F 'match_mode = "word-boundary"' "$config_path" >/dev/null
+require_text 'word-boundary :doctor' "$test_root/set-mode.out" 'set-mode summary'
+require_text 'match_mode = "word-boundary"' "$config_path" 'set-mode persisted the requested mode'
 
 "$project_dir/target/debug/wayexpand" doctor "$config_path" >"$test_root/valid-positional.out" 2>&1 || :
-grep -F 'Config validation: OK' "$test_root/valid-positional.out" >/dev/null
+require_text 'Config validation: OK' "$test_root/valid-positional.out" 'valid positional config'
 
 symlink_path="$test_root/config-link.toml"
 ln -s "$config_path" "$symlink_path"
 "$project_dir/target/debug/wayexpand" doctor "$symlink_path" >"$test_root/valid-symlink.out" 2>&1 || :
-grep -F 'Config validation: OK' "$test_root/valid-symlink.out" >/dev/null
+require_text 'Config validation: OK' "$test_root/valid-symlink.out" 'safe config symlink'
 
 control_parent="$test_root/control-parent"
 mkdir "$control_parent"
@@ -75,7 +87,7 @@ if WAYEXPAND_SOCKET="$control_parent/wayexpand.sock" \
     printf '%s\n' 'doctor accepted an insecure control-socket parent' >&2
     exit 1
 fi
-grep -F 'Control socket warning: parent is writable' "$test_root/insecure-control.out" >/dev/null
+require_text 'Control socket warning: parent is writable' "$test_root/insecure-control.out" 'insecure control socket'
 
 printf '%s\n' '[[expansion]]' 'trigger = ' >"$config_path"
 if WAYEXPAND_CONFIG="$config_path" \
@@ -83,7 +95,7 @@ if WAYEXPAND_CONFIG="$config_path" \
     printf '%s\n' 'doctor accepted an invalid configuration' >&2
     exit 1
 fi
-grep -F 'Config validation: FAILED' "$test_root/invalid.out" >/dev/null
+require_text 'Config validation: FAILED' "$test_root/invalid.out" 'invalid config rejection'
 
 printf '%s\n' \
     '[[expansion]]' \
@@ -97,7 +109,7 @@ if WAYEXPAND_CONFIG="$config_path" \
     printf '%s\n' 'doctor accepted duplicate triggers' >&2
     exit 1
 fi
-grep -F 'Config validation: FAILED' "$test_root/duplicate.out" >/dev/null
+require_text 'Config validation: FAILED' "$test_root/duplicate.out" 'duplicate trigger rejection'
 if grep -F 'sensitive-trigger' "$test_root/duplicate.out" >/dev/null; then
     printf '%s\n' 'doctor leaked trigger contents' >&2
     exit 1
@@ -108,7 +120,7 @@ if WAYEXPAND_CONFIG="$config_path" \
     printf '%s\n' 'test command accepted an invalid configuration' >&2
     exit 1
 fi
-grep -F 'configuration invalid' "$test_root/test-invalid.out" >/dev/null
+require_text 'configuration invalid' "$test_root/test-invalid.out" 'test command rejects invalid config'
 if grep -F 'sensitive-trigger' "$test_root/test-invalid.out" >/dev/null; then
     printf '%s\n' 'test command leaked trigger contents' >&2
     exit 1
@@ -126,7 +138,7 @@ if [ "$(id -u)" -eq 0 ] && id nobody >/dev/null 2>&1; then
         printf '%s\n' 'doctor accepted an untrusted configuration parent' >&2
         exit 1
     fi
-    grep -F 'parent directory owner is not trusted' "$test_root/untrusted-parent.out" >/dev/null
+    require_text 'parent directory owner is not trusted' "$test_root/untrusted-parent.out" 'untrusted config parent'
 
     chmod 1777 "$untrusted_parent"
     if "$project_dir/target/debug/wayexpand" doctor "$untrusted_config" \
@@ -134,7 +146,7 @@ if [ "$(id -u)" -eq 0 ] && id nobody >/dev/null 2>&1; then
         printf '%s\n' 'doctor accepted an untrusted sticky configuration parent' >&2
         exit 1
     fi
-    grep -F 'parent directory owner is not trusted' "$test_root/untrusted-sticky-parent.out" >/dev/null
+    require_text 'parent directory owner is not trusted' "$test_root/untrusted-sticky-parent.out" 'untrusted sticky config parent'
 fi
 
 # The evdev unit is inert without its consent marker and systemd reports that
@@ -147,7 +159,7 @@ if HOME="$setup_home" XDG_CONFIG_HOME="$setup_home/.config" \
     printf '%s\n' 'setup enabled evdev without the consent marker' >&2
     exit 1
 fi
-grep -F 'WX-EVDEV-CONSENT-REQUIRED' "$test_root/setup-evdev.out" >/dev/null
+require_text 'WX-EVDEV-CONSENT-REQUIRED' "$test_root/setup-evdev.out" 'raw-capture consent gate'
 if grep -F 'WX-EVDEV-DEVICE-PERMISSION-REQUIRED' "$test_root/setup-evdev.out" >/dev/null; then
     printf '%s\n' 'setup requested raw keyboard permissions before the user acknowledged global capture' >&2
     exit 1
