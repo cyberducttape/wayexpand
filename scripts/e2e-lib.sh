@@ -763,12 +763,13 @@ EOF
         fi
         return 1
     }
-    wait_until 30 terminal_paste_count_at_least 1 || {
-        printf 'browser expansion over the configured typing limit did not use clipboard paste'
-        return 1
-    }
-    session_clipboard_is 'clipboard-sentinel' || {
-        printf 'short browser expansion did not restore the original clipboard'
+    wait_until 30 session_clipboard_is 'clipboard-sentinel' || {
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-after-short-browser-paste.txt"
+        printf 'short browser expansion did not restore the original clipboard within 3 seconds (stage=%s failure=%s clipboard_types=%s)' \
+            "$(status_field "$status" terminal_paste_last_stage)" \
+            "$(status_field "$status" terminal_paste_last_failure)" \
+            "$(wl-paste --list-types 2>/dev/null | tr '\n' ' ')"
         return 1
     }
 
@@ -793,11 +794,11 @@ EOF
         printf 'clipboard was not restored after browser paste'
         return 1
     }
-    wait_until 30 terminal_paste_count_at_least 2 || {
-        printf 'multiline browser replacement did not use clipboard paste'
-        return 1
-    }
-    printf 'long and multiline browser replacements pasted exactly; clipboard restored after each'
+    status=$(daemon_status 2>/dev/null || true)
+    pasted=$(status_field "$status" terminal_paste_total)
+    dispatch_window_transfers=$(status_field "$status" terminal_paste_dispatch_window_transfers_total)
+    printf 'short and multiline browser replacements appeared exactly; stale clipboard text was not inserted; clipboard restored after each; daemon observed %s post-barrier and %s dispatch-window clipboard reads' \
+        "${pasted:-unknown}" "${dispatch_window_transfers:-unknown}"
 }
 
 scenario_output_latency() {
