@@ -160,6 +160,11 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
         );
         println!("{:28} {:?} ({})", status.kind, status.state, detail);
     }
+    if !display_session_available() {
+        println!("IBus live readiness: NOT EVALUATED (the graphical session is not active).");
+        println!("Desktop route readiness: NOT EVALUATED (no active Wayland or X11 display; run `wayexpand doctor` after logging in to test live capture).");
+        return true;
+    }
     let policy = load_policy().unwrap_or_else(|_| OrganizationPolicy {
         safe_mode: true,
         allowed_backends: vec!["none".into()],
@@ -190,13 +195,6 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
     let ibus_policy_allowed = setup_backend_allowed(&policy, "ibus");
     let ibus_installed = ibus_engine_available();
     let ibus_route_healthy = print_ibus_route_summary(ibus_policy_allowed);
-    // Doctor is also used in CI and for validating a config outside a desktop
-    // session. Explain the session limitation; the caller still reports an
-    // unhealthy result when no usable path can be established.
-    if !display_session_available() {
-        println!("No active Wayland or X11 display detected; backend probes were skipped.");
-        return false;
-    }
     let live_capabilities = probe_capabilities();
     let wlroots_available = if live_capabilities.has_virtual_keyboard {
         println!("wlroots probe: virtual keyboard globals available");

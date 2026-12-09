@@ -215,14 +215,27 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
         broker["healthy"].as_bool().unwrap_or(false),
         cleanup_degraded,
     );
-    let healthy = installation_healthy
-        && graphical_session_available
-        && (selection_ok || setup_recommendation["ready"].as_bool().unwrap_or(false))
+    let observed_daemon_failure = daemon["available"].as_bool() == Some(true)
+        && (daemon["compatible"].as_bool() != Some(true)
+            || daemon["build_matches"].as_bool() == Some(false)
+            || daemon["output"]["health"].as_str() == Some("stalled")
+            || daemon["insertion"]["assurance"].as_str() == Some("blocked"));
+    let live_session_healthy = (selection_ok
+        || setup_recommendation["ready"].as_bool().unwrap_or(false))
         && socket_valid
         && daemon["output"]["health"].as_str() != Some("stalled")
         && daemon["insertion"]["assurance"].as_str() != Some("blocked")
         && !selected_ibus_has_problem
         && !cleanup_degraded;
+    // A headless runner cannot probe graphical-session services or live
+    // capture. Do not turn unavailable evidence into an installation error;
+    // the report keeps runtime readiness explicitly not evaluated.
+    let healthy = doctor_health(
+        installation_healthy,
+        graphical_session_available,
+        live_session_healthy,
+        observed_daemon_failure,
+    );
     let mut report = serde_json::json!({
         "wayexpand_version": build_info::VERSION,
         "wayexpand_commit": build_info::COMMIT,
@@ -253,6 +266,13 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
             } else {
                 "no graphical display is active; this is a session limitation, not proof of a broken installation"
             },
+        },
+        "runtime_readiness": if graphical_session_available {
+            if live_session_healthy { "evaluated" } else { "blocked" }
+        } else if observed_daemon_failure {
+            "daemon_failure_observed"
+        } else {
+            "not_evaluated_no_graphical_session"
         },
         "wayland": std::env::var_os("WAYLAND_DISPLAY").is_some(),
         "config": {
@@ -318,6 +338,20 @@ fn installation_health(
     cleanup_degraded: bool,
 ) -> bool {
     config_valid && policy_valid && broker_healthy && !cleanup_degraded
+}
+
+fn doctor_health(
+    installation_healthy: bool,
+    graphical_session_available: bool,
+    live_session_healthy: bool,
+    observed_daemon_failure: bool,
+) -> bool {
+    installation_healthy
+        && if graphical_session_available {
+            live_session_healthy
+        } else {
+            !observed_daemon_failure
+        }
 }
 
 fn route_plan_entry(planned: &wayexpand_backend_selection::PlannedRoute) -> serde_json::Value {
@@ -589,7 +623,7 @@ pub(crate) fn production_readiness(daemon: &serde_json::Value) -> serde_json::Va
 
 #[cfg(test)]
 mod tests {
-    use super::{installation_health, route_plan_entry, selected_ibus_has_problem};
+    use super::{doctor_health, installation_health, route_plan_entry, selected_ibus_has_problem};
     use serde_json::json;
 
     #[test]
@@ -599,6 +633,15 @@ mod tests {
         assert!(!installation_health(true, false, true, false));
         assert!(!installation_health(true, true, false, false));
         assert!(!installation_health(true, true, true, true));
+    }
+
+    #[test]
+    fn headless_doctor_does_not_fail_when_live_readiness_is_unavailable() {
+        assert!(doctor_health(true, false, false, false));
+        assert!(!doctor_health(false, false, true, false));
+        assert!(!doctor_health(true, false, false, true));
+        assert!(doctor_health(true, true, true, false));
+        assert!(!doctor_health(true, true, false, false));
     }
 
     #[test]
