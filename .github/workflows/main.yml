@@ -218,5 +218,5 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/publish-launchpad-branch.sh
-          printf 'Launchpad build branch `launchpad-vendored` is current with GitHub main at `%s`.\n' \
+          printf 'Launchpad build branch launchpad-vendored is current with GitHub main at %s.\n' \
             "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

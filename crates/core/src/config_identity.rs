@@ -132,6 +132,18 @@ fn passwd_database_home() -> Option<PathBuf> {
 }
 
 fn load_or_create_key(path: &Path) -> io::Result<[u8; 32]> {
+    // Separate threads in this process can race through the filesystem
+    // publication path even though renameat2 protects competing processes.
+    // Serialize key initialization locally, while retaining no-replace
+    // publication as the cross-process arbiter.
+    static KEY_CREATION_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = KEY_CREATION_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    load_or_create_key_locked(path)
+}
+
+fn load_or_create_key_locked(path: &Path) -> io::Result<[u8; 32]> {
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
