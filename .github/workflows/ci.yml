@@ -671,11 +671,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             dbus-daemon jq konsole kwin-common kwin-wayland libglib2.0-bin \
             libwayland-dev libxkbcommon-dev pkg-config qt6-wayland wl-clipboard
-          sudo snap install chromium
+      - name: Install pinned Chrome for browser insertion tests
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1
+        with:
+          chrome-version: stable
       - name: Test production output and KWin focus tracking
         # Unicode through libei's keysym fallback is an explicitly unverified
         # capability on hosts without compositor text input. Keep that result
         # visible while still failing every actual scenario failure.
+        env:
+          E2E_BROWSER_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: bash scripts/test-kwin-e2e.sh --keep --allow-unverified-unicode
       - name: Test keyboard layouts (de, fr, us altgr-intl, us intl, ru, us+de switching)
         run: |

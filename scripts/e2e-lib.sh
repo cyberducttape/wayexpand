@@ -832,8 +832,15 @@ scenario_browser_expansion_does_not_paste_stale_clipboard() {
     browser_multiline_trigger=';;ml'
     saved_keystroke_max_chars=${e2e_keystroke_max_chars:-}
     e2e_keystroke_max_chars=8
-    browser_bin=$(command -v google-chrome-stable || command -v google-chrome ||
-        command -v chromium || true)
+    browser_bin=${E2E_BROWSER_PATH:-}
+    if [ -n "$browser_bin" ] && [ ! -x "$browser_bin" ]; then
+        printf 'Configured browser is not executable: %s' "$browser_bin"
+        return 2
+    fi
+    if [ -z "$browser_bin" ]; then
+        browser_bin=$(command -v google-chrome-stable || command -v google-chrome ||
+            command -v chromium || true)
+    fi
     if [ -z "$browser_bin" ] || ! command -v wl-copy >/dev/null 2>&1 ||
         ! command -v python3 >/dev/null 2>&1; then
         printf 'Google Chrome or Chromium, wl-copy, or Python 3 is not installed'

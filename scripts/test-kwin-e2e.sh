@@ -235,6 +235,7 @@ env -i \
     E2E_CONFIG="$runtime/expansions.toml" \
     E2E_RESULTS="$results" \
     E2E_INPUT_SOURCE="$input_source" \
+    E2E_BROWSER_PATH="${E2E_BROWSER_PATH:-}" \
     RUST_LOG="${E2E_RUST_LOG:-error}" \
     E2E_LAYOUT="$layout" \
     E2E_SOAK_SECONDS="${E2E_SOAK_SECONDS:-90}" \
