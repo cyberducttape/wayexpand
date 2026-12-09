@@ -1129,7 +1129,7 @@ fn setup_next_action(
         }
         return (
             "wayexpand-gui".into(),
-            "The selected input route is already running, but there is no enabled global static snippet for the real-application test. Create or enable a harmless text snippet in the GUI, then test it in the target application.".into(),
+            "The route is already running. Open WayExpand, go to Test your first expansion, and choose Create test snippet. Then test it in the application you want to use; this uses a harmless tutorial, not one of your private snippets.".into(),
         );
     }
     let command = if context.setup_backend == "unavailable" {
@@ -1504,7 +1504,7 @@ pub(crate) fn setup_check(json: bool, details: bool) -> Result<()> {
                 if first_run_test_available {
                     "review the preview, then run the test command in a disposable text field and confirm the visible replacement"
                 } else {
-                    "no enabled global static snippet is configured; create one in the GUI for a real-app test"
+                    "open WayExpand → Test your first expansion → Create test snippet, then test it in the app you want to use"
                 }
                 .to_owned(),
             ),
@@ -1988,7 +1988,8 @@ mod tests {
             },
         );
         assert_eq!(command, "wayexpand-gui");
-        assert!(reason.contains("no enabled global static snippet"));
+        assert!(reason.contains("Test your first expansion"));
+        assert!(reason.contains("Create test snippet"));
 
         let (command, reason) = setup_next_action(
             &[],
