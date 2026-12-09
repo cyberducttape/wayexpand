@@ -199,39 +199,62 @@ EOF
 activate_browser_window() {
     script="$case_dir/activate-browser.js"
     cat >"$script" <<'EOF'
-const windows = workspace.windowList();
-console.log("WayExpand browser activation candidates", JSON.stringify(windows.map((window) => ({
-    caption: window.caption,
-    resourceClass: window.resourceClass,
-    desktopFileName: window.desktopFileName,
-}))));
-const target = windows.filter((window) =>
+var windows = workspace.windowList();
+var target = windows.filter((window) =>
     /chrome|chromium/i.test(`${window.resourceClass || ""} ${window.desktopFileName || ""}`)
     || /^WX-(READY|SHORT-|MULTILINE-)/.test(window.caption || "")
 ).pop();
-if (target) {
+var activationTimer = null;
+var activationAttempts = 0;
+function activateBrowserTarget() {
+    if (!target || target.active === true || activationAttempts >= 100) {
+        if (activationTimer) activationTimer.stop();
+        console.log("WayExpand browser activation result", JSON.stringify({
+            found: !!target,
+            caption: target ? target.caption : "",
+            active: target ? target.active === true : false,
+            attempts: activationAttempts,
+            activeCaption: workspace.activeWindow ? workspace.activeWindow.caption : "",
+        }));
+        return;
+    }
+    activationAttempts += 1;
     if (typeof target.activate === "function") target.activate();
     workspace.activeWindow = target;
 }
+if (target) {
+    activateBrowserTarget();
+    if (target.active !== true && typeof QTimer !== "undefined") {
+        activationTimer = new QTimer();
+        activationTimer.interval = 100;
+        activationTimer.timeout.connect(activateBrowserTarget);
+        activationTimer.start();
+    }
+} else {
+    console.log("WayExpand browser activation result", JSON.stringify({
+        found: false,
+        captions: windows.map((window) => window.caption),
+    }));
+}
 EOF
-    attempt=0
-    while [ "$attempt" -lt 20 ]; do
-        activate_seq=$((${activate_seq:-0} + 1))
-        plugin="wx-e2e-browser-$$-$activate_seq"
-        id=$(gdbus call --session --dest org.kde.KWin --object-path /Scripting \
-            --method org.kde.kwin.Scripting.loadScript "$script" "$plugin" 2>>"$case_dir/kwin-script.log" |
-            sed -n 's/^(\([0-9-]*\),)$/\1/p')
-        [ -n "$id" ] && [ "$id" -ge 0 ] || return 1
-        gdbus call --session --dest org.kde.KWin --object-path /Scripting \
-            --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log" || return 1
+    activate_seq=$((${activate_seq:-0} + 1))
+    plugin="wx-e2e-browser-$$-$activate_seq"
+    id=$(gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.loadScript "$script" "$plugin" 2>>"$case_dir/kwin-script.log" |
+        sed -n 's/^(\([0-9-]*\),)$/\1/p')
+    [ -n "$id" ] && [ "$id" -ge 0 ] || return 1
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log" || return 1
+    if wait_until 10 browser_is_focused; then
         gdbus call --session --dest org.kde.KWin --object-path /Scripting \
             --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
             2>>"$case_dir/kwin-script.log" || return 1
-        wait_until 5 browser_is_focused && return 0
-        attempt=$((attempt + 1))
-        sleep 0.1
-    done
-    printf 'KWin did not expose a focused browser client after 20 activation attempts; '
+        return 0
+    fi
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
+        2>>"$case_dir/kwin-script.log" || return 1
+    printf 'KWin did not expose a focused browser client after bounded activation retries; '
     "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
         tee "$case_dir/focus-debug.log" | tr '\n' ' '
     return 1
