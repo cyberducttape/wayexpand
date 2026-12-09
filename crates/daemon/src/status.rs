@@ -439,6 +439,7 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
     let terminal_paste_fallbacks_total = paste_totals.fallbacks;
     let terminal_paste_unread_total = paste_totals.unread;
     let terminal_paste_last_failure = paste_totals.last_failure;
+    let terminal_paste_last_stage = paste_totals.last_stage;
     let raw_capture_scope = RAW_CAPTURE_SCOPE.load(std::sync::atomic::Ordering::Relaxed);
     let raw_capture_fallback_enabled = raw_capture_scope & RAW_CAPTURE_ENABLED_BIT != 0;
     let raw_capture_app_count = raw_capture_scope & RAW_CAPTURE_COUNT_MASK;
@@ -649,6 +650,9 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
     );
     body.push_str(&format!(
         "\nterminal_paste_destination={terminal_paste_destination}\n"
+    ));
+    body.push_str(&format!(
+        "terminal_paste_last_stage={terminal_paste_last_stage}\nterminal_paste_target_insertion=not_observable\n"
     ));
     // These identifiers bind setup's retained first-expansion trial to the
     // exact daemon process and validated config that performed the test.

@@ -859,6 +859,82 @@ fn atomic_replacement_is_detected_by_watching_the_parent_directory() {
 }
 
 #[test]
+fn rapid_atomic_saves_promote_the_latest_valid_configuration() {
+    let (directory, path, mut config) = watched_test_config();
+    for replacement in ["first", "second", "final"] {
+        let temporary = directory.join("config.toml.tmp");
+        write_config(&temporary, &config_text(replacement));
+        fs::rename(&temporary, &path).unwrap();
+        // Give the watcher a chance to mark the source dirty while reload
+        // work can still be in flight. The reload path must not promote an
+        // older snapshot over a newer atomic save.
+        thread::sleep(Duration::from_millis(20));
+        config.reload_if_changed();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        let result = config
+            .engine
+            .process(InputEvent::Text(":x".into()))
+            .pop()
+            .unwrap();
+        if result.insert == "final" && config.healthy() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "latest atomic save was not loaded"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn invalid_configuration_followed_by_atomic_valid_save_recovers_without_restart() {
+    let (directory, path, mut config) = watched_test_config();
+    let temporary = directory.join("config.toml.tmp");
+    write_config(&temporary, "[[expansion]]\ntrigger = ");
+    fs::rename(&temporary, &path).unwrap();
+
+    let rejected_deadline = Instant::now() + Duration::from_secs(3);
+    while config.status_state() != "reload-rejected" {
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        assert!(
+            Instant::now() < rejected_deadline,
+            "invalid atomic save was not reported"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    write_config(&temporary, &config_text("recovered"));
+    fs::rename(&temporary, &path).unwrap();
+    let recovered_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        let result = config
+            .engine
+            .process(InputEvent::Text(":x".into()))
+            .pop()
+            .unwrap();
+        if config.healthy() && result.insert == "recovered" {
+            break;
+        }
+        assert!(
+            Instant::now() < recovered_deadline,
+            "valid atomic save did not recover after rejection"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn only_changes_to_configuration_paths_request_a_rescan() {
     use notify::event::{AccessKind, AccessMode, CreateKind, EventKind, ModifyKind};
     let filter = WatchFilter {

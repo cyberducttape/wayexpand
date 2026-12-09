@@ -413,12 +413,13 @@ terminal_paste_output_timeout() {
     pasted=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_total=//p')
     unread=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_unread_total=//p')
     failure=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_failure=//p')
+    stage=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_stage=//p')
     matches=$(printf '%s\n' "$status" | sed -n 's/^matches_found_total=//p')
     attempts=$(printf '%s\n' "$status" | sed -n 's/^expansion_attempts_total=//p')
     refused=$(printf '%s\n' "$status" | sed -n 's/^output_refused_total=//p')
-    printf 'terminal output timed out: expected_at_least=%s got=%s bytes (paste_mode=%s pasted=%s unread=%s failure=%s matches=%s attempts=%s refused=%s prefix_hex=%s)' \
+    printf 'terminal output timed out: expected_at_least=%s got=%s bytes (paste_mode=%s pasted=%s unread=%s stage=%s failure=%s matches=%s attempts=%s refused=%s prefix_hex=%s)' \
         "$expected_bytes" "$observed_bytes" "${paste_mode:-unknown}" \
-        "${pasted:-unknown}" "${unread:-unknown}" "${failure:-none}" \
+        "${pasted:-unknown}" "${unread:-unknown}" "${stage:-unknown}" "${failure:-none}" \
         "${matches:-unknown}" "${attempts:-unknown}" "${refused:-unknown}" \
         "${prefix_hex:-empty}"
 }
@@ -611,8 +612,9 @@ second line"
         printf '%s\n' "$status" >"$case_dir/status-attempt-$iteration.txt"
         if ! cmp -s "$case_dir/expected.txt" "$got"; then
             failure=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_failure=//p')
-            printf 'attempt %s: pasted bytes differ: expected=%s got=%s (terminal_paste_last_failure=%s)' \
-                "$iteration" "$expected_bytes" "$(wc -c <"$got")" "${failure:-unknown}"
+            stage=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_stage=//p')
+            printf 'attempt %s: pasted bytes differ: expected=%s got=%s (terminal_paste_last_stage=%s terminal_paste_last_failure=%s)' \
+                "$iteration" "$expected_bytes" "$(wc -c <"$got")" "${stage:-unknown}" "${failure:-unknown}"
             return 1
         fi
         if wait_until 5 terminal_paste_count_at_least "$iteration"; then
@@ -1745,7 +1747,9 @@ config_generation_changed_from() {
     status=$(daemon_status) || return 1
     schema=$(status_field "$status" status_schema)
     generation=$(status_field "$status" config_generation)
+    state=$(status_field "$status" config_state)
     [ -n "$schema" ] || return 1
+    [ "$state" = ok ] || return 1
     case "$generation" in
         ''|*[!0-9]*) return 1 ;;
     esac

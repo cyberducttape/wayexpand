@@ -182,6 +182,10 @@ pub(crate) fn active_destination() -> &'static str {
 static PASTED: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static UNREAD: AtomicU64 = AtomicU64::new(0);
+/// Content-free lifecycle marker for the most recent clipboard paste. A
+/// successful clipboard read does not prove that the destination inserted
+/// the bytes, so keep publication, shortcut dispatch and transfer distinct.
+static LAST_STAGE: AtomicU8 = AtomicU8::new(0);
 /// Last failed stage of a clipboard paste transaction. This is a small,
 /// content-free enum so a refusal can be diagnosed without logging the
 /// trigger, replacement, clipboard data, or backend error text.
@@ -198,6 +202,7 @@ pub(crate) struct PasteTotals {
     /// clipboard.
     pub(crate) unread: u64,
     pub(crate) last_failure: &'static str,
+    pub(crate) last_stage: &'static str,
 }
 
 pub(crate) fn totals() -> PasteTotals {
@@ -206,6 +211,19 @@ pub(crate) fn totals() -> PasteTotals {
         fallbacks: FALLBACKS.load(Ordering::Relaxed),
         unread: UNREAD.load(Ordering::Relaxed),
         last_failure: failure_code(LAST_FAILURE.load(Ordering::Relaxed)).unwrap_or("none"),
+        last_stage: paste_stage(LAST_STAGE.load(Ordering::Relaxed)),
+    }
+}
+
+fn paste_stage(stage: u8) -> &'static str {
+    match stage {
+        1 => "clipboard_published",
+        2 => "paste_shortcut_dispatched",
+        3 => "clipboard_transfer_observed",
+        4 => "clipboard_transfer_unobserved",
+        5 => "clipboard_transfer_incomplete",
+        6 => "clipboard_ownership_uncertain",
+        _ => "idle",
     }
 }
 
@@ -374,7 +392,11 @@ impl PasteInjector {
         let policy = planned.policy;
         let terminal = policy.terminal;
         let modifiers = paste_shortcut_modifiers(planned);
+        LAST_STAGE.store(0, Ordering::Relaxed);
         let outcome = paste_text(text, policy.allow_clipboard_loss, || {
+            // `paste_text` calls this only after both publication and a
+            // compositor sync confirmed that the temporary offer is current.
+            LAST_STAGE.store(1, Ordering::Relaxed);
             if let Err(error) = before_press(inner.as_mut()) {
                 let (failure, category) = match error.message.as_str() {
                     wayexpand_core::InjectorError::REFUSAL_FOCUS_CHANGED => (1, "focus_changed"),
@@ -451,11 +473,13 @@ impl PasteInjector {
                 tracing::warn!(stage = "paste_key", "paste key was not accepted");
                 return Err(annotate_failure(error, failure_code(15)));
             }
+            LAST_STAGE.store(2, Ordering::Relaxed);
             Ok(())
         });
         let outcome = outcome?;
         match outcome {
             PasteOutcome::TransferObserved(timing) => {
+                LAST_STAGE.store(3, Ordering::Relaxed);
                 PASTED.fetch_add(1, Ordering::Relaxed);
                 self.delivery = wayexpand_core::ReplacementDelivery::ClipboardTransferObserved;
                 tracing::debug!(
@@ -496,6 +520,7 @@ impl PasteInjector {
                 Ok(false)
             }
             PasteOutcome::NotRequested => {
+                LAST_STAGE.store(4, Ordering::Relaxed);
                 UNREAD.fetch_add(1, Ordering::Relaxed);
                 LAST_FAILURE.store(23, Ordering::Relaxed);
                 Err(annotate_failure(InjectorError {
@@ -508,6 +533,7 @@ impl PasteInjector {
                 }, failure_code(23)))
             }
             PasteOutcome::TransferUncertain(transfer) => {
+                LAST_STAGE.store(5, Ordering::Relaxed);
                 UNREAD.fetch_add(1, Ordering::Relaxed);
                 LAST_FAILURE.store(24, Ordering::Relaxed);
                 Err(annotate_failure(InjectorError {
@@ -519,6 +545,7 @@ impl PasteInjector {
                 }, failure_code(24)))
             }
             PasteOutcome::ClipboardUncertain(reason) => {
+                LAST_STAGE.store(6, Ordering::Relaxed);
                 LAST_FAILURE.store(25, Ordering::Relaxed);
                 Err(annotate_failure(InjectorError {
                     backend: name,
@@ -1087,6 +1114,17 @@ mod tests {
             assert_eq!(failure_code(code), Some(expected));
         }
         assert_eq!(failure_code(0), None);
+    }
+
+    #[test]
+    fn paste_status_names_separate_delivery_from_destination_insertion() {
+        assert_eq!(paste_stage(1), "clipboard_published");
+        assert_eq!(paste_stage(2), "paste_shortcut_dispatched");
+        assert_eq!(paste_stage(3), "clipboard_transfer_observed");
+        assert_eq!(paste_stage(4), "clipboard_transfer_unobserved");
+        assert_eq!(paste_stage(5), "clipboard_transfer_incomplete");
+        assert_eq!(paste_stage(6), "clipboard_ownership_uncertain");
+        assert_eq!(paste_stage(0), "idle");
     }
 
     #[test]
