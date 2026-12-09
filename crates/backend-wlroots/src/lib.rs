@@ -28,6 +28,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 };
 
 const BACKEND_NAME: &str = "wlroots-virtual-keyboard";
+const BACKSPACE_EVDEV_KEYCODE: u32 = 14;
 // Keycodes below are XKB keycodes, as written in the generated keymap. The
 // protocol's `key` request carries Linux evdev codes, which every client
 // turns back into XKB keycodes by adding 8; `wire_keycode` does the reverse.
@@ -86,6 +87,8 @@ pub enum WlrootsError {
     Transport(String),
     #[error("output interrupted by a failed safety checkpoint: {0}")]
     Interrupted(String),
+    #[error("wlroots key-event output only supports unmodified Backspace")]
+    UnsupportedKeyEvent,
 }
 
 impl WlrootsError {
@@ -100,6 +103,18 @@ impl WlrootsError {
                 | Self::SeatRemoved
         )
     }
+}
+
+fn validate_key_event(keycode: u32, modifiers: Modifiers) -> Result<(), WlrootsError> {
+    if keycode != BACKSPACE_EVDEV_KEYCODE
+        || modifiers.ctrl
+        || modifiers.alt
+        || modifiers.shift
+        || modifiers.super_key
+    {
+        return Err(WlrootsError::UnsupportedKeyEvent);
+    }
+    Ok(())
 }
 
 struct State {
@@ -643,13 +658,47 @@ impl TextInjector for WlrootsInjector {
             })
     }
 
+    fn inject_key(&mut self, keycode: u32) -> Result<(), InjectorError> {
+        let pressed = self.inject_key_event(keycode, Modifiers::default(), KeyEventState::Pressed);
+        // A failed flush can happen after the compositor received the press,
+        // so always attempt key-up and retry it once before reporting failure.
+        let released =
+            self.inject_key_event(keycode, Modifiers::default(), KeyEventState::Released);
+        let release_error = released.err().and_then(|first| {
+            self.inject_key_event(keycode, Modifiers::default(), KeyEventState::Released)
+                .err()
+                .map(|retry| {
+                    format!(
+                        "{}; key release retry failed: {}",
+                        first.message, retry.message
+                    )
+                })
+        });
+        if let Err(mut error) = pressed {
+            if let Some(release_error) = release_error {
+                error.message = format!("{}; {}", error.message, release_error);
+                error.retryable = true;
+            }
+            return Err(error);
+        }
+        if let Some(message) = release_error {
+            return Err(InjectorError {
+                backend: BACKEND_NAME,
+                message,
+                retryable: true,
+            });
+        }
+        Ok(())
+    }
+
     fn inject_key_event(
         &mut self,
         keycode: u32,
-        _modifiers: Modifiers,
+        modifiers: Modifiers,
         state: KeyEventState,
     ) -> Result<(), InjectorError> {
         let result = (|| {
+            validate_key_event(keycode, modifiers)?;
             self.send_minimal_keymap()?;
             self.keyboard.key(
                 0,
@@ -736,6 +785,40 @@ fn build_keymap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_key_events_are_limited_to_unmodified_backspace() {
+        assert!(validate_key_event(BACKSPACE_EVDEV_KEYCODE, Modifiers::default()).is_ok());
+        for keycode in [0, 13, BACKSPACE_EVDEV_KEYCODE + 1] {
+            assert!(matches!(
+                validate_key_event(keycode, Modifiers::default()),
+                Err(WlrootsError::UnsupportedKeyEvent)
+            ));
+        }
+        for modifiers in [
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            },
+        ] {
+            assert!(matches!(
+                validate_key_event(BACKSPACE_EVDEV_KEYCODE, modifiers),
+                Err(WlrootsError::UnsupportedKeyEvent)
+            ));
+        }
+    }
     use std::{
         io::Read,
         os::unix::net::UnixStream,
