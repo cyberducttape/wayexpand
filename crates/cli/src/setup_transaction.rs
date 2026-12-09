@@ -203,6 +203,16 @@ pub(crate) enum Step {
     /// The other enabled routes were disabled after the new one became
     /// ready, so exactly one route starts at the next login.
     OthersDisabled,
+    ManagedFilesChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ManagedFileState {
+    path: PathBuf,
+    contents: Option<Vec<u8>>,
+    #[serde(default)]
+    expected_after: Option<Vec<u8>>,
+    mode: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +242,8 @@ pub(crate) struct RouteJournal {
     pub(crate) unverified_trial: bool,
     #[serde(default)]
     pub(crate) trial_route: Option<ServedRoute>,
+    #[serde(default)]
+    managed_files: Vec<ManagedFileState>,
 }
 
 /// The reversals a rollback of `journal` performs, in order. Kept separate
@@ -242,6 +254,7 @@ pub(crate) enum Reversal {
     RestoreTargetEnablement(Option<String>),
     RestoreOtherEnablement(String, String),
     RestoreEnvironment,
+    RestoreManagedFiles,
     StartPrevious(String),
     VerifyPrevious,
 }
@@ -277,6 +290,7 @@ impl RouteJournal {
             committed: false,
             unverified_trial: false,
             trial_route: None,
+            managed_files: Vec::new(),
         }
     }
 
@@ -322,6 +336,9 @@ impl RouteJournal {
         }
         if self.steps.contains(&Step::EnvironmentChanged) && !self.environment.is_empty() {
             plan.push(Reversal::RestoreEnvironment);
+        }
+        if self.steps.contains(&Step::ManagedFilesChanged) {
+            plan.push(Reversal::RestoreManagedFiles);
         }
         // Only a restart displaced anything that was running: the target's
         // Conflicts= stopped the other route, or the target itself was
@@ -733,6 +750,115 @@ pub(crate) fn quarantine_unreadable_journal(_lock: &SetupLock) -> Result<Option<
     Ok(Some(destination))
 }
 
+fn capture_managed_files(changes: &[(PathBuf, Option<Vec<u8>>)]) -> Result<Vec<ManagedFileState>> {
+    changes
+        .iter()
+        .map(|(path, expected_after)| {
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
+                Ok(_) => bail!(
+                    "managed route file {} is not a regular file",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("cannot inspect {}", path.display()))
+                }
+            };
+            let contents = match &metadata {
+                Some(metadata) if metadata.len() <= 1024 * 1024 => Some(fs::read(path)?),
+                Some(_) => bail!(
+                    "managed route file {} exceeds the setup transaction limit",
+                    path.display()
+                ),
+                None => None,
+            };
+            Ok(ManagedFileState {
+                path: path.clone(),
+                contents,
+                expected_after: expected_after.clone(),
+                mode: metadata.map_or(0o600, |metadata| metadata.permissions().mode() & 0o777),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn write_managed_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("managed file has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
+        Ok(_) => bail!(
+            "managed route file {} is not a regular file",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()))
+        }
+    };
+    let mode = metadata.map_or(0o644, |metadata| metadata.permissions().mode() & 0o777);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = parent.join(format!(".wayexpand-setup-{}-{nonce}", std::process::id()));
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(mode)
+        .open(&temporary)?;
+    output.write_all(contents)?;
+    output.sync_all()?;
+    drop(output);
+    fs::rename(&temporary, path)?;
+    sync_directory(parent)
+}
+
+fn restore_managed_files(files: &[ManagedFileState]) -> Result<()> {
+    for file in files {
+        let current = match fs::symlink_metadata(&file.path) {
+            Ok(metadata) if metadata.file_type().is_file() && metadata.len() <= 1024 * 1024 => {
+                Some(fs::read(&file.path)?)
+            }
+            Ok(_) => bail!(
+                "managed route file {} changed type during setup; leaving it untouched",
+                file.path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot inspect {}", file.path.display()))
+            }
+        };
+        if current == file.contents {
+            continue;
+        }
+        if current != file.expected_after {
+            bail!(
+                "managed route file {} changed after setup; leaving the newer contents untouched",
+                file.path.display()
+            );
+        }
+        if let Some(contents) = &file.contents {
+            write_managed_file(&file.path, contents)?;
+            fs::set_permissions(&file.path, fs::Permissions::from_mode(file.mode))?;
+        } else {
+            match fs::remove_file(&file.path) {
+                Ok(()) => sync_directory(file.path.parent().expect("managed file has a parent"))?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("could not remove {}", file.path.display()))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn remove_journal_at(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => {}
@@ -993,6 +1119,18 @@ impl RouteTransaction {
         write_journal_at(&self.path, &self.journal)
     }
 
+    /// Record exact managed drop-in contents before changing them. The
+    /// expected replacement lets rollback preserve a user's later edit.
+    pub(crate) fn record_managed_files(
+        &mut self,
+        changes: &[(PathBuf, Option<Vec<u8>>)],
+    ) -> Result<()> {
+        check_cancelled()?;
+        self.journal.managed_files = capture_managed_files(changes)?;
+        self.journal.steps.push(Step::ManagedFilesChanged);
+        write_journal_at(&self.path, &self.journal)
+    }
+
     pub(crate) fn record(&mut self, step: Step) -> Result<()> {
         check_cancelled()?;
         self.journal.steps.push(step);
@@ -1215,6 +1353,7 @@ fn roll_back_journal_at(
                     ))
                 }
             }
+            Reversal::RestoreManagedFiles => restore_managed_files(&journal.managed_files),
             Reversal::StartPrevious(unit) => ensure(
                 &["--user", "start", unit],
                 format!("could not start the previously active {unit}"),
@@ -1622,6 +1761,55 @@ fn is_unverified_trial(journal: &RouteJournal) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_drop_ins_restore_after_interrupted_setup_and_preserve_later_edits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-managed-drop-in-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("20-output.conf");
+        let scope = directory.join("30-scope.conf");
+        let created = directory.join("40-new.conf");
+        let original = b"Environment=WAYEXPAND_BACKEND=libei\n";
+        let intended = b"Environment=WAYEXPAND_BACKEND=uinput\n";
+        fs::write(&output, original).unwrap();
+        fs::write(&scope, b"Environment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n").unwrap();
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut interrupted = journal(Vec::new(), &[Step::ManagedFilesChanged]);
+        interrupted.managed_files = capture_managed_files(&[
+            (output.clone(), Some(intended.to_vec())),
+            (scope.clone(), None),
+            (created.clone(), Some(intended.to_vec())),
+        ])
+        .unwrap();
+        interrupted = serde_json::from_slice(&serde_json::to_vec(&interrupted).unwrap()).unwrap();
+
+        write_managed_file(&output, intended).unwrap();
+        fs::remove_file(&scope).unwrap();
+        write_managed_file(&created, intended).unwrap();
+        restore_managed_files(&interrupted.managed_files).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(scope.exists());
+        assert!(!created.exists());
+
+        write_managed_file(&output, intended).unwrap();
+        fs::write(&output, b"user edit after setup\n").unwrap();
+        assert!(restore_managed_files(&interrupted.managed_files).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"user edit after setup\n");
+        let _ = fs::remove_dir_all(directory);
+    }
 
     fn state(unit: &str, unit_file_state: &str, active: bool) -> RouteServiceState {
         RouteServiceState {
@@ -2542,13 +2730,13 @@ mod tests {
 
     #[test]
     fn only_one_setup_holds_the_lock_at_a_time() {
-        let home = std::env::temp_dir().join(format!("wx-lock-test-{}", std::process::id()));
-        let path = home.join("wayexpand/setup.lock");
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("wayexpand/setup.lock");
         let first = acquire_setup_lock_at(&path).unwrap();
         assert!(acquire_setup_lock_at(&path).is_err());
         drop(first);
-        assert!(acquire_setup_lock_at(&path).is_ok());
-        fs::remove_dir_all(&home).unwrap();
+        let second = acquire_setup_lock_at(&path).unwrap();
+        drop(second);
     }
 
     #[test]

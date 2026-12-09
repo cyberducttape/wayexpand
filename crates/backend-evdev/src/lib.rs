@@ -45,6 +45,10 @@ mod device;
 mod poll;
 mod translation;
 
+pub use device::{
+    device_belongs_to_selected_seat, selected_seat_name, uinput_output_seat_supported,
+};
+
 /// Raw keyboard access state used by setup and route assessment. Permission
 /// guidance is emitted only when sysfs confirms that an inaccessible node is
 /// a keyboard assigned to the selected seat. Incomplete metadata remains a

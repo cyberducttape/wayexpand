@@ -154,11 +154,7 @@ fn read_session_settings_for_planning_at(path: &Path) -> BTreeMap<String, String
 /// fallback cannot block an unrelated native route; diagnostics use this to
 /// expose the recovery action instead of leaving the preference silently
 /// stale.
-pub(crate) fn persistent_session_settings_problem() -> Option<&'static str> {
-    let path = session_settings_path()?;
-    persistent_session_settings_problem_at(&path)
-}
-
+#[cfg(test)]
 fn persistent_session_settings_problem_at(path: &Path) -> Option<&'static str> {
     let values = match read_persistent_session_settings_at(path) {
         Ok(values) => values,

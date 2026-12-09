@@ -79,6 +79,10 @@ fn is_keyboard(device: &Device) -> bool {
         && keys.contains(KeyCode::KEY_SPACE)
 }
 
+fn is_wayexpand_virtual_device(name: Option<&str>) -> bool {
+    name.is_some_and(|name| name.starts_with("WayExpand virtual keyboard"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SeatMembership {
     Selected,
@@ -226,6 +230,20 @@ fn selected_seat_name_from(configured: Option<&str>) -> &str {
         .unwrap_or("seat0")
 }
 
+/// Seat selected for raw capture and output. New uinput devices currently
+/// land on seat0; other seats are rejected until they can be assigned safely.
+pub fn selected_seat_name() -> String {
+    selected_seat_name_from(std::env::var("WAYEXPAND_SEAT").ok().as_deref()).to_owned()
+}
+
+fn uinput_seat_supported(seat: &str) -> bool {
+    seat == "seat0"
+}
+
+pub fn uinput_output_seat_supported() -> bool {
+    uinput_seat_supported(&selected_seat_name())
+}
+
 fn device_seat(path: &Path, selected: &str) -> SeatMembership {
     let Ok(metadata) = std::fs::metadata(path) else {
         return SeatMembership::Unknown;
@@ -239,6 +257,10 @@ fn device_seat(path: &Path, selected: &str) -> SeatMembership {
         selected,
         properties.as_deref().map_err(|error| error.kind()),
     )
+}
+
+pub fn device_belongs_to_selected_seat(path: &Path) -> bool {
+    device_seat(path, &selected_seat_name()) == SeatMembership::Selected
 }
 
 /// Discovery outcome, distinguishing confirmed keyboards, possible permission
@@ -333,8 +355,9 @@ pub fn discover_keyboards() -> Discovery {
 #[cfg(test)]
 mod tests {
     use super::{
-        bitmap_contains_key, classify_denied_node, seat_membership, selected_seat_name,
-        DeniedNodeAccess, Discovery, KeyboardIdentity, SeatMembership,
+        bitmap_contains_key, classify_denied_node, is_wayexpand_virtual_device, seat_membership,
+        selected_seat_name_from, uinput_seat_supported, DeniedNodeAccess, Discovery,
+        KeyboardIdentity, SeatMembership,
     };
     use std::io::ErrorKind;
 

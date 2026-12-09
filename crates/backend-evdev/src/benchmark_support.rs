@@ -20,6 +20,10 @@ impl device::KeyboardDeviceAccess for BenchKeyboard {
         Path::new("/benchmark/evdev-keyboard")
     }
 
+    fn name(&self) -> Option<&str> {
+        Some("WayExpand benchmark keyboard")
+    }
+
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.reader.as_fd()
     }

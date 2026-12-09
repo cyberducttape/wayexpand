@@ -149,6 +149,9 @@ pub struct Capabilities {
     pub has_virtual_keyboard: bool,
     pub has_direct_libei_socket: bool,
     pub has_dev_input: bool,
+    pub has_uinput: bool,
+    pub uinput_seat_supported: bool,
+    pub has_keyboard_layout_provider: bool,
     /// A selected-seat keyboard is confirmed but its /dev/input node denies
     /// access; setup may offer an explicit permission step but never enables
     /// capture automatically.
@@ -614,6 +617,10 @@ pub fn probe_capabilities() -> Capabilities {
         env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("WAYLAND_SOCKET").is_some();
     let keyboard_access = keyboard_access();
     let has_dev_input = keyboard_access == KeyboardAccess::Available;
+    let has_uinput = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok();
     let dev_input_permission_required = keyboard_access == KeyboardAccess::PermissionRequired;
     let dev_input_detection_incomplete = keyboard_access == KeyboardAccess::DetectionIncomplete;
     let has_input_method_v2 = is_wayland && InputMethodSource::probe().is_ok();
@@ -636,6 +643,9 @@ pub fn probe_capabilities() -> Capabilities {
         has_virtual_keyboard,
         has_direct_libei_socket,
         has_dev_input,
+        has_uinput,
+        uinput_seat_supported: wayexpand_backend_evdev::uinput_output_seat_supported(),
+        has_keyboard_layout_provider: compositor.has_keyboard_layout_provider(),
         dev_input_permission_required,
         dev_input_detection_incomplete,
         has_window_tracker,
@@ -908,6 +918,9 @@ mod tests {
             has_virtual_keyboard: true,
             has_direct_libei_socket,
             has_dev_input,
+            has_uinput: false,
+            uinput_seat_supported: true,
+            has_keyboard_layout_provider: true,
             dev_input_permission_required: false,
             dev_input_detection_incomplete: false,
             has_window_tracker: false,

@@ -623,6 +623,40 @@ fn start_route_service(
     test_trigger: Option<&str>,
     verify_insertion: bool,
 ) -> Result<()> {
+    start_route_service_inner(
+        service,
+        expected_source,
+        None,
+        test_trigger,
+        verify_insertion,
+        Vec::new(),
+    )
+}
+
+pub(crate) fn start_route_service_with_managed_backend(
+    service: &str,
+    expected_source: &str,
+    expected_backend: Option<&str>,
+    managed_changes: Vec<(PathBuf, Option<Vec<u8>>)>,
+) -> Result<()> {
+    start_route_service_inner(
+        service,
+        expected_source,
+        expected_backend,
+        None,
+        false,
+        managed_changes,
+    )
+}
+
+fn start_route_service_inner(
+    service: &str,
+    expected_source: &str,
+    expected_backend: Option<&str>,
+    test_trigger: Option<&str>,
+    verify_insertion: bool,
+    managed_changes: Vec<(PathBuf, Option<Vec<u8>>)>,
+) -> Result<()> {
     use crate::setup_transaction::{
         snapshot_route_services, CommitOutcome, RouteJournal, RouteTransaction, ServedRoute, Step,
     };
@@ -642,7 +676,7 @@ fn start_route_service(
         }
         previous_route = ServedRoute::from_status(&status);
     }
-    let expected = expected_setup_route(expected_source)?;
+    let expected = expected_setup_route_with_backend(expected_source, expected_backend)?;
     ensure_user_service_installed(service)?;
     let environment = crate::setup_service::plan_session_environment()?;
 
@@ -650,6 +684,24 @@ fn start_route_service(
         RouteTransaction::begin(RouteJournal::new(service, previous, previous_route))?;
     let mut tested_route = None;
     let result = (|| {
+        if !managed_changes.is_empty() {
+            transaction.record_managed_files(&managed_changes)?;
+            for (path, contents) in &managed_changes {
+                if let Some(contents) = contents {
+                    crate::setup_transaction::write_managed_file(path, contents)?;
+                } else {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => {
+                            std::fs::File::open(path.parent().expect("managed path has a parent"))?
+                                .sync_all()?
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            reload_user_units(service)?;
+        }
         if let Some(plan) = &environment {
             transaction.record_environment(&plan.previous)?;
             crate::setup_service::apply_environment_plan(plan)?;

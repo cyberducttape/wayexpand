@@ -279,9 +279,7 @@ pub(crate) fn paste_text<E>(
     {
         let _ = commands.send(data_control::PasteCommand::Abort);
         *previous = Some(events);
-        if let Err(error) = paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase) {
-            return Err(error);
-        }
+        paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
         return Ok(PasteOutcome::ClipboardUncertain(
             "clipboard ownership could not be checked after trigger erasure; the trigger was restored",
         ));
@@ -295,17 +293,13 @@ pub(crate) fn paste_text<E>(
     match final_check {
         Ok(data_control::PasteEvent::ReadyConfirmed) => {}
         Ok(data_control::PasteEvent::OwnershipChanged) => {
-            if let Err(error) = paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase) {
-                return Err(error);
-            }
+            paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
             return Ok(PasteOutcome::Unavailable(
                 "clipboard selection changed after trigger erasure; the trigger was restored",
             ));
         }
         Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
-            if let Err(error) = paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase) {
-                return Err(error);
-            }
+            paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
             if !restoration_terminal {
                 *previous = Some(events);
             }
@@ -314,9 +308,7 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::DeviceFinished)
         | Ok(data_control::PasteEvent::RestoreFailed)
         | Ok(data_control::PasteEvent::Restored) => {
-            if let Err(error) = paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase) {
-                return Err(error);
-            }
+            paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
             return Ok(PasteOutcome::ClipboardUncertain(
                 "clipboard session ended after trigger erasure; the trigger was restored",
             ));
@@ -330,9 +322,7 @@ pub(crate) fn paste_text<E>(
         | Ok(data_control::PasteEvent::Unavailable(_))
         | Err(_) => {
             let _ = commands.send(data_control::PasteCommand::Abort);
-            if let Err(error) = paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase) {
-                return Err(error);
-            }
+            paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
             if !restoration_terminal {
                 *previous = Some(events);
             }

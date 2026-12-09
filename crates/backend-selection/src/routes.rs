@@ -477,6 +477,23 @@ fn route_availability_with_layout_fallback(
             Err("libei key pass-through is unavailable for the exclusive input-method grab")
         }
         "input-method-v2" => Ok(()),
+        "evdev-uinput" if !capabilities.has_dev_input => Err("no readable /dev/input keyboard"),
+        "evdev-uinput" if !capabilities.has_uinput => {
+            Err("/dev/uinput is unavailable or not writable by this user")
+        }
+        "evdev-uinput" if !capabilities.uinput_seat_supported => Err(
+            "uinput cannot verify that its virtual keyboard targets the selected seat; use seat0 or another output route",
+        ),
+        "evdev-uinput"
+            if !capabilities.has_keyboard_layout_provider
+                && !crate::configured_xkb_fallback_requested() =>
+        {
+            Err("this session has no known active keyboard-layout provider")
+        }
+        "evdev-uinput" if capabilities.compositor == Compositor::Mir => Err(
+            "uinput is unavailable on Mir because its input-method grab can capture synthetic keys",
+        ),
+        "evdev-uinput" => Ok(()),
         _ if route.requires_raw_input() && capabilities.dev_input_detection_incomplete => Err(
             "keyboard or seat metadata is incomplete; no permission change is recommended until the input device can be identified",
         ),

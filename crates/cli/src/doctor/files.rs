@@ -228,7 +228,6 @@ pub(crate) fn print_control_socket_diagnostics() -> bool {
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             println!("Control socket existing path: not present (will be created)");
-            valid = false;
         }
         Err(error) => {
             println!("Control socket existing path: unreadable ({error})");

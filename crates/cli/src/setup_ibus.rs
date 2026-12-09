@@ -1375,6 +1375,14 @@ pub(crate) fn companion_readiness(
     service: UserService,
     status: &serde_json::Value,
 ) -> crate::setup_service::RouteReadiness {
+    companion_readiness_with_backend(service, status, "libei")
+}
+
+fn companion_readiness_with_backend(
+    service: UserService,
+    status: &serde_json::Value,
+    expected_backend: &str,
+) -> crate::setup_service::RouteReadiness {
     use crate::setup_service::RouteReadiness;
 
     let waiting = |reason: String| RouteReadiness::Waiting {
@@ -1406,9 +1414,9 @@ pub(crate) fn companion_readiness(
             field("source")
         ));
     }
-    if field("backend") != Some("libei") {
+    if field("backend") != Some(expected_backend) {
         return waiting(format!(
-            "expected libei output, found {:?}",
+            "expected {expected_backend} output, found {:?}",
             field("backend")
         ));
     }
@@ -1482,6 +1490,20 @@ pub(crate) fn companion_readiness_error(
 ) -> Option<String> {
     use crate::setup_service::RouteReadiness;
     match companion_readiness(service, status) {
+        RouteReadiness::Ready { .. } | RouteReadiness::AwaitingCompatibleApplication { .. } => None,
+        RouteReadiness::ConnectedButBlocked { reason, .. }
+        | RouteReadiness::Waiting { reason, .. } => Some(reason),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn companion_readiness_error_for_backend(
+    service: UserService,
+    status: &serde_json::Value,
+    expected_backend: &str,
+) -> Option<String> {
+    use crate::setup_service::RouteReadiness;
+    match companion_readiness_with_backend(service, status, expected_backend) {
         RouteReadiness::Ready { .. } | RouteReadiness::AwaitingCompatibleApplication { .. } => None,
         RouteReadiness::ConnectedButBlocked { reason, .. }
         | RouteReadiness::Waiting { reason, .. } => Some(reason),
@@ -2957,7 +2979,7 @@ pub(crate) fn configure_evdev_output_backend(output_backend: Option<&str>) -> Re
     if !inventory.installed(UserService::Evdev) {
         bail!("wayexpand-evdev.service is not installed; reinstall WayExpand before enabling uinput output");
     }
-    let marker = evdev_consent_marker()
+    let marker = crate::setup::evdev_consent_marker()
         .context("cannot locate the evdev consent marker: HOME is not set")?;
     if !marker.exists() {
         bail!("uinput output still requires explicit consent to global raw-keyboard capture. Review docs/BACKENDS_SENSITIVE_FIELDS.md, create the consent marker with the instructions from `wayexpand setup --backend evdev`, then retry.");
@@ -2967,7 +2989,6 @@ pub(crate) fn configure_evdev_output_backend(output_backend: Option<&str>) -> Re
         bail!("uinput output requires an explicitly enabled compatibility mode; automatic replacement remains off");
     }
 
-    let original_service = inventory.state(UserService::Evdev);
     let expected_backend = output_backend.map(str::to_owned).unwrap_or_else(|| {
         wayexpand_backend_selection::default_evdev_output(
             &wayexpand_backend_selection::probe_capabilities(),
@@ -2975,75 +2996,18 @@ pub(crate) fn configure_evdev_output_backend(output_backend: Option<&str>) -> Re
         .name()
         .to_owned()
     });
-    let output_drop_in = PreparedFileJournal::capture(
-        evdev_output_drop_in().context("cannot locate the systemd user directory")?,
+    let output_path = evdev_output_drop_in().context("cannot locate the systemd user directory")?;
+    let scope_path = terminal_drop_in().context("cannot locate the systemd user directory")?;
+    let output_content = render_evdev_output_drop_in(output_backend).into_bytes();
+    // Journal both related drop-ins before either changes. If setup is killed
+    // between file replacement and service restart, normal transaction
+    // recovery restores their exact prior contents and service state.
+    crate::setup::start_route_service_with_managed_backend(
+        UserService::Evdev.unit(),
+        "evdev",
+        Some(&expected_backend),
+        vec![(output_path, Some(output_content)), (scope_path, None)],
     )?;
-    let mut scope_drop_in = PreparedFileJournal::capture(
-        terminal_drop_in().context("cannot locate the systemd user directory")?,
-    )?;
-    let mut output_drop_in = output_drop_in;
-    let applied = (|| {
-        let content = render_evdev_output_drop_in(output_backend);
-        output_drop_in.write(content.as_bytes())?;
-        // This command selects a global raw-capture route. Remove any prior
-        // app-scope contract so unit topology and runtime scope agree.
-        scope_drop_in.remove()?;
-        let reload = run_setup_command("systemctl", &["--user", "daemon-reload"])?;
-        if !reload.success() {
-            bail!("systemd could not load the uinput service configuration");
-        }
-        crate::setup::start_route_service_with_backend(
-            UserService::Evdev.unit(),
-            "evdev",
-            Some(&expected_backend),
-        )
-    })();
-    if let Err(error) = applied {
-        let mut rollback_errors = Vec::new();
-        if let Err(restore_error) = scope_drop_in.restore() {
-            rollback_errors.push(format!("application-scope drop-in: {restore_error}"));
-        }
-        if let Err(restore_error) = output_drop_in.restore() {
-            rollback_errors.push(format!("output-selection drop-in: {restore_error}"));
-        }
-        if !run_setup_command("systemctl", &["--user", "daemon-reload"])
-            .is_ok_and(|status| status.success())
-        {
-            rollback_errors.push("systemd daemon reload".into());
-        }
-        if original_service.installed {
-            let enable = if original_service.enabled {
-                "enable"
-            } else {
-                "disable"
-            };
-            if !run_setup_command("systemctl", &["--user", enable, UserService::Evdev.unit()])
-                .is_ok_and(|status| status.success())
-            {
-                rollback_errors.push("evdev service enablement".into());
-            }
-            let activity = if original_service.active {
-                "restart"
-            } else {
-                "stop"
-            };
-            if !run_setup_command(
-                "systemctl",
-                &["--user", activity, UserService::Evdev.unit()],
-            )
-            .is_ok_and(|status| status.success())
-            {
-                rollback_errors.push("evdev service activity".into());
-            }
-        }
-        if rollback_errors.is_empty() {
-            bail!("uinput route setup failed: {error:#}. The previous service configuration was restored.");
-        }
-        bail!(
-            "uinput route setup failed: {error:#}. Rollback needs attention: {}",
-            rollback_errors.join("; ")
-        );
-    }
     println!("Evdev output backend {expected_backend} is configured. The raw-capture consent marker remains required; partial output is never replayed.");
     Ok(())
 }
@@ -3135,7 +3099,7 @@ fn start_companion_with_backend(service: UserService, expected_backend: &str) ->
                 }
             }
         };
-        match companion_readiness(service, &status) {
+        match companion_readiness_with_backend(service, &status, expected_backend) {
             RouteReadiness::Ready { .. } | RouteReadiness::AwaitingCompatibleApplication { .. } => {
                 ReadinessPoll::Ready(())
             }
