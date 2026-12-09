@@ -59,6 +59,7 @@ struct Sink {
     text: Vec<char>,
     cursor: usize,
     keys: u64,
+    held_keys: Vec<u32>,
     closed: bool,
 }
 
@@ -78,6 +79,7 @@ impl Sink {
             "text": self.text.iter().collect::<String>(),
             "cursor": self.cursor,
             "keys": self.keys,
+            "held_keys": self.held_keys,
         });
         let temporary = self.state_path.with_extension("tmp");
         let written = File::create(&temporary)
@@ -428,12 +430,23 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Sink {
                 let keycode = xkb::Keycode::new(key + 8);
                 if key_state == WEnum::Value(wl_keyboard::KeyState::Pressed) {
                     state.press(keycode);
+                    let keycode = keycode.raw();
+                    if !state.held_keys.contains(&keycode) {
+                        state.held_keys.push(keycode);
+                    }
                     if let Some(xkb) = state.xkb.as_mut() {
-                        xkb.update_key(keycode, xkb::KeyDirection::Down);
+                        xkb.update_key(xkb::Keycode::new(keycode), xkb::KeyDirection::Down);
                     }
                     state.write_state();
-                } else if let Some(xkb) = state.xkb.as_mut() {
-                    xkb.update_key(keycode, xkb::KeyDirection::Up);
+                } else {
+                    let keycode = keycode.raw();
+                    if let Some(index) = state.held_keys.iter().position(|held| *held == keycode) {
+                        state.held_keys.remove(index);
+                    }
+                    if let Some(xkb) = state.xkb.as_mut() {
+                        xkb.update_key(xkb::Keycode::new(keycode), xkb::KeyDirection::Up);
+                    }
+                    state.write_state();
                 }
             }
             wl_keyboard::Event::Modifiers {
@@ -581,6 +594,7 @@ fn main() -> Result<()> {
         text: Vec::new(),
         cursor: 0,
         keys: 0,
+        held_keys: Vec::new(),
         closed: false,
     };
     queue.roundtrip(&mut sink)?;

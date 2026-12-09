@@ -67,6 +67,10 @@ sink_text_is() {
     [ "$(sink_field "$1" text)" = "$2" ]
 }
 
+sink_keys_released() {
+    jq -e '.held_keys == []' "$case_dir/$1.json" >/dev/null 2>&1
+}
+
 sink_text_starts_with() {
     jq -e --arg prefix "$2" '(.text | type == "string") and (.text | startswith($prefix))' \
         "$case_dir/$1.json" >/dev/null 2>&1
@@ -1255,6 +1259,15 @@ EOF
     "$bin/wx-e2e-type" hold BackSpace 1200 >>"$case_dir/type.log" 2>&1 || return 2
     wait_until 30 sink_text_is e2e-a "" || {
         printf 'held Backspace did not repeat through the surrounding-text boundary: '
+        describe e2e-a
+        return 1
+    }
+    # The typist uses a separate virtual-keyboard connection for each
+    # command. Wait until the sink observes the real key-up before starting
+    # the next trigger, so the test does not race compositor scheduling across
+    # independent virtual devices.
+    wait_until 30 sink_keys_released e2e-a || {
+        printf 'held Backspace key-up was not delivered before the next trigger: '
         describe e2e-a
         return 1
     }

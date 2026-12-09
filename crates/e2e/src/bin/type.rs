@@ -13,6 +13,7 @@
 //!   one named key that injector can send;
 //! - `xtest` (for X11) sends XTEST key events on `DISPLAY`, through the same
 //!   injector the daemon's `--backend=xtest` uses.
+//!
 //! The `chord` operation sends a modifier shortcut through that same output
 //! API, for example Ctrl+Shift+V in the KWin clipboard regression.
 //!
