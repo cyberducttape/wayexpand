@@ -196,7 +196,18 @@ fn run_session(injector: &mut dyn TextInjector) -> Result<()> {
 
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let mut injector = connect()?;
+    let mut injector: Box<dyn TextInjector> = if arguments.as_slice() == ["session"]
+        && std::env::var("WX_E2E_TYPIST").is_ok_and(|value| value == "wlroots")
+    {
+        let mut injector =
+            WlrootsInjector::connect().context("creating a wlroots virtual keyboard")?;
+        injector.prepare_stable_typist_keymap().map_err(|error| {
+            anyhow::anyhow!("preparing stable typist keymap: {}", error.message)
+        })?;
+        Box::new(injector)
+    } else {
+        connect()?
+    };
     let result: Result<(), String> = match arguments.as_slice() {
         [mode, text] if mode == "text" => injector.insert(text).map_err(|error| error.message),
         // Its per-output keymap already sends real key events, which an

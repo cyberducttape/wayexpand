@@ -341,7 +341,11 @@ impl WlrootsInjector {
     }
 
     fn upload_keymap(&mut self, chars: impl Iterator<Item = char>) -> Result<(), WlrootsError> {
-        let (keymap, mappings) = build_keymap(chars)?;
+        let chars: Vec<char> = chars.collect();
+        if self.keymap.is_some() && keymap_covers(&self.mappings, &chars) {
+            return Ok(());
+        }
+        let (keymap, mappings) = build_keymap(chars.into_iter())?;
         self.mappings = mappings;
         let mut file = tempfile_keymap()?;
         file.write_all(keymap.as_bytes())
@@ -378,6 +382,20 @@ impl WlrootsInjector {
         self.connection
             .flush()
             .map_err(|error| WlrootsError::Flush(error.to_string()))
+    }
+
+    /// Prepare a fixed ASCII keymap for the E2E virtual keyboard that plays
+    /// the physical user. Keeping that keymap stable lets input-method tests
+    /// model successive keystrokes without introducing artificial keymap
+    /// generation changes between chunks of text.
+    #[doc(hidden)]
+    pub fn prepare_stable_typist_keymap(&mut self) -> Result<(), InjectorError> {
+        let result = self.upload_keymap((b' '..=b'~').map(char::from));
+        result.map_err(|error| InjectorError {
+            backend: BACKEND_NAME,
+            message: error.to_string(),
+            retryable: error.is_retryable(),
+        })
     }
 
     fn send_keys<I>(&mut self, keycodes: I, progress_kind: ProgressKind) -> Result<(), WlrootsError>
@@ -747,6 +765,12 @@ fn wire_keycode(keycode: u32) -> u32 {
     keycode - XKB_EVDEV_OFFSET
 }
 
+fn keymap_covers(mappings: &HashMap<char, u32>, chars: &[char]) -> bool {
+    chars
+        .iter()
+        .all(|character| mappings.contains_key(character))
+}
+
 fn build_keymap(
     chars: impl Iterator<Item = char>,
 ) -> Result<(String, HashMap<char, u32>), WlrootsError> {
@@ -903,6 +927,14 @@ mod tests {
         assert!(keymap.contains("[ Return ]"));
         assert!(keymap.contains("[ BackSpace ]"));
         assert!(keymap.contains("[ Left ]"));
+    }
+
+    #[test]
+    fn stable_typist_keymap_covers_successive_ascii_chunks() {
+        let (_, mappings) = build_keymap((b' '..=b'~').map(char::from)).unwrap();
+        assert!(keymap_covers(&mappings, &['s', 'i', 'k']));
+        assert!(keymap_covers(&mappings, &['g']));
+        assert!(!keymap_covers(&mappings, &['λ']));
     }
 
     #[test]

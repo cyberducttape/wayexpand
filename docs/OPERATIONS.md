@@ -525,9 +525,9 @@ bash scripts/test-install-user.sh
 capture scope, expansion scope, matching availability, sensitive-field signal,
 and insertion atomicity. An evdev daemon route can restrict where the matcher
 expands to configured terminals while still observing keyboard input globally;
-the report shows these scopes separately. In a dual IBus/evdev setup, IBus can
-handle ordinary input-method clients while evdev remains a global raw-input
-observer without sensitive-field awareness. These are
+the report shows these scopes separately. IBus and evdev are currently
+mutually exclusive expansion owners because runtime handoff is not atomic.
+These are
 daemon-level capabilities, not proof that a target application received or
 displayed text. IBus registration and engine activity are reported separately
 from the active capture route because an installed or selected IBus engine can

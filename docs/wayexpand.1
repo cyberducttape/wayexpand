@@ -19,8 +19,8 @@ keyboard sources and layout are preserved. Setup ends with WORKING only after
 the user confirms an exact insertion in the tested application, CONFIGURED,
 AWAITING TEST when real typing was deferred, or ACTION REQUIRED when a
 prerequisite or attempted test fails. Use --backend ibus to select IBus
-explicitly. Optional terminal evdev coverage is offered only after the core
-application insertion is confirmed and requires separate raw-input consent.
+explicitly. IBus remains the sole expansion owner; app-scoped evdev companion
+coverage is unavailable until runtime ownership is coordinated.
 .TP
 .B edit [CONFIG]
 Open the graphical snippet editor.

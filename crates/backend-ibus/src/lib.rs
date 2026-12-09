@@ -36,6 +36,10 @@ pub const IBUS_BACKEND_NAME: &str = "ibus";
 const IBUS_CONTEXT_ID_PREFIX: &str = "ibus-context:";
 static IBUS_COMMAND_CACHE_BUDGET: OnceLock<Arc<CommandCacheBudget>> = OnceLock::new();
 static EVDEV_HEALTH_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+// Periodic status sampling is not an atomic ownership handoff. Keep IBus as
+// the sole matcher until both processes acknowledge one session/focus/config
+// generation; setup likewise refuses to enable the complementary route.
+const EVDEV_FALLBACK_HANDOFF_ENABLED: bool = false;
 
 pub(crate) struct EvdevFallbackReadiness {
     last_healthy_millis: std::sync::atomic::AtomicU64,
@@ -297,9 +301,11 @@ impl IbusEngineAdapter {
     }
 
     fn evdev_fallback_owns_focus(&self) -> bool {
-        self.evdev_fallback_ready
-            .as_ref()
-            .is_some_and(|ready| ready.is_fresh())
+        EVDEV_FALLBACK_HANDOFF_ENABLED
+            && self
+                .evdev_fallback_ready
+                .as_ref()
+                .is_some_and(|ready| ready.is_fresh())
             && self.engine.evdev_fallback_owns_focus()
     }
 
@@ -1390,7 +1396,7 @@ app_filter = ["app_id_exact:org.gnome.TextEditor"]
     }
 
     #[test]
-    fn ibus_yields_only_authenticated_raw_capture_apps_to_evdev() {
+    fn ibus_does_not_yield_to_uncoordinated_raw_capture() {
         let config = Config::parse(
             r#"[settings]
 raw_capture_apps = ["app_id_exact:org.mozilla.firefox"]
@@ -1419,10 +1425,9 @@ replacement = "browser fallback"
         )));
         fallback_ready.update(true, 1);
         adapter.set_evdev_fallback_readiness(Arc::clone(&fallback_ready));
+        assert!(!adapter.evdev_fallback_owns_focus());
         for character in ";;browser ".chars() {
-            let result = adapter.process_key_event(character as u32, 0, 0);
-            assert!(!result.handled, "IBus must yield to the scoped evdev owner");
-            assert!(result.actions.is_empty());
+            adapter.process_key_event(character as u32, 0, 0);
         }
 
         // A different verified client stays with IBus.
@@ -1523,7 +1528,7 @@ replacement = "browser fallback"
     }
 
     #[test]
-    fn ibus_yields_to_terminal_evdev_even_when_surrounding_text_is_advertised() {
+    fn healthy_status_does_not_authorize_terminal_handoff() {
         let config = Config::parse(
             r#"[settings]
 terminal_apps = ["app_id_exact:org.kde.konsole"]
@@ -1536,7 +1541,7 @@ replacement = "terminal fallback"
         )
         .unwrap();
         let mut ibus = focused(IbusEngineAdapter::new(
-            ExpansionEngine::new(config.clone()).unwrap(),
+            ExpansionEngine::new(config).unwrap(),
         ));
         ibus.focus_in_for_context(Some("/org/freedesktop/IBus/Engine/WayExpand/12"));
         let terminal = WindowContext {
@@ -1552,30 +1557,10 @@ replacement = "terminal fallback"
         assert!(ibus.engine().evdev_fallback_owns_focus());
         assert!(!ibus.evdev_fallback_owns_focus());
         fallback_ready.update(true, 1);
-        assert!(ibus.evdev_fallback_owns_focus());
-        // Model a terminal client that does advertise surrounding text. It
-        // must still have exactly one matcher owner: the scoped evdev route.
-        for character in ";;term ".chars() {
-            ibus.set_surrounding_text("", 0, 0);
-            let result = ibus.process_key_event(character as u32, 0, 0);
-            assert!(!result.handled, "IBus must yield the terminal field");
-            assert!(result.actions.is_empty());
-        }
-
-        let mut evdev = ExpansionEngine::new(config).unwrap();
-        evdev.set_terminal_apps_only(true);
-        evdev.process(InputEvent::WindowChanged(Some(terminal)));
-        let mut matches = Vec::new();
-        for character in ";;term ".chars() {
-            let event = if character == ' ' {
-                InputEvent::Delimiter(character)
-            } else {
-                InputEvent::Text(character.to_string())
-            };
-            matches.extend(evdev.process(event));
-        }
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].insert.as_str(), "terminal fallback");
+        assert!(fallback_ready.is_fresh());
+        assert!(!ibus.evdev_fallback_owns_focus());
+        // A successful health poll is monitoring evidence, not an ownership
+        // acknowledgement. Setup keeps the complementary unit disabled.
     }
 
     #[cfg(unix)]

@@ -875,8 +875,8 @@ performed its test.
 - `clipboard_read_max_duration_us` (integer): Longest completed clipboard command duration in microseconds since daemon start
 - `output_health` (string): `ok`; `recovering` while a retired output worker is stopping; or `stalled` once it has outlived the 5 s base acknowledgement deadline. While any retired worker runs, the output route does not reconnect, so a late operation cannot type into the current window. `stalled` persists until the worker stops or the daemon is restarted. Added in status schema 7.
 - `output_uncertain_total` (integer): Expansions and inserts since daemon start whose effect on the target text is unknown (a non-atomic backend failed mid-transaction or did not acknowledge in time). They are never retried. Added in status schema 7.
-- `terminal_apps_only` (bool): The daemon was started with `--terminal-apps-only` and expands automatically only while an app in its configured allowlist is focused (fail-closed when focused-window identity is unknown). The allowlist includes `settings.terminal_apps`, plus `settings.raw_capture_apps` only when `raw_capture_fallback_enabled` is true. Despite the legacy field and flag names, this can represent non-terminal applications explicitly assigned to an evdev fallback beside IBus. Explicit inserts and hotkeys are not restricted. This reports scope, not proof that the application supports insertion. Added in status schema 26.
-- `raw_capture_fallback_enabled` (bool): Whether the validated configuration assigns app-scoped input ownership to the evdev companion. IBus yields matching in configured terminal apps and, when enabled, `raw_capture_apps`. It does not prove that evdev is receiving events or that a target field can be safely replaced. Added in status schema 32.
+- `terminal_apps_only` (bool): The daemon was started with `--terminal-apps-only` and expands automatically only while an app in its configured allowlist is focused (fail-closed when focused-window identity is unknown). The allowlist includes `settings.terminal_apps`, plus `settings.raw_capture_apps` only when `raw_capture_fallback_enabled` is true. IBus setup clears this setting until coordinated runtime ownership is available; standalone evdev routes may still use it to enable app-scoped matching. Explicit inserts and hotkeys are not restricted. This reports scope, not proof that the application supports insertion. Added in status schema 26.
+- `raw_capture_fallback_enabled` (bool): Whether the validated configuration enables app-scoped raw-capture matching. IBus setup clears it until coordinated runtime ownership is available. It does not prove that evdev is receiving events or that a target field can be safely replaced. Added in status schema 32.
 - `raw_capture_app_count` (integer): Number of effective app IDs assigned to the active raw-capture fallback, or zero when disabled. The IDs themselves are not exposed. Added in status schema 32.
 - `capture_app_scope_state` (string): `unrestricted`, `allowed`, `outside_allowlist`, or `unknown`. It reports whether the current focus is accepted by the daemon's application scope without exposing an app ID. `unknown` means a live focus tracker or app identity is unavailable; scoped matching fails closed in that state. Added in status schema 33.
 - `terminal_paste` (string): Paste mode in effect for the focused window: `off`, `multiline`, or `always`. It is the configured `settings.terminal_paste` while one of `settings.terminal_apps` has focus on the libei route, and `off` otherwise. Added in status schema 44.
@@ -1242,29 +1242,26 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   `allow_weak_app_filters = true` is explicitly configured. `title_contains:`
   is always rejected, as are empty entries and more than 64 entries. A daemon started
   with `--terminal-apps-only` (or `WAYEXPAND_TERMINAL_APPS_ONLY=1`, which
-  `wayexpand setup --backend ibus --terminals` sets in a systemd drop-in)
-  expands automatically only while one of these apps is focused, and fails
+  the managed systemd terminal-scope drop-in sets) expands automatically only
+  while one of these apps is focused, and fails
   closed when the focused window is unknown; explicit inserts and hotkeys are
   not restricted. The daemon refuses to start with the flag and an empty
   list. Older readers that reject unknown fields will not load a config that
   sets it.
 - `Settings::raw_capture_apps` (array of scope filters, default empty, omitted
-  when empty) — apps explicitly assigned to a raw evdev companion next to
-  IBus. It accepts the same identity operators as `terminal_apps`; safe mode
-  applies the same weak-filter restriction. Unknown focus never qualifies.
-  Listing apps alone does not change routing. When the
-  list is empty, the explicit `wayexpand setup --backend ibus --evdev-apps`
-  flow seeds exact identities for common browsers; an existing custom list is
-  preserved.
+  when empty) — apps explicitly assigned to a standalone raw evdev route. It
+  accepts the same identity operators as `terminal_apps`; safe mode applies
+  the same weak-filter restriction. Unknown focus never qualifies. Listing
+  apps alone does not change routing. `wayexpand setup --backend evdev
+  --evdev-apps` seeds exact identities for common browsers when the list is
+  empty; an existing custom list is preserved.
 - `Settings::raw_capture_fallback_enabled` (bool, default `false`, omitted
-  when false) — setup-managed ownership handoff. When enabled alongside the
-  app-scoped evdev companion, IBus yields matching in `terminal_apps` and
-  `raw_capture_apps` so the two routes do not expand the same trigger. Use
-  `wayexpand setup --backend ibus --evdev-apps` after reviewing
-  `docs/BACKENDS_SENSITIVE_FIELDS.md`. evdev reads
-  raw keyboard events globally and cannot detect password fields; the app
-  list limits matching, not observation. This fallback is experimental and
-  does not certify every browser field or guarantee atomic replacement.
+  when false) — enables the configured app scope for raw evdev. IBus setup
+  currently clears this setting and disables an existing evdev companion
+  because runtime ownership handoff is not yet atomic. Configure IBus alone,
+  or select a standalone evdev route. evdev reads raw keyboard events globally
+  and cannot detect password fields; the app list limits matching, not
+  observation.
 - `Settings::terminal_paste` (`"off"`, `"multiline"` or `"always"`, default
   `"off"`, omitted when off) — on the libei route, deliver replacements in
   `settings.terminal_apps` through the clipboard and Ctrl+Shift+V instead of

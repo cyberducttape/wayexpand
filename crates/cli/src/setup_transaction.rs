@@ -116,10 +116,11 @@ impl ServedRoute {
                 && now.daemon_commit == self.daemon_commit
                 && now.daemon_version == self.daemon_version
                 && now.config_path == self.config_path
-                && self
-                    .config_fingerprint
-                    .as_ref()
-                    .is_none_or(|expected| now.config_fingerprint.as_ref() == Some(expected))
+                && self.config_fingerprint.as_ref().is_none_or(|expected| {
+                    now.config_fingerprint
+                        .as_ref()
+                        .is_some_and(|actual| rollback_fingerprints_match(expected, actual))
+                })
                 && (now.connected || !self.connected)
                 && (now.output_available || !self.output_available)
                 && (now.matching_available || !self.matching_available)
@@ -171,6 +172,24 @@ impl ServedRoute {
             && matching_ready_or_waiting_on_application_scope(status))
         .then_some(current)
     }
+}
+
+/// Main's pre-persistent fingerprint was an HMAC with a process-local key,
+/// serialized under the misleading `sha256:` prefix. It cannot match after
+/// a daemon restart or upgrade. During rollback only, accept that exact legacy
+/// format when the restored daemon otherwise reports the same route, build,
+/// config path, and healthy config. New-format fingerprints still require an
+/// exact match.
+fn rollback_fingerprints_match(expected: &str, actual: &str) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let Some(legacy_digest) = expected.strip_prefix("sha256:") else {
+        return false;
+    };
+    legacy_digest.len() == 64
+        && legacy_digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && actual.starts_with("hmac-sha256:v1:")
 }
 
 fn matching_ready_or_waiting_on_application_scope(status: &wayexpand_core::DaemonStatus) -> bool {
@@ -1850,12 +1869,13 @@ mod tests {
 
     #[test]
     fn pending_rollback_journal_preserves_legacy_fingerprint_formats() {
+        let legacy_fingerprint = format!("sha256:{}", "a".repeat(64));
         let mut pending = journal(
             vec![state("wayexpand-input-method.service", "enabled", true)],
             &[Step::EnvironmentChanged, Step::TargetRestarted],
         );
         let previous = pending.previous_route.as_mut().unwrap();
-        previous.config_fingerprint = Some("sha256:legacy-content-free-id".into());
+        previous.config_fingerprint = Some(legacy_fingerprint);
         let directory = unique_test_directory("legacy-fingerprint-journal");
         let path = directory.join("setup-route-transaction.json");
         fs::write(&path, serde_json::to_vec(&pending).unwrap()).unwrap();
@@ -1863,6 +1883,15 @@ mod tests {
         let recovered = read_journal_at(&path).unwrap().unwrap();
         assert_eq!(recovered.previous_route, pending.previous_route);
         assert_eq!(recovered.steps, pending.steps);
+        let upgraded_status = wayexpand_core::DaemonStatus::parse(&READY.replace(
+            "config_fingerprint=sha256:abc123",
+            &format!("config_fingerprint=hmac-sha256:v1:{}", "b".repeat(64)),
+        ));
+        assert!(recovered
+            .previous_route
+            .as_ref()
+            .unwrap()
+            .restored_by(&upgraded_status));
         fs::remove_dir_all(directory).unwrap();
     }
 

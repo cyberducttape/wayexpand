@@ -232,8 +232,7 @@ before the trigger is erased. A
 terminal whose paste shortcut is not Ctrl+Shift+V reports an uncertain outcome
 instead.
 
-Apps in `raw_capture_apps` (the browser fallback set up by
-`wayexpand setup --backend ibus --evdev-apps`) also use the clipboard once
+Apps in `raw_capture_apps` on a standalone evdev route also use the clipboard once
 `terminal_paste` is not `"off"`: every replacement there is pasted with Ctrl+V,
 which is far more reliable in browsers than synthetic typing. If the clipboard
 cannot be used, replacements within `keystroke_max_chars` are typed and longer

@@ -53,11 +53,11 @@ fn setup_plan_actions(
     }
     if evdev_apps_requested && backend == "ibus" {
         actions.push(
-            "Offer evdev fallback only after the core insertion test; if no app scope exists, add known browser app IDs, while raw capture sees every key and IBus yields in those apps",
+            "App-scoped evdev fallback is unavailable beside IBus until runtime ownership is coordinated; choose standalone evdev only with explicit raw-capture consent",
         );
     } else if terminals_requested && backend == "ibus" {
         actions.push(
-            "Offer optional terminal coverage only after the core insertion test; raw capture sees every key, matching is limited to terminal app IDs",
+            "Terminal-scoped evdev fallback is unavailable beside IBus until runtime ownership is coordinated",
         );
     }
     actions
@@ -727,6 +727,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     if terminals && backend != "ibus" {
         usage_bail!("--terminals applies only beside the IBus backend");
     }
+    if backend == "ibus" {
+        crate::setup_ibus::require_coordinated_ibus_fallback(terminals, evdev_apps)?;
+    }
     if evdev_apps && !matches!(backend.as_str(), "ibus" | "evdev") {
         usage_bail!("--evdev-apps requires an IBus or evdev backend");
     }
@@ -839,7 +842,6 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         std::io::stdin().is_terminal(),
         test_trigger.is_some(),
     );
-    let terminals_requested = terminals;
     let evdev_apps_requested = evdev_apps;
     let setup_result = configure_setup_backend(
         &setup_lock,
@@ -881,46 +883,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         println!("The route is configured and passed service readiness checks. Text insertion has not been verified; test a harmless expansion in an application served by this route before relying on it.");
     }
     if backend == "ibus" {
-        let explicit_evdev_scope = terminals_requested || evdev_apps_requested;
-        let prompt_accepted = if should_offer_optional_evdev_prompt(
-            assume_yes,
-            real_insertion_verified,
-            explicit_evdev_scope,
-        ) {
-            println!("\nOptional evdev route observes raw keyboard input globally, including password fields. An application-ID allowlist limits matching only; it does not limit keyboard capture. The app list must be configured first; use this for browser applications only when you accept the privacy and non-atomic replacement limits.");
-            crate::prompt_yes_no(
-                "Configure the global-observation evdev route with app-scoped matching beside IBus? [y/N] ",
-                false,
-            )?
-        } else {
-            false
-        };
-        let enable_evdev_scope = evdev_companion_requested(
-            explicit_evdev_scope,
-            real_insertion_verified,
-            assume_yes,
-            prompt_accepted,
-        );
-        if enable_evdev_scope {
-            let companion_options = optional_companion_setup_options(
-                assume_yes,
-                accept_non_atomic_replacement,
-                terminals_requested,
-                evdev_apps_requested || !terminals_requested,
-                install_system_integration,
-            );
-            if let Err(error) = configure_setup_backend(
-                &setup_lock,
-                "ibus",
-                companion_options,
-                test_trigger.as_deref(),
-            ) {
-                eprintln!("SETUP RESULT: WORKING (core IBus); optional evdev app fallback: ACTION REQUIRED.");
-                return Err(error);
-            }
-            println!("SETUP RESULT: CONFIGURED, UNVERIFIED (evdev application fallback)");
-            println!("The IBus route and requested evdev fallback are configured and passed service readiness checks. Test an expansion in each listed application before relying on either route there.");
-        }
+        println!("App-scoped evdev fallback is temporarily unavailable beside IBus; IBus remains the sole expansion owner.");
     }
     Ok(())
 }
@@ -956,44 +919,6 @@ fn setup_should_verify_insertion(
     harmless_tutorial_available: bool,
 ) -> bool {
     !assume_yes && stdin_is_tty && harmless_tutorial_available
-}
-
-fn should_offer_optional_evdev_prompt(
-    assume_yes: bool,
-    core_route_verified: bool,
-    explicitly_requested: bool,
-) -> bool {
-    !assume_yes && core_route_verified && !explicitly_requested
-}
-
-fn evdev_companion_requested(
-    explicitly_requested: bool,
-    core_route_verified: bool,
-    assume_yes: bool,
-    prompt_accepted: bool,
-) -> bool {
-    explicitly_requested || (!assume_yes && core_route_verified && prompt_accepted)
-}
-
-fn optional_companion_setup_options(
-    assume_yes: bool,
-    accept_non_atomic_replacement: bool,
-    terminals: bool,
-    evdev_apps: bool,
-    install_system_integration: bool,
-) -> crate::setup_ibus::IbusSetupOptions {
-    crate::setup_ibus::IbusSetupOptions {
-        assume_yes,
-        accept_non_atomic_replacement,
-        terminals,
-        evdev_apps,
-        // The companion can be configured independently of interactive
-        // insertion. A successful IBus insertion does not certify it, so the
-        // result remains explicitly unverified until tested by the user.
-        real_insertion_verified: false,
-        verify_insertion: false,
-        install_system_integration,
-    }
 }
 
 pub(crate) fn doctor_command(args: Args) -> Result<()> {
@@ -1625,10 +1550,10 @@ pub(crate) fn live_explain_build_gate(
 #[cfg(test)]
 mod policy_check_tests {
     use super::{
-        ensure_setup_configuration, evdev_companion_requested, optional_companion_setup_options,
-        policy_check_findings, setup_backend_label, setup_can_apply_without_prompt,
-        setup_plan_actions, setup_should_stop_for_no_automatic_route,
-        setup_should_verify_insertion, setup_test_trigger, should_offer_optional_evdev_prompt,
+        ensure_setup_configuration, policy_check_findings, setup_backend_label,
+        setup_can_apply_without_prompt, setup_plan_actions,
+        setup_should_stop_for_no_automatic_route, setup_should_verify_insertion,
+        setup_test_trigger,
     };
     use wayexpand_core::{Config, OrganizationPolicy};
 
@@ -1799,33 +1724,6 @@ replacement = "custom"
         assert!(!setup_should_verify_insertion(true, true, true));
         assert!(setup_should_verify_insertion(false, true, true));
         assert!(!setup_should_verify_insertion(false, false, true));
-    }
-
-    #[test]
-    fn optional_companion_does_not_inherit_or_require_insertion_verification() {
-        let options = optional_companion_setup_options(false, true, false, true, false);
-        assert!(!options.real_insertion_verified);
-        assert!(!options.verify_insertion);
-        assert!(options.evdev_apps);
-    }
-
-    #[test]
-    fn explicit_unattended_companion_setup_is_configured_without_insertion_verification() {
-        assert!(!should_offer_optional_evdev_prompt(true, false, true));
-        assert!(evdev_companion_requested(true, false, true, false));
-        let options = optional_companion_setup_options(true, true, true, false, false);
-        assert!(options.terminals);
-        assert!(!options.verify_insertion);
-        assert!(!options.real_insertion_verified);
-    }
-
-    #[test]
-    fn optional_companion_prompt_requires_a_verified_core_route() {
-        assert!(!should_offer_optional_evdev_prompt(false, false, false));
-        assert!(should_offer_optional_evdev_prompt(false, true, false));
-        assert!(!should_offer_optional_evdev_prompt(false, true, true));
-        assert!(!evdev_companion_requested(false, false, false, true));
-        assert!(evdev_companion_requested(false, true, false, true));
     }
 
     #[test]

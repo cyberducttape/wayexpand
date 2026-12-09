@@ -917,6 +917,17 @@ replacement = "Hello from Wayland!"
 trigger = ";;ml"
 replacement = "first line\nsecond line"
 EOF
+    # Start with a neutral, tracked text field so the browser must produce a
+    # distinct focus transition after the tracker subscription is live.
+    start_sink e2e-a || return 2
+    start_daemon || return 2
+    activate e2e-a || return 2
+    wait_until 30 focused_app_is e2e-a || {
+        printf 'KWin tracker did not confirm the neutral starting window; '
+        "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
+            tee "$case_dir/focus-debug.log" | tr '\n' ' '
+        return 2
+    }
     cp "$WAYEXPAND_CONFIG" "$case_dir/config-under-test.toml"
     e2e_extra_settings=''
     e2e_keystroke_max_chars=$saved_keystroke_max_chars
@@ -960,14 +971,14 @@ EOF
         printf 'Chromium did not expose the controlled browser field'
         return 2
     }
-    start_daemon || return 2
     activate_browser_window || {
         printf 'could not focus the controlled browser window'
         return 2
     }
     wait_until 30 browser_is_focused || {
         printf 'controlled browser was not the tracked focus; '
-        "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null | tr '\n' ' '
+        "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
+            tee "$case_dir/focus-debug.log" | tr '\n' ' '
         return 2
     }
     printf 'clipboard-sentinel' | wl-copy --type='text/plain;charset=utf-8' \

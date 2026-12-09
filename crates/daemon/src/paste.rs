@@ -265,6 +265,7 @@ fn failure_code(code: u8) -> Option<&'static str> {
         24 => "clipboard_transfer_incomplete",
         25 => "clipboard_ownership_uncertain",
         26 => "clipboard_transfer_unattributed",
+        27 => "trigger_restoration_uncertain",
         _ => return None,
     })
 }
@@ -482,6 +483,7 @@ impl PasteInjector {
                             .expect("trigger restoration runs at most once")(
                             inner.as_mut()
                         )
+                        .map_err(|error| trigger_restoration_uncertain(name, error))
                     }
                     crate::clipboard::PasteAction::Dispatch => {
                         // This checkpoint and the paste key now follow the final
@@ -656,6 +658,22 @@ fn trigger_restored_refusal(backend: &'static str, reason: &str) -> InjectorErro
             retryable: false,
         },
         failure_code(20),
+    )
+}
+
+fn trigger_restoration_uncertain(backend: &'static str, error: InjectorError) -> InjectorError {
+    annotate_failure(
+        InjectorError {
+            backend,
+            message: format!(
+                "clipboard recovery could not confirm that the original trigger was restored ({}); inspect the field before retrying",
+                error.message
+            ),
+            // A failed text insertion can have emitted a prefix. Never let
+            // retry machinery erase or type over that uncertain result.
+            retryable: false,
+        },
+        failure_code(27),
     )
 }
 
@@ -1206,6 +1224,24 @@ mod tests {
         assert_eq!(
             crate::failure_trace::terminal_paste_failure(&error),
             Some("clipboard_selection_changed")
+        );
+    }
+
+    #[test]
+    fn failed_trigger_restoration_is_uncertain_and_never_retryable() {
+        let error = trigger_restoration_uncertain(
+            "test",
+            InjectorError {
+                backend: "test",
+                message: "keymap changed after partial output".into(),
+                retryable: true,
+            },
+        );
+        assert!(!error.retryable);
+        assert!(error.message.contains("could not confirm"));
+        assert_eq!(
+            crate::failure_trace::terminal_paste_failure(&error),
+            Some("trigger_restoration_uncertain")
         );
     }
 

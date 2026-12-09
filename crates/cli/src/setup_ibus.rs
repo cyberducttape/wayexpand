@@ -716,6 +716,17 @@ impl PreparedFileJournal {
         Ok(true)
     }
 
+    fn remove_if_original_bytes_match(&mut self, expected: &[u8]) -> Result<bool> {
+        if self
+            .original
+            .as_ref()
+            .is_none_or(|original| original.bytes != expected)
+        {
+            return Ok(false);
+        }
+        self.remove()
+    }
+
     fn restore(&self) -> Result<bool> {
         if !self.attempted {
             return Ok(false);
@@ -1610,6 +1621,7 @@ fn evdev_output_drop_in() -> Option<PathBuf> {
     )
 }
 
+#[cfg(test)]
 fn terminal_scope_drop_in_enabled(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|contents| {
         contents
@@ -2087,14 +2099,10 @@ fn wait_for_ibus_evdev_handoff(
 }
 
 impl SetupTransaction {
-    fn capture(terminals: bool) -> Result<Self> {
-        let prepared_file = if terminals {
-            Some(PreparedFileJournal::capture(
-                terminal_drop_in().context("cannot locate the systemd user directory")?,
-            )?)
-        } else {
-            None
-        };
+    fn capture() -> Result<Self> {
+        let prepared_file = Some(PreparedFileJournal::capture(
+            terminal_drop_in().context("cannot locate the systemd user directory")?,
+        )?);
         Ok(Self {
             // Persistent file snapshots are taken before file changes. The
             // live GNOME source is captured later, once the Shell bridge is
@@ -2750,6 +2758,7 @@ enum CompanionService {
 
 /// Phase 1: everything setup needs, checked before anything changes.
 fn preflight(options: IbusSetupOptions, inventory: &ServiceInventory) -> Result<CompanionService> {
+    require_coordinated_ibus_fallback(options.terminals, options.evdev_apps)?;
     if command_output("sh", &["-c", "command -v ibus"]).is_none() {
         bail!(
             "IBus is not installed. {} Rerun `wayexpand setup --backend ibus`.",
@@ -2773,27 +2782,9 @@ fn preflight(options: IbusSetupOptions, inventory: &ServiceInventory) -> Result<
             bail!("kwriteconfig6 is not installed; set System Settings → Keyboard → Virtual Keyboard → \"IBus Wayland\" yourself, then rerun setup");
         }
     }
-    // Terminal coverage set up earlier stays, unless --terminals is asked
-    // for anew: enabling the control unit would stop it (Conflicts=).
-    let keep_terminals = !options.terminals
-        && !options.evdev_apps
-        && terminal_drop_in().is_some_and(|path| terminal_scope_drop_in_enabled(&path))
-        && inventory.state(UserService::Evdev).enabled;
-    if options.terminals || options.evdev_apps || keep_terminals {
-        if !inventory.installed(UserService::Evdev) {
-            bail!("wayexpand-evdev.service is not installed; reinstall WayExpand, then rerun setup with --terminals");
-        }
-        let next_step = if options.evdev_apps {
-            "wayexpand setup --backend ibus --evdev-apps"
-        } else {
-            "wayexpand setup --backend ibus --terminals"
-        };
-        require_evdev_consent(next_step)?;
-        if keep_terminals {
-            step("Keeping the app-scoped evdev fallback set up earlier (wayexpand-evdev.service)");
-        }
-        return Ok(CompanionService::Terminals);
-    }
+    // A prior evdev companion is not kept beside IBus until runtime ownership
+    // uses an acknowledged lease. The activation transaction below disables
+    // the evdev unit before starting this IBus topology.
     if inventory.installed(UserService::Control) {
         Ok(CompanionService::Control)
     } else {
@@ -2810,16 +2801,18 @@ fn prepare_terminals(
     file_journal: &mut PreparedFileJournal,
 ) -> Result<bool> {
     let (apps, config_changed) = ensure_terminal_apps(journal)?;
-    file_journal.write(
-        b"# Written by `wayexpand setup --backend ibus --terminals`.\n\
-         # IBus expands in apps; this evdev daemon expands only in settings.terminal_apps.\n\
-         [Service]\nEnvironment=WAYEXPAND_BACKEND=\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n",
-    )?;
+    file_journal.write(terminal_scope_drop_in_contents())?;
     step(&format!(
         "Prepared wayexpand-evdev.service to expand only in terminal_apps ({} app IDs)",
         apps.len()
     ));
     Ok(config_changed)
+}
+
+fn terminal_scope_drop_in_contents() -> &'static [u8] {
+    b"# Written by `wayexpand setup --backend ibus --terminals`.\n\
+      # IBus expands in apps; this evdev daemon expands only in settings.terminal_apps.\n\
+      [Service]\nEnvironment=WAYEXPAND_BACKEND=\nEnvironment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n"
 }
 
 /// Prepare the explicit evdev-owned application list. The IBus engine uses
@@ -3400,7 +3393,7 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
     step("Preflight passed");
     // Journal installation and persistent configuration before the first
     // mutation; activation state is captured immediately before it changes.
-    let mut transaction = SetupTransaction::capture(companion == CompanionService::Terminals)?;
+    let mut transaction = SetupTransaction::capture()?;
     let preparation = (|| -> Result<bool> {
         if let Some(legacy) = transaction.legacy_plasma_environment.as_mut() {
             if legacy.apply()? {
@@ -3410,6 +3403,24 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
         let authorization_required = ensure_replacement_consent(options, &mut transaction.config)?;
         if authorization_required {
             return Ok(true);
+        }
+        disable_ibus_evdev_fallback(&mut transaction.config)?;
+        if companion != CompanionService::Terminals {
+            let prepared = transaction
+                .prepared_file
+                .as_mut()
+                .expect("terminal drop-in journal captured");
+            if prepared.remove_if_original_bytes_match(terminal_scope_drop_in_contents())? {
+                step("Removed the previous managed evdev scope while selecting IBus");
+            }
+        }
+        if transaction
+            .prepared_file
+            .as_ref()
+            .is_some_and(|prepared| prepared.attempted)
+            && !run_setup_command("systemctl", &["--user", "daemon-reload"])?.success()
+        {
+            bail!("could not reload the systemd user manager after updating the IBus companion drop-in");
         }
         install_component(
             &mut transaction.component,
@@ -3587,9 +3598,7 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
         );
         println!("To complete the first-run check, run `wayexpand ibus watch`, switch to a test application, and type a harmless trigger.");
     }
-    if companion != CompanionService::Terminals {
-        println!("An app-scoped evdev fallback is optional and is offered separately after the real IBus insertion test.");
-    }
+    println!("App-scoped evdev fallback beside IBus is unavailable until runtime ownership is coordinated; IBus remains the sole expansion owner.");
     if options.verify_insertion && !options.real_insertion_verified {
         let Some(trigger) = test_trigger else {
             let rollback = transaction.rollback();
@@ -3613,6 +3622,54 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
         );
     }
     transaction.commit()?;
+    Ok(())
+}
+
+/// Until IBus and evdev share an acknowledged runtime ownership protocol,
+/// selecting IBus disables the complementary capture permission in the
+/// shared config. The service transaction also disables any previously
+/// enabled evdev companion, so neither backend can match the same app.
+fn disable_ibus_evdev_fallback(journal: &mut ConfigMutationJournal) -> Result<bool> {
+    disable_ibus_evdev_fallback_at(journal, &default_config_path())
+}
+
+fn disable_ibus_evdev_fallback_at(
+    journal: &mut ConfigMutationJournal,
+    path: &Path,
+) -> Result<bool> {
+    let loaded = Config::load_versioned(path).map_err(|error| config_load_error(path, error))?;
+    if !loaded.config.settings.raw_capture_fallback_enabled {
+        return Ok(false);
+    }
+    let mut config = loaded.config.clone();
+    config.settings.raw_capture_fallback_enabled = false;
+    config.validate().map_err(|error| {
+        config_error(format!(
+            "configuration invalid after disabling IBus fallback: {}",
+            error.safe_summary()
+        ))
+    })?;
+    journal.write_attempted = true;
+    let revision = Config::apply_mutation_if_revision_matches(
+        path,
+        &loaded.revision,
+        wayexpand_core::ConfigMutation::ReplaceConfig(config),
+    )
+    .map_err(|error| {
+        config_error(format!(
+            "could not disable uncoordinated IBus fallback: {}",
+            error.safe_summary()
+        ))
+    })?;
+    journal.note_write(revision);
+    step("Disabled the app-scoped evdev companion; IBus is the sole expansion owner until coordinated handoff is available");
+    Ok(true)
+}
+
+pub(crate) fn require_coordinated_ibus_fallback(terminals: bool, evdev_apps: bool) -> Result<()> {
+    if terminals || evdev_apps {
+        bail!("WX-IBUS-FALLBACK-OWNERSHIP-001: app-scoped evdev fallback beside IBus is temporarily unavailable because runtime ownership is not yet coordinated atomically. Set up IBus alone, or choose a standalone evdev route; WayExpand will not enable two independent expansion owners.");
+    }
     Ok(())
 }
 
@@ -3670,6 +3727,57 @@ mod tests {
         )
         .unwrap();
         assert!(terminal_scope_drop_in_enabled(&path));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn ibus_setup_rejects_uncoordinated_evdev_companion_options() {
+        let terminals = require_coordinated_ibus_fallback(true, false)
+            .unwrap_err()
+            .to_string();
+        assert!(terminals.contains("WX-IBUS-FALLBACK-OWNERSHIP-001"));
+
+        let applications = require_coordinated_ibus_fallback(false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(applications.contains("WX-IBUS-FALLBACK-OWNERSHIP-001"));
+        assert!(require_coordinated_ibus_fallback(false, false).is_ok());
+    }
+
+    #[test]
+    fn ibus_setup_disables_fallback_in_a_recoverable_config_transaction() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-ibus-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("expansions.toml");
+        fs::write(
+            &path,
+            "[settings]\nraw_capture_fallback_enabled = true\nraw_capture_apps = [\"firefox\"]\n\n[[expansion]]\ntrigger = \":x\"\nreplacement = \"y\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut journal = ConfigMutationJournal::capture_at(path.clone()).unwrap();
+        assert!(disable_ibus_evdev_fallback_at(&mut journal, &path).unwrap());
+        assert!(
+            !Config::load(&path)
+                .unwrap()
+                .settings
+                .raw_capture_fallback_enabled
+        );
+        journal.rollback().unwrap();
+        let restored = Config::load(&path).unwrap();
+        assert!(restored.settings.raw_capture_fallback_enabled);
+        assert_eq!(restored.settings.raw_capture_apps, ["firefox"]);
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -3892,6 +4000,37 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"old managed environment\n");
 
         fs::remove_file(path).unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn ibus_setup_removes_only_its_unchanged_terminal_scope_drop_in() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-ibus-scope-remove-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(TERMINAL_DROP_IN);
+        fs::write(&path, terminal_scope_drop_in_contents()).unwrap();
+
+        let mut journal = PreparedFileJournal::capture(path.clone()).unwrap();
+        assert!(journal
+            .remove_if_original_bytes_match(terminal_scope_drop_in_contents())
+            .unwrap());
+        assert!(!path.exists());
+        assert!(journal.restore().unwrap());
+        assert_eq!(fs::read(&path).unwrap(), terminal_scope_drop_in_contents());
+
+        fs::write(&path, b"# user changed this file\n[Service]\n").unwrap();
+        let mut journal = PreparedFileJournal::capture(path.clone()).unwrap();
+        assert!(!journal
+            .remove_if_original_bytes_match(terminal_scope_drop_in_contents())
+            .unwrap());
+        assert!(path.exists());
         fs::remove_dir_all(directory).unwrap();
     }
 
