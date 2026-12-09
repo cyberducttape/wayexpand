@@ -667,8 +667,10 @@ second line"
     done
     status=$(daemon_status 2>/dev/null || true)
     dispatch_window_transfers=$(status_field "$status" terminal_paste_dispatch_window_transfers_total)
-    printf '3/3 exact target insertions delivered %s bytes; each secret selection was replaced and clipboard left empty; daemon confirmed %s/3 post-barrier clipboard transfers and observed %s complete dispatch-window transfers (reader not identifiable)' \
-        "$expected_bytes" "$confirmed_transfer_count" "${dispatch_window_transfers:-unknown}"
+    printf '3/3 exact target insertions delivered %s bytes; each secret selection was replaced and clipboard left empty; daemon confirmed %s/3 post-barrier clipboard transfers and observed %s complete dispatch-window transfers (reader not identifiable; last stage=%s failure=%s)' \
+        "$expected_bytes" "$confirmed_transfer_count" "${dispatch_window_transfers:-unknown}" \
+        "$(status_field "$status" terminal_paste_last_stage)" \
+        "$(status_field "$status" terminal_paste_last_failure)"
 }
 
 scenario_browser_expansion_does_not_paste_stale_clipboard() {

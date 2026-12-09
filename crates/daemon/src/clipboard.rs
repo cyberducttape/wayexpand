@@ -39,6 +39,9 @@ pub(crate) enum PasteOutcome {
     /// A clipboard reader received the full payload after paste dispatch.
     /// Wayland does not identify that reader as the intended application.
     TransferObserved(data_control::TransferTiming),
+    /// A complete read occurred during the output/ordering window, so the
+    /// reader cannot be identified as the target application.
+    TransferUnattributed,
     /// Paste mode could not start before the paste key. No clipboard
     /// mutation remains active, so the text may be typed instead.
     Unavailable(&'static str),
@@ -180,6 +183,7 @@ pub(crate) fn paste_text<E>(
             Ok(data_control::PasteEvent::Unavailable(_))
             | Ok(
                 data_control::PasteEvent::Served(_)
+                | data_control::PasteEvent::DispatchWindowTransfer
                 | data_control::PasteEvent::TransferFailed(_)
                 | data_control::PasteEvent::DispatchUncertain,
             )
@@ -234,6 +238,7 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::MutationStarted)
         | Ok(data_control::PasteEvent::Ready)
         | Ok(data_control::PasteEvent::Served(_))
+        | Ok(data_control::PasteEvent::DispatchWindowTransfer)
         | Ok(data_control::PasteEvent::TransferFailed(_))
         | Ok(data_control::PasteEvent::DispatchUncertain)
         | Ok(data_control::PasteEvent::Unavailable(_)) => {
@@ -276,6 +281,9 @@ pub(crate) fn paste_text<E>(
     let restoration_terminal = received.as_ref().is_ok_and(restoration_event_is_terminal);
     let outcome = match received {
         Ok(data_control::PasteEvent::Served(timing)) => PasteOutcome::TransferObserved(timing),
+        Ok(data_control::PasteEvent::DispatchWindowTransfer) => {
+            PasteOutcome::TransferUnattributed
+        }
         Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
             PasteOutcome::TransferUncertain(transfer)
         }
@@ -1278,6 +1286,7 @@ mod tests {
             data_control::PasteEvent::ReadyConfirmed,
             data_control::PasteEvent::Unavailable("unavailable"),
             data_control::PasteEvent::Served(data_control::TransferTiming::AfterBarrier),
+            data_control::PasteEvent::DispatchWindowTransfer,
             data_control::PasteEvent::DispatchUncertain,
         ] {
             assert!(!restoration_event_is_terminal(&event));

@@ -167,6 +167,9 @@ fn paste_stage_description(route: &DaemonRoute) -> Option<&'static str> {
         }
         "clipboard_transfer_incomplete" => Some("clipboard read began but did not complete"),
         "clipboard_ownership_uncertain" => Some("clipboard ownership or restoration is uncertain"),
+        "clipboard_transfer_unattributed" => Some(
+            "clipboard data was read during paste dispatch, but the reader could not be identified",
+        ),
         "idle" => None,
         _ => Some("paste progress is unknown"),
     }
@@ -1215,6 +1218,10 @@ fn verdict_text(
                 "WayExpand sent the configured paste shortcut but observed no complete clipboard read. The replacement may or may not have reached the focused app.".into(),
                 Some("Inspect the focused app before continuing; do not retry uncertain output. Verify that its paste shortcut matches WayExpand's configured route.".into()),
             ),
+            Some("clipboard_transfer_unattributed") => return (
+                "WayExpand completed a clipboard read during paste dispatch, but Wayland cannot tell whether the focused app or a clipboard manager requested it. Some or all of the replacement may already be present.".into(),
+                Some("Inspect the focused app before continuing; do not retry uncertain output. If the text is missing, use Quick Picker in copy-only mode and paste it yourself.".into()),
+            ),
             Some("clipboard_transfer_incomplete") => return (
                 "The focused app began reading the replacement, but the clipboard transfer did not complete. Some or all of the text may already be present.".into(),
                 Some("Inspect the focused app and correct any partial text by hand. Do not retry this expansion.".into()),
@@ -1745,20 +1752,30 @@ mod tests {
             paste_stage_description(&route),
             Some("paste shortcut sent; clipboard read not observed")
         );
+        route.terminal_paste_last_stage = Some("clipboard_transfer_unattributed".into());
+        assert_eq!(
+            paste_stage_description(&route),
+            Some("clipboard data was read during paste dispatch, but the reader could not be identified")
+        );
     }
 
     #[test]
     fn clipboard_transfer_diagnosis_does_not_assume_a_terminal_target() {
-        let diagnosis = diagnosis(
-            r#"recent_expansion_outcomes=[{"at_unix":4,"completion":"partial_write","terminal_paste_failure":"clipboard_transfer_unobserved"}]"#,
-        );
-        let (answer, action) = verdict_text(&diagnosis, 4, 3);
-        assert!(answer.contains("focused app"), "{answer}");
-        assert!(action
-            .as_deref()
-            .is_some_and(|action| action.contains("focused app")));
-        assert!(!answer.contains("terminal"), "{answer}");
-        assert!(!action.unwrap_or_default().contains("terminal"));
+        for failure in [
+            "clipboard_transfer_unobserved",
+            "clipboard_transfer_unattributed",
+        ] {
+            let diagnosis = diagnosis(&format!(
+                r#"recent_expansion_outcomes=[{{"at_unix":4,"completion":"partial_write","terminal_paste_failure":"{failure}"}}]"#
+            ));
+            let (answer, action) = verdict_text(&diagnosis, 4, 3);
+            assert!(answer.contains("focused app"), "{answer}");
+            assert!(action
+                .as_deref()
+                .is_some_and(|action| action.contains("focused app")));
+            assert!(!answer.contains("terminal"), "{answer}");
+            assert!(!action.unwrap_or_default().contains("terminal"));
+        }
     }
 
     #[test]

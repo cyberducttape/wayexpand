@@ -227,6 +227,7 @@ fn paste_stage(stage: u8) -> &'static str {
         4 => "clipboard_transfer_unobserved",
         5 => "clipboard_transfer_incomplete",
         6 => "clipboard_ownership_uncertain",
+        7 => "clipboard_transfer_unattributed",
         _ => "idle",
     }
 }
@@ -262,6 +263,7 @@ fn failure_code(code: u8) -> Option<&'static str> {
         23 => "clipboard_transfer_unobserved",
         24 => "clipboard_transfer_incomplete",
         25 => "clipboard_ownership_uncertain",
+        26 => "clipboard_transfer_unattributed",
         _ => return None,
     })
 }
@@ -548,6 +550,15 @@ impl PasteInjector {
                     ),
                     retryable: false,
                 }, failure_code(24)))
+            }
+            PasteOutcome::TransferUnattributed => {
+                LAST_STAGE.store(7, Ordering::Relaxed);
+                LAST_FAILURE.store(26, Ordering::Relaxed);
+                Err(annotate_failure(InjectorError {
+                    backend: name,
+                    message: "clipboard data was completely read during paste dispatch, but Wayland cannot identify whether the focused application or a clipboard manager requested it; inspect the target before retrying".into(),
+                    retryable: false,
+                }, failure_code(26)))
             }
             PasteOutcome::ClipboardUncertain(reason) => {
                 LAST_STAGE.store(6, Ordering::Relaxed);
@@ -1115,8 +1126,21 @@ mod tests {
             (23, "clipboard_transfer_unobserved"),
             (24, "clipboard_transfer_incomplete"),
             (25, "clipboard_ownership_uncertain"),
+            (26, "clipboard_transfer_unattributed"),
         ] {
             assert_eq!(failure_code(code), Some(expected));
+            let error = annotate_failure(
+                InjectorError {
+                    backend: "test",
+                    message: "uncertain output".into(),
+                    retryable: false,
+                },
+                failure_code(code),
+            );
+            assert_eq!(
+                crate::failure_trace::terminal_paste_failure(&error),
+                Some(expected)
+            );
         }
         assert_eq!(failure_code(0), None);
     }
@@ -1129,6 +1153,7 @@ mod tests {
         assert_eq!(paste_stage(4), "clipboard_transfer_unobserved");
         assert_eq!(paste_stage(5), "clipboard_transfer_incomplete");
         assert_eq!(paste_stage(6), "clipboard_ownership_uncertain");
+        assert_eq!(paste_stage(7), "clipboard_transfer_unattributed");
         assert_eq!(paste_stage(0), "idle");
     }
 

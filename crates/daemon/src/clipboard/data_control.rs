@@ -463,6 +463,10 @@ pub(super) enum PasteEvent {
     /// recorded, but Wayland does not identify the reader or prove that it
     /// was the target application.
     Served(TransferTiming),
+    /// A complete read occurred before the post-dispatch barrier. Report it
+    /// immediately as unattributed evidence while the worker keeps serving
+    /// the temporary offer for a possible later target read.
+    DispatchWindowTransfer,
     /// A clipboard reader requested the snippet, but transfer did not finish.
     /// The caller must report an uncertain output result and must not retry.
     TransferFailed(ClipboardTransfer),
@@ -1110,6 +1114,7 @@ pub(super) fn paste_session(
                                     .note_complete_text_transfer(Instant::now(), dispatch_phase);
                                 if attribution == TransferAttribution::DispatchWindow {
                                     super::note_dispatch_window_transfer();
+                                    let _ = events.send(PasteEvent::DispatchWindowTransfer);
                                 }
                                 let timing = match attribution {
                                     TransferAttribution::BeforeShortcut
