@@ -314,15 +314,18 @@ mod tests {
     #[test]
     fn fingerprint_is_shared_across_processes_with_different_xdg_state_homes() {
         const HELPER: &str = "WAYEXPAND_FINGERPRINT_SUBPROCESS";
+        const OUTPUT: &str = "WAYEXPAND_FINGERPRINT_OUTPUT";
         if std::env::var_os(HELPER).is_some() {
             let config = Config::parse(
                     "[[expansion]]\nid = '94957691-e191-4ca2-9a37-40fcb823223c'\ntrigger = ':x'\nreplacement = 'private'\n",
             )
             .unwrap();
-            println!("FINGERPRINT={}", config_fingerprint(&config).unwrap());
+            let output = std::env::var_os(OUTPUT).expect("parent provides output path");
+            fs::write(output, config_fingerprint(&config).unwrap()).unwrap();
             return;
         }
-        let run = |state: &str| {
+        let directory = private_temp_dir();
+        let run = |state: &str, output_path: &Path| {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -330,24 +333,34 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(HELPER, "1")
+                .env(OUTPUT, output_path)
                 .env("XDG_STATE_HOME", state)
                 .output()
                 .unwrap();
             assert!(
                 output.status.success(),
-                "fingerprint subprocess failed: {}",
-                String::from_utf8_lossy(&output.stderr)
+                "fingerprint subprocess failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
             );
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .find_map(|line| line.strip_prefix("FINGERPRINT="))
-                .expect("subprocess reports its fingerprint")
-                .to_owned()
+            fs::read_to_string(output_path).unwrap_or_else(|error| {
+                panic!(
+                    "subprocess did not publish its fingerprint: {error}; stdout={:?}",
+                    String::from_utf8_lossy(&output.stdout)
+                )
+            })
         };
         assert_eq!(
-            run("/tmp/wayexpand-xdg-systemd"),
-            run("/tmp/wayexpand-xdg-ibus")
+            run(
+                "/tmp/wayexpand-xdg-systemd",
+                &directory.join("systemd-fingerprint")
+            ),
+            run(
+                "/tmp/wayexpand-xdg-ibus",
+                &directory.join("ibus-fingerprint")
+            )
         );
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

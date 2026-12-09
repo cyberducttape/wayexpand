@@ -193,6 +193,41 @@ EOF
     return 1
 }
 
+activate_browser_window() {
+    script="$case_dir/activate-browser.js"
+    cat >"$script" <<'EOF'
+const windows = workspace.windowList();
+console.log("WayExpand browser activation candidates", JSON.stringify(windows.map((window) => ({
+    caption: window.caption,
+    resourceClass: window.resourceClass,
+    desktopFileName: window.desktopFileName,
+}))));
+const target = windows.filter((window) =>
+    /chrome|chromium/i.test(`${window.resourceClass || ""} ${window.desktopFileName || ""}`)
+).pop();
+if (target) workspace.activeWindow = target;
+EOF
+    attempt=0
+    while [ "$attempt" -lt 20 ]; do
+        activate_seq=$((${activate_seq:-0} + 1))
+        plugin="wx-e2e-browser-$$-$activate_seq"
+        id=$(gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+            --method org.kde.kwin.Scripting.loadScript "$script" "$plugin" 2>>"$case_dir/kwin-script.log" |
+            sed -n 's/^(\([0-9-]*\),)$/\1/p')
+        [ -n "$id" ] && [ "$id" -ge 0 ] || return 1
+        gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+            --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log" || return 1
+        gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+            --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
+            2>>"$case_dir/kwin-script.log" || return 1
+        wait_until 5 browser_is_focused && return 0
+        attempt=$((attempt + 1))
+        sleep 0.1
+    done
+    printf 'KWin did not expose a focused browser client after 20 activation attempts'
+    return 1
+}
+
 focused_app_known() {
     "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
         jq -e '.focused_app_id != null and .window_tracker_connected == true' \
@@ -926,7 +961,7 @@ EOF
         return 2
     }
     start_daemon || return 2
-    activate_caption WX-READY browser_is_focused || {
+    activate_browser_window || {
         printf 'could not focus the controlled browser window'
         return 2
     }
