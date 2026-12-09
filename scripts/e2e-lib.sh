@@ -204,6 +204,7 @@ console.log("WayExpand browser activation candidates", JSON.stringify(windows.ma
 }))));
 const target = windows.filter((window) =>
     /chrome|chromium/i.test(`${window.resourceClass || ""} ${window.desktopFileName || ""}`)
+    || /^WX-(READY|SHORT-|MULTILINE-)/.test(window.caption || "")
 ).pop();
 if (target) workspace.activeWindow = target;
 EOF
@@ -224,7 +225,9 @@ EOF
         attempt=$((attempt + 1))
         sleep 0.1
     done
-    printf 'KWin did not expose a focused browser client after 20 activation attempts'
+    printf 'KWin did not expose a focused browser client after 20 activation attempts; '
+    "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
+        tee "$case_dir/focus-debug.log" | tr '\n' ' '
     return 1
 }
 
