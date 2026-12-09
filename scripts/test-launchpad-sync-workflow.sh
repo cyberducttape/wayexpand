@@ -93,7 +93,7 @@ publish_line=$(grep -nF -- "$publish_step" "$workflow" | cut -d: -f1)
 test -n "$publish_line"
 sed -n "$((publish_line + 1))p" "$workflow" | grep -F -- "if: github.ref == 'refs/heads/main'" >/dev/null
 sed -n "$publish_line,\$p" "$workflow" | grep -F -- 'bash scripts/publish-launchpad-branch.sh' >/dev/null
-summary_pattern="Launchpad build branch \`launchpad-vendored\` is current with GitHub main at"
+summary_pattern="Launchpad build branch launchpad-vendored is current with GitHub main at"
 sed -n "$publish_line,\$p" "$workflow" | grep -F -- "$summary_pattern" >/dev/null
 grep -F -- "category='Cargo dependency vendoring failure'" \
     "$project_dir/scripts/publish-launchpad-branch.sh" >/dev/null
