@@ -640,9 +640,9 @@ second line"
             confirmed_transfer_count=$iteration
         else
             transfer_confirmed=no
-            status=$(daemon_status 2>/dev/null || true)
-            printf '%s\n' "$status" >"$case_dir/status-attempt-$iteration.txt"
         fi
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-attempt-$iteration.txt"
         if wait_until 30 session_clipboard_is_empty; then
             clipboard_empty=yes
         else
