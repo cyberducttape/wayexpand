@@ -221,6 +221,7 @@ pub(crate) fn totals() -> PasteTotals {
 
 fn paste_stage(stage: u8) -> &'static str {
     match stage {
+        8 => "key_sequence_selected",
         1 => "clipboard_published",
         2 => "paste_shortcut_dispatched",
         3 => "clipboard_transfer_observed",
@@ -349,6 +350,14 @@ impl PasteInjector {
                 Err(error) => return Err(error),
             }
         };
+        if route == DeliveryRoute::KeySequence {
+            // This status describes the most recent replacement plan. Without
+            // resetting it here, a direct key sequence can inherit the last
+            // transaction's clipboard-transfer result and make diagnostics
+            // (and clipboard E2E assertions) attribute the wrong route.
+            LAST_FAILURE.store(0, Ordering::Relaxed);
+            LAST_STAGE.store(8, Ordering::Relaxed);
+        }
         tracing::debug!(
             mode = mode.as_str(),
             text_chars = text.chars().count(),
@@ -1147,6 +1156,7 @@ mod tests {
 
     #[test]
     fn paste_status_names_separate_delivery_from_destination_insertion() {
+        assert_eq!(paste_stage(8), "key_sequence_selected");
         assert_eq!(paste_stage(1), "clipboard_published");
         assert_eq!(paste_stage(2), "paste_shortcut_dispatched");
         assert_eq!(paste_stage(3), "clipboard_transfer_observed");

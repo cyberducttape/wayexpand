@@ -157,6 +157,9 @@ fn paste_destination_description(route: &DaemonRoute) -> &'static str {
 
 fn paste_stage_description(route: &DaemonRoute) -> Option<&'static str> {
     match route.terminal_paste_last_stage.as_deref()? {
+        "key_sequence_selected" => {
+            Some("direct keyboard output selected; clipboard paste was not attempted")
+        }
         "clipboard_published" => Some("clipboard offer published; paste shortcut not confirmed"),
         "paste_shortcut_dispatched" => Some("paste shortcut sent; clipboard read not observed"),
         "clipboard_transfer_observed" => {
@@ -1742,6 +1745,11 @@ mod tests {
     #[test]
     fn paste_progress_explains_transfer_without_claiming_application_insertion() {
         let mut route = scoped_daemon_route(Some("allowed"));
+        route.terminal_paste_last_stage = Some("key_sequence_selected".into());
+        assert_eq!(
+            paste_stage_description(&route),
+            Some("direct keyboard output selected; clipboard paste was not attempted")
+        );
         route.terminal_paste_last_stage = Some("clipboard_transfer_observed".into());
         assert_eq!(
             paste_stage_description(&route),
