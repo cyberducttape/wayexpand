@@ -209,7 +209,10 @@ const target = windows.filter((window) =>
     /chrome|chromium/i.test(`${window.resourceClass || ""} ${window.desktopFileName || ""}`)
     || /^WX-(READY|SHORT-|MULTILINE-)/.test(window.caption || "")
 ).pop();
-if (target) workspace.activateWindow(target);
+if (target) {
+    if (typeof target.activate === "function") target.activate();
+    workspace.activeWindow = target;
+}
 EOF
     attempt=0
     while [ "$attempt" -lt 20 ]; do
