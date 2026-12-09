@@ -164,6 +164,14 @@ fn run_session(injector: &mut dyn TextInjector) -> Result<()> {
             (Some("keys"), Some(text), None) if !text.is_empty() => injector
                 .insert(text)
                 .map_err(|error| anyhow::anyhow!("typing failed: {}", error.message))?,
+            (Some("key"), Some(name), None) => {
+                let code = key_code(name).with_context(|| {
+                    format!("unknown key {name:?} in typist command {}", line_number + 1)
+                })?;
+                injector
+                    .inject_key(code)
+                    .map_err(|error| anyhow::anyhow!("key injection failed: {}", error.message))?;
+            }
             (Some("hold"), Some(name), Some(duration)) => {
                 let code = key_code(name).with_context(|| {
                     format!("unknown key {name:?} in typist command {}", line_number + 1)

@@ -659,6 +659,13 @@ impl TextInjector for WlrootsInjector {
     }
 
     fn inject_key(&mut self, keycode: u32) -> Result<(), InjectorError> {
+        if keycode != BACKSPACE_EVDEV_KEYCODE {
+            return Err(InjectorError {
+                backend: BACKEND_NAME,
+                message: WlrootsError::UnsupportedKeyEvent.to_string(),
+                retryable: false,
+            });
+        }
         let pressed = self.inject_key_event(keycode, Modifiers::default(), KeyEventState::Pressed);
         // A failed flush can happen after the compositor received the press,
         // so always attempt key-up and retry it once before reporting failure.
@@ -699,7 +706,13 @@ impl TextInjector for WlrootsInjector {
     ) -> Result<(), InjectorError> {
         let result = (|| {
             validate_key_event(keycode, modifiers)?;
-            self.send_minimal_keymap()?;
+            // Generated text maps already include Backspace. Replacing a
+            // live virtual keyboard's keymap in the middle of input resets
+            // compositor/input-method state and can invalidate a partial
+            // trigger. Use the minimal map only for a fresh injector.
+            if self.keymap.is_none() {
+                self.send_minimal_keymap()?;
+            }
             self.keyboard.key(
                 0,
                 // TextInjector's low-level key-event API uses Linux evdev
@@ -772,6 +785,7 @@ fn build_keymap(
         let keysym = match character {
             '\n' | '\r' => "Return".to_string(),
             '\t' => "Tab".to_string(),
+            ' ' => "space".to_string(),
             character => format!("U{:X}", character as u32),
         };
         symbols.push_str(&format!(" key <K{keycode}> {{ [ {keysym} ] }};\n"));
@@ -888,6 +902,23 @@ mod tests {
         assert!(keymap.contains("[ Return ]"));
         assert!(keymap.contains("[ BackSpace ]"));
         assert!(keymap.contains("[ Left ]"));
+    }
+
+    #[test]
+    fn generated_keymap_encodes_space_as_the_space_keysym() {
+        let (text, mappings) = build_keymap(" ".chars()).unwrap();
+        let keymap = xkbcommon_rs::Keymap::new_from_string(
+            xkbcommon_rs::Context::new(0).unwrap(),
+            &text,
+            xkbcommon_rs::KeymapFormat::TextV1,
+            0,
+        )
+        .unwrap();
+        let state = xkbcommon_rs::State::new(keymap);
+        let keysym = state.key_get_one_sym(mappings[&' ']).unwrap();
+        // X11 keysym value for `space`; a Unicode U+0020 keysym is not a
+        // reliable substitute for the named whitespace key in IM handling.
+        assert_eq!(keysym.raw(), 0x20);
     }
 
     /// A client adds 8 to each wire keycode before looking it up in the

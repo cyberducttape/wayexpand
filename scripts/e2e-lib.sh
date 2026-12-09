@@ -166,29 +166,53 @@ terminal_paste_count_at_least() {
 }
 
 activate_caption() {
+    focus_check=${2:-focused_app_known}
     script="$case_dir/activate-caption.js"
     cat >"$script" <<EOF
 const target = workspace.windowList().filter((window) => window.caption.includes("$1")).pop();
 if (target) workspace.activeWindow = target;
 EOF
-    activate_seq=$((${activate_seq:-0} + 1))
-    plugin="wx-e2e-caption-$$-$activate_seq"
-    id=$(gdbus call --session --dest org.kde.KWin --object-path /Scripting \
-        --method org.kde.kwin.Scripting.loadScript "$script" "$plugin" 2>>"$case_dir/kwin-script.log" |
-        sed -n 's/^(\([0-9-]*\),)$/\1/p')
-    [ -n "$id" ] && [ "$id" -ge 0 ] || return 1
-    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
-        --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log" || return 1
-    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
-        --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
-        2>>"$case_dir/kwin-script.log" || return 1
-    wait_until 30 focused_app_known
+    attempt=0
+    while [ "$attempt" -lt 20 ]; do
+        activate_seq=$((${activate_seq:-0} + 1))
+        plugin="wx-e2e-caption-$$-$activate_seq"
+        id=$(gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+            --method org.kde.kwin.Scripting.loadScript "$script" "$plugin" 2>>"$case_dir/kwin-script.log" |
+            sed -n 's/^(\([0-9-]*\),)$/\1/p')
+        [ -n "$id" ] && [ "$id" -ge 0 ] || return 1
+        gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+            --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log" || return 1
+        gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+            --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
+            2>>"$case_dir/kwin-script.log" || return 1
+        wait_until 5 "$focus_check" && return 0
+        attempt=$((attempt + 1))
+        sleep 0.1
+    done
+    printf 'KWin did not expose a focused tracked window after 20 activation attempts'
+    return 1
 }
 
 focused_app_known() {
     "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
         jq -e '.focused_app_id != null and .window_tracker_connected == true' \
             >/dev/null 2>&1
+}
+
+browser_is_focused() {
+    "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
+        jq -e '[.focused_process_name, .focused_process_executable, .focused_app_id]
+            | map(select(type == "string")) | join(" ") | test("chrome|chromium"; "i")' \
+            >/dev/null 2>&1
+}
+
+matcher_progress_detail() {
+    status=$(daemon_status 2>/dev/null || true)
+    printf '%s' "$status" | awk -F= '
+        $1 == "input_events_total" || $1 == "matches_found_total" ||
+        $1 == "expansion_attempts_total" || $1 == "expansions_rejected_total" ||
+        $1 == "input_connection_state" { printf "%s=%s ", $1, $2 }
+    '
 }
 
 start_sink() {
@@ -899,8 +923,13 @@ EOF
         return 2
     }
     start_daemon || return 2
-    activate_caption WX-READY || {
+    activate_caption WX-READY browser_is_focused || {
         printf 'could not focus the controlled browser window'
+        return 2
+    }
+    wait_until 30 browser_is_focused || {
+        printf 'controlled browser was not the tracked focus; '
+        "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null | tr '\n' ' '
         return 2
     }
     printf 'clipboard-sentinel' | wl-copy --type='text/plain;charset=utf-8' \
@@ -1227,8 +1256,12 @@ EOF
     start_input_method_case start_sink || return 2
     wait_until 50 sink_text_input_active e2e-a || return 2
     expand_in e2e-a "" "sig" || return 2
-    wait_until 50 sink_text_is e2e-a "signature"
-    result=$?
+    if wait_until 50 sink_text_is e2e-a "signature"; then
+        result=0
+    else
+        result=1
+        printf '%s; %s' "$(describe e2e-a)" "$(matcher_progress_detail)"
+    fi
     describe e2e-a
     return "$result"
 }
@@ -1273,17 +1306,35 @@ replacement = "signature"
 EOF
     start_input_method_case start_sink || return 2
     wait_until 50 sink_text_input_active e2e-a || return 2
-    user_types e2e-a "sik" "sik" || return 2
+    if [ "${WX_E2E_TYPIST:-}" = wlroots ]; then
+        start_typist_session || return 2
+        typist_session_command 'keys sik' || return 2
+    else
+        user_types e2e-a "sik" "sik" || return 2
+    fi
     wait_until 30 sink_text_is e2e-a "sik" || return 1
-    "$bin/wx-e2e-type" key BackSpace >>"$case_dir/type.log" 2>&1 || return 2
+    if [ -n "$typist_session_pid" ]; then
+        typist_session_command 'key BackSpace' || return 2
+    else
+        "$bin/wx-e2e-type" key BackSpace >>"$case_dir/type.log" 2>&1 || return 2
+    fi
     wait_until 30 sink_text_is e2e-a "si" || {
         printf 'Backspace was not passed through: '
         describe e2e-a
         return 1
     }
-    user_types e2e-a "sig" "g" || return 2
-    wait_until 50 sink_text_is e2e-a "signature"
-    result=$?
+    if [ -n "$typist_session_pid" ]; then
+        typist_session_command 'keys g' || return 2
+        stop_typist_session || return 2
+    else
+        user_types e2e-a "sig" "g" || return 2
+    fi
+    if wait_until 50 sink_text_is e2e-a "signature"; then
+        result=0
+    else
+        result=1
+        printf '%s; %s' "$(describe e2e-a)" "$(matcher_progress_detail)"
+    fi
     describe e2e-a
     return "$result"
 }
@@ -1316,10 +1367,8 @@ EOF
         describe e2e-a
         return 1
     }
-    # The typist uses a separate virtual-keyboard connection for each
-    # command. Wait until the sink observes the real key-up before starting
-    # the next trigger, so the test does not race compositor scheduling across
-    # independent virtual devices.
+    # Wait until the sink observes the real key-up before starting the next
+    # trigger so the repeat transition is complete before expansion begins.
     wait_until 30 sink_keys_released e2e-a || {
         printf 'held Backspace key-up was not delivered before the next trigger: '
         describe e2e-a
@@ -1428,8 +1477,13 @@ match_mode = "word-boundary"
 EOF
     start_sink e2e-a && start_daemon || return 2
     expand_in e2e-a "" "so btw " || return 2
-    wait_until 30 sink_text_is e2e-a "so OK "
-    result=$?
+    if wait_until 30 sink_text_is e2e-a "so OK "; then
+        result=0
+    else
+        result=1
+        printf '%s; %s' "$(describe e2e-a)" "$(matcher_progress_detail)"
+        return "$result"
+    fi
     describe e2e-a
     return "$result"
 }
