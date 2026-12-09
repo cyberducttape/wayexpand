@@ -911,6 +911,8 @@ impl GuiApp {
                         route.standing,
                         wayexpand_backend_selection::RouteStanding::Recommended
                             | wayexpand_backend_selection::RouteStanding::Available
+                            | wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
+                            | wayexpand_backend_selection::RouteStanding::RequiresAuthorization
                     )
                 }) || super::setup::consent_guided_setup_backend(Some(plan)).is_some()
             });

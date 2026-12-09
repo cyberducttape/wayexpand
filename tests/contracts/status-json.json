@@ -189,7 +189,10 @@
     "terminal_paste_destination": "string",
     "terminal_paste_total": "integer",
     "terminal_paste_fallbacks_total": "integer",
+    "terminal_paste_dispatch_window_transfers_total": "integer",
     "terminal_paste_unread_total": "integer",
-    "terminal_paste_last_failure": "string"
+    "terminal_paste_last_failure": "string",
+    "terminal_paste_last_stage": "string",
+    "terminal_paste_target_insertion": "string"
   }
 }

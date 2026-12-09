@@ -85,39 +85,68 @@ impl KeyboardLayoutProvider for SharedLayoutProvider {
 
 fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
     let compositor = wayexpand_backend_selection::Compositor::detect();
-    if compositor == wayexpand_backend_selection::Compositor::Mir {
-        // miracle-wm sets SWAYSOCK, but its IPC has no get_inputs; the Sway
-        // provider below must not be used there. An explicitly configured
-        // single-layout fallback is still valid for raw evdev capture. This
-        // does not enable Mir's unsafe input-method virtual-keyboard path.
-        configured_static_provider("Mir")
-    } else if compositor == wayexpand_backend_selection::Compositor::X11 {
-        // The X server's own layout; never another desktop's interface,
-        // whose name an X11 session may also carry.
-        match wayexpand_backend_x11::X11KeyboardLayout::start() {
-            Ok(layout) => Box::new(X11LayoutProvider(layout)),
-            Err(error) => {
-                tracing::warn!(%error, "cannot read the X server's keyboard layout; evdev matching is unavailable");
-                Box::new(NoLayoutProvider)
+    match layout_provider_kind(compositor) {
+        LayoutProviderKind::Mir => {
+            // miracle-wm sets SWAYSOCK, but its IPC has no get_inputs; the
+            // Sway provider must not be selected from that inherited variable.
+            configured_static_provider("Mir")
+        }
+        LayoutProviderKind::X11 => {
+            // The X server's own layout; never another desktop's interface,
+            // whose name the X11 session may also carry.
+            match wayexpand_backend_x11::X11KeyboardLayout::start() {
+                Ok(layout) => Box::new(X11LayoutProvider(layout)),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the X server's keyboard layout; evdev matching is unavailable");
+                    Box::new(NoLayoutProvider)
+                }
             }
         }
-    } else if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-        Box::new(HyprlandKeyboardLayoutProvider::new())
-    } else if env::var_os("SWAYSOCK").is_some() {
-        // Sway's get_inputs reports layout names, not the effective XKB
-        // rules/model/variant/options, so the keymap itself is taken from
-        // the compositor over Wayland and matched to each keyboard by name.
-        Box::new(sway_layout::SwayKeyboardLayoutProvider::new())
-    } else if is_gnome_session() {
-        Box::new(GnomeKeyboardLayoutProvider::new())
-    } else if compositor == wayexpand_backend_selection::Compositor::KdePlasma {
-        Box::new(KwinKeyboardLayoutProvider::new())
-    } else {
-        // A static fallback is deliberately opt-in and accepts only one XKB
-        // group. It does not claim to follow compositor layout switches or
-        // device-specific maps; those must remain unavailable unless the
-        // operator explicitly supplies the session's known layout.
-        configured_static_provider("this desktop")
+        LayoutProviderKind::Hyprland => Box::new(HyprlandKeyboardLayoutProvider::new()),
+        LayoutProviderKind::Sway => {
+            // Sway's get_inputs reports layout names, not the effective XKB
+            // rules/model/variant/options, so the keymap itself is taken from
+            // the compositor over Wayland and matched to each keyboard by name.
+            Box::new(sway_layout::SwayKeyboardLayoutProvider::new())
+        }
+        LayoutProviderKind::Gnome => Box::new(GnomeKeyboardLayoutProvider::new()),
+        LayoutProviderKind::Kde => Box::new(KwinKeyboardLayoutProvider::new()),
+        LayoutProviderKind::StaticFallback => {
+            // A static fallback is deliberately opt-in and accepts only one XKB
+            // group. It does not claim to follow compositor layout switches or
+            // device-specific maps; those must remain unavailable unless the
+            // operator explicitly supplies the session's known layout.
+            configured_static_provider(compositor.name())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutProviderKind {
+    Hyprland,
+    Sway,
+    Gnome,
+    Kde,
+    X11,
+    Mir,
+    StaticFallback,
+}
+
+fn layout_provider_kind(compositor: wayexpand_backend_selection::Compositor) -> LayoutProviderKind {
+    use wayexpand_backend_selection::Compositor;
+    match compositor {
+        Compositor::Hyprland => LayoutProviderKind::Hyprland,
+        Compositor::Sway => LayoutProviderKind::Sway,
+        Compositor::Gnome => LayoutProviderKind::Gnome,
+        Compositor::KdePlasma => LayoutProviderKind::Kde,
+        Compositor::X11 => LayoutProviderKind::X11,
+        Compositor::Mir => LayoutProviderKind::Mir,
+        Compositor::Cosmic
+        | Compositor::River
+        | Compositor::Wayfire
+        | Compositor::Labwc
+        | Compositor::Niri
+        | Compositor::Unknown => LayoutProviderKind::StaticFallback,
     }
 }
 
@@ -220,14 +249,6 @@ impl KeyboardLayoutProvider for StaticLayoutProvider {
     fn snapshot(&mut self) -> Option<KeyboardLayoutSnapshot> {
         self.0.clone()
     }
-}
-
-fn is_gnome_session() -> bool {
-    env::var("XDG_CURRENT_DESKTOP").ok().is_some_and(|desktop| {
-        desktop
-            .split(':')
-            .any(|part| part.eq_ignore_ascii_case("gnome"))
-    })
 }
 
 /// The X server's layout in an X11 session.
@@ -1440,6 +1461,38 @@ fn valid_options(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_provider_follows_detected_compositor_not_stale_socket_variables() {
+        use wayexpand_backend_selection::Compositor;
+
+        assert_eq!(
+            layout_provider_kind(Compositor::Hyprland),
+            LayoutProviderKind::Hyprland
+        );
+        assert_eq!(
+            layout_provider_kind(Compositor::Sway),
+            LayoutProviderKind::Sway
+        );
+        assert_eq!(
+            layout_provider_kind(Compositor::KdePlasma),
+            LayoutProviderKind::Kde
+        );
+        assert_eq!(
+            layout_provider_kind(Compositor::Mir),
+            LayoutProviderKind::Mir
+        );
+        assert_eq!(
+            layout_provider_kind(Compositor::Unknown),
+            LayoutProviderKind::StaticFallback
+        );
+        // This is intentionally pure: inherited HYPRLAND_INSTANCE_SIGNATURE
+        // and SWAYSOCK values cannot override the already detected session.
+        assert_eq!(
+            layout_provider_kind(Compositor::Gnome),
+            LayoutProviderKind::Gnome
+        );
+    }
 
     #[test]
     fn configured_xkb_fallback_is_explicit_and_single_group() {

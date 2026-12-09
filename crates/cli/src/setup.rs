@@ -115,15 +115,31 @@ pub(crate) fn recommended_setup_backend_with_ibus(
     ibus: impl Into<wayexpand_backend_selection::IbusReadiness>,
     policy: &OrganizationPolicy,
 ) -> SetupRecommendation {
-    match recommended_route(capabilities, ibus, |route| {
+    let route_plan = wayexpand_backend_selection::plan_routes(capabilities, ibus, |route| {
         route_allowed_by_policy(policy, route)
+    });
+    match route_plan.routes.iter().find(|route| {
+        matches!(
+            route.standing,
+            wayexpand_backend_selection::RouteStanding::Recommended
+                | wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
+        )
     }) {
         Some(route) => {
-            let contract = route.contract();
+            let contract = route.contract;
             SetupRecommendation {
                 backend: contract.setup_backend.clone(),
                 label: contract.label.clone(),
-                detail: contract.setup_detail.clone(),
+                detail: if route.standing
+                    == wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
+                {
+                    format!(
+                        "{}; authorize typing when the desktop asks, raw keyboard capture will stay off, then test an expansion",
+                        contract.setup_detail
+                    )
+                } else {
+                    contract.setup_detail.clone()
+                },
             }
         }
         None => SetupRecommendation {
@@ -208,8 +224,7 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
             if !wayexpand_backend_selection::setup_backend_allowed_in(
                 policy,
                 "input-method",
-                capabilities.compositor,
-                capabilities.has_direct_libei_socket,
+                capabilities,
             ) {
                 let pass_through = wayexpand_backend_selection::input_method_pass_through_backend(
                     capabilities.compositor,
@@ -237,6 +252,7 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
                 route.standing,
                 wayexpand_backend_selection::RouteStanding::Available
                     | wayexpand_backend_selection::RouteStanding::Recommended
+                    | wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
                     | wayexpand_backend_selection::RouteStanding::RequiresConsent
             ) {
                 bail!(
@@ -482,6 +498,39 @@ fn verify_route_trial_with_confirmation(
     }
 }
 
+/// Bind successful insertion evidence to the exact daemon and effective
+/// configuration that remain active through the user-visible test.
+fn verify_route_trial_bound(
+    trigger: &str,
+    expected: &crate::setup_service::ExpectedSetupRoute,
+    verify: impl FnOnce(&str) -> Result<crate::commands::debug::DesktopTestResult>,
+) -> Result<crate::setup_transaction::ServedRoute> {
+    let before_response = crate::doctor::status::read_daemon_status()
+        .context("could not identify the active route before its insertion test")?;
+    let before_status = wayexpand_core::DaemonStatus::parse(&before_response);
+    if !crate::setup_service::committed_route_matches(&before_status, expected) {
+        bail!("the active route changed before insertion testing; the previous route remains available");
+    }
+    let before =
+        crate::setup_transaction::ServedRoute::from_status(&before_status).ok_or_else(|| {
+            anyhow::anyhow!("the active daemon identity is incomplete before insertion testing")
+        })?;
+    verify_route_trial(trigger, verify)?;
+    let after_response = crate::doctor::status::read_daemon_status()
+        .context("could not identify the active route after its insertion test")?;
+    let after_status = wayexpand_core::DaemonStatus::parse(&after_response);
+    let after =
+        crate::setup_transaction::ServedRoute::from_status(&after_status).ok_or_else(|| {
+            anyhow::anyhow!("the active daemon identity is incomplete after insertion testing")
+        })?;
+    if !crate::setup_service::committed_route_matches(&after_status, expected)
+        || !before.same_test_runtime_as(&after)
+    {
+        bail!("the daemon or effective configuration changed during the insertion test; the route remains unverified and its previous-route rollback is available");
+    }
+    Ok(after)
+}
+
 /// The marker `wayexpand-evdev.service` requires through
 /// `ConditionPathExists=%h/.config/...`. systemd expands `%h` to the home
 /// directory regardless of `XDG_CONFIG_HOME`, so this path does too.
@@ -591,6 +640,7 @@ fn start_route_service(
 
     let mut transaction =
         RouteTransaction::begin(RouteJournal::new(service, previous, previous_route))?;
+    let mut tested_route = None;
     let result = (|| {
         if let Some(plan) = &environment {
             transaction.record_environment(&plan.previous)?;
@@ -629,13 +679,23 @@ fn start_route_service(
                 anyhow::anyhow!("no bundled harmless tutorial is available for the optional first-run insertion test; the previous route will be restored")
             })?;
             println!("The new route is ready. It will replace the previous route only after a real expansion is confirmed.");
-            verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)
-                .context("restoring the previous route after an unverified setup trial")?;
+            tested_route = Some(
+                verify_route_trial_bound(
+                    trigger,
+                    &expected,
+                    crate::commands::debug::setup_desktop_test,
+                )
+                .context("restoring the previous route after an unverified setup trial")?,
+            );
         }
         Ok(())
     })();
     match result {
-        Ok(()) => match transaction.commit_for_route(&expected, !verify_insertion) {
+        Ok(()) => match transaction.commit_for_route(
+            &expected,
+            !verify_insertion,
+            tested_route.as_ref(),
+        ) {
             CommitOutcome::Committed => {
                 print_enabled(service);
                 Ok(())
@@ -697,11 +757,20 @@ pub(crate) fn expected_setup_route_with_backend(
     expected_backend: Option<&str>,
 ) -> Result<crate::setup_service::ExpectedSetupRoute> {
     let capabilities = wayexpand_backend_selection::probe_capabilities();
+    expected_setup_route_for(source, &capabilities, expected_backend)
+}
+
+pub(crate) fn expected_setup_route_for(
+    source: &str,
+    capabilities: &wayexpand_backend_selection::Capabilities,
+    requested_output: Option<&str>,
+) -> Result<crate::setup_service::ExpectedSetupRoute> {
     let injection = match source {
         "input-method" => "input-method-v2",
-        "evdev" => expected_backend.unwrap_or_else(|| {
-            wayexpand_backend_selection::default_evdev_output(&capabilities).name()
-        }),
+        "evdev" => {
+            wayexpand_backend_selection::resolve_evdev_output(capabilities, requested_output)?
+                .name()
+        }
         _ => bail!("setup cannot resolve expected output for source {source:?}"),
     };
     let backend = wayexpand_backend_selection::injection_status_label(injection);

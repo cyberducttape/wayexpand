@@ -298,8 +298,17 @@ mod tests {
 
     #[test]
     fn expected_login_route_keeps_persisted_uinput_selection() {
+        // Route identity is a pure function of the configured output and the
+        // session capabilities observed at setup. Keep this fixture explicit
+        // so the test does not depend on the CI runner exposing /dev/input.
+        let capabilities = wayexpand_backend_selection::Capabilities {
+            compositor: wayexpand_backend_selection::Compositor::Sway,
+            has_dev_input: true,
+            has_virtual_keyboard: true,
+            ..Default::default()
+        };
         let expected =
-            crate::setup::expected_setup_route_with_backend("evdev", Some("uinput")).unwrap();
+            crate::setup::expected_setup_route_for("evdev", &capabilities, Some("uinput")).unwrap();
         assert_eq!(expected.source, "evdev");
         assert_eq!(expected.backend, "uinput");
         assert_eq!(expected.route_id, "evdev-uinput");

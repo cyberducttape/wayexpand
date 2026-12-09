@@ -817,7 +817,10 @@ fn upgrade_status_distinguishes_current_stale_and_incompatible_daemons() {
         assert_eq!(current["commit_matches"], false);
     } else {
         assert_eq!(current["status"], "current");
-        assert_eq!(current["commit_matches"], true);
+        assert_eq!(
+            current["commit_matches"],
+            crate::build_info::COMMIT != "unknown"
+        );
     }
     assert_eq!(current["compatible"], true);
 
@@ -826,14 +829,18 @@ fn upgrade_status_distinguishes_current_stale_and_incompatible_daemons() {
         "daemon_version": "1.3.2-dev+older-build",
         "status_schema": CONTROL_STATUS_SCHEMA,
     }));
-    let stale_status = if identity_unverified {
+    let stale_identity_unverified = crate::doctor::status::daemon_build_unknown(
+        Some("older-build"),
+        Some("1.3.2-dev+older-build"),
+    );
+    let stale_status = if stale_identity_unverified {
         "unverified"
     } else {
         "restart-required"
     };
     assert_eq!(stale["status"], stale_status);
     assert_eq!(stale["commit_matches"], false);
-    if identity_unverified {
+    if stale_identity_unverified {
         assert!(stale["action"]
             .as_str()
             .unwrap()
@@ -1086,7 +1093,10 @@ fn status_json_matches_documented_stable_contract() {
          terminal_paste_total=0\n\
          terminal_paste_fallbacks_total=0\n\
          terminal_paste_unread_total=0\n\
-         terminal_paste_last_failure=none";
+         terminal_paste_dispatch_window_transfers_total=0\n\
+         terminal_paste_last_failure=none\n\
+         terminal_paste_last_stage=none\n\
+         terminal_paste_target_insertion=unknown";
     let value = status_as_json(daemon_response).unwrap();
     let object = value.as_object().expect("status --json returns an object");
     let contract: serde_json::Value =
@@ -1790,6 +1800,25 @@ fn setup_can_recommend_ibus_when_the_component_is_installed_but_not_loaded_yet()
         &OrganizationPolicy::default(),
     );
     assert_eq!(recommendation.backend, "ibus");
+}
+
+#[test]
+fn setup_recommends_portal_route_after_authorization_when_ibus_is_unavailable() {
+    let capabilities = wayexpand_backend_selection::Capabilities {
+        compositor: wayexpand_backend_selection::Compositor::Gnome,
+        has_input_method_v2: true,
+        ..Default::default()
+    };
+    let recommendation = crate::setup::recommended_setup_backend_with_ibus(
+        &capabilities,
+        false,
+        &OrganizationPolicy::default(),
+    );
+    assert_eq!(recommendation.backend, "input-method");
+    assert!(recommendation.detail.contains("authorize typing"));
+    assert!(recommendation
+        .detail
+        .contains("raw keyboard capture will stay off"));
 }
 
 #[test]

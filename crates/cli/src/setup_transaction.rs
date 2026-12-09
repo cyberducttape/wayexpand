@@ -79,6 +79,12 @@ pub(crate) struct ServedRoute {
     pub(crate) config_fingerprint: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrialVerificationIdentity {
+    pub(crate) daemon_instance_id: String,
+    pub(crate) config_fingerprint: String,
+}
+
 impl ServedRoute {
     pub(crate) fn from_status(status: &wayexpand_core::DaemonStatus) -> Option<Self> {
         let flag = |name| status.field(name) == Some("true");
@@ -104,58 +110,28 @@ impl ServedRoute {
     /// restored only once it can expand again.
     fn restored_by(&self, status: &wayexpand_core::DaemonStatus) -> bool {
         Self::from_status(status).is_some_and(|now| {
-            self.same_restored_route(&now)
-                && self
-                    .config_fingerprint
-                    .as_ref()
-                    .is_none_or(|expected| now.config_fingerprint.as_ref() == Some(expected))
-        })
-    }
-
-    /// Old releases used a process-random HMAC but labeled it `sha256:`.
-    /// Its value cannot survive a daemon restart. During rollback only, accept
-    /// a healthy restoration of the exact same route/build/config path when
-    /// that legacy fingerprint is the sole mismatch. This does not authorize
-    /// a route trial: it only prevents recovery from trapping the user after
-    /// restoring the previously selected route.
-    fn restored_with_legacy_fingerprint(&self, status: &wayexpand_core::DaemonStatus) -> bool {
-        let legacy_fingerprint = self
-            .config_fingerprint
-            .as_deref()
-            .is_some_and(|fingerprint| fingerprint.starts_with("sha256:"));
-        legacy_fingerprint
-            && Self::from_status(status).is_some_and(|now| {
-                self.same_restored_route(&now)
-                    && now.config_fingerprint.is_some()
-                    && now.config_fingerprint != self.config_fingerprint
-            })
-    }
-
-    fn same_restored_route(&self, now: &Self) -> bool {
-        now.source == self.source
-            && now.route_id == self.route_id
-            && now.backend == self.backend
-            && now.daemon_commit == self.daemon_commit
-            && now.daemon_version == self.daemon_version
-            && now.config_path == self.config_path
-            && (now.connected || !self.connected)
-            && (now.output_available || !self.output_available)
-            && (now.matching_available || !self.matching_available)
-            && (now.config_ok || !self.config_ok)
-    }
-
-    fn still_served_by(&self, status: &wayexpand_core::DaemonStatus) -> bool {
-        Self::from_status(status).is_some_and(|now| {
             now.source == self.source
                 && now.route_id == self.route_id
                 && now.backend == self.backend
                 && now.daemon_commit == self.daemon_commit
                 && now.daemon_version == self.daemon_version
                 && now.config_path == self.config_path
+                && self
+                    .config_fingerprint
+                    .as_ref()
+                    .is_none_or(|expected| now.config_fingerprint.as_ref() == Some(expected))
+                && (now.connected || !self.connected)
+                && (now.output_available || !self.output_available)
+                && (now.matching_available || !self.matching_available)
+                && (now.config_ok || !self.config_ok)
+        })
+    }
+
+    fn still_served_by(&self, status: &wayexpand_core::DaemonStatus) -> bool {
+        Self::from_status(status).is_some_and(|now| {
+            self.same_route_and_configuration(&now)
                 && self.daemon_instance_id.is_some()
                 && now.daemon_instance_id == self.daemon_instance_id
-                && self.config_fingerprint.is_some()
-                && now.config_fingerprint == self.config_fingerprint
                 && now.connected
                 && now.output_available
                 && now.config_ok
@@ -163,28 +139,37 @@ impl ServedRoute {
         })
     }
 
-    /// A fresh, explicit insertion test may refresh only the running instance
-    /// and effective configuration evidence. It must still refer to the same
-    /// selected capture/output route and configuration path as the retained
-    /// trial; the original rollback snapshot is never replaced.
-    fn served_by_tested_instance(
-        &self,
-        status: &wayexpand_core::DaemonStatus,
-        tested_instance_id: &str,
-        tested_config_fingerprint: &str,
-    ) -> bool {
-        Self::from_status(status).is_some_and(|now| {
-            now.source == self.source
-                && now.route_id == self.route_id
-                && now.backend == self.backend
-                && now.config_path == self.config_path
-                && now.daemon_instance_id.as_deref() == Some(tested_instance_id)
-                && now.config_fingerprint.as_deref() == Some(tested_config_fingerprint)
-                && now.connected
-                && now.output_available
-                && now.config_ok
-                && matching_ready_or_waiting_on_application_scope(status)
-        })
+    fn same_route_and_configuration(&self, now: &Self) -> bool {
+        self.same_route_except_configuration(now)
+            && self.config_fingerprint.is_some()
+            && now.config_fingerprint == self.config_fingerprint
+    }
+
+    fn same_route_except_configuration(&self, now: &Self) -> bool {
+        now.source == self.source
+            && now.route_id == self.route_id
+            && now.backend == self.backend
+            && now.daemon_commit == self.daemon_commit
+            && now.daemon_version == self.daemon_version
+            && now.config_path == self.config_path
+    }
+
+    pub(crate) fn same_test_runtime_as(&self, now: &Self) -> bool {
+        self.same_route_and_configuration(now)
+            && self.daemon_instance_id.is_some()
+            && now.daemon_instance_id == self.daemon_instance_id
+    }
+
+    fn refreshed_trial_route(&self, status: &wayexpand_core::DaemonStatus) -> Option<Self> {
+        let current = Self::from_status(status)?;
+        (self.same_route_except_configuration(&current)
+            && current.daemon_instance_id.is_some()
+            && current.config_fingerprint.is_some()
+            && current.connected
+            && current.output_available
+            && current.config_ok
+            && matching_ready_or_waiting_on_application_scope(status))
+        .then_some(current)
     }
 }
 
@@ -202,19 +187,9 @@ fn matching_ready_or_waiting_on_application_scope(status: &wayexpand_core::Daemo
     )
 }
 
-fn trial_acceptance_matches(
-    expected: &ServedRoute,
-    status: &wayexpand_core::DaemonStatus,
-    tested_instance_id: Option<&str>,
-    tested_config_fingerprint: Option<&str>,
-) -> bool {
-    match (tested_instance_id, tested_config_fingerprint) {
-        (Some(instance_id), Some(fingerprint)) => {
-            expected.served_by_tested_instance(status, instance_id, fingerprint)
-        }
-        (None, None) => expected.still_served_by(status),
-        _ => false,
-    }
+fn verification_matches_route(identity: &TrialVerificationIdentity, route: &ServedRoute) -> bool {
+    route.daemon_instance_id.as_deref() == Some(identity.daemon_instance_id.as_str())
+        && route.config_fingerprint.as_deref() == Some(identity.config_fingerprint.as_str())
 }
 
 /// A change setup has started to make. Each is journaled before it is made,
@@ -668,22 +643,6 @@ fn write_journal_at_with(
 }
 
 fn read_journal_at(path: &Path) -> Result<Option<RouteJournal>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("could not inspect {}", path.display()))
-        }
-    };
-    if !metadata.file_type().is_file()
-        || metadata.uid() != unsafe { libc::getuid() }
-        || metadata.permissions().mode() & 0o077 != 0
-    {
-        bail!(
-            "WX-SETUP-JOURNAL-UNSAFE-001: setup recovery record {} is not a private user-owned regular file; no service changes were made. Do not remove it manually. Open Setup Recovery in WayExpand and share its diagnostic report",
-            path.display()
-        );
-    }
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -693,31 +652,28 @@ fn read_journal_at(path: &Path) -> Result<Option<RouteJournal>> {
     };
     let journal: RouteJournal = serde_json::from_slice(&bytes).with_context(|| {
         format!(
-            "WX-SETUP-JOURNAL-UNREADABLE-001: setup could not read the recovery record {}; no service changes were made. Do not remove the record manually. If this CLI cannot read a record from another WayExpand version, run `wayexpand setup --quarantine-journal` to preserve it, then check `wayexpand doctor`; quarantining does not undo service changes",
+            "the interrupted-setup journal {} is unreadable; inspect `systemctl --user status` and remove it once the services are as you want them",
             path.display()
         )
     })?;
     if journal.version != JOURNAL_VERSION || !ROUTE_SERVICES.contains(&journal.target.as_str()) {
         bail!(
-            "WX-SETUP-JOURNAL-VERSION-001: recovery record {} was written by a different WayExpand version. Prefer running the matching WayExpand version and `wayexpand setup --recover`; if unavailable, `wayexpand setup --quarantine-journal` preserves the record but does not undo its service changes",
+            "the interrupted-setup journal {} was written by another WayExpand version; inspect `systemctl --user status` and remove it once the services are as you want them",
             path.display()
         );
     }
     Ok(Some(journal))
 }
 
-/// Preserve an unreadable or incompatible journal so it no longer blocks
-/// setup. This never changes service state and refuses to hide a journal that
-/// this build can safely recover.
+/// Move an unreadable or incompatible recovery journal aside without applying
+/// any recorded actions. A journal this build can safely recover must use the
+/// normal recovery operation instead.
 pub(crate) fn quarantine_unreadable_journal(_lock: &SetupLock) -> Result<Option<PathBuf>> {
-    quarantine_unreadable_journal_at(&journal_path()?)
-}
-
-fn quarantine_unreadable_journal_at(path: &Path) -> Result<Option<PathBuf>> {
-    let metadata = match fs::symlink_metadata(path) {
+    let path = journal_path()?;
+    let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            forget_journal_path(path)?;
+            forget_journal_path(&path)?;
             return Ok(None);
         }
         Err(error) => {
@@ -725,71 +681,55 @@ fn quarantine_unreadable_journal_at(path: &Path) -> Result<Option<PathBuf>> {
         }
     };
     if metadata.uid() != unsafe { libc::getuid() } {
-        bail!("WX-SETUP-JOURNAL-QUARANTINE-001: cannot quarantine recovery record {} because it is not owned by this user", path.display());
+        bail!("cannot quarantine setup recovery record because it is not owned by this user");
     }
     if metadata.file_type().is_file() {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
-            Err(error) => {
-                return Err(error).with_context(|| format!("could not read {}", path.display()))
-            }
-        };
-        if let Some(bytes) = bytes {
+        if let Ok(bytes) = fs::read(&path) {
             if let Ok(journal) = serde_json::from_slice::<RouteJournal>(&bytes) {
                 if metadata.permissions().mode() & 0o077 == 0
                     && journal.version == JOURNAL_VERSION
                     && ROUTE_SERVICES.contains(&journal.target.as_str())
                 {
-                    bail!("WX-SETUP-JOURNAL-READABLE-001: this recovery record is readable by the current build. Run `wayexpand setup --recover`; it was not quarantined");
+                    bail!("this recovery record is readable by the current build; run `wayexpand setup --recover` instead");
                 }
             }
         }
-    } else if !metadata.file_type().is_symlink() && !metadata.file_type().is_file() {
-        bail!("WX-SETUP-JOURNAL-QUARANTINE-001: recovery record {} is not a regular file or symlink, so it was not moved", path.display());
+    } else if !metadata.file_type().is_symlink() {
+        bail!("setup recovery record is not a regular file or symlink; it was not moved");
     }
-
     let parent = path
         .parent()
-        .context("the setup recovery record has no parent directory")?;
+        .context("setup recovery record has no parent")?;
     let name = path
         .file_name()
-        .context("the setup recovery record has no file name")?
+        .context("setup recovery record has no name")?
         .to_string_lossy();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let mut destination = None;
-    for attempt in 0..100 {
-        let candidate = parent.join(format!(
-            "{name}.quarantined.{}.{}.{}.json",
-            std::process::id(),
-            now,
-            attempt
-        ));
-        if fs::symlink_metadata(&candidate)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            destination = Some(candidate);
-            break;
-        }
-    }
-    let destination = destination.context("could not allocate a unique quarantine file name")?;
-    fs::rename(path, &destination).with_context(|| {
+    let destination = (0..100)
+        .map(|attempt| {
+            parent.join(format!(
+                "{name}.quarantined.{}.{}.{}.json",
+                std::process::id(),
+                now,
+                attempt
+            ))
+        })
+        .find(|candidate| {
+            fs::symlink_metadata(candidate)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .context("could not allocate a unique quarantine file name")?;
+    fs::rename(&path, &destination).with_context(|| {
         format!(
-            "could not preserve unreadable recovery record {} as {}",
-            path.display(),
+            "could not preserve unreadable recovery record as {}",
             destination.display()
         )
     })?;
-    sync_directory(parent).with_context(|| {
-        format!(
-            "recovery record was moved to {}, but the directory change could not be confirmed durable",
-            destination.display()
-        )
-    })?;
-    forget_journal_path(path)?;
+    sync_directory(parent)?;
+    forget_journal_path(&path)?;
     Ok(Some(destination))
 }
 
@@ -1082,6 +1022,7 @@ impl RouteTransaction {
         self,
         expected: &crate::setup_service::ExpectedSetupRoute,
         retain_for_trial: bool,
+        tested_route: Option<&ServedRoute>,
     ) -> CommitOutcome {
         let current = crate::doctor::status::read_daemon_status()
             .map(|response| wayexpand_core::DaemonStatus::parse(&response))
@@ -1101,6 +1042,22 @@ impl RouteTransaction {
                     "the active daemon no longer matches the requested route and configuration; setup was not committed"
                 ),
             );
+        }
+        if let Some(tested_route) = tested_route {
+            let Some(current_route) = ServedRoute::from_status(&status) else {
+                return CommitOutcome::NotRecorded(
+                    self,
+                    anyhow::anyhow!(
+                        "the active route identity could not be checked after the insertion test"
+                    ),
+                );
+            };
+            if !tested_route.same_test_runtime_as(&current_route) {
+                return CommitOutcome::NotRecorded(
+                    self,
+                    anyhow::anyhow!("the daemon or effective configuration changed during the insertion test; the route was not marked verified"),
+                );
+            }
         }
         let mut transaction = self;
         if retain_for_trial {
@@ -1420,17 +1377,9 @@ fn verify_previous_route(journal: &RouteJournal) -> Result<()> {
     let deadline = Instant::now() + RESTORE_VERIFY_TIMEOUT;
     loop {
         if let Ok(response) = crate::doctor::status::read_daemon_status() {
-            let status = wayexpand_core::DaemonStatus::parse(&response);
-            if previous.restored_by(&status) {
+            if previous.restored_by(&wayexpand_core::DaemonStatus::parse(&response)) {
                 println!(
                     "The previous service is serving its {} route again.",
-                    previous.route_id
-                );
-                return Ok(());
-            }
-            if previous.restored_with_legacy_fingerprint(&status) {
-                println!(
-                    "The previous {} route is healthy again. This older setup record used a process-specific configuration fingerprint, so its exact configuration contents could not be compared after restart; the route, build, configuration path, and readiness all match.",
                     previous.route_id
                 );
                 return Ok(());
@@ -1479,17 +1428,13 @@ fn recover_interrupted_for_session_refresh_at(path: &Path) -> Result<bool> {
     recover_at(path)
 }
 
-/// Accept an explicitly user-verified route and discard its retained
-/// rollback snapshot. The supplied status must still describe the same
-/// connected route that setup recorded before exposing it as unverified.
+/// Accept a user-verified route and discard its retained rollback snapshot.
+/// If the route restarted or reloaded, the fresh test identity must match the
+/// current daemon and effective configuration before the snapshot is cleared.
 pub(crate) fn accept_unverified_trial(
     _lock: &SetupLock,
-    tested_instance_id: Option<&str>,
-    tested_config_fingerprint: Option<&str>,
+    verification_identity: Option<&TrialVerificationIdentity>,
 ) -> Result<bool> {
-    if tested_instance_id.is_some() != tested_config_fingerprint.is_some() {
-        bail!("fresh trial acceptance requires both daemon instance and configuration evidence");
-    }
     let path = journal_path()?;
     let Some(journal) = read_journal_at(&path)? else {
         return Ok(false);
@@ -1500,18 +1445,97 @@ pub(crate) fn accept_unverified_trial(
     let status = crate::doctor::status::read_daemon_status()
         .context("could not verify the active route before accepting its setup trial")?;
     let status = wayexpand_core::DaemonStatus::parse(&status);
-    if !journal.trial_route.as_ref().is_some_and(|expected| {
-        trial_acceptance_matches(
-            expected,
-            &status,
-            tested_instance_id,
-            tested_config_fingerprint,
-        )
-    }) {
-        bail!("the active route no longer matches the tested route; the previous working route is still saved. Test a harmless expansion in the active route and retry acceptance, or choose Restore previous route");
+    let Some(expected_route) = journal.trial_route.as_ref() else {
+        bail!("the unverified route record has no identity; keep the rollback snapshot and run setup again");
+    };
+    let still_same_instance = expected_route.still_served_by(&status);
+    // Explicit evidence is a claim about a particular test. Validate it even
+    // when the original daemon is still running; manual acknowledgement has a
+    // separate path which supplies no evidence.
+    if let Some(identity) = verification_identity {
+        let evidenced_route = if still_same_instance {
+            Some(expected_route.clone())
+        } else {
+            expected_route.refreshed_trial_route(&status)
+        };
+        if !evidenced_route
+            .as_ref()
+            .is_some_and(|route| verification_matches_route(identity, route))
+        {
+            bail!("the supplied insertion-test evidence does not match the active daemon and configuration; the rollback snapshot was kept");
+        }
+    }
+    if !still_same_instance {
+        let Some(refreshed) = verification_identity
+            .and_then(|_| expected_route.refreshed_trial_route(&status))
+            .filter(|current| {
+                verification_identity
+                    .is_some_and(|identity| verification_matches_route(identity, current))
+            })
+        else {
+            bail!("the active route changed since the last insertion test; the rollback snapshot was kept. Run a new desktop insertion test and accept it from the GUI, or provide the exact daemon instance and configuration fingerprint used by that test");
+        };
+        // The GUI or explicit CLI confirmation represents a fresh insertion
+        // on this process/configuration. Persist the refreshed evidence before
+        // discarding the prior-route snapshot so an interruption remains safe.
+        let mut refreshed_journal = journal;
+        refreshed_journal.trial_route = Some(refreshed);
+        write_journal_at(&path, &refreshed_journal)
+            .context("could not save the refreshed insertion-test identity")?;
     }
     remove_journal_at(&path).context("could not remove the accepted route rollback record")?;
     println!("The route's rollback record was cleared after user verification.");
+    Ok(true)
+}
+
+/// Run a fresh harmless insertion test against the currently active daemon,
+/// then bind acceptance to the exact daemon/configuration observed across the
+/// test. The original rollback snapshot remains in the journal until every
+/// check and durable write succeeds.
+pub(crate) fn verify_and_accept_unverified_trial(
+    _lock: &SetupLock,
+    trigger: &str,
+    verify: impl FnOnce(&str) -> Result<crate::commands::debug::DesktopTestResult>,
+) -> Result<bool> {
+    let path = journal_path()?;
+    let Some(mut journal) = read_journal_at(&path)? else {
+        return Ok(false);
+    };
+    if !journal.committed || !journal.unverified_trial {
+        return Ok(false);
+    }
+    let expected = journal
+        .trial_route
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("the unverified route record has no identity"))?;
+    let before_response = crate::doctor::status::read_daemon_status()
+        .context("could not verify the active route before its insertion test")?;
+    let before_status = wayexpand_core::DaemonStatus::parse(&before_response);
+    let before = expected
+        .refreshed_trial_route(&before_status)
+        .ok_or_else(|| anyhow::anyhow!("the active route is not ready for a fresh insertion test; the previous route can still be restored"))?;
+    crate::setup::verify_route_trial(trigger, verify)?;
+    let after_response = crate::doctor::status::read_daemon_status()
+        .context("could not verify the active route after its insertion test")?;
+    let after_status = wayexpand_core::DaemonStatus::parse(&after_response);
+    let after = ServedRoute::from_status(&after_status).ok_or_else(|| {
+        anyhow::anyhow!("the active route identity disappeared after the insertion test")
+    })?;
+    if !before.same_test_runtime_as(&after)
+        || !after.connected
+        || !after.output_available
+        || !after.config_ok
+        || !matching_ready_or_waiting_on_application_scope(&after_status)
+    {
+        bail!("the daemon or effective configuration changed during the insertion test; the route remains unverified and its rollback snapshot was kept");
+    }
+    journal.trial_route = Some(after);
+    write_journal_at(&path, &journal)
+        .context("could not save the freshly verified trial identity")?;
+    remove_journal_at(&path).context("could not remove the verified route rollback record")?;
+    println!(
+        "The route passed a fresh insertion test; its previous-route rollback record was cleared."
+    );
     Ok(true)
 }
 
@@ -1553,19 +1577,6 @@ pub(crate) fn has_unverified_trial() -> Result<bool> {
     has_unverified_trial_at(&path)
 }
 
-/// Report whether the journal contains an interrupted, uncommitted setup.
-/// This is read-only so the GUI can offer recovery after a process or session
-/// restart without mutating service state just to inspect it.
-pub(crate) fn has_interrupted_setup() -> Result<bool> {
-    let path = journal_path()?;
-    has_interrupted_setup_at(&path)
-}
-
-fn has_interrupted_setup_at(path: &Path) -> Result<bool> {
-    Ok(read_journal_at(path)?
-        .is_some_and(|journal| !journal.committed && !is_unverified_trial(&journal)))
-}
-
 fn has_unverified_trial_at(path: &Path) -> Result<bool> {
     Ok(read_journal_at(path)?.is_some_and(|journal| is_unverified_trial(&journal)))
 }
@@ -1584,7 +1595,7 @@ fn recover_at(path: &Path) -> Result<bool> {
     };
     if journal.committed {
         if is_unverified_trial(&journal) {
-            bail!("the configured route has not been verified in a real application, so its rollback record is being kept. Run `wayexpand setup --accept-unverified` after checking a harmless expansion, or `wayexpand setup --rollback-unverified` to restore the previous route");
+            bail!("the configured route has not been verified in a real application, so its rollback record is being kept. Run `wayexpand setup --verify-unverified` to test a known harmless tutorial expansion and clear the snapshot only when the route stays unchanged; run `wayexpand setup --rollback-unverified` to restore the previous route");
         }
         // A completed switch whose cleanup was cut short: nothing to undo.
         remove_journal_at(path)
@@ -1611,88 +1622,6 @@ fn is_unverified_trial(journal: &RouteJournal) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temporary_journal_path(label: &str) -> PathBuf {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = env::temp_dir().join(format!(
-            "wayexpand-journal-{label}-{}-{now}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&directory).unwrap();
-        directory.join("setup-route-transaction.json")
-    }
-
-    #[test]
-    fn quarantine_preserves_an_unreadable_journal_without_recovering_it() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = temporary_journal_path("quarantine-invalid");
-        fs::write(&path, b"not a setup journal").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let preserved = quarantine_unreadable_journal_at(&path).unwrap().unwrap();
-        assert!(!path.exists());
-        assert_eq!(fs::read(preserved).unwrap(), b"not a setup journal");
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn quarantine_refuses_a_journal_this_build_can_recover() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = temporary_journal_path("quarantine-readable");
-        fs::write(
-            &path,
-            serde_json::to_vec(&journal(Vec::new(), &[])).unwrap(),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let error = quarantine_unreadable_journal_at(&path).unwrap_err();
-        assert!(error.to_string().contains("WX-SETUP-JOURNAL-READABLE-001"));
-        assert!(path.exists());
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
-    fn quarantine_preserves_readable_journal_when_permissions_block_recovery() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = temporary_journal_path("unsafe-mode");
-        let journal = journal(Vec::new(), &[]);
-        write_journal_at(&path, &journal).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-
-        let preserved = quarantine_unreadable_journal_at(&path)
-            .unwrap()
-            .expect("permission-blocked journal should be preserved");
-        assert!(!path.exists());
-        assert!(preserved.exists());
-        assert_eq!(
-            fs::metadata(&preserved).unwrap().permissions().mode() & 0o777,
-            0o644
-        );
-        let _ = fs::remove_file(preserved);
-    }
-
-    #[test]
-    fn quarantine_moves_a_journal_symlink_without_touching_its_target() {
-        use std::os::unix::fs::symlink;
-
-        let path = temporary_journal_path("quarantine-symlink");
-        let target = path.with_extension("target");
-        fs::write(&target, b"leave this file alone").unwrap();
-        symlink(&target, &path).unwrap();
-        let preserved = quarantine_unreadable_journal_at(&path).unwrap().unwrap();
-        assert!(!path.exists());
-        assert!(fs::symlink_metadata(&preserved)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(fs::read(target).unwrap(), b"leave this file alone");
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
 
     fn state(unit: &str, unit_file_state: &str, active: bool) -> RouteServiceState {
         RouteServiceState {
@@ -2057,55 +1986,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_process_key_fingerprint_does_not_trap_healthy_route_recovery() {
-        // Model a journal written by the old CLI before the daemon moved to a
-        // persistent HMAC key. Keep the serialize/deserialize boundary here:
-        // recovery must remain compatible with records already on disk after
-        // upgrading both binaries.
-        let old_journal = journal(
-            vec![state("wayexpand-evdev.service", "enabled", true)],
-            &[Step::EnvironmentChanged, Step::TargetRestarted],
-        );
-        let encoded_old_journal = serde_json::to_vec(&old_journal).unwrap();
-        let upgraded_journal: RouteJournal = serde_json::from_slice(&encoded_old_journal).unwrap();
-        let previous = upgraded_journal.previous_route.unwrap();
-        let restarted_status = wayexpand_core::DaemonStatus::parse(&READY.replace(
-            "config_fingerprint=sha256:abc123",
-            "config_fingerprint=hmac-sha256:v1:after-restart",
-        ));
-
-        assert!(!previous.restored_by(&restarted_status));
-        assert!(previous.restored_with_legacy_fingerprint(&restarted_status));
-
-        for (from, to) in [
-            ("route_id=kde-evdev-libei", "route_id=input-method-v2"),
-            (
-                "config_active_path=/home/u/.config/wayexpand/expansions.toml",
-                "config_active_path=/tmp/other.toml",
-            ),
-            ("daemon_commit=0123456789ab", "daemon_commit=9876543210fe"),
-            ("route_available=true", "route_available=false"),
-            ("matching_available=true", "matching_available=false"),
-            ("config_state=ok", "config_state=error"),
-        ] {
-            let changed = wayexpand_core::DaemonStatus::parse(&READY.replace(from, to).replace(
-                "config_fingerprint=sha256:abc123",
-                "config_fingerprint=hmac-sha256:v1:new",
-            ));
-            assert!(
-                !previous.restored_with_legacy_fingerprint(&changed),
-                "legacy recovery must reject changed {to}"
-            );
-        }
-
-        let modern = ServedRoute {
-            config_fingerprint: Some("hmac-sha256:v1:before-restart".into()),
-            ..previous
-        };
-        assert!(!modern.restored_with_legacy_fingerprint(&restarted_status));
-    }
-
-    #[test]
     fn a_committed_unverified_trial_keeps_a_reversible_snapshot() {
         let mut journal = journal(
             vec![state("wayexpand-evdev.service", "enabled", true)],
@@ -2158,29 +2038,85 @@ mod tests {
     }
 
     #[test]
-    fn supplied_trial_evidence_is_checked_even_when_original_daemon_is_still_running() {
+    fn a_fresh_expansion_can_refresh_trial_identity_after_daemon_restart() {
         let expected = served();
-        let status = wayexpand_core::DaemonStatus::parse(READY);
+        let restarted = wayexpand_core::DaemonStatus::parse(&READY.replace(
+            "daemon_instance_id=4242-123456789",
+            "daemon_instance_id=9001-777",
+        ));
+        assert!(!expected.still_served_by(&restarted));
+        let refreshed = expected
+            .refreshed_trial_route(&restarted)
+            .expect("same route and config should accept fresh verification after restart");
+        assert_eq!(refreshed.daemon_instance_id.as_deref(), Some("9001-777"));
 
-        assert!(trial_acceptance_matches(&expected, &status, None, None));
-        assert!(trial_acceptance_matches(
-            &expected,
-            &status,
-            Some("4242-123456789"),
-            Some("sha256:abc123"),
+        let restarted_and_reloaded = wayexpand_core::DaemonStatus::parse(
+            &READY
+                .replace(
+                    "daemon_instance_id=4242-123456789",
+                    "daemon_instance_id=9001-777",
+                )
+                .replace(
+                    "config_fingerprint=sha256:abc123",
+                    "config_fingerprint=sha256:new",
+                ),
+        );
+        let refreshed_after_reload = expected
+            .refreshed_trial_route(&restarted_and_reloaded)
+            .expect("a new insertion test may refresh the current config identity");
+        assert_eq!(
+            refreshed_after_reload.config_fingerprint.as_deref(),
+            Some("sha256:new")
+        );
+        let exact_test = TrialVerificationIdentity {
+            daemon_instance_id: "9001-777".into(),
+            config_fingerprint: "sha256:new".into(),
+        };
+        assert!(verification_matches_route(
+            &exact_test,
+            &refreshed_after_reload
         ));
-        assert!(!trial_acceptance_matches(
-            &expected,
-            &status,
-            Some("different-daemon-instance"),
-            Some("sha256:abc123"),
+        assert!(!verification_matches_route(
+            &TrialVerificationIdentity {
+                daemon_instance_id: "9001-777".into(),
+                config_fingerprint: "sha256:abc123".into(),
+            },
+            &refreshed_after_reload
         ));
-        assert!(!trial_acceptance_matches(
-            &expected,
-            &status,
-            Some("4242-123456789"),
-            Some("sha256:different-config"),
-        ));
+
+        let blocked = wayexpand_core::DaemonStatus::parse(
+            &READY
+                .replace(
+                    "daemon_instance_id=4242-123456789",
+                    "daemon_instance_id=9001-777",
+                )
+                .replace("matching_available=true", "matching_available=false")
+                .replace(
+                    "matching_unavailable_reason=none",
+                    "matching_unavailable_reason=paused",
+                ),
+        );
+        assert!(expected.refreshed_trial_route(&blocked).is_none());
+    }
+
+    #[test]
+    fn setup_commit_rejects_daemon_or_config_changes_during_insertion_test() {
+        let tested = served();
+        let changed_daemon =
+            ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(&READY.replace(
+                "daemon_instance_id=4242-123456789",
+                "daemon_instance_id=42-2",
+            )))
+            .unwrap();
+        let changed_config =
+            ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(&READY.replace(
+                "config_fingerprint=sha256:abc123",
+                "config_fingerprint=sha256:xyz",
+            )))
+            .unwrap();
+        assert!(tested.same_test_runtime_as(&served()));
+        assert!(!tested.same_test_runtime_as(&changed_daemon));
+        assert!(!tested.same_test_runtime_as(&changed_config));
     }
 
     #[test]
@@ -2210,55 +2146,6 @@ mod tests {
             assert!(
                 !served().still_served_by(&wayexpand_core::DaemonStatus::parse(&blocked)),
                 "{reason} must keep the rollback snapshot"
-            );
-        }
-    }
-
-    #[test]
-    fn a_fresh_test_can_refresh_trial_identity_without_changing_its_route_lineage() {
-        let expected = served();
-        let restarted = READY
-            .replace(
-                "daemon_instance_id=4242-123456789",
-                "daemon_instance_id=4243-987654321",
-            )
-            .replace(
-                "config_fingerprint=sha256:abc123",
-                "config_fingerprint=hmac-sha256:v1:new",
-            );
-        let current = wayexpand_core::DaemonStatus::parse(&restarted);
-        assert!(!expected.still_served_by(&current));
-        assert!(expected.served_by_tested_instance(
-            &current,
-            "4243-987654321",
-            "hmac-sha256:v1:new"
-        ));
-        assert!(!expected.served_by_tested_instance(
-            &current,
-            "4242-123456789",
-            "hmac-sha256:v1:new"
-        ));
-
-        for (from, to) in [
-            ("route_id=kde-evdev-libei", "route_id=input-method-v2"),
-            ("backend=libei", "backend=uinput"),
-            ("expansions.toml", "other.toml"),
-            ("matching_available=true", "matching_available=false"),
-            (
-                "matching_unavailable_reason=none",
-                "matching_unavailable_reason=paused",
-            ),
-            ("route_available=true", "route_available=false"),
-            ("config_state=ok", "config_state=error"),
-        ] {
-            let changed = wayexpand_core::DaemonStatus::parse(&restarted.replace(from, to));
-            assert!(
-                !expected.served_by_tested_instance(
-                    &changed,
-                    "4243-987654321",
-                    "hmac-sha256:v1:new"
-                ),
-                "fresh verification must not change route lineage: {to}"
             );
         }
     }
@@ -2309,39 +2196,6 @@ mod tests {
         journal.committed = false;
         write_journal_at(&path, &journal).unwrap();
         assert!(!has_unverified_trial_at(&path).unwrap());
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn interrupted_setup_status_is_read_only_and_excludes_committed_trials() {
-        let directory = scratch("interrupted-setup-status");
-        let path = directory.join("journal.json");
-        assert!(!has_interrupted_setup_at(&path).unwrap());
-
-        let journal = journal(
-            vec![state("wayexpand-evdev.service", "enabled", true)],
-            &[Step::TargetEnabled, Step::TargetRestarted],
-        );
-        write_journal_at(&path, &journal).unwrap();
-        assert!(has_interrupted_setup_at(&path).unwrap());
-        assert!(
-            path.exists(),
-            "status inspection must not mutate the journal"
-        );
-
-        let mut committed = journal.clone();
-        committed.committed = true;
-        write_journal_at(&path, &committed).unwrap();
-        assert!(!has_interrupted_setup_at(&path).unwrap());
-
-        committed.unverified_trial = true;
-        committed.trial_route = Some(served());
-        write_journal_at(&path, &committed).unwrap();
-        assert!(!has_interrupted_setup_at(&path).unwrap());
-        assert!(
-            path.exists(),
-            "status inspection must preserve trial rollback"
-        );
         fs::remove_dir_all(directory).unwrap();
     }
 

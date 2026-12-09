@@ -16,6 +16,7 @@ mod backend;
 mod capabilities;
 mod clipboard_policy;
 mod config;
+mod config_identity;
 mod daemon_client;
 mod daemon_status;
 mod engine;
@@ -71,6 +72,7 @@ pub use config::{
     DEFAULT_IBUS_COMMIT_MAX_CHARS, DEFAULT_KEYSTROKE_MAX_CHARS, MAX_IBUS_COMMIT_MAX_CHARS,
     MAX_KEYSTROKE_MAX_CHARS, PROCESS_EXECUTABLE_APP_ID_PREFIX, PROCESS_NAME_APP_ID_PREFIX,
 };
+pub use config_identity::config_fingerprint;
 pub use daemon_client::{
     parse_insert_scheduled_id, DaemonClient, DaemonClientError, DaemonFocus, DaemonOperation,
     InsertDelivery, InsertFailure,

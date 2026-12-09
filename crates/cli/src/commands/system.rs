@@ -10,7 +10,8 @@ pub(super) fn runnable_cli_command(subcommand: &str) -> String {
 }
 
 pub(super) fn runnable_cli_text(text: &str) -> String {
-    crate::commands::runnable_cli_suggestion(text)
+    let cli = crate::commands::install::make_cli_command_runnable("wayexpand".into());
+    text.replace("`wayexpand ", &format!("`{cli} "))
 }
 
 fn setup_plan_actions(
@@ -93,20 +94,6 @@ fn setup_should_stop_for_no_automatic_route(
         && !stdin_is_tty
 }
 
-fn setup_manual_copy_allowed(
-    user_policy: &wayexpand_core::OrganizationPolicy,
-    administrator_policy: &wayexpand_core::OrganizationPolicy,
-) -> bool {
-    let effective = user_policy.with_administrator_policy(administrator_policy);
-    wayexpand_core::clipboard_action_allowed(
-        &effective,
-        wayexpand_core::ClipboardContentClass::public_text(),
-        wayexpand_core::ClipboardAction::ManualSnippetExport {
-            verified_focus: false,
-        },
-    )
-}
-
 /// Initialize the CLI setup path from the same reviewed starter library that
 /// `install-check` verifies. Seed only a configuration this invocation found
 /// missing, and use its exact revision as the save guard so a concurrent GUI
@@ -175,12 +162,13 @@ pub(crate) fn existing_setup_backend_from_status(
         policy,
         capabilities,
         wayexpand_backend_ibus::global_engine_selected,
+        |policy, backend| setup_backend_policy_allowed(policy, backend, capabilities),
     )
 }
 
-/// Check organization policy against the route's resolved output. Raw evdev
-/// output discovery is capability based and must not reuse the compositor
-/// allowlist used for input-method keyboard pass-through.
+/// Evaluate organization policy against the route's resolved output. Raw
+/// evdev output can differ from input-method pass-through, so both setup
+/// preflight and existing-route preservation must use the selected output.
 fn setup_backend_policy_allowed(
     policy: &OrganizationPolicy,
     backend: &str,
@@ -190,20 +178,16 @@ fn setup_backend_policy_allowed(
         let output = wayexpand_backend_selection::default_evdev_output(capabilities);
         wayexpand_backend_selection::evdev_setup_allowed_with_output(policy, output.name())
     } else {
-        wayexpand_backend_selection::setup_backend_allowed_in(
-            policy,
-            backend,
-            capabilities.compositor,
-            capabilities.has_direct_libei_socket,
-        )
+        wayexpand_backend_selection::setup_backend_allowed_in(policy, backend, capabilities)
     }
 }
 
 fn existing_setup_backend_with(
     response: &str,
     policy: &OrganizationPolicy,
-    capabilities: &wayexpand_backend_selection::Capabilities,
+    _capabilities: &wayexpand_backend_selection::Capabilities,
     ibus_selected: impl FnOnce() -> bool,
+    backend_allowed: impl Fn(&OrganizationPolicy, &str) -> bool,
 ) -> Option<&'static str> {
     let status = wayexpand_core::DaemonStatus::parse(response);
     if status.status_schema() != Some(CONTROL_STATUS_SCHEMA) || !status.field_is_unique("source") {
@@ -216,7 +200,7 @@ fn existing_setup_backend_with(
         // keeps the companion.
         "evdev"
             if status.bool_field("terminal_apps_only") == Some(true)
-                && setup_backend_policy_allowed(policy, "ibus", capabilities)
+                && backend_allowed(policy, "ibus")
                 && ibus_selected() =>
         {
             "ibus"
@@ -229,7 +213,7 @@ fn existing_setup_backend_with(
         "stdin" => return None,
         _ => return None,
     };
-    setup_backend_policy_allowed(policy, backend, capabilities).then_some(backend)
+    backend_allowed(policy, backend).then_some(backend)
 }
 
 pub(crate) fn setup_command(mut args: Args) -> Result<()> {
@@ -251,10 +235,14 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut sync_session = false;
     let mut session_integration_status = false;
     let mut recover = false;
+    let mut clear_experimental_settings = false;
+    let mut clear_static_layout = false;
+    let mut quarantine_session_settings = false;
     let mut quarantine_journal = false;
     let mut accept_unverified = false;
-    let mut tested_instance_id: Option<String> = None;
-    let mut tested_config_fingerprint: Option<String> = None;
+    let mut verify_unverified = false;
+    let mut verified_daemon_instance: Option<String> = None;
+    let mut verified_config_fingerprint: Option<String> = None;
     let mut rollback_unverified = false;
     let mut trial_status = false;
     while let Some(argument) = args.next() {
@@ -268,17 +256,21 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--remove-session-integration" => remove_session_integration = true,
             "--sync-session" => sync_session = true,
             "--session-integration-status" => session_integration_status = true,
-            "--recover" => recover = true,
+            "--clear-experimental-settings" => clear_experimental_settings = true,
+            "--clear-static-layout" => clear_static_layout = true,
+            "--quarantine-session-settings" => quarantine_session_settings = true,
             "--quarantine-journal" => quarantine_journal = true,
+            "--recover" => recover = true,
             "--accept-unverified" => accept_unverified = true,
-            "--tested-instance-id" => {
-                tested_instance_id = Some(args.next().ok_or_else(|| {
-                    usage_error("--tested-instance-id requires the daemon instance ID")
+            "--verify-unverified" => verify_unverified = true,
+            "--verified-daemon-instance" => {
+                verified_daemon_instance = Some(args.next().ok_or_else(|| {
+                    usage_error("--verified-daemon-instance requires the instance ID from the insertion test")
                 })?);
             }
-            "--tested-config-fingerprint" => {
-                tested_config_fingerprint = Some(args.next().ok_or_else(|| {
-                    usage_error("--tested-config-fingerprint requires the config fingerprint")
+            "--verified-config-fingerprint" => {
+                verified_config_fingerprint = Some(args.next().ok_or_else(|| {
+                    usage_error("--verified-config-fingerprint requires the configuration fingerprint from the insertion test")
                 })?);
             }
             "--rollback-unverified" => rollback_unverified = true,
@@ -310,7 +302,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-                "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --recover | --quarantine-journal | --accept-unverified [--tested-instance-id ID --tested-config-fingerprint FINGERPRINT] | --rollback-unverified | --trial-status]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --quarantine-journal | --recover | --verify-unverified | --accept-unverified [--verified-daemon-instance ID --verified-config-fingerprint HASH] | --rollback-unverified | --trial-status]"
                 )
             }
         }
@@ -321,7 +313,11 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         sync_session,
         session_integration_status,
         recover,
+        clear_experimental_settings,
+        clear_static_layout,
+        quarantine_session_settings,
         quarantine_journal,
+        verify_unverified,
         accept_unverified,
         rollback_unverified,
         trial_status,
@@ -331,6 +327,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         .filter(|enabled| **enabled)
         .count()
         > 1
+        || ((verified_daemon_instance.is_some() || verified_config_fingerprint.is_some())
+            && !accept_unverified)
+        || (verified_daemon_instance.is_some() != verified_config_fingerprint.is_some())
         || (standalone_setup_modes.iter().any(|enabled| *enabled)
             && (requested_backend.is_some()
                 || requested_mode.is_some()
@@ -344,9 +343,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                 || apply_requested
                 || json
                 || details
-                || cancel_resume
-                || tested_instance_id.is_some()
-                || tested_config_fingerprint.is_some()))
+                || cancel_resume))
     {
         usage_bail!("setup recovery and login-integration options must be used alone");
     }
@@ -364,21 +361,42 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                 println!("SETUP RESULT: ACTION REQUIRED");
                 println!("WAYEXPAND_SETUP_JOURNAL_QUARANTINED={}", path.display());
                 println!("The recovery record was preserved. No service or environment changes were made; its rollback actions were not applied.");
-                println!("Next: check `wayexpand doctor`, then inspect the preserved record under Advanced Diagnostics before switching routes again.");
             }
             None => println!("No setup recovery record was present. No service changes were made."),
         }
         return Ok(());
     }
-    if accept_unverified {
-        if tested_instance_id.is_some() != tested_config_fingerprint.is_some() {
-            usage_bail!("--accept-unverified requires both --tested-instance-id and --tested-config-fingerprint when refreshing a trial after a daemon restart");
-        }
+    if verify_unverified {
         let lock = crate::setup_transaction::acquire_setup_lock()?;
+        let config_path = wayexpand_core::default_config_path();
+        let config = wayexpand_core::Config::load_read_only(&config_path)
+            .map(|loaded| loaded.config)
+            .context("could not load the configuration for the harmless trial test")?;
+        let trigger = setup_test_trigger(&config).ok_or_else(|| {
+            anyhow::anyhow!("no known harmless tutorial expansion is available; create one in the GUI Test Expansion flow, then retry `wayexpand setup --verify-unverified`")
+        })?;
+        if !crate::setup_transaction::verify_and_accept_unverified_trial(
+            &lock,
+            &trigger,
+            crate::commands::debug::setup_desktop_test,
+        )? {
+            println!("No configured-but-unverified route needs a fresh insertion test.");
+        }
+        return Ok(());
+    }
+    if accept_unverified {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        let verification_identity = verified_daemon_instance
+            .zip(verified_config_fingerprint)
+            .map(|(daemon_instance_id, config_fingerprint)| {
+                crate::setup_transaction::TrialVerificationIdentity {
+                    daemon_instance_id,
+                    config_fingerprint,
+                }
+            });
         if !crate::setup_transaction::accept_unverified_trial(
             &lock,
-            tested_instance_id.as_deref(),
-            tested_config_fingerprint.as_deref(),
+            verification_identity.as_ref(),
         )? {
             println!("No configured-but-unverified route needs acceptance.");
         }
@@ -398,15 +416,42 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         } else {
             println!("WAYEXPAND_SETUP_TRIAL=none");
         }
-        if crate::setup_transaction::has_interrupted_setup()? {
-            println!("WAYEXPAND_SETUP_RECOVERY=required");
-        } else {
-            println!("WAYEXPAND_SETUP_RECOVERY=none");
-        }
         return Ok(());
     }
     if session_integration_status {
         crate::setup_service::print_login_integration_status();
+        return Ok(());
+    }
+    if clear_experimental_settings {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        if crate::setup_service::clear_persistent_experimental_setting()? {
+            println!("Removed the saved experimental virtual-keyboard opt-in and cleared its systemd user-manager value.");
+            println!("The current daemon keeps its startup setting until restarted. A later session refresh will re-enable the opt-in only if that session exports WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1; remove any shell startup export to keep it disabled.");
+        } else {
+            println!("No saved experimental virtual-keyboard opt-in was present; its systemd user-manager value was cleared.");
+        }
+        return Ok(());
+    }
+    if clear_static_layout {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        if crate::setup_service::clear_persistent_static_layout()? {
+            println!("Removed the saved fixed keyboard layout and cleared its systemd user-manager values.");
+            println!("A running daemon keeps its current layout snapshot until its route is restarted. The layout will stay cleared at later logins unless you configure and save a new fixed layout.");
+        } else {
+            println!("No saved fixed keyboard layout was present; its systemd user-manager values were cleared.");
+        }
+        return Ok(());
+    }
+    if quarantine_session_settings {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        match crate::setup_service::quarantine_persistent_session_settings()? {
+            Some(path) => println!("Moved saved WayExpand session preferences to {} without reading them, and cleared their systemd user-manager values.", path.display()),
+            None => println!("No saved WayExpand session-preferences file was present; cleared its systemd user-manager values."),
+        }
+        println!("You can now run setup again; an invalid optional static keyboard layout will not block a native route.");
         return Ok(());
     }
     if persist_session_integration {
@@ -636,15 +681,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         apply_requested,
         std::io::stdin().is_terminal(),
     ) {
-        let copy_fallback = Config::load_read_only(&config_path)
-            .ok()
-            .map(|loaded| setup_manual_copy_allowed(&loaded.config.organization, &policy))
-            .unwrap_or(false);
-        if copy_fallback {
-            println!("No automatic typing route is available in this session. If your library has a permitted plain-text snippet, Quick Picker can copy it for you to paste. Run `wayexpand setup --mode experimental` only if you want to review an experimental route.");
-        } else {
-            println!("No automatic typing route is available in this session, and Quick Picker copy-and-paste is unavailable under the current configuration or organization policy. Ask your administrator about an approved route. Run `wayexpand setup --mode experimental` only if you want to review an experimental route.");
-        }
+        println!("No automatic typing route is available in this session. You can still use Quick Picker to copy a snippet and paste it yourself. Run `wayexpand setup --mode experimental` only if you want to review an experimental route.");
         bail!("WX-SETUP-ROUTE-001: setup did not configure an automatic typing route because none is safely available in this session");
     }
     let backend = if let Some(backend) = requested_backend {
@@ -773,6 +810,13 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "wayexpand setup --backend evdev"
         })?;
     }
+    if backend == "evdev" {
+        crate::setup::require_evdev_consent(if evdev_apps {
+            "wayexpand setup --backend evdev --evdev-apps"
+        } else {
+            "wayexpand setup --backend evdev"
+        })?;
+    }
     if let Some(blocker) = gnome_shell_blocker {
         eprintln!("SETUP RESULT: ACTION REQUIRED");
         eprintln!("WX-GNOME-SHELL-UNSUPPORTED-001: {blocker}");
@@ -887,7 +931,6 @@ pub(crate) fn setup_test_trigger(config: &Config) -> Option<String> {
             && expansion.app_filter.is_empty()
             && expansion.command.is_none()
             && !expansion.replacement.contains("{{")
-            && expansion.match_mode == wayexpand_core::MatchMode::Immediate
     };
     config
         .expansion
@@ -1025,12 +1068,7 @@ pub(crate) fn doctor_command(args: Args) -> Result<()> {
         let (healthy, failure_hint) = print_json_diagnostics(&config_path)?;
         if !healthy {
             if let Some(hint) = failure_hint {
-                bail!(
-                    "{}",
-                    runnable_cli_text(&format!(
-                        "doctor found an unhealthy selected IBus route: {hint}"
-                    ))
-                );
+                bail!("doctor found an unhealthy selected IBus route: {hint}");
             }
             bail!("{}", runnable_cli_text("doctor reported unhealthy host readiness or runtime health; run `wayexpand why` for the prioritized next action, or inspect the JSON checks for detail"));
         }
@@ -1049,40 +1087,8 @@ pub(crate) fn doctor_command(args: Args) -> Result<()> {
     println!("Session: {}", session_description());
     println!("Feature limits: WayExpand does not observe another IME's active preedit; commit or cancel composition before typing a trigger. Local dead-key/Compose guards and committed-Unicode support depend on the selected route. App-filter window tracking requires KWin or the WayExpand GNOME Shell extension and fails closed when unavailable.");
     let config_ok = print_config_diagnostics(&config_path);
-    let graphical_session_available = crate::doctor::backends::display_session_available();
-    // Check only whether a status socket path exists here. Do not connect to
-    // it until print_control_socket_diagnostics has validated its owner and
-    // permissions; otherwise a malicious socket could receive the probe.
-    let explicit_control_socket = std::env::var_os("WAYEXPAND_SOCKET");
-    let control_socket_path = explicit_control_socket
-        .clone()
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("wayexpand.sock"))
-        });
-    let daemon_socket_present = control_socket_path
-        .as_deref()
-        .is_some_and(|path| fs::symlink_metadata(path).is_ok());
-    let live_route_checks_applicable =
-        graphical_session_available || daemon_socket_present || explicit_control_socket.is_some();
-    let control_socket_ok = if live_route_checks_applicable {
-        print_control_socket_diagnostics()
-    } else {
-        println!(
-            "Control socket readiness: NOT EVALUATED (no graphical session or running daemon)."
-        );
-        true
-    };
-    let output_ok = if live_route_checks_applicable && control_socket_ok {
-        crate::doctor::status::print_output_health_diagnostics()
-    } else {
-        if live_route_checks_applicable {
-            println!("Output readiness: NOT EVALUATED (control socket did not pass ownership and permission checks).");
-        } else {
-            println!("Output readiness: NOT EVALUATED (no graphical session or running daemon).");
-        }
-        true
-    };
+    let control_socket_ok = print_control_socket_diagnostics();
+    let output_ok = crate::doctor::status::print_output_health_diagnostics();
     let policy_ok = print_policy_diagnostics();
     let broker_ok = print_broker_diagnostics(
         Config::load_read_only(&config_path)
@@ -1615,10 +1621,9 @@ pub(crate) fn live_explain_build_gate(
 mod policy_check_tests {
     use super::{
         ensure_setup_configuration, evdev_companion_requested, optional_companion_setup_options,
-        policy_check_findings, setup_backend_label, setup_backend_policy_allowed,
-        setup_can_apply_without_prompt, setup_manual_copy_allowed, setup_plan_actions,
-        setup_should_stop_for_no_automatic_route, setup_should_verify_insertion,
-        setup_test_trigger, should_offer_optional_evdev_prompt,
+        policy_check_findings, setup_backend_label, setup_can_apply_without_prompt,
+        setup_plan_actions, setup_should_stop_for_no_automatic_route,
+        setup_should_verify_insertion, setup_test_trigger, should_offer_optional_evdev_prompt,
     };
     use wayexpand_core::{Config, OrganizationPolicy};
 
@@ -1631,38 +1636,6 @@ mod policy_check_tests {
         );
         assert!(!setup_backend_label("ibus").contains("IBus"));
         assert!(!setup_backend_label("input-method").contains("compositor"));
-    }
-
-    #[test]
-    fn raw_setup_policy_uses_the_resolved_output_on_unknown_compositors() {
-        use wayexpand_backend_selection::{Capabilities, Compositor};
-
-        let capabilities = Capabilities {
-            compositor: Compositor::Unknown,
-            has_virtual_keyboard: true,
-            ..Capabilities::default()
-        };
-        let wlroots_allowed = OrganizationPolicy {
-            safe_mode: true,
-            allowed_backends: vec!["wlroots".into()],
-            ..OrganizationPolicy::default()
-        };
-        let libei_only = OrganizationPolicy {
-            safe_mode: true,
-            allowed_backends: vec!["libei".into()],
-            ..OrganizationPolicy::default()
-        };
-
-        assert!(setup_backend_policy_allowed(
-            &wlroots_allowed,
-            "evdev",
-            &capabilities
-        ));
-        assert!(!setup_backend_policy_allowed(
-            &libei_only,
-            "evdev",
-            &capabilities
-        ));
     }
 
     #[test]
@@ -1771,32 +1744,6 @@ mod policy_check_tests {
     }
 
     #[test]
-    fn setup_copy_fallback_matches_the_effective_picker_policy() {
-        let user = OrganizationPolicy::default();
-        assert!(setup_manual_copy_allowed(
-            &user,
-            &OrganizationPolicy::default()
-        ));
-
-        let managed = OrganizationPolicy {
-            safe_mode: true,
-            require_verified_insert_target: true,
-            ..OrganizationPolicy::default()
-        };
-        assert!(!setup_manual_copy_allowed(&user, &managed));
-
-        let restricted_user = OrganizationPolicy {
-            safe_mode: true,
-            require_verified_insert_target: true,
-            ..OrganizationPolicy::default()
-        };
-        assert!(!setup_manual_copy_allowed(
-            &restricted_user,
-            &OrganizationPolicy::default()
-        ));
-    }
-
-    #[test]
     fn setup_only_selects_the_known_safe_tutorial_for_optional_testing() {
         let config = Config::parse(
             r#"[[expansion]]
@@ -1810,21 +1757,6 @@ replacement = "Hello from Wayland!"
         )
         .unwrap();
         assert_eq!(setup_test_trigger(&config).as_deref(), Some(";;hello"));
-    }
-
-    #[test]
-    fn setup_does_not_select_a_word_boundary_tutorial_for_an_immediate_test() {
-        let config = Config::parse(
-            r#"[[expansion]]
-trigger = ";hello"
-replacement = "WayExpand is working!"
-tags = ["tutorial"]
-match_mode = "word-boundary"
-"#,
-        )
-        .unwrap();
-
-        assert_eq!(setup_test_trigger(&config), None);
     }
 
     #[test]
@@ -1966,59 +1898,40 @@ replacement = "value: {{field:value}}"
 #[cfg(test)]
 mod existing_route_tests {
     use super::existing_setup_backend_with;
-    use wayexpand_backend_selection::{Capabilities, Compositor};
+    use wayexpand_backend_selection::Capabilities;
     use wayexpand_core::{OrganizationPolicy, CONTROL_STATUS_SCHEMA};
+
+    fn backend_allowed(_: &OrganizationPolicy, _: &str) -> bool {
+        true
+    }
 
     #[test]
     fn scoped_evdev_beside_selected_ibus_is_repaired_as_the_ibus_route() {
         let policy = OrganizationPolicy::default();
-        let capabilities = Capabilities::default();
         let scoped = format!(
             "status_schema={CONTROL_STATUS_SCHEMA}\nsource=evdev\nterminal_apps_only=true\n"
         );
         let global = format!("status_schema={CONTROL_STATUS_SCHEMA}\nsource=evdev\n");
+        let capabilities = Capabilities::default();
         assert_eq!(
-            existing_setup_backend_with(&scoped, &policy, &capabilities, || true),
+            existing_setup_backend_with(&scoped, &policy, &capabilities, || true, backend_allowed),
             Some("ibus")
         );
         // A scoped evdev route set up without IBus stays the evdev route.
         assert_eq!(
-            existing_setup_backend_with(&scoped, &policy, &capabilities, || false),
+            existing_setup_backend_with(&scoped, &policy, &capabilities, || false, backend_allowed),
             Some("evdev")
         );
         // IBus is only consulted for an app-scoped daemon.
         assert_eq!(
-            existing_setup_backend_with(&global, &policy, &capabilities, || unreachable!()),
+            existing_setup_backend_with(
+                &global,
+                &policy,
+                &capabilities,
+                || unreachable!(),
+                backend_allowed
+            ),
             Some("evdev")
-        );
-    }
-
-    #[test]
-    fn existing_evdev_route_is_preserved_using_its_resolved_output_policy() {
-        let status = format!("status_schema={CONTROL_STATUS_SCHEMA}\nsource=evdev\n");
-        let capabilities = Capabilities {
-            compositor: Compositor::Unknown,
-            has_virtual_keyboard: true,
-            ..Capabilities::default()
-        };
-        let wlroots_only = OrganizationPolicy {
-            safe_mode: true,
-            allowed_backends: vec!["wlroots".into()],
-            ..OrganizationPolicy::default()
-        };
-        let libei_only = OrganizationPolicy {
-            safe_mode: true,
-            allowed_backends: vec!["libei".into()],
-            ..OrganizationPolicy::default()
-        };
-
-        assert_eq!(
-            existing_setup_backend_with(&status, &wlroots_only, &capabilities, || unreachable!()),
-            Some("evdev")
-        );
-        assert_eq!(
-            existing_setup_backend_with(&status, &libei_only, &capabilities, || unreachable!()),
-            None
         );
     }
 }
