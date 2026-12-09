@@ -1762,6 +1762,25 @@ fn is_unverified_trial(journal: &RouteJournal) -> bool {
 mod tests {
     use super::*;
 
+    fn unique_test_directory(name: &str) -> PathBuf {
+        for attempt in 0..100 {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = env::temp_dir().join(format!(
+                "wayexpand-{name}-{}-{nonce}-{attempt}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create test directory {}: {error}", path.display()),
+            }
+        }
+        panic!("could not allocate a unique temporary test directory for {name}");
+    }
+
     #[test]
     fn managed_drop_ins_restore_after_interrupted_setup_and_preserve_later_edits() {
         use std::os::unix::fs::PermissionsExt;
@@ -2730,13 +2749,14 @@ mod tests {
 
     #[test]
     fn only_one_setup_holds_the_lock_at_a_time() {
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join("wayexpand/setup.lock");
+        let home = unique_test_directory("lock-test");
+        let path = home.join("wayexpand/setup.lock");
         let first = acquire_setup_lock_at(&path).unwrap();
         assert!(acquire_setup_lock_at(&path).is_err());
         drop(first);
         let second = acquire_setup_lock_at(&path).unwrap();
         drop(second);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
