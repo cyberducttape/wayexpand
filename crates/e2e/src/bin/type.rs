@@ -22,6 +22,8 @@
 //! names the active group, for example `1:us,de:,`. The harness reads it
 //! from the compositor; this helper never guesses.
 
+use std::io::BufRead;
+
 use anyhow::{bail, Context, Result};
 use wayexpand_backend_libei::{ActiveKeyboardLayout, LibeiInjector, LibeiOptions};
 use wayexpand_backend_wlroots::WlrootsInjector;
@@ -151,6 +153,39 @@ fn hold_key(injector: &mut dyn TextInjector, keycode: u32, duration_ms: u64) -> 
     Ok(())
 }
 
+/// Keep one virtual keyboard connection alive while a scenario sends several
+/// operations. This models a physical keyboard more closely than starting a
+/// new virtual device for every phase of a held-key test.
+fn run_session(injector: &mut dyn TextInjector) -> Result<()> {
+    for (line_number, line) in std::io::stdin().lock().lines().enumerate() {
+        let line = line.with_context(|| format!("reading typist command {}", line_number + 1))?;
+        let mut parts = line.splitn(3, ' ');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("keys"), Some(text), None) if !text.is_empty() => injector
+                .insert(text)
+                .map_err(|error| anyhow::anyhow!("typing failed: {}", error.message))?,
+            (Some("hold"), Some(name), Some(duration)) => {
+                let code = key_code(name).with_context(|| {
+                    format!("unknown key {name:?} in typist command {}", line_number + 1)
+                })?;
+                let duration_ms: u64 = duration.parse().with_context(|| {
+                    format!("invalid duration in typist command {}", line_number + 1)
+                })?;
+                if !(100..=5_000).contains(&duration_ms) {
+                    bail!("DURATION_MS must be between 100 and 5000");
+                }
+                hold_key(injector, code, duration_ms)?;
+            }
+            (None, _, _) | (Some(""), _, _) => {}
+            _ => bail!(
+                "invalid typist command {}; use `keys TEXT` or `hold KEY DURATION_MS`",
+                line_number + 1
+            ),
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let mut injector = connect()?;
@@ -188,6 +223,9 @@ fn main() -> Result<()> {
                 bail!("DURATION_MS must be between 100 and 5000");
             }
             hold_key(&mut *injector, code, duration_ms).map_err(|error| error.to_string())
+        }
+        [mode] if mode == "session" => {
+            run_session(&mut *injector).map_err(|error| error.to_string())
         }
         [mode, name, modifier_names @ ..] if mode == "chord" => {
             let Some(code) = key_code(name) else {

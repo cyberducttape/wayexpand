@@ -38,6 +38,7 @@ export WAYEXPAND_CONFIG="${E2E_CONFIG:-$work/expansions.toml}"
 sink_pids=
 daemon_pid=
 case_dir=
+typist_session_pid=
 
 log() {
     printf '%s\n' "$*" >>"$work/session.log"
@@ -339,11 +340,18 @@ begin_case() {
     case_dir="$work/$1"
     mkdir -m 700 "$case_dir"
     sink_pids=
+    typist_session_pid=
 }
 
 end_case() {
     stop_daemon
     unset WAYEXPAND_FORM_HELPER
+    if [ -n "$typist_session_pid" ]; then
+        exec 3>&-
+        kill "$typist_session_pid" 2>/dev/null || true
+        wait "$typist_session_pid" 2>/dev/null || true
+        typist_session_pid=
+    fi
     for pid in $sink_pids; do
         kill "$pid" 2>/dev/null || true
     done
@@ -351,6 +359,33 @@ end_case() {
         wait "$pid" 2>/dev/null || true
     done
     sink_pids=
+}
+
+start_typist_session() {
+    fifo="$case_dir/typist.fifo"
+    mkfifo "$fifo"
+    # Opening both ends avoids blocking before the reader process starts. The
+    # reader keeps one injector connection alive for all commands in a case.
+    exec 3<>"$fifo"
+    "$bin/wx-e2e-type" session <"$fifo" >>"$case_dir/type.log" 2>&1 &
+    typist_session_pid=$!
+    sink_pids="$sink_pids $typist_session_pid"
+}
+
+typist_session_command() {
+    printf '%s\n' "$*" >&3
+}
+
+stop_typist_session() {
+    [ -n "$typist_session_pid" ] || return 0
+    exec 3>&-
+    if wait "$typist_session_pid"; then
+        status=0
+    else
+        status=$?
+    fi
+    typist_session_pid=
+    return "$status"
 }
 
 # Expand TRIGGER in the focused SINK: the user types it, the daemon sees it.
@@ -1251,12 +1286,21 @@ replacement = "signature"
 EOF
     start_input_method_case start_sink || return 2
     wait_until 50 sink_text_input_active e2e-a || return 2
-    user_types e2e-a "sikk" "sikk" || return 2
+    if [ "${WX_E2E_TYPIST:-}" = wlroots ]; then
+        start_typist_session || return 2
+        typist_session_command 'keys sikk' || return 2
+    else
+        user_types e2e-a "sikk" "sikk" || return 2
+    fi
     wait_until 30 sink_text_is e2e-a "sikk" || return 1
     # Keep one real key-down outstanding long enough for compositor repeat;
     # this exercises the transition from locally consumed deletion to
     # pass-through when surrounding text reaches its reported boundary.
-    "$bin/wx-e2e-type" hold BackSpace 1200 >>"$case_dir/type.log" 2>&1 || return 2
+    if [ -n "$typist_session_pid" ]; then
+        typist_session_command 'hold BackSpace 1200' || return 2
+    else
+        "$bin/wx-e2e-type" hold BackSpace 1200 >>"$case_dir/type.log" 2>&1 || return 2
+    fi
     wait_until 30 sink_text_is e2e-a "" || {
         printf 'held Backspace did not repeat through the surrounding-text boundary: '
         describe e2e-a
@@ -1271,7 +1315,12 @@ EOF
         describe e2e-a
         return 1
     }
-    user_types e2e-a "sig" "g" || return 2
+    if [ -n "$typist_session_pid" ]; then
+        typist_session_command 'keys sig' || return 2
+        stop_typist_session || return 2
+    else
+        user_types e2e-a "sig" "g" || return 2
+    fi
     wait_until 50 sink_text_is e2e-a "signature"
     result=$?
     describe e2e-a

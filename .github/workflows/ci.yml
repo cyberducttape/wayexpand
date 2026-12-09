@@ -666,7 +666,12 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install headless compositor dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus-daemon jq kwin-common kwin-wayland libglib2.0-bin libwayland-dev libxkbcommon-dev pkg-config wl-clipboard
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dbus-daemon jq konsole kwin-common kwin-wayland libglib2.0-bin \
+            libwayland-dev libxkbcommon-dev pkg-config qt6-wayland wl-clipboard
+          sudo snap install chromium
       - name: Test production output and KWin focus tracking
         # Unicode through libei's keysym fallback is an explicitly unverified
         # capability on hosts without compositor text input. Keep that result
@@ -694,10 +699,7 @@ jobs:
           E2E_SOAK_SECONDS=1800 E2E_SOAK_RESTART_EVERY=0 \
             bash scripts/test-kwin-e2e.sh --keep lifecycle-soak
       - name: Test terminal paste into Konsole
-        run: |
-          # qt6-wayland provides the xdg-shell integration Konsole needs.
-          sudo apt-get install -y --no-install-recommends konsole qt6-wayland
-          bash scripts/test-kwin-e2e.sh --keep terminal-paste-multiline terminal-paste-over-secret
+        run: bash scripts/test-kwin-e2e.sh --keep terminal-paste-multiline terminal-paste-over-secret
       - name: Test isolated doctor certification report
         run: bash scripts/test-doctor-certify.sh target/debug/wayexpand
       - name: Upload headless KWin diagnostics
