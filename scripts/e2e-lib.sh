@@ -718,12 +718,25 @@ second line ünïcode"
     printf 'pasted=%s bytes; clipboard restored' "$(wc -c <"$case_dir/got.txt")"
 }
 
+# The MIME types of the session clipboard, one per line. Read over
+# ext-data-control when the helper is built: wl-paste 2.2 does not use that
+# protocol, and on KWin it maps a toplevel window to read the clipboard,
+# which takes keyboard focus from the window a scenario is about to type
+# into (and makes the daemon see a different destination).
+session_clipboard_types() {
+    if [ -x "$bin/wx-e2e-secret-clip" ]; then
+        "$bin/wx-e2e-secret-clip" --list-types 2>/dev/null
+    else
+        wl-paste --list-types 2>/dev/null
+    fi
+}
+
 session_clipboard_types_include() {
-    wl-paste --list-types 2>/dev/null | grep -Fxq "$1"
+    session_clipboard_types | grep -Fxq "$1"
 }
 
 session_clipboard_is_empty() {
-    [ -z "$(wl-paste --list-types 2>/dev/null)" ]
+    [ -z "$(session_clipboard_types)" ]
 }
 
 scenario_terminal_paste_over_secret() {
@@ -872,7 +885,7 @@ second line"
                 "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_total=//p')" \
                 "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_fallbacks_total=//p')" \
                 "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_last_failure=//p')" \
-                "$(wl-paste --list-types 2>/dev/null | tr '\n' ' ')"
+                "$(session_clipboard_types | tr '\n' ' ')"
             return 1
         fi
     done
@@ -1054,7 +1067,7 @@ EOF
         printf 'short browser expansion did not restore the original clipboard within 3 seconds (stage=%s failure=%s clipboard_types=%s)' \
             "$(status_field "$status" terminal_paste_last_stage)" \
             "$(status_field "$status" terminal_paste_last_failure)" \
-            "$(wl-paste --list-types 2>/dev/null | tr '\n' ' ')"
+            "$(session_clipboard_types | tr '\n' ' ')"
         return 1
     }
 
