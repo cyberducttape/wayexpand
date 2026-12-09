@@ -367,7 +367,10 @@ start_typist_session() {
     # Opening both ends avoids blocking before the reader process starts. The
     # reader keeps one injector connection alive for all commands in a case.
     exec 3<>"$fifo"
-    "$bin/wx-e2e-type" session <"$fifo" >>"$case_dir/type.log" 2>&1 &
+    (
+        exec 3>&-
+        "$bin/wx-e2e-type" session <"$fifo" >>"$case_dir/type.log" 2>&1
+    ) &
     typist_session_pid=$!
     sink_pids="$sink_pids $typist_session_pid"
 }
