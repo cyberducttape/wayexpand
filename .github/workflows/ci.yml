@@ -166,9 +166,15 @@ jobs:
         with:
           toolchain: 1.96.0
       - name: Run cargo audit
-        # Vulnerabilities fail by default; also fail on yanked lockfile entries.
-        # Informational unmaintained advisories are handled by deny.toml.
-        run: cargo install cargo-audit --version 0.22.2 --locked && cargo audit --deny yanked
+        # Match deny.toml's reviewed exceptions for unmaintained zbus 5
+        # dependencies while keeping yanked entries and other advisories
+        # visible to the audit policy.
+        run: |
+          cargo install cargo-audit --version 0.22.2 --locked
+          cargo audit --deny yanked \
+            --ignore RUSTSEC-2026-0370 \
+            --ignore RUSTSEC-2026-0371 \
+            --ignore RUSTSEC-2026-0372
       - name: Run cargo deny
         run: cargo install cargo-deny --version 0.20.2 --locked && cargo deny check
 
