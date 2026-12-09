@@ -431,9 +431,11 @@ pub(super) fn read(deadline: Instant, max_bytes: usize) -> NativeRead {
 const SECRET_HINT_TYPE: &str = "x-kde-passwordManagerHint";
 /// Largest previous clipboard text that is saved and restored after a paste.
 const MAX_RESTORE_BYTES: usize = 4 * 1024 * 1024;
-/// How long to keep answering requests after the first one, for terminals
-/// that ask more than once (for example for several MIME types).
-const PASTE_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+/// Keep serving after a complete clipboard read because clipboard managers
+/// can prefetch the temporary offer before the focused application asks for
+/// it. Wayland does not identify the requesting client, so the offer must
+/// remain available long enough for the target's subsequent request.
+const PASTE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 /// Absolute budget from `Ready` through the final paste request and grace
 /// period. Individual MIME requests share this deadline rather than each
 /// starting a fresh transaction timeout.
