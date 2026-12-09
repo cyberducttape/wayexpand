@@ -1114,21 +1114,17 @@ jobs:
           toolchain: 1.96.0
       - name: Install packaging dependencies
         run: |
-          # Do not let a stalled package mirror hold the integration CI queue
-          # for the full job timeout. Bound each network operation and the
-          # whole apt invocation while preserving a clear nonzero failure.
-          sudo timeout --signal=TERM --kill-after=10s 6m env \
-            DEBIAN_FRONTEND=noninteractive apt-get \
-            -o Acquire::Retries=2 \
-            -o Acquire::http::Timeout=30 \
-            -o Acquire::https::Timeout=30 \
-            update
-          sudo timeout --signal=TERM --kill-after=10s 6m env \
-            DEBIAN_FRONTEND=noninteractive apt-get \
-            -o Acquire::Retries=2 \
-            -o Acquire::http::Timeout=30 \
-            -o Acquire::https::Timeout=30 \
-            install -y build-essential debhelper dpkg-dev rpm cpio \
+          # Each apt operation is capped at six minutes and retried up to
+          # three times for transient mirror errors or a stalled runner. The
+          # outer bound allows the worst-case install plus its bounded index
+          # refreshes to finish, while still failing well before the job cap.
+          sudo timeout --signal=TERM --kill-after=10s 35m env \
+            DEBIAN_FRONTEND=noninteractive WAYEXPAND_APT_ATTEMPTS=3 \
+            sh scripts/retry-apt-command.sh update
+          sudo timeout --signal=TERM --kill-after=10s 35m env \
+            DEBIAN_FRONTEND=noninteractive WAYEXPAND_APT_ATTEMPTS=3 \
+            sh scripts/retry-apt-command.sh install -y --no-install-recommends \
+              build-essential debhelper dpkg-dev rpm cpio \
               libwayland-dev libxkbcommon-dev pkg-config
           rustc --version
           cargo --version

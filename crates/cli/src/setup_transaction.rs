@@ -2751,11 +2751,38 @@ mod tests {
     fn only_one_setup_holds_the_lock_at_a_time() {
         let home = unique_test_directory("lock-test");
         let path = home.join("wayexpand/setup.lock");
-        let first = acquire_setup_lock_at(&path).unwrap();
-        assert!(acquire_setup_lock_at(&path).is_err());
-        drop(first);
-        let second = acquire_setup_lock_at(&path).unwrap();
-        drop(second);
+        let workers = 4;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers + 1));
+        let acquired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..workers {
+                let barrier = barrier.clone();
+                let acquired = acquired.clone();
+                let path = path.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    let lock = acquire_setup_lock_at(&path);
+                    if let Ok(_lock) = lock {
+                        acquired.fetch_add(1, Ordering::SeqCst);
+                        // Hold the winning lock until all contenders have
+                        // attempted acquisition, so a later sequential win
+                        // cannot conceal a broken exclusive-lock contract.
+                        barrier.wait();
+                    } else {
+                        barrier.wait();
+                    }
+                }));
+            }
+            barrier.wait();
+            barrier.wait();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        assert_eq!(acquired.load(Ordering::SeqCst), 1);
+        let released = acquire_setup_lock_at(&path).unwrap();
+        drop(released);
         fs::remove_dir_all(home).unwrap();
     }
 

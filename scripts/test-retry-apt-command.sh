@@ -13,6 +13,11 @@ trap cleanup EXIT HUP INT TERM
 cat >"$temporary_root/apt-get" <<'MOCK'
 #!/bin/sh
 set -eu
+# The production helper supplies apt network settings before the subcommand.
+while [ "${1:-}" = -o ]; do
+    [ "$#" -ge 2 ] || exit 2
+    shift 2
+done
 command=$1
 shift
 case "$command" in
@@ -34,6 +39,9 @@ case "$command" in
             count=$(cat "$WAYEXPAND_APT_TEST_ROOT/install-count")
         count=$((count + 1))
         printf '%s\n' "$count" >"$WAYEXPAND_APT_TEST_ROOT/install-count"
+        if [ "${1:-}" = timeout-once ] && [ "$count" -eq 3 ]; then
+            sleep 1
+        fi
         if [ "${1:-}" = permanent-error ]; then
             printf '%s\n' 'E: Unable to locate package permanent-error' >&2
             exit 100
@@ -72,11 +80,18 @@ sh "$script_directory/retry-apt-command.sh" install -y ansible-core
     exit 1
 }
 
+WAYEXPAND_APT_COMMAND_TIMEOUT=0.05s \
+    sh "$script_directory/retry-apt-command.sh" install timeout-once
+[ "$(cat "$temporary_root/install-count")" = 4 ] || {
+    printf '%s\n' 'timed-out package operation was not retried' >&2
+    exit 1
+}
+
 if sh "$script_directory/retry-apt-command.sh" install permanent-error >/dev/null 2>&1; then
     printf '%s\n' 'permanent APT failure was incorrectly accepted' >&2
     exit 1
 fi
-[ "$(cat "$temporary_root/install-count")" = 3 ] || {
+[ "$(cat "$temporary_root/install-count")" = 5 ] || {
     printf '%s\n' 'permanent APT failure was incorrectly retried' >&2
     exit 1
 }
