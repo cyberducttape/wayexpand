@@ -170,7 +170,10 @@ activate_caption() {
     script="$case_dir/activate-caption.js"
     cat >"$script" <<EOF
 const target = workspace.windowList().filter((window) => window.caption.includes("$1")).pop();
-if (target) workspace.activeWindow = target;
+if (target) {
+    if (typeof target.activate === "function") target.activate();
+    workspace.activeWindow = target;
+}
 EOF
     attempt=0
     while [ "$attempt" -lt 20 ]; do
