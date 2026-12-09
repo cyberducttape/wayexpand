@@ -1867,7 +1867,11 @@ app_filter = ["e2e-a"]
 EOF
     start_sink e2e-a && start_sink e2e-b && start_daemon || return 2
     activate e2e-b || return 2
-    sleep 0.5
+    wait_until 30 focused_app_is e2e-b || {
+        printf 'WayExpand tracker did not confirm B after activation; '
+        describe e2e-b
+        return 1
+    }
     expand_in e2e-b "" ";o" || return 2
     sleep 1.5
     if ! sink_text_is e2e-b ";o"; then
@@ -1876,7 +1880,11 @@ EOF
         return 1
     fi
     activate e2e-a || return 2
-    sleep 0.5
+    wait_until 30 focused_app_is e2e-a || {
+        printf 'WayExpand tracker did not confirm A after activation; '
+        describe e2e-a
+        return 1
+    }
     expand_in e2e-a "" ";o" || return 2
     wait_until 30 sink_text_is e2e-a "A"
     result=$?
