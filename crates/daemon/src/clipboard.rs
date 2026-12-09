@@ -45,6 +45,10 @@ pub(crate) enum PasteOutcome {
     /// Paste mode could not start before the paste key. No clipboard
     /// mutation remains active, so the text may be typed instead.
     Unavailable(&'static str),
+    /// The trigger was erased and successfully restored after clipboard
+    /// ownership changed. The caller must stop rather than erase a second
+    /// time or type into an uncertain destination.
+    TriggerRestored(&'static str),
     /// No completed text transfer was observed after the paste key. The
     /// intended application may or may not have received the text.
     NotRequested,
@@ -294,8 +298,13 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::ReadyConfirmed) => {}
         Ok(data_control::PasteEvent::OwnershipChanged) => {
             paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
-            return Ok(PasteOutcome::Unavailable(
-                "clipboard selection changed after trigger erasure; the trigger was restored",
+            // The trigger has been erased and then restored. Returning
+            // Unavailable would invite the caller to run the direct-output
+            // fallback, which could erase it a second time or overwrite an
+            // uncertain destination. Treat this as a completed, non-retryable
+            // transaction boundary instead.
+            return Ok(PasteOutcome::TriggerRestored(
+                "clipboard selection changed after trigger erasure; the trigger was restored and no replacement fallback was attempted",
             ));
         }
         Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {

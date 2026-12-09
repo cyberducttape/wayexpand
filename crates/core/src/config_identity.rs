@@ -64,48 +64,19 @@ fn fingerprint_with_key(config: &Config, key: &[u8; 32]) -> io::Result<String> {
 }
 
 fn fingerprint_key_path() -> io::Result<PathBuf> {
-    let state_home = state_home_from(
-        std::env::var_os("XDG_STATE_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-        passwd_database_home(),
-    )?;
-    Ok(state_home.join("wayexpand").join("config-fingerprint.key"))
-}
-
-fn state_home_from(
-    xdg_state_home: Option<&std::ffi::OsStr>,
-    home: Option<&std::ffi::OsStr>,
-    passwd_home: Option<PathBuf>,
-) -> io::Result<PathBuf> {
-    if let Some(path) = xdg_state_home.filter(|path| !path.is_empty()) {
-        let path = PathBuf::from(path);
-        if path.is_absolute() {
-            return Ok(path);
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "XDG_STATE_HOME must be an absolute path for WayExpand configuration identity",
-        ));
-    }
-    if let Some(home) = home.filter(|path| !path.is_empty()) {
-        let home = PathBuf::from(home);
-        if home.is_absolute() {
-            return Ok(home.join(".local/state"));
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "HOME must be an absolute path when XDG_STATE_HOME is unset",
-        ));
-    }
-    passwd_home
-        .filter(|path| path.is_absolute())
-        .map(|home| home.join(".local/state"))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "cannot resolve an absolute XDG_STATE_HOME or user home for configuration identity",
-            )
-        })
+    // This key coordinates IBus, the daemon and systemd-managed setup
+    // processes. Those processes may inherit different XDG_STATE_HOME
+    // values, so this security identity deliberately uses one account-stable
+    // location. User data and transaction journals continue to honor XDG.
+    let home = passwd_database_home().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "cannot resolve the account home for configuration identity",
+        )
+    })?;
+    Ok(home
+        .join(".local/state/wayexpand")
+        .join("config-fingerprint.key"))
 }
 
 fn passwd_database_home() -> Option<PathBuf> {
@@ -297,7 +268,6 @@ fn read_key(path: &Path, uid: libc::uid_t) -> io::Result<[u8; 32]> {
 mod tests {
     use super::*;
     use std::{
-        ffi::OsStr,
         os::unix::fs::PermissionsExt,
         thread,
         time::{SystemTime, UNIX_EPOCH},
@@ -332,25 +302,52 @@ mod tests {
     }
 
     #[test]
-    fn state_path_honors_absolute_xdg_and_uses_home_fallback() {
+    fn fingerprint_path_is_account_stable() {
         assert_eq!(
-            state_home_from(
-                Some(OsStr::new("/custom/state")),
-                Some(OsStr::new("/home/u")),
-                None
+            fingerprint_key_path().unwrap(),
+            passwd_database_home()
+                .unwrap()
+                .join(".local/state/wayexpand/config-fingerprint.key")
+        );
+    }
+
+    #[test]
+    fn fingerprint_is_shared_across_processes_with_different_xdg_state_homes() {
+        const HELPER: &str = "WAYEXPAND_FINGERPRINT_SUBPROCESS";
+        if std::env::var_os(HELPER).is_some() {
+            let config = Config::parse(
+                    "[[expansion]]\nid = '94957691-e191-4ca2-9a37-40fcb823223c'\ntrigger = ':x'\nreplacement = 'private'\n",
             )
-            .unwrap(),
-            PathBuf::from("/custom/state")
-        );
+            .unwrap();
+            println!("FINGERPRINT={}", config_fingerprint(&config).unwrap());
+            return;
+        }
+        let run = |state: &str| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config_identity::tests::fingerprint_is_shared_across_processes_with_different_xdg_state_homes",
+                    "--nocapture",
+                ])
+                .env(HELPER, "1")
+                .env("XDG_STATE_HOME", state)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "fingerprint subprocess failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .find_map(|line| line.strip_prefix("FINGERPRINT="))
+                .expect("subprocess reports its fingerprint")
+                .to_owned()
+        };
         assert_eq!(
-            state_home_from(None, Some(OsStr::new("/home/u")), None).unwrap(),
-            PathBuf::from("/home/u/.local/state")
+            run("/tmp/wayexpand-xdg-systemd"),
+            run("/tmp/wayexpand-xdg-ibus")
         );
-        assert_eq!(
-            state_home_from(None, None, Some(PathBuf::from("/home/passwd"))).unwrap(),
-            PathBuf::from("/home/passwd/.local/state")
-        );
-        assert!(state_home_from(Some(OsStr::new("relative")), None, None).is_err());
     }
 
     #[test]

@@ -574,6 +574,15 @@ impl PasteInjector {
                 );
                 Ok(false)
             }
+            PasteOutcome::TriggerRestored(reason) => {
+                LAST_STAGE.store(6, Ordering::Relaxed);
+                LAST_FAILURE.store(20, Ordering::Relaxed);
+                tracing::warn!(
+                    terminal,
+                    "trigger was restored after clipboard ownership changed; replacement stopped"
+                );
+                Err(trigger_restored_refusal(name, reason))
+            }
             PasteOutcome::NotRequested => {
                 LAST_STAGE.store(4, Ordering::Relaxed);
                 UNREAD.fetch_add(1, Ordering::Relaxed);
@@ -635,6 +644,19 @@ impl PasteInjector {
             }
         }
     }
+}
+
+fn trigger_restored_refusal(backend: &'static str, reason: &str) -> InjectorError {
+    annotate_failure(
+        InjectorError {
+            backend,
+            message: format!(
+                "{reason}; replacement stopped after restoring the original trigger; inspect the field before retrying"
+            ),
+            retryable: false,
+        },
+        failure_code(20),
+    )
 }
 
 /// Build the refusal for a clipboard that could not be prepared. Nothing was
@@ -836,6 +858,11 @@ impl TextInjector for PasteInjector {
                     retryable: false,
                 });
             }
+            // If clipboard ownership changes after trigger deletion, recovery
+            // uses the same key sequence to restore the trigger. Validate
+            // that sequence before making the destructive edit so a layout
+            // or device limitation cannot strand the user's text.
+            self.inner.preflight_text(trigger)?;
             if self.paste(
                 text,
                 planned,
@@ -1167,6 +1194,19 @@ mod tests {
                 Some(code)
             );
         }
+    }
+
+    #[test]
+    fn restored_trigger_stops_without_a_direct_output_retry() {
+        let error =
+            trigger_restored_refusal("test", "clipboard selection changed after trigger erasure");
+        assert!(!error.retryable);
+        assert!(!error.is_pre_output_refusal());
+        assert!(error.message.contains("restoring the original trigger"));
+        assert_eq!(
+            crate::failure_trace::terminal_paste_failure(&error),
+            Some("clipboard_selection_changed")
+        );
     }
 
     #[test]

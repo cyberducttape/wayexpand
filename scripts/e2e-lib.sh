@@ -911,7 +911,10 @@ shortField.focus();
 EOF
     browser_profile="$case_dir/chromium-profile"
     profile="$browser_profile"
-    "$browser_bin" --no-sandbox --ozone-platform=wayland --class=org.wayexpand.BrowserPaste \
+    # Keep Chromium's native app identity. Overriding --class hides the
+    # browser process from KWin's focused-window tracker and makes this test
+    # unable to prove it has a safe paste destination.
+    "$browser_bin" --no-sandbox --ozone-platform=wayland \
         --user-data-dir="$profile" --no-first-run --no-default-browser-check \
         --disable-features=DialMediaRouteProvider --remote-debugging-port=0 \
         --remote-allow-origins='*' --app="file://$case_dir/browser.html" \
@@ -1321,6 +1324,7 @@ EOF
     wait_until 30 sink_text_is e2e-a "si" || {
         printf 'Backspace was not passed through: '
         describe e2e-a
+        printf '; %s' "$(matcher_progress_detail)"
         return 1
     }
     if [ -n "$typist_session_pid" ]; then
@@ -1365,6 +1369,7 @@ EOF
     wait_until 30 sink_text_is e2e-a "" || {
         printf 'held Backspace did not repeat through the surrounding-text boundary: '
         describe e2e-a
+        printf '; %s' "$(matcher_progress_detail)"
         return 1
     }
     # Wait until the sink observes the real key-up before starting the next

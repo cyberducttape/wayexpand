@@ -1849,6 +1849,24 @@ mod tests {
     }
 
     #[test]
+    fn pending_rollback_journal_preserves_legacy_fingerprint_formats() {
+        let mut pending = journal(
+            vec![state("wayexpand-input-method.service", "enabled", true)],
+            &[Step::EnvironmentChanged, Step::TargetRestarted],
+        );
+        let previous = pending.previous_route.as_mut().unwrap();
+        previous.config_fingerprint = Some("sha256:legacy-content-free-id".into());
+        let directory = unique_test_directory("legacy-fingerprint-journal");
+        let path = directory.join("setup-route-transaction.json");
+        fs::write(&path, serde_json::to_vec(&pending).unwrap()).unwrap();
+
+        let recovered = read_journal_at(&path).unwrap().unwrap();
+        assert_eq!(recovered.previous_route, pending.previous_route);
+        assert_eq!(recovered.steps, pending.steps);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn a_failure_before_any_change_reverses_nothing() {
         let previous = vec![state("wayexpand-input-method.service", "enabled", true)];
         assert!(journal(previous, &[]).reversals().is_empty());
@@ -2783,6 +2801,40 @@ mod tests {
         assert_eq!(acquired.load(Ordering::SeqCst), 1);
         let released = acquire_setup_lock_at(&path).unwrap();
         drop(released);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn setup_lock_is_exclusive_across_processes() {
+        const HELPER: &str = "WAYEXPAND_SETUP_LOCK_SUBPROCESS_PATH";
+        const EXPECT: &str = "WAYEXPAND_SETUP_LOCK_SUBPROCESS_EXPECT";
+        if let (Some(path), Some(expect)) = (std::env::var_os(HELPER), std::env::var_os(EXPECT)) {
+            let acquired = acquire_setup_lock_at(Path::new(&path)).is_ok();
+            assert_eq!(acquired, expect == "acquire");
+            return;
+        }
+
+        let home = unique_test_directory("lock-subprocess");
+        let path = home.join("wayexpand/setup.lock");
+        let test_exe = std::env::current_exe().unwrap();
+        let run_child = |expected: &str| {
+            let status = std::process::Command::new(&test_exe)
+                .args([
+                    "--exact",
+                    "setup_transaction::tests::setup_lock_is_exclusive_across_processes",
+                    "--nocapture",
+                ])
+                .env(HELPER, &path)
+                .env(EXPECT, expected)
+                .status()
+                .unwrap();
+            assert!(status.success(), "setup-lock subprocess failed: {expected}");
+        };
+
+        let held = acquire_setup_lock_at(&path).unwrap();
+        run_child("reject");
+        drop(held);
+        run_child("acquire");
         fs::remove_dir_all(home).unwrap();
     }
 

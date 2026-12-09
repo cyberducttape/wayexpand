@@ -29,6 +29,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 
 const BACKEND_NAME: &str = "wlroots-virtual-keyboard";
 const BACKSPACE_EVDEV_KEYCODE: u32 = 14;
+const BACKSPACE_INPUT_XKB_KEYCODE: u32 = BACKSPACE_EVDEV_KEYCODE + 8;
 // Keycodes below are XKB keycodes, as written in the generated keymap. The
 // protocol's `key` request carries Linux evdev codes, which every client
 // turns back into XKB keycodes by adding 8; `wire_keycode` does the reverse.
@@ -39,7 +40,7 @@ const BACKSPACE_KEYCODE: u32 = 9;
 // Reserved alongside BackSpace in every generated keymap, for `{{cursor}}`
 // placement after a replacement has already been typed.
 const LEFT_KEYCODE: u32 = 10;
-const FIRST_DYNAMIC_KEYCODE: u32 = 11;
+const FIRST_DYNAMIC_KEYCODE: u32 = BACKSPACE_INPUT_XKB_KEYCODE + 1;
 const KEYCODE_LIMIT: u32 = 255;
 /// K9/K10 are reserved for erase/cursor control, leaving 11..254 for output.
 const MAX_UNIQUE_OUTPUT_CHARS: usize = (KEYCODE_LIMIT - FIRST_DYNAMIC_KEYCODE) as usize;
@@ -753,10 +754,10 @@ fn build_keymap(
     let mut next_keycode = FIRST_DYNAMIC_KEYCODE;
     let mut character_count = 0;
     let mut keycodes = String::from(
-        "xkb_keymap {\n xkb_keycodes \"(unnamed)\" { minimum = 8; maximum = 255;\n <K9> = 9;\n <K10> = 10;\n",
+        "xkb_keymap {\n xkb_keycodes \"(unnamed)\" { minimum = 8; maximum = 255;\n <K9> = 9;\n <K10> = 10;\n <K22> = 22;\n",
     );
     let mut symbols = String::from(
-        "xkb_symbols \"(unnamed)\" {\n key <K9> { [ BackSpace ] };\n key <K10> { [ Left ] };\n",
+        "xkb_symbols \"(unnamed)\" {\n key <K9> { [ BackSpace ] };\n key <K10> { [ Left ] };\n key <K22> { [ BackSpace ] };\n",
     );
     for character in chars {
         character_count += 1;
@@ -938,6 +939,10 @@ mod tests {
             keymap[start..].split(' ').next().unwrap().to_owned()
         };
         assert_eq!(symbol_at(wire_keycode(BACKSPACE_KEYCODE)), "BackSpace");
+        // Raw pass-through arrives using Linux's Backspace evdev code (14),
+        // which clients translate to XKB keycode 22. The same virtual-device
+        // keymap must decode both this path and WayExpand's synthetic erase.
+        assert_eq!(symbol_at(BACKSPACE_EVDEV_KEYCODE), "BackSpace");
         assert_eq!(symbol_at(wire_keycode(LEFT_KEYCODE)), "Left");
         assert_eq!(symbol_at(wire_keycode(mappings[&'a'])), "U61");
         assert_eq!(symbol_at(wire_keycode(mappings[&'🙂'])), "U1F642");
