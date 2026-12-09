@@ -459,11 +459,15 @@ fn request_existing_picker_focus(
                 PICKER_FOCUS_ACK => Ok(Some(ExistingPickerFocus::Confirmed)),
                 PICKER_FOCUS_UNCONFIRMED => Ok(Some(ExistingPickerFocus::Unconfirmed)),
                 PICKER_FOCUS_REJECTED => {
-                    anyhow::bail!("the existing picker is shutting down and could not accept the focus request; try opening it again")
+                    anyhow::bail!(
+                        "the existing picker is shutting down and could not accept the focus request; try opening it again"
+                    )
                 }
                 PICKER_REQUEST_REJECTED => {
                     if copy_only {
-                        anyhow::bail!("the existing picker could not refresh its configuration or policy, or clipboard copying is disabled by policy")
+                        anyhow::bail!(
+                            "the existing picker could not refresh its configuration or policy, or clipboard copying is disabled by policy"
+                        )
                     } else {
                         anyhow::bail!(
                             "the existing picker could not refresh its configuration or policy"
@@ -2774,7 +2778,7 @@ fn wait_for_focus_and_insert(
                 let response = match daemon.insert_tracked(&current, trigger) {
                     Ok(response) => response,
                     Err(error) => {
-                        return InsertOutcome::Uncertain(PickerMessage::CallFailed(error))
+                        return InsertOutcome::Uncertain(PickerMessage::CallFailed(error));
                     }
                 };
                 if let Some(id) = wayexpand_core::parse_insert_scheduled_id(&response) {
@@ -2818,7 +2822,7 @@ fn wait_for_delivery(
         match delivery_verdict(state) {
             Some(Ok(())) => return InsertOutcome::OutputAcknowledged,
             Some(Err(message)) if message.delivery_uncertain() => {
-                return InsertOutcome::Uncertain(message)
+                return InsertOutcome::Uncertain(message);
             }
             Some(Err(message)) => return InsertOutcome::Failed(message),
             None => {}
@@ -3049,15 +3053,7 @@ impl PickerPolicy {
                 focus_withheld: true,
             };
         };
-        let effective = if administrator.governs_expansion() {
-            administrator.effective_enforcement_policy()
-        } else {
-            let mut merged = user.clone();
-            merged.require_verified_insert_target |= administrator.require_verified_insert_target;
-            merged.disable_control_socket_mutations |=
-                administrator.disable_control_socket_mutations;
-            merged
-        };
+        let effective = user.with_administrator_policy(administrator);
         Self {
             clipboard_allowed: clipboard_fallback_allowed_by_policy(&effective),
             focus_withheld: effective.disable_control_socket_mutations,

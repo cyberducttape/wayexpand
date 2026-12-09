@@ -912,6 +912,7 @@ fn cancelling_app_detection_keeps_the_worker_until_it_finishes() {
     app.app_detection = Some(AppDetectionTask {
         receiver,
         cancelled: Arc::new(AtomicBool::new(false)),
+        purpose: crate::dialogs::AppDetectionPurpose::SnippetFilter,
     });
 
     app.cancel_app_detection();
@@ -1459,6 +1460,33 @@ fn import_path_expands_home_prefix_without_shell_evaluation() {
         expand_user_path_with_home("~/matches.yml", None),
         PathBuf::from("~/matches.yml")
     );
+}
+
+#[test]
+fn app_scope_detection_survives_reaping_while_settings_are_open() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-scope-detection-{}.toml",
+        std::process::id()
+    ));
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.settings_open = true;
+    let (sender, receiver) = mpsc::channel();
+    app.app_detection = Some(AppDetectionTask {
+        receiver,
+        cancelled: Arc::new(AtomicBool::new(false)),
+        purpose: crate::dialogs::AppDetectionPurpose::RawCaptureApps,
+    });
+    sender
+        .send(crate::dialogs::AppDetection::Unavailable)
+        .unwrap();
+
+    app.reap_app_detection_without_editor(&egui::Context::default());
+    assert!(app.app_detection.is_some());
+
+    app.settings_open = false;
+    app.reap_app_detection_without_editor(&egui::Context::default());
+    assert!(app.app_detection.is_none());
+    let _ = fs::remove_file(path);
 }
 
 #[test]
@@ -2252,6 +2280,8 @@ fn dismissing_desktop_test_review_leaves_result_unverified() {
         session: crate::setup_record::current_session(),
         build: crate::setup_record::current_build(),
         config_revision: app.config_revision.fingerprint(),
+        daemon_instance_id: None,
+        daemon_config_fingerprint: None,
         capture_activity_observed: true,
         output_activity_observed: true,
     });
@@ -2307,6 +2337,59 @@ fn diagnostics_dialog_stays_inside_a_small_window() {
 }
 
 #[test]
+fn setup_failure_report_shows_recovery_only_when_rollback_needs_it() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-setup-recovery-action-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
+    app.setup_failure_report = Some(
+        "Setup diagnostic report\nSummary: Setup failed.\nRollback: Recovery required before trying setup again.\n"
+            .into(),
+    );
+    app.setup_failure_report_open = true;
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 700.0),
+        )),
+        ..Default::default()
+    };
+    let frame = run_gui_test_frame(&ctx, input.clone(), |ui| {
+        let frame_ctx = ui.ctx().clone();
+        let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+        app.render_diagnostics(&frame_ctx, &palette);
+    });
+    let semantics = format!(
+        "{:?}",
+        frame.platform_output.accesskit_update.unwrap().nodes
+    );
+    assert!(semantics.contains("Recover setup"), "{semantics}");
+
+    app.setup_failure_report = Some(
+        "Setup diagnostic report\nSummary: Setup failed.\nRollback: Succeeded, or no persistent changes required rollback.\n"
+            .into(),
+    );
+    let frame = run_gui_test_frame(&ctx, input, |ui| {
+        let frame_ctx = ui.ctx().clone();
+        let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+        app.render_diagnostics(&frame_ctx, &palette);
+    });
+    let semantics = format!(
+        "{:?}",
+        frame.platform_output.accesskit_update.unwrap().nodes
+    );
+    assert!(!semantics.contains("Recover setup"), "{semantics}");
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn desktop_test_review_stays_inside_a_small_window_for_long_text() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-desktop-review-fit-{}.toml",
@@ -2325,6 +2408,8 @@ fn desktop_test_review_stays_inside_a_small_window_for_long_text() {
         session: crate::setup_record::current_session(),
         build: crate::setup_record::current_build(),
         config_revision: app.config_revision.fingerprint(),
+        daemon_instance_id: None,
+        daemon_config_fingerprint: None,
         capture_activity_observed: true,
         output_activity_observed: true,
     });
@@ -2858,6 +2943,98 @@ fn the_guide_adds_its_example_without_offering_it_as_an_undo() {
 }
 
 #[test]
+fn onboarding_test_action_uses_the_exact_app_scope_and_requires_verification() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-onboarding-scoped-test-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+
+    let config = Config {
+        expansion: vec![import_expansion(";;hello", "Hello from Wayland!")],
+        hotkey: Vec::new(),
+        settings: wayexpand_core::Settings {
+            raw_capture_fallback_enabled: true,
+            raw_capture_apps: vec!["app_id_exact:org.mozilla.firefox".into()],
+            ..Default::default()
+        },
+        organization: wayexpand_core::OrganizationPolicy::default(),
+    };
+    config.save_atomic(&path).unwrap();
+
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_visible = true;
+    app.perform_next_step(crate::app::NextAction::TestInApplication);
+
+    assert!(app.test_expansion_dialog_open);
+    assert!(app.desktop_test_dialog_required);
+
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn review_snippet_action_leaves_the_first_run_guide_for_the_editor_without_accepting_setup() {
+    let mut app = header_test_app("next-step-review-snippet");
+    app.onboarding_visible = true;
+    app.onboarding_completed = false;
+    app.desktop_test_dialog_required = true;
+    app.setup_unverified_rollback_available = true;
+
+    app.perform_next_step(crate::app::NextAction::ReviewSnippet);
+
+    assert!(
+        !app.onboarding_visible,
+        "the snippet editor must become visible"
+    );
+    assert!(
+        !app.onboarding_completed,
+        "leaving the guide is not verification"
+    );
+    assert!(
+        app.desktop_test_dialog_required,
+        "the real expansion test remains due"
+    );
+    assert!(
+        app.setup_unverified_rollback_available,
+        "the previous working route must remain recoverable"
+    );
+}
+
+#[test]
+fn diagnostics_can_create_a_harmless_test_for_an_empty_library_without_onboarding() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-diagnostic-test-create-{}.toml",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    Config::parse("").unwrap().save_atomic(&path).unwrap();
+
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    // Simulate a user who completed onboarding and later removed every
+    // expansion; the troubleshooting test must not reopen the guide.
+    app.onboarding_visible = false;
+    app.desktop_test_target_acknowledged = true;
+    app.start_desktop_integration_test();
+    assert!(app.test_expansion_dialog_open);
+    assert!(app.desktop_test_trigger.is_empty());
+    assert!(!app.onboarding_visible);
+    assert!(!app.desktop_test_target_acknowledged);
+
+    assert!(app.create_diagnostic_test_snippet());
+    assert!(!app.onboarding_visible);
+    assert_eq!(app.config.expansion.len(), 1);
+    assert_eq!(app.config.expansion[0].replacement, "WayExpand is working!");
+
+    app.start_desktop_integration_test();
+    assert!(app.test_expansion_dialog_open);
+    assert_eq!(app.desktop_test_trigger, ";hello");
+    assert!(!app.onboarding_visible);
+
+    drop(app);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn a_full_background_queue_keeps_the_edit_and_retries_it() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-full-save-queue-{}.toml",
@@ -3278,7 +3455,10 @@ fn first_run_screen_renders_and_creates_a_real_test_expansion() {
     });
     app.daemon_status = format!(
         "{}\ninject_atomic_replace=true\nreplacement_assurance=verified\ncompatibility_mode=off",
-        current_daemon_status("source=input-method\nbackend=input-method-v2")
+        current_daemon_status(
+            "source=input-method\nbackend=input-method-v2\
+             \nmatching_available=true\nmatching_unavailable_reason=none"
+        )
     );
     app.language = Language::English;
     app.strings.set_language(Language::English);
@@ -3614,7 +3794,7 @@ fn first_run_requires_a_verified_build_before_offering_live_test() {
 }
 
 #[test]
-fn raw_input_setup_command_is_hidden_until_explicit_acknowledgement() {
+fn raw_input_setup_stays_opt_in_and_runs_in_gui_after_explicit_authorization() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-evdev-consent-{}.toml",
         std::process::id()
@@ -3648,12 +3828,13 @@ fn raw_input_setup_command_is_hidden_until_explicit_acknowledgement() {
         before_acknowledgement.contains("password-field"),
         "the raw keyboard warning must be visible before acknowledgement: {before_acknowledgement}"
     );
+    assert!(before_acknowledgement.contains("Authorize and continue"));
     assert!(!before_acknowledgement.contains("wayexpand setup --mode maximum"));
 
     app.evdev_setup_acknowledged = true;
     let after_acknowledgement = render(&mut app);
-    assert!(after_acknowledgement.contains("wayexpand setup --mode maximum"));
-    assert!(after_acknowledgement.contains("not run by the GUI"));
+    assert!(after_acknowledgement.contains("Authorize and continue"));
+    assert!(!after_acknowledgement.contains("wayexpand setup --mode maximum"));
     fs::remove_file(path).unwrap();
 }
 
@@ -4377,21 +4558,36 @@ fn use_current_app_skips_wayexpand_and_the_desktop() {
     // The editor is focused when the button is clicked, then the desktop,
     // then the picker, and only then the app the user wants.
     let mut reports = vec![
-        Ok(Some(Some(focused("WayExpand")))),
-        Ok(None),
-        Ok(Some(None)),
-        Ok(Some(Some(focused(
-            "io.github.cyberducttape.WayExpand.Picker",
-        )))),
-        Ok(Some(Some(focused("org.kde.konsole")))),
+        Some(Some(focused("WayExpand"))),
+        None,
+        Some(None),
+        Some(Some(focused("io.github.cyberducttape.WayExpand.Picker"))),
+        Some(Some(focused("org.kde.konsole"))),
     ]
     .into_iter();
-    let detection = wait_for_other_app(Duration::from_secs(5), &cancelled, |_| {
-        reports.next().unwrap()
-    });
+    let detection = wait_for_other_app(
+        Duration::from_secs(5),
+        &cancelled,
+        |_| {
+            Ok((
+                reports.next().unwrap(),
+                wayexpand_core::WindowIdentitySource::DesktopFileName,
+            ))
+        },
+        true,
+    );
     match detection {
-        AppDetection::Found(window) => {
-            assert_eq!(window.app_id.as_deref(), Some("org.kde.konsole"))
+        AppDetection::Found {
+            window,
+            identity_source,
+            raw_capture_scope_safe,
+        } => {
+            assert_eq!(window.app_id.as_deref(), Some("org.kde.konsole"));
+            assert_eq!(
+                identity_source,
+                wayexpand_core::WindowIdentitySource::DesktopFileName
+            );
+            assert!(raw_capture_scope_safe);
         }
         other => panic!("expected konsole, got {other:?}"),
     }
@@ -4401,13 +4597,22 @@ fn use_current_app_skips_wayexpand_and_the_desktop() {
 fn use_current_app_times_out_when_only_wayexpand_is_focused() {
     use crate::dialogs::{wait_for_other_app, AppDetection};
     let cancelled = std::sync::atomic::AtomicBool::new(false);
-    let detection = wait_for_other_app(Duration::from_millis(50), &cancelled, |wait| {
-        std::thread::sleep(wait.min(Duration::from_millis(10)));
-        Ok(Some(Some(focused("wayexpand"))))
-    });
+    let detection = wait_for_other_app(
+        Duration::from_millis(50),
+        &cancelled,
+        |wait| {
+            std::thread::sleep(wait.min(Duration::from_millis(10)));
+            Ok((
+                Some(Some(focused("wayexpand"))),
+                wayexpand_core::WindowIdentitySource::DesktopFileName,
+            ))
+        },
+        true,
+    );
     assert!(matches!(detection, AppDetection::TimedOut), "{detection:?}");
     cancelled.store(true, std::sync::atomic::Ordering::Release);
-    let detection = wait_for_other_app(Duration::from_secs(5), &cancelled, |_| unreachable!());
+    let detection =
+        wait_for_other_app(Duration::from_secs(5), &cancelled, |_| unreachable!(), true);
     assert!(matches!(detection, AppDetection::Unavailable));
 }
 
@@ -5589,13 +5794,21 @@ fn first_run_test_dialog_explains_the_switch_and_drops_advanced_sections() {
     app.test_expansion_dialog_open = true;
     let first_run = semantics_for(&mut app);
     assert!(
-        first_run.contains("switch to it and type the trigger once within 30 seconds"),
-        "{first_run}"
+        !first_run.contains("I have a plain, non-sensitive text field open"),
+        "the controlled disposable field does not need a user focus acknowledgement: {first_run}"
     );
     assert!(!first_run.contains("Open Matcher Test"), "{first_run}");
     assert!(
         !first_run.contains("Copy desktop test command"),
         "{first_run}"
+    );
+
+    app.config.settings.raw_capture_fallback_enabled = true;
+    app.config.settings.raw_capture_apps = vec!["app_id_exact:org.example.editor".into()];
+    let scoped_first_run = semantics_for(&mut app);
+    assert!(
+        scoped_first_run.contains("I have a plain, non-sensitive text field open"),
+        "an app-scoped route asks the user to choose its destination: {scoped_first_run}"
     );
 
     // Outside first run, the full tool keeps its other sections.
@@ -5605,6 +5818,53 @@ fn first_run_test_dialog_explains_the_switch_and_drops_advanced_sections() {
     assert!(full.contains("Open Matcher Test"), "{full}");
     assert!(full.contains("Copy desktop test command"), "{full}");
     let _ = fs::remove_file(path);
+}
+
+#[test]
+fn first_run_test_step_offers_to_create_its_harmless_snippet() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-missing-test-snippet-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
+    app.config.expansion.clear();
+    app.onboarding_visible = true;
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 1200.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_first_run(ui, &palette);
+        },
+    );
+    let semantics = format!(
+        "{:?}",
+        frame.platform_output.accesskit_update.unwrap().nodes
+    );
+    assert!(
+        semantics.contains(app.strings.first_run_test_needs_snippet()),
+        "the test step should explain why verification is unavailable: {semantics}"
+    );
+    assert!(
+        semantics
+            .matches(app.strings.create_test_snippet())
+            .count()
+            >= 2,
+        "the harmless test snippet should be creatable from both the library and test steps: {semantics}"
+    );
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -5869,6 +6129,14 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 fix: None,
             },
             IbusCheck {
+                id: "config-generation",
+                title: "Configuration identity",
+                state: IbusCheckState::Pass,
+                problem_id: None,
+                detail: "expected configuration loaded".into(),
+                fix: None,
+            },
+            IbusCheck {
                 id: "consent",
                 title: "",
                 state: IbusCheckState::Fail,
@@ -5915,6 +6183,14 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 state: IbusCheckState::Pass,
                 problem_id: None,
                 detail: "WayExpand is selected".into(),
+                fix: None,
+            },
+            IbusCheck {
+                id: "config-generation",
+                title: "Configuration identity",
+                state: IbusCheckState::Pass,
+                problem_id: None,
+                detail: "expected configuration loaded".into(),
                 fix: None,
             },
             IbusCheck {
@@ -6010,7 +6286,9 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
         return;
     }
     app.daemon_status = current_daemon_status(
-        "source=input-method\nbackend=input-method-v2\nexpansion_output_acknowledgements_total=3",
+        "source=input-method\nbackend=input-method-v2\
+         \nmatching_available=true\nmatching_unavailable_reason=none\
+         \nexpansion_output_acknowledgements_total=3",
     );
     assert_eq!(
         state(&app),

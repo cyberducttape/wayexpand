@@ -303,6 +303,15 @@ impl Strings {
             ("typing_ready", Language::English) => "integration is configured",
             ("typing_ready", Language::Indonesian) => "integrasi telah dikonfigurasi",
             ("typing_ready", Language::German) => "Integration ist eingerichtet",
+            ("application_scope_waiting", Language::English) => {
+                "waiting for a selected app; open one to test expansion"
+            }
+            ("application_scope_waiting", Language::Indonesian) => {
+                "menunggu aplikasi yang dipilih; buka salah satunya untuk menguji ekspansi"
+            }
+            ("application_scope_waiting", Language::German) => {
+                "warte auf eine ausgewählte App; öffnen Sie eine, um die Erweiterung zu testen"
+            }
             ("terminal_only_ready", Language::English) => {
                 "configured for the selected terminal apps only"
             }
@@ -333,12 +342,24 @@ impl Strings {
             Some(crate::runtime::DaemonBuildState::Current) | None => {}
         }
         match (self.lang, ready) {
-            (Language::English, true) => format!("Connected in this session: {detail}. This is a live status check, not certification."),
-            (Language::Indonesian, true) => format!("Terhubung di sesi ini: {detail}. Ini pemeriksaan status langsung, bukan sertifikasi."),
-            (Language::German, true) => format!("In dieser Sitzung verbunden: {detail}. Dies ist eine Live-Statusprüfung, keine Zertifizierung."),
-            (Language::English, false) => format!("Not ready yet: {detail}. Refresh checks after granting desktop permissions or starting the service."),
-            (Language::Indonesian, false) => format!("Belum siap: {detail}. Segarkan pemeriksaan setelah memberi izin desktop atau menjalankan layanan."),
-            (Language::German, false) => format!("Noch nicht bereit: {detail}. Aktualisieren Sie nach der Desktop-Freigabe oder dem Start des Dienstes."),
+            (Language::English, true) => format!(
+                "Connected in this session: {detail}. This is a live status check, not certification."
+            ),
+            (Language::Indonesian, true) => format!(
+                "Terhubung di sesi ini: {detail}. Ini pemeriksaan status langsung, bukan sertifikasi."
+            ),
+            (Language::German, true) => format!(
+                "In dieser Sitzung verbunden: {detail}. Dies ist eine Live-Statusprüfung, keine Zertifizierung."
+            ),
+            (Language::English, false) => format!(
+                "Not ready yet: {detail}. Refresh checks after granting desktop permissions or starting the service."
+            ),
+            (Language::Indonesian, false) => format!(
+                "Belum siap: {detail}. Segarkan pemeriksaan setelah memberi izin desktop atau menjalankan layanan."
+            ),
+            (Language::German, false) => format!(
+                "Noch nicht bereit: {detail}. Aktualisieren Sie nach der Desktop-Freigabe oder dem Start des Dienstes."
+            ),
         }
     }
 
@@ -585,9 +606,15 @@ impl Strings {
         };
         let policy_detail = if route.blocked_by_policy {
             match self.lang {
-                Language::English => "Organization policy blocks this route; ask the administrator to allow a supported route or choose an allowed one.",
-                Language::Indonesian => "Kebijakan organisasi memblokir jalur ini; minta administrator mengizinkan jalur yang didukung atau pilih jalur yang diizinkan.",
-                Language::German => "Die Organisationsrichtlinie blockiert diesen Weg; die Administration um Freigabe eines unterstützten Wegs bitten oder einen erlaubten Weg wählen.",
+                Language::English => {
+                    "Organization policy blocks this route; ask the administrator to allow a supported route or choose an allowed one."
+                }
+                Language::Indonesian => {
+                    "Kebijakan organisasi memblokir jalur ini; minta administrator mengizinkan jalur yang didukung atau pilih jalur yang diizinkan."
+                }
+                Language::German => {
+                    "Die Organisationsrichtlinie blockiert diesen Weg; die Administration um Freigabe eines unterstützten Wegs bitten oder einen erlaubten Weg wählen."
+                }
             }
         } else {
             ""
@@ -660,34 +687,52 @@ impl Strings {
                     }
                     (true, S::ActionRequired) => "finish guided route setup and refresh this check",
                     (false, S::ActionRequired) => match backend {
-                        "ibus" => "complete guided IBus setup and explicitly review non-atomic replacement consent",
-                        "input-method-v2" => "complete the compositor's input-method setup, then recheck insertion support",
+                        "ibus" => {
+                            "complete guided IBus setup and explicitly review non-atomic replacement consent"
+                        }
+                        "input-method-v2" => {
+                            "complete the compositor's input-method setup, then recheck insertion support"
+                        }
                         _ => "complete the required setup step and refresh this check",
                     },
-                    (true, S::RequiresPermission) => {
-                        match backend {
-                            "ibus" => "complete guided IBus registration and source selection; this is not raw-device access",
-                            "input-method-v2" => "complete the compositor's guided input-method setup, then recheck support",
-                            _ => "check input-device access and follow the guided permission steps",
+                    (true, S::RequiresPermission) => match backend {
+                        "ibus" => {
+                            "complete guided IBus registration and source selection; this is not raw-device access"
                         }
-                    }
-                    (false, S::RequiresPermission) => {
-                        match backend {
-                            "ibus" => "review and explicitly allow compatibility replacement in Engine settings",
-                            "input-method-v2" => "complete the compositor's input-method setup, then recheck insertion support",
-                            "libei" => "request desktop portal access; portal support is not confirmed yet",
-                            _ => "complete the required output authorization, then recheck insertion",
+                        "input-method-v2" => {
+                            "complete the compositor's guided input-method setup, then recheck support"
                         }
-                    }
+                        _ => "check input-device access and follow the guided permission steps",
+                    },
+                    (false, S::RequiresPermission) => match backend {
+                        "ibus" => {
+                            "review and explicitly allow compatibility replacement in Engine settings"
+                        }
+                        "input-method-v2" => {
+                            "complete the compositor's input-method setup, then recheck insertion support"
+                        }
+                        "libei" => {
+                            "request desktop portal access; portal support is not confirmed yet"
+                        }
+                        _ => "complete the required output authorization, then recheck insertion",
+                    },
                     (_, S::Implemented) if !capture && backend == "libei" => {
                         "run `wayexpand backend test --injection` to check EIS support; it asks before inserting a harmless marker"
                     }
                     (_, S::Implemented) => "refresh diagnostics to check support",
                     (_, S::Unavailable) => match backend {
-                        "ibus" => "this IBus route is unsupported in this session; open Diagnostics → IBus to see which capability is missing, then choose an available route",
-                        "input-method-v2" => "this compositor lacks input-method-v2; choose another integration in Setup",
-                        "libei" => "no usable EIS injection route was detected; choose another output route",
-                        "wlroots-virtual-keyboard" => "this compositor lacks wlroots virtual-keyboard; choose another output route",
+                        "ibus" => {
+                            "this IBus route is unsupported in this session; open Diagnostics → IBus to see which capability is missing, then choose an available route"
+                        }
+                        "input-method-v2" => {
+                            "this compositor lacks input-method-v2; choose another integration in Setup"
+                        }
+                        "libei" => {
+                            "no usable EIS injection route was detected; choose another output route"
+                        }
+                        "wlroots-virtual-keyboard" => {
+                            "this compositor lacks wlroots virtual-keyboard; choose another output route"
+                        }
                         _ => "choose another integration in Setup, then refresh",
                     },
                     (_, S::NotImplemented) => "choose a different integration in Setup",
@@ -708,36 +753,58 @@ impl Strings {
                     (true, S::ActionRequired) if backend == "ibus" => {
                         "tinjau temuan pendaftaran IBus, keamanan komponen bersama, atau perutean desktop di Diagnostik → IBus, lalu segarkan"
                     }
-                    (true, S::ActionRequired) => "selesaikan penyiapan rute terpandu lalu segarkan pemeriksaan ini",
+                    (true, S::ActionRequired) => {
+                        "selesaikan penyiapan rute terpandu lalu segarkan pemeriksaan ini"
+                    }
                     (false, S::ActionRequired) => match backend {
-                        "ibus" => "selesaikan penyiapan IBus terpandu dan tinjau persetujuan penggantian non-atomik secara eksplisit",
-                        "input-method-v2" => "selesaikan penyiapan input-method compositor, lalu periksa dukungan penyisipan kembali",
-                        _ => "selesaikan langkah penyiapan yang diperlukan lalu segarkan pemeriksaan ini",
+                        "ibus" => {
+                            "selesaikan penyiapan IBus terpandu dan tinjau persetujuan penggantian non-atomik secara eksplisit"
+                        }
+                        "input-method-v2" => {
+                            "selesaikan penyiapan input-method compositor, lalu periksa dukungan penyisipan kembali"
+                        }
+                        _ => {
+                            "selesaikan langkah penyiapan yang diperlukan lalu segarkan pemeriksaan ini"
+                        }
                     },
-                    (true, S::RequiresPermission) => {
-                        match backend {
-                            "ibus" => "selesaikan pendaftaran IBus dan pemilihan sumber terpandu; ini bukan akses perangkat mentah",
-                            "input-method-v2" => "selesaikan penyiapan input-method terpandu dari compositor, lalu periksa dukungan kembali",
-                            _ => "periksa akses perangkat input dan ikuti langkah izin terpandu",
+                    (true, S::RequiresPermission) => match backend {
+                        "ibus" => {
+                            "selesaikan pendaftaran IBus dan pemilihan sumber terpandu; ini bukan akses perangkat mentah"
                         }
-                    }
-                    (false, S::RequiresPermission) => {
-                        match backend {
-                            "ibus" => "tinjau dan izinkan penggantian kompatibilitas secara eksplisit di Pengaturan Engine",
-                            "input-method-v2" => "selesaikan penyiapan input-method compositor, lalu periksa dukungan penyisipan kembali",
-                            "libei" => "minta akses portal desktop; dukungan portal belum dipastikan",
-                            _ => "selesaikan otorisasi keluaran yang diperlukan, lalu periksa penyisipan kembali",
+                        "input-method-v2" => {
+                            "selesaikan penyiapan input-method terpandu dari compositor, lalu periksa dukungan kembali"
                         }
-                    }
+                        _ => "periksa akses perangkat input dan ikuti langkah izin terpandu",
+                    },
+                    (false, S::RequiresPermission) => match backend {
+                        "ibus" => {
+                            "tinjau dan izinkan penggantian kompatibilitas secara eksplisit di Pengaturan Engine"
+                        }
+                        "input-method-v2" => {
+                            "selesaikan penyiapan input-method compositor, lalu periksa dukungan penyisipan kembali"
+                        }
+                        "libei" => "minta akses portal desktop; dukungan portal belum dipastikan",
+                        _ => {
+                            "selesaikan otorisasi keluaran yang diperlukan, lalu periksa penyisipan kembali"
+                        }
+                    },
                     (_, S::Implemented) if !capture && backend == "libei" => {
                         "jalankan `wayexpand backend test --injection` untuk memeriksa dukungan EIS; perintah meminta persetujuan sebelum menyisipkan penanda aman"
                     }
                     (_, S::Implemented) => "segarkan diagnostik untuk memeriksa dukungan",
                     (_, S::Unavailable) => match backend {
-                        "ibus" => "rute IBus ini tidak didukung di sesi ini; buka Diagnostik → IBus untuk melihat kemampuan yang tidak tersedia, lalu pilih rute lain",
-                        "input-method-v2" => "compositor ini tidak menyediakan input-method-v2; pilih integrasi lain",
-                        "libei" => "rute injeksi EIS yang dapat digunakan tidak terdeteksi; pilih keluaran lain",
-                        "wlroots-virtual-keyboard" => "compositor ini tidak menyediakan wlroots virtual-keyboard; pilih keluaran lain",
+                        "ibus" => {
+                            "rute IBus ini tidak didukung di sesi ini; buka Diagnostik → IBus untuk melihat kemampuan yang tidak tersedia, lalu pilih rute lain"
+                        }
+                        "input-method-v2" => {
+                            "compositor ini tidak menyediakan input-method-v2; pilih integrasi lain"
+                        }
+                        "libei" => {
+                            "rute injeksi EIS yang dapat digunakan tidak terdeteksi; pilih keluaran lain"
+                        }
+                        "wlroots-virtual-keyboard" => {
+                            "compositor ini tidak menyediakan wlroots virtual-keyboard; pilih keluaran lain"
+                        }
                         _ => "pilih integrasi lain di Penyiapan, lalu segarkan",
                     },
                     (_, S::NotImplemented) => "pilih integrasi lain di Penyiapan",
@@ -758,36 +825,62 @@ impl Strings {
                     (true, S::ActionRequired) if backend == "ibus" => {
                         "den Hinweis zu IBus-Registrierung, Sicherheit der gemeinsamen Komponente oder Desktop-Route unter Diagnose → IBus prüfen und danach erneut aktualisieren"
                     }
-                    (true, S::ActionRequired) => "die geführte Routeneinrichtung abschließen und diese Prüfung aktualisieren",
+                    (true, S::ActionRequired) => {
+                        "die geführte Routeneinrichtung abschließen und diese Prüfung aktualisieren"
+                    }
                     (false, S::ActionRequired) => match backend {
-                        "ibus" => "die geführte IBus-Einrichtung abschließen und die Zustimmung zur nicht-atomaren Ersetzung ausdrücklich prüfen",
-                        "input-method-v2" => "die Eingabemethode des Compositors einrichten und die Einfügeunterstützung erneut prüfen",
-                        _ => "den erforderlichen Einrichtungsschritt abschließen und diese Prüfung aktualisieren",
+                        "ibus" => {
+                            "die geführte IBus-Einrichtung abschließen und die Zustimmung zur nicht-atomaren Ersetzung ausdrücklich prüfen"
+                        }
+                        "input-method-v2" => {
+                            "die Eingabemethode des Compositors einrichten und die Einfügeunterstützung erneut prüfen"
+                        }
+                        _ => {
+                            "den erforderlichen Einrichtungsschritt abschließen und diese Prüfung aktualisieren"
+                        }
                     },
-                    (true, S::RequiresPermission) => {
-                        match backend {
-                            "ibus" => "die geführte IBus-Registrierung und Quellenauswahl abschließen; dies ist kein Rohgerätezugriff",
-                            "input-method-v2" => "die geführte Eingabemethode des Compositors einrichten und die Unterstützung erneut prüfen",
-                            _ => "Eingabegerätezugriff prüfen und den geführten Berechtigungsschritten folgen",
+                    (true, S::RequiresPermission) => match backend {
+                        "ibus" => {
+                            "die geführte IBus-Registrierung und Quellenauswahl abschließen; dies ist kein Rohgerätezugriff"
                         }
-                    }
-                    (false, S::RequiresPermission) => {
-                        match backend {
-                            "ibus" => "die Kompatibilitätsersetzung in den Engine-Einstellungen prüfen und ausdrücklich erlauben",
-                            "input-method-v2" => "die Eingabemethode des Compositors einrichten und die Einfügeunterstützung erneut prüfen",
-                            "libei" => "Desktop-Portalzugriff anfordern; Portalunterstützung ist noch unbestätigt",
-                            _ => "die erforderliche Ausgabeautorisierung abschließen und das Einfügen erneut prüfen",
+                        "input-method-v2" => {
+                            "die geführte Eingabemethode des Compositors einrichten und die Unterstützung erneut prüfen"
                         }
-                    }
+                        _ => {
+                            "Eingabegerätezugriff prüfen und den geführten Berechtigungsschritten folgen"
+                        }
+                    },
+                    (false, S::RequiresPermission) => match backend {
+                        "ibus" => {
+                            "die Kompatibilitätsersetzung in den Engine-Einstellungen prüfen und ausdrücklich erlauben"
+                        }
+                        "input-method-v2" => {
+                            "die Eingabemethode des Compositors einrichten und die Einfügeunterstützung erneut prüfen"
+                        }
+                        "libei" => {
+                            "Desktop-Portalzugriff anfordern; Portalunterstützung ist noch unbestätigt"
+                        }
+                        _ => {
+                            "die erforderliche Ausgabeautorisierung abschließen und das Einfügen erneut prüfen"
+                        }
+                    },
                     (_, S::Implemented) if !capture && backend == "libei" => {
                         "`wayexpand backend test --injection` ausführen, um EIS zu prüfen; vor dem Einfügen einer harmlosen Markierung wird gefragt"
                     }
                     (_, S::Implemented) => "Diagnose aktualisieren, um die Unterstützung zu prüfen",
                     (_, S::Unavailable) => match backend {
-                        "ibus" => "Dieser IBus-Weg wird in dieser Sitzung nicht unterstützt. Öffnen Sie Diagnose → IBus, um die fehlende Funktion zu sehen, und wählen Sie anschließend einen verfügbaren Weg.",
-                        "input-method-v2" => "dieser Compositor bietet input-method-v2 nicht an; eine andere Integration wählen",
-                        "libei" => "kein nutzbarer EIS-Ausgabeweg erkannt; einen anderen Ausgabeweg wählen",
-                        "wlroots-virtual-keyboard" => "dieser Compositor bietet wlroots virtual-keyboard nicht an; einen anderen Ausgabeweg wählen",
+                        "ibus" => {
+                            "Dieser IBus-Weg wird in dieser Sitzung nicht unterstützt. Öffnen Sie Diagnose → IBus, um die fehlende Funktion zu sehen, und wählen Sie anschließend einen verfügbaren Weg."
+                        }
+                        "input-method-v2" => {
+                            "dieser Compositor bietet input-method-v2 nicht an; eine andere Integration wählen"
+                        }
+                        "libei" => {
+                            "kein nutzbarer EIS-Ausgabeweg erkannt; einen anderen Ausgabeweg wählen"
+                        }
+                        "wlroots-virtual-keyboard" => {
+                            "dieser Compositor bietet wlroots virtual-keyboard nicht an; einen anderen Ausgabeweg wählen"
+                        }
                         _ => "in der Einrichtung eine andere Integration wählen und erneut prüfen",
                     },
                     (_, S::NotImplemented) => "in der Einrichtung eine andere Integration wählen",
@@ -802,8 +895,12 @@ impl Strings {
             Language::English => {
                 "Enable global raw-keyboard observation — an app allowlist limits snippet matching only; keyboard events remain globally visible, including password fields (advanced)…"
             }
-            Language::Indonesian => "Aktifkan pengamatan papan ketik mentah secara global — daftar aplikasi hanya membatasi pencocokan cuplikan; kejadian tombol tetap terlihat secara global, termasuk di kolom sandi (lanjutan)…",
-            Language::German => "Globale Beobachtung roher Tastatureingaben aktivieren — eine App-Liste begrenzt nur den Snippet-Abgleich; Tastatureingaben bleiben global sichtbar, auch in Passwortfeldern (erweitert)…",
+            Language::Indonesian => {
+                "Aktifkan pengamatan papan ketik mentah secara global — daftar aplikasi hanya membatasi pencocokan cuplikan; kejadian tombol tetap terlihat secara global, termasuk di kolom sandi (lanjutan)…"
+            }
+            Language::German => {
+                "Globale Beobachtung roher Tastatureingaben aktivieren — eine App-Liste begrenzt nur den Snippet-Abgleich; Tastatureingaben bleiben global sichtbar, auch in Passwortfeldern (erweitert)…"
+            }
         }
     }
 }

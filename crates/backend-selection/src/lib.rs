@@ -5,7 +5,7 @@
 //! WayExpand actually start? Keeping probing, policy, and explanation here
 //! prevents the user-facing answer from drifting away from daemon behavior.
 
-use std::{env, fmt};
+use std::{env, fmt, fs, path::PathBuf};
 use tracing::{debug, warn};
 use wayexpand_backend_cosmic_window::CosmicWindowTracker;
 use wayexpand_backend_evdev::{keyboard_access, KeyboardAccess};
@@ -26,10 +26,10 @@ pub use routes::{
     injection_status_label, input_method_pass_through_backend, plan_routes,
     recommended_mode_description, recommended_route, resolve_route, route_allowed_by_policy,
     route_allowed_by_policy_in, route_contract_by_id, route_contract_for, route_id_for,
-    setup_backend_allowed, setup_backend_allowed_in, AssessmentEvidence, BackendAssessment,
-    BackendLimitation, DesktopIntegrationProfile, IbusReadiness, PlannedRoute, PortalAuthorization,
-    PortalProgress, RecommendedRoute, ResolvedRoute, RouteBackend, RouteContract, RoutePlan,
-    RouteStanding, SensitiveFieldSupport,
+    setup_backend_allowed, setup_backend_allowed_for_session, setup_backend_allowed_in,
+    AssessmentEvidence, BackendAssessment, BackendLimitation, DesktopIntegrationProfile,
+    IbusReadiness, PlannedRoute, PortalAuthorization, PortalProgress, RecommendedRoute,
+    ResolvedRoute, RouteBackend, RouteContract, RoutePlan, RouteStanding, SensitiveFieldSupport,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,9 +149,16 @@ pub struct Capabilities {
     pub has_virtual_keyboard: bool,
     pub has_direct_libei_socket: bool,
     pub has_dev_input: bool,
-    /// At least one /dev/input node denies access. Device type is unknown, so
-    /// setup may offer an explicit permission step but must not enable capture.
+    pub has_uinput: bool,
+    pub uinput_seat_supported: bool,
+    pub has_keyboard_layout_provider: bool,
+    /// A selected-seat keyboard is confirmed but its /dev/input node denies
+    /// access; setup may offer an explicit permission step but never enables
+    /// capture automatically.
     pub dev_input_permission_required: bool,
+    /// An inaccessible input node could not be classified by available
+    /// keyboard or seat metadata. Do not recommend a permission change.
+    pub dev_input_detection_incomplete: bool,
     pub has_window_tracker: bool,
     /// X11 XTEST/XKEYBOARD output and active layout have been probed.
     pub has_x11_output: bool,
@@ -287,8 +294,99 @@ impl Compositor {
         }
     }
 
+    /// Whether this session has a native layout provider used by evdev and
+    /// uinput. This is discovery evidence; runtime layout snapshots remain
+    /// authoritative and fail closed when unavailable.
+    pub fn has_keyboard_layout_provider(self) -> bool {
+        matches!(
+            self,
+            Self::KdePlasma | Self::Sway | Self::Hyprland | Self::Gnome | Self::X11
+        )
+    }
+
     pub fn detect() -> Self {
-        Self::detect_from(|name| env::var_os(name))
+        // A live compositor IPC endpoint is stronger evidence than a desktop
+        // label, which may be inherited by nested sessions. Keep the probes
+        // bounded and side-effect free, then use the exact same result for
+        // layout-provider selection and route planning.
+        let labwc_valid = env::var_os("LABWC_PID").is_some_and(|pid| {
+            labwc_pid_value_is_valid(&pid, |pid| {
+                fs::read_to_string(format!("/proc/{pid}/comm")).ok()
+            })
+        });
+        let miracle_socket = env::var_os("MIRACLESOCK").map(PathBuf::from);
+        let miracle_valid = miracle_socket
+            .as_deref()
+            .is_some_and(|socket| SwayWindowTracker::probe_at(socket).is_ok());
+        let hyprland_valid = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+            && WindowTrackerKind::Hyprland.probe().is_ok();
+        let sway_socket = env::var_os("SWAYSOCK").map(PathBuf::from);
+        let sway_is_miracle_alias = match (&sway_socket, &miracle_socket) {
+            (Some(sway), Some(miracle)) => sway == miracle,
+            _ => false,
+        };
+        let sway_valid = !sway_is_miracle_alias
+            && sway_socket.is_some()
+            && WindowTrackerKind::Sway.probe().is_ok();
+        let niri_valid =
+            env::var_os("NIRI_SOCKET").is_some() && WindowTrackerKind::Niri.probe().is_ok();
+        let desktop = Self::detect_from(|name| match name {
+            // Resolve desktop metadata separately from IPC variables. A
+            // nested compositor can inherit a live, reachable socket from
+            // its parent session; reachability alone does not prove it owns
+            // the current Wayland display.
+            "LABWC_PID" if !labwc_valid => None,
+            "MIRACLESOCK" if !miracle_valid => None,
+            "SWAYSOCK" | "HYPRLAND_INSTANCE_SIGNATURE" | "NIRI_SOCKET" => None,
+            _ => env::var_os(name),
+        });
+        let mut endpoints = Vec::with_capacity(5);
+        for (valid, compositor) in [
+            (labwc_valid, Self::Labwc),
+            (miracle_valid, Self::Mir),
+            (hyprland_valid, Self::Hyprland),
+            (sway_valid, Self::Sway),
+            (niri_valid, Self::Niri),
+        ] {
+            if valid {
+                endpoints.push(compositor);
+            }
+        }
+        if endpoints.len() > 1 {
+            // More than one live IPC endpoint can mean this process inherited
+            // a parent compositor's environment. Reachability does not tell
+            // us which endpoint owns the current Wayland display.
+            return Self::Unknown;
+        }
+        let endpoint = Self::unique_endpoint(endpoints.iter().copied());
+        if endpoint == Some(Self::Labwc) {
+            // labwc is also used underneath desktops whose XDG_CURRENT_DESKTOP
+            // names GNOME, Budgie, or Xfce. Its validated PID is the stronger
+            // session marker in that case.
+            return Self::Labwc;
+        }
+        Self::resolve_desktop_and_endpoint(desktop, endpoint)
+    }
+
+    fn unique_endpoint(endpoints: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut endpoints = endpoints.into_iter();
+        let first = endpoints.next()?;
+        endpoints.next().is_none().then_some(first)
+    }
+
+    fn resolve_desktop_and_endpoint(desktop: Self, endpoint: Option<Self>) -> Self {
+        if matches!(desktop, Self::Sway | Self::Hyprland | Self::Niri) && endpoint != Some(desktop)
+        {
+            // Those layout providers require their compositor IPC endpoint;
+            // a desktop label alone cannot establish that its socket reached
+            // this process or that the session environment is current.
+            return Self::Unknown;
+        }
+        match endpoint {
+            Some(endpoint) if desktop == Self::Unknown => endpoint,
+            Some(endpoint) if endpoint != desktop => Self::Unknown,
+            _ => desktop,
+        }
     }
 
     /// [`Self::detect`] over an arbitrary environment, for tests.
@@ -316,42 +414,52 @@ impl Compositor {
         if let Some(desktop) = var("XDG_CURRENT_DESKTOP").and_then(|value| value.into_string().ok())
         {
             let desktop_lower = desktop.to_lowercase();
-            if desktop_lower.contains("kde") {
+            let desktop_names = desktop_lower
+                .split([':', ';'])
+                .map(str::trim)
+                .collect::<Vec<_>>();
+            if desktop_names
+                .iter()
+                .any(|name| matches!(*name, "kde" | "plasma"))
+            {
                 return Self::KdePlasma;
             }
-            if desktop_lower.contains("gnome") {
+            if desktop_names.contains(&"gnome") {
                 return Self::Gnome;
             }
-            if desktop_lower.contains("cosmic") {
+            if desktop_names.contains(&"cosmic") {
                 return Self::Cosmic;
             }
-            if desktop_lower.contains("niri") {
+            if desktop_names.contains(&"niri") {
                 return Self::Niri;
             }
-            if desktop_lower.contains("labwc") {
+            if desktop_names.contains(&"labwc") {
                 return Self::Labwc;
             }
             // Wayfire sets "wayfire" when nothing else has; its session file
             // says "Wayfire:wlroots", and older Raspberry Pi OS releases use
             // "LXDE-pi-wayfire".
-            if desktop_lower.contains("wayfire") {
+            if desktop_names.iter().any(|name| name.contains("wayfire")) {
                 return Self::Wayfire;
             }
-            if desktop_lower.contains("hypr") {
+            if desktop_names
+                .iter()
+                .any(|name| name == &"hyprland" || name == &"hypr")
+            {
                 return Self::Hyprland;
             }
-            if desktop_lower.contains("river") {
+            if desktop_names.contains(&"river") {
                 return Self::River;
             }
-            if desktop_lower.contains("sway") {
+            if desktop_names.contains(&"sway") {
                 return Self::Sway;
             }
             // miracle-wm's session says "mir:miracle-wm" (its desktop file
             // "miracle-wm;mir"). Whole names only: "mir" is part of other
             // words.
-            if desktop_lower
-                .split([':', ';'])
-                .any(|name| name == "mir" || name == "miracle-wm")
+            if desktop_names
+                .iter()
+                .any(|name| matches!(*name, "mir" | "miracle-wm"))
             {
                 return Self::Mir;
             }
@@ -392,6 +500,18 @@ impl Compositor {
         }
         Self::Unknown
     }
+}
+
+fn labwc_pid_value_is_valid(
+    value: &std::ffi::OsStr,
+    read_comm: impl FnOnce(u32) -> Option<String>,
+) -> bool {
+    value
+        .to_str()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|pid| *pid > 0)
+        .and_then(read_comm)
+        .is_some_and(|comm| comm.trim() == "labwc")
 }
 
 /// Whether input-method-v2 passes unsupported keys through a virtual keyboard
@@ -459,6 +579,22 @@ pub fn default_evdev_output(capabilities: &Capabilities) -> InjectorBackend {
     }
 }
 
+/// Resolve the injector paired with evdev through the same selector used by
+/// daemon startup, including an explicit backend override when one is set.
+pub fn resolve_evdev_output(
+    capabilities: &Capabilities,
+    requested_backend: Option<&str>,
+) -> Result<InjectorBackend, BackendSelectionError> {
+    let selection = select_backend(capabilities, Some("evdev"), requested_backend)?;
+    match selection.pair {
+        ResolvedBackendPair::Evdev(backend) => Ok(backend),
+        _ => Err(BackendSelectionError::Incompatible {
+            source: "evdev".into(),
+            backend: requested_backend.unwrap_or("none").into(),
+        }),
+    }
+}
+
 /// Whether runtime can obtain a keyboard layout for evdev, either from a
 /// known live provider or an explicitly configured static fallback.
 pub fn raw_evdev_layout_available(
@@ -481,20 +617,25 @@ pub fn probe_capabilities() -> Capabilities {
         env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("WAYLAND_SOCKET").is_some();
     let keyboard_access = keyboard_access();
     let has_dev_input = keyboard_access == KeyboardAccess::Available;
+    let has_uinput = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok();
     let dev_input_permission_required = keyboard_access == KeyboardAccess::PermissionRequired;
+    let dev_input_detection_incomplete = keyboard_access == KeyboardAccess::DetectionIncomplete;
     let has_input_method_v2 = is_wayland && InputMethodSource::probe().is_ok();
     let has_virtual_keyboard = is_wayland && WlrootsInjector::probe().is_ok();
     // Portal probing would show a consent dialog. An existing direct EIS
     // socket is safe to recognize; portal availability remains an explicit
     // startup decision and is reported by doctor.
     let has_direct_libei_socket = wayexpand_core::direct_libei_socket_discovered();
+    let compositor = Compositor::detect();
     // Focused-window tracking needs a desktop-specific bridge: KWin's
     // scripting interface on Plasma, the WayExpand GNOME Shell extension on
     // GNOME, the compositor IPC socket on Sway and Hyprland. All probes are bounded and side-effect free, so the CLI and
     // the daemon report the same capability.
     let has_window_tracker =
-        WindowTrackerKind::for_session().is_some_and(|kind| kind.probe().is_ok());
-    let compositor = Compositor::detect();
+        WindowTrackerKind::for_compositor(compositor).is_some_and(|kind| kind.probe().is_ok());
     let has_x11_output =
         compositor == Compositor::X11 && wayexpand_backend_x11::probe_output().is_ok();
     let capabilities = Capabilities {
@@ -502,7 +643,11 @@ pub fn probe_capabilities() -> Capabilities {
         has_virtual_keyboard,
         has_direct_libei_socket,
         has_dev_input,
+        has_uinput,
+        uinput_seat_supported: wayexpand_backend_evdev::uinput_output_seat_supported(),
+        has_keyboard_layout_provider: compositor.has_keyboard_layout_provider(),
         dev_input_permission_required,
+        dev_input_detection_incomplete,
         has_window_tracker,
         has_x11_output,
         compositor,
@@ -756,6 +901,13 @@ impl BackendSelection {
 mod tests {
     use super::*;
 
+    fn setup_allowed(policy: &wayexpand_core::OrganizationPolicy, backend: &str) -> bool {
+        // Setup policy tests describe an explicit, capability-complete GNOME
+        // session. Do not query the CI runner's real keyboard devices here.
+        let session = capabilities(true, true, false);
+        setup_backend_allowed_for_session(policy, backend, &session, None)
+    }
+
     fn capabilities(
         has_input_method_v2: bool,
         has_dev_input: bool,
@@ -766,7 +918,11 @@ mod tests {
             has_virtual_keyboard: true,
             has_direct_libei_socket,
             has_dev_input,
+            has_uinput: false,
+            uinput_seat_supported: true,
+            has_keyboard_layout_provider: true,
             dev_input_permission_required: false,
+            dev_input_detection_incomplete: false,
             has_window_tracker: false,
             has_x11_output: false,
             compositor: Compositor::Gnome,
@@ -1201,6 +1357,74 @@ mod tests {
     }
 
     #[test]
+    fn desktop_detection_matches_components_not_substrings() {
+        for desktop in ["foo-gnome", "NotKDE", "X-Hyprland"] {
+            assert_eq!(
+                detect_in(&[("XDG_CURRENT_DESKTOP", desktop), ("WAYLAND_DISPLAY", "wayland-0")]),
+                Compositor::Unknown,
+                "a desktop name embedded in another identifier must not select a provider: {desktop}"
+            );
+        }
+        for (desktop, expected) in [
+            ("GNOME", Compositor::Gnome),
+            ("KDE:Plasma", Compositor::KdePlasma),
+            ("Hyprland:Wayland", Compositor::Hyprland),
+            ("Budgie:GNOME", Compositor::Gnome),
+        ] {
+            assert_eq!(
+                detect_in(&[
+                    ("XDG_CURRENT_DESKTOP", desktop),
+                    ("WAYLAND_DISPLAY", "wayland-0")
+                ]),
+                expected
+            );
+        }
+        assert!(Compositor::Sway.has_keyboard_layout_provider());
+        assert!(!Compositor::Niri.has_keyboard_layout_provider());
+        assert_eq!(
+            Compositor::unique_endpoint([Compositor::Hyprland]),
+            Some(Compositor::Hyprland)
+        );
+        assert_eq!(
+            Compositor::unique_endpoint([Compositor::Hyprland, Compositor::Sway]),
+            None,
+            "conflicting reachable endpoints must not be resolved by fixed priority"
+        );
+        assert_eq!(Compositor::unique_endpoint(std::iter::empty()), None);
+        assert_eq!(
+            Compositor::resolve_desktop_and_endpoint(Compositor::Gnome, Some(Compositor::Sway)),
+            Compositor::Unknown,
+            "a reachable parent-compositor socket must not override conflicting desktop evidence"
+        );
+        assert_eq!(
+            Compositor::resolve_desktop_and_endpoint(Compositor::Unknown, Some(Compositor::Sway)),
+            Compositor::Sway
+        );
+        assert_eq!(
+            Compositor::resolve_desktop_and_endpoint(Compositor::Sway, None),
+            Compositor::Unknown,
+            "IPC-backed layout providers require a validated current endpoint"
+        );
+    }
+
+    #[test]
+    fn labwc_pid_marker_requires_a_live_labwc_process() {
+        use std::ffi::OsStr;
+
+        assert!(labwc_pid_value_is_valid(OsStr::new("123"), |pid| {
+            assert_eq!(pid, 123);
+            Some("labwc\n".into())
+        }));
+        assert!(!labwc_pid_value_is_valid(OsStr::new("not-a-pid"), |_| {
+            Some("labwc".into())
+        }));
+        assert!(!labwc_pid_value_is_valid(OsStr::new("123"), |_| {
+            Some("hyprland\n".into())
+        }));
+        assert!(!labwc_pid_value_is_valid(OsStr::new("123"), |_| None));
+    }
+
+    #[test]
     fn mir_offers_no_route_that_needs_key_pass_through() {
         assert!(!input_method_uses_virtual_keyboard_pass_through(
             Compositor::Mir,
@@ -1297,7 +1521,7 @@ mod tests {
         assert_eq!(portal.injection_verified, AssessmentEvidence::Unknown);
         assert!(route
             .reason
-            .contains("desktop name is only a provider candidate"));
+            .contains("portal authorization has not been requested"));
 
         let input_method_capabilities = capabilities(true, false, false);
         let input_method_plan = plan_routes(&input_method_capabilities, false, allow_all);
@@ -1306,7 +1530,17 @@ mod tests {
             .iter()
             .find(|route| route.contract.id == "input-method-v2")
             .unwrap();
-        assert_eq!(input_method.standing, RouteStanding::RequiresConsent);
+        assert_eq!(
+            input_method.standing,
+            RouteStanding::RecommendedAfterAuthorization
+        );
+        assert_eq!(
+            input_method_plan.recommended().map(RecommendedRoute::id),
+            Some("input-method-v2")
+        );
+        assert!(input_method
+            .reason
+            .contains("desktop authorization is required"));
         assert_eq!(
             input_method.assessment.supported,
             AssessmentEvidence::Unknown
@@ -1378,6 +1612,12 @@ mod tests {
             ..wayexpand_core::OrganizationPolicy::default()
         };
         let route = |id: &str| route_contract_by_id(id).unwrap();
+        let sway_capabilities = Capabilities {
+            has_dev_input: true,
+            has_virtual_keyboard: true,
+            compositor: Compositor::Sway,
+            ..Capabilities::default()
+        };
         // Sway: evdev pairs with the wlroots virtual keyboard, and so does
         // input-method-v2's key pass-through.
         let sway = |policy: &wayexpand_core::OrganizationPolicy, id: &str| {
@@ -1388,16 +1628,14 @@ mod tests {
         assert!(setup_backend_allowed_in(
             &policy(&["wlroots"]),
             "evdev",
-            Compositor::Sway,
-            false
+            &sway_capabilities
         ));
         // libei allowed, wlroots denied: the wlroots route is not offered.
         assert!(!sway(&policy(&["libei"]), "sway-evdev-wlroots"));
         assert!(!setup_backend_allowed_in(
             &policy(&["libei"]),
             "evdev",
-            Compositor::Sway,
-            false
+            &sway_capabilities
         ));
         // input-method-v2 allowed, wlroots denied: its pass-through is.
         assert!(!sway(&policy(&["input-method-v2"]), "input-method-v2"));
@@ -1439,14 +1677,20 @@ mod tests {
         assert!(setup_backend_allowed_in(
             &policy(&["xtest"]),
             "evdev",
-            Compositor::X11,
-            false
+            &Capabilities {
+                has_dev_input: true,
+                compositor: Compositor::X11,
+                ..Capabilities::default()
+            }
         ));
         assert!(!setup_backend_allowed_in(
             &policy(&["libei"]),
             "evdev",
-            Compositor::X11,
-            false
+            &Capabilities {
+                has_dev_input: true,
+                compositor: Compositor::X11,
+                ..Capabilities::default()
+            }
         ));
         // Audit mode reports but does not block.
         let audit = wayexpand_core::OrganizationPolicy {
@@ -1481,9 +1725,9 @@ mod tests {
             require_exclusive_capture: true,
             ..wayexpand_core::OrganizationPolicy::default()
         };
-        assert!(setup_backend_allowed(&policy, "input-method"));
-        assert!(setup_backend_allowed(&policy, "ibus"));
-        assert!(!setup_backend_allowed(&policy, "evdev"));
+        assert!(setup_allowed(&policy, "input-method"));
+        assert!(setup_allowed(&policy, "ibus"));
+        assert!(!setup_allowed(&policy, "evdev"));
 
         let evdev = catalog_for_tests()
             .iter()
@@ -1497,7 +1741,7 @@ mod tests {
             allowed_backends: vec!["input-method-v2".into()],
             ..policy
         };
-        assert!(setup_backend_allowed(&audit, "evdev"));
+        assert!(setup_allowed(&audit, "evdev"));
     }
 
     #[test]
@@ -1509,7 +1753,7 @@ mod tests {
         };
         for backend in ["input-method", "ibus", "evdev"] {
             assert!(
-                !setup_backend_allowed(&policy, backend),
+                !setup_allowed(&policy, backend),
                 "{backend} does not currently report active external IME/preedit state"
             );
         }
@@ -1519,7 +1763,7 @@ mod tests {
             ..policy
         };
         for backend in ["input-method", "ibus", "evdev"] {
-            assert!(setup_backend_allowed(&audit, backend));
+            assert!(setup_allowed(&audit, backend));
         }
     }
 
@@ -1530,9 +1774,9 @@ mod tests {
             require_atomic_replace: true,
             ..wayexpand_core::OrganizationPolicy::default()
         };
-        assert!(!setup_backend_allowed(&policy, "evdev"));
-        assert!(!setup_backend_allowed(&policy, "ibus"));
-        assert!(setup_backend_allowed(&policy, "input-method"));
+        assert!(!setup_allowed(&policy, "evdev"));
+        assert!(!setup_allowed(&policy, "ibus"));
+        assert!(setup_allowed(&policy, "input-method"));
     }
 
     #[test]

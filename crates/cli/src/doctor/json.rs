@@ -208,77 +208,150 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
     let failure_hint = selected_ibus_has_problem
         .then(|| selected_ibus_problem_hint(&ibus_route))
         .flatten();
-    let healthy = config_ok
-        && policy_ok
-        && display_session_available()
-        && (selection_ok || setup_recommendation["ready"].as_bool().unwrap_or(false))
+    let graphical_session_available = display_session_available();
+    let installation_healthy = installation_health(
+        config_ok,
+        policy_ok,
+        broker["healthy"].as_bool().unwrap_or(false),
+        cleanup_degraded,
+    );
+    let observed_daemon_failure = daemon["available"].as_bool() == Some(true)
+        && (daemon["compatible"].as_bool() != Some(true)
+            || daemon["build_matches"].as_bool() == Some(false)
+            || daemon["output"]["health"].as_str() == Some("stalled")
+            || daemon["insertion"]["assurance"].as_str() == Some("blocked"));
+    let live_session_healthy = (selection_ok
+        || setup_recommendation["ready"].as_bool().unwrap_or(false))
         && socket_valid
-        && broker["healthy"].as_bool().unwrap_or(false)
         && daemon["output"]["health"].as_str() != Some("stalled")
         && daemon["insertion"]["assurance"].as_str() != Some("blocked")
         && !selected_ibus_has_problem
         && !cleanup_degraded;
-    println!(
-        "{}",
-        serde_json::json!({
-            "wayexpand_version": build_info::VERSION,
-            "wayexpand_commit": build_info::COMMIT,
-            "desktop": live_capabilities.compositor.name(),
-            "healthy": healthy,
-            "wayland": std::env::var_os("WAYLAND_DISPLAY").is_some(),
-            "config": {
-                "path": path,
-                "valid": config_ok,
-                "error": config_result.err().map(|error| error.safe_summary()),
-            },
-            "control_socket": {
-                "path": socket_path,
-                "configured": socket_path.is_some(),
-                "exists": socket_exists,
-                "valid": socket_valid,
-            },
-            "daemon": daemon,
-            "command_cleanup": command_cleanup,
-            "production_readiness": production_readiness,
-            "action_broker": broker,
-            "action_broker_resources": action_broker_resources,
-            "daemon_resources": daemon_resources,
-            "ibus": {
-                "installed": ibus_installed,
-                "status": if ibus_installed { "available to configure" } else { "not installed" },
-                "route": ibus_route,
-            },
-            "gnome_window_tracker": crate::gnome_extension::doctor_report(),
-            "feature_support": {
-                "ime_preedit": {
-                    "status": "unsupported",
-                    "detail": "WayExpand does not observe another IME's active preedit. Finish the composition and wait for committed text before typing a trigger. Local dead-key/Compose tracking is route-specific and does not provide external IME awareness.",
-                    "remediation": "Commit or cancel the active composition, then type the trigger. For expansion during composition, use the IME's own phrase feature; composition-aware WayExpand integration is not available yet.",
-                    "committed_unicode": "Committed Unicode can be matched and inserted only when the selected capture and output route support that text and the target permits safe replacement. This does not imply active-preedit support or universal application coverage.",
-                },
-                "app_filter": {
-                    "status": "kwin_or_gnome_extension",
-                    "detail": GNOME_APP_FILTER_SUPPORT_DETAIL,
-                },
-            },
-            "policy": policy_json,
-            "backends": backends,
-            "protocol_probes": protocol_probes,
-            "capabilities": capabilities,
-            "automatic_selection": automatic_selection,
-            "setup_recommendation": setup_recommendation,
-            "route_plan": {
-                "selection_basis": "current capabilities, organization policy, and catalog certification status",
-                "routes": ranked_routes,
-            },
-            "capture_readiness": {
-                "state": capture_state,
-                "detail": capture_detail,
-                "end_to_end_verified": false,
-            },
-        })
+    // A headless runner cannot probe graphical-session services or live
+    // capture. Do not turn unavailable evidence into an installation error;
+    // the report keeps runtime readiness explicitly not evaluated.
+    let healthy = doctor_health(
+        installation_healthy,
+        graphical_session_available,
+        live_session_healthy,
+        observed_daemon_failure,
     );
+    let mut report = serde_json::json!({
+        "wayexpand_version": build_info::VERSION,
+        "wayexpand_commit": build_info::COMMIT,
+        "desktop": live_capabilities.compositor.name(),
+        "healthy": healthy,
+        "installation": {
+            "healthy": installation_healthy,
+            "config_valid": config_ok,
+            "policy_valid": policy_ok,
+            "detail": if installation_healthy {
+                "installation and policy are valid; inspect desktop session and route readiness separately"
+            } else if !config_ok {
+                "configuration is invalid"
+            } else if !policy_ok {
+                "organization policy could not be validated"
+            } else if cleanup_degraded {
+                "command cleanup is degraded"
+            } else {
+                "a required installation component is unhealthy"
+            },
+        },
+        "graphical_session": {
+            "available": graphical_session_available,
+            "state": if graphical_session_available { "available" } else { "not_active" },
+            "required_for_live_capture": true,
+            "detail": if graphical_session_available {
+                "a graphical display is available for live route probes"
+            } else {
+                "no graphical display is active; this is a session limitation, not proof of a broken installation"
+            },
+        },
+        "runtime_readiness": if graphical_session_available {
+            if live_session_healthy { "evaluated" } else { "blocked" }
+        } else if observed_daemon_failure {
+            "daemon_failure_observed"
+        } else {
+            "not_evaluated_no_graphical_session"
+        },
+        "wayland": std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        "config": {
+            "path": path,
+            "valid": config_ok,
+            "error": config_result.err().map(|error| error.safe_summary()),
+        },
+        "control_socket": {
+            "path": socket_path,
+            "configured": socket_path.is_some(),
+            "exists": socket_exists,
+            "valid": socket_valid,
+        },
+        "daemon": daemon,
+        "command_cleanup": command_cleanup,
+        "production_readiness": production_readiness,
+        "action_broker": broker,
+        "action_broker_resources": action_broker_resources,
+        "daemon_resources": daemon_resources,
+        "ibus": {
+            "installed": ibus_installed,
+            "status": if ibus_installed { "available to configure" } else { "not installed" },
+            "route": ibus_route,
+        },
+        "gnome_window_tracker": crate::gnome_extension::doctor_report(),
+        "feature_support": {
+            "ime_preedit": {
+                "status": "unsupported",
+                "detail": "WayExpand does not observe another IME's active preedit. Finish the composition and wait for committed text before typing a trigger. Local dead-key/Compose tracking is route-specific and does not provide external IME awareness.",
+                "remediation": "Commit or cancel the active composition, then type the trigger. For expansion during composition, use the IME's own phrase feature; composition-aware WayExpand integration is not available yet.",
+                "committed_unicode": "Committed Unicode can be matched and inserted only when the selected capture and output route support that text and the target permits safe replacement. This does not imply active-preedit support or universal application coverage.",
+            },
+            "app_filter": {
+                "status": "kwin_or_gnome_extension",
+                "detail": GNOME_APP_FILTER_SUPPORT_DETAIL,
+            },
+        },
+        "policy": policy_json,
+        "backends": backends,
+        "protocol_probes": protocol_probes,
+        "capabilities": capabilities,
+        "automatic_selection": automatic_selection,
+        "setup_recommendation": setup_recommendation,
+        "route_plan": {
+            "selection_basis": "current capabilities, organization policy, and catalog certification status",
+            "routes": ranked_routes,
+        },
+        "capture_readiness": {
+            "state": capture_state,
+            "detail": capture_detail,
+            "end_to_end_verified": false,
+        },
+    });
+    crate::commands::make_report_actions_runnable(&mut report);
+    println!("{}", serde_json::to_string(&report)?);
     Ok((healthy, failure_hint))
+}
+
+fn installation_health(
+    config_valid: bool,
+    policy_valid: bool,
+    broker_healthy: bool,
+    cleanup_degraded: bool,
+) -> bool {
+    config_valid && policy_valid && broker_healthy && !cleanup_degraded
+}
+
+fn doctor_health(
+    installation_healthy: bool,
+    graphical_session_available: bool,
+    live_session_healthy: bool,
+    observed_daemon_failure: bool,
+) -> bool {
+    installation_healthy
+        && if graphical_session_available {
+            live_session_healthy
+        } else {
+            !observed_daemon_failure
+        }
 }
 
 fn route_plan_entry(planned: &wayexpand_backend_selection::PlannedRoute) -> serde_json::Value {
@@ -550,8 +623,26 @@ pub(crate) fn production_readiness(daemon: &serde_json::Value) -> serde_json::Va
 
 #[cfg(test)]
 mod tests {
-    use super::{route_plan_entry, selected_ibus_has_problem};
+    use super::{doctor_health, installation_health, route_plan_entry, selected_ibus_has_problem};
     use serde_json::json;
+
+    #[test]
+    fn headless_session_does_not_change_installation_health() {
+        assert!(installation_health(true, true, true, false));
+        assert!(!installation_health(false, true, true, false));
+        assert!(!installation_health(true, false, true, false));
+        assert!(!installation_health(true, true, false, false));
+        assert!(!installation_health(true, true, true, true));
+    }
+
+    #[test]
+    fn headless_doctor_does_not_fail_when_live_readiness_is_unavailable() {
+        assert!(doctor_health(true, false, false, false));
+        assert!(!doctor_health(false, false, true, false));
+        assert!(!doctor_health(true, false, false, true));
+        assert!(doctor_health(true, true, true, false));
+        assert!(!doctor_health(true, true, false, false));
+    }
 
     #[test]
     fn doctor_route_contract_does_not_call_signal_emission_application_verification() {

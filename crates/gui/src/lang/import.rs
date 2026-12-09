@@ -243,9 +243,15 @@ impl Strings {
             (Language::German, "{{random:password:20}}") => {
                 "Zufälliges Passwort mit 20 Zeichen: Buchstaben, Ziffern und -_. ohne Verwechslungsgefahr"
             }
-            (Language::English, "{{random:A|B|C}}") => "One of the options, picked at random (2-32 options)",
-            (Language::Indonesian, "{{random:A|B|C}}") => "Salah satu pilihan, dipilih acak (2-32 pilihan)",
-            (Language::German, "{{random:A|B|C}}") => "Eine der Optionen, zufällig gewählt (2-32 Optionen)",
+            (Language::English, "{{random:A|B|C}}") => {
+                "One of the options, picked at random (2-32 options)"
+            }
+            (Language::Indonesian, "{{random:A|B|C}}") => {
+                "Salah satu pilihan, dipilih acak (2-32 pilihan)"
+            }
+            (Language::German, "{{random:A|B|C}}") => {
+                "Eine der Optionen, zufällig gewählt (2-32 Optionen)"
+            }
             (Language::English, "{{field:name}}") => {
                 "Ask for a value when the snippet expands; {{field:name=default}} prefills it. Typed forms need an input-method route; `wayexpand new` works everywhere"
             }
@@ -255,18 +261,40 @@ impl Strings {
             (Language::German, "{{field:name}}") => {
                 "Fragt beim Erweitern nach einem Wert; {{field:name=default}} füllt ihn vor. Getippte Formulare brauchen eine Input-Method-Route; `wayexpand new` funktioniert überall"
             }
-            (Language::English, "{{field:name|required|min=2|max=80}}") => "Required text input with minimum and maximum character counts",
-            (Language::Indonesian, "{{field:name|required|min=2|max=80}}") => "Isian teks wajib dengan batas minimum dan maksimum karakter",
-            (Language::German, "{{field:name|required|min=2|max=80}}") => "Pflichtfeld mit Mindest- und Höchstlänge",
+            (Language::English, "{{field:name|required|min=2|max=80}}") => {
+                "Required text input with minimum and maximum character counts"
+            }
+            (Language::Indonesian, "{{field:name|required|min=2|max=80}}") => {
+                "Isian teks wajib dengan batas minimum dan maksimum karakter"
+            }
+            (Language::German, "{{field:name|required|min=2|max=80}}") => {
+                "Pflichtfeld mit Mindest- und Höchstlänge"
+            }
             (Language::English, "{{choice:name=A|B}}") => "A labelled drop-down with 2-32 options",
-            (Language::Indonesian, "{{choice:name=A|B}}") => "Daftar pilihan berlabel dengan 2-32 opsi",
-            (Language::German, "{{choice:name=A|B}}") => "Beschriftete Auswahlliste mit 2-32 Optionen",
-            (Language::English, "{{choice:severity=Low|High;default=High}}") => "A drop-down with a preselected option",
-            (Language::Indonesian, "{{choice:severity=Low|High;default=High}}") => "Daftar pilihan dengan opsi awal",
-            (Language::German, "{{choice:severity=Low|High;default=High}}") => "Auswahlliste mit vorausgewählter Option",
-            (Language::English, "{{datefield:date=today}}") => "Choose a calendar date, defaulting to today",
-            (Language::Indonesian, "{{datefield:date=today}}") => "Pilih tanggal kalender, dengan nilai awal hari ini",
-            (Language::German, "{{datefield:date=today}}") => "Kalenderdatum auswählen, standardmäßig heute",
+            (Language::Indonesian, "{{choice:name=A|B}}") => {
+                "Daftar pilihan berlabel dengan 2-32 opsi"
+            }
+            (Language::German, "{{choice:name=A|B}}") => {
+                "Beschriftete Auswahlliste mit 2-32 Optionen"
+            }
+            (Language::English, "{{choice:severity=Low|High;default=High}}") => {
+                "A drop-down with a preselected option"
+            }
+            (Language::Indonesian, "{{choice:severity=Low|High;default=High}}") => {
+                "Daftar pilihan dengan opsi awal"
+            }
+            (Language::German, "{{choice:severity=Low|High;default=High}}") => {
+                "Auswahlliste mit vorausgewählter Option"
+            }
+            (Language::English, "{{datefield:date=today}}") => {
+                "Choose a calendar date, defaulting to today"
+            }
+            (Language::Indonesian, "{{datefield:date=today}}") => {
+                "Pilih tanggal kalender, dengan nilai awal hari ini"
+            }
+            (Language::German, "{{datefield:date=today}}") => {
+                "Kalenderdatum auswählen, standardmäßig heute"
+            }
             (Language::English, "{{{{ }}}}") => {
                 "Literal {{ and }}, for Ansible, Helm or GitHub Actions syntax"
             }
@@ -334,7 +362,9 @@ impl Strings {
             ),
             // Indonesian nouns do not inflect for plural.
             Language::Indonesian => {
-                format!("{expansions} kecocokan pratinjau lokal · {saved} ketukan pratinjau dihemat")
+                format!(
+                    "{expansions} kecocokan pratinjau lokal · {saved} ketukan pratinjau dihemat"
+                )
             }
             Language::German => format!(
                 "{expansions} lokale Vorschau-Treffer · {saved} Tastenanschläge in der Vorschau gespart"

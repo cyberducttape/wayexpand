@@ -166,9 +166,15 @@ jobs:
         with:
           toolchain: 1.96.0
       - name: Run cargo audit
-        # Vulnerabilities fail by default; also fail on yanked lockfile entries.
-        # Informational unmaintained advisories are handled by deny.toml.
-        run: cargo install cargo-audit --version 0.22.2 --locked && cargo audit --deny yanked
+        # Match deny.toml's reviewed exceptions for unmaintained zbus 5
+        # dependencies while keeping yanked entries and other advisories
+        # visible to the audit policy.
+        run: |
+          cargo install cargo-audit --version 0.22.2 --locked
+          cargo audit --deny yanked \
+            --ignore RUSTSEC-2026-0370 \
+            --ignore RUSTSEC-2026-0371 \
+            --ignore RUSTSEC-2026-0372
       - name: Run cargo deny
         run: cargo install cargo-deny --version 0.20.2 --locked && cargo deny check
 
@@ -458,6 +464,8 @@ jobs:
         run: bash scripts/test-private-home-cleanup.sh
       - name: Verify compositor scenario failures are recorded
         run: bash scripts/test-e2e-scenario-results.sh
+      - name: Verify shared backend conformance profiles
+        run: bash scripts/test-backend-conformance-contract.sh
       - name: Verify production certification release gate
         run: sh scripts/test-production-certification-gate.sh
       - name: Verify package smoke tests refuse host execution
@@ -658,16 +666,30 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install headless compositor dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus-daemon jq kwin-common kwin-wayland libglib2.0-bin libwayland-dev libxkbcommon-dev pkg-config wl-clipboard
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dbus-daemon jq konsole kwin-common kwin-wayland libglib2.0-bin \
+            libwayland-dev libxkbcommon-dev pkg-config qt6-wayland wl-clipboard
+      - name: Install pinned Chrome for browser insertion tests
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1
+        with:
+          chrome-version: stable
       - name: Test production output and KWin focus tracking
-        run: bash scripts/test-kwin-e2e.sh --keep
+        # Unicode through libei's keysym fallback is an explicitly unverified
+        # capability on hosts without compositor text input. Keep that result
+        # visible while still failing every actual scenario failure.
+        env:
+          E2E_BROWSER_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+        run: bash scripts/test-kwin-e2e.sh --keep --allow-unverified-unicode
       - name: Test keyboard layouts (de, fr, us altgr-intl, us intl, ru, us+de switching)
         run: |
           # KWin applies its layout at start-up, so each layout gets its own
           # private session. ASCII must be typed exactly; text a keystroke
           # route cannot type exactly must be refused before erasing.
           for layout in de fr us:altgr-intl us:intl ru 'us,de:,'; do
-            bash scripts/test-kwin-e2e.sh --keep --layout "$layout"
+            bash scripts/test-kwin-e2e.sh --keep --allow-unverified-unicode --layout "$layout"
           done
       - name: Lifecycle soak against real output (2 min)
         run: |
@@ -683,10 +705,7 @@ jobs:
           E2E_SOAK_SECONDS=1800 E2E_SOAK_RESTART_EVERY=0 \
             bash scripts/test-kwin-e2e.sh --keep lifecycle-soak
       - name: Test terminal paste into Konsole
-        run: |
-          # qt6-wayland provides the xdg-shell integration Konsole needs.
-          sudo apt-get install -y --no-install-recommends konsole qt6-wayland
-          bash scripts/test-kwin-e2e.sh --keep terminal-paste-multiline terminal-paste-over-secret
+        run: bash scripts/test-kwin-e2e.sh --keep terminal-paste-multiline terminal-paste-over-secret
       - name: Test isolated doctor certification report
         run: bash scripts/test-doctor-certify.sh target/debug/wayexpand
       - name: Upload headless KWin diagnostics
@@ -1109,21 +1128,17 @@ jobs:
           toolchain: 1.96.0
       - name: Install packaging dependencies
         run: |
-          # Do not let a stalled package mirror hold the integration CI queue
-          # for the full job timeout. Bound each network operation and the
-          # whole apt invocation while preserving a clear nonzero failure.
-          sudo timeout --signal=TERM --kill-after=10s 6m env \
-            DEBIAN_FRONTEND=noninteractive apt-get \
-            -o Acquire::Retries=2 \
-            -o Acquire::http::Timeout=30 \
-            -o Acquire::https::Timeout=30 \
-            update
-          sudo timeout --signal=TERM --kill-after=10s 6m env \
-            DEBIAN_FRONTEND=noninteractive apt-get \
-            -o Acquire::Retries=2 \
-            -o Acquire::http::Timeout=30 \
-            -o Acquire::https::Timeout=30 \
-            install -y build-essential debhelper dpkg-dev rpm cpio \
+          # Each apt operation is capped at six minutes and retried up to
+          # three times for transient mirror errors or a stalled runner. The
+          # outer bound allows the worst-case install plus its bounded index
+          # refreshes to finish, while still failing well before the job cap.
+          sudo timeout --signal=TERM --kill-after=10s 35m env \
+            DEBIAN_FRONTEND=noninteractive WAYEXPAND_APT_ATTEMPTS=3 \
+            sh scripts/retry-apt-command.sh update
+          sudo timeout --signal=TERM --kill-after=10s 35m env \
+            DEBIAN_FRONTEND=noninteractive WAYEXPAND_APT_ATTEMPTS=3 \
+            sh scripts/retry-apt-command.sh install -y --no-install-recommends \
+              build-essential debhelper dpkg-dev rpm cpio \
               libwayland-dev libxkbcommon-dev pkg-config
           rustc --version
           cargo --version

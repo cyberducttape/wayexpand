@@ -24,7 +24,7 @@ mod theme;
 use anyhow::{Context, Result};
 use app::UndoEntry;
 use colorpack::{ColorPack, ColorScheme};
-use dialogs::{AppDetection, PendingAction};
+use dialogs::{AppDetection, AppDetectionPurpose, PendingAction};
 use editor::{broker_action_ids, broker_action_parameters, Draft};
 use eframe::egui::{self, Color32, RichText, ScrollArea, TextEdit};
 use lang::{Language, Strings};
@@ -123,6 +123,7 @@ fn route_recommendation(
         RouteBackend::Evdev => wayexpand_core::BackendKind::Evdev,
         RouteBackend::Libei => wayexpand_core::BackendKind::Libei,
         RouteBackend::WlrootsVirtualKeyboard => wayexpand_core::BackendKind::WlrootsVirtualKeyboard,
+        RouteBackend::Uinput => wayexpand_core::BackendKind::Uinput,
         RouteBackend::Xtest => wayexpand_core::BackendKind::Xtest,
     };
     let planned = route_plan.and_then(|plan| {
@@ -372,6 +373,22 @@ fn route_component_state(
             },
         ),
         RouteBackend::WlrootsVirtualKeyboard => BackendState::NotImplemented,
+        RouteBackend::Uinput if !capture => capabilities.map_or_else(
+            || {
+                probed_state(wayexpand_core::BackendKind::Uinput)
+                    .unwrap_or(BackendState::Implemented)
+            },
+            |capabilities| {
+                if !capabilities.has_keyboard_layout_provider {
+                    BackendState::Unavailable
+                } else if capabilities.has_uinput {
+                    BackendState::Available
+                } else {
+                    BackendState::RequiresPermission
+                }
+            },
+        ),
+        RouteBackend::Uinput => BackendState::NotImplemented,
         RouteBackend::Xtest if !capture => capabilities.map_or_else(
             || {
                 probed_state(wayexpand_core::BackendKind::Xtest)
@@ -509,7 +526,6 @@ struct GuiApp {
     diagnostics_close_requested: bool,
     test_expansion_dialog_open: bool,
     desktop_test_trigger: String,
-    desktop_test_application_class: String,
     desktop_test_target_acknowledged: bool,
     pending_desktop_test: Option<DesktopTestReview>,
     desktop_test_review: Option<DesktopTestReview>,
@@ -620,6 +636,10 @@ struct GuiApp {
     settings_terminal_paste_allow_multiline_typing_inherit: bool,
     settings_refusal_notifications: bool,
     settings_refusal_notifications_inherit: bool,
+    /// One stable application filter per line. Editing this list never enables
+    /// raw capture; that remains a separate explicit route preference.
+    settings_raw_capture_apps: String,
+    settings_raw_capture_apps_inherit: bool,
     settings_font_scale: FontScale,
     /// Width the one-row toolbar needed when it was last laid out. The
     /// status chips change with the route, so a fixed breakpoint cannot
@@ -876,6 +896,11 @@ struct DesktopTestReview {
     session: Option<String>,
     build: String,
     config_revision: String,
+    /// Exact daemon and effective config that surrounded this insertion test.
+    /// The retained setup trial can refresh these after a restart without
+    /// replacing its original rollback snapshot.
+    daemon_instance_id: Option<String>,
+    daemon_config_fingerprint: Option<String>,
     capture_activity_observed: bool,
     output_activity_observed: bool,
 }
@@ -942,6 +967,7 @@ impl GuiExperience {
 struct AppDetectionTask {
     receiver: mpsc::Receiver<AppDetection>,
     cancelled: Arc<AtomicBool>,
+    purpose: AppDetectionPurpose,
 }
 
 impl Drop for GuiApp {
@@ -1008,6 +1034,9 @@ impl GuiApp {
         let settings_refusal_notifications = config.settings.refusal_notifications;
         let settings_refusal_notifications_inherit =
             !setting_is_explicit(wayexpand_core::SettingKey::RefusalNotifications);
+        let settings_raw_capture_apps = config.settings.raw_capture_apps.join("\n");
+        let settings_raw_capture_apps_inherit =
+            !setting_is_explicit(wayexpand_core::SettingKey::RawCaptureApps);
         let prefs = load_gui_prefs();
         let mut onboarding_state = load_onboarding_state();
         let onboarding_completed =
@@ -1066,7 +1095,6 @@ impl GuiApp {
             diagnostics_close_requested: false,
             test_expansion_dialog_open: false,
             desktop_test_trigger: String::new(),
-            desktop_test_application_class: "Text editor".into(),
             desktop_test_target_acknowledged: false,
             pending_desktop_test: None,
             desktop_test_review: None,
@@ -1178,6 +1206,8 @@ impl GuiApp {
             settings_terminal_paste_allow_multiline_typing_inherit,
             settings_refusal_notifications,
             settings_refusal_notifications_inherit,
+            settings_raw_capture_apps,
+            settings_raw_capture_apps_inherit,
             settings_font_scale,
             toolbar_row_width: 0.0,
             settings_error: None,

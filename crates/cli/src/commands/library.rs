@@ -165,7 +165,7 @@ pub(crate) fn library_command(args: Args) -> Result<()> {
     }
 }
 
-fn library_root() -> Result<PathBuf> {
+pub(crate) fn library_root() -> Result<PathBuf> {
     let packs = config::installed_pack_root()?;
     let data_root = packs
         .parent()
@@ -174,6 +174,111 @@ fn library_root() -> Result<PathBuf> {
     config::prepare_private_directory(data_root)?;
     config::prepare_private_directory(&root)?;
     Ok(root)
+}
+
+/// Resolve a short reference into a catalog explicitly registered by the
+/// user. A one-component reference names a catalog; `catalog/pack-id` names a
+/// pack inside it. This never fetches or updates remote content.
+pub(crate) fn resolve_registered_reference(reference: &Path) -> Result<Option<PathBuf>> {
+    resolve_registered_reference_at(&library_root()?, reference)
+}
+
+pub(crate) fn resolve_registered_catalog(reference: &Path) -> Result<Option<PathBuf>> {
+    resolve_registered_catalog_at(&library_root()?, reference)
+}
+
+fn resolve_registered_catalog_at(root: &Path, reference: &Path) -> Result<Option<PathBuf>> {
+    let Some(name) = reference.to_str() else {
+        return Ok(None);
+    };
+    if name.contains('/') || config::ensure_pack_id(name).is_err() {
+        return Ok(None);
+    }
+    resolve_registered_reference_at(root, reference)
+}
+
+fn resolve_registered_reference_at(root: &Path, reference: &Path) -> Result<Option<PathBuf>> {
+    let Some(text) = reference.to_str() else {
+        return Ok(None);
+    };
+    let components: Vec<_> = text.split('/').collect();
+    if !(1..=2).contains(&components.len())
+        || components
+            .iter()
+            .any(|part| part.is_empty() || *part == "." || *part == ".." || part.contains('\\'))
+    {
+        return Ok(None);
+    }
+    let catalog_name = components[0];
+    if config::ensure_pack_id(catalog_name).is_err() {
+        return Ok(None);
+    }
+    let catalog = root.join(catalog_name);
+    if fs::symlink_metadata(&catalog)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    verify_repository_directory(&catalog)?;
+    if components.len() == 1 {
+        return Ok(Some(catalog));
+    }
+    let pack_id = components[1];
+    if config::ensure_pack_id(pack_id).is_err() {
+        return Ok(None);
+    }
+    let scan = config::scan_pack_catalog(&catalog)?;
+    let mut matches = scan
+        .packs
+        .into_iter()
+        .filter(|(_, inspection)| inspection.manifest.id == pack_id)
+        .map(|(path, _)| path);
+    let Some(path) = matches.next() else {
+        bail!("catalog {catalog_name} has no pack with id {pack_id}");
+    };
+    if matches.next().is_some() {
+        bail!("catalog {catalog_name} contains more than one pack with id {pack_id}");
+    }
+    Ok(Some(path))
+}
+
+pub(crate) fn registered_library_paths() -> Result<Vec<(String, PathBuf)>> {
+    const MAX_REGISTERED_LIBRARIES: usize = 128;
+    let root = library_root()?;
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(config_error(format!(
+                "could not list registered catalogs: {error}"
+            )))
+        }
+    };
+    let mut libraries = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            config_error(format!("could not list registered catalogs: {error}"))
+        })?;
+        let path = entry.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if config::ensure_pack_id(&name).is_ok() && verify_repository_directory(&path).is_ok() {
+            libraries.push((name, path));
+            if libraries.len() > MAX_REGISTERED_LIBRARIES {
+                bail!(
+                    "registered catalog count exceeds the {MAX_REGISTERED_LIBRARIES} source limit"
+                );
+            }
+        }
+    }
+    libraries.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(libraries)
 }
 
 fn add_repository(
@@ -913,6 +1018,70 @@ mod tests {
         git(&repository, &["add", "--all"]);
         git(&repository, &["commit", "--quiet", "-m", "catalog"]);
         repository
+    }
+
+    #[test]
+    fn short_pack_reference_resolves_only_inside_a_registered_private_catalog() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tree = TestTree::new("short-reference");
+        let catalog_root = tree.0.join("libraries");
+        fs::create_dir(&catalog_root).unwrap();
+        fs::set_permissions(&catalog_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let catalog = catalog_root.join("sysadmin");
+        fs::create_dir(&catalog).unwrap();
+        fs::set_permissions(&catalog, fs::Permissions::from_mode(0o700)).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+        copy_tree(&source, &catalog.join("packs"));
+
+        let resolved =
+            resolve_registered_reference_at(&catalog_root, Path::new("sysadmin/wayexpand.nginx"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(resolved.file_name().unwrap(), "nginx");
+        assert!(
+            resolve_registered_reference_at(&catalog_root, Path::new("../nginx"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolve_registered_reference_at(&catalog_root, Path::new("sysadmin/../nginx"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(resolve_registered_reference_at(
+            &catalog_root,
+            Path::new("missing/wayexpand.nginx")
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn catalog_shortcut_does_not_interpret_a_pack_reference_as_a_catalog() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tree = TestTree::new("catalog-shortcut");
+        let catalog_root = tree.0.join("libraries");
+        fs::create_dir(&catalog_root).unwrap();
+        fs::set_permissions(&catalog_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let catalog = catalog_root.join("community");
+        fs::create_dir(&catalog).unwrap();
+        fs::set_permissions(&catalog, fs::Permissions::from_mode(0o700)).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs");
+        copy_tree(&source, &catalog.join("packs"));
+
+        assert!(
+            resolve_registered_catalog_at(&catalog_root, Path::new("community"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(resolve_registered_catalog_at(
+            &catalog_root,
+            Path::new("community/wayexpand.nginx"),
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]

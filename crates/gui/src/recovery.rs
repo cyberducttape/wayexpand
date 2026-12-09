@@ -381,7 +381,7 @@ impl StagedFile {
                     return Ok(Self {
                         path: staged,
                         file: Some(file),
-                    })
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),

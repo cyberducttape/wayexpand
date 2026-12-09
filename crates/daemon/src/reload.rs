@@ -7,12 +7,13 @@ use files::{
     start_config_watcher, FileStamp,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::hash_map::DefaultHasher,
     fs,
     hash::{Hash, Hasher},
     io::Read,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -324,41 +325,7 @@ fn build_config(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> BuildR
 }
 
 fn fingerprint_config(config: &Config) -> anyhow::Result<String> {
-    use sha2::Digest;
-    use std::fmt::Write as _;
-    static FINGERPRINT_KEY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
-    let key = FINGERPRINT_KEY.get_or_init(|| {
-        let mut key = [0; 32];
-        getrandom::fill(&mut key)
-            .map(|()| key)
-            .map_err(|error| error.to_string())
-    });
-    let key = key
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("could not initialize config fingerprint: {error}"))?;
-    let serialized = serde_json::to_vec(config)?;
-    // HMAC keeps status diagnostics from becoming an offline dictionary oracle
-    // for short snippets or other low-entropy private config values. The
-    // random key is process-local, matching the daemon-instance trial scope.
-    let mut inner = [0x36; 64];
-    let mut outer = [0x5c; 64];
-    for (index, byte) in key.iter().enumerate() {
-        inner[index] ^= byte;
-        outer[index] ^= byte;
-    }
-    let mut inner_hash = sha2::Sha256::new();
-    inner_hash.update(inner);
-    inner_hash.update(serialized);
-    let inner_digest = inner_hash.finalize();
-    let mut outer_hash = sha2::Sha256::new();
-    outer_hash.update(outer);
-    outer_hash.update(inner_digest);
-    let digest = outer_hash.finalize();
-    let mut encoded = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    Ok(format!("sha256:{encoded}"))
+    wayexpand_core::config_fingerprint(config).map_err(anyhow::Error::from)
 }
 
 fn source_revision(path: &Path, fleet: bool, policy: &OrganizationPolicy) -> SourceRevision {
@@ -1008,7 +975,7 @@ fn transient_reload_failure(error: &anyhow::Error) -> bool {
     message.contains("changed while being read") || message.contains("changed while being built")
 }
 
-fn safe_reload_error(error: &anyhow::Error) -> String {
+pub(crate) fn safe_reload_error(error: &anyhow::Error) -> String {
     if let Some(error) = error.downcast_ref::<ConfigError>() {
         return error.safe_summary();
     }

@@ -2,7 +2,7 @@
 
 /// Version of the daemon's stable key/value control-socket status contract.
 /// Increment when a consumer must distinguish a newer required field set.
-pub const CONTROL_STATUS_SCHEMA: u32 = 44;
+pub const CONTROL_STATUS_SCHEMA: u32 = 45;
 
 pub use limits::{CommandLimits, COMMAND_LIMITS, CONTROL_MAX_RESPONSE_BYTES};
 pub use wayexpand_process_supervisor::containment_mode as command_containment_mode;
@@ -16,6 +16,7 @@ mod backend;
 mod capabilities;
 mod clipboard_policy;
 mod config;
+mod config_identity;
 mod daemon_client;
 mod daemon_status;
 mod engine;
@@ -71,6 +72,7 @@ pub use config::{
     DEFAULT_IBUS_COMMIT_MAX_CHARS, DEFAULT_KEYSTROKE_MAX_CHARS, MAX_IBUS_COMMIT_MAX_CHARS,
     MAX_KEYSTROKE_MAX_CHARS, PROCESS_EXECUTABLE_APP_ID_PREFIX, PROCESS_NAME_APP_ID_PREFIX,
 };
+pub use config_identity::config_fingerprint;
 pub use daemon_client::{
     parse_insert_scheduled_id, DaemonClient, DaemonClientError, DaemonFocus, DaemonOperation,
     InsertDelivery, InsertFailure,

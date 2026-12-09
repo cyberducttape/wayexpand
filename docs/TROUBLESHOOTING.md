@@ -234,13 +234,14 @@ replace a trigger in that field. The telemetry does not identify the app, so
 do not treat this result as proof about every browser field. Do not add a
 browser to `terminal_apps`. If you explicitly accept global raw keyboard
 observation and the absence of password-field detection, configure
-`settings.raw_capture_apps` and follow the browser-scoped IBus/evdev setup in
-`docs/IBUS_ENGINE.md`. IBus yields to evdev only when authenticated compositor
-focus identifies one of those apps; both routes fail closed when focus is
-unknown. If no app list exists, the explicit setup seeds known browser app IDs;
-replace them if your browser uses a different ID. This remains uncertified and
-may use non-atomic replacement. Otherwise use the Quick Picker's reviewed
-copy-and-paste path when organization policy allows copying.
+`settings.raw_capture_apps` and follow the standalone browser-scoped evdev setup in
+`docs/IBUS_ENGINE.md`. IBus and evdev cannot currently be enabled together;
+the runtime has no atomic ownership transfer. Select IBus alone, or configure
+a standalone evdev route with explicit raw-capture consent. If no app list
+exists, standalone evdev setup seeds known browser app IDs; replace them if
+your browser uses a different ID. This remains non-atomic and cannot detect
+password fields. Otherwise use the Quick Picker's reviewed copy-and-paste path
+when organization policy allows copying.
 
 ### WX-POLICY-001
 
@@ -419,6 +420,12 @@ restore the previous route with:
 ```sh
 wayexpand setup --rollback-unverified
 ```
+
+If the daemon or its configuration changed since that test, run
+`wayexpand setup --verify-unverified` to perform a fresh test against the
+current route before clearing the snapshot. It uses only a known harmless
+tutorial expansion and keeps the rollback available if the test fails or the
+route changes during the test.
 
 The GUI clears this snapshot after its controlled test succeeds. A later
 route change is blocked until the unverified route is accepted or rolled

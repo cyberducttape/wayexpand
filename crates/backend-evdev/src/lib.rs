@@ -45,13 +45,22 @@ mod device;
 mod poll;
 mod translation;
 
-/// Raw keyboard access state used by setup and route assessment. A denied
-/// event node is only evidence that permissions may need configuration; its
-/// keyboard identity cannot be established without opening it.
+pub use device::{
+    device_belongs_to_selected_seat, selected_seat_name, uinput_output_seat_supported,
+};
+
+/// Raw keyboard access state used by setup and route assessment. Permission
+/// guidance is emitted only when sysfs confirms that an inaccessible node is
+/// a keyboard assigned to the selected seat. Incomplete metadata remains a
+/// separate state and never authorizes raw capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeyboardAccess {
     Available,
     PermissionRequired,
+    /// At least one inaccessible input node could not be classified using
+    /// the available sysfs/seat metadata. Do not suggest granting access as
+    /// though a keyboard had been confirmed.
+    DetectionIncomplete,
     #[default]
     NoKeyboardDetected,
     UnsupportedEnvironment,

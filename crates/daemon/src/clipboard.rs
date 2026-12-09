@@ -39,9 +39,16 @@ pub(crate) enum PasteOutcome {
     /// A clipboard reader received the full payload after paste dispatch.
     /// Wayland does not identify that reader as the intended application.
     TransferObserved(data_control::TransferTiming),
+    /// A complete read occurred during the output/ordering window, so the
+    /// reader cannot be identified as the target application.
+    TransferUnattributed,
     /// Paste mode could not start before the paste key. No clipboard
     /// mutation remains active, so the text may be typed instead.
     Unavailable(&'static str),
+    /// The trigger was erased and successfully restored after clipboard
+    /// ownership changed. The caller must stop rather than erase a second
+    /// time or type into an uncertain destination.
+    TriggerRestored(&'static str),
     /// No completed text transfer was observed after the paste key. The
     /// intended application may or may not have received the text.
     NotRequested,
@@ -55,6 +62,30 @@ pub(crate) enum PasteOutcome {
     ClipboardUncertain(&'static str),
 }
 
+pub(crate) fn mark_paste_dispatching(phase: &AtomicU8) {
+    phase.store(
+        data_control::PasteDispatchPhase::Dispatching as u8,
+        Ordering::Release,
+    );
+}
+
+static DISPATCH_WINDOW_TRANSFERS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_dispatch_window_transfer() {
+    DISPATCH_WINDOW_TRANSFERS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PasteAction {
+    Prepare,
+    RestoreTrigger,
+    Dispatch,
+}
+
+pub(crate) fn dispatch_window_transfers_total() -> u64 {
+    DISPATCH_WINDOW_TRANSFERS.load(Ordering::Relaxed)
+}
+
 /// Put `text` on the clipboard, call `press_paste` to send the paste key
 /// once it is offered, and wait for a complete text transfer to a clipboard
 /// reader. This cannot prove that the intended application inserted it.
@@ -65,7 +96,7 @@ pub(crate) enum PasteOutcome {
 pub(crate) fn paste_text<E>(
     text: &str,
     allow_clipboard_loss: bool,
-    press_paste: impl FnOnce() -> Result<(), E>,
+    mut paste_action: impl FnMut(PasteAction, &AtomicU8) -> Result<(), E>,
 ) -> Result<PasteOutcome, E> {
     // A session that has not restored the clipboard yet still offers its
     // snippet. Starting another now would save that snippet as the
@@ -163,6 +194,7 @@ pub(crate) fn paste_text<E>(
             Ok(data_control::PasteEvent::Unavailable(_))
             | Ok(
                 data_control::PasteEvent::Served(_)
+                | data_control::PasteEvent::DispatchWindowTransfer
                 | data_control::PasteEvent::TransferFailed(_)
                 | data_control::PasteEvent::DispatchUncertain,
             )
@@ -217,6 +249,7 @@ pub(crate) fn paste_text<E>(
         Ok(data_control::PasteEvent::MutationStarted)
         | Ok(data_control::PasteEvent::Ready)
         | Ok(data_control::PasteEvent::Served(_))
+        | Ok(data_control::PasteEvent::DispatchWindowTransfer)
         | Ok(data_control::PasteEvent::TransferFailed(_))
         | Ok(data_control::PasteEvent::DispatchUncertain)
         | Ok(data_control::PasteEvent::Unavailable(_)) => {
@@ -234,11 +267,81 @@ pub(crate) fn paste_text<E>(
             return Ok(preparation_timeout_outcome(true));
         }
     }
-    paste_dispatch_phase.store(
-        data_control::PasteDispatchPhase::Dispatching as u8,
-        Ordering::Release,
-    );
-    if let Err(error) = press_paste() {
+
+    // Keep the first ownership check before trigger erasure so a stale offer
+    // cannot erase the trigger. Erasure itself can take long enough for a
+    // clipboard manager or another client to replace the offer, so check a
+    // second time immediately before dispatch as well.
+    if let Err(error) = paste_action(PasteAction::Prepare, &paste_dispatch_phase) {
+        let _ = commands.send(data_control::PasteCommand::Abort);
+        *previous = Some(events);
+        return Err(error);
+    }
+    if commands
+        .send(data_control::PasteCommand::ConfirmReady)
+        .is_err()
+    {
+        let _ = commands.send(data_control::PasteCommand::Abort);
+        *previous = Some(events);
+        paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
+        return Ok(PasteOutcome::ClipboardUncertain(
+            "clipboard ownership could not be checked after trigger erasure; the trigger was restored",
+        ));
+    }
+    let final_check_deadline = Instant::now() + data_control::OWNERSHIP_CHECK_TIMEOUT;
+    let final_check =
+        events.recv_timeout(final_check_deadline.saturating_duration_since(Instant::now()));
+    if let Ok(event) = &final_check {
+        restoration_terminal |= restoration_event_is_terminal(event);
+    }
+    match final_check {
+        Ok(data_control::PasteEvent::ReadyConfirmed) => {}
+        Ok(data_control::PasteEvent::OwnershipChanged) => {
+            paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
+            // The trigger has been erased and then restored. Returning
+            // Unavailable would invite the caller to run the direct-output
+            // fallback, which could erase it a second time or overwrite an
+            // uncertain destination. Treat this as a completed, non-retryable
+            // transaction boundary instead.
+            return Ok(PasteOutcome::TriggerRestored(
+                "clipboard selection changed after trigger erasure; the trigger was restored and no replacement fallback was attempted",
+            ));
+        }
+        Ok(data_control::PasteEvent::ClipboardUncertain(reason)) => {
+            paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
+            if !restoration_terminal {
+                *previous = Some(events);
+            }
+            return Ok(PasteOutcome::ClipboardUncertain(reason));
+        }
+        Ok(data_control::PasteEvent::DeviceFinished)
+        | Ok(data_control::PasteEvent::RestoreFailed)
+        | Ok(data_control::PasteEvent::Restored) => {
+            paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
+            return Ok(PasteOutcome::ClipboardUncertain(
+                "clipboard session ended after trigger erasure; the trigger was restored",
+            ));
+        }
+        Ok(data_control::PasteEvent::MutationStarted)
+        | Ok(data_control::PasteEvent::Ready)
+        | Ok(data_control::PasteEvent::Served(_))
+        | Ok(data_control::PasteEvent::DispatchWindowTransfer)
+        | Ok(data_control::PasteEvent::TransferFailed(_))
+        | Ok(data_control::PasteEvent::DispatchUncertain)
+        | Ok(data_control::PasteEvent::Unavailable(_))
+        | Err(_) => {
+            let _ = commands.send(data_control::PasteCommand::Abort);
+            paste_action(PasteAction::RestoreTrigger, &paste_dispatch_phase)?;
+            if !restoration_terminal {
+                *previous = Some(events);
+            }
+            return Ok(preparation_timeout_outcome(true));
+        }
+    }
+
+    // This callback now does only the final safety checkpoint and paste key;
+    // it is called immediately after the compositor ownership confirmation.
+    if let Err(error) = paste_action(PasteAction::Dispatch, &paste_dispatch_phase) {
         let _ = commands.send(data_control::PasteCommand::Abort);
         *previous = Some(events);
         return Err(error);
@@ -260,6 +363,9 @@ pub(crate) fn paste_text<E>(
     let restoration_terminal = received.as_ref().is_ok_and(restoration_event_is_terminal);
     let outcome = match received {
         Ok(data_control::PasteEvent::Served(timing)) => PasteOutcome::TransferObserved(timing),
+        Ok(data_control::PasteEvent::DispatchWindowTransfer) => {
+            PasteOutcome::TransferUnattributed
+        }
         Ok(data_control::PasteEvent::TransferFailed(transfer)) => {
             PasteOutcome::TransferUncertain(transfer)
         }
@@ -1262,6 +1368,7 @@ mod tests {
             data_control::PasteEvent::ReadyConfirmed,
             data_control::PasteEvent::Unavailable("unavailable"),
             data_control::PasteEvent::Served(data_control::TransferTiming::AfterBarrier),
+            data_control::PasteEvent::DispatchWindowTransfer,
             data_control::PasteEvent::DispatchUncertain,
         ] {
             assert!(!restoration_event_is_terminal(&event));

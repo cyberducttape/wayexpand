@@ -14,8 +14,6 @@ categories.workspace = true
 [dependencies]
 serde_json.workspace = true
 serde.workspace = true
-sha2.workspace = true
-getrandom.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 zeroize.workspace = true

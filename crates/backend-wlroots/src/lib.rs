@@ -15,8 +15,8 @@ use std::{
 use thiserror::Error;
 use unicode_segmentation::UnicodeSegmentation;
 use wayexpand_core::{
-    select_wayland_seat, InjectorCapabilities, InjectorError, OutputCheckpoint, TextInjector,
-    WaylandSeatCandidate, WaylandSeatSelectionError,
+    select_wayland_seat, InjectorCapabilities, InjectorError, KeyEventState, Modifiers,
+    OutputCheckpoint, TextInjector, WaylandSeatCandidate, WaylandSeatSelectionError,
 };
 use wayland_client::{
     protocol::{wl_callback, wl_keyboard, wl_registry, wl_seat::WlSeat},
@@ -28,6 +28,8 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
 };
 
 const BACKEND_NAME: &str = "wlroots-virtual-keyboard";
+const BACKSPACE_EVDEV_KEYCODE: u32 = 14;
+const BACKSPACE_INPUT_XKB_KEYCODE: u32 = BACKSPACE_EVDEV_KEYCODE + 8;
 // Keycodes below are XKB keycodes, as written in the generated keymap. The
 // protocol's `key` request carries Linux evdev codes, which every client
 // turns back into XKB keycodes by adding 8; `wire_keycode` does the reverse.
@@ -38,7 +40,7 @@ const BACKSPACE_KEYCODE: u32 = 9;
 // Reserved alongside BackSpace in every generated keymap, for `{{cursor}}`
 // placement after a replacement has already been typed.
 const LEFT_KEYCODE: u32 = 10;
-const FIRST_DYNAMIC_KEYCODE: u32 = 11;
+const FIRST_DYNAMIC_KEYCODE: u32 = BACKSPACE_INPUT_XKB_KEYCODE + 1;
 const KEYCODE_LIMIT: u32 = 255;
 /// K9/K10 are reserved for erase/cursor control, leaving 11..254 for output.
 const MAX_UNIQUE_OUTPUT_CHARS: usize = (KEYCODE_LIMIT - FIRST_DYNAMIC_KEYCODE) as usize;
@@ -86,6 +88,8 @@ pub enum WlrootsError {
     Transport(String),
     #[error("output interrupted by a failed safety checkpoint: {0}")]
     Interrupted(String),
+    #[error("wlroots key-event output only supports unmodified Backspace")]
+    UnsupportedKeyEvent,
 }
 
 impl WlrootsError {
@@ -100,6 +104,18 @@ impl WlrootsError {
                 | Self::SeatRemoved
         )
     }
+}
+
+fn validate_key_event(keycode: u32, modifiers: Modifiers) -> Result<(), WlrootsError> {
+    if keycode != BACKSPACE_EVDEV_KEYCODE
+        || modifiers.ctrl
+        || modifiers.alt
+        || modifiers.shift
+        || modifiers.super_key
+    {
+        return Err(WlrootsError::UnsupportedKeyEvent);
+    }
+    Ok(())
 }
 
 struct State {
@@ -325,7 +341,11 @@ impl WlrootsInjector {
     }
 
     fn upload_keymap(&mut self, chars: impl Iterator<Item = char>) -> Result<(), WlrootsError> {
-        let (keymap, mappings) = build_keymap(chars)?;
+        let chars: Vec<char> = chars.collect();
+        if self.keymap.is_some() && keymap_covers(&self.mappings, &chars) {
+            return Ok(());
+        }
+        let (keymap, mappings) = build_keymap(chars.into_iter())?;
         self.mappings = mappings;
         let mut file = tempfile_keymap()?;
         file.write_all(keymap.as_bytes())
@@ -362,6 +382,20 @@ impl WlrootsInjector {
         self.connection
             .flush()
             .map_err(|error| WlrootsError::Flush(error.to_string()))
+    }
+
+    /// Prepare a fixed ASCII keymap for the E2E virtual keyboard that plays
+    /// the physical user. Keeping that keymap stable lets input-method tests
+    /// model successive keystrokes without introducing artificial keymap
+    /// generation changes between chunks of text.
+    #[doc(hidden)]
+    pub fn prepare_stable_typist_keymap(&mut self) -> Result<(), InjectorError> {
+        let result = self.upload_keymap((b' '..=b'~').map(char::from));
+        result.map_err(|error| InjectorError {
+            backend: BACKEND_NAME,
+            message: error.to_string(),
+            retryable: error.is_retryable(),
+        })
     }
 
     fn send_keys<I>(&mut self, keycodes: I, progress_kind: ProgressKind) -> Result<(), WlrootsError>
@@ -505,7 +539,24 @@ fn tempfile_keymap() -> Result<File, WlrootsError> {
 }
 
 fn create_minimal_keymap() -> Result<File, WlrootsError> {
-    let (keymap, _) = build_keymap(std::iter::empty())?;
+    let (mut keymap, _) = build_keymap(std::iter::empty())?;
+    // `inject_key_event` accepts Linux evdev codes. A BackSpace event is
+    // evdev 14, which clients decode as XKB keycode 22. Keep that physical
+    // key in the small map used by the E2E held-key path; the synthetic text
+    // map's reserved XKB keycode 9 is only for generated output.
+    let keycodes_end = keymap.find("\n };\nxkb_symbols").ok_or_else(|| {
+        WlrootsError::Transport("generated keymap has no keycodes section".into())
+    })?;
+    keymap.insert_str(keycodes_end, " <K22> = 22;\n");
+    let symbols_start = keymap
+        .find("xkb_symbols")
+        .map(|start| start + "xkb_symbols".len())
+        .ok_or_else(|| WlrootsError::Transport("generated keymap has no symbols section".into()))?;
+    let symbols_end = keymap[symbols_start..]
+        .find("\n };\n xkb_types")
+        .map(|index| symbols_start + index)
+        .ok_or_else(|| WlrootsError::Transport("generated keymap has no symbols section".into()))?;
+    keymap.insert_str(symbols_end, " key <K22> { [ BackSpace ] };\n");
     let mut file = tempfile_keymap()?;
     file.write_all(keymap.as_bytes())
         .map_err(WlrootsError::Keymap)?;
@@ -625,11 +676,99 @@ impl TextInjector for WlrootsInjector {
                 retryable: error.is_retryable(),
             })
     }
+
+    fn inject_key(&mut self, keycode: u32) -> Result<(), InjectorError> {
+        if keycode != BACKSPACE_EVDEV_KEYCODE {
+            return Err(InjectorError {
+                backend: BACKEND_NAME,
+                message: WlrootsError::UnsupportedKeyEvent.to_string(),
+                retryable: false,
+            });
+        }
+        let pressed = self.inject_key_event(keycode, Modifiers::default(), KeyEventState::Pressed);
+        // A failed flush can happen after the compositor received the press,
+        // so always attempt key-up and retry it once before reporting failure.
+        let released =
+            self.inject_key_event(keycode, Modifiers::default(), KeyEventState::Released);
+        let release_error = released.err().and_then(|first| {
+            self.inject_key_event(keycode, Modifiers::default(), KeyEventState::Released)
+                .err()
+                .map(|retry| {
+                    format!(
+                        "{}; key release retry failed: {}",
+                        first.message, retry.message
+                    )
+                })
+        });
+        if let Err(mut error) = pressed {
+            if let Some(release_error) = release_error {
+                error.message = format!("{}; {}", error.message, release_error);
+                error.retryable = true;
+            }
+            return Err(error);
+        }
+        if let Some(message) = release_error {
+            return Err(InjectorError {
+                backend: BACKEND_NAME,
+                message,
+                retryable: true,
+            });
+        }
+        Ok(())
+    }
+
+    fn inject_key_event(
+        &mut self,
+        keycode: u32,
+        modifiers: Modifiers,
+        state: KeyEventState,
+    ) -> Result<(), InjectorError> {
+        let result = (|| {
+            validate_key_event(keycode, modifiers)?;
+            // Generated text maps already include Backspace. Replacing a
+            // live virtual keyboard's keymap in the middle of input resets
+            // compositor/input-method state and can invalidate a partial
+            // trigger. Use the minimal map only for a fresh injector.
+            if self.keymap.is_none() {
+                self.send_minimal_keymap()?;
+            }
+            self.keyboard.key(
+                0,
+                // TextInjector's low-level key-event API uses Linux evdev
+                // keycodes. Unlike generated XKB output keycodes above, the
+                // protocol request must not subtract the XKB offset.
+                keycode,
+                match state {
+                    KeyEventState::Pressed => wl_keyboard::KeyState::Pressed.into(),
+                    KeyEventState::Released => wl_keyboard::KeyState::Released.into(),
+                },
+            );
+            self.connection
+                .flush()
+                .map_err(|error| WlrootsError::Flush(error.to_string()))?;
+            self.event_queue.dispatch_pending(&mut self.state)?;
+            if self.state.seat_lost {
+                return Err(WlrootsError::SeatRemoved);
+            }
+            Ok(())
+        })();
+        result.map_err(|error: WlrootsError| InjectorError {
+            backend: BACKEND_NAME,
+            message: error.to_string(),
+            retryable: error.is_retryable(),
+        })
+    }
 }
 
 /// The evdev code to send for an XKB keycode of the generated keymap.
 fn wire_keycode(keycode: u32) -> u32 {
     keycode - XKB_EVDEV_OFFSET
+}
+
+fn keymap_covers(mappings: &HashMap<char, u32>, chars: &[char]) -> bool {
+    chars
+        .iter()
+        .all(|character| mappings.contains_key(character))
 }
 
 fn build_keymap(
@@ -639,10 +778,10 @@ fn build_keymap(
     let mut next_keycode = FIRST_DYNAMIC_KEYCODE;
     let mut character_count = 0;
     let mut keycodes = String::from(
-        "xkb_keymap {\n xkb_keycodes \"(unnamed)\" { minimum = 8; maximum = 255;\n <K9> = 9;\n <K10> = 10;\n",
+        "xkb_keymap {\n xkb_keycodes \"(unnamed)\" { minimum = 8; maximum = 255;\n <K9> = 9;\n <K10> = 10;\n <K22> = 22;\n",
     );
     let mut symbols = String::from(
-        "xkb_symbols \"(unnamed)\" {\n key <K9> { [ BackSpace ] };\n key <K10> { [ Left ] };\n",
+        "xkb_symbols \"(unnamed)\" {\n key <K9> { [ BackSpace ] };\n key <K10> { [ Left ] };\n key <K22> { [ BackSpace ] };\n",
     );
     for character in chars {
         character_count += 1;
@@ -671,6 +810,7 @@ fn build_keymap(
         let keysym = match character {
             '\n' | '\r' => "Return".to_string(),
             '\t' => "Tab".to_string(),
+            ' ' => "space".to_string(),
             character => format!("U{:X}", character as u32),
         };
         symbols.push_str(&format!(" key <K{keycode}> {{ [ {keysym} ] }};\n"));
@@ -684,6 +824,40 @@ fn build_keymap(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_key_events_are_limited_to_unmodified_backspace() {
+        assert!(validate_key_event(BACKSPACE_EVDEV_KEYCODE, Modifiers::default()).is_ok());
+        for keycode in [0, 13, BACKSPACE_EVDEV_KEYCODE + 1] {
+            assert!(matches!(
+                validate_key_event(keycode, Modifiers::default()),
+                Err(WlrootsError::UnsupportedKeyEvent)
+            ));
+        }
+        for modifiers in [
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            },
+        ] {
+            assert!(matches!(
+                validate_key_event(BACKSPACE_EVDEV_KEYCODE, modifiers),
+                Err(WlrootsError::UnsupportedKeyEvent)
+            ));
+        }
+    }
     use std::{
         io::Read,
         os::unix::net::UnixStream,
@@ -755,6 +929,31 @@ mod tests {
         assert!(keymap.contains("[ Left ]"));
     }
 
+    #[test]
+    fn stable_typist_keymap_covers_successive_ascii_chunks() {
+        let (_, mappings) = build_keymap((b' '..=b'~').map(char::from)).unwrap();
+        assert!(keymap_covers(&mappings, &['s', 'i', 'k']));
+        assert!(keymap_covers(&mappings, &['g']));
+        assert!(!keymap_covers(&mappings, &['λ']));
+    }
+
+    #[test]
+    fn generated_keymap_encodes_space_as_the_space_keysym() {
+        let (text, mappings) = build_keymap(" ".chars()).unwrap();
+        let keymap = xkbcommon_rs::Keymap::new_from_string(
+            xkbcommon_rs::Context::new(0).unwrap(),
+            &text,
+            xkbcommon_rs::KeymapFormat::TextV1,
+            0,
+        )
+        .unwrap();
+        let state = xkbcommon_rs::State::new(keymap);
+        let keysym = state.key_get_one_sym(mappings[&' ']).unwrap();
+        // X11 keysym value for `space`; a Unicode U+0020 keysym is not a
+        // reliable substitute for the named whitespace key in IM handling.
+        assert_eq!(keysym.raw(), 0x20);
+    }
+
     /// A client adds 8 to each wire keycode before looking it up in the
     /// keymap. Before this was enforced, every key landed 8 entries too
     /// high: BackSpace never erased and text came out wrong.
@@ -772,6 +971,10 @@ mod tests {
             keymap[start..].split(' ').next().unwrap().to_owned()
         };
         assert_eq!(symbol_at(wire_keycode(BACKSPACE_KEYCODE)), "BackSpace");
+        // Raw pass-through arrives using Linux's Backspace evdev code (14),
+        // which clients translate to XKB keycode 22. The same virtual-device
+        // keymap must decode both this path and WayExpand's synthetic erase.
+        assert_eq!(symbol_at(BACKSPACE_EVDEV_KEYCODE), "BackSpace");
         assert_eq!(symbol_at(wire_keycode(LEFT_KEYCODE)), "Left");
         assert_eq!(symbol_at(wire_keycode(mappings[&'a'])), "U61");
         assert_eq!(symbol_at(wire_keycode(mappings[&'🙂'])), "U1F642");
@@ -793,6 +996,26 @@ mod tests {
             0,
         );
         assert!(compiled.is_ok(), "generated XKB keymap must compile");
+    }
+
+    #[test]
+    fn minimal_keymap_decodes_raw_evdev_backspace() {
+        let mut file = create_minimal_keymap().unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert!(text.contains("<K22> = 22;"));
+        assert!(text.contains("key <K22> { [ BackSpace ] };"));
+        let result = xkbcommon_rs::Keymap::new_from_string(
+            xkbcommon_rs::Context::new(0).unwrap(),
+            &text,
+            xkbcommon_rs::KeymapFormat::TextV1,
+            0,
+        );
+        assert!(
+            result.is_ok(),
+            "minimal pass-through keymap: {:?}",
+            result.err()
+        );
     }
 
     #[test]

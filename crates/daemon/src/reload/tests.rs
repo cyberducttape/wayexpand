@@ -38,19 +38,6 @@ fn config_text(replacement: &str) -> String {
 }
 
 #[test]
-fn effective_config_fingerprint_is_content_free_and_changes_with_content() {
-    let first = Config::parse(&config_text("private one")).unwrap();
-    let second = Config::parse(&config_text("private two")).unwrap();
-    let first_fingerprint = fingerprint_config(&first).unwrap();
-    let second_fingerprint = fingerprint_config(&second).unwrap();
-
-    assert!(first_fingerprint.starts_with("sha256:"));
-    assert!(!first_fingerprint.contains("private one"));
-    assert_eq!(first_fingerprint, fingerprint_config(&first).unwrap());
-    assert_ne!(first_fingerprint, second_fingerprint);
-}
-
-#[test]
 fn fleet_limit_failures_retry_but_configuration_conflicts_do_not() {
     let limited = anyhow::Error::new(FleetError::LimitExceeded {
         resource: "source files",
@@ -795,6 +782,82 @@ fn atomic_replacement_is_detected_by_watching_the_parent_directory() {
 }
 
 #[test]
+fn rapid_atomic_saves_promote_the_latest_valid_configuration() {
+    let (directory, path, mut config) = watched_test_config();
+    for replacement in ["first", "second", "final"] {
+        let temporary = directory.join("config.toml.tmp");
+        write_config(&temporary, &config_text(replacement));
+        fs::rename(&temporary, &path).unwrap();
+        // Give the watcher a chance to mark the source dirty while reload
+        // work can still be in flight. The reload path must not promote an
+        // older snapshot over a newer atomic save.
+        thread::sleep(Duration::from_millis(20));
+        config.reload_if_changed();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        let result = config
+            .engine
+            .process(InputEvent::Text(":x".into()))
+            .pop()
+            .unwrap();
+        if result.insert == "final" && config.healthy() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "latest atomic save was not loaded"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn invalid_configuration_followed_by_atomic_valid_save_recovers_without_restart() {
+    let (directory, path, mut config) = watched_test_config();
+    let temporary = directory.join("config.toml.tmp");
+    write_config(&temporary, "[[expansion]]\ntrigger = ");
+    fs::rename(&temporary, &path).unwrap();
+
+    let rejected_deadline = Instant::now() + Duration::from_secs(3);
+    while config.status_state() != "reload-rejected" {
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        assert!(
+            Instant::now() < rejected_deadline,
+            "invalid atomic save was not reported"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    write_config(&temporary, &config_text("recovered"));
+    fs::rename(&temporary, &path).unwrap();
+    let recovered_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        config.reload_if_changed();
+        config.finish_pending_reload();
+        let result = config
+            .engine
+            .process(InputEvent::Text(":x".into()))
+            .pop()
+            .unwrap();
+        if config.healthy() && result.insert == "recovered" {
+            break;
+        }
+        assert!(
+            Instant::now() < recovered_deadline,
+            "valid atomic save did not recover after rejection"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn only_changes_to_configuration_paths_request_a_rescan() {
     use notify::event::{AccessKind, AccessMode, CreateKind, EventKind, ModifyKind};
     let filter = WatchFilter {
@@ -935,7 +998,7 @@ fn unchanged_configuration_does_not_scan_until_integrity_deadline() {
     let _ = fs::remove_file(&path);
     let filename = path.file_name().unwrap().to_string_lossy();
     let _ = fs::remove_file(directory.join(format!(".{filename}.wayexpand.lock")));
-    fs::remove_dir(directory).unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

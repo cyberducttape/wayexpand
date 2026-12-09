@@ -35,8 +35,41 @@ portal services KWin activates) when it finishes. It needs `kwin_wayland`,
 `dbus-run-session`, `gdbus`, and `jq`; the `clipboard-*` scenarios also need
 `wl-copy` and `wl-paste` (wl-clipboard) and report `unverified` without them.
 
-Inside that session (`scripts/kwin-e2e-session.sh`, with the scenarios shared
-with the Sway harness in `scripts/e2e-lib.sh`):
+Inside that session, compositor drivers use the shared scenarios in
+`scripts/e2e-lib.sh`. The KWin, Sway, Hyprland, COSMIC, labwc, niri and
+Wayfire harnesses run a common expansion/output profile; X11 runs the same
+profile without Wayland clipboard cases. The Wayland compositor harnesses
+also run the shared input-method profile when the protocol is available.
+Route-specific layout, focus, and clipboard checks remain additional
+scenarios. GNOME's IBus acceptance uses GTK/IBus-specific clients and has its
+own application coverage.
+
+The shared output profile checks replacement in an empty field, consecutive
+and long expansions, delimiter handling, cursor and multiline behavior,
+app-filter refusal, command completion, focus changes, target closure,
+reload/restart, clipboard-template handling, and refusal without consent. The
+input-method profile checks consecutive and long expansions, delimiter,
+cursor, multiline, pass-through, held-key Backspace repeat, sensitive fields,
+and synthetic-output suppression. Unicode is marked unverified when a route
+does not claim exact Unicode insertion; that does not count as a pass.
+
+Keep these evidence categories separate in reviews and release reports:
+
+| Test category | What it establishes |
+|---|---|
+| stdin-simulated capture → production output | Output and transaction behavior after a trigger is supplied; it does not test keyboard capture or synthetic-event recursion. |
+| virtual keyboard → production input-method capture → output | The real input-method protocol capture path with compositor-delivered virtual-keyboard events. |
+| physical keyboard/evdev capture → production output | Real raw-capture behavior; the standard headless suite does not establish this. |
+| GUI setup → user-confirmed expansion | First-time installation and route verification; not established by backend conformance alone. |
+| logout/login → user-confirmed expansion | Persistent session configuration and recovery; not established by a single-session E2E run. |
+
+The recursion-prevention scenario reports unverified in the stdin-simulated
+profile because stdin cannot receive the daemon's synthetic output. The
+input-method profile retains the check. Its Backspace repeat case holds one
+key down and waits for compositor repeat; two separate taps are not treated as
+held-key coverage.
+
+Inside each compositor session:
 
 - **Target windows** are `wx-e2e-sink` instances, minimal Wayland clients
   that record exactly the text KWin delivers to them, with a caret.

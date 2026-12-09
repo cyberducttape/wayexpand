@@ -132,8 +132,8 @@ wayexpand setup --backend ibus  # explicitly choose IBus
 
 Setup works in phases and reads each result back rather than trusting exit
 codes. **Preflight** checks everything it needs (IBus, the engine binary,
-the configuration, KDE's IBus Wayland launcher and `kwriteconfig6`, the
-services, and for `--terminals` the evdev unit and consent marker) and stops
+the configuration, KDE's IBus Wayland launcher and `kwriteconfig6`, and the
+services) and stops
 with the exact fix before changing anything. **Prepare** makes only inert
 changes. **Activate** records the session first (the active input method,
 IBus' input-method list, KWin's Virtual Keyboard, and which WayExpand
@@ -310,19 +310,14 @@ and effective generations, an outcome (`unchanged`, `applied`, `rejected`, or
 
 Most terminal input contexts do not report the text before the cursor, so IBus
 cannot replace a trigger there (the engine refuses rather than deleting
-blindly). The scoped handoff also prevents duplicate matching if a terminal
-does advertise surrounding text. After a
-successful real IBus insertion test, setup can offer optional terminal
-coverage (or use `wayexpand setup --backend ibus --terminals` to request it
-after completing the same insertion test). It uses a separate evdev daemon
-with `WAYEXPAND_TERMINAL_APPS_ONLY=1`
-and expands only while one of the configured `settings.terminal_apps` is
-focused (KWin window tracking; fail-closed otherwise). IBus keeps handling
-other applications and yields matching in the configured terminal apps,
-including if a terminal advertises surrounding text, so only one route owns
-each focused app. evdev reads raw keyboard input
-including password fields, so this requires the separate consent marker
-described in [BACKENDS_SENSITIVE_FIELDS.md](BACKENDS_SENSITIVE_FIELDS.md).
+blindly). IBus remains the sole expansion owner. The app-scoped evdev
+companion is temporarily disabled because its runtime ownership transfer is
+not yet atomic; `wayexpand setup --backend ibus --terminals` and
+`--evdev-apps` return `WX-IBUS-FALLBACK-OWNERSHIP-001` without changing
+configuration. If IBus cannot expand in a terminal, use Quick Picker to copy
+the snippet, or deliberately configure a standalone evdev route with its
+separate raw-capture consent. evdev can observe keystrokes in password fields;
+see [BACKENDS_SENSITIVE_FIELDS.md](BACKENDS_SENSITIVE_FIELDS.md).
 
 ## Browser fields without IBus surrounding text
 
@@ -338,46 +333,35 @@ raw_capture_apps = [
 ]
 ```
 
-For an IBus-first setup, `wayexpand setup --backend ibus --evdev-apps` seeds a
-configuration with exact app IDs for common Firefox, Chromium, Chrome, Brave,
-Edge, Vivaldi, and Opera desktop identities when `raw_capture_apps` is empty.
-Existing evdev users can enable the scoped browser route directly with
-`wayexpand setup --backend evdev --evdev-apps --apply`, without IBus
-registration. An existing custom app list is preserved. Add or replace IDs if
-your browser uses a different desktop ID or KWin resource class.
+For a standalone evdev route, `wayexpand setup --backend evdev --evdev-apps`
+seeds exact app IDs for common Firefox, Chromium, Chrome, Brave, Edge,
+Vivaldi, and Opera desktop identities when `raw_capture_apps` is empty. The
+route is not a companion to IBus: do not enable both expansion services.
+An existing custom app list is preserved. Add or replace IDs if your browser
+uses a different desktop ID or KWin resource class.
 
-When either setup flow first enables this handoff (or `--terminals` does),
-it also sets `terminal_paste = "multiline"` unless a paste mode is already
-configured. Terminals then paste multi-line and long snippets, and the listed
-browsers receive every replacement through one Ctrl+V paste instead of
-synthetic typing. Re-running setup never changes a later explicit
-`terminal_paste = "off"`.
+When standalone evdev setup first enables this app scope, it also sets
+`terminal_paste = "multiline"` unless a paste mode is already configured. Terminals paste multi-line and long snippets. In listed browsers,
+short replacements use direct typing, while multi-line, long, or otherwise
+untypable replacements use one Ctrl+V paste. This avoids replacing the
+clipboard for ordinary short browser expansions. Re-running setup never
+changes a later explicit `terminal_paste = "off"`.
 
-The compositor's authenticated focus tracker supplies the app ID to both
-routes. IBus yields matching in those apps, and the evdev companion matches
-only apps in `raw_capture_apps` plus any `terminal_apps`. Unknown focus fails
-closed in both paths. On KDE, the tracker reports KWin's `resourceClass`; on
-GNOME it reports the Shell application's ID, so verify that the chosen glob
-matches your installed browser. The IBus-first setup requires a successful
-core IBus insertion test; either path requires the evdev privacy-consent
-marker.
+A standalone evdev route uses the compositor's authenticated focus tracker to
+restrict matching to `raw_capture_apps`; unknown focus fails closed. On KDE,
+the tracker reports KWin's `resourceClass`; on GNOME it reports the Shell
+application ID, so verify that the chosen filter matches your installed
+browser. IBus and evdev are separate selected routes. evdev still observes raw
+keys globally and cannot distinguish browser password fields. Replacement uses
+the non-atomic injection route and remains subject to compatibility mode,
+focus checks, and partial-write limitations.
 
-This is application-scoped, not field-scoped: evdev still observes raw keys
-globally and cannot distinguish browser password fields. Replacement uses the
-non-atomic injection route and remains subject to the configured compatibility
-mode, focus checks, and partial-write limitations. Browser and compositor
-combinations still require real-session certification; this configuration
-does not claim universal browser support.
-
-IBus readiness is checked separately from optional control or evdev companion
-services. The engine must be installed, registered, selected where the desktop
-requires it, live, and using the expected healthy configuration. A companion
-being connected does not prove that IBus is capturing input. Login checks do
-not change the selected keyboard source and do not claim that an application
-accepted an expansion; use the guided first-expansion test for that. With a
-scoped evdev companion, setup may report that WayExpand is connected and ask
-you to open an application in its configured scope. That is an expected
-waiting state, not a broken installation.
+IBus readiness is checked separately from its optional control service. The
+engine must be installed, registered, selected where the desktop requires it,
+live, and using the expected healthy configuration. A connected control
+service does not prove that IBus is capturing input. Login checks do not change
+the selected keyboard source and do not claim that an application accepted an
+expansion; use the guided first-expansion test for that.
 
 ## Protocol notes
 

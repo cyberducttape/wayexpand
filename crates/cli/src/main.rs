@@ -237,7 +237,7 @@ fn help_command(mut args: Args) -> Result<()> {
                 "WX-IBUS-006" => ("IBus emitted replacement actions, but the target application did not acknowledge the resulting text.", "Inspect the target field and confirm the exact result manually; WayExpand cannot verify this client-side effect.", "docs/IBUS_ENGINE.md#diagnostics"),
                 "WX-IBUS-007" => ("No replacement has been observed in the current IBus engine session.", "Focus a supported text field and run `wayexpand debug --test`; it selects an enabled global static snippet, then asks you to inspect the field.", "docs/IBUS_ENGINE.md#diagnostics"),
                 "WX-IBUS-SETUP-001" => ("IBus setup changed configuration, but a required desktop-route check failed.", "Run `wayexpand ibus status --json`, repair the first failed check, and rerun the status command before testing a real field.", "docs/IBUS_ENGINE.md#diagnostics"),
-                "WX-IBUS-SETUP-002" => ("IBus is selected while a global WayExpand capture route also expands the same applications.", "Limit the evdev route to configured terminals with `wayexpand setup --backend ibus --terminals`, or stop the overlapping capture service, then rerun `wayexpand ibus status`.", "docs/IBUS_ENGINE.md#diagnostics"),
+                "WX-IBUS-SETUP-002" => ("IBus is selected while another WayExpand capture service overlaps its applications.", "Run `wayexpand setup --backend ibus` to select IBus alone; setup will disable the conflicting evdev service. App-scoped evdev fallback beside IBus is temporarily unavailable until runtime ownership is coordinated.", "docs/IBUS_ENGINE.md#diagnostics"),
                 "WX-IBUS-TOOLKIT-001" => ("Legacy GTK/Qt environment overrides conflict with Plasma's native IBus Wayland route.", "Remove GTK_IM_MODULE and QT_IM_MODULE from Plasma login files, run `systemctl --user unset-environment GTK_IM_MODULE QT_IM_MODULE`, log out of Plasma and back in, then run `wayexpand ibus status --json`.", "docs/TROUBLESHOOTING.md#browser-text-fields-do-not-expand"),
                 "WX-KWIN-IBUS-001" => ("KWin's IBus Wayland bridge is not running, so native Wayland applications cannot send text to WayExpand.", "Select IBus Wayland in System Settings → Keyboard → Virtual Keyboard, log out of Plasma and back in, then run `wayexpand ibus status --json`. If the helper keeps crashing, update or repair the system IBus package and inspect `coredumpctl info ibus-ui-gtk3`.", "docs/TROUBLESHOOTING.md#browser-text-fields-do-not-expand"),
                 "WX-KWIN-IBUS-002" => ("The IBus Wayland helper crashed recently. It may have restarted, so check the live route and retest a real application.", "Inspect `coredumpctl info <PID>`, install the latest IBus package supported by your distribution, then log out of Plasma and back in. Run `wayexpand ibus status --json` and verify a harmless expansion in the affected application. If the crash recurs, report the backtrace and exact IBus package version to your distribution or IBus maintainers.", "docs/TROUBLESHOOTING.md#browser-text-fields-do-not-expand"),
@@ -261,6 +261,7 @@ fn help_command(mut args: Args) -> Result<()> {
                 "WX-VERSION-001" => ("The CLI and running daemon versions differ.", "Run `wayexpand upgrade --check`; apply only after reviewing configuration validity.", "docs/OPERATIONS.md#operational-health-and-setup-deadlines"),
                 _ => bail!("unknown diagnostic finding ID {id:?}; see `wayexpand debug --json` for current findings"),
             };
+            let action = commands::runnable_cli_suggestion(action);
             println!("{id} · {summary}\nNext step: {action}\nReference: {doc}");
         }
         Some(name) => match help::find(name) {
@@ -301,12 +302,17 @@ fn completions_command(mut args: Args) -> Result<()> {
 }
 
 fn unknown_command_message(command: &str) -> String {
+    let cli = commands::install::make_cli_command_runnable("wayexpand".into());
+    unknown_command_message_with(command, &cli)
+}
+
+fn unknown_command_message_with(command: &str, cli: &str) -> String {
     match help::suggestion(command) {
         Some(suggestion) => {
-            format!("unknown command {command:?}; did you mean `wayexpand {suggestion}`?")
+            format!("unknown command {command:?}; did you mean `{cli} {suggestion}`?")
         }
         None => {
-            format!("unknown command {command:?}; run `wayexpand help` for the list of commands")
+            format!("unknown command {command:?}; run `{cli} help` for the list of commands")
         }
     }
 }

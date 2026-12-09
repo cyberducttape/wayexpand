@@ -618,15 +618,25 @@ impl LibeiSession {
         let serial = self.connection.serial();
         self.device.device().start_emulating(serial, self.sequence);
         self.sequence = self.sequence.checked_add(1).unwrap_or(1);
-        for modifier in modifier_keycodes(modifiers) {
-            self.keyboard.key(modifier, ei::keyboard::KeyState::Press);
+        let modifiers = modifier_keycodes(modifiers);
+        for modifier in &modifiers {
+            self.keyboard.key(*modifier, ei::keyboard::KeyState::Press);
         }
+        // Apply modifier state in its own EI frame before the shortcut key.
+        // Some compositors otherwise see Ctrl+V as a single Ctrl-only state
+        // update and route it into a terminal as a literal control character.
+        self.device
+            .device()
+            .frame(serial, self.started_at.elapsed().as_micros() as u64);
         self.keyboard.key(keycode, ei::keyboard::KeyState::Press);
         self.device
             .device()
             .frame(serial, self.started_at.elapsed().as_micros() as u64);
         self.keyboard.key(keycode, ei::keyboard::KeyState::Released);
-        for modifier in modifier_keycodes(modifiers).into_iter().rev() {
+        self.device
+            .device()
+            .frame(serial, self.started_at.elapsed().as_micros() as u64);
+        for modifier in modifiers.into_iter().rev() {
             self.keyboard
                 .key(modifier, ei::keyboard::KeyState::Released);
         }

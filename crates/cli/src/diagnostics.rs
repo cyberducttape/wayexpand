@@ -86,6 +86,23 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
         .get("capture_app_scope_state")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown");
+    let raw_capture_scope = daemon
+        .get("raw_capture_fallback_enabled")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && daemon
+            .get("raw_capture_app_count")
+            .and_then(|count| {
+                count
+                    .as_u64()
+                    .or_else(|| count.as_str()?.parse::<u64>().ok())
+            })
+            .is_some_and(|count| count > 0);
+    let scope_name = if raw_capture_scope {
+        "configured app scope"
+    } else {
+        "terminal-only scope"
+    };
     if daemon
         .get("window_process_identity_state")
         .and_then(serde_json::Value::as_str)
@@ -112,7 +129,7 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
                 "WX-EVDEV-FOCUS-004",
                 Severity::Warning,
                 Component::Input,
-                "Terminal-only matching is suppressed; only a mutable process name is available",
+                format!("Matching is suppressed; only a mutable process name is available for the {scope_name}"),
                 ["A process-name filter is lower assurance than an executable path and can be changed by the application."],
                 ["Use `wayexpand debug --focused-app-id --json` to inspect the exact process name. If your policy permits this weaker identity, add an explicit `process_name_exact:<name>` filter and retest; otherwise use an application-ID-capable route or manual paste."],
             ))
@@ -121,9 +138,13 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
             "WX-EVDEV-FOCUS-002",
             Severity::Error,
             Component::Input,
-            "Terminal-only matching is suppressed for the focused application",
+            format!("Matching is suppressed for the focused application outside its {scope_name}"),
             ["The focused application does not match the configured capture scope."],
-            ["Run `wayexpand debug --focused-app-id --json` to inspect the scope decision; add only a verified exact application ID or executable path, then retest."],
+            [if raw_capture_scope {
+                "Run `wayexpand debug --focused-app-id --json` to inspect the app ID. If you want raw keyboard capture in this app, add its verified ID to `[settings].raw_capture_apps`; otherwise use IBus or Quick Picker copy-and-paste."
+            } else {
+                "Run `wayexpand debug --focused-app-id --json` to inspect the scope decision; add only a verified exact application ID or executable path, then retest."
+            }],
         )),
         _ if daemon
             .get("window_tracker_identity_source")
@@ -134,7 +155,7 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
                 "WX-EVDEV-FOCUS-003",
                 Severity::Error,
                 Component::Input,
-                "The focused window cannot be authorized for terminal-only matching",
+                format!("The focused window cannot be authorized for the {scope_name}"),
                 ["KWin provided a window process ID, but WayExpand could not verify its executable identity."],
                 ["Run `wayexpand debug --focused-app-id --json` to confirm the host limitation. Do not weaken process permissions or replace exact scope with a title or wildcard; use an application-ID-capable route or manual paste, then retest."],
             ))
@@ -143,7 +164,7 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
             "WX-EVDEV-FOCUS-001",
             Severity::Error,
             Component::Input,
-            "Terminal-only matching is suppressed because focused application identity is unknown",
+            format!("Matching is suppressed because identity for the focused app is unknown in its {scope_name}"),
             ["The daemon cannot confirm that the focused window is in the configured application scope."],
             ["Focus the intended terminal and run `wayexpand debug --focused-app-id --json`. Keep terminal-only capture enabled; do not use a title or wildcard to bypass an unknown identity."],
         )),
@@ -800,18 +821,20 @@ fn concise_summary(report: &serde_json::Value) -> String {
     // warning rather than an error.
     let primary = findings
         .iter()
-        .find(|finding| finding["severity"] == "error")
+        .find(|finding| finding["id"] == "WX-VERSION-001")
         .or_else(|| {
             findings
                 .iter()
-                .find(|finding| finding["id"] == "WX-VERSION-001")
+                .find(|finding| finding["severity"] == "error")
         })
         .or_else(|| findings.first());
     if let Some(primary) = primary {
-        let heading = match primary["severity"].as_str() {
-            Some("error") => "WayExpand needs attention",
-            Some("warning") => "WayExpand has one thing to check",
-            _ => "WayExpand status",
+        let heading = if primary["id"] == "WX-VERSION-001" || primary["severity"] == "error" {
+            "WayExpand needs attention"
+        } else if primary["severity"] == "warning" {
+            "WayExpand has one thing to check"
+        } else {
+            "WayExpand status"
         };
         output.push_str(heading);
         output.push('\n');
@@ -1153,13 +1176,14 @@ mod tests {
             "input": {"daemon": {"route_available": true}},
             "output": {"insertion_mode": "clipboard"},
             "findings": [
-                {"id": "WX-IBUS-008", "severity": "warning", "summary": "Stale field reading", "suggested_actions": ["Try another field"]},
+                {"id": "WX-IBUS-RELOAD-001", "severity": "error", "summary": "IBus generation is stale", "suggested_actions": ["Restart IBus"]},
                 {"id": "WX-VERSION-001", "severity": "warning", "summary": "Daemon and CLI differ", "suggested_actions": ["Update the daemon"]}
             ]
         }));
+        assert!(summary.starts_with("WayExpand needs attention\n"));
         assert!(summary.contains("Daemon and CLI differ"));
         assert!(summary.contains("Next: Update the daemon"));
-        assert!(!summary.contains("Stale field reading"));
+        assert!(!summary.contains("IBus generation is stale"));
     }
 
     #[test]
@@ -1214,6 +1238,21 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(outside.id, "WX-EVDEV-FOCUS-002");
+        assert!(outside.summary.contains("terminal-only scope"));
+
+        let browser_scope = focused_scope_finding(&serde_json::json!({
+            "terminal_apps_only": true,
+            "raw_capture_fallback_enabled": true,
+            "raw_capture_app_count": "16",
+            "capture_app_scope_state": "outside_allowlist"
+        }))
+        .unwrap();
+        assert!(browser_scope.summary.contains("configured app scope"));
+        assert!(!browser_scope.summary.contains("terminal-only"));
+        assert!(browser_scope
+            .suggested_actions
+            .iter()
+            .any(|action| action.contains("settings].raw_capture_apps")));
 
         let process_name = focused_scope_finding(&serde_json::json!({
             "terminal_apps_only": true,

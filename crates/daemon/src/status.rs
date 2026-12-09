@@ -433,11 +433,14 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
     let route_id = wayexpand_backend_selection::route_id_for(source, backend);
     let terminal_apps_only = TERMINAL_APPS_ONLY.load(std::sync::atomic::Ordering::Relaxed);
     let terminal_paste = crate::paste::active_mode().as_str();
+    let terminal_paste_destination = crate::paste::active_destination();
     let paste_totals = crate::paste::totals();
     let terminal_paste_total = paste_totals.pasted;
+    let terminal_paste_dispatch_window_transfers_total = paste_totals.dispatch_window_transfers;
     let terminal_paste_fallbacks_total = paste_totals.fallbacks;
     let terminal_paste_unread_total = paste_totals.unread;
     let terminal_paste_last_failure = paste_totals.last_failure;
+    let terminal_paste_last_stage = paste_totals.last_stage;
     let raw_capture_scope = RAW_CAPTURE_SCOPE.load(std::sync::atomic::Ordering::Relaxed);
     let raw_capture_fallback_enabled = raw_capture_scope & RAW_CAPTURE_ENABLED_BIT != 0;
     let raw_capture_app_count = raw_capture_scope & RAW_CAPTURE_COUNT_MASK;
@@ -646,6 +649,15 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
         queue_latency.p99_us,
         crate::latency::queue_dropped_samples(),
     );
+    body.push_str(&format!(
+        "\nterminal_paste_destination={terminal_paste_destination}\n"
+    ));
+    body.push_str(&format!(
+        "terminal_paste_last_stage={terminal_paste_last_stage}\nterminal_paste_target_insertion=not_observable\n"
+    ));
+    body.push_str(&format!(
+        "terminal_paste_dispatch_window_transfers_total={terminal_paste_dispatch_window_transfers_total}\n"
+    ));
     // These identifiers bind setup's retained first-expansion trial to the
     // exact daemon process and validated config that performed the test.
     body.push_str(&format!(

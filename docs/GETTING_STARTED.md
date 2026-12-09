@@ -155,8 +155,9 @@ capture can observe key events while active, cannot detect password fields,
 and the application list limits matching rather than observation. Output is
 still non-atomic and is not certified for every browser field. Review the
 [sensitive-field limits](BACKENDS_SENSITIVE_FIELDS.md) before enabling it.
-`wayexpand setup --backend ibus --evdev-apps` previews the browser allowlist
-and handoff before applying the change. Browser and embedded-editor support
+`wayexpand setup --backend evdev --evdev-apps` configures an explicitly
+authorized standalone browser-scoped evdev route. It does not run beside IBus;
+runtime ownership coordination is required before that fallback is offered. Browser and embedded-editor support
 must be verified per client; success in one text field does not establish it.
 
 Active IME/preedit, dead-key, and Compose composition is not handled: triggers

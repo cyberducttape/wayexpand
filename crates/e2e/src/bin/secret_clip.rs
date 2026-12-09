@@ -4,6 +4,13 @@
 //!
 //! Usage: `wx-e2e-secret-clip TEXT`. Exits 0 once the selection is replaced,
 //! which is how an e2e scenario observes that WayExpand took it over.
+//!
+//! `wx-e2e-secret-clip --list-types` prints the MIME types of the current
+//! selection, one per line, and nothing when the clipboard is empty. It
+//! reads them over ext-data-control and creates no surface. wl-paste 2.2
+//! does not use ext-data-control and maps a toplevel window to read the
+//! clipboard on KWin, which moves keyboard focus away from the window a
+//! scenario is about to type into.
 
 use std::io::Write;
 
@@ -28,6 +35,10 @@ struct State {
     manager: Option<ExtDataControlManagerV1>,
     text: String,
     cancelled: bool,
+    /// `--list-types`: keep offers and record the selection's types.
+    listing: bool,
+    offer_types: std::collections::HashMap<wayland_client::backend::ObjectId, Vec<String>>,
+    selection: Option<Option<wayland_client::backend::ObjectId>>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -83,13 +94,16 @@ impl Dispatch<ExtDataControlSourceV1, ()> for State {
 
 impl Dispatch<ExtDataControlDeviceV1, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &ExtDataControlDeviceV1,
-        _: ext_data_control_device_v1::Event,
+        event: ext_data_control_device_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let ext_data_control_device_v1::Event::Selection { id } = event {
+            state.selection = Some(id.map(|offer| wayland_client::Proxy::id(&offer)));
+        }
     }
 
     wayland_client::event_created_child!(State, ExtDataControlDeviceV1, [
@@ -99,15 +113,25 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
 
 impl Dispatch<ExtDataControlOfferV1, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         offer: &ExtDataControlOfferV1,
-        _: ext_data_control_offer_v1::Event,
+        event: ext_data_control_offer_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Other clients' offers are not read; release them.
-        offer.destroy();
+        if !state.listing {
+            // Other clients' offers are not read; release them.
+            offer.destroy();
+            return;
+        }
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
+            state
+                .offer_types
+                .entry(wayland_client::Proxy::id(offer))
+                .or_default()
+                .push(mime_type);
+        }
     }
 }
 
@@ -117,14 +141,16 @@ wayland_client::delegate_noop!(State: ignore ExtDataControlManagerV1);
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(text), None) = (args.next(), args.next()) else {
-        bail!("usage: wx-e2e-secret-clip TEXT");
+        bail!("usage: wx-e2e-secret-clip TEXT | --list-types");
     };
+    let listing = text == "--list-types";
     let connection = Connection::connect_to_env().context("no Wayland display")?;
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
     connection.display().get_registry(&handle, ());
     let mut state = State {
         text,
+        listing,
         ..State::default()
     };
     queue.roundtrip(&mut state)?;
@@ -132,6 +158,24 @@ fn main() -> Result<()> {
         bail!("the compositor offers no wl_seat or ext_data_control_manager_v1");
     };
     let device = manager.get_data_device(&seat, &handle, ());
+    if listing {
+        // The device announces the current selection (data_offer, its
+        // offer events, then selection) right after it is created.
+        queue.roundtrip(&mut state)?;
+        queue.roundtrip(&mut state)?;
+        let Some(selection) = state.selection.take() else {
+            bail!("the compositor did not report the current selection");
+        };
+        let types = selection
+            .and_then(|id| state.offer_types.remove(&id))
+            .unwrap_or_default();
+        let mut stdout = std::io::stdout().lock();
+        for mime_type in types {
+            writeln!(stdout, "{mime_type}")?;
+        }
+        device.destroy();
+        return Ok(());
+    }
     let source = manager.create_data_source(&handle, ());
     for mime_type in TEXT_TYPES {
         source.offer(mime_type.to_owned());

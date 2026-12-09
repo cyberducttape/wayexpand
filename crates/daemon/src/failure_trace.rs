@@ -220,6 +220,8 @@ fn terminal_paste_failure_code(code: &str) -> Option<&'static str> {
         "clipboard_transfer_unobserved" => "clipboard_transfer_unobserved",
         "clipboard_transfer_incomplete" => "clipboard_transfer_incomplete",
         "clipboard_ownership_uncertain" => "clipboard_ownership_uncertain",
+        "clipboard_transfer_unattributed" => "clipboard_transfer_unattributed",
+        "trigger_restoration_uncertain" => "trigger_restoration_uncertain",
         _ => return None,
     })
 }

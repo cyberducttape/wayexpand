@@ -160,6 +160,11 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
         );
         println!("{:28} {:?} ({})", status.kind, status.state, detail);
     }
+    if !display_session_available() {
+        println!("IBus live readiness: NOT EVALUATED (the graphical session is not active).");
+        println!("Desktop route readiness: NOT EVALUATED (no active Wayland or X11 display; run `wayexpand doctor` after logging in to test live capture).");
+        return true;
+    }
     let policy = load_policy().unwrap_or_else(|_| OrganizationPolicy {
         safe_mode: true,
         allowed_backends: vec!["none".into()],
@@ -190,13 +195,6 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
     let ibus_policy_allowed = setup_backend_allowed(&policy, "ibus");
     let ibus_installed = ibus_engine_available();
     let ibus_route_healthy = print_ibus_route_summary(ibus_policy_allowed);
-    // Doctor is also used in CI and for validating a config outside a desktop
-    // session. Explain the session limitation; the caller still reports an
-    // unhealthy result when no usable path can be established.
-    if !display_session_available() {
-        println!("No active Wayland or X11 display detected; backend probes were skipped.");
-        return false;
-    }
     let live_capabilities = probe_capabilities();
     let wlroots_available = if live_capabilities.has_virtual_keyboard {
         println!("wlroots probe: virtual keyboard globals available");
@@ -265,8 +263,11 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
         trial_combinations.len(),
     ) {
         if live_capabilities.dev_input_permission_required {
-            println!("Capture readiness: RAW KEYBOARD PERMISSION REQUIRED (no input event device could be confirmed as a keyboard without access)");
+            println!("Capture readiness: RAW KEYBOARD PERMISSION REQUIRED (a keyboard on this seat is confirmed, but its event device is inaccessible)");
             println!("  Optional next step: inspect the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`; apply it only if you accept global keyboard observation, including password fields, then log out and back in.");
+        } else if live_capabilities.dev_input_detection_incomplete {
+            println!("Capture readiness: DEVICE DETECTION INCOMPLETE (some inaccessible input-device metadata could not be read)");
+            println!("  Next step: check that `/sys/class/input` and `/run/udev/data` are available, then run `wayexpand doctor` again. No permission change is recommended until a keyboard on this seat is confirmed.");
         } else if evdev_readable && !libei_plausible {
             println!("Capture readiness: NOT READY (no source+backend combination detected)");
             println!(
@@ -461,7 +462,13 @@ pub(crate) fn capture_readiness(
     if capabilities.dev_input_permission_required {
         return (
             "permission-required",
-            "input event devices are inaccessible and may include a keyboard; optional raw capture requires an explicit active-seat permission change and observes keys globally, including password fields",
+            "a keyboard assigned to the selected seat is confirmed but its input event node is inaccessible; raw capture requires an explicit active-seat permission change and observes keys globally, including password fields",
+        );
+    }
+    if capabilities.dev_input_detection_incomplete {
+        return (
+            "detection-incomplete",
+            "inaccessible input devices could not be classified because keyboard or seat metadata is missing; no permission change is recommended until the device can be identified",
         );
     }
     if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("WAYLAND_SOCKET").is_none()

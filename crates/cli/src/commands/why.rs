@@ -31,7 +31,11 @@ struct DaemonRoute {
     raw_capture_app_count: Option<usize>,
     matching_unavailable_reason: Option<String>,
     window_process_identity_state: Option<String>,
+    terminal_paste_mode: Option<String>,
+    terminal_paste_destination: Option<String>,
+    terminal_paste_last_stage: Option<String>,
     terminal_paste_last_failure: Option<String>,
+    terminal_paste_dispatch_window_transfers: Option<u64>,
     enabled_expansions: Option<usize>,
 }
 
@@ -73,10 +77,18 @@ fn daemon_route(status: &DaemonStatus) -> Option<DaemonRoute> {
         window_process_identity_state: status
             .field("window_process_identity_state")
             .map(str::to_owned),
+        terminal_paste_mode: status.field("terminal_paste").map(str::to_owned),
+        terminal_paste_destination: status
+            .field("terminal_paste_destination")
+            .map(str::to_owned),
+        terminal_paste_last_stage: status.field("terminal_paste_last_stage").map(str::to_owned),
         terminal_paste_last_failure: status
             .field("terminal_paste_last_failure")
             .filter(|failure| *failure != "none")
             .map(str::to_owned),
+        terminal_paste_dispatch_window_transfers: status
+            .field("terminal_paste_dispatch_window_transfers_total")
+            .and_then(|count| count.parse::<u64>().ok()),
         enabled_expansions: status
             .field("config_enabled_expansions")
             .and_then(|count| count.parse::<usize>().ok()),
@@ -134,6 +146,38 @@ fn ibus_route_relevant(daemon: Option<&DaemonRoute>) -> bool {
     daemon.is_none_or(|route| route.source == "stdin" || route_is_limited_for_focused_app(route))
 }
 
+fn paste_destination_description(route: &DaemonRoute) -> &'static str {
+    match route.terminal_paste_destination.as_deref() {
+        Some("listed_terminal") => "clipboard paste applies to a configured terminal",
+        Some("scoped_application") => "clipboard paste applies to a configured capture app",
+        Some("none") => "clipboard paste is not active for the current focus",
+        _ => "clipboard paste destination is unknown",
+    }
+}
+
+fn paste_stage_description(route: &DaemonRoute) -> Option<&'static str> {
+    match route.terminal_paste_last_stage.as_deref()? {
+        "key_sequence_selected" => {
+            Some("direct keyboard output selected; clipboard paste was not attempted")
+        }
+        "clipboard_published" => Some("clipboard offer published; paste shortcut not confirmed"),
+        "paste_shortcut_dispatched" => Some("paste shortcut sent; clipboard read not observed"),
+        "clipboard_transfer_observed" => {
+            Some("clipboard read completed; destination insertion unverified")
+        }
+        "clipboard_transfer_unobserved" => {
+            Some("paste shortcut sent; no complete clipboard read observed")
+        }
+        "clipboard_transfer_incomplete" => Some("clipboard read began but did not complete"),
+        "clipboard_ownership_uncertain" => Some("clipboard ownership or restoration is uncertain"),
+        "clipboard_transfer_unattributed" => Some(
+            "clipboard data was read during paste dispatch, but the reader could not be identified",
+        ),
+        "idle" => None,
+        _ => Some("paste progress is unknown"),
+    }
+}
+
 pub(crate) fn why_command(args: Args) -> Result<()> {
     let mut rest: Vec<String> = args.collect();
     let json = take_json_flag(&mut rest);
@@ -179,35 +223,35 @@ pub(crate) fn why_command(args: Args) -> Result<()> {
                 "Run `wayexpand upgrade --check` with the CLI from the active installation. Resolve the build identity warning, then run `wayexpand why` again.",
             )
         };
-        let next_action = daemon_build_recovery_action(state, next_action);
+        let next_action =
+            runnable_cli_suggestion(&daemon_build_recovery_action(state, next_action));
         if json {
-            println!(
-                "{}",
-                serde_json::json!({
-                    "diagnosis": {
-                        "state": if state == "restart_required" { "daemon_build_mismatch" } else { "daemon_build_unverified" },
-                        "answer": answer,
-                        "next_action": next_action,
-                        "pattern_match": "not_evaluated",
-                        "delivery_status": "not_attempted",
-                        "application_delivery_verified": false,
-                        "matcher_preview_proves_application_delivery": false,
-                    },
-                    "daemon_status_schema": daemon_status_schema,
-                    "daemon_status_compatible": daemon_status_compatible,
-                    "daemon_build_state": state,
-                    "daemon": status.as_ref().map(|status| serde_json::json!({
-                        "source": status.field("source"),
-                        "backend": status.field("backend"),
-                        "version": status.field("daemon_version"),
-                        "commit": status.field("daemon_commit"),
-                    })),
-                    "ibus": serde_json::Value::Null,
-                    "desktop_input_route": serde_json::Value::Null,
-                    "matcher_preview_proves_application_delivery": false,
+            let mut report = serde_json::json!({
+                "diagnosis": {
+                    "state": if state == "restart_required" { "daemon_build_mismatch" } else { "daemon_build_unverified" },
+                    "answer": answer,
+                    "next_action": next_action,
+                    "pattern_match": "not_evaluated",
+                    "delivery_status": "not_attempted",
                     "application_delivery_verified": false,
-                })
-            );
+                    "matcher_preview_proves_application_delivery": false,
+                },
+                "daemon_status_schema": daemon_status_schema,
+                "daemon_status_compatible": daemon_status_compatible,
+                "daemon_build_state": state,
+                "daemon": status.as_ref().map(|status| serde_json::json!({
+                    "source": status.field("source"),
+                    "backend": status.field("backend"),
+                    "version": status.field("daemon_version"),
+                    "commit": status.field("daemon_commit"),
+                })),
+                "ibus": serde_json::Value::Null,
+                "desktop_input_route": serde_json::Value::Null,
+                "matcher_preview_proves_application_delivery": false,
+                "application_delivery_verified": false,
+            });
+            crate::commands::make_report_actions_runnable(&mut report);
+            println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
             println!("Why expansion did not work: {answer}");
             println!("Next: {next_action}");
@@ -282,7 +326,7 @@ pub(crate) fn why_command(args: Args) -> Result<()> {
             daemon_status_compatible,
             input_method_guidance.as_ref(),
         );
-        make_report_actions_runnable(&mut report);
+        crate::commands::make_report_actions_runnable(&mut report);
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         print_report(
@@ -509,6 +553,22 @@ fn diagnose_input_method_route(
             },
         });
     }
+    let config_generation = report.check("config-generation");
+    let config_state = config_generation.map_or(IbusCheckState::Unknown, |check| check.state);
+    if config_state != IbusCheckState::Pass {
+        return Some(match config_state {
+            IbusCheckState::Fail => InputMethodGuidance {
+                state: "configuration_mismatch",
+                answer: "The IBus engine is not using the configuration WayExpand expects, so the active snippet library is not verified.",
+                action: "Run `wayexpand setup --backend ibus`, then `wayexpand ibus status` again. Setup preserves the previous route if repair fails; use Quick Picker copy-and-paste until the configuration check passes.",
+            },
+            _ => InputMethodGuidance {
+                state: "configuration_unverified",
+                answer: "The IBus engine has not reported which configuration it loaded, so WayExpand cannot verify that your snippets are active.",
+                action: "Switch away from WayExpand and select it again in your desktop's input-method controls, then run `wayexpand ibus status`. If the configuration path is still unknown, open a text field once and run `wayexpand ibus status` again. Use Quick Picker copy-and-paste until this check passes.",
+            },
+        });
+    }
     // A selected source whose engine is not alive cannot receive typing.
     // Diagnose that earlier pipeline stage before asking the user to review
     // replacement consent; otherwise two simultaneous problems can produce
@@ -542,7 +602,7 @@ fn diagnose_input_method_route(
         return Some(InputMethodGuidance {
             state: "no_recent_typed_field",
             answer: "WayExpand has no recent IBus field with typed-input evidence, so it cannot tell whether the affected application sent its trigger to IBus.",
-            action: "Focus the affected field, run `wayexpand ibus watch --seconds 30`, type harmless text, and rerun `wayexpand why`. This checks capture only; then run a real expansion test to verify visible delivery. A terminal-only evdev route does not cover browser or editor fields. Use `wayexpand-gui --picker --copy-only` and paste meanwhile.",
+            action: ibus_no_current_field_action(0),
         });
     }
     // The aggregate chain check requires a currently focused normal field.
@@ -644,6 +704,11 @@ fn report_json(
             "raw_capture_fallback_enabled": route.raw_capture_fallback_enabled,
             "raw_capture_app_count": route.raw_capture_app_count,
             "window_process_identity_state": route.window_process_identity_state.as_deref(),
+            "terminal_paste_mode": route.terminal_paste_mode.as_deref(),
+            "terminal_paste_destination": route.terminal_paste_destination.as_deref(),
+            "terminal_paste_last_stage": route.terminal_paste_last_stage.as_deref(),
+            "terminal_paste_dispatch_window_transfers_total": route.terminal_paste_dispatch_window_transfers,
+            "terminal_paste_target_insertion": "not_observable",
             "last_outcome": match verdict {
                 Verdict::LastStopped(kind) => Some(kind.code()),
                 Verdict::LastExpanded => diagnosis.recent.first().map(|outcome| outcome.kind.code()),
@@ -696,15 +761,10 @@ fn report_json(
             "next_action": "Run `wayexpand upgrade --check` and resolve the reported version mismatch before using this diagnosis.",
             "application_delivery_verified": false,
         })
-    } else if let Some(guidance) = daemon.and_then(terminal_scope_guidance) {
-        serde_json::json!({
-            "state": guidance.state,
-            "answer": guidance.answer,
-            "next_action": guidance.action,
-            "application_delivery_verified": false,
-            "pattern_match": "blocked_by_focus_identity",
-            "delivery_status": "not_attempted",
-        })
+    // A terminal-scoped evdev companion is expected to refuse browsers and
+    // editors. When IBus is the other candidate route, its focused-field
+    // evidence is the useful next action; the companion refusal remains in
+    // the route-specific JSON below.
     } else if let Some(guidance) = input_method {
         serde_json::json!({
             "state": guidance.state,
@@ -712,6 +772,15 @@ fn report_json(
             "next_action": guidance.action,
             "application_delivery_verified": false,
             "pattern_match": "not_evaluated",
+            "delivery_status": "not_attempted",
+        })
+    } else if let Some(guidance) = daemon.and_then(terminal_scope_guidance) {
+        serde_json::json!({
+            "state": guidance.state,
+            "answer": guidance.answer,
+            "next_action": guidance.action,
+            "application_delivery_verified": false,
+            "pattern_match": "blocked_by_focus_identity",
             "delivery_status": "not_attempted",
         })
     } else if let Some(route) = daemon {
@@ -785,10 +854,10 @@ fn report_json(
     // A recent outcome can prove that a trigger matched and output was
     // submitted, but WayExpand cannot observe whether the application applied
     // that output. Matcher previews are likewise local checks only.
-    let (pattern_match, delivery_status) = if daemon.and_then(terminal_scope_guidance).is_some() {
-        ("blocked_by_focus_identity", "not_attempted")
-    } else if let Some(guidance) = input_method {
+    let (pattern_match, delivery_status) = if let Some(guidance) = input_method {
         input_method_stage_status(guidance, ibus_field)
+    } else if daemon.and_then(terminal_scope_guidance).is_some() {
+        ("blocked_by_focus_identity", "not_attempted")
     } else if let Some(route) = daemon {
         if route.enabled_expansions == Some(0)
             && route.diagnosis.verdict(now) == Verdict::NothingMatched
@@ -861,33 +930,8 @@ fn report_json(
     })
 }
 
-fn make_report_actions_runnable(report: &mut serde_json::Value) {
-    for section in ["diagnosis", "desktop_input_route"] {
-        let Some(action) = report
-            .get_mut(section)
-            .and_then(|section| section.get_mut("next_action"))
-            .and_then(|action| action.as_str())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        if let Some(target) = report
-            .get_mut(section)
-            .and_then(|section| section.get_mut("next_action"))
-        {
-            *target = serde_json::Value::String(runnable_cli_suggestion(&action));
-        }
-    }
-}
-
 fn runnable_cli_suggestion(suggestion: &str) -> String {
-    let cli = crate::commands::install::make_cli_command_runnable("wayexpand".into());
-    let gui = crate::commands::install::make_cli_command_runnable("wayexpand-gui".into());
-    suggestion
-        .replace("`wayexpand-gui ", &format!("`{gui} "))
-        .replace("`wayexpand-gui`", &format!("`{gui}`"))
-        .replace("`wayexpand ", &format!("`{cli} "))
-        .replace("`wayexpand`", &format!("`{cli}`"))
+    crate::commands::runnable_cli_suggestion(suggestion)
 }
 
 /// Point a build-mismatch diagnosis at the CLI that can actually inspect the
@@ -961,8 +1005,9 @@ fn print_report(
         );
         return;
     }
-    if let Some(guidance) = scope_guidance.as_ref().or(input_method) {
-        let (pattern_match, delivery_status) = if scope_guidance.is_some() {
+    if let Some(guidance) = input_method.or(scope_guidance.as_ref()) {
+        let (pattern_match, delivery_status) = if input_method.is_none() && scope_guidance.is_some()
+        {
             ("blocked_by_focus_identity", "not_attempted")
         } else {
             input_method_stage_status(guidance, ibus_field)
@@ -1044,6 +1089,20 @@ fn print_report(
             }
         }
         println!(")");
+        println!(
+            "  Paste destination: {}.",
+            paste_destination_description(route)
+        );
+        if let Some(stage) = paste_stage_description(route) {
+            println!("  Last paste progress: {stage}.");
+        }
+        if let Some(count) = route.terminal_paste_dispatch_window_transfers {
+            if count > 0 {
+                println!(
+                    "  Clipboard reads during paste dispatch: {count} (the requesting application cannot be identified)."
+                );
+            }
+        }
         if input_method.is_some() || scope_guidance.is_some() {
             // The IBus finding is the primary diagnosis when the other route
             // is control-only or terminal-scoped. Keep its scope visible, but
@@ -1155,20 +1214,24 @@ fn verdict_text(
                 Some("Wait until clipboard activity stops, then type the trigger again. The clipboard-loss option does not bypass this ownership check.".into()),
             ),
             Some("clipboard_preparation_unavailable") => return (
-                "WayExpand could not prepare the terminal clipboard, so it left the trigger in place instead of typing a multiline replacement as Enter key presses.".into(),
+                "WayExpand could not prepare the clipboard, so it left the trigger in place instead of typing a multiline replacement as Enter key presses.".into(),
                 Some("Run `wayexpand doctor` to check clipboard protocol availability; the clipboard-loss option only applies when an existing selection cannot be restored.".into()),
             ),
             Some("clipboard_transfer_unobserved") => return (
-                "WayExpand sent the terminal paste shortcut but observed no complete clipboard read. The replacement may or may not have reached the terminal.".into(),
-                Some("Inspect the terminal before continuing; do not retry uncertain output. Verify that this terminal's paste shortcut matches Ctrl+Shift+V.".into()),
+                "WayExpand sent the configured paste shortcut but observed no complete clipboard read. The replacement may or may not have reached the focused app.".into(),
+                Some("Inspect the focused app before continuing; do not retry uncertain output. Verify that its paste shortcut matches WayExpand's configured route.".into()),
+            ),
+            Some("clipboard_transfer_unattributed") => return (
+                "WayExpand completed a clipboard read during paste dispatch, but Wayland cannot tell whether the focused app or a clipboard manager requested it. Some or all of the replacement may already be present.".into(),
+                Some("Inspect the focused app before continuing; do not retry uncertain output. If the text is missing, use Quick Picker in copy-only mode and paste it yourself.".into()),
             ),
             Some("clipboard_transfer_incomplete") => return (
-                "The terminal began reading the replacement, but the clipboard transfer did not complete. Some or all of the text may already be present.".into(),
-                Some("Inspect the terminal and correct any partial text by hand. Do not retry this expansion.".into()),
+                "The focused app began reading the replacement, but the clipboard transfer did not complete. Some or all of the text may already be present.".into(),
+                Some("Inspect the focused app and correct any partial text by hand. Do not retry this expansion.".into()),
             ),
             Some("clipboard_ownership_uncertain") => return (
-                "WayExpand could not confirm clipboard ownership or restoration during terminal paste. The clipboard or target may have changed.".into(),
-                Some("Inspect both the terminal and clipboard before continuing. Do not retry uncertain output.".into()),
+                "WayExpand could not confirm clipboard ownership or restoration during paste. The clipboard or target may have changed.".into(),
+                Some("Inspect both the focused app and clipboard before continuing. Do not retry uncertain output.".into()),
             ),
             Some("terminal_control_keys_refused") => return (
                 "WayExpand matched the trigger but refused to send Enter or Tab keys into the terminal. The trigger was left in place; the multiline snippet was not typed.".into(),
@@ -1178,31 +1241,31 @@ fn verdict_text(
         }
         match terminal_paste_failure {
             Some("trigger_erase_focus_changed") => return (
-                "WayExpand matched the trigger, but focus changed while it was trying to erase it for terminal paste. The field may be unchanged or partly changed.".into(),
-                Some("Inspect the field before typing again; do not replay uncertain output. Restore focus to the intended terminal and run a harmless real-application test.".into()),
+                "WayExpand matched the trigger, but focus changed while it was trying to erase it for clipboard paste. The field may be unchanged or partly changed.".into(),
+                Some("Inspect the field before typing again; do not replay uncertain output. Restore focus to the intended app and run a harmless real-application test.".into()),
             ),
             Some("trigger_erase_focus_unconfirmed") => return (
-                "WayExpand matched the trigger, but could not confirm the target before erasing it for terminal paste. The field may be unchanged or partly changed.".into(),
+                "WayExpand matched the trigger, but could not confirm the target before erasing it for clipboard paste. The field may be unchanged or partly changed.".into(),
                 Some("Inspect the field before typing again; do not replay uncertain output. Run `wayexpand doctor` to restore focus tracking, then use Quick Picker in copy-only mode meanwhile.".into()),
             ),
             Some("trigger_erase_input_interrupted") => return (
-                "WayExpand matched the trigger, but new input interrupted its deletion before terminal paste. The field may be unchanged or partly changed.".into(),
+                "WayExpand matched the trigger, but new input interrupted its deletion before clipboard paste. The field may be unchanged or partly changed.".into(),
                 Some("Inspect the field before continuing; do not replay uncertain output. After input stops, run one harmless real-application test.".into()),
             ),
             Some("trigger_erase_output_cancelled") => return (
-                "WayExpand matched the trigger, but cancellation stopped its deletion before terminal paste. The field may be unchanged or partly changed.".into(),
+                "WayExpand matched the trigger, but cancellation stopped its deletion before clipboard paste. The field may be unchanged or partly changed.".into(),
                 Some("Inspect the field before continuing; do not replay uncertain output. Refresh diagnostics and retry only after the target state is clear.".into()),
             ),
             Some("trigger_erase_event_backlog") => return (
-                "WayExpand matched the trigger, but the EIS keyboard event queue did not settle before terminal paste. Trigger deletion may be incomplete.".into(),
+                "WayExpand matched the trigger, but the EIS keyboard event queue did not settle before clipboard paste. Trigger deletion may be incomplete.".into(),
                 Some("Inspect the field before continuing; do not replay uncertain output. Run `wayexpand doctor` and retest after the input route is stable.".into()),
             ),
             Some("trigger_erase_device_unavailable") => return (
-                "WayExpand matched the trigger, but the compositor's EIS keyboard device became unavailable during terminal paste. Trigger deletion may be incomplete.".into(),
+                "WayExpand matched the trigger, but the compositor's EIS keyboard device became unavailable during clipboard paste. Trigger deletion may be incomplete.".into(),
                 Some("Inspect the field before continuing; do not replay uncertain output. Refresh `wayexpand doctor` and reconnect the desktop input route before testing again.".into()),
             ),
             Some("trigger_erase_disconnected") => return (
-                "WayExpand matched the trigger, but the EIS connection disconnected during terminal paste. Trigger deletion may be incomplete.".into(),
+                "WayExpand matched the trigger, but the EIS connection disconnected during clipboard paste. Trigger deletion may be incomplete.".into(),
                 Some("Inspect the field before continuing; do not replay uncertain output. Reconnect the desktop input route with `wayexpand doctor`, then run one harmless real-application test.".into()),
             ),
             Some("trigger_erase_flush_failed") => return (
@@ -1210,32 +1273,32 @@ fn verdict_text(
                 Some("Inspect the field before continuing; do not replay uncertain output. Reconnect the output route and test once in a harmless field.".into()),
             ),
             Some("trigger_erase_other") => return (
-                "WayExpand matched the trigger, but could not confirm trigger deletion before the terminal paste. The field may be unchanged or partly changed.".into(),
+                "WayExpand matched the trigger, but could not confirm trigger deletion before clipboard paste. The field may be unchanged or partly changed.".into(),
                 Some("Inspect the field before typing again; do not replay uncertain output. Run `wayexpand doctor`, then use Quick Picker in copy-only mode for manual paste meanwhile.".into()),
             ),
             Some("focus_changed") => return (
-                "WayExpand matched the trigger and sent its deletion, but the focused window changed before the terminal paste key. The replacement was not submitted.".into(),
-                Some("Inspect the original field and the newly focused window before continuing; do not replay this output. Restore focus to the intended terminal and run one harmless real-application test.".into()),
+                "WayExpand matched the trigger and sent its deletion, but the focused window changed before the paste key. The replacement was not submitted.".into(),
+                Some("Inspect the original field and the newly focused window before continuing; do not replay this output. Restore focus to the intended app and run one harmless real-application test.".into()),
             ),
             Some("focus_unconfirmed") => return (
-                "WayExpand matched the trigger and sent its deletion, but could not verify the focused target before the terminal paste key. The replacement was not submitted.".into(),
+                "WayExpand matched the trigger and sent its deletion, but could not verify the focused target before the paste key. The replacement was not submitted.".into(),
                 Some("Inspect the field before continuing; the trigger may be gone. Run `wayexpand doctor` to restore focus tracking, then use Quick Picker in copy-only mode meanwhile.".into()),
             ),
             Some("input_interrupted") => return (
-                "WayExpand matched the trigger and sent its deletion, but new input interrupted the transaction before the terminal paste key. The replacement was not submitted.".into(),
+                "WayExpand matched the trigger and sent its deletion, but new input interrupted the transaction before the paste key. The replacement was not submitted.".into(),
                 Some("Inspect the field before continuing; the trigger may be gone and the new input may be nearby. Do not replay this output. Run one harmless real-application test after input stops.".into()),
             ),
             Some("output_cancelled") => return (
-                "WayExpand matched the trigger and sent its deletion, but the output transaction was cancelled before the terminal paste key. The replacement was not submitted.".into(),
+                "WayExpand matched the trigger and sent its deletion, but the output transaction was cancelled before the paste key. The replacement was not submitted.".into(),
                 Some("Inspect the field before continuing; the trigger may be gone. Refresh diagnostics and do not replay this output.".into()),
             ),
             Some("safety_checkpoint_failed") => return (
-                "WayExpand matched the trigger and sent its deletion, but a safety check stopped the terminal paste before replacement output was submitted.".into(),
+                "WayExpand matched the trigger and sent its deletion, but a safety check stopped the clipboard paste before replacement output was submitted.".into(),
                 Some("Inspect the field before continuing; the trigger may be gone. Run `wayexpand doctor` and do not replay this output until the target state is clear.".into()),
             ),
             Some("paste_key_failed") => return (
-                "WayExpand matched the trigger and sent its deletion, but could not confirm delivery of the terminal paste key. The application may or may not have received the replacement.".into(),
-                Some("Inspect the field before continuing; do not retry uncertain output. Then verify that this terminal accepts Ctrl+Shift+V. Use Quick Picker in copy-only mode meanwhile.".into()),
+                "WayExpand matched the trigger and sent its deletion, but could not confirm delivery of the paste key. The application may or may not have received the replacement.".into(),
+                Some("Inspect the field before continuing; do not retry uncertain output. Verify that the focused app accepts its configured paste shortcut. Use Quick Picker in copy-only mode meanwhile.".into()),
             ),
             _ => {}
         }
@@ -1593,9 +1656,9 @@ fn delivery_status_text(status: &str) -> &'static str {
 
 fn ibus_no_current_field_action(keys_seen: u64) -> &'static str {
     if keys_seen == 0 {
-        "Check that WayExpand is the active input method with `wayexpand ibus status`, then type harmless text in the affected field while `wayexpand ibus watch --seconds 30` runs."
+        "Run `wayexpand debug --test` and follow its prompt: choose a normal text field in the affected app, type the harmless tutorial trigger once, and confirm the visible replacement. This checks input and insertion together. If no tutorial is configured, create the test expansion in the GUI. If the test sees no input, `wayexpand ibus watch --seconds 30` is available under advanced diagnostics. A terminal-only route does not cover browser or editor fields; meanwhile run `wayexpand-gui --picker --copy-only` and paste the selected snippet."
     } else {
-        "Focus the affected field, type harmless text while `wayexpand ibus watch --seconds 30` runs, then rerun `wayexpand why`; earlier input from another field does not diagnose this one."
+        "Run `wayexpand debug --test` again and follow its prompt in the affected app; earlier input from another field does not diagnose this one. Type the harmless tutorial trigger once and confirm the visible replacement. If the test sees no input, `wayexpand ibus watch --seconds 30` is available under advanced diagnostics. Meanwhile run `wayexpand-gui --picker --copy-only` and paste the selected snippet."
     }
 }
 
@@ -1617,7 +1680,11 @@ mod tests {
             raw_capture_app_count: Some(15),
             matching_unavailable_reason: None,
             window_process_identity_state: Some("compositor-application-id".into()),
+            terminal_paste_mode: Some("multiline".into()),
+            terminal_paste_destination: Some("listed_terminal".into()),
+            terminal_paste_last_stage: None,
             terminal_paste_last_failure: None,
+            terminal_paste_dispatch_window_transfers: None,
             enabled_expansions: Some(282),
         }
     }
@@ -1649,6 +1716,74 @@ mod tests {
         );
         assert!(answer.contains("explicitly allowlisted raw-capture apps"));
         assert!(!answer.contains("only handles your configured terminal apps"));
+    }
+
+    #[test]
+    fn paste_diagnostics_distinguish_current_focus_eligibility_without_app_identity() {
+        let mut route = scoped_daemon_route(Some("allowed"));
+        assert_eq!(
+            paste_destination_description(&route),
+            "clipboard paste applies to a configured terminal"
+        );
+        route.terminal_paste_destination = Some("scoped_application".into());
+        assert_eq!(
+            paste_destination_description(&route),
+            "clipboard paste applies to a configured capture app"
+        );
+        route.terminal_paste_destination = Some("none".into());
+        assert_eq!(
+            paste_destination_description(&route),
+            "clipboard paste is not active for the current focus"
+        );
+        route.terminal_paste_destination = None;
+        assert_eq!(
+            paste_destination_description(&route),
+            "clipboard paste destination is unknown"
+        );
+    }
+
+    #[test]
+    fn paste_progress_explains_transfer_without_claiming_application_insertion() {
+        let mut route = scoped_daemon_route(Some("allowed"));
+        route.terminal_paste_last_stage = Some("key_sequence_selected".into());
+        assert_eq!(
+            paste_stage_description(&route),
+            Some("direct keyboard output selected; clipboard paste was not attempted")
+        );
+        route.terminal_paste_last_stage = Some("clipboard_transfer_observed".into());
+        assert_eq!(
+            paste_stage_description(&route),
+            Some("clipboard read completed; destination insertion unverified")
+        );
+        route.terminal_paste_last_stage = Some("paste_shortcut_dispatched".into());
+        assert_eq!(
+            paste_stage_description(&route),
+            Some("paste shortcut sent; clipboard read not observed")
+        );
+        route.terminal_paste_last_stage = Some("clipboard_transfer_unattributed".into());
+        assert_eq!(
+            paste_stage_description(&route),
+            Some("clipboard data was read during paste dispatch, but the reader could not be identified")
+        );
+    }
+
+    #[test]
+    fn clipboard_transfer_diagnosis_does_not_assume_a_terminal_target() {
+        for failure in [
+            "clipboard_transfer_unobserved",
+            "clipboard_transfer_unattributed",
+        ] {
+            let diagnosis = diagnosis(&format!(
+                r#"recent_expansion_outcomes=[{{"at_unix":4,"completion":"partial_write","terminal_paste_failure":"{failure}"}}]"#
+            ));
+            let (answer, action) = verdict_text(&diagnosis, 4, 3);
+            assert!(answer.contains("focused app"), "{answer}");
+            assert!(action
+                .as_deref()
+                .is_some_and(|action| action.contains("focused app")));
+            assert!(!answer.contains("terminal"), "{answer}");
+            assert!(!action.unwrap_or_default().contains("terminal"));
+        }
     }
 
     #[test]
@@ -1700,7 +1835,11 @@ mod tests {
             raw_capture_app_count: None,
             matching_unavailable_reason: None,
             window_process_identity_state: None,
+            terminal_paste_mode: Some("off".into()),
+            terminal_paste_destination: Some("none".into()),
+            terminal_paste_last_stage: None,
             terminal_paste_last_failure: None,
+            terminal_paste_dispatch_window_transfers: Some(2),
             enabled_expansions: None,
         };
         let value = report_json(
@@ -1717,6 +1856,10 @@ mod tests {
         assert!(value["diagnosis"]["next_action"].is_string());
         assert_eq!(value["diagnosis"]["application_delivery_verified"], false);
         assert_eq!(value["daemon"]["last_outcome"], "interrupted_by_typing");
+        assert_eq!(
+            value["daemon"]["terminal_paste_dispatch_window_transfers_total"],
+            2
+        );
         assert_eq!(
             value["daemon"]["recent"][0]["outcome"],
             "interrupted_by_typing"
@@ -1747,6 +1890,39 @@ mod tests {
         assert_eq!(
             no_route["diagnosis"]["application_delivery_verified"],
             false
+        );
+    }
+
+    #[test]
+    fn active_ibus_diagnosis_precedes_a_blocked_terminal_companion_for_browser_fields() {
+        let mut route = scoped_daemon_route(Some("outside_allowlist"));
+        route.matching_unavailable_reason = Some("application_scope_denied".into());
+        let ibus = InputMethodGuidance {
+            state: "no_recent_typed_field",
+            answer: "IBus has no recent field evidence for the affected app.",
+            action:
+                "Run `wayexpand debug --test` in the affected app and confirm the visible result.",
+        };
+
+        let report = report_json(
+            Some(&route),
+            None,
+            5,
+            Some(CONTROL_STATUS_SCHEMA),
+            Some(true),
+            Some(&ibus),
+        );
+
+        assert_eq!(report["diagnosis"]["state"], "no_recent_typed_field");
+        assert!(report["diagnosis"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("debug --test"));
+        assert_eq!(report["diagnosis"]["pattern_match"], "not_evaluated");
+        assert_eq!(report["daemon"]["verdict"], "terminal_app_not_allowed");
+        assert_eq!(
+            report["daemon"]["matching_block"],
+            "terminal_app_not_allowed"
         );
     }
 
@@ -1792,6 +1968,21 @@ mod tests {
     fn ibus_clauses_become_sentences() {
         assert_eq!(sentence("no keys were seen"), "No keys were seen.");
         assert_eq!(sentence("done."), "Done.");
+    }
+
+    #[test]
+    fn missing_ibus_field_evidence_recommends_one_complete_test() {
+        let action = ibus_no_current_field_action(0);
+        assert!(action.contains("wayexpand debug --test"));
+        assert!(action.contains("confirm the visible replacement"));
+        assert!(action.contains("checks input and insertion together"));
+        assert!(action.contains("wayexpand ibus watch --seconds 30"));
+        assert!(action.contains("advanced diagnostics"));
+        assert!(!action.starts_with("Check that WayExpand is the active input method"));
+
+        let stale_field_action = ibus_no_current_field_action(12);
+        assert!(stale_field_action.contains("wayexpand debug --test"));
+        assert!(stale_field_action.contains("earlier input from another field"));
     }
 
     #[test]
@@ -1843,6 +2034,50 @@ mod tests {
         assert_eq!(value["desktop_input_route"]["state"], "not_selected");
         assert_eq!(value["matcher_preview_proves_application_delivery"], false);
         assert_eq!(value["application_delivery_verified"], false);
+    }
+
+    #[test]
+    fn why_explains_unknown_and_mismatched_ibus_config_identity_before_testing() {
+        let check = |id, title, state| wayexpand_backend_ibus::chain::IbusCheck {
+            id,
+            title,
+            state,
+            problem_id: (state != IbusCheckState::Pass).then_some("WX-IBUS-RELOAD-001"),
+            detail: "test status".into(),
+            fix: None,
+        };
+        let mut report = IbusChainReport {
+            desktop: IbusDesktop::KdeWayland,
+            checks: vec![
+                check(
+                    "registered",
+                    "IBus engine registration",
+                    IbusCheckState::Pass,
+                ),
+                check(
+                    "manifest-scope",
+                    "Shared registration",
+                    IbusCheckState::Pass,
+                ),
+                check("selected", "Selected input method", IbusCheckState::Pass),
+                check("engine", "Running engine", IbusCheckState::Pass),
+                check(
+                    "config-generation",
+                    "Loaded configuration",
+                    IbusCheckState::Unknown,
+                ),
+            ],
+            activity: None,
+        };
+
+        let unknown = diagnose_input_method_route(&report, None, None, false).unwrap();
+        assert_eq!(unknown.state, "configuration_unverified");
+        assert!(unknown.action.contains("select it again"));
+
+        report.checks.last_mut().unwrap().state = IbusCheckState::Fail;
+        let mismatch = diagnose_input_method_route(&report, None, None, false).unwrap();
+        assert_eq!(mismatch.state, "configuration_mismatch");
+        assert!(mismatch.action.contains("wayexpand setup --backend ibus"));
     }
 
     #[test]

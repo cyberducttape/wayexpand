@@ -871,7 +871,8 @@ impl GuiApp {
                 P::FieldCannotReplace
                 | P::SensitiveField
                 | P::TerminalRouteNoInput
-                | P::ApplicationOutsideScope => (S::Limited, palette.warning),
+                | P::ApplicationOutsideScope
+                | P::ApplicationIdentityUnavailable => (S::Limited, palette.warning),
                 P::ApplicationDeliveryUnverified
                 | P::IbusInputNotObserved
                 | P::FieldTextMismatch

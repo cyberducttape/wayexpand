@@ -14,6 +14,9 @@ ready, 1 degraded, 2 daemon unavailable, 3 invalid configuration, 4
 authorization required, and 5 internal error. “Ready” reports negotiated
 runtime operation only; it does not mean that a compositor/client combination
 has passed production certification.
+The default human-readable output shows the problem and one next action.
+Use `wayexpand health --details` for backend and route-safety evidence; JSON
+always includes the complete monitoring report.
 An otherwise valid configuration with zero enabled expansions is reported as
 `configuration_problem` with stable error ID `WX-CONFIG-002` and exit code 3.
 The daemon section reports loaded enabled and disabled expansion counts so an
@@ -522,9 +525,9 @@ bash scripts/test-install-user.sh
 capture scope, expansion scope, matching availability, sensitive-field signal,
 and insertion atomicity. An evdev daemon route can restrict where the matcher
 expands to configured terminals while still observing keyboard input globally;
-the report shows these scopes separately. In a dual IBus/evdev setup, IBus can
-handle ordinary input-method clients while evdev remains a global raw-input
-observer without sensitive-field awareness. These are
+the report shows these scopes separately. IBus and evdev are currently
+mutually exclusive expansion owners because runtime handoff is not atomic.
+These are
 daemon-level capabilities, not proof that a target application received or
 displayed text. IBus registration and engine activity are reported separately
 from the active capture route because an installed or selected IBus engine can
@@ -614,7 +617,8 @@ at a time because they share the control socket:
 - `wayexpand-input-method.service` — input-method-v2 capture and output.
 - `wayexpand-evdev.service` — raw evdev capture; inert without the consent
   marker at `~/.config/wayexpand/evdev-sensitive-fields-ack` (a fixed path:
-  systemd checks it before any `XDG_CONFIG_HOME` applies).
+  systemd checks it before any `XDG_CONFIG_HOME` applies). Setup creates the
+  marker only after `--accept-raw-capture` or an equivalent GUI confirmation.
 - `wayexpand-control.service` — no keyboard capture; the control socket,
   quick insert and hotkeys beside the IBus route.
 

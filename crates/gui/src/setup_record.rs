@@ -44,7 +44,7 @@ pub(crate) struct SetupRecord {
     /// Old records predate evidence provenance and represent user confirmation.
     #[serde(default)]
     pub verification_method: Option<VerificationMethod>,
-    /// The application type the user tested in ("Text editor", ...).
+    /// A short label for the application tested (or "focused application").
     #[serde(default)]
     pub application: Option<String>,
     /// The typing route tested: "ibus", or "<source> → <injection>".
@@ -381,7 +381,7 @@ impl SetupRecord {
             Some(now) if now != route => {
                 return Some(Staleness::RouteChanged {
                     was: route.to_owned(),
-                })
+                });
             }
             Some(_) => {}
             // An unknown current route says nothing; it is not a match.

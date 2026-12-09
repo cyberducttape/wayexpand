@@ -379,10 +379,11 @@ fn main() -> Result<()> {
     } else {
         ReloadableConfig::load_with_policy(&path, policy.clone())
     }
-    .map_err(|_| {
+    .map_err(|error| {
         anyhow::anyhow!(
-            "could not load configuration {}; run `wayexpand doctor` for details",
-            path.display()
+            "could not load configuration {}; {}. Run `wayexpand doctor` for repair steps",
+            path.display(),
+            reload::safe_reload_error(&error)
         )
     })?;
     if !config.start_async_workers(commands_disabled_for_startup(&policy, false)) {

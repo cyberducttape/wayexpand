@@ -79,7 +79,15 @@ fn classify_health(
         .get("status_schema")
         .and_then(serde_json::Value::as_u64)
         == Some(u64::from(CONTROL_STATUS_SCHEMA));
-    if matches!(
+    if !schema_compatible {
+        ("degraded", 1, "daemon_protocol_incompatible", matching)
+    } else if let Some(build_state) = daemon_build_state(snapshot) {
+        match build_state {
+            "unverified" => ("degraded", 1, "daemon_build_unverified", false),
+            "mismatch" => ("degraded", 1, "daemon_build_mismatch", false),
+            _ => unreachable!("only unverified or mismatched builds block health"),
+        }
+    } else if matches!(
         raw_state,
         Some("authorization_required" | "waiting_for_authorization")
     ) {
@@ -89,8 +97,6 @@ fn classify_health(
             "authorization_required",
             matching,
         )
-    } else if !schema_compatible {
-        ("degraded", 1, "daemon_protocol_incompatible", matching)
     } else if matching && output_health == "ok" && enabled_expansions == Some(0) {
         (
             "configuration_problem",
@@ -128,19 +134,56 @@ fn classify_health(
     }
 }
 
+/// Preserve compatibility with status fixtures and older daemons that publish
+/// no build identity, but reject any explicit identity that cannot be trusted.
+fn daemon_build_state(snapshot: &serde_json::Value) -> Option<&'static str> {
+    use crate::doctor::status::{daemon_build_matches, daemon_build_unknown};
+
+    let commit = snapshot
+        .get("daemon_commit")
+        .and_then(serde_json::Value::as_str);
+    let version = snapshot
+        .get("daemon_version")
+        .and_then(serde_json::Value::as_str);
+    if commit.is_none() && version.is_none() {
+        return None;
+    }
+    if daemon_build_matches(commit, version) {
+        None
+    } else if daemon_build_unknown(commit, version) {
+        Some("unverified")
+    } else {
+        Some("mismatch")
+    }
+}
+
 fn application_coverage(snapshot: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(snapshot) = snapshot else {
+        return serde_json::json!({
+            "scope":"unknown",
+            "raw_capture_fallback_enabled":null,
+            "raw_capture_app_count":null,
+            "focused_app_scope_state":null,
+            "terminal_only":null,
+            "configured_app_scope_only":null,
+            "desktop_wide":null,
+            "browser_fields_covered":null,
+            "daemon_route":null,
+            "detail":"no trusted daemon status is available to describe application coverage"
+        });
+    };
     let raw_capture_fallback_enabled = snapshot
-        .and_then(|status| status.get("raw_capture_fallback_enabled"))
+        .get("raw_capture_fallback_enabled")
         .and_then(serde_json::Value::as_bool);
     let raw_capture_app_count = snapshot
-        .and_then(|status| status.get("raw_capture_app_count"))
+        .get("raw_capture_app_count")
         .and_then(serde_json::Value::as_u64);
     let app_scope_only = snapshot
-        .and_then(|status| status.get("terminal_apps_only"))
+        .get("terminal_apps_only")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let capture_app_scope_state = snapshot
-        .and_then(|status| status.get("capture_app_scope_state"))
+        .get("capture_app_scope_state")
         .and_then(serde_json::Value::as_str);
     if app_scope_only {
         serde_json::json!({
@@ -372,8 +415,13 @@ fn health_report(
     daemon: Option<&serde_json::Value>,
 ) -> (serde_json::Value, &'static str, u8, &'static str, bool) {
     let (state, code, reason, matching_available) = classify_health(config_valid, daemon);
-    let safety = route_safety(daemon);
-    let integrity = output_integrity(daemon);
+    let status_trusted = !matches!(
+        reason,
+        "daemon_protocol_incompatible" | "daemon_build_unverified" | "daemon_build_mismatch"
+    );
+    let trusted_daemon = daemon.filter(|_| status_trusted);
+    let safety = route_safety(trusted_daemon);
+    let integrity = output_integrity(trusted_daemon);
     let errors = if code == 0 {
         Vec::<serde_json::Value>::new()
     } else {
@@ -383,7 +431,9 @@ fn health_report(
             "no_enabled_expansions" => ("WX-CONFIG-002", "configuration", false),
             "daemon_unreachable" => ("WX-SERVICE-001", "control-service", true),
             "authorization_required" => ("WX-PORTAL-001", "input-backend", false),
-            "daemon_protocol_incompatible" => ("WX-VERSION-001", "daemon", true),
+            "daemon_protocol_incompatible"
+            | "daemon_build_unverified"
+            | "daemon_build_mismatch" => ("WX-VERSION-001", "daemon", true),
             "status_incomplete" => ("WX-STATUS-001", "daemon-status", true),
             "capture_disconnected" | "keyboard_layout_unavailable" => {
                 ("WX-INPUT-001", "input-backend", false)
@@ -409,6 +459,8 @@ fn health_report(
                 "focus_identity_unavailable" => focus_identity_advice(daemon).message,
                 "application_scope_denied" => "The focused application is outside the configured automatic-capture allowlist",
                 "daemon_protocol_incompatible" => "The running daemon status schema is incompatible with this CLI",
+                "daemon_build_unverified" => "The running daemon build cannot be verified against this CLI",
+                "daemon_build_mismatch" => "The running daemon was built differently from this CLI",
                 _ => reason,
             },
             "repair_available":repair_available,
@@ -420,6 +472,7 @@ fn health_report(
                 "focus_identity_unavailable" => focus_identity_advice(daemon).action,
                 "application_scope_denied" => "Run `wayexpand debug --focused-app-id --json`, then add the intended application using an exact app ID or process-executable filter; do not broaden the allowlist",
                 "daemon_protocol_incompatible" => "Run `wayexpand upgrade --check`; restart or upgrade the daemon only after reviewing the reported process and compatibility details",
+                "daemon_build_unverified" | "daemon_build_mismatch" => "Run `wayexpand upgrade --check` with the CLI from the active installation, follow its report, then rerun `wayexpand health`",
                 "status_incomplete" => "Run `wayexpand status --json` and check that the daemon reports loaded configuration counts",
                 _ => "Run `wayexpand doctor` for diagnostic details",
             },
@@ -435,7 +488,7 @@ fn health_report(
         "readiness": readiness_summary(state, code, &safety),
         "errors": errors,
         "output_integrity": integrity,
-        "application_coverage": application_coverage(daemon),
+        "application_coverage": application_coverage(trusted_daemon),
         "route_safety": safety,
         "configuration": {
             "path": config_path,
@@ -554,10 +607,12 @@ fn focus_identity_advice(snapshot: Option<&serde_json::Value>) -> FocusIdentityA
 
 pub(crate) fn health_command(args: Args) -> Result<()> {
     let mut json = false;
+    let mut details = false;
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
-            _ => usage_bail!("usage: wayexpand health [--json]"),
+            "--details" => details = true,
+            _ => usage_bail!("usage: wayexpand health [--details] [--json]"),
         }
     }
 
@@ -567,65 +622,79 @@ pub(crate) fn health_command(args: Args) -> Result<()> {
         .and_then(|body| crate::doctor::status::status_as_json(&body));
 
     let daemon = daemon_snapshot.ok();
-    let (report, state, code, reason, matching_available) =
+    let (mut report, state, code, reason, matching_available) =
         health_report(&config_path, config_valid, daemon.as_ref());
+    crate::commands::make_report_actions_runnable(&mut report);
+    let daemon_status_trusted = !matches!(
+        reason,
+        "daemon_protocol_incompatible" | "daemon_build_unverified" | "daemon_build_mismatch"
+    );
     let safety = &report["route_safety"];
 
     if json {
         println!("{report}");
     } else {
-        println!("WayExpand operational health: {state}");
-        println!("Reason: {reason}");
-        println!(
-            "Configuration: {}",
-            if config_valid { "valid" } else { "invalid" }
-        );
-        if let Some(daemon) = daemon.as_ref() {
+        for line in health_summary(&report, state, reason) {
+            println!("{line}");
+        }
+        if details {
+            println!("Details:");
+            println!("Reason code: {reason}");
             println!(
-                "Daemon: {} / {} (matching available: {}; production certified: no)",
-                daemon
-                    .get("source")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown"),
-                daemon
-                    .get("backend")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown"),
-                matching_available,
+                "Configuration: {}",
+                if config_valid { "valid" } else { "invalid" }
             );
-            let coverage = application_coverage(Some(daemon));
-            println!(
-                "Application scope: {} — {}",
-                coverage["scope"].as_str().unwrap_or("unknown"),
-                coverage["detail"]
-                    .as_str()
-                    .unwrap_or("coverage unavailable"),
-            );
-            let limitations = safety["limitations"]
-                .as_array()
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            println!("Route safety: {limitations}");
-            let integrity = &report["output_integrity"];
-            match integrity["state"].as_str().unwrap_or("unknown") {
-                "output_integrity_review_required" => println!(
-                    "Output integrity: review required ({} uncertain, {} partial); the affected application result is unknown",
-                    integrity["uncertain_total"].as_u64().unwrap_or(0),
-                    integrity["partial_total"].as_u64().unwrap_or(0),
-                ),
-                "no_uncertain_output_observed" => println!(
-                    "Output integrity: no partial or uncertain output recorded since daemon start"
-                ),
-                _ => println!("Output integrity: unknown"),
+            if let Some(daemon) = daemon.as_ref() {
+                if daemon_status_trusted {
+                    println!(
+                        "Daemon: {} / {} (matching available: {}; production certified: no)",
+                        daemon
+                            .get("source")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown"),
+                        daemon
+                            .get("backend")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("unknown"),
+                        matching_available,
+                    );
+                    let coverage = application_coverage(Some(daemon));
+                    println!(
+                        "Application scope: {} — {}",
+                        coverage["scope"].as_str().unwrap_or("unknown"),
+                        coverage["detail"]
+                            .as_str()
+                            .unwrap_or("coverage unavailable"),
+                    );
+                    let limitations = safety["limitations"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    println!("Route safety: {limitations}");
+                    let integrity = &report["output_integrity"];
+                    match integrity["state"].as_str().unwrap_or("unknown") {
+                        "output_integrity_review_required" => println!(
+                            "Output integrity: review required ({} uncertain, {} partial); the affected application result is unknown",
+                            integrity["uncertain_total"].as_u64().unwrap_or(0),
+                            integrity["partial_total"].as_u64().unwrap_or(0),
+                        ),
+                        "no_uncertain_output_observed" => println!(
+                            "Output integrity: no partial or uncertain output recorded since daemon start"
+                        ),
+                        _ => println!("Output integrity: unknown"),
+                    }
+                } else {
+                    println!("Daemon: reachable; route details are not trusted until the daemon build is verified.");
+                }
+            } else {
+                println!("Daemon: unavailable");
             }
-        } else {
-            println!("Daemon: unavailable");
         }
     }
 
@@ -634,17 +703,127 @@ pub(crate) fn health_command(args: Args) -> Result<()> {
     } else {
         Err(classified_error(
             CliErrorKind::Health(code),
-            format!("health state is {state}: {reason}"),
+            format!("health state is {state}"),
         ))
     }
+}
+
+fn health_summary(report: &serde_json::Value, state: &str, fallback: &str) -> Vec<String> {
+    let output_review_required = report
+        .pointer("/output_integrity/review_required")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    let mut lines = vec![format!("WayExpand health: {state}")];
+    let problem = health_problem_text(report, fallback);
+    if report
+        .get("errors")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|errors| !errors.is_empty())
+    {
+        lines.push(format!("Problem: {problem}"));
+    } else if output_review_required {
+        lines.push("A previous insertion may be incomplete or uncertain.".into());
+    } else {
+        lines.push("No operational issue detected.".into());
+    }
+    if output_review_required {
+        lines.push("Next: Inspect the target application before trying again.".into());
+    } else if let Some(action) = health_next_action(report) {
+        lines.push(format!("Next: {action}"));
+    }
+    lines
+}
+
+fn health_next_action(report: &serde_json::Value) -> Option<&str> {
+    report
+        .get("errors")?
+        .as_array()?
+        .first()?
+        .get("suggested_action")?
+        .as_str()
+}
+
+fn health_problem_text<'a>(report: &'a serde_json::Value, fallback: &'a str) -> &'a str {
+    report
+        .get("errors")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|errors| errors.first())
+        .and_then(|error| error.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(fallback)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        application_coverage, classify_health, focus_identity_advice, health_report,
-        output_integrity, readiness_summary, route_safety, HEALTH_SCHEMA,
+        application_coverage, classify_health, focus_identity_advice, health_next_action,
+        health_problem_text, health_report, health_summary, output_integrity, readiness_summary,
+        route_safety, HEALTH_SCHEMA,
     };
+
+    #[test]
+    fn human_health_summary_can_show_one_actionable_recovery_step() {
+        let report = serde_json::json!({
+            "errors": [{
+                "message": "The focused app is outside the selected list.",
+                "suggested_action": "Run the supported recovery command."
+            }]
+        });
+        assert_eq!(
+            health_problem_text(&report, "application_scope_denied"),
+            "The focused app is outside the selected list."
+        );
+        assert_eq!(
+            health_next_action(&report),
+            Some("Run the supported recovery command.")
+        );
+        assert_eq!(health_next_action(&serde_json::json!({"errors": []})), None);
+        assert_eq!(
+            health_problem_text(&serde_json::json!({"errors": []}), "status_incomplete"),
+            "status_incomplete"
+        );
+    }
+
+    #[test]
+    fn short_health_output_hides_technical_details_but_keeps_uncertain_output_visible() {
+        let degraded = serde_json::json!({
+            "errors": [{
+                "message": "The focused app is outside the selected list.",
+                "suggested_action": "Open the application selector."
+            }],
+            "output_integrity": {"review_required": false}
+        });
+        assert_eq!(
+            health_summary(&degraded, "degraded", "application_scope_denied"),
+            [
+                "WayExpand health: degraded",
+                "Problem: The focused app is outside the selected list.",
+                "Next: Open the application selector."
+            ]
+        );
+
+        let uncertain = serde_json::json!({
+            "errors": [{"suggested_action": "Change the route."}],
+            "output_integrity": {"review_required": true}
+        });
+        assert_eq!(
+            health_summary(&uncertain, "degraded", "output_uncertain"),
+            [
+                "WayExpand health: degraded",
+                "Problem: output_uncertain",
+                "Next: Inspect the target application before trying again."
+            ]
+        );
+
+        let ready = serde_json::json!({
+            "errors": [],
+            "output_integrity": {"review_required": false}
+        });
+        assert_eq!(
+            health_summary(&ready, "ready", "none"),
+            ["WayExpand health: ready", "No operational issue detected."]
+        );
+    }
 
     #[test]
     fn emitted_health_report_matches_the_machine_readable_contract() {
@@ -802,7 +981,7 @@ mod tests {
     #[test]
     fn older_or_missing_status_does_not_invent_application_coverage() {
         let coverage = application_coverage(None);
-        assert_eq!(coverage["scope"], "active_route");
+        assert_eq!(coverage["scope"], "unknown");
         assert!(coverage["raw_capture_fallback_enabled"].is_null());
         assert!(coverage["raw_capture_app_count"].is_null());
         assert!(coverage["focused_app_scope_state"].is_null());
@@ -1276,6 +1455,58 @@ mod tests {
     }
 
     #[test]
+    fn explicit_daemon_build_mismatch_precedes_route_status_and_fails_closed() {
+        let stale = serde_json::json!({
+            "matching_available": false,
+            "matching_unavailable_reason": "application_scope_denied",
+            "output_health": "ok",
+            "state": "connected",
+            "status_schema": crate::CONTROL_STATUS_SCHEMA,
+            "daemon_commit": "another-build",
+            "daemon_version": "1.0.0",
+            "config_enabled_expansions": 1,
+            "output_uncertain_total": 0,
+            "output_partial_total": 0,
+            "capture_sensitive_focus": true,
+            "window_identity_exact": true,
+            "app_id_available": true,
+            "inject_atomic_replace": true,
+            "compatibility_mode": "off"
+        });
+        let (report, state, exit_code, reason, matching) = health_report(
+            std::path::Path::new("/tmp/wayexpand/expansions.toml"),
+            true,
+            Some(&stale),
+        );
+        assert_eq!(
+            (state, exit_code, reason, matching),
+            ("degraded", 1, "daemon_build_mismatch", false)
+        );
+        assert_eq!(report["errors"][0]["id"], "WX-VERSION-001");
+        assert_eq!(report["route_safety"]["sensitive_field_signal"], "unknown");
+        assert_eq!(report["route_safety"]["window_identity"], "unknown");
+        assert_eq!(report["output_integrity"]["state"], "unknown");
+        assert_eq!(report["application_coverage"]["scope"], "unknown");
+    }
+
+    #[test]
+    fn an_unverifiable_daemon_build_blocks_health_before_authorization_state() {
+        let status = serde_json::json!({
+            "matching_available": true,
+            "output_health": "ok",
+            "state": "authorization_required",
+            "status_schema": crate::CONTROL_STATUS_SCHEMA,
+            "daemon_commit": "unknown",
+            "daemon_version": "unknown",
+            "config_enabled_expansions": 1
+        });
+        assert_eq!(
+            classify_health(true, Some(&status)),
+            ("degraded", 1, "daemon_build_unverified", false)
+        );
+    }
+
+    #[test]
     fn daemon_readiness_failures_map_to_their_own_diagnostic_domains() {
         let cases = [
             (
@@ -1338,7 +1569,10 @@ mod tests {
             classify_health(true, Some(&degraded)),
             ("degraded", 1, "keyboard_layout_unavailable", false)
         );
-        let authorization = serde_json::json!({"state":"waiting_for_authorization"});
+        let authorization = serde_json::json!({
+            "state":"waiting_for_authorization",
+            "status_schema": crate::CONTROL_STATUS_SCHEMA
+        });
         assert_eq!(
             classify_health(true, Some(&authorization)),
             (

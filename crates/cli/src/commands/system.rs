@@ -39,6 +39,10 @@ fn setup_plan_actions(
                 actions.push("Restrict automatic matching to configured terminal and browser application IDs; raw key observation still occurs globally, including password fields");
             }
         }
+        "evdev-uinput" => {
+            actions.push("Require explicit raw-keyboard consent, readable keyboards, writable /dev/uinput, and a live supported layout before starting the experimental uinput route");
+            actions.push("Configure the output only in wayexpand-evdev.service; ambiguous or partial output is never retried");
+        }
         _ => {}
     }
     if backend == "ibus" && !accept_non_atomic_replacement {
@@ -49,11 +53,11 @@ fn setup_plan_actions(
     }
     if evdev_apps_requested && backend == "ibus" {
         actions.push(
-            "Offer evdev fallback only after the core insertion test; if no app scope exists, add known browser app IDs, while raw capture sees every key and IBus yields in those apps",
+            "App-scoped evdev fallback is unavailable beside IBus until runtime ownership is coordinated; choose standalone evdev only with explicit raw-capture consent",
         );
     } else if terminals_requested && backend == "ibus" {
         actions.push(
-            "Offer optional terminal coverage only after the core insertion test; raw capture sees every key, matching is limited to terminal app IDs",
+            "Terminal-scoped evdev fallback is unavailable beside IBus until runtime ownership is coordinated",
         );
     }
     actions
@@ -64,6 +68,7 @@ fn setup_backend_label(backend: &str) -> &'static str {
         "ibus" => "Desktop keyboard integration",
         "input-method" => "Desktop-controlled typing (experimental)",
         "evdev" => "Advanced raw keyboard mode",
+        "evdev-uinput" => "Raw keyboard + Linux uinput (explicit, experimental)",
         "uinput" => "Linux virtual-keyboard mode (experimental)",
         "unavailable" => "No safe automatic route found",
         _ => "Configured typing route",
@@ -144,26 +149,50 @@ fn ensure_setup_configuration(path: &std::path::Path) -> Result<()> {
 /// another backend ranks higher would be surprising and can reduce coverage.
 /// Control-only (stdin) daemons are paired with IBus and are handled by the
 /// ordinary recommendation path.
-fn existing_setup_backend(policy: &OrganizationPolicy) -> Option<&'static str> {
+fn existing_setup_backend(
+    policy: &OrganizationPolicy,
+    capabilities: &wayexpand_backend_selection::Capabilities,
+) -> Option<&'static str> {
     let response = control_operation(wayexpand_core::DaemonOperation::Status).ok()?;
-    existing_setup_backend_from_status(&response, policy)
+    existing_setup_backend_from_status(&response, policy, capabilities)
 }
 
 pub(crate) fn existing_setup_backend_from_status(
     response: &str,
     policy: &OrganizationPolicy,
+    capabilities: &wayexpand_backend_selection::Capabilities,
 ) -> Option<&'static str> {
     existing_setup_backend_with(
         response,
         policy,
+        capabilities,
         wayexpand_backend_ibus::global_engine_selected,
+        |policy, backend| setup_backend_policy_allowed(policy, backend, capabilities),
     )
+}
+
+/// Evaluate organization policy against the route's resolved output. Raw
+/// evdev output can differ from input-method pass-through, so both setup
+/// preflight and existing-route preservation must use the selected output.
+fn setup_backend_policy_allowed(
+    policy: &OrganizationPolicy,
+    backend: &str,
+    capabilities: &wayexpand_backend_selection::Capabilities,
+) -> bool {
+    if backend == "evdev" {
+        let output = wayexpand_backend_selection::default_evdev_output(capabilities);
+        wayexpand_backend_selection::evdev_setup_allowed_with_output(policy, output.name())
+    } else {
+        wayexpand_backend_selection::setup_backend_allowed_in(policy, backend, capabilities)
+    }
 }
 
 fn existing_setup_backend_with(
     response: &str,
     policy: &OrganizationPolicy,
+    _capabilities: &wayexpand_backend_selection::Capabilities,
     ibus_selected: impl FnOnce() -> bool,
+    backend_allowed: impl Fn(&OrganizationPolicy, &str) -> bool,
 ) -> Option<&'static str> {
     let status = wayexpand_core::DaemonStatus::parse(response);
     if status.status_schema() != Some(CONTROL_STATUS_SCHEMA) || !status.field_is_unique("source") {
@@ -176,7 +205,7 @@ fn existing_setup_backend_with(
         // keeps the companion.
         "evdev"
             if status.bool_field("terminal_apps_only") == Some(true)
-                && setup_backend_allowed(policy, "ibus")
+                && backend_allowed(policy, "ibus")
                 && ibus_selected() =>
         {
             "ibus"
@@ -189,7 +218,7 @@ fn existing_setup_backend_with(
         "stdin" => return None,
         _ => return None,
     };
-    setup_backend_allowed(policy, backend).then_some(backend)
+    backend_allowed(policy, backend).then_some(backend)
 }
 
 pub(crate) fn setup_command(mut args: Args) -> Result<()> {
@@ -197,6 +226,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut requested_mode: Option<String> = None;
     let mut assume_yes = false;
     let mut accept_non_atomic_replacement = false;
+    let mut accept_raw_capture = false;
     let mut install_system_integration = false;
     let mut terminals = false;
     let mut evdev_apps = false;
@@ -210,7 +240,14 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut sync_session = false;
     let mut session_integration_status = false;
     let mut recover = false;
+    let mut clear_experimental_settings = false;
+    let mut clear_static_layout = false;
+    let mut quarantine_session_settings = false;
+    let mut quarantine_journal = false;
     let mut accept_unverified = false;
+    let mut verify_unverified = false;
+    let mut verified_daemon_instance: Option<String> = None;
+    let mut verified_config_fingerprint: Option<String> = None;
     let mut rollback_unverified = false;
     let mut trial_status = false;
     while let Some(argument) = args.next() {
@@ -224,8 +261,23 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             "--remove-session-integration" => remove_session_integration = true,
             "--sync-session" => sync_session = true,
             "--session-integration-status" => session_integration_status = true,
+            "--clear-experimental-settings" => clear_experimental_settings = true,
+            "--clear-static-layout" => clear_static_layout = true,
+            "--quarantine-session-settings" => quarantine_session_settings = true,
+            "--quarantine-journal" => quarantine_journal = true,
             "--recover" => recover = true,
             "--accept-unverified" => accept_unverified = true,
+            "--verify-unverified" => verify_unverified = true,
+            "--verified-daemon-instance" => {
+                verified_daemon_instance = Some(args.next().ok_or_else(|| {
+                    usage_error("--verified-daemon-instance requires the instance ID from the insertion test")
+                })?);
+            }
+            "--verified-config-fingerprint" => {
+                verified_config_fingerprint = Some(args.next().ok_or_else(|| {
+                    usage_error("--verified-config-fingerprint requires the configuration fingerprint from the insertion test")
+                })?);
+            }
             "--rollback-unverified" => rollback_unverified = true,
             "--trial-status" => trial_status = true,
             "--terminals" => terminals = true,
@@ -235,10 +287,11 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             "--yes" | "-y" => assume_yes = true,
             "--accept-non-atomic-replacement" => accept_non_atomic_replacement = true,
+            "--accept-raw-capture" => accept_raw_capture = true,
             "--install-system-integration" => install_system_integration = true,
             "--backend" => {
                 requested_backend = Some(args.next().ok_or_else(|| {
-                    usage_error("--backend requires ibus, input-method, or evdev")
+                    usage_error("--backend requires ibus, input-method, evdev, or evdev-uinput")
                 })?);
             }
             "--mode" => {
@@ -254,7 +307,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --recover | --accept-unverified | --rollback-unverified | --trial-status]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --quarantine-journal | --recover | --verify-unverified | --accept-unverified [--verified-daemon-instance ID --verified-config-fingerprint HASH] | --rollback-unverified | --trial-status]"
                 )
             }
         }
@@ -265,6 +318,11 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         sync_session,
         session_integration_status,
         recover,
+        clear_experimental_settings,
+        clear_static_layout,
+        quarantine_session_settings,
+        quarantine_journal,
+        verify_unverified,
         accept_unverified,
         rollback_unverified,
         trial_status,
@@ -274,11 +332,15 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         .filter(|enabled| **enabled)
         .count()
         > 1
+        || ((verified_daemon_instance.is_some() || verified_config_fingerprint.is_some())
+            && !accept_unverified)
+        || (verified_daemon_instance.is_some() != verified_config_fingerprint.is_some())
         || (standalone_setup_modes.iter().any(|enabled| *enabled)
             && (requested_backend.is_some()
                 || requested_mode.is_some()
                 || assume_yes
                 || accept_non_atomic_replacement
+                || accept_raw_capture
                 || install_system_integration
                 || terminals
                 || evdev_apps
@@ -297,9 +359,50 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         }
         return Ok(());
     }
+    if quarantine_journal {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        match crate::setup_transaction::quarantine_unreadable_journal(&lock)? {
+            Some(path) => {
+                println!("SETUP RESULT: ACTION REQUIRED");
+                println!("WAYEXPAND_SETUP_JOURNAL_QUARANTINED={}", path.display());
+                println!("The recovery record was preserved. No service or environment changes were made; its rollback actions were not applied.");
+            }
+            None => println!("No setup recovery record was present. No service changes were made."),
+        }
+        return Ok(());
+    }
+    if verify_unverified {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        let config_path = wayexpand_core::default_config_path();
+        let config = wayexpand_core::Config::load_read_only(&config_path)
+            .map(|loaded| loaded.config)
+            .context("could not load the configuration for the harmless trial test")?;
+        let trigger = setup_test_trigger(&config).ok_or_else(|| {
+            anyhow::anyhow!("no known harmless tutorial expansion is available; create one in the GUI Test Expansion flow, then retry `wayexpand setup --verify-unverified`")
+        })?;
+        if !crate::setup_transaction::verify_and_accept_unverified_trial(
+            &lock,
+            &trigger,
+            crate::commands::debug::setup_desktop_test,
+        )? {
+            println!("No configured-but-unverified route needs a fresh insertion test.");
+        }
+        return Ok(());
+    }
     if accept_unverified {
         let lock = crate::setup_transaction::acquire_setup_lock()?;
-        if !crate::setup_transaction::accept_unverified_trial(&lock)? {
+        let verification_identity = verified_daemon_instance
+            .zip(verified_config_fingerprint)
+            .map(|(daemon_instance_id, config_fingerprint)| {
+                crate::setup_transaction::TrialVerificationIdentity {
+                    daemon_instance_id,
+                    config_fingerprint,
+                }
+            });
+        if !crate::setup_transaction::accept_unverified_trial(
+            &lock,
+            verification_identity.as_ref(),
+        )? {
             println!("No configured-but-unverified route needs acceptance.");
         }
         return Ok(());
@@ -322,6 +425,38 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     }
     if session_integration_status {
         crate::setup_service::print_login_integration_status();
+        return Ok(());
+    }
+    if clear_experimental_settings {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        if crate::setup_service::clear_persistent_experimental_setting()? {
+            println!("Removed the saved experimental virtual-keyboard opt-in and cleared its systemd user-manager value.");
+            println!("The current daemon keeps its startup setting until restarted. A later session refresh will re-enable the opt-in only if that session exports WAYEXPAND_EXPERIMENTAL_VK_PASSTHROUGH=1; remove any shell startup export to keep it disabled.");
+        } else {
+            println!("No saved experimental virtual-keyboard opt-in was present; its systemd user-manager value was cleared.");
+        }
+        return Ok(());
+    }
+    if clear_static_layout {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        if crate::setup_service::clear_persistent_static_layout()? {
+            println!("Removed the saved fixed keyboard layout and cleared its systemd user-manager values.");
+            println!("A running daemon keeps its current layout snapshot until its route is restarted. The layout will stay cleared at later logins unless you configure and save a new fixed layout.");
+        } else {
+            println!("No saved fixed keyboard layout was present; its systemd user-manager values were cleared.");
+        }
+        return Ok(());
+    }
+    if quarantine_session_settings {
+        let lock = crate::setup_transaction::acquire_setup_lock()?;
+        crate::setup_transaction::recover_interrupted(&lock)?;
+        match crate::setup_service::quarantine_persistent_session_settings()? {
+            Some(path) => println!("Moved saved WayExpand session preferences to {} without reading them, and cleared their systemd user-manager values.", path.display()),
+            None => println!("No saved WayExpand session-preferences file was present; cleared its systemd user-manager values."),
+        }
+        println!("You can now run setup again; an invalid optional static keyboard layout will not block a native route.");
         return Ok(());
     }
     if persist_session_integration {
@@ -449,7 +584,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // route so the one-command first-run flow can register/activate it.
     let ibus = wayexpand_backend_ibus::readiness();
     let automatic = recommended_setup_backend_with_ibus(&capabilities, ibus, &policy);
-    let existing_backend = existing_setup_backend(&policy);
+    let existing_backend = existing_setup_backend(&policy, &capabilities);
     let route_plan = wayexpand_backend_selection::plan_routes(&capabilities, ibus, |route| {
         route_allowed_by_policy(&policy, route)
     });
@@ -530,6 +665,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // Read-only checks and plans must remain usable without prior consent.
     if requested_mode.as_deref() == Some("maximum")
         && !check_only
+        && !accept_raw_capture
         && setup_can_apply_without_prompt(
             assume_yes,
             apply_requested,
@@ -566,13 +702,16 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     } else {
         prompt_mode_choice(&capabilities, &policy)?
     };
+    if accept_raw_capture && backend != "evdev" {
+        usage_bail!("--accept-raw-capture applies only to a setup that selects the evdev backend");
+    }
     if backend == "unavailable" {
         eprintln!("SETUP RESULT: ACTION REQUIRED");
         bail!(
                 "Recommended mode found no safe automatic path; use --mode experimental or configure permissions and rerun setup"
             );
     }
-    if !setup_backend_allowed(&policy, &backend) {
+    if !setup_backend_policy_allowed(&policy, &backend, &capabilities) {
         eprintln!("SETUP RESULT: ACTION REQUIRED");
         bail!("setup backend '{backend}' is disallowed by organization policy")
     }
@@ -587,6 +726,9 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     }
     if terminals && backend != "ibus" {
         usage_bail!("--terminals applies only beside the IBus backend");
+    }
+    if backend == "ibus" {
+        crate::setup_ibus::require_coordinated_ibus_fallback(terminals, evdev_apps)?;
     }
     if evdev_apps && !matches!(backend.as_str(), "ibus" | "evdev") {
         usage_bail!("--evdev-apps requires an IBus or evdev backend");
@@ -642,7 +784,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                     "  Setup: enable the desktop typing service; a permission prompt may appear."
                 );
             }
-            "evdev" => {
+            "evdev" | "evdev-uinput" => {
                 println!(
                     "  Safety: raw keyboard capture requires separate permission and consent."
                 );
@@ -667,6 +809,16 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // recovery inside start_route_service() is too late for those paths.
     let setup_lock = crate::setup_transaction::acquire_recovered_setup_lock()?;
     if backend == "evdev" {
+        if accept_raw_capture {
+            crate::setup::record_evdev_consent()?;
+        }
+        crate::setup::require_evdev_consent(if evdev_apps {
+            "wayexpand setup --backend evdev --evdev-apps"
+        } else {
+            "wayexpand setup --backend evdev"
+        })?;
+    }
+    if backend == "evdev" {
         crate::setup::require_evdev_consent(if evdev_apps {
             "wayexpand setup --backend evdev --evdev-apps"
         } else {
@@ -690,7 +842,6 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         std::io::stdin().is_terminal(),
         test_trigger.is_some(),
     );
-    let terminals_requested = terminals;
     let evdev_apps_requested = evdev_apps;
     let setup_result = configure_setup_backend(
         &setup_lock,
@@ -732,46 +883,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         println!("The route is configured and passed service readiness checks. Text insertion has not been verified; test a harmless expansion in an application served by this route before relying on it.");
     }
     if backend == "ibus" {
-        let explicit_evdev_scope = terminals_requested || evdev_apps_requested;
-        let prompt_accepted = if should_offer_optional_evdev_prompt(
-            assume_yes,
-            real_insertion_verified,
-            explicit_evdev_scope,
-        ) {
-            println!("\nOptional evdev route observes raw keyboard input globally, including password fields. An application-ID allowlist limits matching only; it does not limit keyboard capture. The app list must be configured first; use this for browser applications only when you accept the privacy and non-atomic replacement limits.");
-            crate::prompt_yes_no(
-                "Configure the global-observation evdev route with app-scoped matching beside IBus? [y/N] ",
-                false,
-            )?
-        } else {
-            false
-        };
-        let enable_evdev_scope = evdev_companion_requested(
-            explicit_evdev_scope,
-            real_insertion_verified,
-            assume_yes,
-            prompt_accepted,
-        );
-        if enable_evdev_scope {
-            let companion_options = optional_companion_setup_options(
-                assume_yes,
-                accept_non_atomic_replacement,
-                terminals_requested,
-                evdev_apps_requested || !terminals_requested,
-                install_system_integration,
-            );
-            if let Err(error) = configure_setup_backend(
-                &setup_lock,
-                "ibus",
-                companion_options,
-                test_trigger.as_deref(),
-            ) {
-                eprintln!("SETUP RESULT: WORKING (core IBus); optional evdev app fallback: ACTION REQUIRED.");
-                return Err(error);
-            }
-            println!("SETUP RESULT: CONFIGURED, UNVERIFIED (evdev application fallback)");
-            println!("The IBus route and requested evdev fallback are configured and passed service readiness checks. Test an expansion in each listed application before relying on either route there.");
-        }
+        println!("App-scoped evdev fallback is temporarily unavailable beside IBus; IBus remains the sole expansion owner.");
     }
     Ok(())
 }
@@ -807,44 +919,6 @@ fn setup_should_verify_insertion(
     harmless_tutorial_available: bool,
 ) -> bool {
     !assume_yes && stdin_is_tty && harmless_tutorial_available
-}
-
-fn should_offer_optional_evdev_prompt(
-    assume_yes: bool,
-    core_route_verified: bool,
-    explicitly_requested: bool,
-) -> bool {
-    !assume_yes && core_route_verified && !explicitly_requested
-}
-
-fn evdev_companion_requested(
-    explicitly_requested: bool,
-    core_route_verified: bool,
-    assume_yes: bool,
-    prompt_accepted: bool,
-) -> bool {
-    explicitly_requested || (!assume_yes && core_route_verified && prompt_accepted)
-}
-
-fn optional_companion_setup_options(
-    assume_yes: bool,
-    accept_non_atomic_replacement: bool,
-    terminals: bool,
-    evdev_apps: bool,
-    install_system_integration: bool,
-) -> crate::setup_ibus::IbusSetupOptions {
-    crate::setup_ibus::IbusSetupOptions {
-        assume_yes,
-        accept_non_atomic_replacement,
-        terminals,
-        evdev_apps,
-        // The companion can be configured independently of interactive
-        // insertion. A successful IBus insertion does not certify it, so the
-        // result remains explicitly unverified until tested by the user.
-        real_insertion_verified: false,
-        verify_insertion: false,
-        install_system_integration,
-    }
 }
 
 pub(crate) fn doctor_command(args: Args) -> Result<()> {
@@ -1476,10 +1550,10 @@ pub(crate) fn live_explain_build_gate(
 #[cfg(test)]
 mod policy_check_tests {
     use super::{
-        ensure_setup_configuration, evdev_companion_requested, optional_companion_setup_options,
-        policy_check_findings, setup_backend_label, setup_can_apply_without_prompt,
-        setup_plan_actions, setup_should_stop_for_no_automatic_route,
-        setup_should_verify_insertion, setup_test_trigger, should_offer_optional_evdev_prompt,
+        ensure_setup_configuration, policy_check_findings, setup_backend_label,
+        setup_can_apply_without_prompt, setup_plan_actions,
+        setup_should_stop_for_no_automatic_route, setup_should_verify_insertion,
+        setup_test_trigger,
     };
     use wayexpand_core::{Config, OrganizationPolicy};
 
@@ -1653,33 +1727,6 @@ replacement = "custom"
     }
 
     #[test]
-    fn optional_companion_does_not_inherit_or_require_insertion_verification() {
-        let options = optional_companion_setup_options(false, true, false, true, false);
-        assert!(!options.real_insertion_verified);
-        assert!(!options.verify_insertion);
-        assert!(options.evdev_apps);
-    }
-
-    #[test]
-    fn explicit_unattended_companion_setup_is_configured_without_insertion_verification() {
-        assert!(!should_offer_optional_evdev_prompt(true, false, true));
-        assert!(evdev_companion_requested(true, false, true, false));
-        let options = optional_companion_setup_options(true, true, true, false, false);
-        assert!(options.terminals);
-        assert!(!options.verify_insertion);
-        assert!(!options.real_insertion_verified);
-    }
-
-    #[test]
-    fn optional_companion_prompt_requires_a_verified_core_route() {
-        assert!(!should_offer_optional_evdev_prompt(false, false, false));
-        assert!(should_offer_optional_evdev_prompt(false, true, false));
-        assert!(!should_offer_optional_evdev_prompt(false, true, true));
-        assert!(!evdev_companion_requested(false, false, false, true));
-        assert!(evdev_companion_requested(false, true, false, true));
-    }
-
-    #[test]
     fn setup_has_no_test_trigger_for_empty_disabled_or_command_only_configs() {
         let empty = Config::parse("").unwrap();
         assert_eq!(setup_test_trigger(&empty), None);
@@ -1754,7 +1801,12 @@ replacement = "value: {{field:value}}"
 #[cfg(test)]
 mod existing_route_tests {
     use super::existing_setup_backend_with;
+    use wayexpand_backend_selection::Capabilities;
     use wayexpand_core::{OrganizationPolicy, CONTROL_STATUS_SCHEMA};
+
+    fn backend_allowed(_: &OrganizationPolicy, _: &str) -> bool {
+        true
+    }
 
     #[test]
     fn scoped_evdev_beside_selected_ibus_is_repaired_as_the_ibus_route() {
@@ -1763,18 +1815,25 @@ mod existing_route_tests {
             "status_schema={CONTROL_STATUS_SCHEMA}\nsource=evdev\nterminal_apps_only=true\n"
         );
         let global = format!("status_schema={CONTROL_STATUS_SCHEMA}\nsource=evdev\n");
+        let capabilities = Capabilities::default();
         assert_eq!(
-            existing_setup_backend_with(&scoped, &policy, || true),
+            existing_setup_backend_with(&scoped, &policy, &capabilities, || true, backend_allowed),
             Some("ibus")
         );
         // A scoped evdev route set up without IBus stays the evdev route.
         assert_eq!(
-            existing_setup_backend_with(&scoped, &policy, || false),
+            existing_setup_backend_with(&scoped, &policy, &capabilities, || false, backend_allowed),
             Some("evdev")
         );
         // IBus is only consulted for an app-scoped daemon.
         assert_eq!(
-            existing_setup_backend_with(&global, &policy, || unreachable!()),
+            existing_setup_backend_with(
+                &global,
+                &policy,
+                &capabilities,
+                || unreachable!(),
+                backend_allowed
+            ),
             Some("evdev")
         );
     }

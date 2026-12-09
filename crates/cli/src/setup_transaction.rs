@@ -17,7 +17,7 @@ use std::{
     env,
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicI32, AtomicU8, Ordering},
     time::{Duration, Instant},
@@ -79,6 +79,12 @@ pub(crate) struct ServedRoute {
     pub(crate) config_fingerprint: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrialVerificationIdentity {
+    pub(crate) daemon_instance_id: String,
+    pub(crate) config_fingerprint: String,
+}
+
 impl ServedRoute {
     pub(crate) fn from_status(status: &wayexpand_core::DaemonStatus) -> Option<Self> {
         let flag = |name| status.field(name) == Some("true");
@@ -110,10 +116,11 @@ impl ServedRoute {
                 && now.daemon_commit == self.daemon_commit
                 && now.daemon_version == self.daemon_version
                 && now.config_path == self.config_path
-                && self
-                    .config_fingerprint
-                    .as_ref()
-                    .is_none_or(|expected| now.config_fingerprint.as_ref() == Some(expected))
+                && self.config_fingerprint.as_ref().is_none_or(|expected| {
+                    now.config_fingerprint
+                        .as_ref()
+                        .is_some_and(|actual| rollback_fingerprints_match(expected, actual))
+                })
                 && (now.connected || !self.connected)
                 && (now.output_available || !self.output_available)
                 && (now.matching_available || !self.matching_available)
@@ -123,22 +130,66 @@ impl ServedRoute {
 
     fn still_served_by(&self, status: &wayexpand_core::DaemonStatus) -> bool {
         Self::from_status(status).is_some_and(|now| {
-            now.source == self.source
-                && now.route_id == self.route_id
-                && now.backend == self.backend
-                && now.daemon_commit == self.daemon_commit
-                && now.daemon_version == self.daemon_version
-                && now.config_path == self.config_path
+            self.same_route_and_configuration(&now)
                 && self.daemon_instance_id.is_some()
                 && now.daemon_instance_id == self.daemon_instance_id
-                && self.config_fingerprint.is_some()
-                && now.config_fingerprint == self.config_fingerprint
                 && now.connected
                 && now.output_available
                 && now.config_ok
                 && matching_ready_or_waiting_on_application_scope(status)
         })
     }
+
+    fn same_route_and_configuration(&self, now: &Self) -> bool {
+        self.same_route_except_configuration(now)
+            && self.config_fingerprint.is_some()
+            && now.config_fingerprint == self.config_fingerprint
+    }
+
+    fn same_route_except_configuration(&self, now: &Self) -> bool {
+        now.source == self.source
+            && now.route_id == self.route_id
+            && now.backend == self.backend
+            && now.daemon_commit == self.daemon_commit
+            && now.daemon_version == self.daemon_version
+            && now.config_path == self.config_path
+    }
+
+    pub(crate) fn same_test_runtime_as(&self, now: &Self) -> bool {
+        self.same_route_and_configuration(now)
+            && self.daemon_instance_id.is_some()
+            && now.daemon_instance_id == self.daemon_instance_id
+    }
+
+    fn refreshed_trial_route(&self, status: &wayexpand_core::DaemonStatus) -> Option<Self> {
+        let current = Self::from_status(status)?;
+        (self.same_route_except_configuration(&current)
+            && current.daemon_instance_id.is_some()
+            && current.config_fingerprint.is_some()
+            && current.connected
+            && current.output_available
+            && current.config_ok
+            && matching_ready_or_waiting_on_application_scope(status))
+        .then_some(current)
+    }
+}
+
+/// Main's pre-persistent fingerprint was an HMAC with a process-local key,
+/// serialized under the misleading `sha256:` prefix. It cannot match after
+/// a daemon restart or upgrade. During rollback only, accept that exact legacy
+/// format when the restored daemon otherwise reports the same route, build,
+/// config path, and healthy config. New-format fingerprints still require an
+/// exact match.
+fn rollback_fingerprints_match(expected: &str, actual: &str) -> bool {
+    if expected == actual {
+        return true;
+    }
+    let Some(legacy_digest) = expected.strip_prefix("sha256:") else {
+        return false;
+    };
+    legacy_digest.len() == 64
+        && legacy_digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && actual.starts_with("hmac-sha256:v1:")
 }
 
 fn matching_ready_or_waiting_on_application_scope(status: &wayexpand_core::DaemonStatus) -> bool {
@@ -155,6 +206,11 @@ fn matching_ready_or_waiting_on_application_scope(status: &wayexpand_core::Daemo
     )
 }
 
+fn verification_matches_route(identity: &TrialVerificationIdentity, route: &ServedRoute) -> bool {
+    route.daemon_instance_id.as_deref() == Some(identity.daemon_instance_id.as_str())
+        && route.config_fingerprint.as_deref() == Some(identity.config_fingerprint.as_str())
+}
+
 /// A change setup has started to make. Each is journaled before it is made,
 /// so a rollback may reverse one that was interrupted halfway; every
 /// reversal is safe to apply to a change that did not happen.
@@ -166,6 +222,16 @@ pub(crate) enum Step {
     /// The other enabled routes were disabled after the new one became
     /// ready, so exactly one route starts at the next login.
     OthersDisabled,
+    ManagedFilesChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ManagedFileState {
+    path: PathBuf,
+    contents: Option<Vec<u8>>,
+    #[serde(default)]
+    expected_after: Option<Vec<u8>>,
+    mode: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +261,8 @@ pub(crate) struct RouteJournal {
     pub(crate) unverified_trial: bool,
     #[serde(default)]
     pub(crate) trial_route: Option<ServedRoute>,
+    #[serde(default)]
+    managed_files: Vec<ManagedFileState>,
 }
 
 /// The reversals a rollback of `journal` performs, in order. Kept separate
@@ -205,6 +273,7 @@ pub(crate) enum Reversal {
     RestoreTargetEnablement(Option<String>),
     RestoreOtherEnablement(String, String),
     RestoreEnvironment,
+    RestoreManagedFiles,
     StartPrevious(String),
     VerifyPrevious,
 }
@@ -240,6 +309,7 @@ impl RouteJournal {
             committed: false,
             unverified_trial: false,
             trial_route: None,
+            managed_files: Vec::new(),
         }
     }
 
@@ -285,6 +355,9 @@ impl RouteJournal {
         }
         if self.steps.contains(&Step::EnvironmentChanged) && !self.environment.is_empty() {
             plan.push(Reversal::RestoreEnvironment);
+        }
+        if self.steps.contains(&Step::ManagedFilesChanged) {
+            plan.push(Reversal::RestoreManagedFiles);
         }
         // Only a restart displaced anything that was running: the target's
         // Conflicts= stopped the other route, or the target itself was
@@ -628,6 +701,183 @@ fn read_journal_at(path: &Path) -> Result<Option<RouteJournal>> {
     Ok(Some(journal))
 }
 
+/// Move an unreadable or incompatible recovery journal aside without applying
+/// any recorded actions. A journal this build can safely recover must use the
+/// normal recovery operation instead.
+pub(crate) fn quarantine_unreadable_journal(_lock: &SetupLock) -> Result<Option<PathBuf>> {
+    let path = journal_path()?;
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            forget_journal_path(&path)?;
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not inspect {}", path.display()))
+        }
+    };
+    if metadata.uid() != unsafe { libc::getuid() } {
+        bail!("cannot quarantine setup recovery record because it is not owned by this user");
+    }
+    if metadata.file_type().is_file() {
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(journal) = serde_json::from_slice::<RouteJournal>(&bytes) {
+                if metadata.permissions().mode() & 0o077 == 0
+                    && journal.version == JOURNAL_VERSION
+                    && ROUTE_SERVICES.contains(&journal.target.as_str())
+                {
+                    bail!("this recovery record is readable by the current build; run `wayexpand setup --recover` instead");
+                }
+            }
+        }
+    } else if !metadata.file_type().is_symlink() {
+        bail!("setup recovery record is not a regular file or symlink; it was not moved");
+    }
+    let parent = path
+        .parent()
+        .context("setup recovery record has no parent")?;
+    let name = path
+        .file_name()
+        .context("setup recovery record has no name")?
+        .to_string_lossy();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let destination = (0..100)
+        .map(|attempt| {
+            parent.join(format!(
+                "{name}.quarantined.{}.{}.{}.json",
+                std::process::id(),
+                now,
+                attempt
+            ))
+        })
+        .find(|candidate| {
+            fs::symlink_metadata(candidate)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .context("could not allocate a unique quarantine file name")?;
+    fs::rename(&path, &destination).with_context(|| {
+        format!(
+            "could not preserve unreadable recovery record as {}",
+            destination.display()
+        )
+    })?;
+    sync_directory(parent)?;
+    forget_journal_path(&path)?;
+    Ok(Some(destination))
+}
+
+fn capture_managed_files(changes: &[(PathBuf, Option<Vec<u8>>)]) -> Result<Vec<ManagedFileState>> {
+    changes
+        .iter()
+        .map(|(path, expected_after)| {
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
+                Ok(_) => bail!(
+                    "managed route file {} is not a regular file",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("cannot inspect {}", path.display()))
+                }
+            };
+            let contents = match &metadata {
+                Some(metadata) if metadata.len() <= 1024 * 1024 => Some(fs::read(path)?),
+                Some(_) => bail!(
+                    "managed route file {} exceeds the setup transaction limit",
+                    path.display()
+                ),
+                None => None,
+            };
+            Ok(ManagedFileState {
+                path: path.clone(),
+                contents,
+                expected_after: expected_after.clone(),
+                mode: metadata.map_or(0o600, |metadata| metadata.permissions().mode() & 0o777),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn write_managed_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("managed file has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Some(metadata),
+        Ok(_) => bail!(
+            "managed route file {} is not a regular file",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()))
+        }
+    };
+    let mode = metadata.map_or(0o644, |metadata| metadata.permissions().mode() & 0o777);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temporary = parent.join(format!(".wayexpand-setup-{}-{nonce}", std::process::id()));
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(mode)
+        .open(&temporary)?;
+    output.write_all(contents)?;
+    output.sync_all()?;
+    drop(output);
+    fs::rename(&temporary, path)?;
+    sync_directory(parent)
+}
+
+fn restore_managed_files(files: &[ManagedFileState]) -> Result<()> {
+    for file in files {
+        let current = match fs::symlink_metadata(&file.path) {
+            Ok(metadata) if metadata.file_type().is_file() && metadata.len() <= 1024 * 1024 => {
+                Some(fs::read(&file.path)?)
+            }
+            Ok(_) => bail!(
+                "managed route file {} changed type during setup; leaving it untouched",
+                file.path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot inspect {}", file.path.display()))
+            }
+        };
+        if current == file.contents {
+            continue;
+        }
+        if current != file.expected_after {
+            bail!(
+                "managed route file {} changed after setup; leaving the newer contents untouched",
+                file.path.display()
+            );
+        }
+        if let Some(contents) = &file.contents {
+            write_managed_file(&file.path, contents)?;
+            fs::set_permissions(&file.path, fs::Permissions::from_mode(file.mode))?;
+        } else {
+            match fs::remove_file(&file.path) {
+                Ok(()) => sync_directory(file.path.parent().expect("managed file has a parent"))?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("could not remove {}", file.path.display()))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn remove_journal_at(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => {}
@@ -888,6 +1138,18 @@ impl RouteTransaction {
         write_journal_at(&self.path, &self.journal)
     }
 
+    /// Record exact managed drop-in contents before changing them. The
+    /// expected replacement lets rollback preserve a user's later edit.
+    pub(crate) fn record_managed_files(
+        &mut self,
+        changes: &[(PathBuf, Option<Vec<u8>>)],
+    ) -> Result<()> {
+        check_cancelled()?;
+        self.journal.managed_files = capture_managed_files(changes)?;
+        self.journal.steps.push(Step::ManagedFilesChanged);
+        write_journal_at(&self.path, &self.journal)
+    }
+
     pub(crate) fn record(&mut self, step: Step) -> Result<()> {
         check_cancelled()?;
         self.journal.steps.push(step);
@@ -917,6 +1179,7 @@ impl RouteTransaction {
         self,
         expected: &crate::setup_service::ExpectedSetupRoute,
         retain_for_trial: bool,
+        tested_route: Option<&ServedRoute>,
     ) -> CommitOutcome {
         let current = crate::doctor::status::read_daemon_status()
             .map(|response| wayexpand_core::DaemonStatus::parse(&response))
@@ -936,6 +1199,22 @@ impl RouteTransaction {
                     "the active daemon no longer matches the requested route and configuration; setup was not committed"
                 ),
             );
+        }
+        if let Some(tested_route) = tested_route {
+            let Some(current_route) = ServedRoute::from_status(&status) else {
+                return CommitOutcome::NotRecorded(
+                    self,
+                    anyhow::anyhow!(
+                        "the active route identity could not be checked after the insertion test"
+                    ),
+                );
+            };
+            if !tested_route.same_test_runtime_as(&current_route) {
+                return CommitOutcome::NotRecorded(
+                    self,
+                    anyhow::anyhow!("the daemon or effective configuration changed during the insertion test; the route was not marked verified"),
+                );
+            }
         }
         let mut transaction = self;
         if retain_for_trial {
@@ -1093,6 +1372,7 @@ fn roll_back_journal_at(
                     ))
                 }
             }
+            Reversal::RestoreManagedFiles => restore_managed_files(&journal.managed_files),
             Reversal::StartPrevious(unit) => ensure(
                 &["--user", "start", unit],
                 format!("could not start the previously active {unit}"),
@@ -1306,10 +1586,13 @@ fn recover_interrupted_for_session_refresh_at(path: &Path) -> Result<bool> {
     recover_at(path)
 }
 
-/// Accept an explicitly user-verified route and discard its retained
-/// rollback snapshot. The supplied status must still describe the same
-/// connected route that setup recorded before exposing it as unverified.
-pub(crate) fn accept_unverified_trial(_lock: &SetupLock) -> Result<bool> {
+/// Accept a user-verified route and discard its retained rollback snapshot.
+/// If the route restarted or reloaded, the fresh test identity must match the
+/// current daemon and effective configuration before the snapshot is cleared.
+pub(crate) fn accept_unverified_trial(
+    _lock: &SetupLock,
+    verification_identity: Option<&TrialVerificationIdentity>,
+) -> Result<bool> {
     let path = journal_path()?;
     let Some(journal) = read_journal_at(&path)? else {
         return Ok(false);
@@ -1320,15 +1603,97 @@ pub(crate) fn accept_unverified_trial(_lock: &SetupLock) -> Result<bool> {
     let status = crate::doctor::status::read_daemon_status()
         .context("could not verify the active route before accepting its setup trial")?;
     let status = wayexpand_core::DaemonStatus::parse(&status);
-    if !journal
-        .trial_route
-        .as_ref()
-        .is_some_and(|expected| expected.still_served_by(&status))
-    {
-        bail!("the active route changed since setup; the unverified rollback record was kept. Inspect `wayexpand status`, then run `wayexpand setup --rollback-unverified` or retry after restoring the tested route");
+    let Some(expected_route) = journal.trial_route.as_ref() else {
+        bail!("the unverified route record has no identity; keep the rollback snapshot and run setup again");
+    };
+    let still_same_instance = expected_route.still_served_by(&status);
+    // Explicit evidence is a claim about a particular test. Validate it even
+    // when the original daemon is still running; manual acknowledgement has a
+    // separate path which supplies no evidence.
+    if let Some(identity) = verification_identity {
+        let evidenced_route = if still_same_instance {
+            Some(expected_route.clone())
+        } else {
+            expected_route.refreshed_trial_route(&status)
+        };
+        if !evidenced_route
+            .as_ref()
+            .is_some_and(|route| verification_matches_route(identity, route))
+        {
+            bail!("the supplied insertion-test evidence does not match the active daemon and configuration; the rollback snapshot was kept");
+        }
+    }
+    if !still_same_instance {
+        let Some(refreshed) = verification_identity
+            .and_then(|_| expected_route.refreshed_trial_route(&status))
+            .filter(|current| {
+                verification_identity
+                    .is_some_and(|identity| verification_matches_route(identity, current))
+            })
+        else {
+            bail!("the active route changed since the last insertion test; the rollback snapshot was kept. Run a new desktop insertion test and accept it from the GUI, or provide the exact daemon instance and configuration fingerprint used by that test");
+        };
+        // The GUI or explicit CLI confirmation represents a fresh insertion
+        // on this process/configuration. Persist the refreshed evidence before
+        // discarding the prior-route snapshot so an interruption remains safe.
+        let mut refreshed_journal = journal;
+        refreshed_journal.trial_route = Some(refreshed);
+        write_journal_at(&path, &refreshed_journal)
+            .context("could not save the refreshed insertion-test identity")?;
     }
     remove_journal_at(&path).context("could not remove the accepted route rollback record")?;
     println!("The route's rollback record was cleared after user verification.");
+    Ok(true)
+}
+
+/// Run a fresh harmless insertion test against the currently active daemon,
+/// then bind acceptance to the exact daemon/configuration observed across the
+/// test. The original rollback snapshot remains in the journal until every
+/// check and durable write succeeds.
+pub(crate) fn verify_and_accept_unverified_trial(
+    _lock: &SetupLock,
+    trigger: &str,
+    verify: impl FnOnce(&str) -> Result<crate::commands::debug::DesktopTestResult>,
+) -> Result<bool> {
+    let path = journal_path()?;
+    let Some(mut journal) = read_journal_at(&path)? else {
+        return Ok(false);
+    };
+    if !journal.committed || !journal.unverified_trial {
+        return Ok(false);
+    }
+    let expected = journal
+        .trial_route
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("the unverified route record has no identity"))?;
+    let before_response = crate::doctor::status::read_daemon_status()
+        .context("could not verify the active route before its insertion test")?;
+    let before_status = wayexpand_core::DaemonStatus::parse(&before_response);
+    let before = expected
+        .refreshed_trial_route(&before_status)
+        .ok_or_else(|| anyhow::anyhow!("the active route is not ready for a fresh insertion test; the previous route can still be restored"))?;
+    crate::setup::verify_route_trial(trigger, verify)?;
+    let after_response = crate::doctor::status::read_daemon_status()
+        .context("could not verify the active route after its insertion test")?;
+    let after_status = wayexpand_core::DaemonStatus::parse(&after_response);
+    let after = ServedRoute::from_status(&after_status).ok_or_else(|| {
+        anyhow::anyhow!("the active route identity disappeared after the insertion test")
+    })?;
+    if !before.same_test_runtime_as(&after)
+        || !after.connected
+        || !after.output_available
+        || !after.config_ok
+        || !matching_ready_or_waiting_on_application_scope(&after_status)
+    {
+        bail!("the daemon or effective configuration changed during the insertion test; the route remains unverified and its rollback snapshot was kept");
+    }
+    journal.trial_route = Some(after);
+    write_journal_at(&path, &journal)
+        .context("could not save the freshly verified trial identity")?;
+    remove_journal_at(&path).context("could not remove the verified route rollback record")?;
+    println!(
+        "The route passed a fresh insertion test; its previous-route rollback record was cleared."
+    );
     Ok(true)
 }
 
@@ -1388,7 +1753,7 @@ fn recover_at(path: &Path) -> Result<bool> {
     };
     if journal.committed {
         if is_unverified_trial(&journal) {
-            bail!("the configured route has not been verified in a real application, so its rollback record is being kept. Run `wayexpand setup --accept-unverified` after checking a harmless expansion, or `wayexpand setup --rollback-unverified` to restore the previous route");
+            bail!("the configured route has not been verified in a real application, so its rollback record is being kept. Run `wayexpand setup --verify-unverified` to test a known harmless tutorial expansion and clear the snapshot only when the route stays unchanged; run `wayexpand setup --rollback-unverified` to restore the previous route");
         }
         // A completed switch whose cleanup was cut short: nothing to undo.
         remove_journal_at(path)
@@ -1416,6 +1781,74 @@ fn is_unverified_trial(journal: &RouteJournal) -> bool {
 mod tests {
     use super::*;
 
+    fn unique_test_directory(name: &str) -> PathBuf {
+        for attempt in 0..100 {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = env::temp_dir().join(format!(
+                "wayexpand-{name}-{}-{nonce}-{attempt}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("cannot create test directory {}: {error}", path.display()),
+            }
+        }
+        panic!("could not allocate a unique temporary test directory for {name}");
+    }
+
+    #[test]
+    fn managed_drop_ins_restore_after_interrupted_setup_and_preserve_later_edits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = env::temp_dir().join(format!(
+            "wayexpand-managed-drop-in-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let output = directory.join("20-output.conf");
+        let scope = directory.join("30-scope.conf");
+        let created = directory.join("40-new.conf");
+        let original = b"Environment=WAYEXPAND_BACKEND=libei\n";
+        let intended = b"Environment=WAYEXPAND_BACKEND=uinput\n";
+        fs::write(&output, original).unwrap();
+        fs::write(&scope, b"Environment=WAYEXPAND_TERMINAL_APPS_ONLY=1\n").unwrap();
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut interrupted = journal(Vec::new(), &[Step::ManagedFilesChanged]);
+        interrupted.managed_files = capture_managed_files(&[
+            (output.clone(), Some(intended.to_vec())),
+            (scope.clone(), None),
+            (created.clone(), Some(intended.to_vec())),
+        ])
+        .unwrap();
+        interrupted = serde_json::from_slice(&serde_json::to_vec(&interrupted).unwrap()).unwrap();
+
+        write_managed_file(&output, intended).unwrap();
+        fs::remove_file(&scope).unwrap();
+        write_managed_file(&created, intended).unwrap();
+        restore_managed_files(&interrupted.managed_files).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert!(scope.exists());
+        assert!(!created.exists());
+
+        write_managed_file(&output, intended).unwrap();
+        fs::write(&output, b"user edit after setup\n").unwrap();
+        assert!(restore_managed_files(&interrupted.managed_files).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"user edit after setup\n");
+        let _ = fs::remove_dir_all(directory);
+    }
+
     fn state(unit: &str, unit_file_state: &str, active: bool) -> RouteServiceState {
         RouteServiceState {
             unit: unit.into(),
@@ -1432,6 +1865,34 @@ mod tests {
             .insert("WAYLAND_DISPLAY".into(), Some("wayland-0".into()));
         journal.steps = steps.to_vec();
         journal
+    }
+
+    #[test]
+    fn pending_rollback_journal_preserves_legacy_fingerprint_formats() {
+        let legacy_fingerprint = format!("sha256:{}", "a".repeat(64));
+        let mut pending = journal(
+            vec![state("wayexpand-input-method.service", "enabled", true)],
+            &[Step::EnvironmentChanged, Step::TargetRestarted],
+        );
+        let previous = pending.previous_route.as_mut().unwrap();
+        previous.config_fingerprint = Some(legacy_fingerprint);
+        let directory = unique_test_directory("legacy-fingerprint-journal");
+        let path = directory.join("setup-route-transaction.json");
+        fs::write(&path, serde_json::to_vec(&pending).unwrap()).unwrap();
+
+        let recovered = read_journal_at(&path).unwrap().unwrap();
+        assert_eq!(recovered.previous_route, pending.previous_route);
+        assert_eq!(recovered.steps, pending.steps);
+        let upgraded_status = wayexpand_core::DaemonStatus::parse(&READY.replace(
+            "config_fingerprint=sha256:abc123",
+            &format!("config_fingerprint=hmac-sha256:v1:{}", "b".repeat(64)),
+        ));
+        assert!(recovered
+            .previous_route
+            .as_ref()
+            .unwrap()
+            .restored_by(&upgraded_status));
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1828,6 +2289,88 @@ mod tests {
                 .replace("config_fingerprint=sha256:abc123\n", ""),
         );
         assert!(!expected.still_served_by(&missing_identity));
+    }
+
+    #[test]
+    fn a_fresh_expansion_can_refresh_trial_identity_after_daemon_restart() {
+        let expected = served();
+        let restarted = wayexpand_core::DaemonStatus::parse(&READY.replace(
+            "daemon_instance_id=4242-123456789",
+            "daemon_instance_id=9001-777",
+        ));
+        assert!(!expected.still_served_by(&restarted));
+        let refreshed = expected
+            .refreshed_trial_route(&restarted)
+            .expect("same route and config should accept fresh verification after restart");
+        assert_eq!(refreshed.daemon_instance_id.as_deref(), Some("9001-777"));
+
+        let restarted_and_reloaded = wayexpand_core::DaemonStatus::parse(
+            &READY
+                .replace(
+                    "daemon_instance_id=4242-123456789",
+                    "daemon_instance_id=9001-777",
+                )
+                .replace(
+                    "config_fingerprint=sha256:abc123",
+                    "config_fingerprint=sha256:new",
+                ),
+        );
+        let refreshed_after_reload = expected
+            .refreshed_trial_route(&restarted_and_reloaded)
+            .expect("a new insertion test may refresh the current config identity");
+        assert_eq!(
+            refreshed_after_reload.config_fingerprint.as_deref(),
+            Some("sha256:new")
+        );
+        let exact_test = TrialVerificationIdentity {
+            daemon_instance_id: "9001-777".into(),
+            config_fingerprint: "sha256:new".into(),
+        };
+        assert!(verification_matches_route(
+            &exact_test,
+            &refreshed_after_reload
+        ));
+        assert!(!verification_matches_route(
+            &TrialVerificationIdentity {
+                daemon_instance_id: "9001-777".into(),
+                config_fingerprint: "sha256:abc123".into(),
+            },
+            &refreshed_after_reload
+        ));
+
+        let blocked = wayexpand_core::DaemonStatus::parse(
+            &READY
+                .replace(
+                    "daemon_instance_id=4242-123456789",
+                    "daemon_instance_id=9001-777",
+                )
+                .replace("matching_available=true", "matching_available=false")
+                .replace(
+                    "matching_unavailable_reason=none",
+                    "matching_unavailable_reason=paused",
+                ),
+        );
+        assert!(expected.refreshed_trial_route(&blocked).is_none());
+    }
+
+    #[test]
+    fn setup_commit_rejects_daemon_or_config_changes_during_insertion_test() {
+        let tested = served();
+        let changed_daemon =
+            ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(&READY.replace(
+                "daemon_instance_id=4242-123456789",
+                "daemon_instance_id=42-2",
+            )))
+            .unwrap();
+        let changed_config =
+            ServedRoute::from_status(&wayexpand_core::DaemonStatus::parse(&READY.replace(
+                "config_fingerprint=sha256:abc123",
+                "config_fingerprint=sha256:xyz",
+            )))
+            .unwrap();
+        assert!(tested.same_test_runtime_as(&served()));
+        assert!(!tested.same_test_runtime_as(&changed_daemon));
+        assert!(!tested.same_test_runtime_as(&changed_config));
     }
 
     #[test]
@@ -2253,13 +2796,75 @@ mod tests {
 
     #[test]
     fn only_one_setup_holds_the_lock_at_a_time() {
-        let home = std::env::temp_dir().join(format!("wx-lock-test-{}", std::process::id()));
+        let home = unique_test_directory("lock-test");
         let path = home.join("wayexpand/setup.lock");
-        let first = acquire_setup_lock_at(&path).unwrap();
-        assert!(acquire_setup_lock_at(&path).is_err());
-        drop(first);
-        assert!(acquire_setup_lock_at(&path).is_ok());
-        fs::remove_dir_all(&home).unwrap();
+        let workers = 4;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers + 1));
+        let acquired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..workers {
+                let barrier = barrier.clone();
+                let acquired = acquired.clone();
+                let path = path.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    let lock = acquire_setup_lock_at(&path);
+                    if let Ok(_lock) = lock {
+                        acquired.fetch_add(1, Ordering::SeqCst);
+                        // Hold the winning lock until all contenders have
+                        // attempted acquisition, so a later sequential win
+                        // cannot conceal a broken exclusive-lock contract.
+                        barrier.wait();
+                    } else {
+                        barrier.wait();
+                    }
+                }));
+            }
+            barrier.wait();
+            barrier.wait();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        assert_eq!(acquired.load(Ordering::SeqCst), 1);
+        let released = acquire_setup_lock_at(&path).unwrap();
+        drop(released);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn setup_lock_is_exclusive_across_processes() {
+        const HELPER: &str = "WAYEXPAND_SETUP_LOCK_SUBPROCESS_PATH";
+        const EXPECT: &str = "WAYEXPAND_SETUP_LOCK_SUBPROCESS_EXPECT";
+        if let (Some(path), Some(expect)) = (std::env::var_os(HELPER), std::env::var_os(EXPECT)) {
+            let acquired = acquire_setup_lock_at(Path::new(&path)).is_ok();
+            assert_eq!(acquired, expect == "acquire");
+            return;
+        }
+
+        let home = unique_test_directory("lock-subprocess");
+        let path = home.join("wayexpand/setup.lock");
+        let test_exe = std::env::current_exe().unwrap();
+        let run_child = |expected: &str| {
+            let status = std::process::Command::new(&test_exe)
+                .args([
+                    "--exact",
+                    "setup_transaction::tests::setup_lock_is_exclusive_across_processes",
+                    "--nocapture",
+                ])
+                .env(HELPER, &path)
+                .env(EXPECT, expected)
+                .status()
+                .unwrap();
+            assert!(status.success(), "setup-lock subprocess failed: {expected}");
+        };
+
+        let held = acquire_setup_lock_at(&path).unwrap();
+        run_child("reject");
+        drop(held);
+        run_child("acquire");
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

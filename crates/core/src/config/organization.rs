@@ -202,6 +202,22 @@ impl OrganizationPolicy {
         .is_active()
     }
 
+    /// Resolve the policy a local user-facing feature should apply. An
+    /// administrator policy that governs expansions replaces the user's
+    /// policy; otherwise only its control-socket restrictions are added.
+    /// Keep this merge shared by the GUI and CLI so recovery advice cannot
+    /// promise an operation that the picker will refuse.
+    pub fn with_administrator_policy(&self, administrator: &Self) -> Self {
+        if administrator.governs_expansion() {
+            return administrator.effective_enforcement_policy();
+        }
+        let mut effective = self.clone();
+        effective.require_verified_insert_target |= administrator.require_verified_insert_target;
+        effective.disable_control_socket_mutations |=
+            administrator.disable_control_socket_mutations;
+        effective
+    }
+
     pub fn is_active(&self) -> bool {
         self.safe_mode
             || self.disable_commands

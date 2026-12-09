@@ -46,15 +46,39 @@ impl Strings {
             }
         };
         match (readiness, self.lang) {
-            (R::TypesDirectly, En) => "Quick Picker: Enter types the snippet into the app you were using.".into(),
-            (R::TypesDirectly, De) => "Schnellwähler: Enter tippt das Snippet in die zuletzt benutzte App.".into(),
-            (R::TypesDirectly, Id) => "Picker: Enter mengetik cuplikan ke aplikasi yang sedang Anda pakai.".into(),
-            (R::Copies(why), En) => format!("Quick Picker: Enter copies the snippet for you to paste, because {}.", reason(why)),
-            (R::Copies(why), De) => format!("Schnellwähler: Enter kopiert das Snippet zum Einfügen, weil {}.", reason(why)),
-            (R::Copies(why), Id) => format!("Picker: Enter menyalin cuplikan untuk Anda tempel, karena {}.", reason(why)),
-            (R::Unavailable(why), En) => format!("Quick Picker: cannot insert here, because {}; copying is unavailable under the current policy.", reason(why)),
-            (R::Unavailable(why), De) => format!("Schnellwähler: kann hier nicht einfügen, weil {}; Kopieren ist nach den aktuellen Richtlinien nicht verfügbar.", reason(why)),
-            (R::Unavailable(why), Id) => format!("Picker: tidak dapat menyisipkan di sini, karena {}; penyalinan tidak tersedia menurut kebijakan saat ini.", reason(why)),
+            (R::TypesDirectly, En) => {
+                "Quick Picker: Enter types the snippet into the app you were using.".into()
+            }
+            (R::TypesDirectly, De) => {
+                "Schnellwähler: Enter tippt das Snippet in die zuletzt benutzte App.".into()
+            }
+            (R::TypesDirectly, Id) => {
+                "Picker: Enter mengetik cuplikan ke aplikasi yang sedang Anda pakai.".into()
+            }
+            (R::Copies(why), En) => format!(
+                "Quick Picker: Enter copies the snippet for you to paste, because {}.",
+                reason(why)
+            ),
+            (R::Copies(why), De) => format!(
+                "Schnellwähler: Enter kopiert das Snippet zum Einfügen, weil {}.",
+                reason(why)
+            ),
+            (R::Copies(why), Id) => format!(
+                "Picker: Enter menyalin cuplikan untuk Anda tempel, karena {}.",
+                reason(why)
+            ),
+            (R::Unavailable(why), En) => format!(
+                "Quick Picker: cannot insert here, because {}; copying is unavailable under the current policy.",
+                reason(why)
+            ),
+            (R::Unavailable(why), De) => format!(
+                "Schnellwähler: kann hier nicht einfügen, weil {}; Kopieren ist nach den aktuellen Richtlinien nicht verfügbar.",
+                reason(why)
+            ),
+            (R::Unavailable(why), Id) => format!(
+                "Picker: tidak dapat menyisipkan di sini, karena {}; penyalinan tidak tersedia menurut kebijakan saat ini.",
+                reason(why)
+            ),
         }
     }
 

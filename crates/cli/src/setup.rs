@@ -115,15 +115,31 @@ pub(crate) fn recommended_setup_backend_with_ibus(
     ibus: impl Into<wayexpand_backend_selection::IbusReadiness>,
     policy: &OrganizationPolicy,
 ) -> SetupRecommendation {
-    match recommended_route(capabilities, ibus, |route| {
+    let route_plan = wayexpand_backend_selection::plan_routes(capabilities, ibus, |route| {
         route_allowed_by_policy(policy, route)
+    });
+    match route_plan.routes.iter().find(|route| {
+        matches!(
+            route.standing,
+            wayexpand_backend_selection::RouteStanding::Recommended
+                | wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
+        )
     }) {
         Some(route) => {
-            let contract = route.contract();
+            let contract = route.contract;
             SetupRecommendation {
                 backend: contract.setup_backend.clone(),
                 label: contract.label.clone(),
-                detail: contract.setup_detail.clone(),
+                detail: if route.standing
+                    == wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
+                {
+                    format!(
+                        "{}; authorize typing when the desktop asks, raw keyboard capture will stay off, then test an expansion",
+                        contract.setup_detail
+                    )
+                } else {
+                    contract.setup_detail.clone()
+                },
             }
         }
         None => SetupRecommendation {
@@ -159,7 +175,10 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
         "recommended" => Ok(recommended_setup_backend(capabilities, policy).backend),
         "maximum" => {
             if !capabilities.has_dev_input && !capabilities.dev_input_permission_required {
-                bail!("Maximum compatibility needs a detected, readable /dev/input keyboard. No permission-blocked input nodes were found; connect a keyboard and run `wayexpand doctor` again.")
+                if capabilities.dev_input_detection_incomplete {
+                    bail!("WX-EVDEV-DEVICE-DETECTION-INCOMPLETE: WayExpand could not identify an inaccessible input device using keyboard or seat metadata. It will not recommend changing permissions from incomplete information. Check `/sys/class/input` and `/run/udev/data`, then run `wayexpand doctor` again.")
+                }
+                bail!("Maximum compatibility needs a detected, readable keyboard on this seat. WayExpand could not confirm one, so it will not recommend changing permissions yet. Check the keyboard and device-metadata diagnosis with `wayexpand doctor`.")
             }
             if !wayexpand_backend_selection::raw_evdev_layout_available(
                 capabilities.compositor,
@@ -205,8 +224,7 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
             if !wayexpand_backend_selection::setup_backend_allowed_in(
                 policy,
                 "input-method",
-                capabilities.compositor,
-                capabilities.has_direct_libei_socket,
+                capabilities,
             ) {
                 let pass_through = wayexpand_backend_selection::input_method_pass_through_backend(
                     capabilities.compositor,
@@ -234,6 +252,7 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
                 route.standing,
                 wayexpand_backend_selection::RouteStanding::Available
                     | wayexpand_backend_selection::RouteStanding::Recommended
+                    | wayexpand_backend_selection::RouteStanding::RecommendedAfterAuthorization
                     | wayexpand_backend_selection::RouteStanding::RequiresConsent
             ) {
                 bail!(
@@ -353,7 +372,15 @@ pub(crate) fn configure_setup_backend(
                 )?;
             }
         }
-        _ => bail!("unknown setup backend {backend:?}; choose ibus, input-method, or evdev"),
+        "evdev-uinput" => {
+            println!("Advanced route: evdev capture with Linux uinput output.");
+            println!("Requirements: readable physical keyboards, writable /dev/uinput, and a live supported keyboard-layout snapshot.");
+            println!("This observes raw keyboard input globally, cannot identify password fields, and never replays output after a possibly partial write.");
+            crate::setup_ibus::configure_evdev_output_backend(Some("uinput"))?;
+        }
+        _ => bail!(
+            "unknown setup backend {backend:?}; choose ibus, input-method, evdev, or evdev-uinput"
+        ),
     }
     Ok(())
 }
@@ -371,6 +398,63 @@ pub(crate) fn require_evdev_consent(next_step: &str) -> Result<()> {
         )
     })?;
     require_evdev_consent_at(&marker, next_step)
+}
+
+/// Persist a user's explicit authorization for global raw keyboard capture.
+/// Callers must obtain consent separately; this helper only records that
+/// decision for the systemd unit's ConditionPathExists gate.
+pub(crate) fn record_evdev_consent() -> Result<()> {
+    let marker = evdev_consent_marker()
+        .ok_or_else(|| anyhow::anyhow!("WX-EVDEV-CONSENT-RECORD-FAILED: HOME is not set"))?;
+    record_evdev_consent_at(&marker)
+}
+
+fn record_evdev_consent_at(marker: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent = marker.parent().ok_or_else(|| {
+        anyhow::anyhow!("WX-EVDEV-CONSENT-RECORD-FAILED: consent path has no parent")
+    })?;
+    std::fs::create_dir_all(parent).map_err(|error| {
+        anyhow::anyhow!(
+            "WX-EVDEV-CONSENT-RECORD-FAILED: could not prepare consent directory: {error}"
+        )
+    })?;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    match options.open(marker) {
+        Ok(file) => {
+            file.sync_all().map_err(|error| {
+                anyhow::anyhow!(
+                    "WX-EVDEV-CONSENT-RECORD-FAILED: could not persist consent: {error}"
+                )
+            })?;
+            std::fs::File::open(parent)
+                .and_then(|directory| directory.sync_all())
+                .map_err(|error| {
+                    anyhow::anyhow!("WX-EVDEV-CONSENT-RECORD-FAILED: could not persist consent directory: {error}")
+                })?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(marker).map_err(|error| {
+                anyhow::anyhow!(
+                    "WX-EVDEV-CONSENT-RECORD-FAILED: could not inspect existing consent: {error}"
+                )
+            })?;
+            if !metadata.file_type().is_file()
+                || metadata.uid() != unsafe { libc::getuid() }
+                || metadata.mode() & 0o077 != 0
+            {
+                anyhow::bail!("WX-EVDEV-CONSENT-RECORD-FAILED: existing consent marker is not a private file owned by this user");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            anyhow::bail!("WX-EVDEV-CONSENT-RECORD-FAILED: could not record consent: {error}")
+        }
+    }
 }
 
 fn require_evdev_consent_at(marker: &Path, next_step: &str) -> Result<()> {
@@ -420,6 +504,39 @@ fn verify_route_trial_with_confirmation(
             }
         }
     }
+}
+
+/// Bind successful insertion evidence to the exact daemon and effective
+/// configuration that remain active through the user-visible test.
+fn verify_route_trial_bound(
+    trigger: &str,
+    expected: &crate::setup_service::ExpectedSetupRoute,
+    verify: impl FnOnce(&str) -> Result<crate::commands::debug::DesktopTestResult>,
+) -> Result<crate::setup_transaction::ServedRoute> {
+    let before_response = crate::doctor::status::read_daemon_status()
+        .context("could not identify the active route before its insertion test")?;
+    let before_status = wayexpand_core::DaemonStatus::parse(&before_response);
+    if !crate::setup_service::committed_route_matches(&before_status, expected) {
+        bail!("the active route changed before insertion testing; the previous route remains available");
+    }
+    let before =
+        crate::setup_transaction::ServedRoute::from_status(&before_status).ok_or_else(|| {
+            anyhow::anyhow!("the active daemon identity is incomplete before insertion testing")
+        })?;
+    verify_route_trial(trigger, verify)?;
+    let after_response = crate::doctor::status::read_daemon_status()
+        .context("could not identify the active route after its insertion test")?;
+    let after_status = wayexpand_core::DaemonStatus::parse(&after_response);
+    let after =
+        crate::setup_transaction::ServedRoute::from_status(&after_status).ok_or_else(|| {
+            anyhow::anyhow!("the active daemon identity is incomplete after insertion testing")
+        })?;
+    if !crate::setup_service::committed_route_matches(&after_status, expected)
+        || !before.same_test_runtime_as(&after)
+    {
+        bail!("the daemon or effective configuration changed during the insertion test; the route remains unverified and its previous-route rollback is available");
+    }
+    Ok(after)
 }
 
 /// The marker `wayexpand-evdev.service` requires through
@@ -506,6 +623,40 @@ fn start_route_service(
     test_trigger: Option<&str>,
     verify_insertion: bool,
 ) -> Result<()> {
+    start_route_service_inner(
+        service,
+        expected_source,
+        None,
+        test_trigger,
+        verify_insertion,
+        Vec::new(),
+    )
+}
+
+pub(crate) fn start_route_service_with_managed_backend(
+    service: &str,
+    expected_source: &str,
+    expected_backend: Option<&str>,
+    managed_changes: Vec<(PathBuf, Option<Vec<u8>>)>,
+) -> Result<()> {
+    start_route_service_inner(
+        service,
+        expected_source,
+        expected_backend,
+        None,
+        false,
+        managed_changes,
+    )
+}
+
+fn start_route_service_inner(
+    service: &str,
+    expected_source: &str,
+    expected_backend: Option<&str>,
+    test_trigger: Option<&str>,
+    verify_insertion: bool,
+    managed_changes: Vec<(PathBuf, Option<Vec<u8>>)>,
+) -> Result<()> {
     use crate::setup_transaction::{
         snapshot_route_services, CommitOutcome, RouteJournal, RouteTransaction, ServedRoute, Step,
     };
@@ -525,13 +676,32 @@ fn start_route_service(
         }
         previous_route = ServedRoute::from_status(&status);
     }
-    let expected = expected_setup_route(expected_source)?;
+    let expected = expected_setup_route_with_backend(expected_source, expected_backend)?;
     ensure_user_service_installed(service)?;
     let environment = crate::setup_service::plan_session_environment()?;
 
     let mut transaction =
         RouteTransaction::begin(RouteJournal::new(service, previous, previous_route))?;
+    let mut tested_route = None;
     let result = (|| {
+        if !managed_changes.is_empty() {
+            transaction.record_managed_files(&managed_changes)?;
+            for (path, contents) in &managed_changes {
+                if let Some(contents) = contents {
+                    crate::setup_transaction::write_managed_file(path, contents)?;
+                } else {
+                    match std::fs::remove_file(path) {
+                        Ok(()) => {
+                            std::fs::File::open(path.parent().expect("managed path has a parent"))?
+                                .sync_all()?
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            reload_user_units(service)?;
+        }
         if let Some(plan) = &environment {
             transaction.record_environment(&plan.previous)?;
             crate::setup_service::apply_environment_plan(plan)?;
@@ -569,13 +739,23 @@ fn start_route_service(
                 anyhow::anyhow!("no bundled harmless tutorial is available for the optional first-run insertion test; the previous route will be restored")
             })?;
             println!("The new route is ready. It will replace the previous route only after a real expansion is confirmed.");
-            verify_route_trial(trigger, crate::commands::debug::setup_desktop_test)
-                .context("restoring the previous route after an unverified setup trial")?;
+            tested_route = Some(
+                verify_route_trial_bound(
+                    trigger,
+                    &expected,
+                    crate::commands::debug::setup_desktop_test,
+                )
+                .context("restoring the previous route after an unverified setup trial")?,
+            );
         }
         Ok(())
     })();
     match result {
-        Ok(()) => match transaction.commit_for_route(&expected, !verify_insertion) {
+        Ok(()) => match transaction.commit_for_route(
+            &expected,
+            !verify_insertion,
+            tested_route.as_ref(),
+        ) {
             CommitOutcome::Committed => {
                 print_enabled(service);
                 Ok(())
@@ -603,6 +783,14 @@ fn start_route_service(
     }
 }
 
+const ROLLBACK_INCOMPLETE_GUIDANCE: &str = "WX-SETUP-ROLLBACK-INCOMPLETE-001: Do not switch routes again yet. Run `wayexpand setup --recover`, then `wayexpand doctor`. If recovery still fails, open Setup Recovery in WayExpand and share its diagnostic report.";
+
+fn rollback_incomplete_error(original: &anyhow::Error, rollback: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{original:#}; additionally, setup could not verify that all changes were undone: {rollback:#}. {ROLLBACK_INCOMPLETE_GUIDANCE}"
+    )
+}
+
 fn roll_back_cancelled(
     transaction: crate::setup_transaction::RouteTransaction,
     original: anyhow::Error,
@@ -613,7 +801,7 @@ fn roll_back_cancelled(
             Ok(crate::setup_transaction::RollbackOutcome::Restored) => Err(original).context(
                 "setup undid its changes: the previous WayExpand services and systemd user environment were restored",
             ),
-            Err(rollback) => bail!("{original:#}; additionally, setup could not fully undo its changes: {rollback:#}. Inspect `systemctl --user status` before retrying"),
+            Err(rollback) => Err(rollback_incomplete_error(&original, &rollback)),
         }
     }
 }
@@ -629,11 +817,20 @@ pub(crate) fn expected_setup_route_with_backend(
     expected_backend: Option<&str>,
 ) -> Result<crate::setup_service::ExpectedSetupRoute> {
     let capabilities = wayexpand_backend_selection::probe_capabilities();
+    expected_setup_route_for(source, &capabilities, expected_backend)
+}
+
+pub(crate) fn expected_setup_route_for(
+    source: &str,
+    capabilities: &wayexpand_backend_selection::Capabilities,
+    requested_output: Option<&str>,
+) -> Result<crate::setup_service::ExpectedSetupRoute> {
     let injection = match source {
         "input-method" => "input-method-v2",
-        "evdev" => expected_backend.unwrap_or_else(|| {
-            wayexpand_backend_selection::default_evdev_output(&capabilities).name()
-        }),
+        "evdev" => {
+            wayexpand_backend_selection::resolve_evdev_output(capabilities, requested_output)?
+                .name()
+        }
         _ => bail!("setup cannot resolve expected output for source {source:?}"),
     };
     let backend = wayexpand_backend_selection::injection_status_label(injection);
@@ -661,7 +858,8 @@ pub(crate) fn expected_setup_route_with_backend(
 #[cfg(test)]
 mod timeout_tests {
     use super::{
-        require_evdev_consent_at, setup_command_timeout, verify_route_trial, EVDEV_CONSENT_REQUIRED,
+        record_evdev_consent_at, require_evdev_consent_at, setup_command_timeout,
+        verify_route_trial, EVDEV_CONSENT_REQUIRED,
     };
     use std::time::Duration;
 
@@ -712,6 +910,26 @@ mod timeout_tests {
     }
 
     #[test]
+    fn explicit_raw_capture_consent_is_private_durable_and_idempotent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-consent-record-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        let marker = directory.join("wayexpand/evdev-sensitive-fields-ack");
+        record_evdev_consent_at(&marker).unwrap();
+        let metadata = std::fs::symlink_metadata(&marker).unwrap();
+        assert!(metadata.file_type().is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        record_evdev_consent_at(&marker).unwrap();
+        assert!(require_evdev_consent_at(&marker, "test setup").is_ok());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn setup_trial_commits_only_an_exactly_verified_result() {
         let mut received_trigger = None;
         verify_route_trial(";;hello", |trigger| {
@@ -755,5 +973,20 @@ mod timeout_tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("synthetic desktop test failure"));
+    }
+
+    #[test]
+    fn incomplete_setup_rollback_names_the_guided_recovery_path() {
+        let error = super::rollback_incomplete_error(
+            &anyhow::anyhow!("service start failed"),
+            &anyhow::anyhow!("old session environment could not be restored"),
+        );
+        let message = format!("{error:#}");
+        assert!(message.contains("service start failed"));
+        assert!(message.contains("old session environment could not be restored"));
+        assert!(message.contains("WX-SETUP-ROLLBACK-INCOMPLETE-001"));
+        assert!(message.contains("wayexpand setup --recover"));
+        assert!(message.contains("wayexpand doctor"));
+        assert!(!message.contains("systemctl"));
     }
 }

@@ -18,7 +18,11 @@ pub(crate) fn parse_args() -> Result<DaemonArgs> {
     let env_path = env::var_os("WAYEXPAND_CONFIG").map(PathBuf::from);
     let mut path = env_path.clone();
     let mut explicit_path = env_path.is_some();
-    let mut backend = env::var("WAYEXPAND_BACKEND").ok();
+    // A per-unit systemd drop-in uses an empty value to clear an older
+    // explicit backend choice when switching back to automatic selection.
+    let mut backend = env::var("WAYEXPAND_BACKEND")
+        .ok()
+        .filter(|backend| !backend.is_empty());
     let mut source = env::var("WAYEXPAND_SOURCE").ok();
     let mut control_only = source.as_deref() == Some("control");
     let mut allow_evdev_sensitive_fields = false;
@@ -41,7 +45,7 @@ pub(crate) fn parse_args() -> Result<DaemonArgs> {
         } else if argument == "--terminal-apps-only" {
             terminal_apps_only = true;
         } else if matches!(argument.as_str(), "--help" | "-h") {
-            println!("wayexpand-daemon {}\nusage: wayexpand-daemon [--source=stdin|control|input-method|evdev] [--backend=none|wlroots|libei] [--allow-evdev-sensitive-fields] [--terminal-apps-only] [config]", build_info::VERSION);
+            println!("wayexpand-daemon {}\nusage: wayexpand-daemon [--source=stdin|control|input-method|evdev] [--backend=none|wlroots|libei|uinput] [--allow-evdev-sensitive-fields] [--terminal-apps-only] [config]", build_info::VERSION);
             std::process::exit(0);
         } else if matches!(argument.as_str(), "--version" | "-V") {
             println!(

@@ -64,17 +64,11 @@ When using `--source=evdev --allow-evdev-sensitive-fields`:
 - **Result:** Text matching is NEVER suspended, even in password fields
 - **User experience:** A typo in a password field could trigger an expansion
 
-The optional IBus companion mode can restrict *matching* to IDs in
-`settings.raw_capture_apps` (and `settings.terminal_apps`) and make IBus yield
-matcher ownership in those same applications. This does not restrict what the
-evdev reader can observe: it still receives raw keyboard events globally, and
-it still cannot distinguish a password field inside an allowed browser.
-When IBus is active, `wayexpand setup --backend ibus --evdev-apps` enables the
-fallback only after IBus replacement has been verified. Existing evdev users
-can instead opt in with `wayexpand setup --backend evdev --evdev-apps --apply`.
-Both paths require the evdev consent marker and
-an explicit setup apply. Only the IBus companion path requires the preceding
-IBus insertion test.
+IBus and its app-scoped evdev companion are not currently enabled together:
+runtime ownership handoff is not atomic. Use IBus alone, or explicitly configure
+a standalone evdev route with `wayexpand setup --backend evdev --evdev-apps
+--apply`. The standalone route requires the evdev consent marker and explicit
+setup apply.
 
 **Security implications:**
 
@@ -137,20 +131,22 @@ systemctl --user enable --now wayexpand-input-method.service
 
 ### "I'm on KDE Plasma and need reliable keyboards"
 
-Use evdev only as an explicitly approved exception. The packaged user unit is
-disabled until you create a consent marker; this prevents a default fleet
-deployment from silently enabling raw keyboard capture. The marker is always
+Use evdev only as an explicitly approved exception. WayExpand never enables
+raw keyboard capture by default. The setup command can record the explicit
+consent after you accept its warning; the GUI provides the same confirmation.
+The marker is always
 `~/.config/wayexpand/evdev-sensitive-fields-ack`, even with a custom
 `XDG_CONFIG_HOME`, because systemd evaluates the unit's condition before any
 XDG environment applies; the installers, setup and doctor check the same
 path:
 
 ```bash
-install -d -m 0700 ~/.config/wayexpand
-install -m 0600 /dev/null ~/.config/wayexpand/evdev-sensitive-fields-ack
+wayexpand setup --mode maximum --apply --accept-raw-capture
 sudo ./scripts/install-evdev-permissions.sh --access=active-seat
-systemctl --user enable --now wayexpand-evdev.service
 ```
+
+Setup does not grant device permissions. It reports the next step if access
+to the active-seat keyboard has not been configured.
 
 The unit still requires `--allow-evdev-sensitive-fields` and therefore records
 the limitation in the service definition and journal. Accept that password
