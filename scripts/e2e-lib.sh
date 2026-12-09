@@ -743,6 +743,48 @@ second line"
         "$(status_field "$status" terminal_paste_last_failure)"
 }
 
+scenario_terminal_paste_shortcut() {
+    # Isolate the production libei modifier chord from WayExpand's clipboard
+    # lifetime. If this control fails, the target will receive Ctrl+V (0x16)
+    # instead of pasting, independent of expansion matching or ownership.
+    if ! command -v konsole >/dev/null 2>&1 || ! command -v wl-copy >/dev/null 2>&1; then
+        printf 'konsole or wl-copy is not installed'
+        return 2
+    fi
+    out="$case_dir/terminal.bin"
+    : >"$out"
+    recorder="$case_dir/record.sh"
+    printf '#!/bin/sh\nstty -icanon -echo min 1\nexec cat > "%s"\n' "$out" >"$recorder"
+    chmod +x "$recorder"
+    QT_QPA_PLATFORM=wayland konsole --nofork --separate -e "$recorder" \
+        >>"$case_dir/konsole.log" 2>&1 &
+    konsole_pid=$!
+    sink_pids="$sink_pids $konsole_pid"
+    sleep 4
+    kill -0 "$konsole_pid" 2>/dev/null || {
+        printf 'Konsole did not start: %s' "$(tail -n 1 "$case_dir/konsole.log" | cut -c 1-200)"
+        return 2
+    }
+    printf 'shortcut-paste-ok' | wl-copy --type='text/plain;charset=utf-8' \
+        2>>"$case_dir/clipboard.log" || return 2
+    # Konsole is the only application window in this scenario, so its
+    # terminal surface is the active target without a daemon focus tracker.
+    sleep 1
+    "$bin/wx-e2e-type" chord v ctrl shift >>"$case_dir/type.log" 2>&1 || return 2
+    expected=shortcut-paste-ok
+    expected_bytes=$(printf '%s' "$expected" | wc -c)
+    wait_until 30 file_has_at_least "$out" "$expected_bytes" || {
+        printf 'Ctrl+Shift+V did not paste the seeded text (received=%s bytes)' "$(wc -c <"$out")"
+        return 1
+    }
+    printf '%s' "$expected" >"$case_dir/expected.txt"
+    if ! cmp -s "$case_dir/expected.txt" "$out"; then
+        printf 'Ctrl+Shift+V inserted unexpected bytes (received=%s)' "$(wc -c <"$out")"
+        return 1
+    fi
+    printf 'Ctrl+Shift+V inserted the exact clipboard payload into Konsole'
+}
+
 scenario_browser_expansion_does_not_paste_stale_clipboard() {
     browser_short_trigger=';;h'
     browser_multiline_trigger=';;ml'

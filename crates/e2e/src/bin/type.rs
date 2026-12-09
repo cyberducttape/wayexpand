@@ -1,4 +1,5 @@
-//! `wx-e2e-type text TEXT` / `wx-e2e-type key NAME [COUNT]`
+//! `wx-e2e-type text TEXT` / `wx-e2e-type key NAME [COUNT]` /
+//! `wx-e2e-type chord KEY [ctrl|alt|shift|super ...]`
 //!
 //! Plays the user in the headless end-to-end tests: types TEXT, or presses a
 //! named key COUNT times, into the focused window through one of the
@@ -12,6 +13,8 @@
 //!   one named key that injector can send;
 //! - `xtest` (for X11) sends XTEST key events on `DISPLAY`, through the same
 //!   injector the daemon's `--backend=xtest` uses.
+//! The `chord` operation sends a modifier shortcut through that same output
+//! API, for example Ctrl+Shift+V in the KWin clipboard regression.
 //!
 //! With several layouts configured, the libei typist refuses (as the
 //! product does) unless `WX_E2E_ACTIVE_LAYOUT=GROUP:LAYOUTS:VARIANTS`
@@ -37,6 +40,7 @@ fn key_code(name: &str) -> Option<u32> {
         "Right" => 106,
         "End" => 107,
         "Delete" => 111,
+        "v" | "V" => 47,
         _ => return None,
     })
 }
@@ -184,6 +188,24 @@ fn main() -> Result<()> {
             }
             hold_key(&mut *injector, code, duration_ms).map_err(|error| error.to_string())
         }
+        [mode, name, modifier_names @ ..] if mode == "chord" => {
+            let Some(code) = key_code(name) else {
+                bail!("unknown chord key {name:?}");
+            };
+            let mut modifiers = Modifiers::default();
+            for modifier in modifier_names.iter().map(String::as_str) {
+                match modifier {
+                    "ctrl" => modifiers.ctrl = true,
+                    "alt" => modifiers.alt = true,
+                    "shift" => modifiers.shift = true,
+                    "super" => modifiers.super_key = true,
+                    _ => bail!("unknown chord modifier {modifier:?}"),
+                }
+            }
+            injector
+                .inject_key_with_modifiers(code, modifiers)
+                .map_err(|error| error.message)
+        }
         [mode, text] if mode == "keys" => text.chars().try_for_each(|character| {
             let code = ascii_key_code(character)
                 .ok_or_else(|| format!("unsupported test key {character:?}"))?;
@@ -202,7 +224,7 @@ fn main() -> Result<()> {
             (0..count).try_for_each(|_| injector.inject_key(code).map_err(|error| error.message))
         }
         _ => bail!(
-            "usage: wx-e2e-type text TEXT | keys ASCII | key NAME [COUNT] | hold NAME DURATION_MS"
+            "usage: wx-e2e-type text TEXT | keys ASCII | key NAME [COUNT] | hold NAME DURATION_MS | chord KEY [ctrl|alt|shift|super ...]"
         ),
     };
     let outcome = result.map_err(|message| anyhow::anyhow!("typing failed: {message}"));

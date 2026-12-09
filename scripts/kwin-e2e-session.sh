@@ -185,10 +185,20 @@ else
     # The headless regressions below check that the default short output limit
     # refuses before deletion, while an explicitly raised configured limit
     # can deliver a longer replacement to the test client.
+run_default_suite=0
+[ "$scenarios" = all ] && run_default_suite=1
 run_backend_conformance_suite output app-filter-follows-focus \
     unreachable-character-is-refused output-latency \
     paced-output-over-limit-refuses-before-erasing \
     paced-output-raised-limit-applies paced-refusal-preserves-follow-up-input \
     batched-stdin-lines-are-not-quarantined browser-expansion-does-not-paste-stale-clipboard \
     keystroke-route-refuses-without-consent
+if [ "$run_default_suite" -eq 1 ]; then
+    # Keep the raw paste-chord check in the ordinary KWin job. The
+    # password-clipboard scenario below exercises the same production path
+    # after trigger deletion, but this isolated case distinguishes a broken
+    # Ctrl+Shift+V chord from a clipboard ownership/lifetime failure.
+    scenarios=all
+    run_scenarios terminal-paste-shortcut
+fi
 fi
