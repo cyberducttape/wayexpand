@@ -1919,6 +1919,32 @@ mod tests {
     }
 
     #[test]
+    fn paste_phase_stays_before_dispatch_until_the_shortcut_boundary() {
+        let phase = AtomicU8::new(PasteDispatchPhase::BeforeDispatch as u8);
+        let mut delivery = PasteDeliveryState::default();
+
+        // Clipboard managers may read an offer while the trigger is being
+        // erased and focus is rechecked. That is before Ctrl+V is sent and
+        // must not create a false ambiguous-paste result.
+        assert_eq!(
+            delivery.note_complete_text_transfer(Instant::now(), PasteDispatchPhase::load(&phase)),
+            TransferAttribution::BeforeShortcut
+        );
+        assert!(!delivery.dispatch_window_unconfirmed());
+
+        super::super::mark_paste_dispatching(&phase);
+        assert_eq!(
+            PasteDispatchPhase::load(&phase),
+            PasteDispatchPhase::Dispatching
+        );
+        assert_eq!(
+            delivery.note_complete_text_transfer(Instant::now(), PasteDispatchPhase::load(&phase)),
+            TransferAttribution::DispatchWindow
+        );
+        assert!(delivery.dispatch_window_unconfirmed());
+    }
+
+    #[test]
     fn pipe_reads_stop_at_the_size_limit_and_deadline() {
         let (reader, mut writer) = std::io::pipe().unwrap();
         writer.write_all(b"copied text").unwrap();

@@ -393,7 +393,7 @@ impl PasteInjector {
         let terminal = policy.terminal;
         let modifiers = paste_shortcut_modifiers(planned);
         LAST_STAGE.store(0, Ordering::Relaxed);
-        let outcome = paste_text(text, policy.allow_clipboard_loss, || {
+        let outcome = paste_text(text, policy.allow_clipboard_loss, |dispatch_phase| {
             // `paste_text` calls this only after both publication and a
             // compositor sync confirmed that the temporary offer is current.
             LAST_STAGE.store(1, Ordering::Relaxed);
@@ -468,6 +468,7 @@ impl PasteInjector {
                     failure_code(failure),
                 ));
             }
+            crate::clipboard::mark_paste_dispatching(dispatch_phase);
             if let Err(error) = inner.inject_key_with_modifiers(KEY_V, modifiers) {
                 LAST_FAILURE.store(15, Ordering::Relaxed);
                 tracing::warn!(stage = "paste_key", "paste key was not accepted");

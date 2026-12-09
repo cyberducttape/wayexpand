@@ -55,6 +55,13 @@ pub(crate) enum PasteOutcome {
     ClipboardUncertain(&'static str),
 }
 
+pub(crate) fn mark_paste_dispatching(phase: &AtomicU8) {
+    phase.store(
+        data_control::PasteDispatchPhase::Dispatching as u8,
+        Ordering::Release,
+    );
+}
+
 /// Put `text` on the clipboard, call `press_paste` to send the paste key
 /// once it is offered, and wait for a complete text transfer to a clipboard
 /// reader. This cannot prove that the intended application inserted it.
@@ -65,7 +72,7 @@ pub(crate) enum PasteOutcome {
 pub(crate) fn paste_text<E>(
     text: &str,
     allow_clipboard_loss: bool,
-    press_paste: impl FnOnce() -> Result<(), E>,
+    press_paste: impl FnOnce(&AtomicU8) -> Result<(), E>,
 ) -> Result<PasteOutcome, E> {
     // A session that has not restored the clipboard yet still offers its
     // snippet. Starting another now would save that snippet as the
@@ -234,11 +241,10 @@ pub(crate) fn paste_text<E>(
             return Ok(preparation_timeout_outcome(true));
         }
     }
-    paste_dispatch_phase.store(
-        data_control::PasteDispatchPhase::Dispatching as u8,
-        Ordering::Release,
-    );
-    if let Err(error) = press_paste() {
+    // The callback marks Dispatching at the actual paste-key boundary. Work
+    // before that point (trigger erasure and focus checks) can cause clipboard
+    // managers to prefetch, which must not be mistaken for a paste request.
+    if let Err(error) = press_paste(&paste_dispatch_phase) {
         let _ = commands.send(data_control::PasteCommand::Abort);
         *previous = Some(events);
         return Err(error);
