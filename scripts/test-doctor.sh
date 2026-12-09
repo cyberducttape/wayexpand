@@ -50,17 +50,34 @@ printf '%s\n' \
     'replacement = "ok"' >"$config_path"
 chmod 0600 "$config_path"
 
-if WAYEXPAND_CONFIG="$config_path" \
+if ! WAYEXPAND_CONFIG="$config_path" \
     "$project_dir/target/debug/wayexpand" doctor >"$test_root/valid.out" 2>&1; then
-    :
+    printf '%s\n' 'doctor rejected a valid headless installation' >&2
+    cat "$test_root/valid.out" >&2
+    exit 1
 fi
-# A valid configuration can still produce an unhealthy result when the test
-# host has no usable compositor path; inspect the diagnostics separately.
 if ! grep -F 'Config validation: OK' "$test_root/valid.out" >/dev/null; then
     printf '%s\n' 'doctor did not validate the isolated configuration; output:' >&2
     cat "$test_root/valid.out" >&2
     exit 1
 fi
+grep -F 'Desktop route readiness: NOT EVALUATED' "$test_root/valid.out" >/dev/null
+if ! WAYEXPAND_CONFIG="$config_path" \
+    "$project_dir/target/debug/wayexpand" doctor --json \
+    >"$test_root/headless.json" 2>"$test_root/headless.err"; then
+    printf '%s\n' 'JSON doctor rejected an installation with no active graphical session' >&2
+    cat "$test_root/headless.json" >&2
+    exit 1
+fi
+python3 - "$test_root/headless.json" <<'PY'
+import json
+import sys
+
+report = json.load(open(sys.argv[1], encoding="utf-8"))
+assert report["installation"]["healthy"] is True, report["installation"]
+assert report["graphical_session"]["state"] == "not_active", report["graphical_session"]
+assert report["runtime_readiness"] == "not_evaluated_no_graphical_session", report
+PY
 
 WAYEXPAND_CONFIG="$config_path" "$project_dir/target/debug/wayexpand" doctor --json \
     >"$test_root/doctor.json" 2>"$test_root/doctor.stderr" || :

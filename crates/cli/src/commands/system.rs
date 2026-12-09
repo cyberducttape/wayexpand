@@ -1049,8 +1049,40 @@ pub(crate) fn doctor_command(args: Args) -> Result<()> {
     println!("Session: {}", session_description());
     println!("Feature limits: WayExpand does not observe another IME's active preedit; commit or cancel composition before typing a trigger. Local dead-key/Compose guards and committed-Unicode support depend on the selected route. App-filter window tracking requires KWin or the WayExpand GNOME Shell extension and fails closed when unavailable.");
     let config_ok = print_config_diagnostics(&config_path);
-    let control_socket_ok = print_control_socket_diagnostics();
-    let output_ok = crate::doctor::status::print_output_health_diagnostics();
+    let graphical_session_available = crate::doctor::backends::display_session_available();
+    // Check only whether a status socket path exists here. Do not connect to
+    // it until print_control_socket_diagnostics has validated its owner and
+    // permissions; otherwise a malicious socket could receive the probe.
+    let explicit_control_socket = std::env::var_os("WAYEXPAND_SOCKET");
+    let control_socket_path = explicit_control_socket
+        .clone()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join("wayexpand.sock"))
+        });
+    let daemon_socket_present = control_socket_path
+        .as_deref()
+        .is_some_and(|path| fs::symlink_metadata(path).is_ok());
+    let live_route_checks_applicable =
+        graphical_session_available || daemon_socket_present || explicit_control_socket.is_some();
+    let control_socket_ok = if live_route_checks_applicable {
+        print_control_socket_diagnostics()
+    } else {
+        println!(
+            "Control socket readiness: NOT EVALUATED (no graphical session or running daemon)."
+        );
+        true
+    };
+    let output_ok = if live_route_checks_applicable && control_socket_ok {
+        crate::doctor::status::print_output_health_diagnostics()
+    } else {
+        if live_route_checks_applicable {
+            println!("Output readiness: NOT EVALUATED (control socket did not pass ownership and permission checks).");
+        } else {
+            println!("Output readiness: NOT EVALUATED (no graphical session or running daemon).");
+        }
+        true
+    };
     let policy_ok = print_policy_diagnostics();
     let broker_ok = print_broker_diagnostics(
         Config::load_read_only(&config_path)
