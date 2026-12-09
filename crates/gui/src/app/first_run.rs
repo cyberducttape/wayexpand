@@ -1634,6 +1634,31 @@ impl GuiApp {
                                 RichText::new(self.strings.first_run_test_needs_snippet())
                                     .color(palette.muted),
                             );
+                            if test_snippet_save_pending {
+                                ui.label(
+                                    RichText::new(self.strings.status_saving())
+                                        .color(palette.muted),
+                                );
+                            } else if test_snippet_save_failed {
+                                if theme::primary_button(ui, palette, self.strings.retry_save())
+                                    .clicked()
+                                {
+                                    self.retry_failed_save();
+                                }
+                            } else if onboarding_library_full {
+                                ui.colored_label(
+                                    palette.warning,
+                                    self.strings.onboarding_snippet_capacity_reached(),
+                                );
+                            } else if theme::primary_button(
+                                ui,
+                                palette,
+                                self.strings.create_test_snippet(),
+                            )
+                            .clicked()
+                            {
+                                self.create_test_snippet();
+                            }
                         } else if !route_ready && quick_picker_available {
                             let guidance = if no_automatic_route {
                                 self.strings.first_run_test_route_unavailable()

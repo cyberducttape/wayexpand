@@ -5821,6 +5821,53 @@ fn first_run_test_dialog_explains_the_switch_and_drops_advanced_sections() {
 }
 
 #[test]
+fn first_run_test_step_offers_to_create_its_harmless_snippet() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-first-run-missing-test-snippet-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.language = Language::English;
+    app.strings.set_language(Language::English);
+    app.config.expansion.clear();
+    app.onboarding_visible = true;
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let frame = run_gui_test_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 1200.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let palette = Palette::for_pack(app.colorpack, app.dark_mode);
+            app.render_first_run(ui, &palette);
+        },
+    );
+    let semantics = format!(
+        "{:?}",
+        frame.platform_output.accesskit_update.unwrap().nodes
+    );
+    assert!(
+        semantics.contains(app.strings.first_run_test_needs_snippet()),
+        "the test step should explain why verification is unavailable: {semantics}"
+    );
+    assert!(
+        semantics
+            .matches(app.strings.create_test_snippet())
+            .count()
+            >= 2,
+        "the harmless test snippet should be creatable from both the library and test steps: {semantics}"
+    );
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn writing_a_first_snippet_returns_to_the_guide() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-first-run-new-snippet-{}.toml",
