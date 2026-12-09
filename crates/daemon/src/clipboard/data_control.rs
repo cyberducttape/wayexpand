@@ -1108,6 +1108,9 @@ pub(super) fn paste_session(
                             ClipboardTransfer::Complete { .. } => {
                                 let attribution = delivery
                                     .note_complete_text_transfer(Instant::now(), dispatch_phase);
+                                if attribution == TransferAttribution::DispatchWindow {
+                                    super::note_dispatch_window_transfer();
+                                }
                                 let timing = match attribution {
                                     TransferAttribution::BeforeShortcut
                                     | TransferAttribution::Unrelated => None,

@@ -196,6 +196,9 @@ pub(crate) struct PasteTotals {
     /// Complete clipboard reads observed after the paste shortcut. Wayland
     /// does not establish that the reader was the focused application.
     pub(crate) pasted: u64,
+    /// Complete reads captured before the post-dispatch ordering barrier; the
+    /// requesting client cannot be distinguished from a clipboard manager.
+    pub(crate) dispatch_window_transfers: u64,
     /// Pastes that could not start and were typed instead.
     pub(crate) fallbacks: u64,
     /// Paste keys pressed that no application answered by reading the
@@ -208,6 +211,7 @@ pub(crate) struct PasteTotals {
 pub(crate) fn totals() -> PasteTotals {
     PasteTotals {
         pasted: PASTED.load(Ordering::Relaxed),
+        dispatch_window_transfers: crate::clipboard::dispatch_window_transfers_total(),
         fallbacks: FALLBACKS.load(Ordering::Relaxed),
         unread: UNREAD.load(Ordering::Relaxed),
         last_failure: failure_code(LAST_FAILURE.load(Ordering::Relaxed)).unwrap_or("none"),

@@ -35,6 +35,7 @@ struct DaemonRoute {
     terminal_paste_destination: Option<String>,
     terminal_paste_last_stage: Option<String>,
     terminal_paste_last_failure: Option<String>,
+    terminal_paste_dispatch_window_transfers: Option<u64>,
     enabled_expansions: Option<usize>,
 }
 
@@ -85,6 +86,9 @@ fn daemon_route(status: &DaemonStatus) -> Option<DaemonRoute> {
             .field("terminal_paste_last_failure")
             .filter(|failure| *failure != "none")
             .map(str::to_owned),
+        terminal_paste_dispatch_window_transfers: status
+            .field("terminal_paste_dispatch_window_transfers_total")
+            .and_then(|count| count.parse::<u64>().ok()),
         enabled_expansions: status
             .field("config_enabled_expansions")
             .and_then(|count| count.parse::<usize>().ok()),
@@ -697,6 +701,7 @@ fn report_json(
             "terminal_paste_mode": route.terminal_paste_mode.as_deref(),
             "terminal_paste_destination": route.terminal_paste_destination.as_deref(),
             "terminal_paste_last_stage": route.terminal_paste_last_stage.as_deref(),
+            "terminal_paste_dispatch_window_transfers_total": route.terminal_paste_dispatch_window_transfers,
             "terminal_paste_target_insertion": "not_observable",
             "last_outcome": match verdict {
                 Verdict::LastStopped(kind) => Some(kind.code()),
@@ -1084,6 +1089,13 @@ fn print_report(
         );
         if let Some(stage) = paste_stage_description(route) {
             println!("  Last paste progress: {stage}.");
+        }
+        if let Some(count) = route.terminal_paste_dispatch_window_transfers {
+            if count > 0 {
+                println!(
+                    "  Clipboard reads during paste dispatch: {count} (the requesting application cannot be identified)."
+                );
+            }
         }
         if input_method.is_some() || scope_guidance.is_some() {
             // The IBus finding is the primary diagnosis when the other route
@@ -1662,6 +1674,7 @@ mod tests {
             terminal_paste_destination: Some("listed_terminal".into()),
             terminal_paste_last_stage: None,
             terminal_paste_last_failure: None,
+            terminal_paste_dispatch_window_transfers: None,
             enabled_expansions: Some(282),
         }
     }
@@ -1801,6 +1814,7 @@ mod tests {
             terminal_paste_destination: Some("none".into()),
             terminal_paste_last_stage: None,
             terminal_paste_last_failure: None,
+            terminal_paste_dispatch_window_transfers: Some(2),
             enabled_expansions: None,
         };
         let value = report_json(
@@ -1817,6 +1831,10 @@ mod tests {
         assert!(value["diagnosis"]["next_action"].is_string());
         assert_eq!(value["diagnosis"]["application_delivery_verified"], false);
         assert_eq!(value["daemon"]["last_outcome"], "interrupted_by_typing");
+        assert_eq!(
+            value["daemon"]["terminal_paste_dispatch_window_transfers_total"],
+            2
+        );
         assert_eq!(
             value["daemon"]["recent"][0]["outcome"],
             "interrupted_by_typing"

@@ -62,6 +62,16 @@ pub(crate) fn mark_paste_dispatching(phase: &AtomicU8) {
     );
 }
 
+static DISPATCH_WINDOW_TRANSFERS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_dispatch_window_transfer() {
+    DISPATCH_WINDOW_TRANSFERS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn dispatch_window_transfers_total() -> u64 {
+    DISPATCH_WINDOW_TRANSFERS.load(Ordering::Relaxed)
+}
+
 /// Put `text` on the clipboard, call `press_paste` to send the paste key
 /// once it is offered, and wait for a complete text transfer to a clipboard
 /// reader. This cannot prove that the intended application inserted it.
