@@ -570,22 +570,40 @@ second line"
             secret_pid=$!
             sink_pids="$sink_pids $secret_pid"
         fi
+        # Clipboard-manager activity can outlive the previous iteration and
+        # disturb KWin's activation ordering. Reassert the destination for
+        # every transaction rather than treating the first focus as stable
+        # across clipboard-owner changes.
+        activate org.kde.konsole || {
+            printf 'attempt %s: could not refocus Konsole after seeding the clipboard' "$iteration"
+            return 2
+        }
         wait_until 30 session_clipboard_types_include x-kde-passwordManagerHint || {
             printf 'attempt %s: could not seed a password-manager clipboard selection' "$iteration"
             return 2
         }
+        if ! wait_until 20 focused_app_is org.kde.konsole; then
+            focused=$("$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null || true)
+            printf 'attempt %s: Konsole was not the confirmed focused destination before input (%s)' \
+                "$iteration" "$(printf '%s' "$focused" | cut -c 1-240)"
+            return 1
+        fi
+        if ! wait_until 20 terminal_paste_active; then
+            status=$(daemon_status 2>/dev/null || true)
+            printf '%s\n' "$status" >"$case_dir/status-before-attempt-$iteration.txt"
+            printf 'attempt %s: terminal paste mode did not become active after Konsole focus (mode=%s destination=%s failure=%s)' \
+                "$iteration" \
+                "$(status_field "$status" terminal_paste)" \
+                "$(status_field "$status" terminal_paste_destination)" \
+                "$(status_field "$status" terminal_paste_last_failure)"
+            return 1
+        fi
         status=$(daemon_status 2>/dev/null || true)
         printf '%s\n' "$status" >"$case_dir/status-before-attempt-$iteration.txt"
         if ! printf '%s\n' "$status" | grep -Fxq 'terminal_paste=multiline'; then
             printf 'attempt %s: terminal paste mode was not active before input (mode=%s)' \
                 "$iteration" \
                 "$(printf '%s\n' "$status" | sed -n 's/^terminal_paste=//p')"
-            return 1
-        fi
-        if ! wait_until 20 focused_app_is org.kde.konsole; then
-            focused=$("$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null || true)
-            printf 'attempt %s: Konsole was not the confirmed focused destination before input (%s)' \
-                "$iteration" "$(printf '%s' "$focused" | cut -c 1-240)"
             return 1
         fi
         output_before=$(wc -c <"$out")
