@@ -208,12 +208,17 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
     let failure_hint = selected_ibus_has_problem
         .then(|| selected_ibus_problem_hint(&ibus_route))
         .flatten();
-    let healthy = config_ok
-        && policy_ok
-        && display_session_available()
+    let graphical_session_available = display_session_available();
+    let installation_healthy = installation_health(
+        config_ok,
+        policy_ok,
+        broker["healthy"].as_bool().unwrap_or(false),
+        cleanup_degraded,
+    );
+    let healthy = installation_healthy
+        && graphical_session_available
         && (selection_ok || setup_recommendation["ready"].as_bool().unwrap_or(false))
         && socket_valid
-        && broker["healthy"].as_bool().unwrap_or(false)
         && daemon["output"]["health"].as_str() != Some("stalled")
         && daemon["insertion"]["assurance"].as_str() != Some("blocked")
         && !selected_ibus_has_problem
@@ -223,6 +228,32 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
         "wayexpand_commit": build_info::COMMIT,
         "desktop": live_capabilities.compositor.name(),
         "healthy": healthy,
+        "installation": {
+            "healthy": installation_healthy,
+            "config_valid": config_ok,
+            "policy_valid": policy_ok,
+            "detail": if installation_healthy {
+                "installation and policy are valid; inspect desktop session and route readiness separately"
+            } else if !config_ok {
+                "configuration is invalid"
+            } else if !policy_ok {
+                "organization policy could not be validated"
+            } else if cleanup_degraded {
+                "command cleanup is degraded"
+            } else {
+                "a required installation component is unhealthy"
+            },
+        },
+        "graphical_session": {
+            "available": graphical_session_available,
+            "state": if graphical_session_available { "available" } else { "not_active" },
+            "required_for_live_capture": true,
+            "detail": if graphical_session_available {
+                "a graphical display is available for live route probes"
+            } else {
+                "no graphical display is active; this is a session limitation, not proof of a broken installation"
+            },
+        },
         "wayland": std::env::var_os("WAYLAND_DISPLAY").is_some(),
         "config": {
             "path": path,
@@ -278,6 +309,15 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
     crate::commands::make_report_actions_runnable(&mut report);
     println!("{}", serde_json::to_string(&report)?);
     Ok((healthy, failure_hint))
+}
+
+fn installation_health(
+    config_valid: bool,
+    policy_valid: bool,
+    broker_healthy: bool,
+    cleanup_degraded: bool,
+) -> bool {
+    config_valid && policy_valid && broker_healthy && !cleanup_degraded
 }
 
 fn route_plan_entry(planned: &wayexpand_backend_selection::PlannedRoute) -> serde_json::Value {
@@ -549,8 +589,17 @@ pub(crate) fn production_readiness(daemon: &serde_json::Value) -> serde_json::Va
 
 #[cfg(test)]
 mod tests {
-    use super::{route_plan_entry, selected_ibus_has_problem};
+    use super::{installation_health, route_plan_entry, selected_ibus_has_problem};
     use serde_json::json;
+
+    #[test]
+    fn headless_session_does_not_change_installation_health() {
+        assert!(installation_health(true, true, true, false));
+        assert!(!installation_health(false, true, true, false));
+        assert!(!installation_health(true, false, true, false));
+        assert!(!installation_health(true, true, false, false));
+        assert!(!installation_health(true, true, true, true));
+    }
 
     #[test]
     fn doctor_route_contract_does_not_call_signal_emission_application_verification() {
