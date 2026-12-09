@@ -578,6 +578,10 @@ impl PasteInjector {
                 LAST_STAGE.store(4, Ordering::Relaxed);
                 UNREAD.fetch_add(1, Ordering::Relaxed);
                 LAST_FAILURE.store(23, Ordering::Relaxed);
+                tracing::warn!(
+                    terminal,
+                    "no complete clipboard text transfer was observed after the paste shortcut"
+                );
                 Err(annotate_failure(InjectorError {
                 backend: name,
                     message: format!(
@@ -591,6 +595,11 @@ impl PasteInjector {
                 LAST_STAGE.store(5, Ordering::Relaxed);
                 UNREAD.fetch_add(1, Ordering::Relaxed);
                 LAST_FAILURE.store(24, Ordering::Relaxed);
+                tracing::warn!(
+                    terminal,
+                    transfer = ?transfer,
+                    "clipboard text transfer ended before all bytes were delivered"
+                );
                 Err(annotate_failure(InjectorError {
                     backend: name,
                     message: format!(
@@ -602,6 +611,10 @@ impl PasteInjector {
             PasteOutcome::TransferUnattributed => {
                 LAST_STAGE.store(7, Ordering::Relaxed);
                 LAST_FAILURE.store(26, Ordering::Relaxed);
+                tracing::debug!(
+                    terminal,
+                    "clipboard text was fully read during dispatch but could not be attributed to the target"
+                );
                 Err(annotate_failure(InjectorError {
                     backend: name,
                     message: "clipboard data was completely read during paste dispatch, but Wayland cannot identify whether the focused application or a clipboard manager requested it; inspect the target before retrying".into(),
@@ -611,6 +624,7 @@ impl PasteInjector {
             PasteOutcome::ClipboardUncertain(reason) => {
                 LAST_STAGE.store(6, Ordering::Relaxed);
                 LAST_FAILURE.store(25, Ordering::Relaxed);
+                tracing::warn!(terminal, reason, "clipboard paste transaction is uncertain");
                 Err(annotate_failure(InjectorError {
                     backend: name,
                     message: format!(

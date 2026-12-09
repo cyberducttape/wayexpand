@@ -259,7 +259,10 @@ impl Dispatch<ExtDataControlSourceV1, SourceTag> for State {
                     .map(|phase| PasteDispatchPhase::load(phase))
                     .unwrap_or(PasteDispatchPhase::BeforeDispatch),
             },
-            ext_data_control_source_v1::Event::Cancelled => SourceEvent::Cancelled,
+            ext_data_control_source_v1::Event::Cancelled => {
+                tracing::trace!(source = ?tag, "clipboard data source was cancelled");
+                SourceEvent::Cancelled
+            }
             _ => return,
         };
         if *tag == SourceTag::Paste && matches!(&event, SourceEvent::Cancelled) {
@@ -429,6 +432,19 @@ pub(super) fn read(deadline: Instant, max_bytes: usize) -> NativeRead {
 /// Asks KDE's Klipper (and compatible clipboard managers) not to record the
 /// offered text in clipboard history: snippets can be private.
 const SECRET_HINT_TYPE: &str = "x-kde-passwordManagerHint";
+
+/// Content-free clipboard representation category for trace diagnostics.
+/// Never include arbitrary MIME names or payload data in logs.
+fn clipboard_mime_class(mime_type: &str) -> &'static str {
+    if mime_type == SECRET_HINT_TYPE {
+        "secret-hint"
+    } else if TEXT_TYPES.contains(&mime_type) {
+        "text"
+    } else {
+        "other"
+    }
+}
+
 /// Largest previous clipboard text that is saved and restored after a paste.
 const MAX_RESTORE_BYTES: usize = 4 * 1024 * 1024;
 /// Keep serving after a complete clipboard read because clipboard managers
@@ -1104,14 +1120,33 @@ pub(super) fn paste_session(
                     } else {
                         text.as_bytes()
                     };
+                    let mime_class = clipboard_mime_class(&mime_type);
+                    tracing::trace!(
+                        source = ?tag,
+                        mime_class,
+                        dispatch_phase = ?dispatch_phase,
+                        "clipboard offer request received"
+                    );
                     let request_deadline =
                         (Instant::now() + PASTE_WRITE_TIMEOUT).min(transaction_deadline);
                     let transfer = write_all_with_deadline(fd, payload, request_deadline);
+                    tracing::trace!(
+                        source = ?tag,
+                        mime_class,
+                        dispatch_phase = ?dispatch_phase,
+                        transfer = ?transfer,
+                        "clipboard offer response completed"
+                    );
                     if mime_type != SECRET_HINT_TYPE {
                         match transfer {
                             ClipboardTransfer::Complete { .. } => {
                                 let attribution = delivery
                                     .note_complete_text_transfer(Instant::now(), dispatch_phase);
+                                tracing::trace!(
+                                    ?attribution,
+                                    dispatch_phase = ?dispatch_phase,
+                                    "complete clipboard text transfer classified"
+                                );
                                 if attribution == TransferAttribution::DispatchWindow {
                                     super::note_dispatch_window_transfer();
                                     let _ = events.send(PasteEvent::DispatchWindowTransfer);
@@ -2100,6 +2135,16 @@ mod tests {
             "text/plain;charset=utf-8".to_owned(),
             "image/png".to_owned(),
         ]));
+    }
+
+    #[test]
+    fn clipboard_mime_diagnostics_use_only_fixed_content_free_classes() {
+        assert_eq!(clipboard_mime_class("text/plain;charset=utf-8"), "text");
+        assert_eq!(clipboard_mime_class(SECRET_HINT_TYPE), "secret-hint");
+        assert_eq!(
+            clipboard_mime_class("application/x-private-user-value"),
+            "other"
+        );
     }
 
     #[test]
