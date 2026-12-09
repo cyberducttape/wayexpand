@@ -199,15 +199,33 @@ EOF
 activate_browser_window() {
     script="$case_dir/activate-browser.js"
     cat >"$script" <<'EOF'
-var windows = workspace.windowList();
-var target = windows.filter((window) =>
-    /chrome|chromium/i.test(`${window.resourceClass || ""} ${window.desktopFileName || ""}`)
-    || /^WX-(READY|SHORT-|MULTILINE-)/.test(window.caption || "")
-).pop();
+var windows = [];
+var target = null;
 var activationTimer = null;
 var activationAttempts = 0;
 function activateBrowserTarget() {
-    if (!target || target.active === true || activationAttempts >= 100) {
+    windows = workspace.windowList();
+    target = windows.filter((window) =>
+        /chrome|chromium/i.test(`${window.resourceClass || ""} ${window.desktopFileName || ""}`)
+        || /^WX-(READY|SHORT-|MULTILINE-)/.test(window.caption || "")
+    ).pop();
+    if (target && target.active === true) {
+        if (activationTimer) activationTimer.stop();
+        console.log("WayExpand browser activation result", JSON.stringify({
+            found: true,
+            caption: target.caption,
+            active: true,
+            attempts: activationAttempts,
+            activeCaption: workspace.activeWindow ? workspace.activeWindow.caption : "",
+        }));
+        return;
+    }
+    activationAttempts += 1;
+    if (target) {
+        if (typeof target.activate === "function") target.activate();
+        workspace.activeWindow = target;
+    }
+    if (activationAttempts >= 200) {
         if (activationTimer) activationTimer.stop();
         console.log("WayExpand browser activation result", JSON.stringify({
             found: !!target,
@@ -215,27 +233,17 @@ function activateBrowserTarget() {
             active: target ? target.active === true : false,
             attempts: activationAttempts,
             activeCaption: workspace.activeWindow ? workspace.activeWindow.caption : "",
+            captions: windows.map((window) => window.caption),
         }));
-        return;
     }
-    activationAttempts += 1;
-    if (typeof target.activate === "function") target.activate();
-    workspace.activeWindow = target;
 }
-if (target) {
-    activateBrowserTarget();
-    if (target.active !== true && typeof QTimer !== "undefined") {
-        activationTimer = new QTimer();
-        activationTimer.interval = 100;
-        activationTimer.timeout.connect(activateBrowserTarget);
-        activationTimer.start();
-    }
-} else {
-    console.log("WayExpand browser activation result", JSON.stringify({
-        found: false,
-        captions: windows.map((window) => window.caption),
-    }));
+if (typeof QTimer !== "undefined") {
+    activationTimer = new QTimer();
+    activationTimer.interval = 100;
+    activationTimer.timeout.connect(activateBrowserTarget);
+    activationTimer.start();
 }
+activateBrowserTarget();
 EOF
     activate_seq=$((${activate_seq:-0} + 1))
     plugin="wx-e2e-browser-$$-$activate_seq"
@@ -245,7 +253,7 @@ EOF
     [ -n "$id" ] && [ "$id" -ge 0 ] || return 1
     gdbus call --session --dest org.kde.KWin --object-path /Scripting \
         --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log" || return 1
-    if wait_until 10 browser_is_focused; then
+    if wait_until 20 browser_is_focused; then
         gdbus call --session --dest org.kde.KWin --object-path /Scripting \
             --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
             2>>"$case_dir/kwin-script.log" || return 1
