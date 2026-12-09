@@ -68,6 +68,10 @@ e2e_input_source=stdin
 
 for session in kwin sway hyprland cosmic labwc niri wayfire; do
     path="$project_dir/scripts/${session}-e2e-session.sh"
+    sh -n "$path" || {
+        printf '%s has invalid POSIX shell syntax\n' "$path" >&2
+        exit 1
+    }
     grep -F 'run_backend_conformance_suite output' "$path" >/dev/null || {
         printf '%s does not run the shared output profile\n' "$session" >&2
         exit 1
