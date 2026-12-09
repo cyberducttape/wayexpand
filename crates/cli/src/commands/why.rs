@@ -33,6 +33,7 @@ struct DaemonRoute {
     window_process_identity_state: Option<String>,
     terminal_paste_mode: Option<String>,
     terminal_paste_destination: Option<String>,
+    terminal_paste_last_stage: Option<String>,
     terminal_paste_last_failure: Option<String>,
     enabled_expansions: Option<usize>,
 }
@@ -79,6 +80,7 @@ fn daemon_route(status: &DaemonStatus) -> Option<DaemonRoute> {
         terminal_paste_destination: status
             .field("terminal_paste_destination")
             .map(str::to_owned),
+        terminal_paste_last_stage: status.field("terminal_paste_last_stage").map(str::to_owned),
         terminal_paste_last_failure: status
             .field("terminal_paste_last_failure")
             .filter(|failure| *failure != "none")
@@ -146,6 +148,23 @@ fn paste_destination_description(route: &DaemonRoute) -> &'static str {
         Some("scoped_application") => "clipboard paste applies to a configured capture app",
         Some("none") => "clipboard paste is not active for the current focus",
         _ => "clipboard paste destination is unknown",
+    }
+}
+
+fn paste_stage_description(route: &DaemonRoute) -> Option<&'static str> {
+    match route.terminal_paste_last_stage.as_deref()? {
+        "clipboard_published" => Some("clipboard offer published; paste shortcut not confirmed"),
+        "paste_shortcut_dispatched" => Some("paste shortcut sent; clipboard read not observed"),
+        "clipboard_transfer_observed" => {
+            Some("clipboard read completed; destination insertion unverified")
+        }
+        "clipboard_transfer_unobserved" => {
+            Some("paste shortcut sent; no complete clipboard read observed")
+        }
+        "clipboard_transfer_incomplete" => Some("clipboard read began but did not complete"),
+        "clipboard_ownership_uncertain" => Some("clipboard ownership or restoration is uncertain"),
+        "idle" => None,
+        _ => Some("paste progress is unknown"),
     }
 }
 
@@ -677,6 +696,8 @@ fn report_json(
             "window_process_identity_state": route.window_process_identity_state.as_deref(),
             "terminal_paste_mode": route.terminal_paste_mode.as_deref(),
             "terminal_paste_destination": route.terminal_paste_destination.as_deref(),
+            "terminal_paste_last_stage": route.terminal_paste_last_stage.as_deref(),
+            "terminal_paste_target_insertion": "not_observable",
             "last_outcome": match verdict {
                 Verdict::LastStopped(kind) => Some(kind.code()),
                 Verdict::LastExpanded => diagnosis.recent.first().map(|outcome| outcome.kind.code()),
@@ -1061,6 +1082,9 @@ fn print_report(
             "  Paste destination: {}.",
             paste_destination_description(route)
         );
+        if let Some(stage) = paste_stage_description(route) {
+            println!("  Last paste progress: {stage}.");
+        }
         if input_method.is_some() || scope_guidance.is_some() {
             // The IBus finding is the primary diagnosis when the other route
             // is control-only or terminal-scoped. Keep its scope visible, but
@@ -1636,6 +1660,7 @@ mod tests {
             window_process_identity_state: Some("compositor-application-id".into()),
             terminal_paste_mode: Some("multiline".into()),
             terminal_paste_destination: Some("listed_terminal".into()),
+            terminal_paste_last_stage: None,
             terminal_paste_last_failure: None,
             enabled_expansions: Some(282),
         }
@@ -1691,6 +1716,21 @@ mod tests {
         assert_eq!(
             paste_destination_description(&route),
             "clipboard paste destination is unknown"
+        );
+    }
+
+    #[test]
+    fn paste_progress_explains_transfer_without_claiming_application_insertion() {
+        let mut route = scoped_daemon_route(Some("allowed"));
+        route.terminal_paste_last_stage = Some("clipboard_transfer_observed".into());
+        assert_eq!(
+            paste_stage_description(&route),
+            Some("clipboard read completed; destination insertion unverified")
+        );
+        route.terminal_paste_last_stage = Some("paste_shortcut_dispatched".into());
+        assert_eq!(
+            paste_stage_description(&route),
+            Some("paste shortcut sent; clipboard read not observed")
         );
     }
 
@@ -1759,6 +1799,7 @@ mod tests {
             window_process_identity_state: None,
             terminal_paste_mode: Some("off".into()),
             terminal_paste_destination: Some("none".into()),
+            terminal_paste_last_stage: None,
             terminal_paste_last_failure: None,
             enabled_expansions: None,
         };
