@@ -995,6 +995,12 @@ document.title = "WX-READY";
 shortField.focus();
 </script>
 EOF
+    # Chromium derives its native resource class from the file URL. Keep the
+    # actual test page path short enough for the local focused-app diagnostic's
+    # bounded identifier length, without overriding Chromium's application
+    # identity with --class.
+    browser_url_file="$work/browser.html"
+    cp "$case_dir/browser.html" "$browser_url_file"
     browser_profile="$case_dir/chromium-profile"
     profile="$browser_profile"
     # Keep Chromium's native app identity. Overriding --class hides the
@@ -1003,7 +1009,7 @@ EOF
     "$browser_bin" --no-sandbox --ozone-platform=wayland \
         --user-data-dir="$profile" --no-first-run --no-default-browser-check \
         --disable-features=DialMediaRouteProvider --remote-debugging-port=0 \
-        --remote-allow-origins='*' --app="file://$case_dir/browser.html" \
+        --remote-allow-origins='*' --app="file://$browser_url_file" \
         >>"$case_dir/chromium.log" 2>&1 &
     chromium_pid=$!
     sink_pids="$sink_pids $chromium_pid"
