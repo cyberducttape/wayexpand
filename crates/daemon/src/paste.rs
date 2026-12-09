@@ -394,6 +394,7 @@ impl PasteInjector {
         text: &str,
         planned: PlannedDelivery,
         before_press: impl FnOnce(&mut dyn TextInjector) -> Result<(), InjectorError>,
+        restore_trigger: impl FnOnce(&mut dyn TextInjector) -> Result<(), InjectorError>,
     ) -> Result<bool, InjectorError> {
         LAST_FAILURE.store(0, Ordering::Relaxed);
         let name = self.inner.name();
@@ -404,16 +405,28 @@ impl PasteInjector {
         // the same text scan here adds work without strengthening them.
         let checkpoint = self.checkpoint.clone();
         let inner = &mut self.inner;
+        let mut before_press = Some(before_press);
+        let mut restore_trigger = Some(restore_trigger);
         let policy = planned.policy;
         let terminal = policy.terminal;
         let modifiers = paste_shortcut_modifiers(planned);
         LAST_STAGE.store(0, Ordering::Relaxed);
-        let outcome = paste_text(text, policy.allow_clipboard_loss, |dispatch_phase| {
-            // `paste_text` calls this only after both publication and a
-            // compositor sync confirmed that the temporary offer is current.
-            LAST_STAGE.store(1, Ordering::Relaxed);
-            if let Err(error) = before_press(inner.as_mut()) {
-                let (failure, category) = match error.message.as_str() {
+        let outcome = paste_text(
+            text,
+            policy.allow_clipboard_loss,
+            |action, dispatch_phase| {
+                match action {
+                    crate::clipboard::PasteAction::Prepare => {
+                        // The first ownership check succeeded. Erase the trigger,
+                        // then clipboard.rs confirms ownership again immediately
+                        // before dispatching the paste key.
+                        LAST_STAGE.store(1, Ordering::Relaxed);
+                        if let Err(error) =
+                            before_press.take().expect("paste preparation runs once")(
+                                inner.as_mut(),
+                            )
+                        {
+                            let (failure, category) = match error.message.as_str() {
                     wayexpand_core::InjectorError::REFUSAL_FOCUS_CHANGED => (1, "focus_changed"),
                     wayexpand_core::InjectorError::REFUSAL_FOCUS_UNCONFIRMED => {
                         (2, "focus_unconfirmed")
@@ -444,54 +457,80 @@ impl PasteInjector {
                     }
                     _ => (9, "other"),
                 };
-                LAST_FAILURE.store(failure, Ordering::Relaxed);
-                tracing::warn!(
-                    stage = "trigger_erase",
-                    category,
-                    "paste stopped before paste key"
-                );
-                return Err(annotate_failure(error, failure_code(failure)));
-            }
-            // The clipboard can take a moment; do not press the paste key
-            // into a window that took focus meanwhile.
-            if let Err(message) = checkpoint.check() {
-                let (failure, reason) = if message
-                    == wayexpand_core::InjectorError::REFUSAL_FOCUS_CHANGED
-                {
-                    (10, "focus changed")
-                } else if message == wayexpand_core::InjectorError::REFUSAL_FOCUS_UNCONFIRMED {
-                    (11, "focus could not be confirmed")
-                } else if message == wayexpand_core::InjectorError::input_interrupted_message() {
-                    (12, "new input interrupted output")
-                } else if message.starts_with("output was cancelled") {
-                    (13, "output was cancelled")
-                } else {
-                    (14, "safety checkpoint failed")
-                };
-                LAST_FAILURE.store(failure, Ordering::Relaxed);
-                tracing::warn!(
-                    stage = "focus_check",
-                    reason,
-                    "paste stopped after trigger erase and before paste key"
-                );
-                return Err(annotate_failure(
-                    InjectorError {
-                        backend: name,
-                        message,
-                        retryable: false,
-                    },
-                    failure_code(failure),
-                ));
-            }
-            crate::clipboard::mark_paste_dispatching(dispatch_phase);
-            if let Err(error) = inner.inject_key_with_modifiers(KEY_V, modifiers) {
-                LAST_FAILURE.store(15, Ordering::Relaxed);
-                tracing::warn!(stage = "paste_key", "paste key was not accepted");
-                return Err(annotate_failure(error, failure_code(15)));
-            }
-            LAST_STAGE.store(2, Ordering::Relaxed);
-            Ok(())
-        });
+                            LAST_FAILURE.store(failure, Ordering::Relaxed);
+                            tracing::warn!(
+                                stage = "trigger_erase",
+                                category,
+                                "paste stopped before paste key"
+                            );
+                            return Err(annotate_failure(error, failure_code(failure)));
+                        }
+                        Ok(())
+                    }
+                    crate::clipboard::PasteAction::RestoreTrigger => {
+                        if let Err(message) = checkpoint.check() {
+                            return Err(InjectorError {
+                            backend: name,
+                            message: format!(
+                                "clipboard ownership changed after trigger erasure; trigger restoration was refused: {message}"
+                            ),
+                            retryable: false,
+                        });
+                        }
+                        restore_trigger
+                            .take()
+                            .expect("trigger restoration runs at most once")(
+                            inner.as_mut()
+                        )
+                    }
+                    crate::clipboard::PasteAction::Dispatch => {
+                        // This checkpoint and the paste key now follow the final
+                        // compositor ownership round trip directly.
+                        if let Err(message) = checkpoint.check() {
+                            let (failure, reason) = if message
+                                == wayexpand_core::InjectorError::REFUSAL_FOCUS_CHANGED
+                            {
+                                (10, "focus changed")
+                            } else if message
+                                == wayexpand_core::InjectorError::REFUSAL_FOCUS_UNCONFIRMED
+                            {
+                                (11, "focus could not be confirmed")
+                            } else if message
+                                == wayexpand_core::InjectorError::input_interrupted_message()
+                            {
+                                (12, "new input interrupted output")
+                            } else if message.starts_with("output was cancelled") {
+                                (13, "output was cancelled")
+                            } else {
+                                (14, "safety checkpoint failed")
+                            };
+                            LAST_FAILURE.store(failure, Ordering::Relaxed);
+                            tracing::warn!(
+                                stage = "focus_check",
+                                reason,
+                                "paste stopped after trigger erase and before paste key"
+                            );
+                            return Err(annotate_failure(
+                                InjectorError {
+                                    backend: name,
+                                    message,
+                                    retryable: false,
+                                },
+                                failure_code(failure),
+                            ));
+                        }
+                        crate::clipboard::mark_paste_dispatching(dispatch_phase);
+                        if let Err(error) = inner.inject_key_with_modifiers(KEY_V, modifiers) {
+                            LAST_FAILURE.store(15, Ordering::Relaxed);
+                            tracing::warn!(stage = "paste_key", "paste key was not accepted");
+                            return Err(annotate_failure(error, failure_code(15)));
+                        }
+                        LAST_STAGE.store(2, Ordering::Relaxed);
+                        Ok(())
+                    }
+                }
+            },
+        );
         let outcome = outcome?;
         match outcome {
             PasteOutcome::TransferObserved(timing) => {
@@ -729,7 +768,7 @@ impl TextInjector for PasteInjector {
         let planned = self.take_or_plan_delivery(text)?;
         match planned.route {
             DeliveryRoute::ClipboardPaste => {
-                if self.paste(text, planned, |_| Ok(()))? {
+                if self.paste(text, planned, |_| Ok(()), |_| Ok(()))? {
                     return Ok(());
                 }
                 // Clipboard setup made no mutation; recheck the key route
@@ -783,7 +822,12 @@ impl TextInjector for PasteInjector {
                     retryable: false,
                 });
             }
-            if self.paste(text, planned, |inner| inner.erase(trigger))? {
+            if self.paste(
+                text,
+                planned,
+                |inner| inner.erase(trigger),
+                |inner| inner.insert(trigger),
+            )? {
                 return Ok(());
             }
         }
