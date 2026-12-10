@@ -6510,3 +6510,33 @@ fn snippet_list_route_verdicts_follow_the_daemons_output_route() {
         RouteFit::Refused(RouteLimit::Unicode { position: 3, .. })
     ));
 }
+
+#[test]
+fn snippet_recovery_completions_update_the_list_and_status() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-recovery-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [{"id": 2, "reason": "interrupted", "snippet": true, "trigger": true}]})),
+    );
+    assert_eq!(app.recovery_items.len(), 1);
+    app.finish_recovery(
+        "recovery-copy trigger 2",
+        Ok(serde_json::json!({"result": "copied", "id": 2, "part": "trigger"})),
+    );
+    assert!(app.status.is_success());
+    app.finish_recovery(
+        "recovery-copy snippet 2",
+        Ok(serde_json::json!({"result": "failed", "id": 2, "reason": "no clipboard"})),
+    );
+    assert!(app.status.is_error());
+    // A service that cannot answer clears the list instead of keeping a
+    // stale one.
+    app.finish_recovery("recovery-status", Err("not reachable".into()));
+    assert!(app.recovery_items.is_empty());
+    let _ = fs::remove_file(&path);
+}

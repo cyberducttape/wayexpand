@@ -202,9 +202,14 @@ long, a character the active layout lacks, a cursor move) is refused before
 the trigger is erased, so the trigger stays where you typed it. The daemon
 then shows a desktop notification naming the reason, never the trigger or
 text. Its **Copy snippet** button puts the text on the clipboard for you to
-paste; nothing is pasted automatically, and the text is forgotten after two
-minutes. Turn this off with `refusal_notifications = false` in `[settings]` or
-in the GUI's Engine settings. If output stops after it started, for
+paste; nothing is pasted automatically. The text is removed only after the
+clipboard confirms the copy, so a failed copy can be retried. Turn the
+notification off with `refusal_notifications = false` in `[settings]` or in
+the GUI's Engine settings; the snippet stays recoverable either way with
+`wayexpand recovery copy-snippet` or the GUI's **Recover a snippet** card,
+which also work after the notification was dismissed or replaced. The daemon
+keeps at most three such items for ten minutes, in memory only, so they are
+gone after it restarts. If output stops after it started, for
 example when clipboard ownership changes after the trigger was erased and
 restoring the trigger would not be safe, the notification says the trigger
 may be gone and offers **Copy trigger** next to **Copy snippet**, so you can
