@@ -17,6 +17,15 @@ All notable changes to WayExpand are documented here.
   Devices that are not full keyboards but can hold a modifier or change a
   lock (a Shift pedal, a macro pad with Caps Lock) are now checked too, so a
   modifier held on one pauses output instead of being ignored.
+- uinput output now honours `terminal_paste`: in listed terminals and
+  `raw_capture_apps`, multi-line and long replacements are pasted through
+  the clipboard instead of being refused. uinput presses the paste shortcut
+  itself after checking that no physical modifier is held.
+- A replacement refused because it contains a line break or tab (uinput,
+  or a terminal with paste disabled), or a character the active layout
+  cannot type on uinput, now shows the refusal notification with its
+  "Copy snippet" action. Nothing is erased or typed. Status reports
+  `output_last_unsupported: "control-characters"` for line breaks and tabs.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

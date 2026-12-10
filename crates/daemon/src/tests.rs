@@ -26,6 +26,28 @@ fn libei_refusal_diagnostics_are_content_free_and_actionable() {
 }
 
 #[test]
+fn uinput_refusals_offer_the_copy_notice() {
+    assert_eq!(
+        backend_refusal_category(crate::uinput::REFUSAL_CONTROL_CHARACTERS),
+        Some("control-characters")
+    );
+    assert_eq!(
+        backend_refusal_category(
+            "[terminal-paste:terminal_control_keys_refused] terminal multiline replacement was refused"
+        ),
+        Some("control-characters")
+    );
+    assert_eq!(
+        backend_refusal_category(crate::uinput::REFUSAL_LAYOUT_CHARACTER),
+        Some("unicode-keymap")
+    );
+    assert_eq!(
+        crate::refusal_notice::Reason::from_backend_category("control-characters"),
+        Some(crate::refusal_notice::Reason::LineBreak)
+    );
+}
+
+#[test]
 fn startup_worker_failure_remains_command_disabled_in_audit_mode() {
     let policy = wayexpand_core::OrganizationPolicy::default();
     assert!(commands_disabled_for_startup(&policy, true));
