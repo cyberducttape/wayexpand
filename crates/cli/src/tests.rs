@@ -1590,6 +1590,7 @@ fn setup_modes_do_not_promote_unavailable_paths() {
         has_keyboard_layout_provider: false,
         dev_input_permission_required: false,
         dev_input_detection_incomplete: false,
+        dev_input_partially_denied: false,
         has_window_tracker: false,
         has_x11_output: false,
         compositor: wayexpand_backend_selection::Compositor::Gnome,
@@ -1849,6 +1850,28 @@ fn capture_readiness_reports_raw_keyboard_permission_as_an_optional_action() {
     assert_eq!(state, "permission-required");
     assert!(detail.contains("explicit active-seat permission"));
     assert!(detail.contains("password fields"));
+}
+
+#[test]
+fn doctor_reports_partially_accessible_keyboards() {
+    let partial = wayexpand_backend_selection::Capabilities {
+        has_dev_input: true,
+        dev_input_partially_denied: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::doctor::json::raw_keyboard_access_state(&partial),
+        "partial"
+    );
+    let full = wayexpand_backend_selection::Capabilities {
+        has_dev_input: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::doctor::json::raw_keyboard_access_state(&full),
+        "available"
+    );
+    assert!(crate::doctor::backends::PARTIAL_KEYBOARD_ACCESS_WARNING.contains("will not expand"));
 }
 
 #[test]

@@ -148,6 +148,9 @@ fn primary_ibus_issue(
         })
 }
 
+pub(crate) const PARTIAL_KEYBOARD_ACCESS_WARNING: &str = "evdev keyboard access: PARTIAL (at least one keyboard on this seat is readable, but another confirmed keyboard's event device is inaccessible; typing on that keyboard will not expand)";
+pub(crate) const PARTIAL_KEYBOARD_ACCESS_NEXT_STEP: &str = "  Next step: preview the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`, apply it only if you accept global keyboard observation, then unplug and reconnect the keyboard (or log out and back in). The readable keyboards keep working meanwhile.";
+
 pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool) -> bool {
     let backends = discover_backends();
     for status in &backends {
@@ -337,6 +340,10 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
         println!(
             "evdev probe: readable, but not enabled automatically; explicit `--source=evdev` acknowledges global keyboard visibility"
         );
+    }
+    if live_capabilities.dev_input_partially_denied {
+        println!("{}", PARTIAL_KEYBOARD_ACCESS_WARNING);
+        println!("{}", PARTIAL_KEYBOARD_ACCESS_NEXT_STEP);
     }
     for combination in &available_combinations {
         println!("  available to try: wayexpand-daemon {combination}");

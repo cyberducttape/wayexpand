@@ -350,9 +350,18 @@ pub(crate) fn configure_setup_backend(
             // not create the marker: that would let a scripted rollout opt a
             // fleet into raw capture.
             require_evdev_consent("wayexpand setup --backend evdev")?;
-            if wayexpand_backend_evdev::keyboard_access()
-                == wayexpand_backend_evdev::KeyboardAccess::PermissionRequired
-            {
+            let keyboard_access = wayexpand_backend_evdev::keyboard_access();
+            if keyboard_access == wayexpand_backend_evdev::KeyboardAccess::PartiallyAvailable {
+                println!(
+                    "{}",
+                    crate::doctor::backends::PARTIAL_KEYBOARD_ACCESS_WARNING
+                );
+                println!(
+                    "{}",
+                    crate::doctor::backends::PARTIAL_KEYBOARD_ACCESS_NEXT_STEP
+                );
+            }
+            if keyboard_access == wayexpand_backend_evdev::KeyboardAccess::PermissionRequired {
                 bail!(
                     "WX-EVDEV-DEVICE-PERMISSION-REQUIRED: WayExpand found input event devices it cannot inspect. One may be your keyboard, but that cannot be confirmed without access. Raw capture is opt-in and observes keys globally, including password fields. To continue, review docs/SECURITY.md, preview the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`, then explicitly apply it with `sudo wayexpand-install-evdev-access` (release archives: `scripts/install-evdev-permissions.sh`). Log out and back in, then rerun setup. WayExpand will not grant this permission automatically."
                 );

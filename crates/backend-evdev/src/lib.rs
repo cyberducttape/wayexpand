@@ -56,6 +56,10 @@ pub use device::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeyboardAccess {
     Available,
+    /// At least one selected-seat keyboard is readable, and at least one
+    /// other confirmed selected-seat keyboard is not. Capture works with the
+    /// readable ones; typing on the others never expands.
+    PartiallyAvailable,
     PermissionRequired,
     /// At least one inaccessible input node could not be classified using
     /// the available sysfs/seat metadata. Do not suggest granting access as
@@ -74,7 +78,14 @@ pub fn keyboard_access() -> KeyboardAccess {
 /// Setup and doctor use the richer [`keyboard_access`] state when they need
 /// to distinguish permissions from missing hardware.
 pub fn readable_keyboard_available() -> bool {
-    keyboard_access() == KeyboardAccess::Available
+    keyboard_access().has_readable_keyboard()
+}
+
+impl KeyboardAccess {
+    /// At least one selected-seat keyboard can be captured.
+    pub fn has_readable_keyboard(self) -> bool {
+        matches!(self, Self::Available | Self::PartiallyAvailable)
+    }
 }
 
 use std::{

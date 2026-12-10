@@ -22,6 +22,12 @@ All notable changes to WayExpand are documented here.
   unless each replacement arrives exactly or is refused with the trigger
   intact. Unlike `unicode-insertion`, it is never reported as unverified on
   routes without full Unicode.
+- `wayexpand doctor` and `wayexpand setup` now report a keyboard on the
+  selected seat whose event device is inaccessible even when another
+  keyboard is readable, for example an external keyboard next to a working
+  laptop keyboard. Doctor JSON adds `capture_readiness.keyboard_access`
+  (`available`, `partial`, `permission_required`, `detection_incomplete` or
+  `none`). Capture keeps working on the readable keyboards.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue
