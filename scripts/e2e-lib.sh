@@ -1678,10 +1678,46 @@ EOF
     start_sink e2e-a && start_daemon || return 2
     expand_in e2e-a "" ";cafe" || return 2
     sleep 1.5
-    sink_text_is e2e-a ";cafe"
-    result=$?
+    sink_text_is e2e-a ";cafe" || {
+        describe e2e-a
+        return 1
+    }
     describe e2e-a
-    return "$result"
+    printf '; '
+    recovery_copies_refused_snippet "café"
+}
+
+# recovery_copies_refused_snippet EXPECTED: after a refusal, the daemon must
+# list the snippet for `wayexpand recovery`, copy it to the clipboard on
+# request, and retire it once the copy is confirmed.
+recovery_copies_refused_snippet() {
+    rc_status=$("$app_bin/wayexpand" recovery status --json 2>&1) || {
+        printf 'recovery status failed: %s' "$rc_status"
+        return 1
+    }
+    printf '%s' "$rc_status" | jq -e '.items[0].reason == "character" and .items[0].snippet == true and .persisted == false' >/dev/null || {
+        printf 'the refused snippet was not kept for recovery: %s' "$rc_status"
+        return 1
+    }
+    [ -x "$bin/wx-e2e-secret-clip" ] || {
+        printf 'recovery listed; clipboard check skipped (wx-e2e-secret-clip unavailable)'
+        return 0
+    }
+    if ! "$app_bin/wayexpand" recovery copy-snippet >>"$case_dir/recovery.log" 2>&1; then
+        printf 'recovery copy-snippet failed: %s' "$(tail -n 1 "$case_dir/recovery.log")"
+        return 1
+    fi
+    rc_copied=$("$bin/wx-e2e-secret-clip" --read 2>>"$case_dir/recovery.log")
+    [ "$rc_copied" = "$1" ] || {
+        printf 'clipboard holds %s bytes, not the refused snippet' "$(printf '%s' "$rc_copied" | wc -c)"
+        return 1
+    }
+    rc_status=$("$app_bin/wayexpand" recovery status --json 2>&1)
+    printf '%s' "$rc_status" | jq -e '.items | map(select(.snippet)) | length == 0' >/dev/null || {
+        printf 'the copied snippet was not retired: %s' "$rc_status"
+        return 1
+    }
+    printf 'refused snippet listed, copied exactly, then retired'
 }
 
 # --- keyboard layouts ---------------------------------------------------

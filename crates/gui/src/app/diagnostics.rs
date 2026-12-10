@@ -432,6 +432,7 @@ impl GuiApp {
         // inventory so users do not have to interpret diagnostics first.
         let why_action = self.render_why_card(ui, palette);
         ui.add_space(8.0);
+        self.render_recovery_card(ui, palette);
         self.render_local_compatibility_report(ui, palette);
         ui.horizontal_wrapped(|ui| {
             ui.label(

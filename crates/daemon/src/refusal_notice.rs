@@ -30,9 +30,12 @@ const DESTINATION: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const INTERFACE: &str = "org.freedesktop.Notifications";
 const COPY_ACTION: &str = "copy";
-/// How long the refused text stays available to the copy action. It is
-/// zeroized afterwards, or as soon as a newer refusal replaces it.
-const COPY_WINDOW: Duration = Duration::from_secs(120);
+const COPY_TRIGGER_ACTION: &str = "copy-trigger";
+/// How long the notifier waits for a notice before checking again.
+const NOTIFIER_IDLE: Duration = Duration::from_secs(120);
+/// How long a `wayexpand recovery copy-*` request waits for the clipboard
+/// to confirm, within the control client's own timeout.
+const CONTROL_COPY_WAIT: Duration = Duration::from_millis(1500);
 const DBUS_TIMEOUT: Duration = Duration::from_secs(2);
 const COPY_RESULT_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 const COPY_RESULT_QUEUE_CAPACITY: usize = 16;
@@ -48,9 +51,26 @@ pub(crate) enum Reason {
     /// A newline or tab this route does not type: a synthesized Enter in a
     /// terminal could run a command.
     LineBreak,
+    /// Output stopped after it started: the trigger may already be erased
+    /// and the snippet missing or incomplete. Unlike every other reason,
+    /// the text field may have changed.
+    Interrupted,
 }
 
 impl Reason {
+    /// Stable name for `wayexpand recovery status`.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::TooLong => "too-long",
+            Self::Character => "character",
+            Self::CursorMove => "cursor-move",
+            Self::LayoutUnsettled => "layout-unsettled",
+            Self::TooSlow => "too-slow",
+            Self::LineBreak => "line-break",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
     pub(crate) fn from_route_limit(limit: RouteLimit) -> Self {
         match limit {
             RouteLimit::Unicode { .. } => Self::Character,
@@ -103,10 +123,13 @@ impl Language {
 /// Summary, body, and copy-button label. No snippet content.
 fn texts(language: Language, reason: Reason) -> (&'static str, String, &'static str) {
     use Language::{English as En, German as De, Indonesian as Id};
-    let summary = match language {
-        En => "WayExpand didn't type a snippet",
-        De => "WayExpand hat ein Snippet nicht eingegeben",
-        Id => "WayExpand tidak mengetik cuplikan",
+    let summary = match (reason, language) {
+        (Reason::Interrupted, En) => "WayExpand couldn't finish a snippet",
+        (Reason::Interrupted, De) => "WayExpand konnte ein Snippet nicht fertig eingeben",
+        (Reason::Interrupted, Id) => "WayExpand tidak dapat menyelesaikan cuplikan",
+        (_, En) => "WayExpand didn't type a snippet",
+        (_, De) => "WayExpand hat ein Snippet nicht eingegeben",
+        (_, Id) => "WayExpand tidak mengetik cuplikan",
     };
     let why = match (reason, language) {
         (Reason::TooLong, En) => "It is longer than this typing route types safely.",
@@ -149,11 +172,29 @@ fn texts(language: Language, reason: Reason) -> (&'static str, String, &'static 
         (Reason::LineBreak, Id) => {
             "Cuplikan berisi baris baru atau tab yang tidak diketik rute ini, karena Enter dapat menjalankan perintah."
         }
+        (Reason::Interrupted, En) => {
+            "Output stopped after it started, and it was not safe to undo or retry."
+        }
+        (Reason::Interrupted, De) => {
+            "Die Ausgabe brach nach dem Start ab; Rückgängigmachen oder Wiederholen war nicht sicher."
+        }
+        (Reason::Interrupted, Id) => {
+            "Keluaran berhenti setelah dimulai, dan tidak aman untuk dibatalkan atau diulang."
+        }
     };
-    let unchanged = match language {
-        En => "Nothing was changed; your trigger is still there.",
-        De => "Es wurde nichts geändert; Ihr Kürzel steht noch da.",
-        Id => "Tidak ada yang diubah; pemicu Anda masih ada.",
+    let unchanged = match (reason, language) {
+        (Reason::Interrupted, En) => {
+            "Your trigger may have been removed and the snippet may be missing or incomplete. Check the text field."
+        }
+        (Reason::Interrupted, De) => {
+            "Ihr Kürzel wurde möglicherweise entfernt und das Snippet fehlt oder ist unvollständig. Prüfen Sie das Textfeld."
+        }
+        (Reason::Interrupted, Id) => {
+            "Pemicu Anda mungkin telah dihapus dan cuplikan mungkin hilang atau tidak lengkap. Periksa kolom teks."
+        }
+        (_, En) => "Nothing was changed; your trigger is still there.",
+        (_, De) => "Es wurde nichts geändert; Ihr Kürzel steht noch da.",
+        (_, Id) => "Tidak ada yang diubah; pemicu Anda masih ada.",
     };
     let copy = match language {
         En => "Copy snippet",
@@ -163,25 +204,29 @@ fn texts(language: Language, reason: Reason) -> (&'static str, String, &'static 
     (summary, format!("{why} {unchanged}"), copy)
 }
 
+/// Label of the action that copies the user's erased trigger back.
+fn trigger_label(language: Language) -> &'static str {
+    match language {
+        Language::English => "Copy trigger",
+        Language::German => "Kürzel kopieren",
+        Language::Indonesian => "Salin pemicu",
+    }
+}
+
 struct Notice {
     reason: Reason,
-    content: Option<ExportableText>,
+    /// The recovery item the notice's copy buttons read from.
+    recovery_id: Option<u64>,
+    snippet: bool,
+    trigger: bool,
 }
 
-struct ExportableText {
-    text: Zeroizing<String>,
-    class: ClipboardContentClass,
-}
-
-/// The text the copy action may still put on the clipboard.
-struct Copyable {
-    id: u32,
-    content: ExportableText,
-    until: Instant,
-}
+use crate::recovery::{ExportableText, Part};
 
 struct CopyResultJob {
     notice_id: u32,
+    /// The recovery text this copy exported; retired only on success.
+    retire: Option<(u64, Part)>,
     result: crate::clipboard::CopyResultReceiver,
     deadline: Instant,
 }
@@ -192,15 +237,8 @@ struct CopyReporterState {
     sender: Option<SyncSender<CopyResultJob>>,
 }
 
-static COPYABLE: Mutex<Option<Copyable>> = Mutex::new(None);
 static ACTION_LISTENER: OnceLock<bool> = OnceLock::new();
 static COPY_REPORTER: OnceLock<Mutex<CopyReporterState>> = OnceLock::new();
-
-fn copyable() -> std::sync::MutexGuard<'static, Option<Copyable>> {
-    COPYABLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 fn sender() -> Option<&'static SyncSender<Notice>> {
     static SENDER: OnceLock<Option<SyncSender<Notice>>> = OnceLock::new();
@@ -217,34 +255,84 @@ fn sender() -> Option<&'static SyncSender<Notice>> {
         .as_ref()
 }
 
-/// Announce a refused snippet. Never blocks: when a notice is still being
-/// sent, this one is dropped.
+/// Keep a refused snippet for manual recovery and, when `notify` is set,
+/// announce it. Never blocks: when a notice is still being sent, this one
+/// is dropped, but the snippet stays recoverable through
+/// `wayexpand recovery`.
 pub(crate) fn announce(
     reason: Reason,
     text: &str,
     class: ClipboardContentClass,
     policy: &OrganizationPolicy,
+    notify: bool,
 ) {
-    // Unit tests must not pop up notifications on the developer's desktop.
+    send(reason, text, None, class, policy, notify);
+}
+
+/// Keep output that stopped after it started, so the trigger may be gone:
+/// both the snippet and the erased trigger stay recoverable, and the notice
+/// (when `notify` is set) offers each. Never blocks.
+pub(crate) fn announce_interrupted(
+    text: &str,
+    trigger: &str,
+    class: ClipboardContentClass,
+    policy: &OrganizationPolicy,
+    notify: bool,
+) {
+    send(
+        Reason::Interrupted,
+        text,
+        Some(trigger),
+        class,
+        policy,
+        notify,
+    );
+}
+
+fn send(
+    reason: Reason,
+    text: &str,
+    trigger: Option<&str>,
+    class: ClipboardContentClass,
+    policy: &OrganizationPolicy,
+    notify: bool,
+) {
+    let allowed = clipboard_action_allowed(
+        policy,
+        class,
+        ClipboardAction::ManualSnippetExport {
+            verified_focus: false,
+        },
+    );
+    let exportable = |text: &str| {
+        allowed.then(|| ExportableText {
+            text: Zeroizing::new(text.to_owned()),
+            class,
+        })
+    };
+    let snippet = exportable(text);
+    let trigger = trigger
+        .filter(|trigger| !trigger.is_empty())
+        .and_then(exportable);
+    let (has_snippet, has_trigger) = (snippet.is_some(), trigger.is_some());
+    // Unit tests must not pop up notifications on the developer's desktop,
+    // nor fill the process-wide recovery store that its own tests inspect.
     if cfg!(test) {
         return;
     }
-    if let Some(sender) = sender() {
-        let _ = sender.try_send(Notice {
-            reason,
-            content: clipboard_action_allowed(
-                policy,
-                class,
-                ClipboardAction::ManualSnippetExport {
-                    verified_focus: false,
-                },
-            )
-            .then(|| ExportableText {
-                text: Zeroizing::new(text.to_owned()),
-                class,
-            }),
-        });
+    let recovery_id = crate::recovery::record(reason.as_str(), snippet, trigger, Instant::now());
+    if !notify {
+        return;
     }
+    let Some(sender) = sender() else {
+        return;
+    };
+    let _ = sender.try_send(Notice {
+        reason,
+        recovery_id,
+        snippet: has_snippet,
+        trigger: has_trigger,
+    });
 }
 
 fn session() -> zbus::Result<Connection> {
@@ -257,15 +345,11 @@ fn notifier(receiver: Receiver<Notice>) {
     let mut last_id = 0u32;
     start_listener();
     loop {
-        let notice = match receiver.recv_timeout(COPY_WINDOW) {
+        let notice = match receiver.recv_timeout(NOTIFIER_IDLE) {
             Ok(notice) => notice,
-            Err(RecvTimeoutError::Timeout) => {
-                expire_copyable(Instant::now());
-                continue;
-            }
+            Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        expire_copyable(Instant::now());
         if connection.is_none() {
             match session() {
                 Ok(opened) => {
@@ -285,16 +369,15 @@ fn notifier(receiver: Receiver<Notice>) {
             last_id,
             language,
             notice.reason,
-            notice.content.is_some(),
+            notice.snippet,
+            notice.trigger,
         );
         match sent {
             Ok(id) => {
                 last_id = id;
-                *copyable() = notice.content.map(|content| Copyable {
-                    id,
-                    content,
-                    until: Instant::now() + COPY_WINDOW,
-                });
+                if let Some(recovery_id) = notice.recovery_id {
+                    crate::recovery::link_notice(recovery_id, id);
+                }
             }
             Err(error) => {
                 debug!(%error, "refusal notification was not shown");
@@ -312,8 +395,16 @@ fn show(
     language: Language,
     reason: Reason,
     copy_allowed: bool,
+    trigger_allowed: bool,
 ) -> zbus::Result<u32> {
     let (summary, body, copy_label) = texts(language, reason);
+    let mut actions = Vec::new();
+    if copy_allowed {
+        actions.extend([COPY_ACTION, copy_label]);
+    }
+    if trigger_allowed {
+        actions.extend([COPY_TRIGGER_ACTION, trigger_label(language)]);
+    }
     let mut hints: HashMap<&str, Value> = HashMap::new();
     hints.insert("desktop-entry", Value::from("wayexpand"));
     hints.insert("urgency", Value::U8(1));
@@ -325,35 +416,75 @@ fn show(
             "wayexpand",
             summary,
             body.as_str(),
-            if copy_allowed {
-                vec![COPY_ACTION, copy_label]
-            } else {
-                Vec::new()
-            },
+            actions,
             hints,
             -1i32,
         ),
     )
 }
 
-fn expire_copyable(now: Instant) {
-    let mut slot = copyable();
-    if slot.as_ref().is_some_and(|entry| now >= entry.until) {
-        *slot = None;
+fn action_part(action: &str) -> Option<Part> {
+    match action {
+        COPY_ACTION => Some(Part::Snippet),
+        COPY_TRIGGER_ACTION => Some(Part::Trigger),
+        _ => None,
     }
 }
 
-/// Take the text for a pressed copy action on notification `id`, if it is
-/// the current notice and has not expired.
-fn take_for_action(id: u32, now: Instant) -> Option<ExportableText> {
-    let mut slot = copyable();
-    if slot
-        .as_ref()
-        .is_some_and(|entry| entry.id == id && now < entry.until)
-    {
-        slot.take().map(|entry| entry.content)
-    } else {
-        None
+/// Start exporting one recovery text, after checking organization policy
+/// again (it may have changed since the text was kept).
+fn start_copy(content: ExportableText) -> crate::clipboard::CopyResultReceiver {
+    match wayexpand_core::load_organization_policy() {
+        Ok(policy)
+            if clipboard_action_allowed(
+                &policy,
+                content.class,
+                ClipboardAction::ManualSnippetExport {
+                    verified_focus: false,
+                },
+            ) =>
+        {
+            crate::clipboard::copy_text(content.text)
+        }
+        Ok(_) => immediate_copy_result(crate::clipboard::CopyResult::Rejected(
+            "organization policy does not permit clipboard export",
+        )),
+        Err(error) => {
+            debug!(%error, "clipboard copy refused because organization policy is unavailable");
+            immediate_copy_result(crate::clipboard::CopyResult::Failed(
+                "organization policy could not be checked",
+            ))
+        }
+    }
+}
+
+/// The outcome of a `wayexpand recovery copy-*` request.
+pub(crate) enum ControlCopy {
+    Copied(u64),
+    /// The export started but did not confirm in time; the text is kept.
+    Pending(u64),
+    Failed(u64, &'static str),
+    Unavailable(crate::recovery::LookupError),
+}
+
+/// Copy a recovery text for the control socket and wait briefly for the
+/// clipboard to confirm. Success retires the text; anything else keeps it.
+pub(crate) fn copy_for_control(id: Option<u64>, part: Part) -> ControlCopy {
+    let (id, content) = match crate::recovery::get(id, part, Instant::now()) {
+        Ok(found) => found,
+        Err(error) => return ControlCopy::Unavailable(error),
+    };
+    match start_copy(content).recv_timeout(CONTROL_COPY_WAIT) {
+        Ok(crate::clipboard::CopyResult::Copied) => {
+            crate::recovery::retire(id, part);
+            ControlCopy::Copied(id)
+        }
+        Ok(crate::clipboard::CopyResult::Superseded) => {
+            ControlCopy::Failed(id, "replaced by a newer copy request")
+        }
+        Ok(crate::clipboard::CopyResult::Rejected(reason))
+        | Ok(crate::clipboard::CopyResult::Failed(reason)) => ControlCopy::Failed(id, reason),
+        Err(_) => ControlCopy::Pending(id),
     }
 }
 
@@ -400,39 +531,13 @@ fn notification_action_listener() {
             let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
                 continue;
             };
-            if action != COPY_ACTION {
+            let Some(part) = action_part(&action) else {
                 continue;
-            }
-            if let Some(content) = take_for_action(id, Instant::now()) {
-                match wayexpand_core::load_organization_policy() {
-                    Ok(policy)
-                        if clipboard_action_allowed(
-                            &policy,
-                            content.class,
-                            ClipboardAction::ManualSnippetExport {
-                                verified_focus: false,
-                            },
-                        ) =>
-                    {
-                        let result = crate::clipboard::copy_text(content.text);
-                        report_copy_result_async(id, result);
-                    }
-                    Ok(_) => report_copy_result_async(
-                        id,
-                        immediate_copy_result(crate::clipboard::CopyResult::Rejected(
-                            "organization policy does not permit clipboard export",
-                        )),
-                    ),
-                    Err(error) => {
-                        debug!(%error, "clipboard copy action refused because organization policy is unavailable");
-                        report_copy_result_async(
-                            id,
-                            immediate_copy_result(crate::clipboard::CopyResult::Failed(
-                                "organization policy could not be checked",
-                            )),
-                        );
-                    }
-                }
+            };
+            if let Some((recovery_id, content)) =
+                crate::recovery::get_for_notice(id, part, Instant::now())
+            {
+                report_copy_result_async(id, start_copy(content), Some((recovery_id, part)));
             }
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -449,9 +554,14 @@ fn immediate_copy_result(
 
 /// Queue a result for the single bounded worker. A full queue drops the
 /// feedback job and its receiver; clipboard content is never replayed.
-fn report_copy_result_async(notice_id: u32, result: crate::clipboard::CopyResultReceiver) {
+fn report_copy_result_async(
+    notice_id: u32,
+    result: crate::clipboard::CopyResultReceiver,
+    retire: Option<(u64, Part)>,
+) {
     let job = CopyResultJob {
         notice_id,
+        retire,
         result,
         deadline: Instant::now() + COPY_RESULT_REPORT_TIMEOUT,
     };
@@ -551,6 +661,11 @@ fn copy_result_reporter(receiver: Receiver<CopyResultJob>) {
             .unwrap_or(crate::clipboard::CopyResult::Failed(
                 "clipboard copy was not confirmed; inspect the clipboard before retrying",
             ));
+        // Only a confirmed copy retires the text; a failed one can be
+        // retried from the notice or with `wayexpand recovery`.
+        if let (crate::clipboard::CopyResult::Copied, Some((id, part))) = (&result, job.retire) {
+            crate::recovery::retire(id, part);
+        }
         let (summary, body) = copy_result_notice(result);
         // A delayed result belongs to an earlier refusal action. Show it
         // separately so it cannot replace a newer refusal notification and
@@ -620,6 +735,7 @@ mod tests {
                 Reason::LayoutUnsettled,
                 Reason::TooSlow,
                 Reason::LineBreak,
+                Reason::Interrupted,
             ] {
                 let (summary, body, copy) = texts(language, reason);
                 assert!(!summary.is_empty() && !body.is_empty() && !copy.is_empty());
@@ -651,6 +767,7 @@ mod tests {
             assert!(sender
                 .try_send(CopyResultJob {
                     notice_id,
+                    retire: None,
                     result: immediate_copy_result(crate::clipboard::CopyResult::Copied),
                     deadline: Instant::now() + COPY_RESULT_REPORT_TIMEOUT,
                 })
@@ -659,6 +776,7 @@ mod tests {
         assert!(matches!(
             sender.try_send(CopyResultJob {
                 notice_id: COPY_RESULT_QUEUE_CAPACITY as u32,
+                retire: None,
                 result: immediate_copy_result(crate::clipboard::CopyResult::Copied),
                 deadline: Instant::now() + COPY_RESULT_REPORT_TIMEOUT,
             }),
@@ -694,10 +812,18 @@ mod tests {
     #[ignore = "shows a notification on the desktop"]
     fn live_refusal_notice_is_shown_replaced_and_closed() {
         let bus = session().expect("session bus");
-        let first = show(&bus, 0, Language::English, Reason::TooLong, false).expect("Notify");
+        let first =
+            show(&bus, 0, Language::English, Reason::TooLong, false, false).expect("Notify");
         assert_ne!(first, 0);
-        let replaced =
-            show(&bus, first, Language::German, Reason::Character, false).expect("Notify");
+        let replaced = show(
+            &bus,
+            first,
+            Language::German,
+            Reason::Character,
+            false,
+            false,
+        )
+        .expect("Notify");
         assert_eq!(
             replaced, first,
             "a newer refusal replaces the visible notice"
@@ -714,35 +840,5 @@ mod tests {
             .unwrap()
             .call::<_, _, ()>("CloseNotification", &(copy_result,))
             .expect("CloseNotification");
-    }
-
-    #[test]
-    fn copy_action_takes_only_the_current_unexpired_text_once() {
-        let now = Instant::now();
-        *copyable() = Some(Copyable {
-            id: 7,
-            content: ExportableText {
-                text: Zeroizing::new("snippet".into()),
-                class: ClipboardContentClass::public_text(),
-            },
-            until: now + COPY_WINDOW,
-        });
-        assert!(take_for_action(6, now).is_none(), "an older notification");
-        let content = take_for_action(7, now).expect("current action");
-        assert_eq!(content.text.as_str(), "snippet");
-        assert_eq!(content.class, ClipboardContentClass::public_text());
-        assert!(take_for_action(7, now).is_none(), "action is consumed once");
-
-        *copyable() = Some(Copyable {
-            id: 8,
-            content: ExportableText {
-                text: Zeroizing::new("snippet".into()),
-                class: ClipboardContentClass::public_text(),
-            },
-            until: now,
-        });
-        assert!(take_for_action(8, now).is_none(), "expired");
-        expire_copyable(now);
-        assert!(copyable().is_none(), "expired text is dropped");
     }
 }

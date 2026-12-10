@@ -18,6 +18,7 @@ mod paste;
 mod pending_output;
 mod policy;
 mod reactor;
+mod recovery;
 mod refusal_notice;
 mod reload;
 mod route_refresh;
@@ -177,6 +178,15 @@ impl EventError {
             self.result.cursor_offset,
         )?;
         (source.message == limit.message(capabilities.insertion_mode)).then_some(limit)
+    }
+
+    /// The transaction stopped after confirmed progress (erase or insert),
+    /// so the target text may have changed and the trigger may be gone.
+    fn may_have_erased_trigger(&self) -> bool {
+        matches!(
+            self.source,
+            wayexpand_core::TransactionOutcome::UnknownPartialFailure { .. }
+        )
     }
 
     fn expansion_rejected(&self) -> bool {

@@ -112,6 +112,14 @@ arrives, and what happened to expansions in the last two minutes. No typed
 text, trigger or replacement is recorded or shown. Exits 4 when no typing
 route is running.
 .TP
+.B recovery status|copy-snippet|copy-trigger|discard [--id N|--all] [--json]
+Copy a snippet the service refused, or the trigger an interrupted expansion
+may have erased, to the clipboard. The running service keeps up to three such
+items for ten minutes, in memory only, also when refusal notifications are off
+or were dismissed. Nothing is printed; a text is removed only after the
+clipboard confirms the copy. Exits 1 when there is nothing to copy or the copy
+was not confirmed.
+.TP
 .B certify [--json]
 Produce a machine-readable local certification report. Protocol availability
 is not treated as end-to-end certification; untested scenarios remain visible.
