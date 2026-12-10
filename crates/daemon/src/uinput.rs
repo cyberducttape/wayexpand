@@ -41,6 +41,36 @@ fn held_modifier(pressed: &evdev::AttributeSetRef<KeyCode>, keys: &HashSet<u32>)
     })
 }
 
+/// Why a selected-seat input device matters to uinput output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceRole {
+    /// Cannot hold a modifier, toggle a lock, or show the lock state.
+    Irrelevant,
+    /// Has a modifier or lock key (a foot pedal, a macro pad, a Shift-only
+    /// accessibility switch) or a Caps Lock indicator, but is no keyboard.
+    ModifierOrLock,
+    /// A full keyboard.
+    Keyboard,
+}
+
+fn device_role(
+    supported: &evdev::AttributeSetRef<KeyCode>,
+    has_caps_led: bool,
+    modifier_keys: &HashSet<u32>,
+    lock_keys: &HashSet<u32>,
+) -> DeviceRole {
+    if supported.contains(KeyCode::KEY_A) && supported.contains(KeyCode::KEY_SPACE) {
+        DeviceRole::Keyboard
+    } else if has_caps_led
+        || held_modifier(supported, modifier_keys)
+        || held_modifier(supported, lock_keys)
+    {
+        DeviceRole::ModifierOrLock
+    } else {
+        DeviceRole::Irrelevant
+    }
+}
+
 fn active_text_lock(leds: &evdev::AttributeSetRef<LedCode>) -> bool {
     // Caps Lock changes alphabetic output on ordinary keycodes. Num Lock is
     // handled by never selecting numeric-keypad keycodes for text output.
@@ -132,9 +162,19 @@ fn discover_lock_keys(keymap: &Keymap, group: usize) -> HashSet<u32> {
 }
 
 /// Compositors known to keep one keyboard state per seat and mirror its LEDs
-/// onto every keyboard: KWin (one Xkb instance, LEDs pushed to all libinput
-/// devices) and Mutter (one seat-wide xkb_state). wlroots-based compositors
-/// keep state per keyboard group, so they are not listed.
+/// onto every keyboard. Source evidence, checked 2026-12-09:
+/// - KWin: one `Xkb` owned by `KeyboardInputRedirection` and bound to the
+///   seat; `Xkb::updateModifiers` derives LEDs from that state, and
+///   `Device::setLeds` hands the new value to `libinput_device_led_update`.
+///   `InputRedirection::updateLeds` fans out to every device and
+///   `addInputDevice` applies the current LEDs to a new one (read from a
+///   summary of `input.cpp`, not verbatim).
+/// - Mutter: one `seat_impl->xkb`; `meta_seat_impl_sync_leds_in_impl`
+///   updates every seat device (verbatim); it also runs when a device is
+///   added (summary only).
+///
+/// wlroots-based compositors keep state per keyboard group, so they are not
+/// listed. LEDs that disagree still pause output everywhere.
 pub(crate) fn seat_global_lock_state(compositor: wayexpand_backend_selection::Compositor) -> bool {
     matches!(
         compositor,
@@ -398,10 +438,15 @@ impl UinputInjector {
             let Some(supported) = device.supported_keys() else {
                 continue;
             };
-            if !supported.contains(KeyCode::KEY_A) || !supported.contains(KeyCode::KEY_SPACE) {
-                continue;
+            let caps_led = device.supported_leds().is_some_and(active_text_lock);
+            // Every device that can hold a modifier or change a lock counts,
+            // not just full keyboards: a held pedal Shift corrupts output
+            // just as a keyboard's does.
+            match device_role(supported, caps_led, &self.modifier_keys, &self.lock_keys) {
+                DeviceRole::Irrelevant => continue,
+                DeviceRole::Keyboard => keyboards += 1,
+                DeviceRole::ModifierOrLock => {}
             }
-            keyboards += 1;
             let pressed = device
                 .get_key_state()
                 .map_err(|e| error(format!("reading physical keyboard state: {e}")))?;
@@ -410,7 +455,6 @@ impl UinputInjector {
                     "a physical modifier is held; release it before uinput replacement",
                 ));
             }
-            let caps_led = device.supported_leds().is_some_and(active_text_lock);
             observations.push(if caps_led {
                 let state = device
                     .get_led_state()
@@ -848,6 +892,46 @@ mod tests {
         // No key in the layout can toggle Caps Lock (caps:escape).
         assert_eq!(effective_caps_lock(&[Irrelevant], false, false), Ok(false));
         assert_eq!(effective_caps_lock(&[Led(true)], false, false), Ok(true));
+    }
+
+    #[test]
+    fn modifier_only_and_lock_devices_are_checked() {
+        let modifiers: HashSet<u32> = [u32::from(KeyCode::KEY_LEFTSHIFT.0)].into();
+        let locks: HashSet<u32> = [u32::from(KeyCode::KEY_CAPSLOCK.0)].into();
+        let keys = |codes: &[KeyCode]| codes.iter().copied().collect::<evdev::AttributeSet<_>>();
+        assert_eq!(
+            device_role(
+                &keys(&[KeyCode::KEY_A, KeyCode::KEY_SPACE]),
+                false,
+                &modifiers,
+                &locks
+            ),
+            DeviceRole::Keyboard
+        );
+        // A Shift pedal or a Caps Lock macro key is no keyboard, but it can
+        // still corrupt output.
+        assert_eq!(
+            device_role(&keys(&[KeyCode::KEY_LEFTSHIFT]), false, &modifiers, &locks),
+            DeviceRole::ModifierOrLock
+        );
+        assert_eq!(
+            device_role(&keys(&[KeyCode::KEY_CAPSLOCK]), false, &modifiers, &locks),
+            DeviceRole::ModifierOrLock
+        );
+        assert_eq!(
+            device_role(&keys(&[KeyCode::KEY_VOLUMEUP]), true, &modifiers, &locks),
+            DeviceRole::ModifierOrLock,
+            "a Caps Lock indicator is an observation even without a lock key"
+        );
+        assert_eq!(
+            device_role(
+                &keys(&[KeyCode::KEY_VOLUMEUP, KeyCode::KEY_POWER]),
+                false,
+                &modifiers,
+                &locks
+            ),
+            DeviceRole::Irrelevant
+        );
     }
 
     #[test]
