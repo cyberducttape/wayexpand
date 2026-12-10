@@ -22,6 +22,14 @@ use zeroize::Zeroizing;
 /// How long a sent commit counts as unanswered.
 pub(crate) const ACK_WAIT: Duration = Duration::from_millis(50);
 
+/// How long after its last commit the input method keeps reading the
+/// client's reports before it decides that the field does not end with a
+/// trigger it committed itself. A commit whose answer is later than
+/// [`ACK_WAIT`] lets the next `done` (which may answer an older commit) be
+/// taken as its answer, so the client's latest report can lag behind the
+/// text the input method has sent.
+pub(crate) const REPORT_GRACE: Duration = Duration::from_millis(500);
+
 /// Output held back until the compositor answers the previous commit.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PacedOp {
@@ -40,6 +48,7 @@ pub(crate) struct CommitGroup {
 #[derive(Debug, Default)]
 pub(crate) struct CommitPacer {
     awaiting_since: Option<Instant>,
+    last_sent: Option<Instant>,
     queue: VecDeque<PacedOp>,
 }
 
@@ -75,6 +84,14 @@ impl CommitPacer {
 
     pub(crate) fn note_sent(&mut self, now: Instant) {
         self.awaiting_since = Some(now);
+        self.last_sent = Some(now);
+    }
+
+    /// Until when a client report may still lag behind sent output: the
+    /// last commit plus [`REPORT_GRACE`]. `None` once output was discarded
+    /// at a focus boundary, or if nothing was sent yet.
+    pub(crate) fn report_deadline(&self) -> Option<Instant> {
+        self.last_sent.map(|sent| sent + REPORT_GRACE)
     }
 
     /// The compositor sent `done`: the serial is fresh again.
@@ -121,6 +138,7 @@ impl CommitPacer {
         let discarded = self.queue.len();
         self.queue.clear();
         self.awaiting_since = None;
+        self.last_sent = None;
         discarded
     }
 }

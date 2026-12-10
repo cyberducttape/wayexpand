@@ -1585,6 +1585,46 @@ impl InputMethodSource {
         }
     }
 
+    /// The client's latest report can lag behind text this input method
+    /// committed itself: when a commit's answer is later than
+    /// `pacing::ACK_WAIT`, an answer to an older commit is taken as its
+    /// answer, and the stale text replaces the model. Before the trigger
+    /// check refuses, read further reports until `pacing::REPORT_GRACE`
+    /// after the last commit. Nothing is sent here, and the trigger check
+    /// still decides: a focus change, newer typing or a client that never
+    /// reports the trigger still refuses.
+    fn await_trigger_report(&mut self, trigger: &str) -> Result<(), InjectorError> {
+        let transport_error = |message: String| InjectorError {
+            backend: SOURCE_NAME,
+            message,
+            retryable: true,
+        };
+        while !surrounding_ends_with_trigger(self.state.surrounding_text.as_ref(), trigger) {
+            // Re-read each time: a focus boundary discards the deadline.
+            let Some(deadline) = self.state.pacer.report_deadline() else {
+                break;
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let ready = poll_connection_with_wake(self.transport.as_fd(), None, remaining)
+                .map_err(|error| transport_error(error.to_string()))?;
+            let Some((revents, _)) = ready else {
+                continue;
+            };
+            if connection_poll_failed(revents) {
+                return Err(transport_error(format!(
+                    "Wayland connection became unavailable ({revents:?})"
+                )));
+            }
+            self.transport
+                .dispatch(&mut self.state)
+                .map_err(|error| transport_error(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// Hand a queued event to the caller. A `Reset` marks a pass-through
     /// key, which reaches the client before the matcher sees what it means;
     /// `None` is a key the matcher ignores.
@@ -1758,6 +1798,7 @@ impl TextInjector for InputMethodSource {
             message: error.to_string(),
             retryable: true,
         })?;
+        self.await_trigger_report(trigger)?;
         let bytes = trigger_delete_length(self.state.surrounding_text.as_ref(), trigger)?;
         let Some(input_method) = self.state.input_method.as_ref() else {
             return Err(InjectorError {
@@ -1813,6 +1854,7 @@ impl TextInjector for InputMethodSource {
             message: error.to_string(),
             retryable: true,
         })?;
+        self.await_trigger_report(trigger)?;
         let bytes = trigger_delete_length(self.state.surrounding_text.as_ref(), trigger)?;
         let Some(input_method) = self.state.input_method.as_ref() else {
             return Err(InjectorError {

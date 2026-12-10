@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Input method v2: an expansion is no longer refused because the field's
+  report lags behind characters the input method has just committed. When
+  the field answered a commit later than the 50 ms pacing wait, an answer
+  to an older commit could replace the tracked text, so the trigger seemed
+  missing and the expansion was refused with the trigger left in place.
+  Before refusing, the input method now keeps reading the field's reports
+  for up to 500 ms after its last commit. It still refuses if the field
+  never reports the trigger, focus changes, or newer typing follows it.
+  Found by the focus-transition stress scenario on CI's Sway runner.
 - Input method v2 on Sway and other wlroots compositors: typed keys and
   replacements are no longer silently dropped when several are sent in quick
   succession. Each `commit` must carry the serial of the compositor's latest
