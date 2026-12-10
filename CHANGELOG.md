@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand install-check` reports the ExecStart check for a systemd unit
+  that is not loaded as `unavailable` instead of a second `fail`, so the
+  real cause (the unit is not loaded) is the one reported. Carried over
+  from the superseded PR #329.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

@@ -182,6 +182,19 @@ fn systemd_property(unit: &str, property: &str) -> Option<String> {
     .map(|value| value.trim().to_owned())
 }
 
+fn systemd_exec_readiness(load_state: &str, executable_ok: bool) -> (&'static str, &'static str) {
+    if load_state != "loaded" {
+        (
+            "unavailable",
+            "unit is not loaded; ExecStart check was skipped",
+        )
+    } else if executable_ok {
+        ("pass", "loaded unit ExecStart resolves to an executable")
+    } else {
+        ("fail", "loaded unit ExecStart is missing or not executable")
+    }
+}
+
 fn exec_start_program(value: &str) -> Option<PathBuf> {
     let path = value.split_once("path=")?.1.split(';').next()?.trim();
     let path = path.strip_prefix('{').unwrap_or(path).trim();
@@ -334,17 +347,22 @@ fn integrated_checks(ibus: &wayexpand_backend_ibus::chain::IbusChainReport) -> V
             },
             serde_json::json!({"load_state":state}),
         ));
-        let exec_start = systemd_property(unit, "ExecStart");
+        // A unit systemd has not loaded has no ExecStart to check; reporting
+        // that as a second failure would hide the real cause (not loaded).
+        let exec_start = (state == "loaded")
+            .then(|| systemd_property(unit, "ExecStart"))
+            .flatten();
         let program = exec_start.as_deref().and_then(exec_start_program);
         let executable_ok = program.as_ref().is_some_and(|path| {
             fs::metadata(path).is_ok_and(|metadata| {
                 metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
             })
         });
+        let (exec_status, exec_detail) = systemd_exec_readiness(&state, executable_ok);
         checks.push(readiness_check(
             format!("systemd_exec:{unit}"),
-            if executable_ok { "pass" } else { "fail" },
-            if executable_ok { "loaded unit ExecStart resolves to an executable" } else { "loaded unit ExecStart is missing or not executable" },
+            exec_status,
+            exec_detail,
             serde_json::json!({"program":program.map(|path| path.display().to_string()),"exec_start":exec_start}),
         ));
     }
@@ -2646,6 +2664,13 @@ mod tests {
         let evdev = &contract["components"]["evdev_service"];
         assert_eq!(evdev["required"].as_bool(), Some(false));
         assert_eq!(evdev["requires_consent"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn unloaded_unit_skips_the_exec_check_instead_of_failing_it() {
+        assert_eq!(systemd_exec_readiness("not-found", false).0, "unavailable");
+        assert_eq!(systemd_exec_readiness("loaded", false).0, "fail");
+        assert_eq!(systemd_exec_readiness("loaded", true).0, "pass");
     }
 
     #[test]
