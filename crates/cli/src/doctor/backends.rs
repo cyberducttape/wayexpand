@@ -17,12 +17,7 @@ pub(crate) fn session_description() -> &'static str {
 /// An enabled evdev unit without its consent marker never starts, and
 /// systemd records that as a skipped condition rather than a failure.
 pub(crate) fn print_evdev_consent_diagnostics() -> bool {
-    let enabled = crate::setup::run_setup_command(
-        "systemctl",
-        &["--user", "is-enabled", "--quiet", "wayexpand-evdev.service"],
-    )
-    .is_ok_and(|status| status.success());
-    if !enabled {
+    if !evdev_service_enabled() {
         return true;
     }
     match crate::setup::evdev_consent_marker() {
@@ -147,6 +142,49 @@ fn primary_ibus_issue(
             })
         })
 }
+
+fn evdev_service_enabled() -> bool {
+    crate::setup::run_setup_command(
+        "systemctl",
+        &["--user", "is-enabled", "--quiet", "wayexpand-evdev.service"],
+    )
+    .is_ok_and(|status| status.success())
+}
+
+/// Whether this user's route reads raw `/dev/input`: the running daemon
+/// reports evdev capture, or the evdev service is enabled. Partial keyboard
+/// access matters only then; IBus and input-method routes never read it.
+pub(crate) fn raw_capture_route_selected(live_source: Option<&str>) -> bool {
+    match live_source {
+        Some(source) => source == "evdev",
+        None => evdev_service_enabled(),
+    }
+}
+
+/// The partial-access warning and next step to print, if any.
+pub(crate) fn partial_keyboard_access_notice(
+    capabilities: &wayexpand_backend_selection::Capabilities,
+    raw_capture_route: bool,
+) -> Option<(&'static str, &'static str)> {
+    if !raw_capture_route {
+        None
+    } else if capabilities.dev_input_partially_denied {
+        Some((
+            PARTIAL_KEYBOARD_ACCESS_WARNING,
+            PARTIAL_KEYBOARD_ACCESS_NEXT_STEP,
+        ))
+    } else if capabilities.dev_input_partially_unverified {
+        Some((
+            UNVERIFIED_KEYBOARD_ACCESS_WARNING,
+            UNVERIFIED_KEYBOARD_ACCESS_NEXT_STEP,
+        ))
+    } else {
+        None
+    }
+}
+
+pub(crate) const UNVERIFIED_KEYBOARD_ACCESS_WARNING: &str = "evdev keyboard access: PARTIAL, UNVERIFIED (at least one keyboard on this seat is readable, but another input device is inaccessible and could not be identified; if it is a keyboard, typing on it will not expand)";
+pub(crate) const UNVERIFIED_KEYBOARD_ACCESS_NEXT_STEP: &str = "  Next step: if you type on a second keyboard and it never expands, preview the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`; no permission change is recommended for an unidentified device otherwise.";
 
 pub(crate) const PARTIAL_KEYBOARD_ACCESS_WARNING: &str = "evdev keyboard access: PARTIAL (at least one keyboard on this seat is readable, but another confirmed keyboard's event device is inaccessible; typing on that keyboard will not expand)";
 pub(crate) const PARTIAL_KEYBOARD_ACCESS_NEXT_STEP: &str = "  Next step: preview the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`, apply it only if you accept global keyboard observation, then unplug and reconnect the keyboard (or log out and back in). The readable keyboards keep working meanwhile.";
@@ -291,17 +329,20 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
     // The probes above describe routes this machine could use. A connected
     // daemon has already completed its route's authorization (for libei, the
     // portal consent), so report that instead of the heuristic guess.
-    let live_route = crate::doctor::status::read_daemon_status()
+    let live_status = crate::doctor::status::read_daemon_status()
         .ok()
         .and_then(|response| crate::doctor::status::status_as_json(&response).ok())
-        .filter(|status| matches!(status["state"].as_str(), Some("connected" | "running")))
-        .and_then(|status| {
-            Some(format!(
-                "{} capture → {} injection",
-                status["source"].as_str()?,
-                status["backend"].as_str()?
-            ))
-        });
+        .filter(|status| matches!(status["state"].as_str(), Some("connected" | "running")));
+    let live_source = live_status
+        .as_ref()
+        .and_then(|status| status["source"].as_str().map(str::to_owned));
+    let live_route = live_status.and_then(|status| {
+        Some(format!(
+            "{} capture → {} injection",
+            status["source"].as_str()?,
+            status["backend"].as_str()?
+        ))
+    });
     if let Some(route) = &live_route {
         println!(
             "Capture readiness: ACTIVE (the running daemon reports {route} connected; end-to-end typing is not verified)"
@@ -341,9 +382,12 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
             "evdev probe: readable, but not enabled automatically; explicit `--source=evdev` acknowledges global keyboard visibility"
         );
     }
-    if live_capabilities.dev_input_partially_denied {
-        println!("{}", PARTIAL_KEYBOARD_ACCESS_WARNING);
-        println!("{}", PARTIAL_KEYBOARD_ACCESS_NEXT_STEP);
+    if let Some((warning, next_step)) = partial_keyboard_access_notice(
+        &live_capabilities,
+        raw_capture_route_selected(live_source.as_deref()),
+    ) {
+        println!("{warning}");
+        println!("{next_step}");
     }
     for combination in &available_combinations {
         println!("  available to try: wayexpand-daemon {combination}");

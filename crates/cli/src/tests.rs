@@ -1068,6 +1068,7 @@ fn status_json_matches_documented_stable_contract() {
          output_connection_failures_total=0\n\
          input_overflow_total=3\n\
          evdev_quarantined_events_total=7\n\
+         evdev_keyboard_access=partial\n\
          input_method_boundary_discarded_key_presses_total=11\n\
          control_rejected_total=4\n\
          memory_rss_kib=5\n\
@@ -1591,6 +1592,7 @@ fn setup_modes_do_not_promote_unavailable_paths() {
         dev_input_permission_required: false,
         dev_input_detection_incomplete: false,
         dev_input_partially_denied: false,
+        dev_input_partially_unverified: false,
         has_window_tracker: false,
         has_x11_output: false,
         compositor: wayexpand_backend_selection::Compositor::Gnome,
@@ -1872,6 +1874,50 @@ fn doctor_reports_partially_accessible_keyboards() {
         "available"
     );
     assert!(crate::doctor::backends::PARTIAL_KEYBOARD_ACCESS_WARNING.contains("will not expand"));
+    let unverified = wayexpand_backend_selection::Capabilities {
+        has_dev_input: true,
+        dev_input_partially_unverified: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::doctor::json::raw_keyboard_access_state(&unverified),
+        "partial_unverified"
+    );
+}
+
+#[test]
+fn partial_keyboard_warnings_follow_the_route() {
+    use crate::doctor::backends::{
+        partial_keyboard_access_notice, raw_capture_route_selected,
+        PARTIAL_KEYBOARD_ACCESS_WARNING, UNVERIFIED_KEYBOARD_ACCESS_WARNING,
+    };
+    let partial = wayexpand_backend_selection::Capabilities {
+        has_dev_input: true,
+        dev_input_partially_denied: true,
+        ..Default::default()
+    };
+    let unverified = wayexpand_backend_selection::Capabilities {
+        has_dev_input: true,
+        dev_input_partially_unverified: true,
+        ..Default::default()
+    };
+    // IBus and input-method routes never read /dev/input.
+    assert!(!raw_capture_route_selected(Some("ibus")));
+    assert!(!raw_capture_route_selected(Some("input-method")));
+    assert!(raw_capture_route_selected(Some("evdev")));
+    assert_eq!(partial_keyboard_access_notice(&partial, false), None);
+    assert_eq!(
+        partial_keyboard_access_notice(&partial, true).map(|notice| notice.0),
+        Some(PARTIAL_KEYBOARD_ACCESS_WARNING)
+    );
+    assert_eq!(
+        partial_keyboard_access_notice(&unverified, true).map(|notice| notice.0),
+        Some(UNVERIFIED_KEYBOARD_ACCESS_WARNING)
+    );
+    assert_eq!(
+        partial_keyboard_access_notice(&wayexpand_backend_selection::Capabilities::default(), true),
+        None
+    );
 }
 
 #[test]

@@ -428,7 +428,7 @@ impl EvdevSource {
 
 #[cfg(not(test))]
 fn discover_keyboard_devices() -> Vec<Box<dyn device::KeyboardDeviceAccess>> {
-    device::discover_readable_keyboards()
+    device::rescan_keyboards()
         .into_iter()
         .map(|keyboard| Box::new(keyboard) as Box<dyn device::KeyboardDeviceAccess>)
         .collect()

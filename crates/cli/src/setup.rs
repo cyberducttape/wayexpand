@@ -351,15 +351,20 @@ pub(crate) fn configure_setup_backend(
             // fleet into raw capture.
             require_evdev_consent("wayexpand setup --backend evdev")?;
             let keyboard_access = wayexpand_backend_evdev::keyboard_access();
-            if keyboard_access == wayexpand_backend_evdev::KeyboardAccess::PartiallyAvailable {
-                println!(
-                    "{}",
-                    crate::doctor::backends::PARTIAL_KEYBOARD_ACCESS_WARNING
-                );
-                println!(
-                    "{}",
-                    crate::doctor::backends::PARTIAL_KEYBOARD_ACCESS_NEXT_STEP
-                );
+            // This route reads /dev/input, so partial access always matters.
+            let capabilities = wayexpand_backend_selection::Capabilities {
+                has_dev_input: keyboard_access.has_readable_keyboard(),
+                dev_input_partially_denied: keyboard_access
+                    == wayexpand_backend_evdev::KeyboardAccess::PartiallyAvailable,
+                dev_input_partially_unverified: keyboard_access
+                    == wayexpand_backend_evdev::KeyboardAccess::PartiallyUnverified,
+                ..Default::default()
+            };
+            if let Some((warning, next_step)) =
+                crate::doctor::backends::partial_keyboard_access_notice(&capabilities, true)
+            {
+                println!("{warning}");
+                println!("{next_step}");
             }
             if keyboard_access == wayexpand_backend_evdev::KeyboardAccess::PermissionRequired {
                 bail!(

@@ -324,6 +324,12 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
             "state": capture_state,
             "detail": capture_detail,
             "keyboard_access": raw_keyboard_access_state(&live_capabilities),
+            "raw_capture_route_selected": crate::doctor::backends::raw_capture_route_selected(
+                daemon_status_snapshot
+                    .as_ref()
+                    .filter(|status| matches!(status["state"].as_str(), Some("connected" | "running")))
+                    .and_then(|status| status["source"].as_str()),
+            ),
             "end_to_end_verified": false,
         },
     });
@@ -449,6 +455,8 @@ pub(crate) fn raw_keyboard_access_state(
 ) -> &'static str {
     if capabilities.dev_input_partially_denied {
         "partial"
+    } else if capabilities.dev_input_partially_unverified {
+        "partial_unverified"
     } else if capabilities.has_dev_input {
         "available"
     } else if capabilities.dev_input_permission_required {

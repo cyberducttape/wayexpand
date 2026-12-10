@@ -298,6 +298,11 @@ fn access_state(
         // Capture keeps working on the readable keyboards, but the denied
         // one would silently never expand, so this must stay visible.
         super::KeyboardAccess::PartiallyAvailable
+    } else if readable_keyboards > 0 && detection_incomplete {
+        // An inaccessible node that could not be classified may be a
+        // keyboard that never expands. Not confirmed, so not "partial", but
+        // not "every keyboard works" either.
+        super::KeyboardAccess::PartiallyUnverified
     } else if readable_keyboards > 0 {
         super::KeyboardAccess::Available
     } else if permission_denied_event_count > 0 {
@@ -315,17 +320,20 @@ fn access_state(
 /// nodes deny access, so a working built-in keyboard cannot hide a blocked
 /// external one.
 pub fn discover_keyboards() -> Discovery {
-    discover(true)
+    discover()
 }
 
-/// Readable selected-seat keyboards only. The capture loop's periodic hotplug
-/// rescan uses this; it has no use for the denied-node inventory.
+/// The capture loop's periodic hotplug rescan. It takes the full inventory,
+/// so a keyboard plugged in later without access is reported too, and
+/// records the access state for the daemon's status.
 #[cfg_attr(test, allow(dead_code))]
-pub fn discover_readable_keyboards() -> Vec<KeyboardDevice> {
-    discover(false).keyboards
+pub fn rescan_keyboards() -> Vec<KeyboardDevice> {
+    let discovery = discover_keyboards();
+    super::note_keyboard_access(discovery.access_state());
+    discovery.keyboards
 }
 
-fn discover(inventory_denied: bool) -> Discovery {
+fn discover() -> Discovery {
     let mut keyboards = Vec::new();
     let mut permission_denied_event_count = 0;
     let mut detection_incomplete = false;
@@ -349,29 +357,27 @@ fn discover(inventory_denied: bool) -> Discovery {
     // tell "no keyboard hardware" apart from "a keyboard exists but this
     // user cannot read it". This runs even when a keyboard is readable: a
     // laptop keyboard with access must not hide an external one without.
-    if inventory_denied {
-        if let Ok(entries) = std::fs::read_dir("/dev/input") {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                if !name.starts_with("event") {
-                    continue;
-                }
-                if let Err(error) = std::fs::File::open(&path) {
-                    if error.kind() == ErrorKind::PermissionDenied {
-                        let identity = denied_node_keyboard_identity(&path);
-                        let seat = device_seat(&path, selected_seat);
-                        match classify_denied_node(identity, seat) {
-                            DeniedNodeAccess::PermissionRequired => {
-                                permission_denied_event_count += 1;
-                            }
-                            DeniedNodeAccess::DetectionIncomplete => {
-                                detection_incomplete = true;
-                            }
-                            DeniedNodeAccess::Ignore => {}
+    if let Ok(entries) = std::fs::read_dir("/dev/input") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("event") {
+                continue;
+            }
+            if let Err(error) = std::fs::File::open(&path) {
+                if error.kind() == ErrorKind::PermissionDenied {
+                    let identity = denied_node_keyboard_identity(&path);
+                    let seat = device_seat(&path, selected_seat);
+                    match classify_denied_node(identity, seat) {
+                        DeniedNodeAccess::PermissionRequired => {
+                            permission_denied_event_count += 1;
                         }
+                        DeniedNodeAccess::DetectionIncomplete => {
+                            detection_incomplete = true;
+                        }
+                        DeniedNodeAccess::Ignore => {}
                     }
                 }
             }
@@ -447,9 +453,18 @@ mod tests {
         );
         assert!(KeyboardAccess::PartiallyAvailable.has_readable_keyboard());
         assert_eq!(access_state(2, 0, false, true), KeyboardAccess::Available);
-        // Unclassifiable denied nodes are not confirmed keyboards and must not
-        // turn a working setup into a permission warning.
-        assert_eq!(access_state(1, 0, true, true), KeyboardAccess::Available);
+        // An unclassifiable denied node is not a confirmed keyboard, but it
+        // may be one that never expands: never report it as full access.
+        assert_eq!(
+            access_state(1, 0, true, true),
+            KeyboardAccess::PartiallyUnverified
+        );
+        assert!(KeyboardAccess::PartiallyUnverified.has_readable_keyboard());
+        assert_eq!(
+            access_state(1, 1, true, true),
+            KeyboardAccess::PartiallyAvailable,
+            "a confirmed denied keyboard outranks an unclassified node"
+        );
         assert_eq!(
             access_state(0, 1, false, true),
             KeyboardAccess::PermissionRequired
