@@ -56,6 +56,14 @@ pub use device::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum KeyboardAccess {
     Available,
+    /// At least one selected-seat keyboard is readable, and at least one
+    /// other confirmed selected-seat keyboard is not. Capture works with the
+    /// readable ones; typing on the others never expands.
+    PartiallyAvailable,
+    /// At least one selected-seat keyboard is readable, and an inaccessible
+    /// input node could not be classified. It may be a keyboard that never
+    /// expands; that cannot be confirmed without access.
+    PartiallyUnverified,
     PermissionRequired,
     /// At least one inaccessible input node could not be classified using
     /// the available sysfs/seat metadata. Do not suggest granting access as
@@ -74,7 +82,87 @@ pub fn keyboard_access() -> KeyboardAccess {
 /// Setup and doctor use the richer [`keyboard_access`] state when they need
 /// to distinguish permissions from missing hardware.
 pub fn readable_keyboard_available() -> bool {
-    keyboard_access() == KeyboardAccess::Available
+    keyboard_access().has_readable_keyboard()
+}
+
+impl KeyboardAccess {
+    /// At least one selected-seat keyboard can be captured.
+    pub fn has_readable_keyboard(self) -> bool {
+        matches!(
+            self,
+            Self::Available | Self::PartiallyAvailable | Self::PartiallyUnverified
+        )
+    }
+
+    /// Stable lower-case name for status and JSON output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::PartiallyAvailable => "partial",
+            Self::PartiallyUnverified => "partial_unverified",
+            Self::PermissionRequired => "permission_required",
+            Self::DetectionIncomplete => "detection_incomplete",
+            Self::NoKeyboardDetected => "none",
+            Self::UnsupportedEnvironment => "unsupported",
+        }
+    }
+
+    const ALL: [Self; 7] = [
+        Self::Available,
+        Self::PartiallyAvailable,
+        Self::PartiallyUnverified,
+        Self::PermissionRequired,
+        Self::DetectionIncomplete,
+        Self::NoKeyboardDetected,
+        Self::UnsupportedEnvironment,
+    ];
+}
+
+/// The access state seen by this process's latest capture rescan (0 = none
+/// yet, otherwise 1 + the index in `KeyboardAccess::ALL`).
+static LAST_KEYBOARD_ACCESS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The keyboard access state at the running capture loop's latest device
+/// rescan (every few seconds), or `None` before the first one. Unlike
+/// [`keyboard_access`], this does not scan.
+pub fn last_observed_keyboard_access() -> Option<KeyboardAccess> {
+    let raw = LAST_KEYBOARD_ACCESS.load(std::sync::atomic::Ordering::Relaxed);
+    KeyboardAccess::ALL
+        .get(usize::from(raw).checked_sub(1)?)
+        .copied()
+}
+
+#[cfg(test)]
+#[test]
+fn rescans_publish_every_access_state() {
+    assert_eq!(last_observed_keyboard_access(), None);
+    for access in KeyboardAccess::ALL {
+        note_keyboard_access(access);
+        assert_eq!(last_observed_keyboard_access(), Some(access));
+    }
+    let names: HashSet<_> = KeyboardAccess::ALL.iter().map(|a| a.as_str()).collect();
+    assert_eq!(names.len(), KeyboardAccess::ALL.len());
+}
+
+fn note_keyboard_access(access: KeyboardAccess) {
+    let index = KeyboardAccess::ALL
+        .iter()
+        .position(|candidate| *candidate == access)
+        .unwrap_or(0);
+    let raw = u8::try_from(index + 1).unwrap_or(0);
+    let previous = LAST_KEYBOARD_ACCESS.swap(raw, std::sync::atomic::Ordering::Relaxed);
+    if previous != raw
+        && matches!(
+            access,
+            KeyboardAccess::PartiallyAvailable | KeyboardAccess::PartiallyUnverified
+        )
+    {
+        tracing::warn!(
+            code = "evdev_keyboard_access_partial",
+            state = access.as_str(),
+            "a selected-seat input device is not readable; typing on it will not expand"
+        );
+    }
 }
 
 use std::{

@@ -133,6 +133,7 @@
     "input_reconnect_total": "integer",
     "input_overflow_total": "integer",
     "evdev_quarantined_events_total": "integer",
+    "evdev_keyboard_access": "string",
     "input_method_boundary_discarded_key_presses_total": "integer",
     "control_rejected_total": "integer",
     "memory_rss_kib": "integer",

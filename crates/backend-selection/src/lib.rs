@@ -159,6 +159,13 @@ pub struct Capabilities {
     /// An inaccessible input node could not be classified by available
     /// keyboard or seat metadata. Do not recommend a permission change.
     pub dev_input_detection_incomplete: bool,
+    /// Some selected-seat keyboards are readable while at least one other
+    /// confirmed keyboard denies access. `has_dev_input` stays true; typing
+    /// on the denied keyboard never expands.
+    pub dev_input_partially_denied: bool,
+    /// Some selected-seat keyboards are readable while an inaccessible input
+    /// node could not be classified; it may be a keyboard that never expands.
+    pub dev_input_partially_unverified: bool,
     pub has_window_tracker: bool,
     /// X11 XTEST/XKEYBOARD output and active layout have been probed.
     pub has_x11_output: bool,
@@ -616,7 +623,9 @@ pub fn probe_capabilities() -> Capabilities {
     let is_wayland =
         env::var_os("WAYLAND_DISPLAY").is_some() || env::var_os("WAYLAND_SOCKET").is_some();
     let keyboard_access = keyboard_access();
-    let has_dev_input = keyboard_access == KeyboardAccess::Available;
+    let has_dev_input = keyboard_access.has_readable_keyboard();
+    let dev_input_partially_denied = keyboard_access == KeyboardAccess::PartiallyAvailable;
+    let dev_input_partially_unverified = keyboard_access == KeyboardAccess::PartiallyUnverified;
     let has_uinput = std::fs::OpenOptions::new()
         .write(true)
         .open("/dev/uinput")
@@ -648,6 +657,8 @@ pub fn probe_capabilities() -> Capabilities {
         has_keyboard_layout_provider: compositor.has_keyboard_layout_provider(),
         dev_input_permission_required,
         dev_input_detection_incomplete,
+        dev_input_partially_denied,
+        dev_input_partially_unverified,
         has_window_tracker,
         has_x11_output,
         compositor,
@@ -923,6 +934,8 @@ mod tests {
             has_keyboard_layout_provider: true,
             dev_input_permission_required: false,
             dev_input_detection_incomplete: false,
+            dev_input_partially_denied: false,
+            dev_input_partially_unverified: false,
             has_window_tracker: false,
             has_x11_output: false,
             compositor: Compositor::Gnome,

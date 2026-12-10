@@ -1014,6 +1014,21 @@ impl GuiApp {
                             self.strings.evdev_quarantine_notice(discarded),
                         );
                     }
+                    match capabilities.evdev_keyboard_access.as_deref() {
+                        Some("partial") => {
+                            ui.colored_label(
+                                palette.warning,
+                                self.strings.evdev_partial_keyboard_notice(),
+                            );
+                        }
+                        Some("partial_unverified") => {
+                            ui.colored_label(
+                                palette.warning,
+                                self.strings.evdev_unverified_keyboard_notice(),
+                            );
+                        }
+                        _ => {}
+                    }
                 });
             }
             if capabilities.capture_sensitive_focus != Some(true) {

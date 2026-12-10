@@ -301,6 +301,8 @@ pub(crate) struct DaemonCapabilities {
     pub partial_write_total: Option<u64>,
     pub compatibility_mode: Option<CompatibilityMode>,
     pub evdev_quarantined_events_total: Option<u64>,
+    /// `evdev_keyboard_access` from an evdev capture loop's latest rescan.
+    pub evdev_keyboard_access: Option<String>,
     pub usage_flush_max_duration_us: Option<u64>,
     pub usage_flush_failures_total: Option<u64>,
     pub usage_worker_failures_total: Option<u64>,
@@ -648,6 +650,10 @@ impl DaemonCapabilities {
         capabilities.evdev_quarantined_events_total =
             status.u64_field("evdev_quarantined_events_total");
         found |= capabilities.evdev_quarantined_events_total.is_some();
+        capabilities.evdev_keyboard_access = status
+            .field("evdev_keyboard_access")
+            .filter(|value| *value != "unknown")
+            .map(str::to_owned);
         for (key, slot) in [
             (
                 "usage_flush_max_duration_us",
@@ -1590,6 +1596,20 @@ mod tests {
         assert_eq!(capabilities.usage_events_recorded_total, Some(100));
         assert_eq!(capabilities.usage_events_persisted_total, Some(94));
         assert_eq!(capabilities.usage_events_dropped_total, Some(6));
+    }
+
+    #[test]
+    fn daemon_capability_parser_reads_evdev_keyboard_access() {
+        let partial = super::DaemonCapabilities::parse(&current_schema_fixture(
+            "status_schema=0\nevdev_quarantined_events_total=0\nevdev_keyboard_access=partial\n",
+        ))
+        .unwrap();
+        assert_eq!(partial.evdev_keyboard_access.as_deref(), Some("partial"));
+        let other_route = super::DaemonCapabilities::parse(&current_schema_fixture(
+            "status_schema=0\nevdev_quarantined_events_total=0\nevdev_keyboard_access=unknown\n",
+        ))
+        .unwrap();
+        assert_eq!(other_route.evdev_keyboard_access, None);
     }
 
     #[test]

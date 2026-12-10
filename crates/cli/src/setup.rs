@@ -350,9 +350,23 @@ pub(crate) fn configure_setup_backend(
             // not create the marker: that would let a scripted rollout opt a
             // fleet into raw capture.
             require_evdev_consent("wayexpand setup --backend evdev")?;
-            if wayexpand_backend_evdev::keyboard_access()
-                == wayexpand_backend_evdev::KeyboardAccess::PermissionRequired
+            let keyboard_access = wayexpand_backend_evdev::keyboard_access();
+            // This route reads /dev/input, so partial access always matters.
+            let capabilities = wayexpand_backend_selection::Capabilities {
+                has_dev_input: keyboard_access.has_readable_keyboard(),
+                dev_input_partially_denied: keyboard_access
+                    == wayexpand_backend_evdev::KeyboardAccess::PartiallyAvailable,
+                dev_input_partially_unverified: keyboard_access
+                    == wayexpand_backend_evdev::KeyboardAccess::PartiallyUnverified,
+                ..Default::default()
+            };
+            if let Some((warning, next_step)) =
+                crate::doctor::backends::partial_keyboard_access_notice(&capabilities, true)
             {
+                println!("{warning}");
+                println!("{next_step}");
+            }
+            if keyboard_access == wayexpand_backend_evdev::KeyboardAccess::PermissionRequired {
                 bail!(
                     "WX-EVDEV-DEVICE-PERMISSION-REQUIRED: WayExpand found input event devices it cannot inspect. One may be your keyboard, but that cannot be confirmed without access. Raw capture is opt-in and observes keys globally, including password fields. To continue, review docs/SECURITY.md, preview the active-seat permission change with `sudo wayexpand-install-evdev-access --dry-run`, then explicitly apply it with `sudo wayexpand-install-evdev-access` (release archives: `scripts/install-evdev-permissions.sh`). Log out and back in, then rerun setup. WayExpand will not grant this permission automatically."
                 );
