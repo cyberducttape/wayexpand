@@ -1215,6 +1215,38 @@ fn text_the_route_cannot_type_is_classified_as_unsupported() {
 }
 
 #[test]
+fn only_partial_failures_offer_trigger_recovery() {
+    let result = wayexpand_core::ExpansionResult {
+        snippet_id: std::sync::Arc::from("test"),
+        trigger: std::sync::Arc::from(":x"),
+        matched_text: ":x".into(),
+        insert: "replacement".into(),
+        cursor_offset: None,
+        reinsert_after: None,
+        command_backed: false,
+        undoable: false,
+        folded_suffix_chars: 0,
+    };
+    let source = || InjectorError {
+        backend: "test",
+        message: "clipboard ownership changed after trigger erasure".into(),
+        retryable: false,
+    };
+    let partial = EventError {
+        result: result.clone(),
+        source: wayexpand_core::TransactionOutcome::UnknownPartialFailure { source: source() },
+    };
+    assert!(partial.may_have_erased_trigger());
+    // Refused before output: the trigger is still there, so the ordinary
+    // refusal notice (which says so) applies instead.
+    let refused = EventError {
+        result,
+        source: wayexpand_core::TransactionOutcome::NotApplied { source: source() },
+    };
+    assert!(!refused.may_have_erased_trigger());
+}
+
+#[test]
 fn applied_cursor_failure_is_committed_and_not_misclassified_as_a_retry() {
     let error = EventError {
         result: wayexpand_core::ExpansionResult {

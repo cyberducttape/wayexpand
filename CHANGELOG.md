@@ -106,6 +106,12 @@ All notable changes to WayExpand are documented here.
   cannot type on uinput, now shows the refusal notification with its
   "Copy snippet" action. Nothing is erased or typed. Status reports
   `output_last_unsupported: "control-characters"` for line breaks and tabs.
+- When output stops after it started (for example, clipboard ownership
+  changes after the trigger was erased and restoring the trigger is not
+  safe), the daemon now shows a notification that the trigger may be gone
+  and the snippet missing or incomplete. It offers **Copy snippet** and
+  **Copy trigger**; each copies only when pressed, and nothing is replayed
+  automatically. `refusal_notifications = false` turns this off too.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

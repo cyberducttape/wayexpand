@@ -204,7 +204,12 @@ then shows a desktop notification naming the reason, never the trigger or
 text. Its **Copy snippet** button puts the text on the clipboard for you to
 paste; nothing is pasted automatically, and the text is forgotten after two
 minutes. Turn this off with `refusal_notifications = false` in `[settings]` or
-in the GUI's Engine settings. The copy button needs `ext-data-control-v1`
+in the GUI's Engine settings. If output stops after it started, for
+example when clipboard ownership changes after the trigger was erased and
+restoring the trigger would not be safe, the notification says the trigger
+may be gone and offers **Copy trigger** next to **Copy snippet**, so you can
+restore either by pasting. The expansion is never retried automatically,
+because that could type into another window. The copy button needs `ext-data-control-v1`
 (KWin 6, Sway, Hyprland); GNOME's Mutter does not offer it. A replacement
 containing a line break or tab that the route would have to type as Enter
 or Tab keys is refused the same way, so a terminal never runs a half-typed
