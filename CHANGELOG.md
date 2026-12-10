@@ -94,6 +94,13 @@ All notable changes to WayExpand are documented here.
   `raw_capture_apps`, multi-line and long replacements are pasted through
   the clipboard instead of being refused. uinput presses the paste shortcut
   itself after checking that no physical modifier is held.
+- Paste mode now switches to clipboard delivery only when the typing
+  backend refused the text itself: a character the active layout cannot
+  type, text over the keystroke limit, or a line break. Previously any
+  preflight refusal did. A held physical modifier, a focus change, an
+  unavailable layout or policy now refuses, and a lost connection
+  reconnects. libei keeps clipboard delivery when its server omits the
+  active layout group, because the paste shortcut uses fixed keycodes.
 - A replacement refused because it contains a line break or tab (uinput,
   or a terminal with paste disabled), or a character the active layout
   cannot type on uinput, now shows the refusal notification with its

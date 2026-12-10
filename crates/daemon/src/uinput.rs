@@ -9,7 +9,10 @@ use std::{
 
 use evdev::{uinput::VirtualDevice, AttributeSet, InputEvent, KeyCode, LedCode};
 use wayexpand_backend_evdev::KeyboardLayoutProvider;
-use wayexpand_core::{InjectorCapabilities, InjectorError, OutputCheckpoint, TextInjector};
+use wayexpand_core::{
+    InjectorCapabilities, InjectorError, OutputCheckpoint, PreflightFailure, PreflightRefusal,
+    TextInjector,
+};
 use xkbcommon_rs::{
     xkb_keymap::RuleNames, xkb_state::KeyDirection, Context, Keymap, KeymapFormat, State,
 };
@@ -428,7 +431,8 @@ impl UinputInjector {
     /// A press of a physical modifier would combine with the synthetic key.
     /// Lock LEDs are checked as well: an ordinary modifier-release wait does
     /// not clear Caps Lock or Num Lock. Refuse before erasing the trigger.
-    fn physical_caps_lock_state(&self) -> Result<bool, InjectorError> {
+    fn physical_caps_lock_state(&self) -> Result<bool, PreflightFailure> {
+        let refuse = |error| PreflightFailure::new(PreflightRefusal::Refuse, error);
         let mut keyboards = 0usize;
         let mut observations = Vec::new();
         for (path, device) in evdev::enumerate() {
@@ -455,16 +459,17 @@ impl UinputInjector {
             }
             let pressed = device
                 .get_key_state()
-                .map_err(|e| error(format!("reading physical keyboard state: {e}")))?;
+                .map_err(|e| refuse(error(format!("reading physical keyboard state: {e}"))))?;
             if held_modifier(&pressed, &self.modifier_keys) {
-                return Err(error(
-                    "a physical modifier is held; release it before uinput replacement",
+                return Err(PreflightFailure::new(
+                    PreflightRefusal::ModifierHeld,
+                    error("a physical modifier is held; release it before uinput replacement"),
                 ));
             }
             observations.push(if caps_led {
-                let state = device
-                    .get_led_state()
-                    .map_err(|e| error(format!("reading physical keyboard lock state: {e}")))?;
+                let state = device.get_led_state().map_err(|e| {
+                    refuse(error(format!("reading physical keyboard lock state: {e}")))
+                })?;
                 CapsLockObservation::Led(state.contains(LedCode::LED_CAPSL))
             } else if held_modifier(supported, &self.lock_keys) {
                 CapsLockObservation::UnobservableLockCapable
@@ -473,19 +478,19 @@ impl UinputInjector {
             });
         }
         if keyboards == 0 {
-            return Err(error(
+            return Err(refuse(error(
                 "no readable physical keyboard is available to verify modifier state",
-            ));
+            )));
         }
         effective_caps_lock(
             &observations,
             !self.lock_keys.is_empty(),
             self.seat_global_lock_state,
         )
-        .map_err(error)
+        .map_err(|message| refuse(error(message)))
     }
 
-    fn ensure_physical_modifiers_clear(&mut self) -> Result<(), InjectorError> {
+    fn ensure_physical_modifiers_clear(&mut self) -> Result<(), PreflightFailure> {
         self.caps_lock_active = self.physical_caps_lock_state()?;
         Ok(())
     }
@@ -683,16 +688,24 @@ impl TextInjector for UinputInjector {
         true
     }
     fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
-        self.ensure_layout()?;
+        self.preflight_route(text).map_err(InjectorError::from)
+    }
+    fn preflight_route(&mut self, text: &str) -> Result<(), PreflightFailure> {
+        // An unavailable layout is no property of the text: another route
+        // would not make output safe, so it is refused, not rerouted.
+        self.ensure_layout()
+            .map_err(|error| PreflightFailure::new(PreflightRefusal::Refuse, error))?;
         self.ensure_physical_modifiers_clear()?;
+        let solvable =
+            |message| PreflightFailure::new(PreflightRefusal::RouteSolvable, error(message));
         if text.chars().count() > MAX_TEXT_CHARS {
-            return Err(error("text exceeds the uinput output limit"));
+            return Err(solvable("text exceeds the uinput output limit"));
         }
         if text.chars().any(char::is_control) {
-            return Err(error(REFUSAL_CONTROL_CHARACTERS));
+            return Err(solvable(REFUSAL_CONTROL_CHARACTERS));
         }
         if text.chars().any(|ch| !self.chars.contains_key(&ch)) {
-            return Err(error(REFUSAL_LAYOUT_CHARACTER));
+            return Err(solvable(REFUSAL_LAYOUT_CHARACTER));
         }
         Ok(())
     }
