@@ -323,6 +323,13 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
         "capture_readiness": {
             "state": capture_state,
             "detail": capture_detail,
+            "keyboard_access": raw_keyboard_access_state(&live_capabilities),
+            "raw_capture_route_selected": crate::doctor::backends::raw_capture_route_selected(
+                daemon_status_snapshot
+                    .as_ref()
+                    .filter(|status| matches!(status["state"].as_str(), Some("connected" | "running")))
+                    .and_then(|status| status["source"].as_str()),
+            ),
             "end_to_end_verified": false,
         },
     });
@@ -438,6 +445,27 @@ fn selected_ibus_problem_hint(route: &serde_json::Value) -> Option<String> {
                 ),
             }
         })
+}
+
+/// Raw `/dev/input` keyboard access on the selected seat. `partial` means
+/// capture works with some keyboards while another confirmed keyboard is
+/// inaccessible, so typing on it never expands.
+pub(crate) fn raw_keyboard_access_state(
+    capabilities: &wayexpand_backend_selection::Capabilities,
+) -> &'static str {
+    if capabilities.dev_input_partially_denied {
+        "partial"
+    } else if capabilities.dev_input_partially_unverified {
+        "partial_unverified"
+    } else if capabilities.has_dev_input {
+        "available"
+    } else if capabilities.dev_input_permission_required {
+        "permission_required"
+    } else if capabilities.dev_input_detection_incomplete {
+        "detection_incomplete"
+    } else {
+        "none"
+    }
 }
 
 /// Report live protocol checks separately from environment-level backend

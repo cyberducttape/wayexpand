@@ -22,6 +22,20 @@ All notable changes to WayExpand are documented here.
   unless each replacement arrives exactly or is refused with the trigger
   intact. Unlike `unicode-insertion`, it is never reported as unverified on
   routes without full Unicode.
+- `wayexpand doctor`, `wayexpand setup` and the GUI diagnostics now report
+  a keyboard on the selected seat whose event device is inaccessible even
+  when another keyboard is readable, for example an external keyboard next
+  to a working laptop keyboard. An inaccessible device that cannot be
+  identified next to a readable keyboard is reported as `partial_unverified`
+  rather than full access. The warning appears only when the route reads
+  `/dev/input` (the daemon captures through evdev, or the evdev service is
+  enabled). The evdev capture loop's periodic rescan now takes the full
+  inventory, so a keyboard plugged in later without access is reported too,
+  through the new status field `evdev_keyboard_access`. Doctor JSON adds
+  `capture_readiness.keyboard_access` (`available`, `partial`,
+  `partial_unverified`, `permission_required`, `detection_incomplete` or
+  `none`) and `capture_readiness.raw_capture_route_selected`. Capture keeps
+  working on the readable keyboards.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue
