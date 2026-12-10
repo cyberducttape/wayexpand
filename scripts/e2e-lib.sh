@@ -203,14 +203,42 @@ var windows = [];
 var target = null;
 var activationTimer = null;
 var activationAttempts = 0;
+var mappedLogged = false;
+// Stage lines go to the compositor log (kwin_scripting debug output) so a
+// failure can be split into: browser never mapped, mapped but KWin would
+// not activate it, or active in KWin but not seen by the daemon's tracker.
+function describe(window) {
+    return window ? {
+        caption: window.caption || "",
+        resourceClass: window.resourceClass || "",
+        resourceName: window.resourceName || "",
+        desktopFileName: window.desktopFileName || "",
+        pid: window.pid || 0,
+        active: window.active === true,
+        minimized: window.minimized === true,
+        normalWindow: window.normalWindow === true,
+        wantsInput: window.wantsInput === true,
+    } : null;
+}
+function stage(name, extra) {
+    var record = { stage: name, attempts: activationAttempts,
+        target: describe(target), activeWindow: describe(workspace.activeWindow) };
+    for (var key in (extra || {})) record[key] = extra[key];
+    print("WX-BROWSER-STAGE " + JSON.stringify(record));
+}
 function activateBrowserTarget() {
     windows = workspace.windowList();
     target = windows.filter((window) =>
         /chrome|chromium/i.test(`${window.resourceClass || ""} ${window.desktopFileName || ""}`)
         || /^WX-(READY|SHORT-|MULTILINE-)/.test(window.caption || "")
     ).pop();
+    if (target && !mappedLogged) {
+        mappedLogged = true;
+        stage("mapped");
+    }
     if (target && target.active === true) {
         if (activationTimer) activationTimer.stop();
+        stage("active");
         console.log("WayExpand browser activation result", JSON.stringify({
             found: true,
             caption: target.caption,
@@ -225,8 +253,14 @@ function activateBrowserTarget() {
         if (typeof target.activate === "function") target.activate();
         workspace.activeWindow = target;
     }
+    // Every 0.5 s: the shell side waits only 2 s before unloading this
+    // script, so sparser records could leave a failure with none at all.
+    if (activationAttempts % 5 === 0) stage(target ? "activation-pending" : "not-mapped");
     if (activationAttempts >= 200) {
         if (activationTimer) activationTimer.stop();
+        stage(target ? "activation-refused" : "never-mapped", {
+            windows: windows.map(describe),
+        });
         console.log("WayExpand browser activation result", JSON.stringify({
             found: !!target,
             caption: target ? target.caption : "",
@@ -237,6 +271,8 @@ function activateBrowserTarget() {
         }));
     }
 }
+// Proves the script ran, and shows every window KWin knows at the start.
+stage("started", { windows: workspace.windowList().map(describe) });
 if (typeof QTimer !== "undefined") {
     activationTimer = new QTimer();
     activationTimer.interval = 100;
@@ -253,19 +289,85 @@ EOF
     [ -n "$id" ] && [ "$id" -ge 0 ] || return 1
     gdbus call --session --dest org.kde.KWin --object-path /Scripting \
         --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log" || return 1
-    if wait_until 20 browser_is_focused; then
+    # The script itself gives up after 200 attempts (20 s). On GPU-less CI
+    # runners Chromium can take seconds to map its window after the page has
+    # loaded, so a shorter wait here failed before KWin ever listed it. The
+    # stage records keep how long mapping and activation took.
+    if wait_until 200 browser_is_focused; then
         gdbus call --session --dest org.kde.KWin --object-path /Scripting \
             --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
             2>>"$case_dir/kwin-script.log" || return 1
+        browser_compositor_stage >"$case_dir/browser-stage-summary.log"
         return 0
     fi
     gdbus call --session --dest org.kde.KWin --object-path /Scripting \
         --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
         2>>"$case_dir/kwin-script.log" || return 1
+    kwin_window_snapshot
     printf 'KWin did not expose a focused browser client after bounded activation retries; '
+    printf 'compositor stage: %s; ' "$(browser_compositor_stage)"
     "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
         tee "$case_dir/focus-debug.log" | tr '\n' ' '
     return 1
+}
+
+# The activation script's last stage record, from the compositor log. This is
+# KWin's own view (window mapped, activated), independent of the daemon's
+# focus tracker, which `focus-debug.log` records.
+# kwin_window_snapshot: record KWin's window list now, as a
+# "post-timeout" stage, after the activation script was unloaded.
+kwin_window_snapshot() {
+    snapshot_script="$case_dir/kwin-window-snapshot.js"
+    cat >"$snapshot_script" <<'EOF'
+print("WX-BROWSER-STAGE " + JSON.stringify({
+    stage: "post-timeout",
+    activeWindow: workspace.activeWindow ? {
+        caption: workspace.activeWindow.caption || "",
+        resourceClass: workspace.activeWindow.resourceClass || "",
+    } : null,
+    windows: workspace.windowList().map((window) => ({
+        caption: window.caption || "",
+        resourceClass: window.resourceClass || "",
+        desktopFileName: window.desktopFileName || "",
+        pid: window.pid || 0,
+        active: window.active === true,
+        minimized: window.minimized === true,
+        normalWindow: window.normalWindow === true,
+        wantsInput: window.wantsInput === true,
+    })),
+}));
+EOF
+    snapshot_seq=$((${snapshot_seq:-0} + 1))
+    snapshot_plugin="wx-e2e-window-snapshot-$$-$snapshot_seq"
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.loadScript "$snapshot_script" "$snapshot_plugin" \
+        >/dev/null 2>>"$case_dir/kwin-script.log" || return 0
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log"
+    wait_until 10 grep -aq 'WX-BROWSER-STAGE {"stage":"post-timeout"' "$work/kwin.log"
+    gdbus call --session --dest org.kde.KWin --object-path /Scripting \
+        --method org.kde.kwin.Scripting.unloadScript "$snapshot_plugin" \
+        >/dev/null 2>>"$case_dir/kwin-script.log"
+    return 0
+}
+
+browser_compositor_stage() {
+    grep -a 'WX-BROWSER-STAGE ' "$work/kwin.log" 2>/dev/null |
+        sed 's/.*WX-BROWSER-STAGE //' >"$case_dir/browser-stages.log"
+    last=$(tail -n 1 "$case_dir/browser-stages.log")
+    if [ -z "$last" ]; then
+        printf 'unrecorded (no WX-BROWSER-STAGE lines in the compositor log)'
+        return 0
+    fi
+    if printf '%s' "$last" | jq -e '.stage == "post-timeout"' >/dev/null 2>&1; then
+        printf 'activation stages: %s; windows after timeout: ' \
+            "$(sed -n '$!p' "$case_dir/browser-stages.log" | jq -r '.stage' 2>/dev/null | uniq -c | awk '{printf "%s%s×%s", sep, $2, $1; sep=","}')"
+        printf '%s' "$last" | jq -c '{active: .activeWindow, windows: [.windows[] | {caption, resourceClass, desktopFileName, active, normalWindow, wantsInput}]}' 2>/dev/null ||
+            printf '%s' "$last" | cut -c 1-400
+        return 0
+    fi
+    printf '%s' "$last" | jq -c '{stage, attempts, target: (.target // null | if . then {caption, resourceClass, desktopFileName, active} else null end), activeWindow: (.activeWindow // null | if . then {caption, resourceClass} else null end)}' 2>/dev/null ||
+        printf '%s' "$last" | cut -c 1-400
 }
 
 focused_app_known() {
@@ -275,7 +377,9 @@ focused_app_known() {
 }
 
 browser_is_focused() {
+    # Keep the daemon tracker's timeline next to the compositor's stage log.
     "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
+        tee -a "$case_dir/browser-tracker.log" |
         jq -e '[.focused_process_name, .focused_process_executable, .focused_app_id]
             | map(select(type == "string")) | join(" ") | test("chrome|chromium"; "i")' \
             >/dev/null 2>&1
