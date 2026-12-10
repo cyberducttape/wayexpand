@@ -87,6 +87,9 @@ All notable changes to WayExpand are documented here.
   Plasma and GNOME, which keep one keyboard state per seat and mirror it to
   every keyboard's LEDs, a lit or unlit Caps Lock LED is authoritative.
   Elsewhere, a lock-capable device without an indicator still pauses output.
+  Devices that are not full keyboards but can hold a modifier or change a
+  lock (a Shift pedal, a macro pad with Caps Lock) are now checked too, so a
+  modifier held on one pauses output instead of being ignored.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue
