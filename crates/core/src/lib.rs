@@ -53,10 +53,10 @@ pub use backend::{
     keystroke_max_chars, set_keystroke_max_chars, window_update_channel, BackendKind, BackendState,
     BackendStatus, FocusCheck, FocusStamp, FocusWitness, InjectorCapabilities, InjectorError,
     InjectorErrorKind, InputSource, InputSourceCapabilities, InputSourceError, KeyEventState,
-    OutputCheckpoint, OutputProgress, ProcessIdentityState, ReplacementAdmission,
-    ReplacementDelivery, ReplacementGuarantee, TextInjector, WindowIdentitySource, WindowTracker,
-    WindowTrackerError, WindowUpdate, WindowUpdateReceiver, WindowUpdateSendError,
-    WindowUpdateSender,
+    OutputCheckpoint, OutputProgress, PreflightFailure, PreflightRefusal, ProcessIdentityState,
+    ReplacementAdmission, ReplacementDelivery, ReplacementGuarantee, TextInjector,
+    WindowIdentitySource, WindowTracker, WindowTrackerError, WindowUpdate, WindowUpdateReceiver,
+    WindowUpdateSendError, WindowUpdateSender,
 };
 pub use capabilities::{all_capabilities, Capabilities, TextMethod};
 pub use clipboard_policy::{
