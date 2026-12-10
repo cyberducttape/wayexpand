@@ -2154,6 +2154,124 @@ EOF
     return "$result"
 }
 
+# Rapid focus changes with randomized delays (0-299 ms) between the
+# compositor's focus change and the typed trigger. The production tracker may
+# lag, so failing closed is acceptable; what must never happen is an
+# app-scoped expansion in the wrong window, a change to the other field, any
+# text other than the replacement or the untouched trigger, or a daemon
+# acknowledgement without the replacement in the focused application.
+# E2E_FOCUS_STRESS_ROUNDS sets the number of rounds (default 12).
+scenario_focus_transition_stress() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";o"
+replacement = "A"
+app_filter = ["e2e-a"]
+
+[[expansion]]
+trigger = ";g"
+replacement = "G"
+EOF
+    start_sink e2e-a && start_sink e2e-b && start_daemon || return 2
+    fs_text_a=
+    fs_text_b=
+    fs_round=0
+    fs_rounds=${E2E_FOCUS_STRESS_ROUNDS:-12}
+    fs_expanded=0
+    fs_closed=0
+    while [ "$fs_round" -lt "$fs_rounds" ]; do
+        fs_round=$((fs_round + 1))
+        fs_random=$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')
+        if [ $((fs_random % 2)) -eq 0 ]; then
+            fs_sink=e2e-a fs_other=e2e-b fs_before=$fs_text_a fs_other_text=$fs_text_b
+        else
+            fs_sink=e2e-b fs_other=e2e-a fs_before=$fs_text_b fs_other_text=$fs_text_a
+        fi
+        if [ $((fs_random / 2 % 2)) -eq 0 ]; then
+            fs_trigger=';o' fs_replacement=A
+        else
+            fs_trigger=';g' fs_replacement=G
+        fi
+        fs_delay=$(printf '0.%03d' $((fs_random % 300)))
+        # The previous round's acknowledgement can be counted after its text
+        # is already visible; take the baseline only once it has settled.
+        fs_acks_before=$(stable_status_counter expansion_output_acknowledgements_total)
+        activate "$fs_sink" || return 2
+        # Typing before the compositor moved keyboard focus would test the
+        # harness, not WayExpand; the random delay is relative to that.
+        wait_until 30 sink_focused "$fs_sink" || {
+            printf 'round %s: compositor did not focus %s; ' "$fs_round" "$fs_sink"
+            return 2
+        }
+        sleep "$fs_delay"
+        expand_in "$fs_sink" "$fs_before" "$fs_trigger" || {
+            printf 'round %s: the typist could not type into %s; ' "$fs_round" "$fs_sink"
+            return 2
+        }
+        # Give a slow expansion time to land before calling it fail-closed,
+        # then let any late, misdirected output show up.
+        wait_until 15 sink_text_is "$fs_sink" "$fs_before$fs_replacement" || true
+        sleep 0.3
+        fs_label="round $fs_round ($fs_sink $fs_trigger after ${fs_delay}s)"
+        if ! sink_text_is "$fs_other" "$fs_other_text"; then
+            printf '%s: the other field changed; A: %s; B: %s' "$fs_label" \
+                "$(describe e2e-a)" "$(describe e2e-b)"
+            return 1
+        fi
+        fs_acks=$(($(stable_status_counter expansion_output_acknowledgements_total) - fs_acks_before))
+        printf '%s acks=%s\n' "$fs_label" "$fs_acks" >>"$case_dir/rounds.log"
+        if sink_text_is "$fs_sink" "$fs_before$fs_replacement"; then
+            if [ "$fs_sink:$fs_trigger" = "e2e-b:;o" ]; then
+                printf '%s: app-scoped snippet expanded in the wrong app; ' "$fs_label"
+                describe e2e-b
+                return 1
+            fi
+            fs_after=$fs_before$fs_replacement
+            fs_expanded=$((fs_expanded + 1))
+        elif sink_text_is "$fs_sink" "$fs_before$fs_trigger"; then
+            if [ "$fs_acks" -gt 0 ]; then
+                printf '%s: daemon acknowledged output but the trigger is unchanged; ' "$fs_label"
+                describe "$fs_sink"
+                return 1
+            fi
+            fs_after=$fs_before$fs_trigger
+            fs_closed=$((fs_closed + 1))
+        else
+            printf '%s: neither replaced nor left intact; ' "$fs_label"
+            describe "$fs_sink"
+            return 1
+        fi
+        if [ "$fs_sink" = e2e-a ]; then
+            fs_text_a=$fs_after
+        else
+            fs_text_b=$fs_after
+        fi
+    done
+    printf '%s rounds: %s expanded, %s failed closed; A: %s; B: %s' "$fs_rounds" \
+        "$fs_expanded" "$fs_closed" "$(describe e2e-a)" "$(describe e2e-b)"
+    # Failing closed every time would prove nothing about expansion.
+    [ "$fs_expanded" -gt 0 ] || return 2
+    return 0
+}
+
+status_counter() {
+    daemon_status | sed -n "s/^$1=//p" | grep . || printf '0'
+}
+
+# stable_status_counter NAME: the counter once two reads 0.3 s apart agree.
+stable_status_counter() {
+    stable_previous=$(status_counter "$1")
+    stable_tries=10
+    while [ "$stable_tries" -gt 0 ]; do
+        sleep 0.3
+        stable_current=$(status_counter "$1")
+        [ "$stable_current" = "$stable_previous" ] && break
+        stable_previous=$stable_current
+        stable_tries=$((stable_tries - 1))
+    done
+    printf '%s' "$stable_previous"
+}
+
 scenario_app_filter_fails_closed() {
     # The filter names another application. The focused app must not receive
     # the expansion, even when the window tracker is connected and reports it.

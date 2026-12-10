@@ -45,6 +45,13 @@ All notable changes to WayExpand are documented here.
   `partial_unverified`, `permission_required`, `detection_incomplete` or
   `none`) and `capture_readiness.raw_capture_route_selected`. Capture keeps
   working on the readable keyboards.
+- New e2e scenario `focus-transition-stress` (Sway, niri and KWin runs)
+  switches focus between two applications with a random 0–299 ms delay
+  before each trigger. It checks the real text in both fields after every
+  round and fails on an app-scoped expansion in the wrong application, any
+  change to the other field, mangled text, or a daemon acknowledgement
+  without the replacement in the focused field. Failing closed is accepted.
+  `E2E_FOCUS_STRESS_ROUNDS` sets the round count (default 12).
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

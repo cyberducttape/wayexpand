@@ -187,7 +187,7 @@ else
     # can deliver a longer replacement to the test client.
 run_default_suite=0
 [ "$scenarios" = all ] && run_default_suite=1
-run_backend_conformance_suite output app-filter-follows-focus \
+run_backend_conformance_suite output app-filter-follows-focus focus-transition-stress \
     unreachable-character-is-refused output-latency \
     paced-output-over-limit-refuses-before-erasing \
     paced-output-raised-limit-applies paced-refusal-preserves-follow-up-input \
