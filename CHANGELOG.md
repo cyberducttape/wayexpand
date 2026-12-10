@@ -17,6 +17,11 @@ All notable changes to WayExpand are documented here.
   that is not loaded as `unavailable` instead of a second `fail`, so the
   real cause (the unit is not loaded) is the one reported. Carried over
   from the superseded PR #329.
+- New shared e2e scenario `unicode-exact-or-refused` checks German umlauts,
+  a combining accent, an emoji and CJK on every output route, and fails
+  unless each replacement arrives exactly or is refused with the trigger
+  intact. Unlike `unicode-insertion`, it is never reported as unverified on
+  routes without full Unicode.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

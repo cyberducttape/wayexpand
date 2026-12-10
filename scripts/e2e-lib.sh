@@ -1656,6 +1656,70 @@ EOF
     return "$result"
 }
 
+# Whatever the route, each replacement must either arrive exactly or be
+# refused before the trigger is erased; a mangled, partial or dropped
+# replacement fails. Covers German umlauts, a combining accent, an emoji and
+# CJK, so a route without full Unicode is still checked character by
+# character instead of being reported as unverified.
+scenario_unicode_exact_or_refused() {
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";u1"
+replacement = "Grüße"
+
+[[expansion]]
+trigger = ";u2"
+replacement = "é"
+
+[[expansion]]
+trigger = ";u3"
+replacement = "\U0001F44D"
+
+[[expansion]]
+trigger = ";u4"
+replacement = "東京"
+EOF
+    start_sink e2e-a && start_daemon || return 2
+    uc_text=
+    uc_summary=
+    for uc_case_name in umlaut combining emoji cjk; do
+        case $uc_case_name in
+            umlaut) uc_trigger=';u1' uc_expected='Grüße' ;;
+            combining) uc_trigger=';u2' uc_expected=$(printf 'e\314\201') ;;
+            emoji) uc_trigger=';u3' uc_expected=$(printf '\360\237\221\215') ;;
+            cjk) uc_trigger=';u4' uc_expected='東京' ;;
+        esac
+        uc_rejected_before=$(rejected_expansions_total)
+        expand_in e2e-a "$uc_text" "$uc_trigger" || return 2
+        if ! wait_until 80 unicode_case_settled "$uc_text" "$uc_trigger" "$uc_expected" "$uc_rejected_before"; then
+            printf '%s: neither typed exactly nor refused before erasing;%s ' "$uc_case_name" "$uc_summary"
+            describe e2e-a
+            return 1
+        fi
+        if sink_text_is e2e-a "$uc_text$uc_expected"; then
+            uc_text=$uc_text$uc_expected
+            uc_summary="$uc_summary $uc_case_name=typed"
+        else
+            uc_text=$uc_text$uc_trigger
+            # Content-free status label naming why the route refused.
+            uc_summary="$uc_summary $uc_case_name=refused($(daemon_status | sed -n 's/^output_last_unsupported=//p'))"
+        fi
+    done
+    printf 'exact or refused:%s; ' "$uc_summary"
+    describe e2e-a
+    return 0
+}
+
+rejected_expansions_total() {
+    daemon_status | sed -n 's/^expansions_rejected_total=//p' | grep . || printf '0'
+}
+
+# unicode_case_settled BEFORE TRIGGER EXPECTED REJECTED_BEFORE
+unicode_case_settled() {
+    sink_text_is e2e-a "$1$3" && return 0
+    sink_text_is e2e-a "$1$2" && [ "$(rejected_expansions_total)" -gt "$4" ]
+}
+
 scenario_unicode_spare_keys_are_reused() {
     # XTEST types characters the layout lacks through a few spare keycodes
     # (at most eight). Nine distinct such characters, then a second snippet,
@@ -2646,7 +2710,7 @@ run_backend_conformance_suite() {
         output)
             suite='expansion-replaces-trigger consecutive-expansions long-replacement
 synthetic-output-is-not-rematched word-boundary-reinserts-delimiter
-cursor-placement multiline-replacement unicode-insertion
+cursor-placement multiline-replacement unicode-insertion unicode-exact-or-refused
 app-filter-fails-closed command-expansion-completes
 focus-change-during-expansion target-closes-during-expansion
 config-reload daemon-restart clipboard-variable clipboard-empty-fails-closed
@@ -2657,7 +2721,7 @@ keystroke-route-refuses-without-consent'
             # scenarios; all other shared output checks still apply.
             suite='expansion-replaces-trigger consecutive-expansions long-replacement
 synthetic-output-is-not-rematched word-boundary-reinserts-delimiter
-cursor-placement multiline-replacement unicode-insertion
+cursor-placement multiline-replacement unicode-insertion unicode-exact-or-refused
 app-filter-fails-closed command-expansion-completes
 focus-change-during-expansion target-closes-during-expansion
 config-reload daemon-restart keystroke-route-refuses-without-consent'
