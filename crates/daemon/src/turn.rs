@@ -596,6 +596,7 @@ impl Daemon {
     /// output actor and schedule a reconnect, and only permanent failures end
     /// the event loop. The expansion is never replayed.
     pub(crate) fn recover_from_output_error(&mut self, error: EventError) -> Result<()> {
+        self.offer_interrupted_output_recovery(&error);
         if error.applied_with_cursor_position_failure() && !error.retryable() {
             warn!(
                 outcome = error.diagnostic_category(),
@@ -764,6 +765,22 @@ impl Daemon {
         self.output_retry_delay = Duration::from_millis(250);
         crate::counters::note_output_backoff(self.output_retry_delay);
         Ok(())
+    }
+
+    /// Output that stopped after it started may have erased the trigger and
+    /// left the snippet missing. It is never replayed automatically (that
+    /// could type into the wrong window), so offer the user a manual
+    /// recovery instead: copy the snippet or their erased trigger.
+    fn offer_interrupted_output_recovery(&self, error: &EventError) {
+        if !error.may_have_erased_trigger() || !self.config.engine.refusal_notifications() {
+            return;
+        }
+        crate::refusal_notice::announce_interrupted(
+            error.result.replacement_text(),
+            error.result.matched_text.as_str(),
+            error.result.insert.clipboard_content_class(),
+            &self.policy,
+        );
     }
 
     /// Count an expansion the route refused because it could not type it.

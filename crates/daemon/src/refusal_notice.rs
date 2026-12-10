@@ -30,6 +30,7 @@ const DESTINATION: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const INTERFACE: &str = "org.freedesktop.Notifications";
 const COPY_ACTION: &str = "copy";
+const COPY_TRIGGER_ACTION: &str = "copy-trigger";
 /// How long the refused text stays available to the copy action. It is
 /// zeroized afterwards, or as soon as a newer refusal replaces it.
 const COPY_WINDOW: Duration = Duration::from_secs(120);
@@ -48,6 +49,10 @@ pub(crate) enum Reason {
     /// A newline or tab this route does not type: a synthesized Enter in a
     /// terminal could run a command.
     LineBreak,
+    /// Output stopped after it started: the trigger may already be erased
+    /// and the snippet missing or incomplete. Unlike every other reason,
+    /// the text field may have changed.
+    Interrupted,
 }
 
 impl Reason {
@@ -103,10 +108,13 @@ impl Language {
 /// Summary, body, and copy-button label. No snippet content.
 fn texts(language: Language, reason: Reason) -> (&'static str, String, &'static str) {
     use Language::{English as En, German as De, Indonesian as Id};
-    let summary = match language {
-        En => "WayExpand didn't type a snippet",
-        De => "WayExpand hat ein Snippet nicht eingegeben",
-        Id => "WayExpand tidak mengetik cuplikan",
+    let summary = match (reason, language) {
+        (Reason::Interrupted, En) => "WayExpand couldn't finish a snippet",
+        (Reason::Interrupted, De) => "WayExpand konnte ein Snippet nicht fertig eingeben",
+        (Reason::Interrupted, Id) => "WayExpand tidak dapat menyelesaikan cuplikan",
+        (_, En) => "WayExpand didn't type a snippet",
+        (_, De) => "WayExpand hat ein Snippet nicht eingegeben",
+        (_, Id) => "WayExpand tidak mengetik cuplikan",
     };
     let why = match (reason, language) {
         (Reason::TooLong, En) => "It is longer than this typing route types safely.",
@@ -149,11 +157,29 @@ fn texts(language: Language, reason: Reason) -> (&'static str, String, &'static 
         (Reason::LineBreak, Id) => {
             "Cuplikan berisi baris baru atau tab yang tidak diketik rute ini, karena Enter dapat menjalankan perintah."
         }
+        (Reason::Interrupted, En) => {
+            "Output stopped after it started, and it was not safe to undo or retry."
+        }
+        (Reason::Interrupted, De) => {
+            "Die Ausgabe brach nach dem Start ab; Rückgängigmachen oder Wiederholen war nicht sicher."
+        }
+        (Reason::Interrupted, Id) => {
+            "Keluaran berhenti setelah dimulai, dan tidak aman untuk dibatalkan atau diulang."
+        }
     };
-    let unchanged = match language {
-        En => "Nothing was changed; your trigger is still there.",
-        De => "Es wurde nichts geändert; Ihr Kürzel steht noch da.",
-        Id => "Tidak ada yang diubah; pemicu Anda masih ada.",
+    let unchanged = match (reason, language) {
+        (Reason::Interrupted, En) => {
+            "Your trigger may have been removed and the snippet may be missing or incomplete. Check the text field."
+        }
+        (Reason::Interrupted, De) => {
+            "Ihr Kürzel wurde möglicherweise entfernt und das Snippet fehlt oder ist unvollständig. Prüfen Sie das Textfeld."
+        }
+        (Reason::Interrupted, Id) => {
+            "Pemicu Anda mungkin telah dihapus dan cuplikan mungkin hilang atau tidak lengkap. Periksa kolom teks."
+        }
+        (_, En) => "Nothing was changed; your trigger is still there.",
+        (_, De) => "Es wurde nichts geändert; Ihr Kürzel steht noch da.",
+        (_, Id) => "Tidak ada yang diubah; pemicu Anda masih ada.",
     };
     let copy = match language {
         En => "Copy snippet",
@@ -163,9 +189,21 @@ fn texts(language: Language, reason: Reason) -> (&'static str, String, &'static 
     (summary, format!("{why} {unchanged}"), copy)
 }
 
+/// Label of the action that copies the user's erased trigger back.
+fn trigger_label(language: Language) -> &'static str {
+    match language {
+        Language::English => "Copy trigger",
+        Language::German => "Kürzel kopieren",
+        Language::Indonesian => "Salin pemicu",
+    }
+}
+
 struct Notice {
     reason: Reason,
     content: Option<ExportableText>,
+    /// The trigger the user typed, offered only when output may have erased
+    /// it, so the user can restore their own input.
+    trigger: Option<ExportableText>,
 }
 
 struct ExportableText {
@@ -173,10 +211,12 @@ struct ExportableText {
     class: ClipboardContentClass,
 }
 
-/// The text the copy action may still put on the clipboard.
+/// The texts the copy actions may still put on the clipboard. Each is taken
+/// once; the slot is dropped when both are gone or the window expires.
 struct Copyable {
     id: u32,
-    content: ExportableText,
+    content: Option<ExportableText>,
+    trigger: Option<ExportableText>,
     until: Instant,
 }
 
@@ -229,22 +269,54 @@ pub(crate) fn announce(
     if cfg!(test) {
         return;
     }
-    if let Some(sender) = sender() {
-        let _ = sender.try_send(Notice {
-            reason,
-            content: clipboard_action_allowed(
-                policy,
-                class,
-                ClipboardAction::ManualSnippetExport {
-                    verified_focus: false,
-                },
-            )
-            .then(|| ExportableText {
-                text: Zeroizing::new(text.to_owned()),
-                class,
-            }),
-        });
+    send(reason, text, None, class, policy);
+}
+
+/// Announce output that stopped after it started, so the trigger may be
+/// gone. Offers the snippet and the erased trigger, each copied only when
+/// its action is pressed. Never blocks.
+pub(crate) fn announce_interrupted(
+    text: &str,
+    trigger: &str,
+    class: ClipboardContentClass,
+    policy: &OrganizationPolicy,
+) {
+    if cfg!(test) {
+        return;
     }
+    send(Reason::Interrupted, text, Some(trigger), class, policy);
+}
+
+fn send(
+    reason: Reason,
+    text: &str,
+    trigger: Option<&str>,
+    class: ClipboardContentClass,
+    policy: &OrganizationPolicy,
+) {
+    let Some(sender) = sender() else {
+        return;
+    };
+    let allowed = clipboard_action_allowed(
+        policy,
+        class,
+        ClipboardAction::ManualSnippetExport {
+            verified_focus: false,
+        },
+    );
+    let exportable = |text: &str| {
+        allowed.then(|| ExportableText {
+            text: Zeroizing::new(text.to_owned()),
+            class,
+        })
+    };
+    let _ = sender.try_send(Notice {
+        reason,
+        content: exportable(text),
+        trigger: trigger
+            .filter(|trigger| !trigger.is_empty())
+            .and_then(exportable),
+    });
 }
 
 fn session() -> zbus::Result<Connection> {
@@ -286,15 +358,18 @@ fn notifier(receiver: Receiver<Notice>) {
             language,
             notice.reason,
             notice.content.is_some(),
+            notice.trigger.is_some(),
         );
         match sent {
             Ok(id) => {
                 last_id = id;
-                *copyable() = notice.content.map(|content| Copyable {
-                    id,
-                    content,
-                    until: Instant::now() + COPY_WINDOW,
-                });
+                *copyable() =
+                    (notice.content.is_some() || notice.trigger.is_some()).then(|| Copyable {
+                        id,
+                        content: notice.content,
+                        trigger: notice.trigger,
+                        until: Instant::now() + COPY_WINDOW,
+                    });
             }
             Err(error) => {
                 debug!(%error, "refusal notification was not shown");
@@ -312,8 +387,16 @@ fn show(
     language: Language,
     reason: Reason,
     copy_allowed: bool,
+    trigger_allowed: bool,
 ) -> zbus::Result<u32> {
     let (summary, body, copy_label) = texts(language, reason);
+    let mut actions = Vec::new();
+    if copy_allowed {
+        actions.extend([COPY_ACTION, copy_label]);
+    }
+    if trigger_allowed {
+        actions.extend([COPY_TRIGGER_ACTION, trigger_label(language)]);
+    }
     let mut hints: HashMap<&str, Value> = HashMap::new();
     hints.insert("desktop-entry", Value::from("wayexpand"));
     hints.insert("urgency", Value::U8(1));
@@ -325,11 +408,7 @@ fn show(
             "wayexpand",
             summary,
             body.as_str(),
-            if copy_allowed {
-                vec![COPY_ACTION, copy_label]
-            } else {
-                Vec::new()
-            },
+            actions,
             hints,
             -1i32,
         ),
@@ -345,16 +424,20 @@ fn expire_copyable(now: Instant) {
 
 /// Take the text for a pressed copy action on notification `id`, if it is
 /// the current notice and has not expired.
-fn take_for_action(id: u32, now: Instant) -> Option<ExportableText> {
+fn take_for_action(id: u32, action: &str, now: Instant) -> Option<ExportableText> {
     let mut slot = copyable();
-    if slot
-        .as_ref()
-        .is_some_and(|entry| entry.id == id && now < entry.until)
-    {
-        slot.take().map(|entry| entry.content)
-    } else {
-        None
+    let entry = slot
+        .as_mut()
+        .filter(|entry| entry.id == id && now < entry.until)?;
+    let taken = match action {
+        COPY_ACTION => entry.content.take(),
+        COPY_TRIGGER_ACTION => entry.trigger.take(),
+        _ => None,
+    };
+    if entry.content.is_none() && entry.trigger.is_none() {
+        *slot = None;
     }
+    taken
 }
 
 fn start_listener() {
@@ -400,10 +483,7 @@ fn notification_action_listener() {
             let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
                 continue;
             };
-            if action != COPY_ACTION {
-                continue;
-            }
-            if let Some(content) = take_for_action(id, Instant::now()) {
+            if let Some(content) = take_for_action(id, &action, Instant::now()) {
                 match wayexpand_core::load_organization_policy() {
                     Ok(policy)
                         if clipboard_action_allowed(
@@ -620,6 +700,7 @@ mod tests {
                 Reason::LayoutUnsettled,
                 Reason::TooSlow,
                 Reason::LineBreak,
+                Reason::Interrupted,
             ] {
                 let (summary, body, copy) = texts(language, reason);
                 assert!(!summary.is_empty() && !body.is_empty() && !copy.is_empty());
@@ -694,10 +775,18 @@ mod tests {
     #[ignore = "shows a notification on the desktop"]
     fn live_refusal_notice_is_shown_replaced_and_closed() {
         let bus = session().expect("session bus");
-        let first = show(&bus, 0, Language::English, Reason::TooLong, false).expect("Notify");
+        let first =
+            show(&bus, 0, Language::English, Reason::TooLong, false, false).expect("Notify");
         assert_ne!(first, 0);
-        let replaced =
-            show(&bus, first, Language::German, Reason::Character, false).expect("Notify");
+        let replaced = show(
+            &bus,
+            first,
+            Language::German,
+            Reason::Character,
+            false,
+            false,
+        )
+        .expect("Notify");
         assert_eq!(
             replaced, first,
             "a newer refusal replaces the visible notice"
@@ -719,29 +808,56 @@ mod tests {
     #[test]
     fn copy_action_takes_only_the_current_unexpired_text_once() {
         let now = Instant::now();
+        let text = |value: &str| ExportableText {
+            text: Zeroizing::new(value.into()),
+            class: ClipboardContentClass::public_text(),
+        };
         *copyable() = Some(Copyable {
             id: 7,
-            content: ExportableText {
-                text: Zeroizing::new("snippet".into()),
-                class: ClipboardContentClass::public_text(),
-            },
+            content: Some(text("snippet")),
+            trigger: None,
             until: now + COPY_WINDOW,
         });
-        assert!(take_for_action(6, now).is_none(), "an older notification");
-        let content = take_for_action(7, now).expect("current action");
+        assert!(
+            take_for_action(6, COPY_ACTION, now).is_none(),
+            "an older notification"
+        );
+        let content = take_for_action(7, COPY_ACTION, now).expect("current action");
         assert_eq!(content.text.as_str(), "snippet");
         assert_eq!(content.class, ClipboardContentClass::public_text());
-        assert!(take_for_action(7, now).is_none(), "action is consumed once");
+        assert!(
+            take_for_action(7, COPY_ACTION, now).is_none(),
+            "action is consumed once"
+        );
+        assert!(copyable().is_none(), "nothing left to copy");
+
+        // An interrupted transaction offers both; taking one keeps the other.
+        *copyable() = Some(Copyable {
+            id: 9,
+            content: Some(text("snippet")),
+            trigger: Some(text(";sig")),
+            until: now + COPY_WINDOW,
+        });
+        assert!(take_for_action(9, "unknown", now).is_none());
+        let trigger = take_for_action(9, COPY_TRIGGER_ACTION, now).expect("trigger action");
+        assert_eq!(trigger.text.as_str(), ";sig");
+        assert!(take_for_action(9, COPY_TRIGGER_ACTION, now).is_none());
+        assert_eq!(
+            take_for_action(9, COPY_ACTION, now)
+                .expect("snippet still offered")
+                .text
+                .as_str(),
+            "snippet"
+        );
+        assert!(copyable().is_none());
 
         *copyable() = Some(Copyable {
             id: 8,
-            content: ExportableText {
-                text: Zeroizing::new("snippet".into()),
-                class: ClipboardContentClass::public_text(),
-            },
+            content: Some(text("snippet")),
+            trigger: None,
             until: now,
         });
-        assert!(take_for_action(8, now).is_none(), "expired");
+        assert!(take_for_action(8, COPY_ACTION, now).is_none(), "expired");
         expire_copyable(now);
         assert!(copyable().is_none(), "expired text is dropped");
     }
