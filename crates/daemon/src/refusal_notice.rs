@@ -45,6 +45,9 @@ pub(crate) enum Reason {
     CursorMove,
     LayoutUnsettled,
     TooSlow,
+    /// A newline or tab this route does not type: a synthesized Enter in a
+    /// terminal could run a command.
+    LineBreak,
 }
 
 impl Reason {
@@ -61,6 +64,7 @@ impl Reason {
         match category {
             "unicode-keymap" => Some(Self::Character),
             "fallback-too-slow" => Some(Self::TooSlow),
+            "control-characters" => Some(Self::LineBreak),
             "layout-mismatch" | "active-layout-unavailable" | "keyboard-state-busy" => {
                 Some(Self::LayoutUnsettled)
             }
@@ -136,6 +140,15 @@ fn texts(language: Language, reason: Reason) -> (&'static str, String, &'static 
         (Reason::TooSlow, En) => "Typing it with this keyboard layout would be too slow.",
         (Reason::TooSlow, De) => "Mit dieser Tastaturbelegung wäre das Tippen zu langsam.",
         (Reason::TooSlow, Id) => "Mengetiknya dengan tata letak papan ketik ini akan terlalu lambat.",
+        (Reason::LineBreak, En) => {
+            "It contains a line break or tab, which this typing route does not type because Enter could run a command."
+        }
+        (Reason::LineBreak, De) => {
+            "Es enthält einen Zeilenumbruch oder Tabulator, den dieser Eingabeweg nicht tippt, weil Enter einen Befehl ausführen könnte."
+        }
+        (Reason::LineBreak, Id) => {
+            "Cuplikan berisi baris baru atau tab yang tidak diketik rute ini, karena Enter dapat menjalankan perintah."
+        }
     };
     let unchanged = match language {
         En => "Nothing was changed; your trigger is still there.",
@@ -606,6 +619,7 @@ mod tests {
                 Reason::CursorMove,
                 Reason::LayoutUnsettled,
                 Reason::TooSlow,
+                Reason::LineBreak,
             ] {
                 let (summary, body, copy) = texts(language, reason);
                 assert!(!summary.is_empty() && !body.is_empty() && !copy.is_empty());

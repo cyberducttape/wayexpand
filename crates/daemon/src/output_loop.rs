@@ -804,6 +804,8 @@ fn connect_unguarded_output_backend(
     cancellation: wayexpand_backend_libei::ConnectCancellation,
 ) -> std::result::Result<Box<dyn TextInjector>, OutputConnectError> {
     match name {
+        // Paste mode (terminal_paste) needs the paste chord, which uinput
+        // can press; outside its scope the wrapper only types.
         "uinput" => {
             crate::uinput::UinputInjector::connect(
                 crate::evdev_layout::provider(),
@@ -811,7 +813,7 @@ fn connect_unguarded_output_backend(
                     wayexpand_backend_selection::Compositor::detect(),
                 ),
             )
-            .map(|injector| Box::new(injector) as Box<dyn TextInjector>)
+            .map(|injector| crate::paste::PasteInjector::wrap(Box::new(injector)))
             .map_err(|error| OutputConnectError {
                 retryable: error.retryable,
                 message: error.to_string(),

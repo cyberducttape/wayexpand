@@ -205,11 +205,14 @@ text. Its **Copy snippet** button puts the text on the clipboard for you to
 paste; nothing is pasted automatically, and the text is forgotten after two
 minutes. Turn this off with `refusal_notifications = false` in `[settings]` or
 in the GUI's Engine settings. The copy button needs `ext-data-control-v1`
-(KWin 6, Sway, Hyprland); GNOME's Mutter does not offer it.
+(KWin 6, Sway, Hyprland); GNOME's Mutter does not offer it. A replacement
+containing a line break or tab that the route would have to type as Enter
+or Tab keys is refused the same way, so a terminal never runs a half-typed
+command.
 
 **Terminal paste mode.** In terminals, typing a multi-line replacement runs
 each line in the shell as its Enter arrives. With `terminal_paste` set, the
-libei route pastes replacements in `terminal_apps` instead:
+libei and uinput routes paste replacements in `terminal_apps` instead:
 
 ```toml
 [settings]

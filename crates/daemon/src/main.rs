@@ -204,6 +204,12 @@ fn backend_refusal_category(message: &str) -> Option<&'static str> {
         Some("active-layout-unavailable")
     } else if message.starts_with("the EIS server is still sending device updates") {
         Some("keyboard-state-busy")
+    } else if message == crate::uinput::REFUSAL_CONTROL_CHARACTERS
+        || message.starts_with("[terminal-paste:terminal_control_keys_refused]")
+    {
+        Some("control-characters")
+    } else if message == crate::uinput::REFUSAL_LAYOUT_CHARACTER {
+        Some("unicode-keymap")
     } else {
         None
     }

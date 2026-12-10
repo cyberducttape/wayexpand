@@ -20,6 +20,12 @@ const XKB_OFFSET: u32 = 8;
 const LEFT: u32 = KeyCode::KEY_LEFT.0 as u32;
 const BACKSPACE: u32 = KeyCode::KEY_BACKSPACE.0 as u32;
 const UINPUT_DEVICE_PREFIX: &str = "WayExpand virtual keyboard";
+/// Stable refusal messages; `backend_refusal_category` maps them to the
+/// content-free categories that drive the "Copy snippet" notice.
+pub(crate) const REFUSAL_CONTROL_CHARACTERS: &str =
+    "uinput does not synthesize newline or tab; use an authorized clipboard-paste route for this application";
+pub(crate) const REFUSAL_LAYOUT_CHARACTER: &str =
+    "text contains a character unavailable on the active layout";
 
 const COMMON_MODIFIER_KEYS: &[u32] = &[
     KeyCode::KEY_LEFTSHIFT.0 as u32,
@@ -683,14 +689,10 @@ impl TextInjector for UinputInjector {
             return Err(error("text exceeds the uinput output limit"));
         }
         if text.chars().any(char::is_control) {
-            return Err(error(
-                "uinput does not synthesize newline or tab; use an authorized clipboard-paste route for this application",
-            ));
+            return Err(error(REFUSAL_CONTROL_CHARACTERS));
         }
         if text.chars().any(|ch| !self.chars.contains_key(&ch)) {
-            return Err(error(
-                "text contains a character unavailable on the active layout",
-            ));
+            return Err(error(REFUSAL_LAYOUT_CHARACTER));
         }
         Ok(())
     }
@@ -729,11 +731,74 @@ impl TextInjector for UinputInjector {
         let checkpoint = self.checkpoint.clone();
         move_cursor_checked(count, checkpoint.as_ref(), || self.tap_key(LEFT))
     }
+    /// A shortcut such as the paste chord. Like libei, `keycode` is a
+    /// physical evdev code. Physical modifiers must be clear first, or the
+    /// user's held key would combine with the chord.
+    fn inject_key_with_modifiers(
+        &mut self,
+        keycode: u32,
+        modifiers: wayexpand_core::Modifiers,
+    ) -> Result<(), InjectorError> {
+        self.ensure_physical_modifiers_clear()?;
+        if let Some(checkpoint) = &self.checkpoint {
+            checkpoint
+                .check()
+                .map_err(|message| error(format!("output interrupted: {message}")))?;
+        }
+        let chord = shortcut_modifier_keys(modifiers);
+        let mut held = Vec::new();
+        let mut press_error = None;
+        for code in chord {
+            held.push(code);
+            if let Err(error) = self.key(code, 1) {
+                press_error = Some(error);
+                break;
+            }
+        }
+        let result = match press_error {
+            Some(error) => Err(error),
+            None => self.tap_key(keycode),
+        };
+        let cleanup = release_modifier_keys(held, |code| self.key(code, 0));
+        combine_modifier_cleanup(result, cleanup)
+    }
+}
+
+/// Physical left-hand modifier keys for a shortcut, in press order.
+fn shortcut_modifier_keys(modifiers: wayexpand_core::Modifiers) -> Vec<u32> {
+    [
+        (modifiers.ctrl, KeyCode::KEY_LEFTCTRL),
+        (modifiers.shift, KeyCode::KEY_LEFTSHIFT),
+        (modifiers.alt, KeyCode::KEY_LEFTALT),
+        (modifiers.super_key, KeyCode::KEY_LEFTMETA),
+    ]
+    .into_iter()
+    .filter(|(active, _)| *active)
+    .map(|(_, key)| key.0 as u32)
+    .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_chords_press_physical_modifiers_in_order() {
+        let terminal = wayexpand_core::Modifiers {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            super_key: false,
+        };
+        assert_eq!(
+            shortcut_modifier_keys(terminal),
+            [
+                KeyCode::KEY_LEFTCTRL.0 as u32,
+                KeyCode::KEY_LEFTSHIFT.0 as u32
+            ]
+        );
+        assert!(shortcut_modifier_keys(wayexpand_core::Modifiers::default()).is_empty());
+    }
 
     #[test]
     fn text_mapping_never_uses_numlock_sensitive_keypad_keys() {
