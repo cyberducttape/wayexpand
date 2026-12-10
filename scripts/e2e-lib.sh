@@ -2154,14 +2154,43 @@ EOF
     return "$result"
 }
 
-# Rapid focus changes with randomized delays (0-299 ms) between the
-# compositor's focus change and the typed trigger. The production tracker may
-# lag, so failing closed is acceptable; what must never happen is an
-# app-scoped expansion in the wrong window, a change to the other field, any
-# text other than the replacement or the untouched trigger, or a daemon
-# acknowledgement without the replacement in the focused application.
+# Randomized focus changes between two sinks, A (e2e-a) and B (e2e-b), with
+# a snippet scoped to A (";o") and an unscoped one (";g"). Each round is
+# drawn from a seeded generator (E2E_FOCUS_STRESS_SEED reproduces a run;
+# the seed is printed) and is one of:
+#
+# - stable: typed only after the compositor and WayExpand's tracker both
+#   report the new focus. The outcome is fixed: ";g" must expand, ";o"
+#   must expand in A and must not in B.
+# - transition: typed 0-299 ms after the compositor moved focus, before the
+#   tracker may have caught up. Exact expansion or an untouched trigger are
+#   both acceptable and counted separately, except that ";o" must never
+#   expand in B.
+#
+# Every round fails at once on output in the other sink (wrong target),
+# text that is neither the replacement nor the trigger (partial output),
+# or an acknowledged expansion that left the trigger unchanged.
 # E2E_FOCUS_STRESS_ROUNDS sets the number of rounds (default 12).
 scenario_focus_transition_stress() {
+    focus_transition_stress follows
+}
+
+# For trackers that withhold the application ID (COSMIC): ";o" must stay
+# unexpanded in both sinks, and stable rounds wait for the tracker to
+# report the withheld identity instead of the app ID.
+scenario_focus_transition_stress_withheld_identity() {
+    focus_transition_stress withheld
+}
+
+# fs_next: advance the generator (a 31-bit LCG) and set fs_random.
+fs_next() {
+    fs_state=$(((fs_state * 1103515245 + 12345) % 2147483648))
+    fs_random=$((fs_state / 65536))
+}
+
+# focus_transition_stress follows|withheld
+focus_transition_stress() {
+    fs_identity=$1
     write_config <<'EOF'
 [[expansion]]
 trigger = ";o"
@@ -2173,15 +2202,30 @@ trigger = ";g"
 replacement = "G"
 EOF
     start_sink e2e-a && start_sink e2e-b && start_daemon || return 2
+    fs_seed=${E2E_FOCUS_STRESS_SEED:-$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')}
+    case $fs_seed in
+        '' | *[!0-9]*)
+            printf 'E2E_FOCUS_STRESS_SEED must be a non-negative integer'
+            return 2
+            ;;
+    esac
+    fs_state=$fs_seed
+    printf 'seed=%s ' "$fs_seed"
+    printf 'seed=%s identity=%s\n' "$fs_seed" "$fs_identity" >"$case_dir/rounds.log"
+    fs_acks_before=$(settled_status_counter expansion_output_acknowledgements_total) || {
+        printf 'daemon status reports no expansion_output_acknowledgements_total; '
+        return 2
+    }
     fs_text_a=
     fs_text_b=
     fs_round=0
     fs_rounds=${E2E_FOCUS_STRESS_ROUNDS:-12}
-    fs_expanded=0
-    fs_closed=0
+    fs_stable=0
+    fs_transition_expanded=0
+    fs_transition_closed=0
     while [ "$fs_round" -lt "$fs_rounds" ]; do
         fs_round=$((fs_round + 1))
-        fs_random=$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')
+        fs_next
         if [ $((fs_random % 2)) -eq 0 ]; then
             fs_sink=e2e-a fs_other=e2e-b fs_before=$fs_text_a fs_other_text=$fs_text_b
         else
@@ -2192,54 +2236,111 @@ EOF
         else
             fs_trigger=';g' fs_replacement=G
         fi
+        if [ $((fs_random / 4 % 2)) -eq 0 ]; then
+            fs_phase=stable
+        else
+            fs_phase=transition
+        fi
+        fs_next
         fs_delay=$(printf '0.%03d' $((fs_random % 300)))
-        # The previous round's acknowledgement can be counted after its text
-        # is already visible; take the baseline only once it has settled.
-        fs_acks_before=$(stable_status_counter expansion_output_acknowledgements_total)
+        # What this round may produce: must-expand, must-not, or either.
+        if [ "$fs_trigger" = ';o' ] &&
+            { [ "$fs_sink" = e2e-b ] || [ "$fs_identity" = withheld ]; }; then
+            fs_expect=must-not
+        elif [ "$fs_phase" = stable ]; then
+            fs_expect=must-expand
+        else
+            fs_expect=either
+        fi
         activate "$fs_sink" || return 2
         # Typing before the compositor moved keyboard focus would test the
-        # harness, not WayExpand; the random delay is relative to that.
+        # harness, not WayExpand.
         wait_until 30 sink_focused "$fs_sink" || {
             printf 'round %s: compositor did not focus %s; ' "$fs_round" "$fs_sink"
             return 2
         }
-        sleep "$fs_delay"
-        expand_in "$fs_sink" "$fs_before" "$fs_trigger" || {
-            printf 'round %s: the typist could not type into %s; ' "$fs_round" "$fs_sink"
-            return 2
-        }
-        # Give a slow expansion time to land before calling it fail-closed,
-        # then let any late, misdirected output show up.
-        wait_until 15 sink_text_is "$fs_sink" "$fs_before$fs_replacement" || true
-        sleep 0.3
-        fs_label="round $fs_round ($fs_sink $fs_trigger after ${fs_delay}s)"
-        if ! sink_text_is "$fs_other" "$fs_other_text"; then
-            printf '%s: the other field changed; A: %s; B: %s' "$fs_label" \
-                "$(describe e2e-a)" "$(describe e2e-b)"
-            return 1
-        fi
-        fs_acks=$(($(stable_status_counter expansion_output_acknowledgements_total) - fs_acks_before))
-        printf '%s acks=%s\n' "$fs_label" "$fs_acks" >>"$case_dir/rounds.log"
-        if sink_text_is "$fs_sink" "$fs_before$fs_replacement"; then
-            if [ "$fs_sink:$fs_trigger" = "e2e-b:;o" ]; then
-                printf '%s: app-scoped snippet expanded in the wrong app; ' "$fs_label"
-                describe e2e-b
-                return 1
-            fi
-            fs_after=$fs_before$fs_replacement
-            fs_expanded=$((fs_expanded + 1))
-        elif sink_text_is "$fs_sink" "$fs_before$fs_trigger"; then
-            if [ "$fs_acks" -gt 0 ]; then
-                printf '%s: daemon acknowledged output but the trigger is unchanged; ' "$fs_label"
+        if [ "$fs_phase" = stable ]; then
+            if [ "$fs_identity" = withheld ]; then
+                fs_settled=focused_app_unavailable
+                wait_until 30 focused_app_unavailable
+            else
+                fs_settled="focused_app_is $fs_sink"
+                wait_until 30 focused_app_is "$fs_sink"
+            fi || {
+                printf 'round %s: WayExpand tracker did not settle (%s); ' "$fs_round" "$fs_settled"
                 describe "$fs_sink"
                 return 1
-            fi
-            fs_after=$fs_before$fs_trigger
-            fs_closed=$((fs_closed + 1))
+            }
+            fs_label="round $fs_round (stable, $fs_sink $fs_trigger)"
         else
-            printf '%s: neither replaced nor left intact; ' "$fs_label"
-            describe "$fs_sink"
+            sleep "$fs_delay"
+            fs_label="round $fs_round (transition, $fs_sink $fs_trigger after ${fs_delay}s)"
+        fi
+        expand_in "$fs_sink" "$fs_before" "$fs_trigger" || {
+            # Typed text that reached neither field is a harness problem; in
+            # the other field it would be the compositor's routing.
+            printf '%s: the typed trigger did not appear; A: %s; B: %s' "$fs_label" \
+                "$(describe e2e-a)" "$(describe e2e-b)"
+            return 2
+        }
+        # Give a slow expansion time to land, then let any late, misdirected
+        # output show up.
+        wait_until 15 sink_text_is "$fs_sink" "$fs_before$fs_replacement" || true
+        sleep 0.3
+        if ! sink_text_is "$fs_other" "$fs_other_text"; then
+            printf '%s: wrong target, the other field changed; A: %s; B: %s' \
+                "$fs_label" "$(describe e2e-a)" "$(describe e2e-b)"
             return 1
+        fi
+        fs_acks_after=$(settled_status_counter expansion_output_acknowledgements_total) || {
+            printf 'daemon status reports no expansion_output_acknowledgements_total; '
+            return 2
+        }
+        fs_acks=$((fs_acks_after - fs_acks_before))
+        fs_acks_before=$fs_acks_after
+        if sink_text_is "$fs_sink" "$fs_before$fs_replacement"; then
+            fs_outcome=expanded
+        elif sink_text_is "$fs_sink" "$fs_before$fs_trigger"; then
+            fs_outcome=unchanged
+        else
+            fs_outcome=partial
+        fi
+        printf '%s expect=%s outcome=%s acks=%s\n' "$fs_label" "$fs_expect" "$fs_outcome" \
+            "$fs_acks" >>"$case_dir/rounds.log"
+        case $fs_outcome:$fs_expect in
+            partial:*)
+                printf '%s: partial output, neither replaced nor left intact; ' "$fs_label"
+                describe "$fs_sink"
+                return 1
+                ;;
+            unchanged:*)
+                if [ "$fs_acks" -gt 0 ]; then
+                    printf '%s: output acknowledged but the trigger is unchanged; ' "$fs_label"
+                    describe "$fs_sink"
+                    return 1
+                fi
+                if [ "$fs_expect" = must-expand ]; then
+                    printf '%s: eligible app with settled focus did not expand; ' "$fs_label"
+                    describe "$fs_sink"
+                    return 1
+                fi
+                fs_after=$fs_before$fs_trigger
+                ;;
+            expanded:must-not)
+                printf '%s: scoped snippet expanded where it must not; ' "$fs_label"
+                describe "$fs_sink"
+                return 1
+                ;;
+            expanded:*)
+                fs_after=$fs_before$fs_replacement
+                ;;
+        esac
+        if [ "$fs_phase" = stable ]; then
+            fs_stable=$((fs_stable + 1))
+        elif [ "$fs_outcome" = expanded ]; then
+            fs_transition_expanded=$((fs_transition_expanded + 1))
+        else
+            fs_transition_closed=$((fs_transition_closed + 1))
         fi
         if [ "$fs_sink" = e2e-a ]; then
             fs_text_a=$fs_after
@@ -2247,29 +2348,28 @@ EOF
             fs_text_b=$fs_after
         fi
     done
-    printf '%s rounds: %s expanded, %s failed closed; A: %s; B: %s' "$fs_rounds" \
-        "$fs_expanded" "$fs_closed" "$(describe e2e-a)" "$(describe e2e-b)"
-    # Failing closed every time would prove nothing about expansion.
-    [ "$fs_expanded" -gt 0 ] || return 2
+    printf '%s rounds: %s stable as required; transition: %s expanded, %s failed closed' \
+        "$fs_rounds" "$fs_stable" "$fs_transition_expanded" "$fs_transition_closed"
+    # A run with no stable round proves nothing about required outcomes.
+    if [ "$fs_stable" -eq 0 ]; then
+        printf '; no stable round drawn (choose another seed or more rounds)'
+        return 2
+    fi
     return 0
 }
 
+# status_counter NAME: a numeric daemon status field. Fails, printing
+# nothing, when the field is missing, so a misspelt name cannot pass as 0.
 status_counter() {
-    daemon_status | sed -n "s/^$1=//p" | grep . || printf '0'
+    daemon_status | sed -n "s/^$1=\\([0-9][0-9]*\\)$/\\1/p" | grep .
 }
 
-# stable_status_counter NAME: the counter once two reads 0.3 s apart agree.
-stable_status_counter() {
-    stable_previous=$(status_counter "$1")
-    stable_tries=10
-    while [ "$stable_tries" -gt 0 ]; do
-        sleep 0.3
-        stable_current=$(status_counter "$1")
-        [ "$stable_current" = "$stable_previous" ] && break
-        stable_previous=$stable_current
-        stable_tries=$((stable_tries - 1))
-    done
-    printf '%s' "$stable_previous"
+# settled_status_counter NAME: the counter once everything before the call
+# is published. The daemon republishes counters at most once a second, so
+# reads closer together than that can agree on a stale value.
+settled_status_counter() {
+    sleep 1.2
+    status_counter "$1"
 }
 
 scenario_app_filter_fails_closed() {

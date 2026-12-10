@@ -85,4 +85,4 @@ if [ "$e2e_input_source" = input-method ]; then
     exit 0
 fi
 
-run_backend_conformance_suite output app-filter-follows-focus
+run_backend_conformance_suite output app-filter-follows-focus focus-transition-stress
