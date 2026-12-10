@@ -242,6 +242,7 @@ env -i \
     E2E_SOAK_RESTART_EVERY="${E2E_SOAK_RESTART_EVERY:-1}" \
     E2E_SOAK_MAX_RSS_GROWTH_KIB="${E2E_SOAK_MAX_RSS_GROWTH_KIB:-65536}" \
     E2E_SCENARIOS="$*" \
+    QT_LOGGING_RULES="${E2E_QT_LOGGING_RULES:-kwin_scripting.debug=true}" \
     timeout "$session_timeout" dbus-run-session -- \
     kwin_wayland --virtual --xwayland --no-lockscreen --no-global-shortcuts \
     --width 1280 --height 800 --socket wayexpand-e2e \

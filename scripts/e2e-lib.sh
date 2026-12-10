@@ -203,14 +203,42 @@ var windows = [];
 var target = null;
 var activationTimer = null;
 var activationAttempts = 0;
+var mappedLogged = false;
+// Stage lines go to the compositor log (kwin_scripting debug output) so a
+// failure can be split into: browser never mapped, mapped but KWin would
+// not activate it, or active in KWin but not seen by the daemon's tracker.
+function describe(window) {
+    return window ? {
+        caption: window.caption || "",
+        resourceClass: window.resourceClass || "",
+        resourceName: window.resourceName || "",
+        desktopFileName: window.desktopFileName || "",
+        pid: window.pid || 0,
+        active: window.active === true,
+        minimized: window.minimized === true,
+        normalWindow: window.normalWindow === true,
+        wantsInput: window.wantsInput === true,
+    } : null;
+}
+function stage(name, extra) {
+    var record = { stage: name, attempts: activationAttempts,
+        target: describe(target), activeWindow: describe(workspace.activeWindow) };
+    for (var key in (extra || {})) record[key] = extra[key];
+    print("WX-BROWSER-STAGE " + JSON.stringify(record));
+}
 function activateBrowserTarget() {
     windows = workspace.windowList();
     target = windows.filter((window) =>
         /chrome|chromium/i.test(`${window.resourceClass || ""} ${window.desktopFileName || ""}`)
         || /^WX-(READY|SHORT-|MULTILINE-)/.test(window.caption || "")
     ).pop();
+    if (target && !mappedLogged) {
+        mappedLogged = true;
+        stage("mapped");
+    }
     if (target && target.active === true) {
         if (activationTimer) activationTimer.stop();
+        stage("active");
         console.log("WayExpand browser activation result", JSON.stringify({
             found: true,
             caption: target.caption,
@@ -225,8 +253,12 @@ function activateBrowserTarget() {
         if (typeof target.activate === "function") target.activate();
         workspace.activeWindow = target;
     }
+    if (activationAttempts % 25 === 0) stage(target ? "activation-pending" : "not-mapped");
     if (activationAttempts >= 200) {
         if (activationTimer) activationTimer.stop();
+        stage(target ? "activation-refused" : "never-mapped", {
+            windows: windows.map(describe),
+        });
         console.log("WayExpand browser activation result", JSON.stringify({
             found: !!target,
             caption: target ? target.caption : "",
@@ -263,9 +295,25 @@ EOF
         --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
         2>>"$case_dir/kwin-script.log" || return 1
     printf 'KWin did not expose a focused browser client after bounded activation retries; '
+    printf 'compositor stage: %s; ' "$(browser_compositor_stage)"
     "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
         tee "$case_dir/focus-debug.log" | tr '\n' ' '
     return 1
+}
+
+# The activation script's last stage record, from the compositor log. This is
+# KWin's own view (window mapped, activated), independent of the daemon's
+# focus tracker, which `focus-debug.log` records.
+browser_compositor_stage() {
+    grep -a 'WX-BROWSER-STAGE ' "$work/kwin.log" 2>/dev/null |
+        sed 's/.*WX-BROWSER-STAGE //' >"$case_dir/browser-stages.log"
+    last=$(tail -n 1 "$case_dir/browser-stages.log")
+    if [ -z "$last" ]; then
+        printf 'unrecorded (no WX-BROWSER-STAGE lines in the compositor log)'
+        return 0
+    fi
+    printf '%s' "$last" | jq -c '{stage, attempts, target: (.target // null | if . then {caption, resourceClass, desktopFileName, active} else null end), activeWindow: (.activeWindow // null | if . then {caption, resourceClass} else null end)}' 2>/dev/null ||
+        printf '%s' "$last" | cut -c 1-400
 }
 
 focused_app_known() {
@@ -275,7 +323,9 @@ focused_app_known() {
 }
 
 browser_is_focused() {
+    # Keep the daemon tracker's timeline next to the compositor's stage log.
     "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null |
+        tee -a "$case_dir/browser-tracker.log" |
         jq -e '[.focused_process_name, .focused_process_executable, .focused_app_id]
             | map(select(type == "string")) | join(" ") | test("chrome|chromium"; "i")' \
             >/dev/null 2>&1
