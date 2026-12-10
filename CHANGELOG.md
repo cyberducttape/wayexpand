@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Input method v2 on Sway and other wlroots compositors: typed keys and
+  replacements are no longer silently dropped when several are sent in quick
+  succession. Each `commit` must carry the serial of the compositor's latest
+  `done`, and wlroots ignores a stale one. Previously, keys replayed after
+  matching and the replacement that followed could all be sent on one
+  serial, so the last characters of a trigger and the expansion were lost
+  while the daemon counted them as delivered. Output is now held until the
+  previous commit is answered (up to 50 ms for a client that never answers),
+  coalesced, and discarded at focus boundaries.
 - `wayexpand install-check` reports the ExecStart check for a systemd unit
   that is not loaded as `unavailable` instead of a second `fail`, so the
   real cause (the unit is not loaded) is the one reported. Carried over

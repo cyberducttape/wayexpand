@@ -13,6 +13,7 @@
 
 mod composition;
 mod key_actions;
+mod pacing;
 mod protocol;
 
 use key_actions::{active_modifiers, key_is_modifier};
@@ -381,6 +382,9 @@ struct StateData {
     /// A held key this input method commits or deletes itself. Keys passed
     /// through the virtual keyboard are repeated by the client instead.
     key_repeat: Option<KeyRepeat>,
+    /// Holds output while a commit is unanswered so every commit carries a
+    /// fresh serial; see `pacing`.
+    pacer: pacing::CommitPacer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +428,7 @@ impl StateData {
             repeat_rate: 25,
             repeat_delay: 600,
             key_repeat: None,
+            pacer: pacing::CommitPacer::default(),
         }
     }
 
@@ -456,6 +461,19 @@ impl StateData {
             clear_surrounding_text(&mut self.surrounding_text);
             self.surrounding_text = Some(pending);
         }
+        // The compositor's text cannot include output still held back;
+        // keep it in the model so deletion lengths stay right.
+        self.pacer.note_done();
+        for op in self.pacer.queued() {
+            match op {
+                pacing::PacedOp::Commit(text) => {
+                    optimistic_commit(&mut self.surrounding_text, text)
+                }
+                pacing::PacedOp::Delete { before, after } => {
+                    optimistic_delete(&mut self.surrounding_text, *before, *after)
+                }
+            }
+        }
         if let Some(sensitive) = focus_change {
             self.queue_event(InputEvent::FocusChanged { sensitive });
         }
@@ -481,6 +499,7 @@ impl StateData {
     }
 
     fn activate(&mut self) {
+        self.discard_paced_output();
         self.key_repeat = None;
         self.keyboard_state = None;
         clear_surrounding_text(&mut self.surrounding_text);
@@ -494,6 +513,7 @@ impl StateData {
     }
 
     fn deactivate(&mut self) {
+        self.discard_paced_output();
         self.key_repeat = None;
         self.keyboard_state = None;
         clear_surrounding_text(&mut self.surrounding_text);
@@ -504,6 +524,19 @@ impl StateData {
         // Deactivation can race with already-queued keyboard events. Keep the
         // engine disabled until a new activation reports a safe content type.
         self.queue_event(deactivation_event());
+    }
+
+    /// Output held for the previous field must never reach the next one.
+    fn discard_paced_output(&mut self) {
+        let discarded = self.pacer.discard();
+        if discarded > 0 {
+            note_boundary_discarded_key_presses(discarded as u64);
+            tracing::warn!(
+                code = "input_method_paced_output_discarded_at_boundary",
+                discarded,
+                "held input-method output was discarded at a focus boundary"
+            );
+        }
     }
 
     fn queue_event(&mut self, event: InputEvent) {
@@ -796,15 +829,51 @@ fn forward_commit_via(
     flush: impl FnOnce() -> Result<(), String>,
     text: &str,
 ) {
+    if state.input_method.is_none() {
+        return;
+    }
+    if state.pacer.must_queue(Instant::now()) {
+        state
+            .pacer
+            .push(pacing::PacedOp::Commit(Zeroizing::new(text.to_owned())));
+        optimistic_commit(&mut state.surrounding_text, text);
+        return;
+    }
     if let Some(input_method) = state.input_method.as_ref() {
         input_method.commit_string(text.to_owned());
         input_method.commit(state.commit_serial);
         match flush() {
-            Ok(()) => optimistic_commit(&mut state.surrounding_text, text),
+            Ok(()) => {
+                state.pacer.note_sent(Instant::now());
+                optimistic_commit(&mut state.surrounding_text, text);
+            }
             Err(error) => {
                 state.error = Some(InputMethodError::Transport(error));
             }
         }
+    }
+}
+
+/// Send held output whose turn has come: at most one commit, carrying the
+/// serial of the latest `done`.
+fn flush_paced_output(state: &mut StateData, flush: impl FnOnce() -> Result<(), String>) {
+    let Some(input_method) = state.input_method.as_ref() else {
+        return;
+    };
+    let Some(group) = state.pacer.next_group(Instant::now()) else {
+        return;
+    };
+    if let Some((before, after)) = group.delete {
+        input_method.delete_surrounding_text(before, after);
+    }
+    if let Some(text) = group.text.as_ref() {
+        input_method.commit_string(text.as_str().to_owned());
+    }
+    input_method.commit(state.commit_serial);
+    match flush() {
+        // The model already includes this output (applied when queued).
+        Ok(()) => state.pacer.note_sent(Instant::now()),
+        Err(error) => state.error = Some(InputMethodError::Transport(error)),
     }
 }
 
@@ -823,11 +892,22 @@ fn forward_delete_via(
     before: u32,
     after: u32,
 ) {
+    if state.input_method.is_none() {
+        return;
+    }
+    if state.pacer.must_queue(Instant::now()) {
+        state.pacer.push(pacing::PacedOp::Delete { before, after });
+        optimistic_delete(&mut state.surrounding_text, before, after);
+        return;
+    }
     if let Some(input_method) = state.input_method.as_ref() {
         input_method.delete_surrounding_text(before, after);
         input_method.commit(state.commit_serial);
         match flush() {
-            Ok(()) => optimistic_delete(&mut state.surrounding_text, before, after),
+            Ok(()) => {
+                state.pacer.note_sent(Instant::now());
+                optimistic_delete(&mut state.surrounding_text, before, after)
+            }
             Err(error) => {
                 clear_surrounding_text(&mut state.surrounding_text);
                 state.error = Some(InputMethodError::Transport(error));
@@ -1404,9 +1484,13 @@ impl InputMethodSource {
                 return Ok(Some(event));
             }
         }
-        // Wake in time for the next repeat of a held key.
+        // Wake in time for the next repeat of a held key, and to release
+        // held output when the client does not answer its commit.
         let timeout = self.state.key_repeat.map_or(timeout, |repeat| {
             timeout.min(repeat.next_at.saturating_duration_since(Instant::now()))
+        });
+        let timeout = self.state.pacer.deadline().map_or(timeout, |deadline| {
+            timeout.min(deadline.saturating_duration_since(Instant::now()))
         });
         if let Err(error) = self.transport.flush() {
             self.release_virtual_keys();
@@ -1444,6 +1528,7 @@ impl InputMethodSource {
     /// acted on the one before it.
     fn next_ready_event(&mut self) -> Result<Option<InputEvent>, InputSourceError> {
         loop {
+            self.flush_paced();
             if let Some(error) = self.state.error.take() {
                 self.release_virtual_keys();
                 return Err(source_error(error));
@@ -1465,12 +1550,53 @@ impl InputMethodSource {
         }
     }
 
+    fn flush_paced(&mut self) {
+        let transport = self.transport.as_ref();
+        flush_paced_output(&mut self.state, || {
+            transport.flush().map_err(|error| error.to_string())
+        });
+    }
+
+    /// Send all held output, in order, waiting for the compositor to answer
+    /// each commit (at most `pacing::ACK_WAIT` per commit), so the next
+    /// request carries a fresh serial.
+    fn settle_paced_output(&mut self) -> Result<(), InputMethodError> {
+        loop {
+            self.flush_paced();
+            if let Some(error) = self.state.error.take() {
+                return Err(error);
+            }
+            let Some(remaining) = self.state.pacer.wait_remaining(Instant::now()) else {
+                if self.state.pacer.has_queued() {
+                    continue;
+                }
+                return Ok(());
+            };
+            let ready = poll_connection_with_wake(self.transport.as_fd(), None, remaining)
+                .map_err(|error| InputMethodError::Transport(error.to_string()))?;
+            if let Some((revents, _)) = ready {
+                if connection_poll_failed(revents) {
+                    return Err(InputMethodError::Transport(format!(
+                        "Wayland connection became unavailable ({revents:?})"
+                    )));
+                }
+                self.transport.dispatch(&mut self.state)?;
+            }
+        }
+    }
+
     /// Hand a queued event to the caller. A `Reset` marks a pass-through
     /// key, which reaches the client before the matcher sees what it means;
     /// `None` is a key the matcher ignores.
     fn deliver_event(&mut self, event: InputEvent) -> Result<Option<InputEvent>, InputSourceError> {
         if !matches!(event, InputEvent::Reset) {
             return Ok(Some(event));
+        }
+        // A key passed through the virtual keyboard must not overtake text
+        // still held for the input method.
+        if let Err(error) = self.settle_paced_output() {
+            self.release_virtual_keys();
+            return Err(source_error(error));
         }
         let injector = self
             .key_pass_through
@@ -1627,6 +1753,11 @@ impl TextInjector for InputMethodSource {
     }
 
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {
+        self.settle_paced_output().map_err(|error| InjectorError {
+            backend: SOURCE_NAME,
+            message: error.to_string(),
+            retryable: true,
+        })?;
         let bytes = trigger_delete_length(self.state.surrounding_text.as_ref(), trigger)?;
         let Some(input_method) = self.state.input_method.as_ref() else {
             return Err(InjectorError {
@@ -1642,6 +1773,7 @@ impl TextInjector for InputMethodSource {
             message: error.to_string(),
             retryable: true,
         })?;
+        self.state.pacer.note_sent(Instant::now());
         optimistic_replace(&mut self.state.surrounding_text, trigger, "")
     }
 
@@ -1650,6 +1782,11 @@ impl TextInjector for InputMethodSource {
         if text.is_empty() {
             return Ok(());
         }
+        self.settle_paced_output().map_err(|error| InjectorError {
+            backend: SOURCE_NAME,
+            message: error.to_string(),
+            retryable: true,
+        })?;
         let Some(input_method) = self.state.input_method.as_ref() else {
             return Err(InjectorError {
                 backend: SOURCE_NAME,
@@ -1664,12 +1801,18 @@ impl TextInjector for InputMethodSource {
             message: error.to_string(),
             retryable: true,
         })?;
+        self.state.pacer.note_sent(Instant::now());
         optimistic_commit(&mut self.state.surrounding_text, text);
         Ok(())
     }
 
     fn replace(&mut self, trigger: &str, text: &str) -> Result<(), InjectorError> {
         validate_commit_text(text)?;
+        self.settle_paced_output().map_err(|error| InjectorError {
+            backend: SOURCE_NAME,
+            message: error.to_string(),
+            retryable: true,
+        })?;
         let bytes = trigger_delete_length(self.state.surrounding_text.as_ref(), trigger)?;
         let Some(input_method) = self.state.input_method.as_ref() else {
             return Err(InjectorError {
@@ -1698,6 +1841,7 @@ impl TextInjector for InputMethodSource {
             message: error.to_string(),
             retryable: true,
         })?;
+        self.state.pacer.note_sent(Instant::now());
         optimistic_replace(&mut self.state.surrounding_text, trigger, text)
     }
 }
