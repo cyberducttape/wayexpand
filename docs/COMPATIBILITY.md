@@ -1124,6 +1124,23 @@ with a reported outcome; the picker uses it. The daemon replies
 `disable_control_socket_mutations` is true; `insert-target-tracked` is not.
 Neither reply includes snippet content.
 
+`recovery-status`, `recovery-copy <snippet|trigger> [id]` and
+`recovery-discard [id]` (used by `wayexpand recovery` and the GUI) reach the
+snippets the daemon kept after refusing them or after output stopped
+part-way. Each reply is one JSON object and never contains the texts.
+`recovery-status` returns `items` (newest first; each has `id`, `reason`,
+`snippet`, `trigger`, `age_seconds`, `expires_in_seconds`), `window_seconds`,
+`max_items` and `persisted` (always `false`). `recovery-copy` returns
+`result`: `copied` (the text is then removed), `pending` (the clipboard did
+not confirm within 1.5 s; the text is kept), `failed` with `reason` (kept),
+or `unavailable` with `error` `not-found` or `part-unavailable`. Without an
+id it copies from the newest item that has that part; `recovery-discard`
+without an id discards every item. A malformed request returns
+`{"error":"usage"}` and changes nothing. `recovery-status` is read-only;
+`recovery-copy` and `recovery-discard` are refused when
+`disable_control_socket_mutations` is true. `wayexpand recovery copy-*` exits
+`1` unless the result is `copied`.
+
 `wayexpand insert --verified <trigger>` is the verified-target form of the
 CLI: it reads `focus` and sends `insert-target` for the window focused when
 the command runs. It fails (exit `4`) when exact target details are unavailable

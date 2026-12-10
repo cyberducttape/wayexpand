@@ -111,7 +111,15 @@ All notable changes to WayExpand are documented here.
   safe), the daemon now shows a notification that the trigger may be gone
   and the snippet missing or incomplete. It offers **Copy snippet** and
   **Copy trigger**; each copies only when pressed, and nothing is replayed
-  automatically. `refusal_notifications = false` turns this off too.
+  automatically. `refusal_notifications = false` turns the notification off.
+- Refused and interrupted snippets stay recoverable without the
+  notification: new `wayexpand recovery status|copy-snippet|copy-trigger|
+  discard` and a **Recover a snippet** card in the GUI diagnostics. This also
+  works when notifications are off, dismissed or replaced by a newer one. A
+  copy removes the text only after the clipboard confirms it, so a failed
+  copy can be retried; before, pressing the button consumed the text even
+  when the copy failed. Up to three items are kept for ten minutes, in
+  memory only.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

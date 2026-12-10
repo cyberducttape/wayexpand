@@ -856,6 +856,55 @@ fn valid_context_key(terminal_id: &str, session_id: &str) -> bool {
         && session_id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// `wayexpand recovery`: list, copy or discard texts kept for manual
+/// recovery. Responses are one JSON object and never contain the texts;
+/// copies go to the clipboard only.
+fn recovery_request(command: &str) -> Option<String> {
+    use crate::recovery::Part;
+    use crate::refusal_notice::ControlCopy;
+    let words: Vec<&str> = command.split_whitespace().collect();
+    if !words
+        .first()
+        .is_some_and(|verb| verb.starts_with("recovery-"))
+    {
+        return None;
+    }
+    let id = |word: Option<&&str>| word.map(|word| word.parse::<u64>().ok());
+    let response = match words.as_slice() {
+        ["recovery-status"] => crate::recovery::status_json(std::time::Instant::now()),
+        ["recovery-copy", part, rest @ ..] if rest.len() <= 1 => {
+            let (Some(part), Some(id)) = (Part::parse(part), id(rest.first()).unwrap_or(Some(0)))
+            else {
+                return Some("{\"error\":\"usage\"}\n".to_owned());
+            };
+            let id = (id != 0).then_some(id);
+            match crate::refusal_notice::copy_for_control(id, part) {
+                ControlCopy::Copied(id) => {
+                    serde_json::json!({"result": "copied", "id": id, "part": part.as_str()})
+                }
+                ControlCopy::Pending(id) => {
+                    serde_json::json!({"result": "pending", "id": id, "part": part.as_str()})
+                }
+                ControlCopy::Failed(id, reason) => serde_json::json!({
+                    "result": "failed", "id": id, "part": part.as_str(), "reason": reason
+                }),
+                ControlCopy::Unavailable(error) => {
+                    serde_json::json!({"result": "unavailable", "error": error.as_str()})
+                }
+            }
+        }
+        ["recovery-discard", rest @ ..] if rest.len() <= 1 => {
+            let Some(id) = id(rest.first()).unwrap_or(Some(0)) else {
+                return Some("{\"error\":\"usage\"}\n".to_owned());
+            };
+            let id = (id != 0).then_some(id);
+            serde_json::json!({"discarded": crate::recovery::discard(id)})
+        }
+        _ => return Some("{\"error\":\"usage\"}\n".to_owned()),
+    };
+    Some(format!("{response}\n"))
+}
+
 fn session_context_request(
     command: &str,
     store: &Arc<Mutex<crate::session_context::SessionContextStore>>,
@@ -1357,6 +1406,10 @@ fn handle_request(mut stream: UnixStream, flags: Flags) -> Result<()> {
         stream.write_all(response.as_bytes())?;
         return Ok(());
     }
+    if let Some(response) = recovery_request(&command) {
+        stream.write_all(response.as_bytes())?;
+        return Ok(());
+    }
     let response = match command.trim() {
         "status" => format!(
             "running\n{}\n",
@@ -1467,6 +1520,10 @@ fn is_mutating_request(command: &str) -> bool {
         || command.starts_with("stats-clear ")
         || command.starts_with("context-set ")
         || command.starts_with("context-clear ")
+        || command == "recovery-copy"
+        || command.starts_with("recovery-copy ")
+        || command == "recovery-discard"
+        || command.starts_with("recovery-discard ")
 }
 
 fn peer_uid_is_authorized(peer_uid: u32, daemon_uid: u32) -> bool {
@@ -2308,6 +2365,10 @@ mod tests {
     #[test]
     fn tracked_inserts_count_as_mutations_and_results_do_not() {
         assert!(is_mutating_request("insert-target-tracked 4 abcd ;sig"));
+        assert!(is_mutating_request("recovery-copy snippet"));
+        assert!(is_mutating_request("recovery-copy trigger 3"));
+        assert!(is_mutating_request("recovery-discard"));
+        assert!(!is_mutating_request("recovery-status"));
         assert!(!is_mutating_request("insert-result 4"));
     }
 
@@ -2773,5 +2834,30 @@ mod tests {
             handle_request(server, flags.clone()).unwrap();
             assert_eq!(woken(), wakes, "{command:?}");
         }
+    }
+
+    #[test]
+    fn malformed_recovery_requests_change_nothing() {
+        assert_eq!(recovery_request("status"), None, "not a recovery request");
+        for request in [
+            "recovery-copy",
+            "recovery-copy everything",
+            "recovery-copy snippet x",
+            "recovery-copy snippet 1 2",
+            "recovery-discard x",
+            "recovery-discard 1 2",
+            "recovery-status now",
+            "recovery-unknown",
+        ] {
+            assert_eq!(
+                recovery_request(request).as_deref(),
+                Some("{\"error\":\"usage\"}\n"),
+                "{request}"
+            );
+        }
+        let status: serde_json::Value =
+            serde_json::from_str(&recovery_request("recovery-status").unwrap()).unwrap();
+        assert_eq!(status["persisted"], false);
+        assert!(status["items"].is_array());
     }
 }

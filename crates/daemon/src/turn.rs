@@ -770,9 +770,11 @@ impl Daemon {
     /// Output that stopped after it started may have erased the trigger and
     /// left the snippet missing. It is never replayed automatically (that
     /// could type into the wrong window), so offer the user a manual
-    /// recovery instead: copy the snippet or their erased trigger.
+    /// recovery instead: copy the snippet or their erased trigger, from the
+    /// notification or with `wayexpand recovery` (also when notifications
+    /// are off).
     fn offer_interrupted_output_recovery(&self, error: &EventError) {
-        if !error.may_have_erased_trigger() || !self.config.engine.refusal_notifications() {
+        if !error.may_have_erased_trigger() {
             return;
         }
         crate::refusal_notice::announce_interrupted(
@@ -780,6 +782,7 @@ impl Daemon {
             error.result.matched_text.as_str(),
             error.result.insert.clipboard_content_class(),
             &self.policy,
+            self.config.engine.refusal_notifications(),
         );
     }
 
@@ -801,12 +804,13 @@ impl Daemon {
         } else {
             None
         };
-        if let Some(reason) = reason.filter(|_| self.config.engine.refusal_notifications()) {
+        if let Some(reason) = reason {
             crate::refusal_notice::announce(
                 reason,
                 error.result.replacement_text(),
                 error.result.insert.clipboard_content_class(),
                 &self.policy,
+                self.config.engine.refusal_notifications(),
             );
         }
     }

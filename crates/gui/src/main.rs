@@ -577,6 +577,8 @@ struct GuiApp {
     diagnostics_sender: Option<SyncSender<runtime::Request>>,
     runtime_sender: Option<SyncSender<runtime::Request>>,
     runtime_receiver: Option<mpsc::Receiver<runtime::Completion>>,
+    /// Items the service keeps for `wayexpand recovery`, without text.
+    recovery_items: Vec<serde_json::Value>,
     diagnostics_running: bool,
     diagnostics_checked_at: Option<Instant>,
     pending_control: usize,
@@ -1153,6 +1155,7 @@ impl GuiApp {
             diagnostics_sender: None,
             runtime_sender: None,
             runtime_receiver: None,
+            recovery_items: Vec::new(),
             diagnostics_running: false,
             diagnostics_checked_at: None,
             pending_control: 0,
