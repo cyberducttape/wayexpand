@@ -33,6 +33,14 @@ class ChangeScopeTests(unittest.TestCase):
         self.assertTrue(result["x11"])
         self.assertFalse(result["gnome_extension"])
 
+    def test_shared_scenario_changes_run_every_headless_compositor(self):
+        for path in ("scripts/e2e-lib.sh", "crates/e2e/src/bin/sink.rs"):
+            result = classifier.classify([path])
+            self.assertTrue(result["kwin"], path)
+            self.assertTrue(result["sway"], path)
+            self.assertTrue(result["x11"], path)
+        self.assertTrue(classifier.classify(["scripts/kwin-e2e-session.sh"])["kwin"])
+
     def test_backend_changes_run_affected_desktop_suites(self):
         ibus = classifier.classify(["crates/backend-ibus/src/lib.rs"])
         self.assertTrue(ibus["integration"])

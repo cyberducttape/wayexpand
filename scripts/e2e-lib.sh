@@ -1669,7 +1669,7 @@ replacement = "Grüße"
 
 [[expansion]]
 trigger = ";u2"
-replacement = "é"
+replacement = "e\u0301"
 
 [[expansion]]
 trigger = ";u3"
@@ -1678,16 +1678,56 @@ replacement = "\U0001F44D"
 [[expansion]]
 trigger = ";u4"
 replacement = "東京"
+
+[[expansion]]
+trigger = ";u5"
+replacement = "ok"
+
+[[expansion]]
+trigger = ";u6"
+replacement = "\U0001F468\u200D\U0001F469\u200D\U0001F467"
+
+[[expansion]]
+trigger = ";u7"
+replacement = "\U0001F1EE\U0001F1E9"
+
+[[expansion]]
+trigger = ";u8"
+replacement = "\U0001F44D\U0001F3FD"
+
+[[expansion]]
+trigger = ";u9"
+replacement = "مرحبا بالعالم"
+
+[[expansion]]
+trigger = ";ua"
+replacement = "Terima kasih, sampai jumpa"
+
+[[expansion]]
+trigger = ";ub"
+replacement = "日本{{cursor}}語"
 EOF
     start_sink e2e-a && start_daemon || return 2
     uc_text=
     uc_summary=
-    for uc_case_name in umlaut combining emoji cjk; do
+    # Order matters: after-combining types right after the combining mark
+    # (when it was typed), so its exact text proves erasing ";u5" left the
+    # mark intact; cursor-cjk runs last because later cases would type at
+    # the moved cursor.
+    for uc_case_name in umlaut combining after-combining emoji emoji-zwj emoji-flag emoji-skin-tone cjk arabic indonesian cursor-cjk; do
+        uc_cursor_check=
         case $uc_case_name in
             umlaut) uc_trigger=';u1' uc_expected='Grüße' ;;
             combining) uc_trigger=';u2' uc_expected=$(printf 'e\314\201') ;;
+            after-combining) uc_trigger=';u5' uc_expected='ok' ;;
             emoji) uc_trigger=';u3' uc_expected=$(printf '\360\237\221\215') ;;
+            emoji-zwj) uc_trigger=';u6' uc_expected=$(printf '\360\237\221\250\342\200\215\360\237\221\251\342\200\215\360\237\221\247') ;;
+            emoji-flag) uc_trigger=';u7' uc_expected=$(printf '\360\237\207\256\360\237\207\251') ;;
+            emoji-skin-tone) uc_trigger=';u8' uc_expected=$(printf '\360\237\221\215\360\237\217\275') ;;
             cjk) uc_trigger=';u4' uc_expected='東京' ;;
+            arabic) uc_trigger=';u9' uc_expected='مرحبا بالعالم' ;;
+            indonesian) uc_trigger=';ua' uc_expected='Terima kasih, sampai jumpa' ;;
+            cursor-cjk) uc_trigger=';ub' uc_expected='日本語' uc_cursor_check=1 ;;
         esac
         uc_rejected_before=$(rejected_expansions_total)
         expand_in e2e-a "$uc_text" "$uc_trigger" || return 2
@@ -1697,6 +1737,12 @@ EOF
             return 1
         fi
         if sink_text_is e2e-a "$uc_text$uc_expected"; then
+            if [ -n "$uc_cursor_check" ] &&
+                ! wait_until 10 jq -e '.cursor == (.text | length) - 1' "$case_dir/e2e-a.json" >/dev/null 2>&1; then
+                printf '%s: typed, but the cursor is not before the last character;%s ' "$uc_case_name" "$uc_summary"
+                describe e2e-a
+                return 1
+            fi
             uc_text=$uc_text$uc_expected
             uc_summary="$uc_summary $uc_case_name=typed"
         else
@@ -1708,6 +1754,41 @@ EOF
     printf 'exact or refused:%s; ' "$uc_summary"
     describe e2e-a
     return 0
+}
+
+# A layout switch racing the injection: the trigger is typed on one layout
+# and the switch follows at once, so the route may inject under either.
+# Each round must end with the replacement typed exactly (under a layout
+# that has ü and ß) or a clean refusal; a character from the wrong layout
+# fails.
+scenario_layout_change_during_unicode_expansion() {
+    require_layout us,de:, || return 2
+    printf '[[expansion]]\ntrigger = ";gz"\nreplacement = "Grüße"\n' | write_config
+    start_sink e2e-a && start_daemon || return 2
+    lc_text=
+    lc_summary=
+    for lc_round in 1 2 3 4; do
+        lc_rejected_before=$(rejected_expansions_total)
+        expand_in e2e-a "$lc_text" " ;gz" || return 2
+        switch_layout || {
+            printf 'round %s: could not switch layout;%s ' "$lc_round" "$lc_summary"
+            return 2
+        }
+        if ! wait_until 80 unicode_case_settled "$lc_text " ";gz" "Grüße" "$lc_rejected_before"; then
+            printf 'round %s: neither exact nor refused;%s ' "$lc_round" "$lc_summary"
+            describe e2e-a
+            return 1
+        fi
+        if sink_text_is e2e-a "$lc_text Grüße"; then
+            lc_text="$lc_text Grüße"
+            lc_summary="$lc_summary $lc_round=typed"
+        else
+            lc_text="$lc_text ;gz"
+            lc_summary="$lc_summary $lc_round=refused"
+        fi
+    done
+    printf 'exact or refused across switches:%s; ' "$lc_summary"
+    describe e2e-a
 }
 
 rejected_expansions_total() {
