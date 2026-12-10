@@ -191,6 +191,16 @@ anything is erased. The wlroots virtual-keyboard route uploads its own keymap
 for each replacement and so types any non-control character regardless of the
 user's layout (headless Sway `unicode-insertion`).
 
+The shared `unicode-exact-or-refused` scenario types an umlaut word, a
+combining accent (`e` + U+0301), an emoji and CJK, and fails unless each
+arrives exactly or is refused with the trigger intact. On 2026-12-09 it
+passed in headless KWin 6.6.7 with libei: on `us` all four were refused
+(`unicode-keymap`), and on `de` the umlauts were typed and the rest refused.
+So on KDE's libei keystroke route, an emoji, CJK, a combining accent or any
+other character missing from the active layout is refused, not typed. Use
+the optional Fcitx5 direct-commit bridge or the IBus route for those. With
+XTEST on X11 (Xvfb), all four were typed exactly.
+
 The integration procedure is in
 [`docs/INTEGRATION_TESTING.md`](INTEGRATION_TESTING.md). A passing unit test,
 backend probe, or running systemd process is not certification evidence.

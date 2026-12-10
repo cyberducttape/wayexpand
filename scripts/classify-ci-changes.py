@@ -49,10 +49,15 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
     )
 
     shared_desktop = ("crates/core", "crates/daemon", "crates/backend-selection")
+    # Scenarios and harness helpers shared by every compositor suite.
+    shared_e2e = {"scripts/e2e-lib.sh"}
     kwin = any(
         under(path, *shared_desktop, "crates/backend-evdev", "crates/backend-libei", "crates/backend-kwin-window")
         or under(path, "tests/certification")
+        or under(path, "crates/e2e")
+        or path in shared_e2e
         or path.startswith("scripts/test-kwin")
+        or path.startswith("scripts/kwin-e2e")
         for path in changed
     )
     sway = any(
@@ -65,6 +70,8 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
             "crates/backend-wlroots",
         )
         or under(path, "tests/certification")
+        or under(path, "crates/e2e")
+        or path in shared_e2e
         or path.startswith("scripts/test-sway")
         or path.startswith("scripts/sway-e2e")
         for path in changed

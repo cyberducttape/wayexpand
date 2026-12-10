@@ -174,7 +174,7 @@ layout-de-dead-key-only-ascii-is-refused layout-de-dead-key-letter-is-refused" ;
         us:altgr-intl) run_scenarios "layout-altgr-intl-dead-keys layout-altgr-intl-accents" ;;
         us:intl) run_scenarios "layout-us-intl-punctuation layout-us-intl-accents" ;;
         ru) run_scenarios "layout-ru-cyrillic layout-ru-latin-is-refused" ;;
-        us,de:,) run_scenarios "layout-multi-layout-switch" ;;
+        us,de:,) run_scenarios "layout-multi-layout-switch layout-change-during-unicode-expansion" ;;
         *) run_scenarios "expansion-replaces-trigger" ;;
     esac
 elif [ "$e2e_input_source" = input-method ]; then
