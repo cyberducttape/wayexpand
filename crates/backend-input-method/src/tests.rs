@@ -13,6 +13,8 @@ enum FakeWaylandEvent {
     Deactivate,
     FailDispatch,
     FailFlush,
+    /// The client reports this text with the cursor at its end, then `done`.
+    Report(&'static str),
 }
 
 struct FakeWaylandTransport {
@@ -53,6 +55,11 @@ impl WaylandEventTransport for FakeWaylandTransport {
                 state.finish_protocol_batch();
             }
             Some(FakeWaylandEvent::Deactivate) => state.deactivate(),
+            Some(FakeWaylandEvent::Report(text)) => {
+                let end = u32::try_from(text.len()).unwrap();
+                state.set_surrounding_text(text.into(), end, end);
+                state.finish_protocol_batch();
+            }
             Some(FakeWaylandEvent::FailDispatch) => {
                 return Err(InputMethodError::Transport(
                     "synthetic dispatch failure".into(),
@@ -114,6 +121,76 @@ fn input_method_source_dispatches_lifecycle_events_through_its_transport() {
         Some(InputEvent::FocusChanged { sensitive: true })
     );
     assert_eq!(source.next_event_timeout(Duration::ZERO).unwrap(), None);
+}
+
+/// A source in a normal field whose model holds `text`, as the client last
+/// reported it.
+fn source_reporting(
+    text: &str,
+    events: impl IntoIterator<Item = FakeWaylandEvent>,
+) -> (InputMethodSource, UnixStream) {
+    let (mut source, writer) = fake_input_method_source(events);
+    source.state.sensitive_content = false;
+    source.state.surrounding_text = surrounding(text);
+    (source, writer)
+}
+
+#[test]
+fn a_report_lagging_behind_sent_text_is_waited_for_before_refusing() {
+    // ";" was answered late, so its answer was taken as the answer to "g":
+    // the model holds the stale ";o;" while the field already has ";o;g".
+    let (mut source, mut writer) = source_reporting(";o;", [FakeWaylandEvent::Report(";o;g")]);
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"r").unwrap();
+
+    source.await_trigger_report(";g").unwrap();
+    assert_eq!(
+        trigger_delete_length(source.state.surrounding_text.as_ref(), ";g").unwrap(),
+        2
+    );
+}
+
+#[test]
+fn a_trigger_the_client_never_reports_is_still_refused_after_the_grace() {
+    let (mut source, _writer) = source_reporting(";o;", []);
+    // Most of the grace has passed already; nothing else arrives.
+    let sent = Instant::now() - (pacing::REPORT_GRACE - Duration::from_millis(40));
+    source.state.pacer.note_sent(sent);
+
+    let start = Instant::now();
+    source.await_trigger_report(";g").unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        trigger_delete_length(source.state.surrounding_text.as_ref(), ";g")
+            .unwrap_err()
+            .message,
+        InjectorError::REFUSAL_TARGET_TEXT_MISMATCH
+    );
+}
+
+#[test]
+fn without_recent_output_a_missing_trigger_is_refused_at_once() {
+    // Nothing was sent, so no report can be lagging; the fake transport
+    // fails the test if it is asked to dispatch.
+    let (mut source, _writer) = source_reporting("moved", []);
+
+    source.await_trigger_report(";g").unwrap();
+    assert!(trigger_delete_length(source.state.surrounding_text.as_ref(), ";g").is_err());
+}
+
+#[test]
+fn a_focus_change_while_waiting_ends_the_wait_and_refuses() {
+    let (mut source, mut writer) = source_reporting(";o;", [FakeWaylandEvent::Deactivate]);
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"d").unwrap();
+
+    let start = Instant::now();
+    source.await_trigger_report(";g").unwrap();
+    assert!(
+        start.elapsed() < pacing::REPORT_GRACE,
+        "the focus boundary ends the wait"
+    );
+    assert!(trigger_delete_length(source.state.surrounding_text.as_ref(), ";g").is_err());
 }
 
 #[test]
