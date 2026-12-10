@@ -32,6 +32,7 @@ const COMMON_MODIFIER_KEYS: &[u32] = &[
     KeyCode::KEY_RIGHTMETA.0 as u32,
 ];
 
+/// Whether `pressed` (a pressed-key or supported-key set) contains any of `keys`.
 fn held_modifier(pressed: &evdev::AttributeSetRef<KeyCode>, keys: &HashSet<u32>) -> bool {
     keys.iter().any(|code| {
         u16::try_from(*code)
@@ -105,6 +106,97 @@ fn discover_modifier_keys(
         .ok_or_else(|| error("active XKB map has no Shift key"))
 }
 
+/// Keycodes that can toggle a lock on alphabetic output in the active group,
+/// at any shift level (`shift:both_capslock` puts Caps_Lock on level 2).
+fn discover_lock_keys(keymap: &Keymap, group: usize) -> HashSet<u32> {
+    let mut keys = HashSet::new();
+    for &xkb_code in keymap.iter_keycodes() {
+        let Some(key) = xkb_code.checked_sub(XKB_OFFSET) else {
+            continue;
+        };
+        for level in 0..keymap.num_levels_for_key(xkb_code, group) {
+            let Ok(syms) = keymap.key_get_syms_by_level(xkb_code, group, level) else {
+                continue;
+            };
+            if syms.iter().any(|sym| {
+                matches!(
+                    xkbcommon_rs::keysym::keysym_get_name(sym).as_deref(),
+                    Some("Caps_Lock" | "Shift_Lock")
+                )
+            }) {
+                keys.insert(key);
+            }
+        }
+    }
+    keys
+}
+
+/// Compositors known to keep one keyboard state per seat and mirror its LEDs
+/// onto every keyboard: KWin (one Xkb instance, LEDs pushed to all libinput
+/// devices) and Mutter (one seat-wide xkb_state). wlroots-based compositors
+/// keep state per keyboard group, so they are not listed.
+pub(crate) fn seat_global_lock_state(compositor: wayexpand_backend_selection::Compositor) -> bool {
+    matches!(
+        compositor,
+        wayexpand_backend_selection::Compositor::KdePlasma
+            | wayexpand_backend_selection::Compositor::Gnome
+    )
+}
+
+/// What one selected-seat keyboard tells us about Caps Lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapsLockObservation {
+    /// The device has a Caps Lock LED; this is its state.
+    Led(bool),
+    /// No Caps Lock LED, but the device can send a key the keymap maps to a
+    /// lock, so it may have changed a lock state we cannot see.
+    UnobservableLockCapable,
+    /// No Caps Lock LED and no lock key: it cannot change the lock state.
+    Irrelevant,
+}
+
+/// Decide the effective Caps Lock state, or refuse when it is ambiguous.
+///
+/// `seat_global_lock_state` is true where the compositor keeps one keyboard
+/// state per seat and mirrors its LEDs onto every keyboard (KWin, Mutter);
+/// there any LED is authoritative for the whole seat, including the uinput
+/// device. Elsewhere (wlroots groups keyboards per keymap), a lock-capable
+/// device without an LED may carry its own lock state, so output refuses.
+fn effective_caps_lock(
+    observations: &[CapsLockObservation],
+    keymap_has_lock_key: bool,
+    seat_global_lock_state: bool,
+) -> Result<bool, &'static str> {
+    let mut active = None;
+    let mut ambiguous = false;
+    for observation in observations {
+        match *observation {
+            CapsLockObservation::Led(state) => {
+                if active.is_some_and(|previous| previous != state) {
+                    return Err(
+                        "selected-seat keyboards disagree about Caps Lock; uinput replacement is paused",
+                    );
+                }
+                active = Some(state);
+            }
+            CapsLockObservation::UnobservableLockCapable => ambiguous = true,
+            CapsLockObservation::Irrelevant => {}
+        }
+    }
+    if !keymap_has_lock_key {
+        // No key in the active layout can toggle the lock. An LED that is
+        // already lit (set before a layout change) is still honoured.
+        return Ok(active.unwrap_or(false));
+    }
+    match active {
+        None => Err("Caps Lock state cannot be verified; uinput replacement is paused"),
+        Some(state) if seat_global_lock_state || !ambiguous => Ok(state),
+        Some(_) => Err(
+            "a keyboard without a Caps Lock indicator can change Caps Lock on this compositor; uinput replacement is paused",
+        ),
+    }
+}
+
 fn character_map(
     keymap: &Keymap,
     group: usize,
@@ -171,12 +263,17 @@ pub(crate) struct UinputInjector {
     shift_key: Option<u32>,
     level3_key: Option<u32>,
     modifier_keys: HashSet<u32>,
+    lock_keys: HashSet<u32>,
+    seat_global_lock_state: bool,
     checkpoint: Option<OutputCheckpoint>,
     progress: usize,
 }
 
 impl UinputInjector {
-    pub(crate) fn connect(layout: Box<dyn KeyboardLayoutProvider>) -> Result<Self, InjectorError> {
+    pub(crate) fn connect(
+        layout: Box<dyn KeyboardLayoutProvider>,
+        seat_global_lock_state: bool,
+    ) -> Result<Self, InjectorError> {
         let seat = wayexpand_backend_evdev::selected_seat_name();
         if !wayexpand_backend_evdev::uinput_output_seat_supported() {
             return Err(error(format!(
@@ -203,6 +300,8 @@ impl UinputInjector {
             shift_key: None,
             level3_key: None,
             modifier_keys: COMMON_MODIFIER_KEYS.iter().copied().collect(),
+            lock_keys: HashSet::new(),
+            seat_global_lock_state,
             checkpoint: None,
             progress: 0,
         };
@@ -275,6 +374,7 @@ impl UinputInjector {
         self.shift_key = Some(shift_key);
         self.level3_key = level3_key;
         self.modifier_keys = modifier_keys;
+        self.lock_keys = discover_lock_keys(&keymap, snapshot.group as usize);
         self.generation = Some(snapshot.generation);
         Ok(())
     }
@@ -284,9 +384,7 @@ impl UinputInjector {
     /// not clear Caps Lock or Num Lock. Refuse before erasing the trigger.
     fn physical_caps_lock_state(&self) -> Result<bool, InjectorError> {
         let mut keyboards = 0usize;
-        let mut caps_lock_observable = false;
-        let mut caps_lock_unobservable = false;
-        let mut caps_lock_active: Option<bool> = None;
+        let mut observations = Vec::new();
         for (path, device) in evdev::enumerate() {
             if !wayexpand_backend_evdev::device_belongs_to_selected_seat(&path) {
                 continue;
@@ -312,43 +410,29 @@ impl UinputInjector {
                     "a physical modifier is held; release it before uinput replacement",
                 ));
             }
-            let Some(leds) = device.supported_leds() else {
-                caps_lock_unobservable = true;
-                continue;
-            };
-            let caps = leds.contains(LedCode::LED_CAPSL);
-            caps_lock_observable |= caps;
-            caps_lock_unobservable |= !caps;
-            if active_text_lock(leds) {
+            let caps_led = device.supported_leds().is_some_and(active_text_lock);
+            observations.push(if caps_led {
                 let state = device
                     .get_led_state()
                     .map_err(|e| error(format!("reading physical keyboard lock state: {e}")))?;
-                if caps {
-                    let active = state.contains(LedCode::LED_CAPSL);
-                    if caps_lock_active.is_some_and(|previous| previous != active) {
-                        return Err(error(
-                            "selected-seat keyboards disagree about Caps Lock; uinput replacement is paused",
-                        ));
-                    }
-                    caps_lock_active = Some(active);
-                }
-            }
+                CapsLockObservation::Led(state.contains(LedCode::LED_CAPSL))
+            } else if held_modifier(supported, &self.lock_keys) {
+                CapsLockObservation::UnobservableLockCapable
+            } else {
+                CapsLockObservation::Irrelevant
+            });
         }
         if keyboards == 0 {
             return Err(error(
                 "no readable physical keyboard is available to verify modifier state",
             ));
         }
-        if self
-            .modifier_keys
-            .contains(&(KeyCode::KEY_CAPSLOCK.0 as u32))
-            && (!caps_lock_observable || caps_lock_unobservable)
-        {
-            return Err(error(
-                "Caps Lock state cannot be verified; uinput replacement is paused",
-            ));
-        }
-        Ok(caps_lock_active.unwrap_or(false))
+        effective_caps_lock(
+            &observations,
+            !self.lock_keys.is_empty(),
+            self.seat_global_lock_state,
+        )
+        .map_err(error)
     }
 
     fn ensure_physical_modifiers_clear(&mut self) -> Result<(), InjectorError> {
@@ -732,6 +816,67 @@ mod tests {
         let (_, level3_key, modifiers) = discover_modifier_keys(&keymap, 0).unwrap();
         assert_eq!(level3_key, Some(KeyCode::KEY_CAPSLOCK.0 as u32));
         assert!(modifiers.contains(&(KeyCode::KEY_CAPSLOCK.0 as u32)));
+    }
+
+    #[test]
+    fn mixed_keyboards_do_not_block_output_when_the_seat_state_is_authoritative() {
+        use CapsLockObservation::*;
+        // Laptop keyboard with an LED next to a macro pad without one that can
+        // still send Caps Lock: KWin/Mutter mirror one seat-wide state.
+        let mixed = [Led(false), UnobservableLockCapable];
+        assert_eq!(effective_caps_lock(&mixed, true, true), Ok(false));
+        assert_eq!(
+            effective_caps_lock(&[Led(true), UnobservableLockCapable], true, true),
+            Ok(true)
+        );
+        // wlroots may give that device its own lock state: still refuse.
+        assert!(effective_caps_lock(&mixed, true, false).is_err());
+        // A keyboard-like device that cannot send a lock key is irrelevant
+        // everywhere.
+        assert_eq!(
+            effective_caps_lock(&[Led(false), Irrelevant], true, false),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn caps_lock_refuses_when_genuinely_ambiguous() {
+        use CapsLockObservation::*;
+        assert!(effective_caps_lock(&[UnobservableLockCapable], true, true).is_err());
+        assert!(effective_caps_lock(&[Irrelevant], true, true).is_err());
+        assert!(effective_caps_lock(&[Led(true), Led(false)], true, true).is_err());
+        // No key in the layout can toggle Caps Lock (caps:escape).
+        assert_eq!(effective_caps_lock(&[Irrelevant], false, false), Ok(false));
+        assert_eq!(effective_caps_lock(&[Led(true)], false, false), Ok(true));
+    }
+
+    #[test]
+    fn lock_keys_follow_the_active_keymap() {
+        let keymap = |options: Option<&str>| {
+            Keymap::new_from_names(
+                Context::new(0).unwrap(),
+                Some(RuleNames {
+                    rules: None,
+                    model: None,
+                    layout: Some("us".into()),
+                    variant: None,
+                    options: options.map(Into::into),
+                }),
+                0,
+            )
+            .expect("test keymap should compile")
+        };
+        let caps = KeyCode::KEY_CAPSLOCK.0 as u32;
+        assert!(discover_lock_keys(&keymap(None), 0).contains(&caps));
+        assert!(!discover_lock_keys(&keymap(Some("caps:escape")), 0).contains(&caps));
+        let both = discover_lock_keys(&keymap(Some("shift:both_capslock")), 0);
+        assert!(both.contains(&(KeyCode::KEY_LEFTSHIFT.0 as u32)));
+        assert!(seat_global_lock_state(
+            wayexpand_backend_selection::Compositor::KdePlasma
+        ));
+        assert!(!seat_global_lock_state(
+            wayexpand_backend_selection::Compositor::Sway
+        ));
     }
 
     #[test]

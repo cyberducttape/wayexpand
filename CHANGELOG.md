@@ -81,6 +81,12 @@ All notable changes to WayExpand are documented here.
   trigger unchanged. `E2E_FOCUS_STRESS_SEED` replays a run's round plan
   (the seed is printed); `E2E_FOCUS_STRESS_ROUNDS` sets the round count
   (default 12).
+- uinput output no longer pauses because a keyboard-like device without a
+  Caps Lock indicator is attached next to a normal keyboard. A device that
+  cannot send any key the active layout maps to a lock is ignored. On KDE
+  Plasma and GNOME, which keep one keyboard state per seat and mirror it to
+  every keyboard's LEDs, a lit or unlit Caps Lock LED is authoritative.
+  Elsewhere, a lock-capable device without an indicator still pauses output.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue
