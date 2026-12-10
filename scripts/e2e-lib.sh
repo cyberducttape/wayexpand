@@ -289,10 +289,15 @@ EOF
     [ -n "$id" ] && [ "$id" -ge 0 ] || return 1
     gdbus call --session --dest org.kde.KWin --object-path /Scripting \
         --method org.kde.kwin.Scripting.start >/dev/null 2>>"$case_dir/kwin-script.log" || return 1
-    if wait_until 20 browser_is_focused; then
+    # The script itself gives up after 200 attempts (20 s). On GPU-less CI
+    # runners Chromium can take seconds to map its window after the page has
+    # loaded, so a shorter wait here failed before KWin ever listed it. The
+    # stage records keep how long mapping and activation took.
+    if wait_until 200 browser_is_focused; then
         gdbus call --session --dest org.kde.KWin --object-path /Scripting \
             --method org.kde.kwin.Scripting.unloadScript "$plugin" >/dev/null \
             2>>"$case_dir/kwin-script.log" || return 1
+        browser_compositor_stage >"$case_dir/browser-stage-summary.log"
         return 0
     fi
     gdbus call --session --dest org.kde.KWin --object-path /Scripting \
