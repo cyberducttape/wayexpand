@@ -108,6 +108,7 @@ snippet_recovery_pending = "Papan klip belum mengonfirmasi penyalinan. Teks teta
 snippet_recovery_gone = "Teks itu sudah tidak tersedia."
 snippet_recovery_copy_failed = "Penyalinan gagal: {reason}. Teks tetap disimpan, jadi Anda dapat mencoba lagi."
 snippet_recovery_unavailable = "Pemulihan tidak tersedia: {error}"
+snippet_recovery_no_clipboard = "Desktop ini tidak mengizinkan WayExpand menaruh teks di papan klip (misalnya GNOME tidak menyediakan ext-data-control-v1), jadi cuplikan yang ditolak tidak dapat dipulihkan di sini dan tidak disimpan."
 trace_progress = "Progres keluaran terkonfirmasi: {erased} unit dihapus, {inserted} unit disisipkan"
 cursor_placement = "Posisi kursor: karakter {position}"
 template_error = "Kesalahan templat: {error}"

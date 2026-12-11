@@ -119,7 +119,16 @@ All notable changes to WayExpand are documented here.
   copy removes the text only after the clipboard confirms it, so a failed
   copy can be retried; before, pressing the button consumed the text even
   when the copy failed. Up to three items are kept for ten minutes, in
-  memory only.
+  memory only, and a sweeper wipes them when they expire even if nothing
+  reads them again (notifications off or unreachable, GUI closed, no later
+  expansion). It also wipes held texts once organization policy stops
+  allowing their export. A copy still unconfirmed when `wayexpand recovery`
+  stops waiting is followed up: a later confirmation removes the text and
+  a failure shows in `wayexpand recovery status`.
+- Snippet recovery needs `ext-data-control-v1`, so it is **not available on
+  GNOME** (Mutter does not offer it). There the notification shows no copy
+  button, `wayexpand recovery status` and the GUI explain why, a copy request
+  returns `unsupported` instead of a generic failure, and no text is kept.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

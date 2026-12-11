@@ -579,6 +579,8 @@ struct GuiApp {
     runtime_receiver: Option<mpsc::Receiver<runtime::Completion>>,
     /// Items the service keeps for `wayexpand recovery`, without text.
     recovery_items: Vec<serde_json::Value>,
+    /// Why this session cannot copy recovery text, from `recovery-status`.
+    recovery_export_unavailable: Option<String>,
     diagnostics_running: bool,
     diagnostics_checked_at: Option<Instant>,
     pending_control: usize,
@@ -1156,6 +1158,7 @@ impl GuiApp {
             runtime_sender: None,
             runtime_receiver: None,
             recovery_items: Vec::new(),
+            recovery_export_unavailable: None,
             diagnostics_running: false,
             diagnostics_checked_at: None,
             pending_control: 0,

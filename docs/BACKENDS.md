@@ -209,13 +209,17 @@ the GUI's Engine settings; the snippet stays recoverable either way with
 `wayexpand recovery copy-snippet` or the GUI's **Recover a snippet** card,
 which also work after the notification was dismissed or replaced. The daemon
 keeps at most three such items for ten minutes, in memory only, so they are
-gone after it restarts. If output stops after it started, for
+gone after it restarts. They are wiped when the ten minutes are up even if
+nothing reads them, and earlier when organization policy stops allowing
+their export. If output stops after it started, for
 example when clipboard ownership changes after the trigger was erased and
 restoring the trigger would not be safe, the notification says the trigger
 may be gone and offers **Copy trigger** next to **Copy snippet**, so you can
 restore either by pasting. The expansion is never retried automatically,
-because that could type into another window. The copy button needs `ext-data-control-v1`
-(KWin 6, Sway, Hyprland); GNOME's Mutter does not offer it. A replacement
+because that could type into another window. Copying needs `ext-data-control-v1`
+(KWin 6, Sway, Hyprland). GNOME's Mutter does not offer it, so on GNOME
+snippet recovery is not available: the notification offers no copy button,
+`wayexpand recovery status` and the GUI say why, and no text is kept. A replacement
 containing a line break or tab that the route would have to type as Enter
 or Tab keys is refused the same way, so a terminal never runs a half-typed
 command.

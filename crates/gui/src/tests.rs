@@ -6540,5 +6540,29 @@ fn snippet_recovery_completions_update_the_list_and_status() {
     // stale one.
     app.finish_recovery("recovery-status", Err("not reachable".into()));
     assert!(app.recovery_items.is_empty());
+
+    // A desktop without clipboard export is reported as such, not as a
+    // failed copy, and the card explains it instead of offering copies.
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [], "clipboard_export": {
+            "available": false,
+            "reason": "the compositor does not offer ext-data-control-v1"
+        }})),
+    );
+    assert_eq!(
+        app.recovery_export_unavailable.as_deref(),
+        Some("the compositor does not offer ext-data-control-v1")
+    );
+    app.finish_recovery(
+        "recovery-copy snippet 2",
+        Ok(serde_json::json!({"result": "unsupported", "reason": "no data control"})),
+    );
+    assert!(!app.status.is_error());
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [], "clipboard_export": {"available": true}})),
+    );
+    assert!(app.recovery_export_unavailable.is_none());
     let _ = fs::remove_file(&path);
 }

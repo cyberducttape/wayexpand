@@ -871,7 +871,15 @@ fn recovery_request(command: &str) -> Option<String> {
     }
     let id = |word: Option<&&str>| word.map(|word| word.parse::<u64>().ok());
     let response = match words.as_slice() {
-        ["recovery-status"] => crate::recovery::status_json(std::time::Instant::now()),
+        ["recovery-status"] => {
+            let mut status = crate::recovery::status_json(std::time::Instant::now());
+            let support = crate::clipboard::copy_support();
+            status["clipboard_export"] = serde_json::json!({
+                "available": support.is_ok(),
+                "reason": support.err(),
+            });
+            status
+        }
         ["recovery-copy", part, rest @ ..] if rest.len() <= 1 => {
             let (Some(part), Some(id)) = (Part::parse(part), id(rest.first()).unwrap_or(Some(0)))
             else {
@@ -887,6 +895,9 @@ fn recovery_request(command: &str) -> Option<String> {
                 }
                 ControlCopy::Failed(id, reason) => serde_json::json!({
                     "result": "failed", "id": id, "part": part.as_str(), "reason": reason
+                }),
+                ControlCopy::Unsupported(reason) => serde_json::json!({
+                    "result": "unsupported", "part": part.as_str(), "reason": reason
                 }),
                 ControlCopy::Unavailable(error) => {
                     serde_json::json!({"result": "unavailable", "error": error.as_str()})
@@ -2858,6 +2869,8 @@ mod tests {
         let status: serde_json::Value =
             serde_json::from_str(&recovery_request("recovery-status").unwrap()).unwrap();
         assert_eq!(status["persisted"], false);
+        assert_eq!(status["timed_eviction"], true);
+        assert_eq!(status["clipboard_export"]["available"], true);
         assert!(status["items"].is_array());
     }
 }

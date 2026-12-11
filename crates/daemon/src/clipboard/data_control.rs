@@ -673,10 +673,20 @@ struct DataDevice {
     device: ExtDataControlDeviceV1,
 }
 
+pub(super) const NO_DATA_CONTROL: &str = "the compositor does not offer ext-data-control-v1";
+pub(super) const NO_WAYLAND_DISPLAY: &str = "no Wayland display";
+
+/// Whether this session lets the daemon own the clipboard without focus:
+/// it needs a Wayland display that offers `ext-data-control-v1` (GNOME's
+/// Mutter does not).
+pub(super) fn probe_copy_support(deadline: Instant) -> Result<(), &'static str> {
+    DataDevice::open(deadline).map(|_| ())
+}
+
 impl DataDevice {
     fn open(deadline: Instant) -> Result<Self, &'static str> {
         if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return Err("no Wayland display");
+            return Err(NO_WAYLAND_DISPLAY);
         }
         let Ok(connection) = Connection::connect_to_env() else {
             return Err("cannot connect to the Wayland display");
@@ -691,7 +701,7 @@ impl DataDevice {
         let (Some((seat_name, seat_version)), Some((manager_name, _))) =
             (state.seat, state.manager)
         else {
-            return Err("the compositor does not offer ext-data-control-v1");
+            return Err(NO_DATA_CONTROL);
         };
         let seat: wl_seat::WlSeat = registry.bind(seat_name, seat_version.min(1), &handle, ());
         let manager: ExtDataControlManagerV1 = registry.bind(manager_name, 1, &handle, ());

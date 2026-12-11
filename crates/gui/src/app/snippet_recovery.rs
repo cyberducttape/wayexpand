@@ -28,6 +28,7 @@ impl GuiApp {
                 // An older or stopped service: show nothing rather than a
                 // stale list.
                 self.recovery_items.clear();
+                self.recovery_export_unavailable = None;
                 return;
             }
             Err(error) => {
@@ -37,12 +38,18 @@ impl GuiApp {
         };
         if command == "recovery-status" {
             self.recovery_items = value["items"].as_array().cloned().unwrap_or_default();
+            let export = &value["clipboard_export"];
+            self.recovery_export_unavailable = (export["available"] == false)
+                .then(|| export["reason"].as_str().unwrap_or("unknown").to_owned());
             return;
         }
         if command.starts_with("recovery-copy") {
             self.status = match value["result"].as_str() {
                 Some("copied") => Status::success(self.strings.snippet_recovery_copied()),
                 Some("pending") => Status::warning(self.strings.snippet_recovery_pending()),
+                Some("unsupported") => {
+                    Status::warning(self.strings.snippet_recovery_no_clipboard())
+                }
                 Some("unavailable") => Status::warning(self.strings.snippet_recovery_gone()),
                 _ => Status::error(self.strings.snippet_recovery_copy_failed(
                     value["reason"].as_str().unwrap_or("unknown").to_owned(),
@@ -53,13 +60,21 @@ impl GuiApp {
     }
 
     pub(crate) fn render_recovery_card(&mut self, ui: &mut egui::Ui, palette: &Palette) {
-        if self.recovery_items.is_empty() {
+        if self.recovery_items.is_empty() && self.recovery_export_unavailable.is_none() {
             return;
         }
+        let exportable = self.recovery_export_unavailable.is_none();
         let mut command = None;
         theme::card(ui, palette, |ui| {
             ui.label(RichText::new(self.strings.snippet_recovery_title()).strong());
-            ui.label(RichText::new(self.strings.snippet_recovery_hint()).color(palette.muted));
+            if exportable {
+                ui.label(RichText::new(self.strings.snippet_recovery_hint()).color(palette.muted));
+            } else {
+                ui.label(
+                    RichText::new(self.strings.snippet_recovery_no_clipboard())
+                        .color(palette.muted),
+                );
+            }
             for item in &self.recovery_items {
                 let Some(id) = item["id"].as_u64() else {
                     continue;
@@ -72,14 +87,16 @@ impl GuiApp {
                         self.strings.snippet_recovery_reason_refused()
                     };
                     ui.label(format!("#{id} · {label}"));
-                    if item["snippet"] == true
+                    if exportable
+                        && item["snippet"] == true
                         && ui
                             .button(self.strings.snippet_recovery_copy_snippet())
                             .clicked()
                     {
                         command = Some(format!("recovery-copy snippet {id}"));
                     }
-                    if item["trigger"] == true
+                    if exportable
+                        && item["trigger"] == true
                         && ui
                             .button(self.strings.snippet_recovery_copy_trigger())
                             .clicked()

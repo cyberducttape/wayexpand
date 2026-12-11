@@ -13,16 +13,50 @@
 //! be retried. Items are kept in memory only (never written to disk, lost
 //! when the daemon restarts), at most [`MAX_ITEMS`] at a time, and are wiped
 //! after [`RECOVERY_WINDOW`] or when discarded.
+//!
+//! Expiry does not wait for anyone to read the store: a sweeper thread wakes
+//! at the earliest expiry and wipes what is due, whether or not
+//! notifications are enabled or reachable, the GUI is open, or another
+//! expansion happens. While anything is held it also re-reads organization
+//! policy every [`POLICY_RECHECK`] and wipes texts the policy no longer lets
+//! the user export (all of them when the policy cannot be read), and wipes
+//! everything when this session cannot export to the clipboard at all (no
+//! `ext-data-control-v1`, as on GNOME): text that can never be copied is
+//! not kept.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use wayexpand_core::ClipboardContentClass;
+use wayexpand_core::{clipboard_action_allowed, ClipboardAction, ClipboardContentClass};
 use zeroize::Zeroizing;
 
 pub(crate) const RECOVERY_WINDOW: Duration = Duration::from_secs(600);
 pub(crate) const MAX_ITEMS: usize = 3;
+/// How often the sweeper re-reads organization policy while texts are held.
+pub(crate) const POLICY_RECHECK: Duration = Duration::from_secs(30);
+
+/// The state of the latest clipboard copy of one text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CopyState {
+    #[default]
+    Idle,
+    /// An export started and has not confirmed yet. A later confirmation
+    /// retires the text even when nobody waits for it any more.
+    Pending,
+    /// The latest export failed or never confirmed; the text is kept.
+    Failed(&'static str),
+}
+
+impl CopyState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Pending => "pending",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
 
 /// Which text of an item to copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +107,8 @@ struct Item {
     created: Instant,
     until: Instant,
     notice_id: Option<u32>,
+    snippet_copy: CopyState,
+    trigger_copy: CopyState,
 }
 
 impl Item {
@@ -80,6 +116,13 @@ impl Item {
         match part {
             Part::Snippet => self.snippet.as_ref(),
             Part::Trigger => self.trigger.as_ref(),
+        }
+    }
+
+    fn copy_state_mut(&mut self, part: Part) -> &mut CopyState {
+        match part {
+            Part::Snippet => &mut self.snippet_copy,
+            Part::Trigger => &mut self.trigger_copy,
         }
     }
 
@@ -99,17 +142,175 @@ impl Store {
         self.items
             .retain(|item| now < item.until && !item.is_empty());
     }
+
+    /// Wipe every text whose class `allowed` no longer permits to export.
+    fn retain_allowed(&mut self, allowed: &dyn Fn(ClipboardContentClass) -> bool) {
+        for item in &mut self.items {
+            if item
+                .snippet
+                .as_ref()
+                .is_some_and(|text| !allowed(text.class))
+            {
+                item.snippet = None;
+            }
+            if item
+                .trigger
+                .as_ref()
+                .is_some_and(|text| !allowed(text.class))
+            {
+                item.trigger = None;
+            }
+        }
+        self.items.retain(|item| !item.is_empty());
+    }
+
+    fn next_expiry(&self) -> Option<Instant> {
+        self.items.iter().map(|item| item.until).min()
+    }
+
+    fn record(
+        &mut self,
+        reason: &'static str,
+        snippet: Option<ExportableText>,
+        trigger: Option<ExportableText>,
+        now: Instant,
+        window: Duration,
+    ) -> Option<u64> {
+        if snippet.is_none() && trigger.is_none() {
+            return None;
+        }
+        self.expire(now);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        while self.items.len() >= MAX_ITEMS {
+            self.items.pop_front();
+        }
+        self.items.push_back(Item {
+            id,
+            reason,
+            snippet,
+            trigger,
+            created: now,
+            until: now + window,
+            notice_id: None,
+            snippet_copy: CopyState::Idle,
+            trigger_copy: CopyState::Idle,
+        });
+        Some(id)
+    }
 }
 
-static STORE: Mutex<Store> = Mutex::new(Store {
-    next_id: 0,
-    items: VecDeque::new(),
-});
+/// The store and the condition variable its sweeper sleeps on.
+struct Shared {
+    store: Mutex<Store>,
+    changed: Condvar,
+}
 
-fn store() -> std::sync::MutexGuard<'static, Store> {
-    STORE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+impl Shared {
+    const fn new() -> Self {
+        Self {
+            store: Mutex::new(Store {
+                next_id: 0,
+                items: VecDeque::new(),
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Store> {
+        self.store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+static SHARED: Shared = Shared::new();
+
+fn store() -> MutexGuard<'static, Store> {
+    SHARED.lock()
+}
+
+/// Wipe expired texts without waiting for a reader, and texts organization
+/// policy no longer lets the user export. Runs for the life of the process;
+/// it sleeps without a timeout while nothing is held. `export_check` loads
+/// the policy and returns whether it permits exporting a class.
+fn sweep<P>(shared: &Shared, recheck: Duration, export_check: P) -> !
+where
+    P: Fn() -> Box<dyn Fn(ClipboardContentClass) -> bool>,
+{
+    loop {
+        let held = {
+            let mut store = shared.lock();
+            store.expire(Instant::now());
+            !store.items.is_empty()
+        };
+        if held {
+            // Policy is read without holding the store: it is file I/O.
+            let allowed = export_check();
+            shared.lock().retain_allowed(&*allowed);
+        }
+        let mut store = shared.lock();
+        let now = Instant::now();
+        store.expire(now);
+        // Checking and sleeping under one guard: a record() in between
+        // cannot be missed, because it notifies while holding the store.
+        match store.next_expiry() {
+            None => drop(
+                shared
+                    .changed
+                    .wait(store)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ),
+            Some(until) => drop(
+                shared
+                    .changed
+                    .wait_timeout(store, until.saturating_duration_since(now).min(recheck))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ),
+        }
+    }
+}
+
+fn organization_export_check() -> Box<dyn Fn(ClipboardContentClass) -> bool> {
+    if crate::clipboard::copy_support().is_err() {
+        return Box::new(|_| false);
+    }
+    match wayexpand_core::load_organization_policy() {
+        Ok(policy) => Box::new(move |class| {
+            clipboard_action_allowed(
+                &policy,
+                class,
+                ClipboardAction::ManualSnippetExport {
+                    verified_focus: false,
+                },
+            )
+        }),
+        // Fail closed: a policy that cannot be read permits nothing.
+        Err(_) => Box::new(|_| false),
+    }
+}
+
+/// Start the process-wide sweeper once. Not in unit tests: they use their
+/// own stores, and the real policy file must not decide their outcome.
+fn ensure_sweeper() {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    if cfg!(test) {
+        return;
+    }
+    let started = *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("wayexpand-recovery-sweep".into())
+            .spawn(|| sweep(&SHARED, POLICY_RECHECK, organization_export_check))
+            .map_err(|error| {
+                tracing::warn!(%error, "could not start the recovery sweeper; recovery is off")
+            })
+            .is_ok()
+    });
+    if !started {
+        // Without a sweeper nothing would bound how long text is held, so
+        // keep none.
+        store().items.clear();
+    }
 }
 
 /// Why an item cannot be copied.
@@ -139,26 +340,13 @@ pub(crate) fn record(
     trigger: Option<ExportableText>,
     now: Instant,
 ) -> Option<u64> {
-    if snippet.is_none() && trigger.is_none() {
-        return None;
-    }
-    let mut store = store();
-    store.expire(now);
-    store.next_id = store.next_id.wrapping_add(1).max(1);
-    let id = store.next_id;
-    while store.items.len() >= MAX_ITEMS {
-        store.items.pop_front();
-    }
-    store.items.push_back(Item {
-        id,
-        reason,
-        snippet,
-        trigger,
-        created: now,
-        until: now + RECOVERY_WINDOW,
-        notice_id: None,
-    });
-    Some(id)
+    let id = SHARED
+        .lock()
+        .record(reason, snippet, trigger, now, RECOVERY_WINDOW)?;
+    SHARED.changed.notify_all();
+    ensure_sweeper();
+    // A sweeper that could not start has wiped the store.
+    store().items.iter().any(|item| item.id == id).then_some(id)
 }
 
 /// Remember which desktop notification offers item `id`.
@@ -217,6 +405,16 @@ pub(crate) fn get_for_notice(
     get(Some(id), part, now).ok()
 }
 
+/// Record the state of the latest copy of `part` of item `id`. A copy that
+/// succeeded is not recorded here: [`retire`] wipes the text instead.
+pub(crate) fn set_copy_state(id: u64, part: Part, state: CopyState) {
+    if let Some(item) = store().items.iter_mut().find(|item| item.id == id) {
+        if item.part(part).is_some() {
+            *item.copy_state_mut(part) = state;
+        }
+    }
+}
+
 /// A clipboard copy of `part` succeeded: wipe that text. The item goes
 /// once both texts are gone.
 pub(crate) fn retire(id: u64, part: Part) {
@@ -251,11 +449,20 @@ pub(crate) fn status_json(now: Instant) -> serde_json::Value {
         .iter()
         .rev()
         .map(|item| {
+            let failure = [item.snippet_copy, item.trigger_copy]
+                .into_iter()
+                .find_map(|state| match state {
+                    CopyState::Failed(reason) => Some(reason),
+                    _ => None,
+                });
             serde_json::json!({
                 "id": item.id,
                 "reason": item.reason,
                 "snippet": item.snippet.is_some(),
                 "trigger": item.trigger.is_some(),
+                "snippet_copy": item.snippet.as_ref().map(|_| item.snippet_copy.as_str()),
+                "trigger_copy": item.trigger.as_ref().map(|_| item.trigger_copy.as_str()),
+                "copy_failure": failure,
                 "age_seconds": now.saturating_duration_since(item.created).as_secs(),
                 "expires_in_seconds": item.until.saturating_duration_since(now).as_secs(),
             })
@@ -266,7 +473,15 @@ pub(crate) fn status_json(now: Instant) -> serde_json::Value {
         "window_seconds": RECOVERY_WINDOW.as_secs(),
         "max_items": MAX_ITEMS,
         "persisted": false,
+        "timed_eviction": true,
     })
+}
+
+/// Serializes the tests that use the process-wide store.
+#[cfg(test)]
+pub(crate) fn global_store_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
@@ -285,10 +500,83 @@ mod tests {
         })
     }
 
+    /// A private store with its own sweeper, as the daemon runs it.
+    fn swept_store(
+        recheck: Duration,
+        allowed: &'static std::sync::atomic::AtomicBool,
+    ) -> &'static Shared {
+        let shared: &'static Shared = Box::leak(Box::new(Shared::new()));
+        std::thread::spawn(move || {
+            sweep(shared, recheck, move || {
+                let allowed = allowed.load(std::sync::atomic::Ordering::SeqCst);
+                Box::new(move |_| allowed)
+            })
+        });
+        shared
+    }
+
+    fn keep(shared: &Shared, value: &str, window: Duration) -> u64 {
+        let id = shared
+            .lock()
+            .record("character", text(value), text(";t"), Instant::now(), window)
+            .unwrap();
+        shared.changed.notify_all();
+        id
+    }
+
+    /// Wait for the sweeper, reading the store without expiring anything
+    /// ourselves: nothing but the sweeper may wipe here.
+    fn held_after_sweep(shared: &Shared, expected: usize) -> Vec<u64> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ids: Vec<u64> = shared.lock().items.iter().map(|item| item.id).collect();
+            if ids.len() == expected || Instant::now() >= deadline {
+                return ids;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // No notification, GUI, control request or later expansion reads the
+    // store here, so only the sweeper can wipe the text.
+    #[test]
+    fn expired_text_is_wiped_with_no_reader() {
+        static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let shared = swept_store(Duration::from_secs(3600), &ALLOWED);
+        let short = keep(shared, "short-lived", Duration::from_millis(150));
+        let long = keep(shared, "long-lived", Duration::from_secs(3600));
+        assert_eq!(held_after_sweep(shared, 1), vec![long]);
+        assert_ne!(short, long);
+        // The sweeper sleeps without a timeout once the store is empty and
+        // still wakes for the next item.
+        shared.lock().items.clear();
+        let next = keep(shared, "after idle", Duration::from_millis(100));
+        assert_eq!(held_after_sweep(shared, 1), vec![next]);
+        assert_eq!(held_after_sweep(shared, 0), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_policy_that_stops_permitting_export_wipes_held_text() {
+        static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let shared = swept_store(Duration::from_millis(50), &ALLOWED);
+        keep(shared, "held", Duration::from_secs(3600));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            held_after_sweep(shared, 1).len(),
+            1,
+            "a permitting policy keeps it"
+        );
+        // Covers both a policy change and a policy file that cannot be read:
+        // either way the check permits nothing.
+        ALLOWED.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(held_after_sweep(shared, 0), Vec::<u64>::new());
+    }
+
     // The store is process-global; one test exercises it end to end so
     // parallel tests cannot interleave.
     #[test]
     fn recovery_survives_until_a_successful_copy_or_expiry() {
+        let _guard = global_store_test_lock();
         clear_for_test();
         let now = Instant::now();
         assert_eq!(record("character", None, None, now), None);
@@ -329,6 +617,19 @@ mod tests {
         let status = status_json(now).to_string();
         assert!(status.contains("\"reason\":\"character\""));
         assert!(!status.contains("snippet one"));
+
+        // Copy states are reported, and only for texts the item holds.
+        set_copy_state(refused, Part::Snippet, CopyState::Pending);
+        set_copy_state(refused, Part::Trigger, CopyState::Pending);
+        let status = status_json(now);
+        let item = &status["items"][0];
+        assert_eq!(item["id"], refused);
+        assert_eq!(item["snippet_copy"], "pending");
+        assert!(item["trigger_copy"].is_null());
+        set_copy_state(refused, Part::Snippet, CopyState::Failed("not confirmed"));
+        let status = status_json(now);
+        assert_eq!(status["items"][0]["snippet_copy"], "failed");
+        assert_eq!(status["items"][0]["copy_failure"], "not confirmed");
 
         // Bounded, oldest first out.
         for index in 0..MAX_ITEMS {

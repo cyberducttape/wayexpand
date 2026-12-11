@@ -412,6 +412,30 @@ fn preparation_timeout_outcome(mutation_started: bool) -> PasteOutcome {
     })
 }
 
+/// Whether a user-requested copy can work in this session. A definite
+/// answer (the protocol is missing, or there is no Wayland display) is kept
+/// for the life of the process, because the compositor cannot gain the
+/// protocol later; a compositor that did not answer is asked again next
+/// time. Blocks for up to half a second the first time: never call it on
+/// the output path.
+pub(crate) fn copy_support() -> Result<(), &'static str> {
+    static KNOWN: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
+    if cfg!(test) {
+        // Unit tests must not depend on the developer's desktop.
+        return Ok(());
+    }
+    if let Some(known) = KNOWN.get() {
+        return *known;
+    }
+    let result = data_control::probe_copy_support(Instant::now() + Duration::from_millis(500));
+    match result {
+        Ok(()) | Err(data_control::NO_DATA_CONTROL) | Err(data_control::NO_WAYLAND_DISPLAY) => {
+            *KNOWN.get_or_init(|| result)
+        }
+        Err(_) => result,
+    }
+}
+
 /// Put `text` on the clipboard because the user asked to copy it, and keep
 /// offering it on a background thread until another client takes the
 /// clipboard. Never logs the text.

@@ -90,7 +90,14 @@ fn outcome(value: &serde_json::Value) -> Result<()> {
         None | Some("copied") => Ok(()),
         Some("pending") => Err(classified_error(
             CliErrorKind::Operational,
-            "the clipboard did not confirm the copy yet; the text is kept, check your clipboard or run the command again",
+            "the clipboard has not confirmed the copy yet; the daemon keeps waiting and removes the text once it confirms, or marks the copy failed (see `wayexpand recovery status`)",
+        )),
+        Some("unsupported") => Err(classified_error(
+            CliErrorKind::Operational,
+            format!(
+                "this desktop does not let WayExpand put text on the clipboard ({}); GNOME's Mutter, for example, does not offer ext-data-control-v1. Snippet recovery is not available here",
+                value["reason"].as_str().unwrap_or("unknown reason")
+            ),
         )),
         Some("unavailable") => Err(classified_error(
             CliErrorKind::Operational,
@@ -112,6 +119,14 @@ fn outcome(value: &serde_json::Value) -> Result<()> {
 fn print_human(action: &str, value: &serde_json::Value) {
     match action {
         "status" => {
+            if value["clipboard_export"]["available"] == false {
+                println!(
+                    "Snippet recovery is not available on this desktop: {}. WayExpand keeps no text it cannot copy.",
+                    value["clipboard_export"]["reason"]
+                        .as_str()
+                        .unwrap_or("the clipboard cannot be used")
+                );
+            }
             let items = value["items"].as_array().cloned().unwrap_or_default();
             if items.is_empty() {
                 println!("Nothing to recover.");
@@ -124,8 +139,18 @@ fn print_human(action: &str, value: &serde_json::Value) {
                     .map(|(_, label)| *label)
                     .collect::<Vec<_>>()
                     .join(" + ");
+                let copy = if [&item["snippet_copy"], &item["trigger_copy"]]
+                    .iter()
+                    .any(|state| *state == "pending")
+                {
+                    " · copy pending".to_owned()
+                } else if let Some(reason) = item["copy_failure"].as_str() {
+                    format!(" · last copy failed: {reason}")
+                } else {
+                    String::new()
+                };
                 println!(
-                    "#{} · {} · {} · expires in {} min",
+                    "#{} · {} · {} · expires in {} min{copy}",
                     item["id"],
                     reason_label(item["reason"].as_str().unwrap_or("")),
                     parts,
@@ -189,7 +214,7 @@ mod tests {
     fn failed_copies_are_script_visible_failures() {
         assert!(outcome(&serde_json::json!({"result": "copied"})).is_ok());
         assert!(outcome(&serde_json::json!({"items": []})).is_ok());
-        for result in ["pending", "failed", "unavailable"] {
+        for result in ["pending", "failed", "unsupported", "unavailable"] {
             assert!(
                 outcome(&serde_json::json!({"result": result})).is_err(),
                 "{result}"

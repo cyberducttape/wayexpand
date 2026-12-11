@@ -221,10 +221,13 @@ struct Notice {
     trigger: bool,
 }
 
-use crate::recovery::{ExportableText, Part};
+use crate::recovery::{CopyState, ExportableText, Part};
 
 struct CopyResultJob {
-    notice_id: u32,
+    /// The notification whose button started the copy; `None` for a
+    /// `wayexpand recovery` (CLI or GUI) request, which shows no feedback
+    /// notification because its caller reports the outcome itself.
+    notice_id: Option<u32>,
     /// The recovery text this copy exported; retired only on success.
     retire: Option<(u64, Part)>,
     result: crate::clipboard::CopyResultReceiver,
@@ -364,13 +367,16 @@ fn notifier(receiver: Receiver<Notice>) {
         let Some(bus) = connection.as_ref() else {
             continue;
         };
+        // Never offer a copy button that cannot work. Probed here, off the
+        // output path.
+        let exportable = crate::clipboard::copy_support().is_ok();
         let sent = show(
             bus,
             last_id,
             language,
             notice.reason,
-            notice.snippet,
-            notice.trigger,
+            notice.snippet && exportable,
+            notice.trigger && exportable,
         );
         match sent {
             Ok(id) => {
@@ -461,31 +467,71 @@ fn start_copy(content: ExportableText) -> crate::clipboard::CopyResultReceiver {
 /// The outcome of a `wayexpand recovery copy-*` request.
 pub(crate) enum ControlCopy {
     Copied(u64),
-    /// The export started but did not confirm in time; the text is kept.
+    /// The export started but did not confirm in time. The text is kept
+    /// and the copy-result worker keeps waiting: a later confirmation
+    /// retires it, and a failure is shown in `recovery-status`.
     Pending(u64),
     Failed(u64, &'static str),
+    /// This session cannot export to the clipboard at all.
+    Unsupported(&'static str),
     Unavailable(crate::recovery::LookupError),
 }
 
 /// Copy a recovery text for the control socket and wait briefly for the
 /// clipboard to confirm. Success retires the text; anything else keeps it.
+/// A copy still unconfirmed after the wait goes to the copy-result worker,
+/// as a notification button's copy does, so its outcome is not lost.
 pub(crate) fn copy_for_control(id: Option<u64>, part: Part) -> ControlCopy {
+    if let Err(reason) = crate::clipboard::copy_support() {
+        return ControlCopy::Unsupported(reason);
+    }
     let (id, content) = match crate::recovery::get(id, part, Instant::now()) {
         Ok(found) => found,
         Err(error) => return ControlCopy::Unavailable(error),
     };
-    match start_copy(content).recv_timeout(CONTROL_COPY_WAIT) {
-        Ok(crate::clipboard::CopyResult::Copied) => {
-            crate::recovery::retire(id, part);
-            ControlCopy::Copied(id)
+    crate::recovery::set_copy_state(id, part, CopyState::Pending);
+    let receiver = start_copy(content);
+    match receiver.recv_timeout(CONTROL_COPY_WAIT) {
+        Ok(result) => match record_copy_result(id, part, result) {
+            None => ControlCopy::Copied(id),
+            Some(reason) => ControlCopy::Failed(id, reason),
+        },
+        Err(RecvTimeoutError::Timeout) => {
+            if report_copy_result_async(None, receiver, Some((id, part))) {
+                ControlCopy::Pending(id)
+            } else {
+                let reason = "copy confirmation could not be tracked; inspect the clipboard";
+                crate::recovery::set_copy_state(id, part, CopyState::Failed(reason));
+                ControlCopy::Failed(id, reason)
+            }
         }
-        Ok(crate::clipboard::CopyResult::Superseded) => {
-            ControlCopy::Failed(id, "replaced by a newer copy request")
+        Err(RecvTimeoutError::Disconnected) => {
+            let reason = "clipboard copy stopped without a result";
+            crate::recovery::set_copy_state(id, part, CopyState::Failed(reason));
+            ControlCopy::Failed(id, reason)
         }
-        Ok(crate::clipboard::CopyResult::Rejected(reason))
-        | Ok(crate::clipboard::CopyResult::Failed(reason)) => ControlCopy::Failed(id, reason),
-        Err(_) => ControlCopy::Pending(id),
     }
+}
+
+/// Apply one copy outcome to the recovery store: a confirmed copy retires
+/// the text, anything else marks it failed and keeps it. Returns the
+/// failure reason, or `None` when the copy succeeded.
+fn record_copy_result(
+    id: u64,
+    part: Part,
+    result: crate::clipboard::CopyResult,
+) -> Option<&'static str> {
+    let reason = match result {
+        crate::clipboard::CopyResult::Copied => {
+            crate::recovery::retire(id, part);
+            return None;
+        }
+        crate::clipboard::CopyResult::Superseded => "replaced by a newer copy request",
+        crate::clipboard::CopyResult::Rejected(reason)
+        | crate::clipboard::CopyResult::Failed(reason) => reason,
+    };
+    crate::recovery::set_copy_state(id, part, CopyState::Failed(reason));
+    Some(reason)
 }
 
 fn start_listener() {
@@ -537,7 +583,18 @@ fn notification_action_listener() {
             if let Some((recovery_id, content)) =
                 crate::recovery::get_for_notice(id, part, Instant::now())
             {
-                report_copy_result_async(id, start_copy(content), Some((recovery_id, part)));
+                crate::recovery::set_copy_state(recovery_id, part, CopyState::Pending);
+                if !report_copy_result_async(
+                    Some(id),
+                    start_copy(content),
+                    Some((recovery_id, part)),
+                ) {
+                    crate::recovery::set_copy_state(
+                        recovery_id,
+                        part,
+                        CopyState::Failed("copy confirmation could not be tracked"),
+                    );
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -554,11 +611,12 @@ fn immediate_copy_result(
 
 /// Queue a result for the single bounded worker. A full queue drops the
 /// feedback job and its receiver; clipboard content is never replayed.
+/// Returns whether the worker took the job.
 fn report_copy_result_async(
-    notice_id: u32,
+    notice_id: Option<u32>,
     result: crate::clipboard::CopyResultReceiver,
     retire: Option<(u64, Part)>,
-) {
+) -> bool {
     let job = CopyResultJob {
         notice_id,
         retire,
@@ -567,44 +625,45 @@ fn report_copy_result_async(
     };
     let Some((generation, sender)) = copy_result_reporter_sender() else {
         warn!(
-            notice_id,
+            ?notice_id,
             "could not start the clipboard copy-result reporter"
         );
-        return;
+        return false;
     };
-    match sender.try_send(job) {
-        Ok(()) => {}
+    let job = match sender.try_send(job) {
+        Ok(()) => return true,
         Err(TrySendError::Full(_job)) => {
             debug!(
-                notice_id,
+                ?notice_id,
                 "clipboard copy-result queue is full; dropping feedback"
             );
+            return false;
         }
-        Err(TrySendError::Disconnected(job)) => {
-            retire_copy_result_reporter(generation);
-            let Some((_, replacement)) = copy_result_reporter_sender() else {
-                warn!(
-                    notice_id,
-                    "clipboard copy-result reporter stopped and could not restart"
-                );
-                return;
-            };
-            if let Err(error) = replacement.try_send(job) {
-                match error {
-                    TrySendError::Full(_) => {
-                        debug!(
-                            notice_id,
-                            "clipboard copy-result queue is full; dropping feedback"
-                        );
-                    }
-                    TrySendError::Disconnected(_) => {
-                        warn!(
-                            notice_id,
-                            "restarted clipboard copy-result reporter stopped"
-                        );
-                    }
-                }
-            }
+        Err(TrySendError::Disconnected(job)) => job,
+    };
+    retire_copy_result_reporter(generation);
+    let Some((_, replacement)) = copy_result_reporter_sender() else {
+        warn!(
+            ?notice_id,
+            "clipboard copy-result reporter stopped and could not restart"
+        );
+        return false;
+    };
+    match replacement.try_send(job) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) => {
+            debug!(
+                ?notice_id,
+                "clipboard copy-result queue is full; dropping feedback"
+            );
+            false
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            warn!(
+                ?notice_id,
+                "restarted clipboard copy-result reporter stopped"
+            );
+            false
         }
     }
 }
@@ -661,17 +720,22 @@ fn copy_result_reporter(receiver: Receiver<CopyResultJob>) {
             .unwrap_or(crate::clipboard::CopyResult::Failed(
                 "clipboard copy was not confirmed; inspect the clipboard before retrying",
             ));
-        // Only a confirmed copy retires the text; a failed one can be
-        // retried from the notice or with `wayexpand recovery`.
-        if let (crate::clipboard::CopyResult::Copied, Some((id, part))) = (&result, job.retire) {
-            crate::recovery::retire(id, part);
+        // Only a confirmed copy retires the text; a failed one is marked
+        // and can be retried from the notice or with `wayexpand recovery`.
+        if let Some((id, part)) = job.retire {
+            record_copy_result(id, part, result);
         }
+        // A `wayexpand recovery` request reports through its caller and
+        // `recovery-status`, not a notification.
+        let Some(notice_id) = job.notice_id else {
+            continue;
+        };
         let (summary, body) = copy_result_notice(result);
         // A delayed result belongs to an earlier refusal action. Show it
         // separately so it cannot replace a newer refusal notification and
         // remove that notification's copy action.
         if let Err(error) = show_copy_result(summary, &body) {
-            debug!(%error, notice_id = job.notice_id, "could not report clipboard copy result");
+            debug!(%error, notice_id, "could not report clipboard copy result");
         }
     }
 }
@@ -766,7 +830,7 @@ mod tests {
         for notice_id in 0..COPY_RESULT_QUEUE_CAPACITY as u32 {
             assert!(sender
                 .try_send(CopyResultJob {
-                    notice_id,
+                    notice_id: Some(notice_id),
                     retire: None,
                     result: immediate_copy_result(crate::clipboard::CopyResult::Copied),
                     deadline: Instant::now() + COPY_RESULT_REPORT_TIMEOUT,
@@ -775,7 +839,7 @@ mod tests {
         }
         assert!(matches!(
             sender.try_send(CopyResultJob {
-                notice_id: COPY_RESULT_QUEUE_CAPACITY as u32,
+                notice_id: Some(COPY_RESULT_QUEUE_CAPACITY as u32),
                 retire: None,
                 result: immediate_copy_result(crate::clipboard::CopyResult::Copied),
                 deadline: Instant::now() + COPY_RESULT_REPORT_TIMEOUT,
@@ -783,6 +847,69 @@ mod tests {
             Err(TrySendError::Full(_))
         ));
         drop(receiver);
+    }
+
+    // A copy that confirms after `wayexpand recovery` stopped waiting goes
+    // to the copy-result worker, which retires the text on success and
+    // marks it failed otherwise. No notification is shown for these.
+    #[test]
+    fn a_copy_finishing_after_the_control_wait_still_updates_the_store() {
+        let _guard = crate::recovery::global_store_test_lock();
+        crate::recovery::clear_for_test();
+        let text = |value: &str| {
+            Some(ExportableText {
+                text: Zeroizing::new(value.into()),
+                class: ClipboardContentClass::public_text(),
+            })
+        };
+        let wait_for = |done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done()
+        };
+
+        let copied =
+            crate::recovery::record("character", text("one"), None, Instant::now()).unwrap();
+        let failed =
+            crate::recovery::record("character", text("two"), None, Instant::now()).unwrap();
+        for (id, outcome) in [
+            (copied, crate::clipboard::CopyResult::Copied),
+            (
+                failed,
+                crate::clipboard::CopyResult::Failed("clipboard unavailable"),
+            ),
+        ] {
+            crate::recovery::set_copy_state(id, Part::Snippet, CopyState::Pending);
+            let (late, receiver) = mpsc::sync_channel(1);
+            assert!(report_copy_result_async(
+                None,
+                receiver,
+                Some((id, Part::Snippet))
+            ));
+            // The result arrives after the caller was told "pending".
+            late.send(outcome).unwrap();
+        }
+
+        assert!(wait_for(&|| crate::recovery::get(
+            Some(copied),
+            Part::Snippet,
+            Instant::now()
+        )
+        .is_err()));
+        assert!(wait_for(&|| {
+            let status = crate::recovery::status_json(Instant::now());
+            status["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == failed && item["snippet_copy"] == "failed")
+        }));
+        let status = crate::recovery::status_json(Instant::now());
+        assert_eq!(status["items"][0]["copy_failure"], "clipboard unavailable");
+        assert!(crate::recovery::get(Some(failed), Part::Snippet, Instant::now()).is_ok());
+        crate::recovery::clear_for_test();
     }
 
     #[test]

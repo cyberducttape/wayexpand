@@ -108,6 +108,7 @@ snippet_recovery_pending = "Die Zwischenablage hat das Kopieren noch nicht best�
 snippet_recovery_gone = "Dieser Text ist nicht mehr verfügbar."
 snippet_recovery_copy_failed = "Kopieren fehlgeschlagen: {reason}. Der Text bleibt erhalten; Sie können es erneut versuchen."
 snippet_recovery_unavailable = "Wiederherstellung nicht verfügbar: {error}"
+snippet_recovery_no_clipboard = "Diese Arbeitsumgebung lässt WayExpand keinen Text in die Zwischenablage legen (GNOME bietet zum Beispiel kein ext-data-control-v1). Abgelehnte Snippets lassen sich hier nicht wiederherstellen und werden nicht aufbewahrt."
 trace_progress = "Bestätigter Ausgabefortschritt: {erased} gelöscht, {inserted} eingefügte Einheiten"
 cursor_placement = "Cursorposition: Zeichen {position}"
 template_error = "Vorlagenfehler: {error}"

@@ -111,6 +111,7 @@ snippet_recovery_pending = "The clipboard has not confirmed the copy yet. The te
 snippet_recovery_gone = "That text is no longer available."
 snippet_recovery_copy_failed = "Copy failed: {reason}. The text is kept, so you can try again."
 snippet_recovery_unavailable = "Recovery is unavailable: {error}"
+snippet_recovery_no_clipboard = "This desktop does not let WayExpand put text on the clipboard (GNOME, for example, does not offer ext-data-control-v1), so refused snippets cannot be recovered here and none are kept."
 trace_progress = "Confirmed output progress: {erased} erased, {inserted} inserted units"
 cursor_placement = "Cursor placement: character {position}"
 template_error = "Template error: {error}"

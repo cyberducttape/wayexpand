@@ -1129,11 +1129,20 @@ Neither reply includes snippet content.
 snippets the daemon kept after refusing them or after output stopped
 part-way. Each reply is one JSON object and never contains the texts.
 `recovery-status` returns `items` (newest first; each has `id`, `reason`,
-`snippet`, `trigger`, `age_seconds`, `expires_in_seconds`), `window_seconds`,
-`max_items` and `persisted` (always `false`). `recovery-copy` returns
+`snippet`, `trigger`, `age_seconds`, `expires_in_seconds`, `snippet_copy` and
+`trigger_copy` (`idle`, `pending` or `failed`, or null for a text the item
+does not hold) and `copy_failure` (the latest failure reason, or null)),
+`window_seconds`, `max_items`, `persisted` (always `false`),
+`timed_eviction` (always `true`: texts are wiped when they expire even if
+nothing reads the store) and `clipboard_export` (`available`, and `reason`
+when it is not, for example on GNOME, which does not offer
+`ext-data-control-v1`; no texts are kept then). `recovery-copy` returns
 `result`: `copied` (the text is then removed), `pending` (the clipboard did
-not confirm within 1.5 s; the text is kept), `failed` with `reason` (kept),
-or `unavailable` with `error` `not-found` or `part-unavailable`. Without an
+not confirm within 1.5 s; the text is kept, and the daemon keeps waiting:
+a later confirmation removes it, a failure shows in `recovery-status`),
+`failed` with `reason` (kept), `unsupported` with `reason` (this session
+cannot export to the clipboard), or `unavailable` with `error` `not-found`
+or `part-unavailable`. Without an
 id it copies from the newest item that has that part; `recovery-discard`
 without an id discards every item. A malformed request returns
 `{"error":"usage"}` and changes nothing. `recovery-status` is read-only;
