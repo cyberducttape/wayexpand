@@ -804,12 +804,19 @@ fn connect_unguarded_output_backend(
     cancellation: wayexpand_backend_libei::ConnectCancellation,
 ) -> std::result::Result<Box<dyn TextInjector>, OutputConnectError> {
     match name {
-        "uinput" => crate::uinput::UinputInjector::connect(crate::evdev_layout::provider())
+        "uinput" => {
+            crate::uinput::UinputInjector::connect(
+                crate::evdev_layout::provider(),
+                crate::uinput::seat_global_lock_state(
+                    wayexpand_backend_selection::Compositor::detect(),
+                ),
+            )
             .map(|injector| Box::new(injector) as Box<dyn TextInjector>)
             .map_err(|error| OutputConnectError {
                 retryable: error.retryable,
                 message: error.to_string(),
-            }),
+            })
+        }
         "xtest" => {
             wayexpand_backend_x11::XTestInjector::connect(crate::evdev_layout::x11_layout_source())
                 .map(|injector| Box::new(injector) as Box<dyn TextInjector>)
