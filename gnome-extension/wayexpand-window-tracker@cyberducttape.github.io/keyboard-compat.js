@@ -247,6 +247,25 @@ export function switchBaseline(counter) {
 }
 
 /**
+ * What an activation does next, checked before every attempt, the first
+ * included. `deadlineUs` is the caller's absolute deadline on the
+ * monotonic clock (`GLib.get_monotonic_time()`), or null for a caller that
+ * gave none. The deadline comes first: a call that Shell's main loop
+ * handles late, or a retry that comes due late, is refused outright, so
+ * nothing is activated after the caller stopped waiting. Then the user-switch
+ * check, for retries and for callers that named a baseline.
+ *
+ * @returns {'expired'|'user-switched'|'attempt'}
+ */
+export function activationStep({deadlineUs, nowUs, checkSwitches, counter, baseline}) {
+    if (deadlineUs !== null && nowUs >= deadlineUs)
+        return 'expired';
+    if (checkSwitches && !mayRetryActivation(counter, baseline))
+        return 'user-switched';
+    return 'attempt';
+}
+
+/**
  * Whether another attempt of an activation started at `baseline` may run:
  * only while the counter still covers every source and the user has made
  * no switch since.

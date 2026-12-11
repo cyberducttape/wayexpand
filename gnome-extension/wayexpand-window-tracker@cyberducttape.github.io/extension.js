@@ -25,7 +25,7 @@ import {
     activateSource,
     inputSourceManager,
     keyboardLayoutSettings,
-    mayRetryActivation,
+    activationStep,
     switchBaseline,
     UserSwitchCounter,
 } from './keyboard-compat.js';
@@ -79,6 +79,14 @@ const TRACKER_IFACE = `
       <arg type="s" direction="in" name="id"/>
       <arg type="s" direction="in" name="expected_counter_instance"/>
       <arg type="u" direction="in" name="expected_user_switches"/>
+      <arg type="x" direction="in" name="deadline_monotonic_us"/>
+      <arg type="s" direction="out" name="active_kind"/>
+      <arg type="s" direction="out" name="active_id"/>
+    </method>
+    <method name="ActivateInputSourceBefore">
+      <arg type="s" direction="in" name="kind"/>
+      <arg type="s" direction="in" name="id"/>
+      <arg type="x" direction="in" name="deadline_monotonic_us"/>
       <arg type="s" direction="out" name="active_kind"/>
       <arg type="s" direction="out" name="active_id"/>
     </method>
@@ -313,7 +321,18 @@ export default class WayExpandWindowTracker extends Extension {
     }
 
     ActivateInputSourceAsync([kind, id], invocation) {
-        this._withAuthorizedClient(invocation, () => this._activateInputSource(kind, id, invocation, null));
+        this._withAuthorizedClient(invocation,
+            () => this._activateInputSource(kind, id, invocation, null, null));
+    }
+
+    /**
+     * As ActivateInputSource, but nothing is activated at or after
+     * `deadlineUs` (absolute, on the monotonic clock): the caller has
+     * stopped waiting by then.
+     */
+    ActivateInputSourceBeforeAsync([kind, id, deadlineUs], invocation) {
+        this._withAuthorizedClient(invocation,
+            () => this._activateInputSource(kind, id, invocation, null, deadlineUs));
     }
 
     /**
@@ -321,12 +340,12 @@ export default class WayExpandWindowTracker extends Extension {
      * and every attempt happen here, in Shell, so a switch the user makes
      * between WayExpand's own check and its request cannot be undone.
      */
-    ActivateInputSourceIfUnchangedAsync([kind, id, instance, count], invocation) {
+    ActivateInputSourceIfUnchangedAsync([kind, id, instance, count, deadlineUs], invocation) {
         this._withAuthorizedClient(invocation,
-            () => this._activateInputSource(kind, id, invocation, {instance, count}));
+            () => this._activateInputSource(kind, id, invocation, {instance, count}, deadlineUs));
     }
 
-    _activateInputSource(kind, id, invocation, expected) {
+    _activateInputSource(kind, id, invocation, expected, deadlineUs) {
         if (!['ibus', 'xkb'].includes(kind) || !id || id.length > 256) {
             invocation.return_dbus_error(
                 'org.wayexpand.ShellWindowTracker1.Error.InvalidInputSource',
@@ -362,6 +381,13 @@ export default class WayExpandWindowTracker extends Extension {
                 return;
             if (result.error === 'caller-gone')
                 return;
+            if (result.error === 'expired') {
+                invocation.return_dbus_error(
+                    'org.wayexpand.ShellWindowTracker1.Error.Expired',
+                    'the caller\'s activation deadline passed; nothing was activated',
+                );
+                return;
+            }
             if (result.error === 'user-switched') {
                 // The detail is exactly "<kind>:<id>" of the source the user
                 // chose, for WayExpand to report.
@@ -407,14 +433,23 @@ export default class WayExpandWindowTracker extends Extension {
         const activate = () => {
             if (!sources.isCurrent(generation) || callerGone)
                 return;
-            if (attempts > 0 || expected !== null) {
-                if (!mayRetryActivation(counter, switchesAtStart)) {
-                    finish({
-                        error: 'user-switched',
-                        source: inputSourceManager(Keyboard)?.currentSource,
-                    });
-                    return;
-                }
+            const step = activationStep({
+                deadlineUs,
+                nowUs: GLib.get_monotonic_time(),
+                checkSwitches: attempts > 0 || expected !== null,
+                counter,
+                baseline: switchesAtStart,
+            });
+            if (step === 'expired') {
+                finish({error: 'expired'});
+                return;
+            }
+            if (step === 'user-switched') {
+                finish({
+                    error: 'user-switched',
+                    source: inputSourceManager(Keyboard)?.currentSource,
+                });
+                return;
             }
             const refreshIfMissing = attempts % 5 === 0;
             const result = activateSource(Keyboard, kind, id, refreshIfMissing,

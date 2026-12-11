@@ -252,4 +252,30 @@ assert.equal(activateSource(unsupported, 'xkb', 'de').error, 'unsupported-manage
     assert.equal(counter.count, stopped, 'a stopped counter stays put');
 }
 
+{
+    // WE-1211-07: Shell enforces the caller's absolute deadline before
+    // every attempt, so a call its main loop handles late, or a retry that
+    // comes due late, activates nothing.
+    const { activationStep, switchBaseline: baselineOf } = await import(
+        '../gnome-extension/wayexpand-window-tracker@cyberducttape.github.io/keyboard-compat.js');
+    const counter = {available: true, instanceId: 'ext', count: 3};
+    const baseline = baselineOf(counter);
+    const step = (nowUs, checkSwitches = false, deadlineUs = 1_000_000) =>
+        activationStep({deadlineUs, nowUs, checkSwitches, counter, baseline});
+    assert.equal(step(400_000), 'attempt', 'in time: the first attempt runs');
+    // The main loop was blocked and handled the call 1.2 s after it was
+    // sent, past the deadline: refused before activating anything.
+    assert.equal(step(1_200_000), 'expired', 'a late-handled call activates nothing');
+    assert.equal(step(1_000_000), 'expired', 'the deadline itself is too late');
+    // A retry that comes due after the deadline stops, even with no switch.
+    assert.equal(step(1_050_000, true), 'expired', 'a late retry stops');
+    // The deadline is checked before the switch count.
+    counter.count = 4;
+    assert.equal(step(1_050_000, true), 'expired');
+    assert.equal(step(500_000, true), 'user-switched');
+    assert.equal(step(500_000, false), 'attempt', 'switches checked only when asked');
+    // A caller without a deadline (the plain method) is not limited.
+    assert.equal(step(9_000_000_000, false, null), 'attempt');
+}
+
 console.log('GNOME keyboard compatibility checks passed');

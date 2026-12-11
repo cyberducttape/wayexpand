@@ -113,6 +113,10 @@ pub enum GnomeWindowError {
     /// alone rather than overridden.
     #[error("the input source changed to {0}:{1} while WayExpand was activating another one; it was left as chosen")]
     InputSourceChangedDuringActivation(String, String),
+    /// GNOME Shell handled the request only after the deadline WayExpand
+    /// gave it (its main loop was busy), and so did not activate anything.
+    #[error("GNOME Shell was too busy to switch the input source in time and changed nothing; try again")]
+    InputSourceActivationExpired,
     /// The activation time budget ran out before GNOME showed the requested
     /// source for every confirming read.
     #[error("GNOME Shell did not keep the requested input source active long enough to confirm it; try again")]
@@ -492,7 +496,13 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
                             TRACKER_PATH,
                             Some(TRACKER_IFACE),
                             "ActivateInputSourceIfUnchanged",
-                            &(kind, id, token.instance.as_str(), token.count),
+                            &(
+                                kind,
+                                id,
+                                token.instance.as_str(),
+                                token.count,
+                                shell_deadline_us(remaining),
+                            ),
                         )
                         // The extension said it speaks the protocol; a
                         // missing method is a mismatch, never a reason to
@@ -506,6 +516,15 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
                                 error
                             }
                         }),
+                    // An extension speaking the switch protocol also takes a
+                    // deadline when it cannot vouch for user switches.
+                    None if switch_protocol => connection.call_method(
+                        Some(SHELL_NAME),
+                        TRACKER_PATH,
+                        Some(TRACKER_IFACE),
+                        "ActivateInputSourceBefore",
+                        &(kind, id, shell_deadline_us(remaining)),
+                    ),
                     None => connection.call_method(
                         Some(SHELL_NAME),
                         TRACKER_PATH,
@@ -634,6 +653,7 @@ fn activation_call_error(error: zbus::Error) -> GnomeWindowError {
                 return GnomeWindowError::InputSourceUnavailable(detail.clone().unwrap_or_default())
             }
             USER_SWITCHED_ERROR => return user_switched_error(detail.as_deref()),
+            ACTIVATION_EXPIRED_ERROR => return GnomeWindowError::InputSourceActivationExpired,
             _ => {}
         }
     }
@@ -647,6 +667,26 @@ fn user_switched_error(detail: Option<&str>) -> GnomeWindowError {
         .and_then(|detail| detail.split_once(':'))
         .unwrap_or(("", ""));
     GnomeWindowError::InputSourceChangedDuringActivation(kind.to_owned(), id.to_owned())
+}
+
+/// The extension's answer to a request it handled after its deadline: it
+/// activated nothing.
+const ACTIVATION_EXPIRED_ERROR: &str = "org.wayexpand.ShellWindowTracker1.Error.Expired";
+
+/// Time kept between the deadline given to GNOME Shell and WayExpand's own,
+/// for the reply to travel back: Shell stops trying this long before
+/// WayExpand stops waiting, so it never acts after WayExpand gave up.
+const SHELL_DEADLINE_MARGIN: Duration = Duration::from_millis(250);
+
+/// The absolute `CLOCK_MONOTONIC` time, in microseconds, by which Shell must
+/// have activated the source for a call with `remaining` time: GLib's
+/// `g_get_monotonic_time()` reads the same clock, so Shell compares it
+/// directly, however late its main loop handles the call.
+fn shell_deadline_us(remaining: Duration) -> i64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let now_us = now.tv_sec.saturating_mul(1_000_000) + now.tv_nsec / 1_000;
+    let budget = remaining.saturating_sub(SHELL_DEADLINE_MARGIN.min(remaining / 2));
+    now_us.saturating_add(i64::try_from(budget.as_micros()).unwrap_or(i64::MAX))
 }
 
 #[derive(Clone, Copy)]
@@ -1326,6 +1366,35 @@ mod tests {
             other => panic!("expected the user's switch to be left alone, got {other:?}"),
         }
         assert_eq!(requests, 1, "the activation is not requested again");
+    }
+
+    #[test]
+    fn shell_gets_a_deadline_before_our_own_on_the_same_clock() {
+        // WE-1211-07: the deadline Shell enforces is on CLOCK_MONOTONIC (as
+        // g_get_monotonic_time()) and ends before WayExpand stops waiting.
+        let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        let now_us = now.tv_sec * 1_000_000 + now.tv_nsec / 1_000;
+        let deadline = shell_deadline_us(Duration::from_secs(2));
+        let ahead = deadline - now_us;
+        assert!(
+            (1_700_000..=1_760_000).contains(&ahead),
+            "2 s less the 250 ms margin, got {ahead} us"
+        );
+        // A short budget keeps half for the reply.
+        let ahead = shell_deadline_us(Duration::from_millis(200)) - now_us;
+        assert!((100_000..=160_000).contains(&ahead), "{ahead} us");
+        // The expired answer is its own error, not a failure or a success.
+        assert!(matches!(
+            activation_call_error(zbus::Error::MethodError(
+                zbus::names::OwnedErrorName::try_from(ACTIVATION_EXPIRED_ERROR).unwrap(),
+                None,
+                zbus::message::Message::method_call("/", "Ping")
+                    .unwrap()
+                    .build(&())
+                    .unwrap(),
+            )),
+            GnomeWindowError::InputSourceActivationExpired
+        ));
     }
 
     #[test]

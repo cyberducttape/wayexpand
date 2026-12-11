@@ -33,8 +33,12 @@ All notable changes to WayExpand are documented here.
   user switch stops them and is reported. Every request, retries included,
   carries the switch count WayExpand took before the first one, and GNOME
   Shell checks it in the same step as the activation, so a switch made
-  between WayExpand's check and its next request is not undone either; and they also stop when
-  WayExpand stops waiting. The count only vouches for "no switch" while
+  between WayExpand's check and its next request is not undone either.
+  Shell also gets WayExpand's deadline, as an absolute monotonic time: a
+  request it handles late (its main loop was busy), or a retry that comes
+  due late, activates nothing and is reported as expired. Shell's deadline
+  ends 250 ms before WayExpand stops waiting, so nothing is switched after
+  WayExpand gave up. The count only vouches for "no switch" while
   every source is watched; a source it cannot watch, or a replaced input
   source manager, makes it unavailable. Each count is tied to the
   extension instance that kept it, so a count from before the extension
@@ -43,8 +47,8 @@ All notable changes to WayExpand are documented here.
   (`InputSourceSwitchProtocol` = 1); without it, it makes one
   unconditional request and no retry. An extension that advertises the
   protocol but lacks the conditional method is reported as an error,
-  never answered with an unconditional activation. A source someone else switched to meanwhile is
-  left as chosen and reported, never overridden. The whole switch is
+  never answered with an unconditional activation. A source someone else
+  switched to meanwhile is left as chosen and reported, never overridden. The whole switch is
   bounded by one 12-second deadline, set before WayExpand looks for GNOME
   Shell, split between connecting and each call so neither can overrun it,
   and checked after every D-Bus call, so a result that arrives late,
