@@ -43,20 +43,21 @@ pub(crate) const WITHDRAW_WAIT: Duration = Duration::from_secs(1);
 /// The state of the latest clipboard copy of one text. Each copy has an
 /// operation ID; only the outcome of the latest operation is recorded, so a
 /// slow earlier copy cannot overwrite the state of a newer one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CopyState {
     #[default]
     Idle,
     /// Operation `op` started and has not confirmed yet. A later
     /// confirmation retires the text even when nobody waits for it.
-    /// `ticket` withdraws the export if the text is dropped meanwhile.
+    /// `ticket` withdraws the export if the text is dropped meanwhile; it
+    /// is recorded before the export is dispatched.
     Pending { op: u64, ticket: Option<CopyTicket> },
     /// Operation `op` failed or never confirmed; the text is kept.
     Failed { op: u64, reason: &'static str },
 }
 
 impl CopyState {
-    fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &'static str {
         match self {
             Self::Idle => "idle",
             Self::Pending { .. } => "pending",
@@ -127,10 +128,10 @@ impl Item {
 
     /// The tickets of exports still pending for this item's texts.
     fn pending_tickets(&self) -> impl Iterator<Item = CopyTicket> + '_ {
-        [self.snippet_copy, self.trigger_copy]
+        [&self.snippet_copy, &self.trigger_copy]
             .into_iter()
             .filter_map(|state| match state {
-                CopyState::Pending { ticket, .. } => ticket,
+                CopyState::Pending { ticket, .. } => ticket.clone(),
                 _ => None,
             })
     }
@@ -355,7 +356,7 @@ fn ensure_sweeper() {
             .name("wayexpand-recovery-sweep".into())
             .spawn(|| {
                 sweep(&SHARED, POLICY_RECHECK, organization_export_check, |ticket| {
-                    let _ = crate::clipboard::withdraw_copy(ticket, WITHDRAW_WAIT);
+                    let _ = crate::clipboard::withdraw_copy(&ticket, WITHDRAW_WAIT);
                 })
             })
             .map_err(|error| {
@@ -451,7 +452,9 @@ pub(crate) enum CopyStart {
 }
 
 /// Start a copy of `part` of item `id`, unless one is already pending.
-pub(crate) fn begin_copy(id: u64, part: Part) -> CopyStart {
+/// `ticket` is the copy's cancellation handle, recorded here, before the
+/// caller dispatches the copy, so a discard at any later point finds it.
+pub(crate) fn begin_copy(id: u64, part: Part, ticket: CopyTicket) -> CopyStart {
     let mut store = store();
     let next = store.next_op.wrapping_add(1).max(1);
     let Some(item) = store.items.iter_mut().find(|item| item.id == id) else {
@@ -465,7 +468,7 @@ pub(crate) fn begin_copy(id: u64, part: Part) -> CopyStart {
     }
     *item.copy_state_mut(part) = CopyState::Pending {
         op: next,
-        ticket: None,
+        ticket: Some(ticket),
     };
     store.next_op = next;
     CopyStart::Started(next)
@@ -498,27 +501,6 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
     true
 }
 
-/// Record the clipboard ticket of copy operation `op`, so dropping the text
-/// withdraws the export. Returns `false` when the text was dropped (or a
-/// newer operation started) in the meantime: the caller must then withdraw
-/// the export itself.
-pub(crate) fn attach_ticket(id: u64, part: Part, op: u64, ticket: CopyTicket) -> bool {
-    let mut store = store();
-    let Some(item) = store.items.iter_mut().find(|item| item.id == id) else {
-        return false;
-    };
-    match item.copy_state_mut(part) {
-        CopyState::Pending {
-            op: pending,
-            ticket: slot,
-        } if *pending == op => {
-            *slot = Some(ticket);
-            true
-        }
-        _ => false,
-    }
-}
-
 /// Wipe item `id`, or every item when `id` is `None`. Discarding means
 /// cancel and erase: returns how many items were removed and the tickets of
 /// their pending exports, which the caller must withdraw.
@@ -545,10 +527,10 @@ pub(crate) fn status_json(now: Instant) -> serde_json::Value {
         .iter()
         .rev()
         .map(|item| {
-            let failure = [item.snippet_copy, item.trigger_copy]
+            let failure = [&item.snippet_copy, &item.trigger_copy]
                 .into_iter()
                 .find_map(|state| match state {
-                    CopyState::Failed { reason, .. } => Some(reason),
+                    CopyState::Failed { reason, .. } => Some(*reason),
                     _ => None,
                 });
             serde_json::json!({
@@ -587,6 +569,10 @@ pub(crate) fn clear_for_test() {
 
 #[cfg(test)]
 mod tests {
+    fn ticket() -> CopyTicket {
+        CopyTicket::new().unwrap()
+    }
+
     use super::*;
 
     fn text(value: &str) -> Option<ExportableText> {
@@ -654,13 +640,16 @@ mod tests {
                 RECOVERY_WINDOW,
             )
             .unwrap();
-        let ticket = CopyTicket::for_test(77);
+        let ticket = ticket();
         let item = store.items.iter_mut().find(|item| item.id == id).unwrap();
         *item.copy_state_mut(Part::Snippet) = CopyState::Pending {
             op: 5,
-            ticket: Some(ticket),
+            ticket: Some(ticket.clone()),
         };
-        assert_eq!(item.pending_tickets().collect::<Vec<_>>(), vec![ticket]);
+        assert_eq!(
+            item.pending_tickets().collect::<Vec<_>>(),
+            vec![ticket.clone()]
+        );
 
         // The same ticket is queued when the text expires or policy wipes it.
         let mut expiring = Store::default();
@@ -669,16 +658,16 @@ mod tests {
             .unwrap();
         expiring.items[0].snippet_copy = CopyState::Pending {
             op: 1,
-            ticket: Some(ticket),
+            ticket: Some(ticket.clone()),
         };
         expiring.expire(now + Duration::from_secs(1));
         assert!(expiring.items.iter().all(|item| item.id != gone));
-        assert_eq!(expiring.to_withdraw, vec![ticket]);
+        assert_eq!(expiring.to_withdraw, vec![ticket.clone()]);
         let mut wiped = Store::default();
         wiped.record("character", text("x"), None, now, RECOVERY_WINDOW);
         wiped.items[0].snippet_copy = CopyState::Pending {
             op: 1,
-            ticket: Some(ticket),
+            ticket: Some(ticket.clone()),
         };
         wiped.retain_allowed(&|_| false);
         assert!(wiped.items.is_empty());
@@ -702,11 +691,12 @@ mod tests {
             )
         });
         let id = keep(shared, "pending at expiry", Duration::from_millis(150));
+        let pending = ticket();
         {
             let mut store = shared.lock();
             store.items[0].snippet_copy = CopyState::Pending {
                 op: 1,
-                ticket: Some(CopyTicket::for_test(9)),
+                ticket: Some(pending.clone()),
             };
         }
         assert_eq!(held_after_sweep(shared, 0), Vec::<u64>::new(), "{id}");
@@ -714,7 +704,7 @@ mod tests {
         while WITHDRAWN.lock().unwrap().is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(*WITHDRAWN.lock().unwrap(), vec![CopyTicket::for_test(9)]);
+        assert_eq!(*WITHDRAWN.lock().unwrap(), vec![pending]);
     }
 
     // No notification, GUI, control request or later expansion reads the
@@ -776,7 +766,7 @@ mod tests {
         );
 
         // Only a successful copy retires a part; the item goes when empty.
-        let CopyStart::Started(op) = begin_copy(interrupted, Part::Snippet) else {
+        let CopyStart::Started(op) = begin_copy(interrupted, Part::Snippet, ticket()) else {
             panic!("a copy should start");
         };
         assert!(finish_copy(interrupted, Part::Snippet, op, Ok(())));
@@ -784,7 +774,7 @@ mod tests {
             get(Some(interrupted), Part::Snippet, now).unwrap_err(),
             LookupError::PartUnavailable
         );
-        let CopyStart::Started(op) = begin_copy(interrupted, Part::Trigger) else {
+        let CopyStart::Started(op) = begin_copy(interrupted, Part::Trigger, ticket()) else {
             panic!("a copy should start");
         };
         assert!(finish_copy(interrupted, Part::Trigger, op, Ok(())));
@@ -799,14 +789,17 @@ mod tests {
         assert!(!status.contains("snippet one"));
 
         // Copy states are reported, and only for texts the item holds.
-        let CopyStart::Started(first) = begin_copy(refused, Part::Snippet) else {
+        let CopyStart::Started(first) = begin_copy(refused, Part::Snippet, ticket()) else {
             panic!("a copy should start");
         };
-        assert_eq!(begin_copy(refused, Part::Trigger), CopyStart::Gone);
+        assert_eq!(
+            begin_copy(refused, Part::Trigger, ticket()),
+            CopyStart::Gone
+        );
         // Single flight: a second request while the first is pending, from
         // any client, starts nothing and gets the pending operation.
         assert_eq!(
-            begin_copy(refused, Part::Snippet),
+            begin_copy(refused, Part::Snippet, ticket()),
             CopyStart::AlreadyPending(first)
         );
         let status = status_json(now);
@@ -817,7 +810,7 @@ mod tests {
         // Once it failed, a retry is a new operation, and the first one's
         // late outcome, success or failure, is ignored.
         assert!(finish_copy(refused, Part::Snippet, first, Err("timed out")));
-        let CopyStart::Started(second) = begin_copy(refused, Part::Snippet) else {
+        let CopyStart::Started(second) = begin_copy(refused, Part::Snippet, ticket()) else {
             panic!("a retry should start");
         };
         assert_ne!(first, second);

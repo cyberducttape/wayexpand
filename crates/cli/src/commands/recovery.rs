@@ -179,6 +179,11 @@ fn print_human(action: &str, value: &serde_json::Value) {
                     "{unconfirmed} clipboard copy(ies) could not be confirmed as stopped; check your clipboard."
                 );
             }
+            if let Some(offered) = value["copies_already_offered"].as_u64().filter(|n| *n > 0) {
+                println!(
+                    "{offered} of them had already offered the text on the clipboard: a clipboard manager may have kept a copy, which WayExpand cannot erase."
+                );
+            }
         }
         _ => {
             if value["result"] == "copied" {

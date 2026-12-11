@@ -1151,8 +1151,11 @@ id it copies from the newest item that has that part; `recovery-discard`
 without an id discards every item. Discarding cancels and erases: a copy
 of a discarded text that is still pending is withdrawn (its text is no
 longer offered on the clipboard), and the reply has `discarded`,
-`copies_withdrawn` and `copies_unconfirmed` (withdrawals the clipboard
-service did not confirm within 1 s). A text that expires or that
+`copies_withdrawn`, `copies_unconfirmed` (withdrawals whose copy did not
+confirm stopping within 1 s in total; they are marked cancelled and will not
+offer the text after that) and `copies_already_offered` (copies that had
+already offered the text before they were stopped: withdrawing ends
+WayExpand's offer but cannot erase a copy a clipboard manager kept). A text that expires or that
 organization policy no longer allows is withdrawn the same way. Only one
 copy of a text runs at a time: `recovery-copy` while one is pending
 returns `pending` with that copy's `operation`. A malformed request returns

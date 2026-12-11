@@ -738,6 +738,16 @@ pub(super) fn copy_session(
     for mime_type in TEXT_TYPES {
         source.offer(mime_type.to_owned());
     }
+    // Checked immediately before publishing: a withdrawal that came in
+    // while the device was opening must keep the text off the clipboard.
+    if abort.is_cancelled() {
+        source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return Ok(());
+    }
+    abort.mark_offered();
     device.set_selection(Some(&source));
     if !sync_offer_events(
         &connection,

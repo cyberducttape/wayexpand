@@ -474,43 +474,106 @@ pub(crate) fn copy_support() -> CopySupport {
     }
 }
 
-/// Identifies one copy request so it can be withdrawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CopyTicket(u64);
+/// The cancellation handle of one copy. It is made before the copy is
+/// dispatched, so whoever holds it can stop the copy at any point: while it
+/// is queued, before the session offers the text, or while the text is
+/// offered. Cancelling never goes through the copy supervisor, so it
+/// cannot wait behind it.
+#[derive(Clone)]
+pub(crate) struct CopyTicket(Arc<TicketInner>);
+
+struct TicketInner {
+    cancellation: CopyCancellation,
+    /// Set when the request is gone: dropped from the queue, or its session
+    /// exited. After that the text is no longer offered by WayExpand.
+    done: Mutex<bool>,
+    finished: std::sync::Condvar,
+}
+
+impl CopyTicket {
+    pub(crate) fn new() -> std::io::Result<Self> {
+        Ok(Self(Arc::new(TicketInner {
+            cancellation: CopyCancellation::new()?,
+            done: Mutex::new(false),
+            finished: std::sync::Condvar::new(),
+        })))
+    }
+
+    fn finish(&self) {
+        *self.0.done.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.0.finished.notify_all();
+    }
+
+    fn is_done(&self) -> bool {
+        *self.0.done.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether the session offered the text on the clipboard at some point.
+    /// Withdrawing stops WayExpand offering it, but a clipboard manager may
+    /// already have taken a copy of its own, which WayExpand cannot erase.
+    pub(crate) fn was_offered(&self) -> bool {
+        self.0.cancellation.was_offered()
+    }
+}
+
+impl PartialEq for CopyTicket {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for CopyTicket {}
+
+impl std::fmt::Debug for CopyTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyTicket")
+            .field("cancelled", &self.0.cancellation.is_cancelled())
+            .field("done", &self.is_done())
+            .finish()
+    }
+}
+
+/// Marks a ticket done when the request carrying it is dropped, however
+/// that happens.
+struct TicketDone(CopyTicket);
+
+impl Drop for TicketDone {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
 
 #[cfg(test)]
-impl CopyTicket {
-    pub(crate) fn for_test(id: u64) -> Self {
-        Self(id)
+impl TicketDone {
+    fn for_test() -> Self {
+        Self(CopyTicket::new().unwrap())
     }
 }
 
 /// What [`withdraw_copy`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Withdrawal {
-    /// The request was still queued, or its session was stopped and has
-    /// exited: the text is not, and will not be, offered on the clipboard.
+    /// The copy was stopped: it is no longer queued or offered by WayExpand.
     Cancelled,
-    /// Nothing with that ticket is queued or running: it already ended
-    /// (failed, or replaced by a newer copy).
+    /// The copy had already ended (failed, replaced, or another client took
+    /// the clipboard).
     NotRunning,
-    /// The service did not answer in time; the outcome is unknown.
+    /// It is marked cancelled, and will not be offered after this, but its
+    /// session did not confirm exiting within the wait.
     Unconfirmed,
 }
 
 /// Put `text` on the clipboard because the user asked to copy it, and keep
 /// offering it on a background thread until another client takes the
-/// clipboard. Never logs the text. Also returns a ticket that
-/// [`withdraw_copy`] accepts, so a copy the user no longer wants can be
-/// stopped.
-pub(crate) fn copy_text_withdrawable(
+/// clipboard. Never logs the text. `ticket` (see [`CopyTicket::new`])
+/// stops it; one cancelled before this call stops it before it starts.
+pub(crate) fn copy_text(
     text: zeroize::Zeroizing<String>,
-) -> (CopyResultReceiver, CopyTicket) {
-    static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
-    let ticket = CopyTicket(NEXT_TICKET.fetch_add(1, Ordering::Relaxed));
+    ticket: CopyTicket,
+) -> CopyResultReceiver {
     let (result, receiver) = mpsc::sync_channel(1);
     let request = CopyRequest {
-        id: ticket.0,
+        ticket: TicketDone(ticket),
         text,
         result,
     };
@@ -527,32 +590,67 @@ pub(crate) fn copy_text_withdrawable(
         });
         tracing::warn!(reason, "clipboard copy request was dropped");
     }
-    (receiver, ticket)
+    receiver
 }
 
-/// Stop a copy: drop it if still queued, or stop its session (the text is
-/// then no longer offered to other clients) and wait for the session to
-/// exit. Waits at most `wait` for the service to confirm.
-pub(crate) fn withdraw_copy(ticket: CopyTicket, wait: Duration) -> Withdrawal {
-    let sender = match &*COPY_SERVICE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-    {
-        SupervisorState::Running(sender) => sender.clone(),
-        _ => return Withdrawal::NotRunning,
-    };
-    let (reply, answer) = mpsc::sync_channel(1);
-    if sender
-        .send(SupervisorMessage::Withdraw(ticket.0, reply))
-        .is_err()
-    {
+/// Stop a copy and wait, at most `wait` in all, for confirmation that it is
+/// gone. Cancelling takes effect at once and never blocks: it sets the
+/// ticket's flag and wakes its session directly. A queued request is then
+/// dropped when the supervisor reaches it, and a session checks the flag
+/// immediately before offering the text.
+pub(crate) fn withdraw_copy(ticket: &CopyTicket, wait: Duration) -> Withdrawal {
+    let deadline = Instant::now() + wait;
+    if ticket.is_done() {
         return Withdrawal::NotRunning;
     }
-    match answer.recv_timeout(wait) {
-        Ok(true) => Withdrawal::Cancelled,
-        Ok(false) => Withdrawal::NotRunning,
-        Err(_) => Withdrawal::Unconfirmed,
+    ticket.0.cancellation.cancel();
+    let mut done = ticket.0.done.lock().unwrap_or_else(|p| p.into_inner());
+    while !*done {
+        let now = Instant::now();
+        if now >= deadline {
+            return Withdrawal::Unconfirmed;
+        }
+        done = ticket
+            .0
+            .finished
+            .wait_timeout(done, deadline - now)
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
     }
+    Withdrawal::Cancelled
+}
+
+/// What withdrawing several copies found; see [`withdraw_all`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WithdrawalSummary {
+    /// Copies stopped, confirmed.
+    pub(crate) withdrawn: usize,
+    /// Copies marked cancelled whose session did not confirm in time.
+    pub(crate) unconfirmed: usize,
+    /// Of the copies that were running, how many had already offered the
+    /// text on the clipboard: a clipboard manager may have kept it.
+    pub(crate) offered: usize,
+}
+
+/// Withdraw every copy in `tickets`, all cancelled at once, waiting at most
+/// `wait` in total for their confirmations.
+pub(crate) fn withdraw_all(tickets: &[CopyTicket], wait: Duration) -> WithdrawalSummary {
+    let deadline = Instant::now() + wait;
+    let running: Vec<_> = tickets.iter().filter(|ticket| !ticket.is_done()).collect();
+    for ticket in &running {
+        ticket.0.cancellation.cancel();
+    }
+    let mut summary = WithdrawalSummary::default();
+    for ticket in running {
+        match withdraw_copy(ticket, deadline.saturating_duration_since(Instant::now())) {
+            Withdrawal::Cancelled | Withdrawal::NotRunning => summary.withdrawn += 1,
+            Withdrawal::Unconfirmed => summary.unconfirmed += 1,
+        }
+        if ticket.was_offered() {
+            summary.offered += 1;
+        }
+    }
+    summary
 }
 
 pub(crate) type CopyResultReceiver = mpsc::Receiver<CopyResult>;
@@ -566,8 +664,8 @@ pub(crate) enum CopyResult {
 }
 
 struct CopyRequest {
-    /// The [`CopyTicket`] of this request.
-    id: u64,
+    /// This request's ticket; marked done when the request is dropped.
+    ticket: TicketDone,
     text: zeroize::Zeroizing<String>,
     result: SyncSender<CopyResult>,
 }
@@ -580,6 +678,7 @@ impl CopyRequest {
 #[derive(Clone)]
 pub(super) struct CopyCancellation {
     cancelled: Arc<AtomicBool>,
+    offered: Arc<AtomicBool>,
     waker: crate::waker::Waker,
 }
 
@@ -587,8 +686,18 @@ impl CopyCancellation {
     fn new() -> std::io::Result<Self> {
         Ok(Self {
             cancelled: Arc::new(AtomicBool::new(false)),
+            offered: Arc::new(AtomicBool::new(false)),
             waker: crate::waker::Waker::new()?,
         })
+    }
+
+    /// Record that the text is about to be offered to other clients.
+    pub(super) fn mark_offered(&self) {
+        self.offered.store(true, Ordering::Release);
+    }
+
+    fn was_offered(&self) -> bool {
+        self.offered.load(Ordering::Acquire)
     }
 
     fn cancel(&self) {
@@ -608,9 +717,6 @@ impl CopyCancellation {
 enum SupervisorMessage {
     Copy(CopyRequest),
     WorkerFinished(u64),
-    /// Withdraw the request with this ticket; answer whether it was queued
-    /// or running (and is now stopped).
-    Withdraw(u64, SyncSender<bool>),
 }
 static COPY_SERVICE: Mutex<SupervisorState> = Mutex::new(SupervisorState::NotStarted);
 
@@ -730,22 +836,26 @@ fn copy_supervisor(
 ) {
     COPY_SUPERVISOR_RUNNING.store(1, Ordering::Relaxed);
     let _health = CopySupervisorHealth;
-    // (session id, cancellation, worker, ticket of the request it serves)
-    let mut active: Option<(u64, CopyCancellation, std::thread::JoinHandle<()>, u64)> = None;
-    let mut pending = None;
+    let mut active: Option<(u64, CopyCancellation, std::thread::JoinHandle<()>)> = None;
+    let mut pending: Option<CopyRequest> = None;
     let mut next_session_id = 1_u64;
     loop {
         if active.is_none() {
-            if let Some(text) = pending.take() {
-                let id = next_session_id;
-                next_session_id = next_session_id.wrapping_add(1);
-                active = spawn_copy_session(text, id, events.clone());
+            if let Some(request) = pending.take() {
+                if request.ticket.0 .0.cancellation.is_cancelled() {
+                    // Withdrawn while queued: never start it.
+                    request.report(CopyResult::Failed("the copy was withdrawn"));
+                } else {
+                    let id = next_session_id;
+                    next_session_id = next_session_id.wrapping_add(1);
+                    active = spawn_copy_session(request, id, events.clone());
+                }
             }
         }
 
         match receiver.recv() {
             Ok(SupervisorMessage::Copy(text)) => {
-                if let Some((_, cancel, _, _)) = active.as_ref() {
+                if let Some((_, cancel, _)) = active.as_ref() {
                     cancel.cancel();
                 }
                 // Requests represent the clipboard's current desired value;
@@ -755,40 +865,15 @@ fn copy_supervisor(
             Ok(SupervisorMessage::WorkerFinished(id)) => {
                 if active
                     .as_ref()
-                    .is_some_and(|(active_id, _, _, _)| *active_id == id)
+                    .is_some_and(|(active_id, _, _)| *active_id == id)
                 {
-                    if let Some((_, _, worker, _)) = active.take() {
+                    if let Some((_, _, worker)) = active.take() {
                         let _ = worker.join();
                     }
                 }
             }
-            Ok(SupervisorMessage::Withdraw(ticket, reply)) => {
-                let found = if pending
-                    .as_ref()
-                    .is_some_and(|request: &CopyRequest| request.id == ticket)
-                {
-                    if let Some(request) = pending.take() {
-                        request.report(CopyResult::Failed("the copy was withdrawn"));
-                    }
-                    true
-                } else if active
-                    .as_ref()
-                    .is_some_and(|(_, _, _, request)| *request == ticket)
-                {
-                    // Stop offering the text and wait for the session to
-                    // exit, so "cancelled" means it is gone.
-                    if let Some((_, cancel, worker, _)) = active.take() {
-                        cancel.cancel();
-                        let _ = worker.join();
-                    }
-                    true
-                } else {
-                    false
-                };
-                let _ = reply.try_send(found);
-            }
             Err(_) => {
-                if let Some((_, cancel, worker, _)) = active.take() {
+                if let Some((_, cancel, worker)) = active.take() {
                     cancel.cancel();
                     let _ = worker.join();
                 }
@@ -808,17 +893,10 @@ fn spawn_copy_session(
     request: CopyRequest,
     id: u64,
     events: SyncSender<SupervisorMessage>,
-) -> Option<(u64, CopyCancellation, std::thread::JoinHandle<()>, u64)> {
-    let ticket = request.id;
-    let cancellation = match CopyCancellation::new() {
-        Ok(cancellation) => cancellation,
-        Err(_) => {
-            request.report(CopyResult::Failed(
-                "could not initialize clipboard cancellation",
-            ));
-            return None;
-        }
-    };
+) -> Option<(u64, CopyCancellation, std::thread::JoinHandle<()>)> {
+    // The ticket's own cancellation: withdrawing reaches the session
+    // directly, and a newer request cancels it the same way.
+    let cancellation = request.ticket.0 .0.cancellation.clone();
     let worker_cancellation = cancellation.clone();
     let result = request.result.clone();
     match std::thread::Builder::new()
@@ -844,7 +922,7 @@ fn spawn_copy_session(
                 let _ = request.result.try_send(CopyResult::Superseded);
             }
         }) {
-        Ok(worker) => Some((id, cancellation, worker, ticket)),
+        Ok(worker) => Some((id, cancellation, worker)),
         Err(error) => {
             let _ = result.try_send(CopyResult::Failed("could not start clipboard worker"));
             tracing::warn!(%error, "could not start the clipboard copy session");
@@ -1325,6 +1403,84 @@ fn clipboard_worker(
 mod tests {
     use super::*;
 
+    // WE-1211-03: a copy withdrawn before it was dispatched (a discard that
+    // won the race against the export) is dropped by the supervisor and
+    // never starts a session.
+    #[test]
+    fn a_copy_withdrawn_before_dispatch_never_starts() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let events = sender.clone();
+        std::thread::spawn(move || copy_supervisor(receiver, events));
+        let ticket = CopyTicket::new().unwrap();
+        assert_eq!(
+            withdraw_copy(&ticket, Duration::ZERO),
+            Withdrawal::Unconfirmed,
+            "cancelled, but not dispatched yet"
+        );
+        let (result, outcome) = mpsc::sync_channel(1);
+        sender
+            .send(SupervisorMessage::Copy(CopyRequest {
+                ticket: TicketDone(ticket.clone()),
+                text: zeroize::Zeroizing::new("withdrawn early".to_owned()),
+                result,
+            }))
+            .unwrap();
+        assert_eq!(
+            outcome.recv_timeout(Duration::from_secs(5)),
+            Ok(CopyResult::Failed("the copy was withdrawn"))
+        );
+        assert!(!ticket.was_offered());
+        assert_eq!(
+            withdraw_copy(&ticket, Duration::from_secs(5)),
+            Withdrawal::NotRunning
+        );
+    }
+
+    // WE-1211-01, -02: withdrawing never waits on the copy supervisor. With
+    // the supervisor stalled and its channel saturated, a withdrawal still
+    // returns within its deadline, and the request is confirmed gone once
+    // it is dropped.
+    #[test]
+    fn withdrawal_is_bounded_with_a_stalled_supervisor_and_full_channel() {
+        let (sender, stalled) = mpsc::sync_channel(1);
+        let queued = CopyTicket::new().unwrap();
+        let (result, _outcome) = mpsc::sync_channel(1);
+        sender
+            .send(SupervisorMessage::Copy(CopyRequest {
+                ticket: TicketDone(queued.clone()),
+                text: zeroize::Zeroizing::new("queued".to_owned()),
+                result,
+            }))
+            .unwrap();
+        assert!(matches!(
+            sender.try_send(SupervisorMessage::WorkerFinished(1)),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+
+        let started = Instant::now();
+        assert_eq!(
+            withdraw_copy(&queued, Duration::from_millis(100)),
+            Withdrawal::Unconfirmed
+        );
+        let summary = withdraw_all(
+            &[queued.clone(), CopyTicket::new().unwrap()],
+            Duration::from_millis(100),
+        );
+        assert_eq!(summary.unconfirmed, 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded by the deadline: {:?}",
+            started.elapsed()
+        );
+
+        // The supervisor would drop it unstarted; dropping it confirms.
+        drop(stalled);
+        assert_eq!(
+            withdraw_copy(&queued, Duration::from_secs(5)),
+            Withdrawal::NotRunning
+        );
+    }
+
     #[test]
     fn only_a_missing_protocol_or_display_makes_copying_unsupported() {
         assert_eq!(CopySupport::from_probe(Ok(())), CopySupport::Available);
@@ -1351,7 +1507,7 @@ mod tests {
     fn copy_request(text: &str) -> CopyRequest {
         let (result, _receiver) = mpsc::sync_channel(1);
         CopyRequest {
-            id: 0,
+            ticket: TicketDone::for_test(),
             text: zeroize::Zeroizing::new(text.to_owned()),
             result,
         }
@@ -1451,7 +1607,7 @@ mod tests {
         retain_latest_copy_request(
             &mut pending,
             CopyRequest {
-                id: 0,
+                ticket: TicketDone::for_test(),
                 text: zeroize::Zeroizing::new("first".to_owned()),
                 result: first_result,
             },
@@ -1460,7 +1616,7 @@ mod tests {
         retain_latest_copy_request(
             &mut pending,
             CopyRequest {
-                id: 0,
+                ticket: TicketDone::for_test(),
                 text: zeroize::Zeroizing::new("latest".to_owned()),
                 result: latest_result,
             },

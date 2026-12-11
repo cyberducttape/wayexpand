@@ -4,6 +4,19 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Withdrawing a recovery copy (on discard, expiry or a policy change) no
+  longer goes through the clipboard copy service. Before, a withdrawal could
+  deadlock that service, and its 1-second limit did not bound waiting to
+  submit the request. The copy's cancellation handle is now made and stored
+  with the recovery item before the copy is dispatched. Cancelling sets it
+  directly, and the copy checks it immediately before it offers the text.
+  So a discard that races the start of a copy still stops it. `wayexpand
+  recovery discard` reports copies that had already offered the text, which
+  a clipboard manager may have kept.
+- Refusal notices are sent to the notification service's verified unique
+  bus name rather than its well-known name. A service that restarts between
+  the check and the notice can no longer receive the old instance's
+  replacement ID: WayExpand submits a fresh notice to the new instance.
 - The setup lock is now released explicitly when setup, recovery or a login
   refresh finishes. An flock lock belongs to the open file description, and
   a process spawned at the same moment shares it until it starts its
