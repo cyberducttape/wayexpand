@@ -1602,8 +1602,14 @@ impl InputMethodSource {
     /// stay deferred behind the replacement, as they would without the wait.
     /// The trigger check still decides, so a client that never reports the
     /// trigger still refuses.
-    fn await_trigger_report(&mut self, trigger: &str) -> Result<(), InjectorError> {
-        let generation = self.state.context_generation;
+    ///
+    /// `generation` is the input-context generation the replacement belongs
+    /// to; a boundary already passed (while settling) ends the wait at once.
+    fn await_trigger_report(
+        &mut self,
+        trigger: &str,
+        generation: u64,
+    ) -> Result<(), InjectorError> {
         let transport_error = |message: String| InjectorError {
             backend: SOURCE_NAME,
             message,
@@ -1667,7 +1673,7 @@ impl InputMethodSource {
             message: error.to_string(),
             retryable: true,
         })?;
-        self.await_trigger_report(trigger)?;
+        self.await_trigger_report(trigger, generation)?;
         if self.state.context_generation != generation {
             return Err(context_changed());
         }
