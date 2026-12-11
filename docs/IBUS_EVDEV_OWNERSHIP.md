@@ -25,6 +25,13 @@ duplicate offer gets the same answer again, and only an explicit
 `never-held` refusal counts as proof that the daemon never accepted an
 epoch. See "Message fencing".
 
+Revision 5 (WE-1210-25, -27): a revoke closes its epoch for good, even
+when the offer for it has not arrived yet, so a delayed offer can never
+activate an epoch already released. Only one IBus engine per session may
+act as grantor (and match at all while the handoff is enabled). That is
+enforced by an exclusive, process-bound lock, and the order of identities
+with equal start times is defined.
+
 ## Problem
 
 On GNOME, KDE and other IBus desktops, IBus is the safe default route. It
@@ -337,8 +344,12 @@ own instance). A release for any other triple is ignored.
 
 **Process identity.** Each process is identified by `(pid, start_time)`,
 where `start_time` is field 22 of `/proc/<pid>/stat` (clock ticks since
-boot). A pid can be reused, the pair cannot within a boot, and start
-times order processes by when they started. The daemon reads the IBus
+boot). A pid can be reused; the pair cannot within a boot. Start times
+order processes by when they started, but only coarsely: two processes
+can start in the same tick. Identities are therefore only *partially*
+ordered: `A` is newer than `B` only if `A.start_time > B.start_time`.
+Equal start times (with different pids) are not ordered, and pids are
+never used to break the tie, because they wrap. The daemon reads the IBus
 engine's identity from `SO_PEERCRED` on the connection and
 `/proc/<pid>/stat`, never from the message. IBus records the daemon's
 identity the same way and holds a pidfd on it. A pidfd stays bound to the
@@ -346,12 +357,40 @@ process it was opened for, so its becoming readable proves that process
 exited, which is the only exit evidence IBus accepts. A pid lookup alone
 can name a reused pid.
 
-**Instance IDs.** `I` is the IBus engine's process identity. The daemon
-keeps the newest IBus identity it has accepted a `reset` from, `I_cur`:
+**One grantor per session.** Rejecting an old instance's messages at the
+daemon does not stop that old IBus process from matching keys by itself.
+So at most one IBus engine per session may be the *grantor*, and while the
+handoff is enabled only the grantor matches at all:
 
-- A `reset` from an identity newer than `I_cur` (later start time) becomes
-  `I_cur`. It drops every lease from older identities and is answered as
-  above.
+- A starting IBus engine opens
+  `$XDG_RUNTIME_DIR/wayexpand/ibus-grantor.lock` with `O_CLOEXEC` and
+  takes `flock(LOCK_EX | LOCK_NB)` on it. The lock lives as long as the
+  open file description, so the kernel releases it when the process exits,
+  however it exits. The engine never forks without exec while holding it:
+  a child would share the description (the setup-lock bug fixed in #343).
+- An engine that cannot take the lock is *passive*: it matches nothing,
+  sends no ownership message, and retries the lock every RENEW. Two IBus
+  engines can briefly coexist, for example while ibus-daemon restarts an
+  engine, but only one of them ever matches.
+- The grantor sends `reset` only after it holds the lock. So by the time a
+  new instance resets, the old one has exited or lost the lock and stopped
+  matching.
+- The daemon checks this too: it accepts a `reset` only from a peer that
+  holds the lock, verified through `/proc/locks` (the lock's inode and
+  owner pid against the peer's `SO_PEERCRED` pid). A peer it cannot verify
+  is refused.
+
+**Instance IDs.** `I` is the IBus engine's process identity. The daemon
+keeps the IBus identity it has accepted a `reset` from, `I_cur`:
+
+- A `reset` from an identity newer than `I_cur` (strictly later start
+  time) becomes `I_cur`. It drops every lease from older identities and
+  is answered as above.
+- A `reset` from an identity that is not ordered against `I_cur` (equal
+  start time, different pid) replaces `I_cur` only if `I_cur`'s process
+  has exited (its pidfd is readable) and the sender holds the grantor
+  lock. Otherwise it is `superseded`. With the lock, two live grantors
+  cannot exist, so this never has to pick between two live instances.
 - A `reset` from `I_cur` again (a retransmission) is answered again and
   changes nothing.
 - A `reset` from an older identity, or from a process that is no longer
@@ -362,13 +401,30 @@ keeps the newest IBus identity it has accepted a `reset` from, `I_cur`:
   a connection whose peer is that live process. Anything else is refused
   without changing state, so a retired instance cannot reclaim ownership.
 
-**Epochs.** Per `I_cur`, the daemon records the highest epoch it has seen
-and whether that epoch was granted. An offer for that same epoch is
-answered as before (`granted` with the current deadline while held, or
-`stale` once it ended). An offer for a lower epoch is `stale`. Only an
-offer the daemon examined and rejected *before* recording its epoch gets
-`refused never-held`, and the daemon then records that epoch as seen,
-so it can never be granted later.
+**Epochs.** Per `I_cur`, the daemon records the highest epoch it has seen,
+whether that epoch was granted, and `closed_through`: every epoch at or
+below it is closed for good.
+
+- A `revoke` for epoch `N` sets `closed_through = max(closed_through, N)`
+  *before* it answers, whether or not the offer for `N` has arrived. Its
+  `released idle=true` therefore promises that `N` can never become
+  active, not just that it is not active now.
+- An offer is granted only if its epoch is above both the highest epoch
+  seen and `closed_through`. An offer for an epoch at or below
+  `closed_through` gets `closed`, never `granted`. So an offer delayed
+  behind its own revoke cannot activate the epoch the revoke released.
+- An offer for the highest epoch seen, still open, is answered as before:
+  `granted` with the current deadline while held, `stale` once it ended.
+  Any other lower epoch is `stale`.
+- Only an offer the daemon examined and rejected *before* recording its
+  epoch gets `refused never-held`. The daemon then records that epoch as
+  seen, so it can never be granted later.
+- A `reset` from a new `I_cur` closes every epoch of every older identity.
+  Their messages are refused anyway, but the closed record makes that
+  independent of the message order.
+
+IBus treats `closed` like `stale`: it is not proof that the epoch was
+never held.
 
 **Replies.** Every reply echoes `daemon`, `ibus` and `epoch`. IBus drops a
 reply whose triple does not match a request it is still waiting for.
@@ -503,7 +559,10 @@ It must model, at minimum:
   past later messages, or delivered twice;
 - an output transaction in flight at every revoke, reset and expiry;
 - several IBus instances alive at once (an old one not yet exited when the
-  new one starts), with the old one still sending, and pid reuse.
+  new one starts), with the old one still sending, the grantor lock
+  changing hands, equal start times, and pid reuse;
+- a `revoke` delivered before the `offer` it revokes, and the offer
+  delivered afterwards, for every epoch.
 
 It asserts in every scenario:
 
@@ -516,6 +575,11 @@ It asserts in every scenario:
 - a duplicate offer gets the same answer as the first, and a refused
   duplicate never sends IBus to Owner;
 - an old `reset` never invalidates the lease of a newer instance;
+- a revoked epoch is never granted afterwards, even when its offer arrives
+  after the revoke;
+- at most one IBus instance matches at any instant (the grantor-lock
+  holder), and a passive instance never matches;
+- an identity with an equal start time never replaces a live `I_cur`;
 - every release IBus acts on names the exact daemon instance, IBus
   instance and epoch it was waiting for;
 - IBus treats a daemon as exited only on pidfd evidence for that exact
