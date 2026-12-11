@@ -4,6 +4,27 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand ibus status --json` (and the IBus route in `doctor --json`)
+  adds `install_package` to a failed `tools` check when the fix is
+  installing `ibus`: the package manager, package and exact command. The
+  GUI reads it instead of parsing the human-readable `fix`, offers
+  **Check again** next to the copy button, and re-runs the setup checks by
+  itself when you return to the window after copying the command.
+- First-time GNOME setup no longer stalls at the required logout. When setup
+  pauses so GNOME can load the WayExpand extension, the GUI shows a
+  **Log out now** card instead of a setup failure report, and a one-time login
+  entry reopens WayExpand after the next login to finish. The card's
+  **Continue setup automatically after login** checkbox controls the entry,
+  and **Remind me later** hides the card for now. The entry runs only in GNOME
+  sessions, is added only for the first pause of a continuation, and is
+  removed as soon as WayExpand opens (even on the recovery screen), setup
+  finishes, or the continuation is cancelled. Only setup's exact pause line
+  shows the logout card; a failure that merely suggests logging out still
+  shows its report. Finishing skips the review dialog only
+  when replacement consent was already saved before the logout and no
+  administrator step is needed. The resume card, logout message and
+  replacement-consent checkbox use plainer wording in English, German and
+  Indonesian.
 - The GNOME window tracker now finds GNOME Shell's extension-management
   interface on GNOME Shell 50, which serves it only at `/org/gnome/Shell`.
   Before, `doctor`, `setup` and the daemon queried only

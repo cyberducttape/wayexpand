@@ -13,10 +13,45 @@ use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
 const MAX_SETUP_OUTPUT_BYTES: usize = 128 * 1024;
 const SETUP_OUTPUT_READS_PER_DRAIN: usize = 64;
 
-fn copyable_ibus_package_command(fix: &str) -> Option<&'static str> {
-    let command = fix
-        .strip_prefix("Install IBus with: `")?
-        .strip_suffix("`.")?;
+/// What the user did with an offered package install command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageCommandAction {
+    Copied,
+    CheckAgain,
+}
+
+/// The advanced fallback for a missing package: copy the exact command, and
+/// check again once it has been run.
+fn package_command_actions(
+    ui: &mut egui::Ui,
+    strings: &Strings,
+    command: &'static str,
+) -> Option<PackageCommandAction> {
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .small_button(strings.setup_copy_package_command())
+            .clicked()
+        {
+            ui.ctx().copy_text(command.to_owned());
+            action = Some(PackageCommandAction::Copied);
+        }
+        if ui.small_button(strings.setup_check_again()).clicked() {
+            action = Some(PackageCommandAction::CheckAgain);
+        }
+    });
+    action
+}
+
+/// The copyable install command from a check's structured `install_package`
+/// field. Only the known package-manager commands are offered, so a report
+/// can never put an arbitrary command on the clipboard.
+fn copyable_ibus_package_command(check: &serde_json::Value) -> Option<&'static str> {
+    let command = check.get("install_package")?.get("command")?.as_str()?;
+    allowed_ibus_package_command(command)
+}
+
+fn allowed_ibus_package_command(command: &str) -> Option<&'static str> {
     [
         "sudo apt install ibus",
         "sudo dnf install ibus",
@@ -87,6 +122,27 @@ pub(super) fn current_guided_setup_backend(
             && route.standing != wayexpand_backend_selection::RouteStanding::Unavailable
     });
     route_is_available.then_some(backend)
+}
+
+/// Setup stopped on purpose because GNOME must load WayExpand's helper at
+/// the next login. This is an expected step, not a failure, and is
+/// recognized only by setup's exact pause line: a real failure's
+/// remediation can also mention logging out.
+pub(crate) fn setup_paused_for_logout(output: &str) -> bool {
+    wayexpand_core::setup_output_paused_for_logout(output)
+}
+
+/// Finishing a GNOME setup paused for logout may skip the review dialog only
+/// when nothing new needs approval: replacement consent was already saved
+/// before the logout and no administrator step is required.
+pub(crate) fn finish_paused_setup_without_review(
+    finishing_paused_setup: bool,
+    compatibility_mode: wayexpand_core::CompatibilityMode,
+    registration_needed: bool,
+) -> bool {
+    finishing_paused_setup
+        && compatibility_mode != wayexpand_core::CompatibilityMode::Off
+        && !registration_needed
 }
 
 /// A route that can continue through its consent-aware guided setup after the
@@ -925,15 +981,7 @@ impl GuiApp {
             }
         }
         if ibus_route {
-            self.setup_ibus_preflight_report = None;
-            self.start_cli_task(
-                vec!["ibus".into(), "status".into(), "--json".into()],
-                self.strings.setup_checking_ibus().into(),
-                self.strings.setup_preflight_complete().into(),
-            );
-            if self.setup_task.is_some() {
-                self.cli_task_kind = Some("setup-preflight".into());
-            }
+            self.start_ibus_setup_preflight();
         } else if self.recommended_route.is_none() {
             let diagnostics_was_running = self.diagnostics_running;
             self.guided_setup_waiting_for_route = true;
@@ -1482,14 +1530,7 @@ impl GuiApp {
                 Status::warning(strings.status_setup_cancelled()),
                 !rollback_confirmed,
             )
-        } else if output.contains("WX-GNOME-SESSION-RESTART-001")
-            || output
-                .to_ascii_lowercase()
-                .contains("log out of gnome and log back in")
-            || output
-                .to_ascii_lowercase()
-                .contains("restart your gnome session")
-        {
+        } else if setup_paused_for_logout(output) {
             (
                 Status::warning(strings.setup_needs_desktop_restart()),
                 false,
@@ -1539,6 +1580,9 @@ impl GuiApp {
     }
 
     fn setup_preflight_result(&mut self, output: &str) -> Status {
+        // Consumed by this preflight however it ends, so it can never carry
+        // over to a later, ordinary Turn on.
+        let finishing_paused_setup = std::mem::take(&mut self.finish_paused_setup_requested);
         let Ok(report) = serde_json::from_str::<serde_json::Value>(output) else {
             self.diagnostics_open = true;
             return Status::error(self.strings.setup_checks_unreadable());
@@ -1553,6 +1597,15 @@ impl GuiApp {
         self.setup_system_integration_required = registration_needed;
         self.setup_consent_acknowledged =
             self.config.settings.compatibility_mode != wayexpand_core::CompatibilityMode::Off;
+        if finish_paused_setup_without_review(
+            finishing_paused_setup,
+            self.config.settings.compatibility_mode,
+            registration_needed,
+        ) {
+            // Everything this step needs was approved before the logout.
+            self.start_setup_with_replacement_consent(false, false, Some("ibus"));
+            return Status::info(self.strings.setup_finishing_after_logout());
+        }
         self.setup_consent_open = true;
         Status::info(self.strings.setup_review_stages())
     }
@@ -2095,8 +2148,14 @@ impl GuiApp {
                                 &report,
                                 self.strings.status_setup_failed(&summary),
                             );
+                            // A pause for logout is the expected middle of
+                            // GNOME setup: show the logout card, not a
+                            // failure report.
+                            let paused_for_logout =
+                                self.gnome_setup_resume_pending && setup_paused_for_logout(&report);
+                            self.logout_to_finish_setup = paused_for_logout;
                             self.setup_failure_report = Some(report);
-                            self.setup_failure_report_open = true;
+                            self.setup_failure_report_open = !paused_for_logout;
                             self.setup_failure_report_copied = false;
                             self.diagnostics_open = open_diagnostics;
                             outcome
@@ -2108,6 +2167,7 @@ impl GuiApp {
                             self.picker_shortcut_error = Some(reason.clone());
                             Status::warning(reason)
                         } else if task_kind.as_deref() == Some("setup-preflight") {
+                            self.finish_paused_setup_requested = false;
                             self.diagnostics_open = true;
                             Status::error(self.strings.setup_could_not_check_stages(&detail))
                         } else if task_kind.as_deref() == Some("upgrade-check") {
@@ -2183,6 +2243,7 @@ impl GuiApp {
                     self.diagnostics_open = true;
                     self.status = Status::error(self.strings.status_setup_failed(&summary));
                 } else if task_kind.as_deref() == Some("setup-preflight") {
+                    self.finish_paused_setup_requested = false;
                     self.diagnostics_open = true;
                     self.status = Status::error(self.strings.setup_preflight_stopped());
                 } else if task_kind.as_deref() == Some("upgrade-check") {
@@ -2439,7 +2500,19 @@ impl GuiApp {
 
     pub(crate) fn render_setup_consent(&mut self, ctx: &egui::Context) {
         if !self.setup_consent_open {
+            self.ibus_package_command_copied = false;
             return;
+        }
+        // After copying the install command the user goes to a terminal;
+        // check again by itself when they come back to this window.
+        let focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
+        let focus_regained = focused && !self.setup_window_was_focused;
+        self.setup_window_was_focused = focused;
+        if focus_regained && self.ibus_package_command_copied {
+            self.recheck_ibus_setup_preflight();
+            if !self.setup_consent_open {
+                return;
+            }
         }
         let compositor = wayexpand_backend_selection::Compositor::detect();
         let (input_title, input_detail, tracking_title, tracking_detail) = match compositor {
@@ -2539,6 +2612,7 @@ impl GuiApp {
                                 .get("fix")
                                 .and_then(serde_json::Value::as_str)
                                 .map(str::to_owned),
+                            copyable_ibus_package_command(check),
                         ))
                     })
                     .collect::<Vec<_>>()
@@ -2552,6 +2626,7 @@ impl GuiApp {
         // Put one prioritized action in the default view. The complete list
         // remains available in the expandable checks below for support work.
         attention.truncate(1);
+        let mut package_action = None;
         egui::Modal::new(egui::Id::new("ibus_replacement_consent")).show(ctx, |ui| {
             ui.set_width(430.0);
             ui.heading(self.strings.setup_title());
@@ -2559,7 +2634,7 @@ impl GuiApp {
                 ui.add_space(6.0);
                 ui.group(|ui| {
                     ui.label(RichText::new(self.strings.setup_review_stages()).strong());
-                    for (symbol, problem_id, title, detail, fix) in &attention {
+                    for (symbol, problem_id, title, detail, fix, package_command) in &attention {
                         // Only a failed scope check is known to be unsafe; an
                         // unknown result keeps the check's own explanation.
                         let unsafe_shared_registration =
@@ -2599,14 +2674,13 @@ impl GuiApp {
                                     ))
                                     .small(),
                                 );
-                                if let Some(command) = copyable_ibus_package_command(fix) {
-                                    if ui
-                                        .small_button(self.strings.setup_copy_package_command())
-                                        .clicked()
-                                    {
-                                        ui.ctx().copy_text(command.to_owned());
-                                    }
-                                }
+                            }
+                            if let Some(command) = package_command {
+                                package_action = package_action.or(package_command_actions(
+                                    ui,
+                                    &self.strings,
+                                    command,
+                                ));
                             }
                         }
                     }
@@ -2627,7 +2701,7 @@ impl GuiApp {
                                     check.get("id").and_then(serde_json::Value::as_str) == Some(id)
                                 })
                             });
-                        let (state, check_detail, check_fix) = if self
+                        let (state, check_detail, check_fix, package_command) = if self
                             .setup_ibus_preflight_report
                             .is_some()
                         {
@@ -2663,11 +2737,13 @@ impl GuiApp {
                                             "The preflight did not include details for this check.",
                                         ),
                                         check.get("fix").and_then(serde_json::Value::as_str),
+                                        copyable_ibus_package_command(check),
                                     )
                                 }
                                 None => (
                                     Some(wayexpand_backend_ibus::chain::IbusCheckState::Unknown),
                                     "The preflight did not report this check.",
+                                    None,
                                     None,
                                 ),
                             }
@@ -2678,11 +2754,16 @@ impl GuiApp {
                                 Some(check.state),
                                 check.detail.as_str(),
                                 check.fix.as_deref(),
+                                wayexpand_backend_ibus::chain::ibus_package_install_for(check)
+                                    .and_then(|install| {
+                                        allowed_ibus_package_command(install.command)
+                                    }),
                             )
                         } else {
                             (
                                 Some(wayexpand_backend_ibus::chain::IbusCheckState::Unknown),
                                 "No current IBus diagnostic is available for this check.",
+                                None,
                                 None,
                             )
                         };
@@ -2725,14 +2806,13 @@ impl GuiApp {
                                         ))
                                         .small(),
                                     );
-                                    if let Some(command) = copyable_ibus_package_command(fix) {
-                                        if ui
-                                            .small_button(self.strings.setup_copy_package_command())
-                                            .clicked()
-                                        {
-                                            ui.ctx().copy_text(command.to_owned());
-                                        }
-                                    }
+                                }
+                                if let Some(command) = package_command {
+                                    package_action = package_action.or(package_command_actions(
+                                        ui,
+                                        &self.strings,
+                                        command,
+                                    ));
                                 }
                             });
                         }
@@ -2834,6 +2914,36 @@ impl GuiApp {
                 }
             });
         });
+        match package_action {
+            Some(PackageCommandAction::Copied) => self.ibus_package_command_copied = true,
+            Some(PackageCommandAction::CheckAgain) => self.recheck_ibus_setup_preflight(),
+            None => {}
+        }
+    }
+
+    /// Run the IBus preflight again and reopen the review with its fresh
+    /// results, after the user installed something it asked for.
+    fn recheck_ibus_setup_preflight(&mut self) {
+        self.ibus_package_command_copied = false;
+        if self.start_ibus_setup_preflight() {
+            self.setup_consent_open = false;
+        }
+    }
+
+    /// Start the `ibus status --json` preflight; false if another task runs.
+    fn start_ibus_setup_preflight(&mut self) -> bool {
+        self.setup_ibus_preflight_report = None;
+        self.start_cli_task(
+            vec!["ibus".into(), "status".into(), "--json".into()],
+            self.strings.setup_checking_ibus().into(),
+            self.strings.setup_preflight_complete().into(),
+        );
+        if self.setup_task.is_some() {
+            self.cli_task_kind = Some("setup-preflight".into());
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn render_installation_repair_dialog(
@@ -3162,24 +3272,28 @@ mod tests {
     }
 
     #[test]
-    fn copyable_package_command_accepts_only_known_ibus_commands() {
+    fn copyable_package_command_comes_only_from_structured_known_commands() {
         for command in [
             "sudo apt install ibus",
             "sudo dnf install ibus",
             "sudo pacman -S ibus",
             "sudo zypper install ibus",
         ] {
-            assert_eq!(
-                copyable_ibus_package_command(&format!("Install IBus with: `{command}`.")),
-                Some(command)
-            );
+            let check = serde_json::json!({
+                "id": "tools",
+                "fix": "anything",
+                "install_package": {"manager": "x", "package": "ibus", "command": command},
+            });
+            assert_eq!(copyable_ibus_package_command(&check), Some(command));
         }
-        for fix in [
-            "Install IBus with: `sudo apt install other`.",
-            "Install IBus with: `sudo apt install ibus; echo unsafe`.",
-            "Install the `ibus` package with your distribution's package manager.",
+        for check in [
+            serde_json::json!({"install_package": {"command": "sudo apt install other"}}),
+            serde_json::json!({"install_package": {"command": "sudo apt install ibus; echo unsafe"}}),
+            // The human-readable fix is never parsed for a command.
+            serde_json::json!({"fix": "Install IBus with: `sudo apt install ibus`."}),
+            serde_json::json!({"install_package": null}),
         ] {
-            assert_eq!(copyable_ibus_package_command(fix), None);
+            assert_eq!(copyable_ibus_package_command(&check), None, "{check}");
         }
     }
 
@@ -3584,13 +3698,57 @@ mod tests {
     }
 
     #[test]
+    fn logout_pause_is_recognized_as_an_expected_step() {
+        assert!(setup_paused_for_logout(&format!(
+            "SETUP RESULT: ACTION REQUIRED\n{}\nNext: log out",
+            wayexpand_core::SETUP_PAUSED_FOR_LOGOUT_LINE
+        )));
+        // A real failure whose remedy mentions logging out is still a failure.
+        assert!(!setup_paused_for_logout(
+            "  readiness: not-loaded-this-session — GNOME Shell did not accept activation\n  Fix: log out of GNOME and log back in only after confirming the installed extension\nWX-GNOME-EXTENSION-001: GNOME extension readiness could not be verified"
+        ));
+        // Failing to save the continuation is not a pause either.
+        assert!(!setup_paused_for_logout(
+            "WX-GNOME-SESSION-RESTART-001: GNOME requires a logout/login, but WayExpand could not save the resume marker"
+        ));
+    }
+
+    #[test]
+    fn finishing_a_paused_setup_skips_review_only_when_nothing_new_needs_approval() {
+        use wayexpand_core::CompatibilityMode;
+        assert!(finish_paused_setup_without_review(
+            true,
+            CompatibilityMode::TrackedFocus,
+            false
+        ));
+        // A fresh Turn on always shows the review.
+        assert!(!finish_paused_setup_without_review(
+            false,
+            CompatibilityMode::TrackedFocus,
+            false
+        ));
+        // Replacement consent was never saved: ask for it.
+        assert!(!finish_paused_setup_without_review(
+            true,
+            CompatibilityMode::Off,
+            false
+        ));
+        // An administrator step is still needed: ask before the password prompt.
+        assert!(!finish_paused_setup_without_review(
+            true,
+            CompatibilityMode::TrackedFocus,
+            true
+        ));
+    }
+
+    #[test]
     fn setup_status_explains_restart_and_replacement_authorization_states() {
         let (restart, open_diagnostics) = GuiApp::setup_completion_status(
             &crate::lang::Strings::new(crate::lang::Language::English),
-            "WX-GNOME-SESSION-RESTART-001: log out of GNOME and log back in",
+            wayexpand_core::SETUP_PAUSED_FOR_LOGOUT_LINE,
             "setup failed".into(),
         );
-        assert!(restart.text().contains("Needs desktop restart"));
+        assert!(restart.text().contains("log out and back in"));
         assert!(!open_diagnostics);
 
         let (permission, open_diagnostics) = GuiApp::setup_completion_status(

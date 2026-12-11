@@ -238,9 +238,266 @@ pub fn clear_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> 
     }
 }
 
+/// The exact line setup prints when it stops on purpose so GNOME can load
+/// the WayExpand extension at the next login. Front ends recognize the pause
+/// by this line alone, never by looser remediation wording that a real
+/// failure can also print.
+pub const SETUP_PAUSED_FOR_LOGOUT_LINE: &str = "WX-GNOME-SESSION-RESTART-001: GNOME must load the WayExpand Shell extension before IBus setup can continue.";
+
+/// Whether setup output reports the intentional pause for a GNOME logout.
+pub fn setup_output_paused_for_logout(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim() == SETUP_PAUSED_FOR_LOGOUT_LINE)
+}
+
+/// The argument a one-time login entry passes to `wayexpand-gui` so it
+/// continues a pending GNOME setup without another click.
+pub const FINISH_SETUP_ARGUMENT: &str = "--finish-setup";
+const FINISH_SETUP_AUTOSTART_FILE: &str = "wayexpand-finish-setup.desktop";
+const FINISH_SETUP_AUTOSTART_MARKER: &str =
+    "# Managed by WayExpand: reopens WayExpand once after login to finish GNOME setup.";
+
+/// `$XDG_CONFIG_HOME/autostart`, or `~/.config/autostart`; `None` unless
+/// absolute, so a relative variable cannot place the entry somewhere odd.
+fn user_autostart_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|path| !path.is_empty())
+                .map(|home| PathBuf::from(home).join(".config"))
+        })?;
+    base.is_absolute().then(|| base.join("autostart"))
+}
+
+fn desktop_exec_quote(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('`', "\\`")
+            .replace('$', "\\$")
+            .replace('%', "%%")
+    )
+}
+
+/// Install the login entry that reopens `gui` once with
+/// [`FINISH_SETUP_ARGUMENT`] after setup paused for a GNOME logout. It runs
+/// only in GNOME sessions, and the GUI removes it as soon as it starts, so
+/// WayExpand is never left starting at every login.
+pub fn install_finish_setup_autostart(gui: &Path) -> std::io::Result<PathBuf> {
+    let dir = user_autostart_dir().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "could not resolve the user's absolute XDG config directory",
+        )
+    })?;
+    install_finish_setup_autostart_in(&dir, gui)
+}
+
+fn install_finish_setup_autostart_in(dir: &Path, gui: &Path) -> std::io::Result<PathBuf> {
+    let gui = gui.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the WayExpand program path is not valid UTF-8",
+        )
+    })?;
+    if !Path::new(gui).is_absolute() || gui.chars().any(char::is_control) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the WayExpand program path cannot be written safely to a login entry",
+        ));
+    }
+    fs::create_dir_all(dir)?;
+    let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
+    match fs::read_to_string(&path) {
+        Ok(existing) if !existing.contains(FINISH_SETUP_AUTOSTART_MARKER) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} exists and is not managed by WayExpand; leaving it untouched",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let contents = format!(
+        "[Desktop Entry]\nType=Application\nName=Finish WayExpand setup\nComment=Reopens WayExpand once to finish setting up typing\n{FINISH_SETUP_AUTOSTART_MARKER}\nExec={} {FINISH_SETUP_ARGUMENT}\nIcon=wayexpand\nTerminal=false\nNoDisplay=true\nOnlyShowIn=GNOME;\nX-GNOME-Autostart-enabled=true\n",
+        desktop_exec_quote(gui)
+    );
+    let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = dir.join(format!(
+        ".{FINISH_SETUP_AUTOSTART_FILE}.{}.{sequence}.tmp",
+        std::process::id()
+    ));
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, &path)
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    fs::File::open(dir)?.sync_all()?;
+    Ok(path)
+}
+
+/// The path a login entry should name for the installed GUI at `gui`:
+/// a stable installer symlink (such as `~/.local/bin/wayexpand-gui`) that
+/// resolves to it when one exists, so the entry survives an upgrade that
+/// replaces the versioned directory; otherwise `gui` itself.
+pub fn stable_gui_executable(gui: &Path) -> PathBuf {
+    let Ok(resolved) = fs::canonicalize(gui) else {
+        return gui.to_path_buf();
+    };
+    [
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/wayexpand-gui")),
+        Some(PathBuf::from("/usr/bin/wayexpand-gui")),
+        Some(PathBuf::from("/usr/local/bin/wayexpand-gui")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|candidate| fs::canonicalize(candidate).is_ok_and(|path| path == resolved))
+    .unwrap_or(resolved)
+}
+
+/// Whether WayExpand's one-time login entry is in place, so the GUI can say
+/// truthfully whether it will reopen by itself after the logout.
+pub fn finish_setup_autostart_installed() -> bool {
+    user_autostart_dir().is_some_and(|dir| {
+        fs::read_to_string(dir.join(FINISH_SETUP_AUTOSTART_FILE))
+            .is_ok_and(|entry| entry.contains(FINISH_SETUP_AUTOSTART_MARKER))
+    })
+}
+
+/// Remove the one-time login entry if WayExpand wrote it. Returns whether an
+/// entry was removed; an unrelated file with the same name is left alone.
+pub fn remove_finish_setup_autostart() -> std::io::Result<bool> {
+    match user_autostart_dir() {
+        Some(dir) => remove_finish_setup_autostart_in(&dir),
+        None => Ok(false),
+    }
+}
+
+fn remove_finish_setup_autostart_in(dir: &Path) -> std::io::Result<bool> {
+    let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
+    match fs::read_to_string(&path) {
+        Ok(existing) if existing.contains(FINISH_SETUP_AUTOSTART_MARKER) => {
+            fs::remove_file(&path)?;
+            fs::File::open(dir)?.sync_all()?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "wayexpand-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finish_setup_autostart_reopens_the_gui_once_in_gnome() {
+        let dir = scratch_dir("finish-autostart");
+        let autostart = dir.join("autostart");
+        let path = install_finish_setup_autostart_in(
+            &autostart,
+            Path::new("/home/a user/.local/bin/wayexpand-gui"),
+        )
+        .unwrap();
+        let entry = fs::read_to_string(&path).unwrap();
+        assert!(entry.contains("Exec=\"/home/a user/.local/bin/wayexpand-gui\" --finish-setup\n"));
+        assert!(entry.contains("OnlyShowIn=GNOME;\n"));
+        assert!(entry.contains("NoDisplay=true\n"));
+        // Reinstalling replaces WayExpand's own entry.
+        install_finish_setup_autostart_in(&autostart, Path::new("/usr/bin/wayexpand-gui")).unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("Exec=\"/usr/bin/wayexpand-gui\" --finish-setup\n"));
+        assert!(remove_finish_setup_autostart_in(&autostart).unwrap());
+        assert!(!path.exists());
+        assert!(!remove_finish_setup_autostart_in(&autostart).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_exact_pause_line_reports_a_logout_pause() {
+        assert!(setup_output_paused_for_logout(&format!(
+            "SETUP RESULT: ACTION REQUIRED\n{SETUP_PAUSED_FOR_LOGOUT_LINE}\n"
+        )));
+        assert!(!setup_output_paused_for_logout(
+            "Fix: log out of GNOME and log back in only after confirming the installed extension"
+        ));
+        assert!(!setup_output_paused_for_logout(
+            "WX-GNOME-SESSION-RESTART-001: GNOME requires a logout/login, but WayExpand could not save the resume marker"
+        ));
+    }
+
+    #[test]
+    fn stable_gui_path_falls_back_to_the_resolved_program() {
+        let dir = scratch_dir("stable-gui");
+        let gui = dir.join("wayexpand-gui");
+        fs::write(&gui, "").unwrap();
+        assert_eq!(stable_gui_executable(&gui), fs::canonicalize(&gui).unwrap());
+        let missing = dir.join("missing-gui");
+        assert_eq!(stable_gui_executable(&missing), missing);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finish_setup_autostart_leaves_unmanaged_entries_alone() {
+        let dir = scratch_dir("finish-autostart-foreign");
+        let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
+        fs::write(&path, "[Desktop Entry]\nExec=something-else\n").unwrap();
+        assert!(
+            install_finish_setup_autostart_in(&dir, Path::new("/usr/bin/wayexpand-gui")).is_err()
+        );
+        assert!(!remove_finish_setup_autostart_in(&dir).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[Desktop Entry]\nExec=something-else\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finish_setup_autostart_refuses_unsafe_program_paths() {
+        let dir = scratch_dir("finish-autostart-unsafe");
+        for gui in ["relative/wayexpand-gui", "/usr/bin/wayexpand\n-gui"] {
+            assert!(install_finish_setup_autostart_in(&dir, Path::new(gui)).is_err());
+        }
+        assert!(!dir.join(FINISH_SETUP_AUTOSTART_FILE).exists());
+        assert_eq!(
+            desktop_exec_quote("/opt/$x/`y`/100%/a\"b\\c"),
+            "\"/opt/\\$x/\\`y\\`/100%%/a\\\"b\\\\c\""
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn transaction(created_at: u64) -> String {
         format!("{MARKER_VERSION}\ndesktop=gnome\nsession=wayland\ncreated_at_unix={created_at}\n")

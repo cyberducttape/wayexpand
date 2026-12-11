@@ -696,6 +696,79 @@ impl GuiApp {
         }
     }
 
+    /// The login entry that reopens WayExpand after a GNOME setup logout is
+    /// one-shot: remove it when it launched us, and whenever no setup is
+    /// pending, so WayExpand never keeps starting at every login.
+    pub(crate) fn prepare_finish_setup_launch(&mut self, launched_by_login_entry: bool) {
+        if launched_by_login_entry || !self.gnome_setup_resume_pending {
+            if let Err(error) = wayexpand_core::remove_finish_setup_autostart() {
+                eprintln!("could not remove the one-time WayExpand login entry: {error}");
+            }
+        }
+        self.finish_setup_on_launch = launched_by_login_entry && self.gnome_setup_resume_pending;
+    }
+
+    /// Continue the paused setup the user already started, once, as soon as
+    /// no other task is running. Guided setup still stops and asks for any
+    /// consent or administrator approval it has not been given.
+    pub(crate) fn continue_finish_setup_launch(&mut self) {
+        if !self.finish_setup_on_launch || self.setup_task.is_some() {
+            return;
+        }
+        self.finish_setup_on_launch = false;
+        if self.gnome_setup_resume_pending {
+            self.finish_paused_setup();
+        }
+    }
+
+    /// Continue a setup paused for logout. Everything approved before the
+    /// logout is reused; guided setup asks only for what is still missing.
+    pub(crate) fn finish_paused_setup(&mut self) {
+        self.logout_to_finish_setup = false;
+        self.finish_paused_setup_requested = true;
+        self.start_guided_setup();
+        if self.setup_task.is_none() {
+            self.finish_paused_setup_requested = false;
+        }
+    }
+
+    /// The user's explicit choice on the logout card: reopen WayExpand once
+    /// after the next login to finish, or not.
+    fn set_finish_setup_reopen(&mut self, reopen: bool) {
+        let result = if reopen {
+            std::env::current_exe().and_then(|gui| {
+                wayexpand_core::install_finish_setup_autostart(
+                    &wayexpand_core::stable_gui_executable(&gui),
+                )
+                .map(drop)
+            })
+        } else {
+            wayexpand_core::remove_finish_setup_autostart().map(drop)
+        };
+        if result.is_err() {
+            self.status = Status::warning(self.strings.logout_to_finish_auto_failed());
+        }
+    }
+
+    /// Ask GNOME to log out. `gnome-session-quit` shows GNOME's own
+    /// confirmation, so unsaved work elsewhere is never closed silently.
+    fn log_out_to_finish_setup(&mut self) {
+        match std::process::Command::new("gnome-session-quit")
+            .arg("--logout")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(_) => self.status = Status::warning(self.strings.logout_to_finish_unavailable()),
+        }
+    }
+
     fn cancel_gnome_setup_resume(&mut self) {
         self.start_cli_task(
             vec!["setup".into(), "--cancel-resume".into()],
@@ -1095,20 +1168,40 @@ impl GuiApp {
                     );
                 });
                 ui.add_space(if compact_first_run { 8.0 } else { 14.0 });
-                if self.gnome_setup_resume_pending {
+                let resume_card_visible =
+                    self.gnome_setup_resume_pending && !self.resume_card_postponed;
+                if resume_card_visible && self.logout_to_finish_setup {
                     theme::card(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.colored_label(palette.warning, self.strings.gnome_resume_title());
-                        ui.label(self.strings.gnome_resume_body());
+                        ui.label(
+                            RichText::new(self.strings.logout_to_finish_title())
+                                .strong()
+                                .color(palette.accent),
+                        );
+                        let mut reopen = wayexpand_core::finish_setup_autostart_installed();
+                        ui.label(if reopen {
+                            self.strings.logout_to_finish_body_reopens()
+                        } else {
+                            self.strings.logout_to_finish_body_manual()
+                        });
+                        if ui
+                            .checkbox(&mut reopen, self.strings.logout_to_finish_auto_checkbox())
+                            .changed()
+                        {
+                            self.set_finish_setup_reopen(reopen);
+                        }
                         ui.horizontal_wrapped(|ui| {
                             if theme::primary_button(
                                 ui,
                                 palette,
-                                self.strings.gnome_resume_button(),
+                                self.strings.logout_to_finish_button(),
                             )
                             .clicked()
                             {
-                                self.start_guided_setup();
+                                self.log_out_to_finish_setup();
+                            }
+                            if ui.button(self.strings.logout_to_finish_later()).clicked() {
+                                self.resume_card_postponed = true;
                             }
                             if ui
                                 .button(self.strings.gnome_resume_cancel_button())
@@ -1119,7 +1212,41 @@ impl GuiApp {
                         });
                     });
                     ui.add_space(10.0);
-                } else if gnome_resume_marker_present {
+                } else if resume_card_visible {
+                    theme::card(ui, palette, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(self.strings.gnome_resume_title())
+                                .strong()
+                                .color(palette.accent),
+                        );
+                        ui.label(self.strings.gnome_resume_body());
+                        ui.horizontal_wrapped(|ui| {
+                            if theme::primary_button(
+                                ui,
+                                palette,
+                                self.strings.gnome_resume_button(),
+                            )
+                            .clicked()
+                            {
+                                self.finish_paused_setup();
+                            }
+                            if ui.button(self.strings.logout_to_finish_button()).clicked() {
+                                self.log_out_to_finish_setup();
+                            }
+                            if ui.button(self.strings.logout_to_finish_later()).clicked() {
+                                self.resume_card_postponed = true;
+                            }
+                            if ui
+                                .button(self.strings.gnome_resume_cancel_button())
+                                .clicked()
+                            {
+                                self.cancel_gnome_setup_resume();
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                } else if gnome_resume_marker_present && !self.gnome_setup_resume_pending {
                     theme::card(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
                         ui.colored_label(palette.warning, self.strings.gnome_resume_stale_title());

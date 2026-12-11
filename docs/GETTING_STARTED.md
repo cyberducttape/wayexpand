@@ -516,8 +516,10 @@ provide focus information to subscribing services.
   (runtime-gated GNOME Shell 46, 48, 50, and 51; Ubuntu 24.04, Debian 13,
   Ubuntu 26.04, and Fedora 45 in CI). Other Shell majors are not currently declared compatible.
   A new extension may
-  require a GNOME logout/login before Shell loads it; `wayexpand doctor --gnome`
-  distinguishes that case from an unavailable Shell query or extension error.
+  require a GNOME logout/login before Shell loads it. Setup then pauses, the
+  GUI offers **Log out now**, and WayExpand reopens once after the next login
+  to finish setup. `wayexpand doctor --gnome` distinguishes that case from an
+  unavailable Shell query or extension error.
 - The extension sends authenticated focus updates to subscribing WayExpand
   services. The IBus service binds the focused GNOME window to the active
   IBus input context and clears app identity on tracker loss or focus change.
