@@ -50,6 +50,7 @@ jobs:
       ibus: ${{ steps.classify.outputs.ibus }}
       gnome_extension: ${{ steps.classify.outputs.gnome_extension }}
       x11: ${{ steps.classify.outputs.x11 }}
+      concurrency: ${{ steps.classify.outputs.concurrency }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -272,7 +273,9 @@ jobs:
 
   rust-concurrency:
     name: Concurrent Rust stress (${{ matrix.package }})
-    if: github.event_name != 'pull_request'
+    # Always outside PRs; on a PR when concurrency-sensitive code changed.
+    needs: change-scope
+    if: needs.change-scope.outputs.concurrency == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -319,7 +322,9 @@ jobs:
 
   concurrency-fault-regressions:
     name: Seeded concurrency and fault regressions
-    if: github.event_name != 'pull_request'
+    # Always outside PRs; on a PR when concurrency-sensitive code changed.
+    needs: change-scope
+    if: needs.change-scope.outputs.concurrency == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -337,7 +342,9 @@ jobs:
 
   daemon-soak:
     name: Daemon soak (3 min)
-    if: github.event_name != 'pull_request'
+    # Always outside PRs; on a PR when concurrency-sensitive code changed.
+    needs: change-scope
+    if: needs.change-scope.outputs.concurrency == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -373,8 +380,9 @@ jobs:
 
   # A pull-request push must not cancel a running release-blocking desktop
   # run. The workflow concurrency group retains one active and the newest
-  # pending revision; the long stress lane runs on push, schedule, and manual
-  # dispatch, while all functional GNOME checks remain required on PRs.
+  # pending revision; the stress, seeded-fault and soak lanes run on push,
+  # schedule and manual dispatch, and on PRs that touch concurrency-sensitive
+  # code, while all functional GNOME checks remain required on PRs.
 
   msrv:
     name: MSRV (Rust 1.92)

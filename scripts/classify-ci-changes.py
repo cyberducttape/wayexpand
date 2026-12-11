@@ -10,7 +10,28 @@ from pathlib import PurePosixPath
 from typing import Iterable
 
 
-OUTPUT_NAMES = ("integration", "kwin", "sway", "ibus", "gnome_extension", "x11")
+OUTPUT_NAMES = ("integration", "kwin", "sway", "ibus", "gnome_extension", "x11", "concurrency")
+
+# Code whose correctness depends on thread and process interleavings: the
+# daemon's clipboard, recovery, output transactions and control socket, the
+# engine's transactions, and capture/output ownership in the backends. A PR
+# touching any of it gets the concurrent stress, seeded fault and soak jobs.
+CONCURRENCY_ROOTS = (
+    "crates/daemon",
+    "crates/core",
+    "crates/backend-ibus",
+    "crates/backend-evdev",
+    "crates/backend-input-method",
+    "crates/backend-libei",
+    "crates/backend-wlroots",
+)
+CONCURRENCY_SCRIPTS = (
+    "scripts/test-concurrency-faults.sh",
+    "scripts/soak-daemon.sh",
+    "scripts/test-soak-failure-evidence.sh",
+    "scripts/test-soak-restarts.sh",
+    "scripts/test-soak-isolation.sh",
+)
 
 
 def under(path: str, *roots: str) -> bool:
@@ -94,6 +115,10 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         or path in {"scripts/e2e-lib.sh", "scripts/test-x11-e2e.sh", "scripts/x11-e2e-session.sh"}
         for path in changed
     )
+    concurrency = any(
+        under(path, *CONCURRENCY_ROOTS) or path in CONCURRENCY_SCRIPTS or path in {"Cargo.toml", "Cargo.lock"}
+        for path in changed
+    )
     return {
         "integration": integration,
         "kwin": kwin,
@@ -101,6 +126,7 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         "ibus": ibus,
         "gnome_extension": gnome_extension,
         "x11": x11,
+        "concurrency": concurrency,
     }
 
 

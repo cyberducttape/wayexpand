@@ -22,7 +22,22 @@ class ChangeScopeTests(unittest.TestCase):
             "ibus": False,
             "gnome_extension": False,
             "x11": False,
+            "concurrency": False,
         })
+
+    def test_concurrency_sensitive_changes_run_the_stress_jobs(self):
+        for path in (
+            "crates/daemon/src/clipboard.rs",
+            "crates/daemon/src/recovery.rs",
+            "crates/core/src/engine/transaction.rs",
+            "crates/backend-ibus/src/lib.rs",
+            "crates/backend-evdev/src/lib.rs",
+            "scripts/test-concurrency-faults.sh",
+            "Cargo.lock",
+        ):
+            self.assertTrue(classifier.classify([path])["concurrency"], path)
+        for path in ("crates/gui/src/main.rs", "gnome-extension/x/extension.js", "docs/BACKENDS.md"):
+            self.assertFalse(classifier.classify([path])["concurrency"], path)
 
     def test_shared_core_change_runs_all_desktop_regressions(self):
         result = classifier.classify(["crates/core/src/engine/matching.rs"])

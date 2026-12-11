@@ -163,6 +163,18 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
         service.is_some(),
         broker_restart_process.is_some(),
     );
+    // WE-1211-46: on GNOME, an upgrade that changed the Shell extension is
+    // not finished until GNOME Shell loads the new build, which needs a new
+    // login. Expansion keeps working meanwhile; setup and repair refuse to
+    // switch GNOME input sources through the old build.
+    let gnome_bundled = wayexpand_backend_gnome_window::bundled_extension_build_identity();
+    let gnome_live = (wayexpand_backend_ibus::chain::IbusDesktop::detect()
+        == wayexpand_backend_ibus::chain::IbusDesktop::Gnome)
+        .then(wayexpand_backend_gnome_window::extension_build_identity);
+    let gnome_extension_state = gnome_extension_upgrade_state(
+        gnome_live.as_ref().map(|live| live.as_deref().ok()),
+        &gnome_bundled,
+    );
     let stale_ibus_processes = crate::setup_ibus::stale_engine_processes();
     let shared_ibus_engine_outdated = crate::setup_ibus::shared_engine_outdated();
     let stale_ibus_processes_json: Vec<_> = stale_ibus_processes
@@ -200,6 +212,11 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
         "runtime_action":runtime_action,
         "ibus_stale_engine_processes":stale_ibus_processes_json,
         "ibus_shared_engine_outdated":shared_ibus_engine_outdated,
+        "gnome_extension_runtime":{
+            "state":gnome_extension_state,
+            "live":gnome_live.as_ref().and_then(|live| live.as_ref().ok()),
+            "bundled":gnome_bundled,
+        },
         "ibus_engine_note":"IBus engine processes are owned by ibus-daemon; restarting a WayExpand systemd unit does not reload a stale engine.",
         "installation_check":{"schema":2,"level":"installed","ready":installation_ready,"checks":installation_checks}
     });
@@ -283,6 +300,9 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
                     "Service: {} (systemd --user)",
                     target["unit"].as_str().unwrap_or("unknown")
                 );
+            }
+            if let Some(text) = gnome_extension_upgrade_text(gnome_extension_state) {
+                println!("GNOME Shell extension: {text}");
             }
             if source == Some("ibus")
                 && stale_ibus_processes.is_empty()
@@ -521,6 +541,32 @@ fn upgrade_check_runtime_action(
     }
 }
 
+/// Whether GNOME Shell runs the extension build this installation bundles:
+/// `not_gnome` (no GNOME session; `live` is `None`), `current`,
+/// `logout_required` (Shell still has another build loaded), or `unknown`
+/// (its build could not be read; `live` is `Some(None)`).
+fn gnome_extension_upgrade_state(live: Option<Option<&str>>, bundled: &str) -> &'static str {
+    match live {
+        None => "not_gnome",
+        Some(Some(live)) if live == bundled => "current",
+        Some(Some(_)) => "logout_required",
+        Some(None) => "unknown",
+    }
+}
+
+fn gnome_extension_upgrade_text(state: &str) -> Option<&'static str> {
+    match state {
+        "current" => Some("running the installed build"),
+        "logout_required" => Some(
+            "GNOME Shell still runs the previous build. Log out of GNOME and back in to load the installed one; expansion keeps working until then, but setup and repair will not switch GNOME input sources through the old build",
+        ),
+        "unknown" => Some(
+            "could not read the running build; run `wayexpand doctor --gnome` to check whether a logout is needed",
+        ),
+        _ => None,
+    }
+}
+
 fn upgrade_check_runtime_action_text(action: &str) -> &'static str {
     match action {
         "run_current_install_cli" => {
@@ -704,10 +750,35 @@ fn restore_previous_install(
 #[cfg(test)]
 mod tests {
     use super::{
-        active_managed_daemon_service, match_executable_paths, upgrade_check_runtime_action,
-        upgrade_check_runtime_action_text, upgrade_health_failure,
-        upgrade_mutation_cli_identity_is_valid, upgrade_status_invoker_action,
+        active_managed_daemon_service, gnome_extension_upgrade_state, gnome_extension_upgrade_text,
+        match_executable_paths, upgrade_check_runtime_action, upgrade_check_runtime_action_text,
+        upgrade_health_failure, upgrade_mutation_cli_identity_is_valid,
+        upgrade_status_invoker_action,
     };
+
+    // WE-1211-46: an upgrade that changed the GNOME extension (any change
+    // changes its build identity, a switch-protocol bump included) reports
+    // the logout it needs, and says expansion keeps working until then.
+    #[test]
+    fn upgrade_check_reports_a_gnome_extension_awaiting_login() {
+        assert_eq!(
+            gnome_extension_upgrade_state(None, "sha256:new"),
+            "not_gnome"
+        );
+        assert_eq!(
+            gnome_extension_upgrade_state(Some(Some("sha256:new")), "sha256:new"),
+            "current"
+        );
+        let stale = gnome_extension_upgrade_state(Some(Some("sha256:old")), "sha256:new");
+        assert_eq!(stale, "logout_required");
+        let text = gnome_extension_upgrade_text(stale).unwrap();
+        assert!(text.contains("Log out") && text.contains("expansion keeps working"));
+        assert_eq!(
+            gnome_extension_upgrade_state(Some(None), "sha256:new"),
+            "unknown"
+        );
+        assert!(gnome_extension_upgrade_text("not_gnome").is_none());
+    }
 
     #[test]
     fn upgrade_health_failure_explains_unknown_daemon_identity() {
