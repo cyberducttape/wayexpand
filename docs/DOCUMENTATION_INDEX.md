@@ -149,6 +149,7 @@ Then see [SECURITY.md](../SECURITY.md)
 | [CAPTURE_BACKEND_TRADEOFFS.md](CAPTURE_BACKEND_TRADEOFFS.md) | Administrators | Security and compatibility trade-offs by capture route |
 | [IME_COMPOSITION_ROADMAP.md](IME_COMPOSITION_ROADMAP.md) | International-input users and contributors | Current committed-text boundary and external preedit roadmap |
 | [EVDEV_ACCESS_DESIGN.md](EVDEV_ACCESS_DESIGN.md) | Security-conscious administrators | Raw-input permission model and tighter-access investigation |
+| [IBUS_EVDEV_OWNERSHIP.md](IBUS_EVDEV_OWNERSHIP.md) | Developers/security reviewers | Draft lease protocol for IBus ↔ evdev expansion ownership (not implemented) |
 | [CERTIFICATION_MATRIX.md](CERTIFICATION_MATRIX.md) | System integrators | Desktop/protocol combinations |
 | [CERTIFICATION.md](CERTIFICATION.md) | QA and system integrators | Machine-readable certification and compositor test requirements |
 | [certification/evidence/README.md](certification/evidence/README.md) | QA and system integrators | Raw compositor smoke-run results |
