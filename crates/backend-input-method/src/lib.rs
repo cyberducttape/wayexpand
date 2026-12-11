@@ -349,6 +349,10 @@ struct StateData {
     /// layout groups mean something only relative to one keymap, so held
     /// modifier updates carry the generation they arrived under.
     keymap_generation: u64,
+    /// Counts input-context boundaries (activation, deactivation, a change
+    /// of field sensitivity). A replacement refuses when one passed after
+    /// the match it was asked to apply.
+    context_generation: u64,
     keyboard_state: Option<State>,
     surrounding_text: Option<SurroundingText>,
     /// Surrounding text of the batch in progress. The protocol applies a
@@ -412,6 +416,7 @@ impl StateData {
             emergency_passthrough_activations: 0,
             emergency_queue_exhaustions: 0,
             keymap_generation: 0,
+            context_generation: 0,
             keyboard_state: None,
             surrounding_text: None,
             pending_surrounding_text: None,
@@ -544,6 +549,7 @@ impl StateData {
         // prevents stale text from being processed across activation,
         // deactivation, or a sensitive-field transition.
         if matches!(event, InputEvent::FocusChanged { .. }) {
+            self.context_generation = self.context_generation.wrapping_add(1);
             if self.emergency_passthrough && !self.deferred_grab.is_empty() {
                 tracing::warn!(
                     code = "input_method_emergency_input_retired_at_boundary",
@@ -1590,16 +1596,25 @@ impl InputMethodSource {
     /// `pacing::ACK_WAIT`, an answer to an older commit is taken as its
     /// answer, and the stale text replaces the model. Before the trigger
     /// check refuses, read further reports until `pacing::REPORT_GRACE`
-    /// after the last commit. Nothing is sent here, and the trigger check
-    /// still decides: a focus change, newer typing or a client that never
-    /// reports the trigger still refuses.
+    /// after the last commit. Nothing is sent here. Waiting stops at an
+    /// input-context boundary, which [`Self::prepare_replacement`] refuses
+    /// even if the new field ends with the same text. Keys typed meanwhile
+    /// stay deferred behind the replacement, as they would without the wait.
+    /// The trigger check still decides, so a client that never reports the
+    /// trigger still refuses.
     fn await_trigger_report(&mut self, trigger: &str) -> Result<(), InjectorError> {
+        let generation = self.state.context_generation;
         let transport_error = |message: String| InjectorError {
             backend: SOURCE_NAME,
             message,
             retryable: true,
         };
         while !surrounding_ends_with_trigger(self.state.surrounding_text.as_ref(), trigger) {
+            // A report after a boundary describes another field, even if it
+            // ends with the same trigger; the caller refuses.
+            if self.state.context_generation != generation {
+                break;
+            }
             // Re-read each time: a focus boundary discards the deadline.
             let Some(deadline) = self.state.pacer.report_deadline() else {
                 break;
@@ -1623,6 +1638,40 @@ impl InputMethodSource {
                 .map_err(|error| transport_error(error.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Everything before a replacement's requests are sent: settle held
+    /// output, wait for a lagging report, and return the trigger's byte
+    /// length. Refuses if the input context changed after the match: a
+    /// boundary still queued behind the matched key, or one that arrived
+    /// while settling or waiting. Either way the field now described may not
+    /// be the one the trigger was typed in, even if it ends with the same
+    /// text.
+    fn prepare_replacement(&mut self, trigger: &str) -> Result<u32, InjectorError> {
+        let context_changed = || InjectorError {
+            backend: SOURCE_NAME,
+            message: InjectorError::REFUSAL_TARGET_TEXT_MISMATCH.into(),
+            retryable: false,
+        };
+        if self
+            .state
+            .events
+            .iter()
+            .any(|event| matches!(event, InputEvent::FocusChanged { .. }))
+        {
+            return Err(context_changed());
+        }
+        let generation = self.state.context_generation;
+        self.settle_paced_output().map_err(|error| InjectorError {
+            backend: SOURCE_NAME,
+            message: error.to_string(),
+            retryable: true,
+        })?;
+        self.await_trigger_report(trigger)?;
+        if self.state.context_generation != generation {
+            return Err(context_changed());
+        }
+        trigger_delete_length(self.state.surrounding_text.as_ref(), trigger)
     }
 
     /// Hand a queued event to the caller. A `Reset` marks a pass-through
@@ -1793,13 +1842,7 @@ impl TextInjector for InputMethodSource {
     }
 
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {
-        self.settle_paced_output().map_err(|error| InjectorError {
-            backend: SOURCE_NAME,
-            message: error.to_string(),
-            retryable: true,
-        })?;
-        self.await_trigger_report(trigger)?;
-        let bytes = trigger_delete_length(self.state.surrounding_text.as_ref(), trigger)?;
+        let bytes = self.prepare_replacement(trigger)?;
         let Some(input_method) = self.state.input_method.as_ref() else {
             return Err(InjectorError {
                 backend: SOURCE_NAME,
@@ -1849,13 +1892,7 @@ impl TextInjector for InputMethodSource {
 
     fn replace(&mut self, trigger: &str, text: &str) -> Result<(), InjectorError> {
         validate_commit_text(text)?;
-        self.settle_paced_output().map_err(|error| InjectorError {
-            backend: SOURCE_NAME,
-            message: error.to_string(),
-            retryable: true,
-        })?;
-        self.await_trigger_report(trigger)?;
-        let bytes = trigger_delete_length(self.state.surrounding_text.as_ref(), trigger)?;
+        let bytes = self.prepare_replacement(trigger)?;
         let Some(input_method) = self.state.input_method.as_ref() else {
             return Err(InjectorError {
                 backend: SOURCE_NAME,

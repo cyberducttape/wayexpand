@@ -15,6 +15,9 @@ enum FakeWaylandEvent {
     FailFlush,
     /// The client reports this text with the cursor at its end, then `done`.
     Report(&'static str),
+    /// In one dispatch: focus leaves the field, another normal field is
+    /// activated, and it reports this text.
+    SwitchFieldReporting(&'static str),
 }
 
 struct FakeWaylandTransport {
@@ -56,6 +59,20 @@ impl WaylandEventTransport for FakeWaylandTransport {
             }
             Some(FakeWaylandEvent::Deactivate) => state.deactivate(),
             Some(FakeWaylandEvent::Report(text)) => {
+                let end = u32::try_from(text.len()).unwrap();
+                state.set_surrounding_text(text.into(), end, end);
+                state.finish_protocol_batch();
+            }
+            Some(FakeWaylandEvent::SwitchFieldReporting(text)) => {
+                use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+                    ContentHint, ContentPurpose,
+                };
+                state.deactivate();
+                state.activate();
+                state.set_content_type(
+                    WEnum::Value(ContentHint::None),
+                    WEnum::Value(ContentPurpose::Normal),
+                );
                 let end = u32::try_from(text.len()).unwrap();
                 state.set_surrounding_text(text.into(), end, end);
                 state.finish_protocol_batch();
@@ -148,6 +165,43 @@ fn a_report_lagging_behind_sent_text_is_waited_for_before_refusing() {
         trigger_delete_length(source.state.surrounding_text.as_ref(), ";g").unwrap(),
         2
     );
+}
+
+#[test]
+fn a_lagging_report_is_accepted_by_the_replacement_preflight() {
+    let (mut source, mut writer) = source_reporting(";o;", [FakeWaylandEvent::Report(";o;g")]);
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"r").unwrap();
+
+    assert_eq!(source.prepare_replacement(";g").unwrap(), 2);
+}
+
+#[test]
+fn another_field_reporting_the_same_trigger_while_waiting_is_refused() {
+    // Focus moves while the report is awaited, and the new field happens to
+    // end with the same trigger: deleting there would hit the wrong field.
+    let (mut source, mut writer) =
+        source_reporting(";o;", [FakeWaylandEvent::SwitchFieldReporting("x;g")]);
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"s").unwrap();
+
+    let error = source.prepare_replacement(";g").unwrap_err();
+    assert_eq!(error.message, InjectorError::REFUSAL_TARGET_TEXT_MISMATCH);
+    assert!(!error.retryable);
+}
+
+#[test]
+fn a_boundary_queued_behind_the_matched_key_refuses_the_replacement() {
+    // The field already ends with the trigger, but a focus change arrived
+    // after the matched key and the caller has not seen it yet.
+    let (mut source, _writer) = source_reporting(";g", []);
+    source
+        .state
+        .queue_event(InputEvent::FocusChanged { sensitive: false });
+    source.state.surrounding_text = surrounding(";g");
+
+    let error = source.prepare_replacement(";g").unwrap_err();
+    assert_eq!(error.message, InjectorError::REFUSAL_TARGET_TEXT_MISMATCH);
 }
 
 #[test]
