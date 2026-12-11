@@ -47,6 +47,19 @@ For a manually launched daemon, stop and relaunch it with the updated binary.
 
 ## Version-Specific Upgrade Notes
 
+### GNOME: upgrades that change the Shell extension
+
+GNOME Shell on Wayland loads an updated extension only at the next login.
+After an upgrade that changed the bundled extension (the next release does,
+for input-source switch protocol 2), `wayexpand upgrade --check` reports
+`GNOME Shell extension: GNOME Shell still runs the previous build` (JSON:
+`gnome_extension_runtime.state` = `logout_required`), and `wayexpand setup`
+stops with `WX-GNOME-SESSION-RESTART-001` and resumes after login. Expansion
+keeps working until then. Only switching GNOME input sources (setup, repair
+and rollback) is refused through the old build, because it cannot enforce the
+checks the new protocol requires. Log out of GNOME and back in, then confirm
+`upgrade --check` reports `running the installed build`.
+
 ### Upgrading to v1.3.3 from an earlier 1.x release
 
 **No breaking changes.** Existing configurations remain loadable. Writable

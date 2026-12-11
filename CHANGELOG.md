@@ -4,6 +4,38 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- GNOME rollback now reads the extension's user-switch counter before it
+  checks the active source, and Shell enforces that counter on the
+  activation, so a layout switch made at any moment after the check is kept.
+  When the extension cannot vouch for user switches, rollback activates
+  nothing and leaves recovery to the user (WX-1211-49).
+- Manual rollback instructions now follow the automatic order (switch away
+  first, then remove WayExpand), name layouts as GNOME shows them (for
+  example "German (no dead keys)") instead of `xkb:de+nodeadkeys`, and carry
+  the stable ID `WX-GNOME-INPUT-SOURCE-MANUAL-001`. The GUI's setup report
+  then offers **Open keyboard settings** (WX-1211-50).
+- The GUI's version check reads `gnome_extension_runtime`: when GNOME Shell
+  still runs the previous extension build it offers **Log out now** or
+  **Later**, and an unreadable state is never reported as current
+  (WX-UX-001).
+- PR CI's concurrency lane now also triggers for the CLI, GUI, TUI, backend
+  selection, GNOME window backend, action broker, broker crates and process
+  supervisor, matching every package in the stress matrix; a test keeps the
+  matrix and the classifier in step (WX-1211-51).
+- GNOME rollback after a failed setup no longer overwrites layout changes
+  made while it runs. It activates the previous source through its own
+  freshly verified Shell context (owner, extension build and instance),
+  only while the source it expects is still active. It then re-reads the
+  source list, recalculates the removal against the latest list, and writes
+  only if the list is unchanged, retrying up to three times. If it cannot
+  finish, it names the previous source and how to restore it by hand.
+- `wayexpand upgrade --check` reports whether GNOME Shell still runs an
+  older build of the WayExpand extension (`gnome_extension_runtime` in
+  JSON) and that a logout loads the new one. Expansion keeps working until
+  then.
+- CI runs the concurrent stress, seeded fault and daemon soak jobs on pull
+  requests that touch the daemon, the core engine or the capture and output
+  backends, not only on pushes.
 - GNOME setup's activation context now also pins the loaded extension
   instance. Activation checks the Shell owner, the extension build and that
   instance, so an extension reloaded or replaced without GNOME Shell

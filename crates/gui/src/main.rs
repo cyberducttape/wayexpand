@@ -532,6 +532,9 @@ struct GuiApp {
     desktop_test_review_open: bool,
     backend_test_help_open: bool,
     service_restart_confirm_open: bool,
+    /// The upgrade check found GNOME Shell still running the previous
+    /// extension build: offer a logout or let the user postpone it.
+    upgrade_logout_prompt_open: bool,
     service_restart_unit: Option<String>,
     service_restart_reset_portal_token: bool,
     reset_dialog_open: bool,
@@ -1115,6 +1118,7 @@ impl GuiApp {
             desktop_test_review_open: false,
             backend_test_help_open: false,
             service_restart_confirm_open: false,
+            upgrade_logout_prompt_open: false,
             service_restart_unit: None,
             service_restart_reset_portal_token: false,
             reset_dialog_open: false,
@@ -1418,6 +1422,7 @@ impl eframe::App for GuiApp {
         self.render_pending_action(ctx, &palette);
         self.render_evdev_setup(ctx, &palette);
         self.render_setup_consent(ctx);
+        self.render_upgrade_logout_prompt(ctx);
         self.render_installation_repair_dialog(ctx, &palette);
         if self.any_dialog_open() {
             // Dim the window behind an open dialog so it reads as one.

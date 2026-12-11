@@ -2475,6 +2475,7 @@ impl SessionSnapshot {
             .or(self.gnome_input_sources_original.as_ref())
         {
             if let Err(error) = gnome.restore_with(
+                crate::gnome_input_sources::sources_raw,
                 |key, value| {
                     run(
                         "gsettings",
@@ -2482,7 +2483,7 @@ impl SessionSnapshot {
                     )
                 },
                 || crate::gnome_input_sources::active_source().ok(),
-                |source| crate::gnome_input_sources::activate_source(source).is_ok(),
+                crate::gnome_input_sources::rollback_activate,
             ) {
                 failures.push(format!("GNOME input sources ({error})"));
             }

@@ -10,7 +10,47 @@ from pathlib import PurePosixPath
 from typing import Iterable
 
 
-OUTPUT_NAMES = ("integration", "kwin", "sway", "ibus", "gnome_extension", "x11")
+OUTPUT_NAMES = ("integration", "kwin", "sway", "ibus", "gnome_extension", "x11", "concurrency")
+
+# Code whose correctness depends on thread and process interleavings: the
+# daemon's clipboard, recovery, output transactions and control socket, the
+# engine's transactions, capture/output ownership in the backends, the CLI's
+# and GUI's setup tasks and rollback, the action broker and its protocol, and
+# child-process supervision. Every package in ci.yml's rust-concurrency
+# matrix has its directory here (scripts/test-ci-change-scope.py checks it),
+# so a PR touching only that package still runs its stress tests. The GNOME
+# window backend is included because the CLI's setup and rollback drive its
+# timed input-source activation. A PR touching any of it gets the concurrent
+# stress, seeded fault and soak jobs.
+#
+# gnome-extension/ is deliberately absent: none of these jobs runs its
+# JavaScript. The gnome_extension output runs the GNOME Shell end-to-end job,
+# which exercises the extension's switch counter and activation fencing.
+CONCURRENCY_ROOTS = (
+    "crates/daemon",
+    "crates/core",
+    "crates/backend-ibus",
+    "crates/backend-evdev",
+    "crates/backend-input-method",
+    "crates/backend-libei",
+    "crates/backend-wlroots",
+    "crates/backend-selection",
+    "crates/backend-gnome-window",
+    "crates/cli",
+    "crates/gui",
+    "crates/ui",
+    "crates/action-broker",
+    "crates/broker-client",
+    "crates/broker-protocol",
+    "crates/process-supervisor",
+)
+CONCURRENCY_SCRIPTS = (
+    "scripts/test-concurrency-faults.sh",
+    "scripts/soak-daemon.sh",
+    "scripts/test-soak-failure-evidence.sh",
+    "scripts/test-soak-restarts.sh",
+    "scripts/test-soak-isolation.sh",
+)
 
 
 def under(path: str, *roots: str) -> bool:
@@ -94,6 +134,10 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         or path in {"scripts/e2e-lib.sh", "scripts/test-x11-e2e.sh", "scripts/x11-e2e-session.sh"}
         for path in changed
     )
+    concurrency = any(
+        under(path, *CONCURRENCY_ROOTS) or path in CONCURRENCY_SCRIPTS or path in {"Cargo.toml", "Cargo.lock"}
+        for path in changed
+    )
     return {
         "integration": integration,
         "kwin": kwin,
@@ -101,6 +145,7 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         "ibus": ibus,
         "gnome_extension": gnome_extension,
         "x11": x11,
+        "concurrency": concurrency,
     }
 
 
