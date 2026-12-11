@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The setup lock is now released explicitly when setup, recovery or a login
+  refresh finishes. An flock lock belongs to the open file description, and
+  a process spawned at the same moment shares it until it starts its
+  program, so the lock could stay held briefly after the holder finished and
+  a following setup was told another one was running. Found by the
+  concurrent stress job.
 - Input method v2: an expansion is no longer refused because the field's
   report lags behind characters the input method has just committed. When
   the field answered a commit later than the 50 ms pacing wait, an answer
