@@ -77,17 +77,20 @@ const TRACKER_IFACE = `
     <method name="ActivateInputSourceIfUnchanged">
       <arg type="s" direction="in" name="kind"/>
       <arg type="s" direction="in" name="id"/>
+      <arg type="s" direction="in" name="expected_counter_instance"/>
       <arg type="u" direction="in" name="expected_user_switches"/>
       <arg type="s" direction="out" name="active_kind"/>
       <arg type="s" direction="out" name="active_id"/>
     </method>
     <method name="GetInputSourceUserSwitches">
       <arg type="b" direction="out" name="available"/>
+      <arg type="s" direction="out" name="counter_instance"/>
       <arg type="u" direction="out" name="count"/>
     </method>
     <property name="Version" type="u" access="read"/>
     <property name="BuildIdentity" type="s" access="read"/>
     <property name="InputSourceControlVersion" type="u" access="read"/>
+    <property name="InputSourceSwitchProtocol" type="u" access="read"/>
     <property name="KeyboardLayoutVersion" type="u" access="read"/>
   </interface>
 </node>`;
@@ -142,7 +145,7 @@ export default class WayExpandWindowTracker extends Extension {
         this._activationSources = new CancellableSources(sourceId => GLib.source_remove(sourceId));
         this._activationCalls = new Set();
         this._activationWatches = new Set();
-        this._userSwitches = new UserSwitchCounter(Keyboard);
+        this._userSwitches = new UserSwitchCounter(Keyboard, GLib.uuid_string_random());
         // Start counting now if Shell's manager is ready, so a switch made
         // before the first activation request is not missed.
         void this._userSwitches.available;
@@ -211,6 +214,15 @@ export default class WayExpandWindowTracker extends Extension {
 
     get BuildIdentity() {
         return this.metadata['x-wayexpand-build-id'] || '';
+    }
+
+    /**
+     * 1: GetInputSourceUserSwitches returns (available, counter instance,
+     * count) and ActivateInputSourceIfUnchanged takes the instance and
+     * count. Absent in extensions without either method.
+     */
+    get InputSourceSwitchProtocol() {
+        return 1;
     }
 
     get InputSourceControlVersion() {
@@ -292,8 +304,10 @@ export default class WayExpandWindowTracker extends Extension {
                 return;
             }
             const available = this._userSwitches.available;
-            invocation.return_value(new GLib.Variant('(bu)', [
-                available, available ? this._userSwitches.count : 0,
+            invocation.return_value(new GLib.Variant('(bsu)', [
+                available,
+                this._userSwitches.instanceId,
+                available ? this._userSwitches.count : 0,
             ]));
         });
     }
@@ -307,8 +321,9 @@ export default class WayExpandWindowTracker extends Extension {
      * and every attempt happen here, in Shell, so a switch the user makes
      * between WayExpand's own check and its request cannot be undone.
      */
-    ActivateInputSourceIfUnchangedAsync([kind, id, expected], invocation) {
-        this._withAuthorizedClient(invocation, () => this._activateInputSource(kind, id, invocation, expected));
+    ActivateInputSourceIfUnchangedAsync([kind, id, instance, count], invocation) {
+        this._withAuthorizedClient(invocation,
+            () => this._activateInputSource(kind, id, invocation, {instance, count}));
     }
 
     _activateInputSource(kind, id, invocation, expected) {

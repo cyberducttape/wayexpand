@@ -467,6 +467,11 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
     timing.call(|remaining| {
         input_source_control_version(&activation_connection(remaining)?, &owner)
     })?;
+    // Use the user-switch count only with an extension that says it speaks
+    // the switch protocol; never guess from which methods happen to exist.
+    let switch_protocol = timing.call(|remaining| {
+        input_source_switch_protocol(&activation_connection(remaining)?, &owner)
+    })?;
     let previous = timing
         .call(|remaining| read_active_input_source(&activation_connection(remaining)?, &owner))?;
     let requested = (kind.to_owned(), id.to_owned());
@@ -474,19 +479,33 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
         &requested,
         &previous,
         ActivationCalls {
-            request: |remaining, expected: Option<u32>| {
+            request: |remaining, expected: Option<&SwitchToken>| {
                 let connection = activation_connection(remaining)?;
-                // With a switch count, Shell itself checks it is unchanged
-                // in the same main-loop turn as the activation, so a switch
-                // made after our own check is never undone.
+                // With a switch token, Shell itself checks that the counter
+                // instance and count are unchanged in the same main-loop
+                // turn as the activation, so a switch made after our own
+                // check, or a reloaded extension, is never undone.
                 let reply = match expected {
-                    Some(expected) => connection.call_method(
-                        Some(SHELL_NAME),
-                        TRACKER_PATH,
-                        Some(TRACKER_IFACE),
-                        "ActivateInputSourceIfUnchanged",
-                        &(kind, id, expected),
-                    ),
+                    Some(token) => connection
+                        .call_method(
+                            Some(SHELL_NAME),
+                            TRACKER_PATH,
+                            Some(TRACKER_IFACE),
+                            "ActivateInputSourceIfUnchanged",
+                            &(kind, id, token.instance.as_str(), token.count),
+                        )
+                        // The extension said it speaks the protocol; a
+                        // missing method is a mismatch, never a reason to
+                        // fall back to the unconditional activation.
+                        .map_err(|error| {
+                            if is_missing_object(&error) {
+                                zbus::Error::Failure(
+                                    "the extension lacks ActivateInputSourceIfUnchanged".into(),
+                                )
+                            } else {
+                                error
+                            }
+                        }),
                     None => connection.call_method(
                         Some(SHELL_NAME),
                         TRACKER_PATH,
@@ -505,7 +524,11 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
                 read_active_input_source(&activation_connection(remaining)?, &owner)
             },
             user_switches: |remaining| {
-                read_user_switches(&activation_connection(remaining)?, &owner)
+                if switch_protocol {
+                    read_user_switches(&activation_connection(remaining)?, &owner)
+                } else {
+                    Ok(None)
+                }
             },
         },
         timing,
@@ -535,32 +558,71 @@ fn split_call_budget(remaining: Duration) -> (Duration, Duration) {
     (connect, method)
 }
 
-/// How many input-source switches the user has made, as counted by the
-/// extension, or `None` when it cannot tell (an older extension without the
-/// method, or a Shell whose manager it cannot watch).
-fn read_user_switches(
+/// The extension's user-switch count together with the counter instance
+/// that produced it. Counts of different instances (the extension was
+/// disabled and enabled again) are never comparable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SwitchToken {
+    instance: String,
+    count: u32,
+}
+
+/// The input-source switch protocol this WayExpand speaks.
+const INPUT_SOURCE_SWITCH_PROTOCOL: u32 = 1;
+
+/// Whether the extension speaks [`INPUT_SOURCE_SWITCH_PROTOCOL`]. An
+/// extension without the property predates it; one with another version is
+/// not used for it either. Either way activation makes one unconditional
+/// request and no retry.
+fn input_source_switch_protocol(
     connection: &Connection,
     owner: &str,
-) -> Result<Option<u32>, GnomeWindowError> {
+) -> Result<bool, GnomeWindowError> {
     let reply = match connection.call_method(
         Some(SHELL_NAME),
         TRACKER_PATH,
-        Some(TRACKER_IFACE),
-        "GetInputSourceUserSwitches",
-        &(),
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(TRACKER_IFACE, "InputSourceSwitchProtocol"),
     ) {
         Ok(reply) => reply,
-        Err(error) if is_missing_object(&error) => return Ok(None),
+        Err(error) if is_missing_object(&error) => return Ok(false),
         Err(error) => return Err(GnomeWindowError::DBus(error)),
     };
     if reply.header().sender().map(|name| name.as_str()) != Some(owner) {
         return Err(GnomeWindowError::ShellRestarted);
     }
-    let (available, count) = reply
+    Ok(reply
         .body()
-        .deserialize::<(bool, u32)>()
+        .deserialize::<OwnedValue>()
+        .ok()
+        .and_then(|value| u32::try_from(value).ok())
+        == Some(INPUT_SOURCE_SWITCH_PROTOCOL))
+}
+
+/// The user-switch token, or `None` when the extension cannot vouch for
+/// every source right now.
+fn read_user_switches(
+    connection: &Connection,
+    owner: &str,
+) -> Result<Option<SwitchToken>, GnomeWindowError> {
+    let reply = connection
+        .call_method(
+            Some(SHELL_NAME),
+            TRACKER_PATH,
+            Some(TRACKER_IFACE),
+            "GetInputSourceUserSwitches",
+            &(),
+        )
         .map_err(GnomeWindowError::DBus)?;
-    Ok(available.then_some(count))
+    if reply.header().sender().map(|name| name.as_str()) != Some(owner) {
+        return Err(GnomeWindowError::ShellRestarted);
+    }
+    let (available, instance, count) = reply
+        .body()
+        .deserialize::<(bool, String, u32)>()
+        .map_err(GnomeWindowError::DBus)?;
+    Ok(available.then_some(SwitchToken { instance, count }))
 }
 
 /// The extension names a source it cannot activate yet (not registered, or
@@ -647,9 +709,9 @@ fn confirm_activation<R, O, U>(
     timing: ActivationTiming,
 ) -> Result<(String, String), GnomeWindowError>
 where
-    R: FnMut(Duration, Option<u32>) -> Result<(String, String), GnomeWindowError>,
+    R: FnMut(Duration, Option<&SwitchToken>) -> Result<(String, String), GnomeWindowError>,
     O: FnMut(Duration) -> Result<(String, String), GnomeWindowError>,
-    U: FnMut(Duration) -> Result<Option<u32>, GnomeWindowError>,
+    U: FnMut(Duration) -> Result<Option<SwitchToken>, GnomeWindowError>,
 {
     let switches_before = timing.call(&mut calls.user_switches)?;
     let mut requests = 0;
@@ -657,7 +719,8 @@ where
         // Every request, the first and each retry, carries the count taken
         // before the first one: a user switch at any point since then makes
         // Shell refuse it.
-        let acknowledged = timing.call(|remaining| (calls.request)(remaining, switches_before))?;
+        let acknowledged =
+            timing.call(|remaining| (calls.request)(remaining, switches_before.as_ref()))?;
         requests += 1;
         if &acknowledged != requested {
             return Err(GnomeWindowError::InputSourceActivationFailed);
@@ -682,7 +745,7 @@ where
         // The previous source is back: GNOME's reload, or the user
         // switching back to it.
         let switches_now = timing.call(&mut calls.user_switches)?;
-        match (switches_before, switches_now) {
+        match (&switches_before, &switches_now) {
             (Some(before), Some(now)) if before == now => {}
             (Some(_), Some(_)) => {
                 return Err(GnomeWindowError::InputSourceChangedDuringActivation(
@@ -1107,9 +1170,25 @@ mod tests {
     /// acknowledging request, the given read-backs, and user-switch counts
     /// (the last one repeats); returns the result and how many requests
     /// were made.
+    /// A switch token of the extension instance `ext`.
+    fn tok(count: u32) -> SwitchToken {
+        SwitchToken {
+            instance: "ext".to_owned(),
+            count,
+        }
+    }
+
     fn confirm_with_switches(
         reads: &[(&str, &str)],
         switches: &[Option<u32>],
+    ) -> (Result<(String, String), GnomeWindowError>, u32) {
+        let tokens: Vec<_> = switches.iter().map(|count| count.map(tok)).collect();
+        confirm_with_tokens(reads, &tokens)
+    }
+
+    fn confirm_with_tokens(
+        reads: &[(&str, &str)],
+        switches: &[Option<SwitchToken>],
     ) -> (Result<(String, String), GnomeWindowError>, u32) {
         let requested = source("ibus", "wayexpand");
         let mut requests = 0;
@@ -1119,13 +1198,13 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_, _| {
+                request: |_, _: Option<&SwitchToken>| {
                     requests += 1;
                     Ok(requested.clone())
                 },
                 observe: |_| Ok(reads.next().expect("no more read-backs scripted")),
                 user_switches: |_| {
-                    let count = switches[switch_reads.min(switches.len() - 1)];
+                    let count = switches[switch_reads.min(switches.len() - 1)].clone();
                     switch_reads += 1;
                     Ok(count)
                 },
@@ -1200,17 +1279,17 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_, expected| {
-                    expected_seen.push(expected);
+                request: |_, expected: Option<&SwitchToken>| {
+                    expected_seen.push(expected.cloned());
                     Ok(requested.clone())
                 },
                 observe: |_| Ok(reads.next().unwrap()),
-                user_switches: |_| Ok(Some(11)),
+                user_switches: |_| Ok(Some(tok(11))),
             },
             fast(),
         );
         assert!(result.is_ok(), "{result:?}");
-        assert_eq!(expected_seen, vec![Some(11), Some(11)]);
+        assert_eq!(expected_seen, vec![Some(tok(11)), Some(tok(11))]);
 
         // Without a count, the plain request is used once, with no retry.
         let mut expected_seen = Vec::new();
@@ -1218,8 +1297,8 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_, expected| {
-                    expected_seen.push(expected);
+                request: |_, expected: Option<&SwitchToken>| {
+                    expected_seen.push(expected.cloned());
                     Ok(requested.clone())
                 },
                 observe: |_| Ok(source("xkb", "us")),
@@ -1246,6 +1325,30 @@ mod tests {
             }
             other => panic!("expected the user's switch to be left alone, got {other:?}"),
         }
+        assert_eq!(requests, 1, "the activation is not requested again");
+    }
+
+    #[test]
+    fn an_extension_reloaded_during_activation_is_a_change_not_a_retry() {
+        // WE-1210-31: the extension was disabled and enabled again between
+        // the two reads; its new counter starts afresh and can show the
+        // same number. A different instance is a change, never a match.
+        let before = tok(2);
+        let after = SwitchToken {
+            instance: "ext-reloaded".to_owned(),
+            count: 2,
+        };
+        let (result, requests) = confirm_with_tokens(
+            &[("ibus", "wayexpand"), ("xkb", "us")],
+            &[Some(before), Some(after)],
+        );
+        assert!(
+            matches!(
+                result,
+                Err(GnomeWindowError::InputSourceChangedDuringActivation(_, _))
+            ),
+            "{result:?}"
+        );
         assert_eq!(requests, 1, "the activation is not requested again");
     }
 
@@ -1278,12 +1381,12 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_, _| Ok(requested.clone()),
+                request: |_, _: Option<&SwitchToken>| Ok(requested.clone()),
                 observe: |_| {
                     std::thread::sleep(read);
                     Ok(requested.clone())
                 },
-                user_switches: |_| Ok(Some(0)),
+                user_switches: |_| Ok(Some(tok(0))),
             },
             timing(budget),
         )
@@ -1320,7 +1423,7 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_, _| Ok(requested.clone()),
+                request: |_, _: Option<&SwitchToken>| Ok(requested.clone()),
                 observe: |remaining| {
                     reads += 1;
                     if reads == ACTIVATION_STABLE_READS {
@@ -1328,7 +1431,7 @@ mod tests {
                     }
                     Ok(requested.clone())
                 },
-                user_switches: |_| Ok(Some(0)),
+                user_switches: |_| Ok(Some(tok(0))),
             },
             timing(Duration::from_millis(400)),
         );
@@ -1357,13 +1460,15 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_, _| -> Result<(String, String), GnomeWindowError> {
+                request: |_,
+                          _: Option<&SwitchToken>|
+                 -> Result<(String, String), GnomeWindowError> {
                     panic!("no request with less than ACTIVATION_MIN_CALL left")
                 },
                 observe: |_| -> Result<(String, String), GnomeWindowError> {
                     panic!("nothing to observe")
                 },
-                user_switches: |_| -> Result<Option<u32>, GnomeWindowError> {
+                user_switches: |_| -> Result<Option<SwitchToken>, GnomeWindowError> {
                     panic!("no call with less than ACTIVATION_MIN_CALL left")
                 },
             },
@@ -1395,7 +1500,7 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |remaining, _| {
+                request: |remaining, _: Option<&SwitchToken>| {
                     given.borrow_mut().push(remaining);
                     Ok(requested.clone())
                 },
@@ -1406,7 +1511,7 @@ mod tests {
                 },
                 user_switches: |remaining| {
                     given.borrow_mut().push(remaining);
-                    Ok(Some(0))
+                    Ok(Some(tok(0)))
                 },
             },
             timing(budget),
@@ -1456,11 +1561,11 @@ mod tests {
             &source("xkb", "de"),
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_, _| Ok(source("xkb", "us")),
+                request: |_, _: Option<&SwitchToken>| Ok(source("xkb", "us")),
                 observe: |_| -> Result<(String, String), GnomeWindowError> {
                     panic!("nothing to confirm after a wrong acknowledgement")
                 },
-                user_switches: |_| Ok(Some(0)),
+                user_switches: |_| Ok(Some(tok(0))),
             },
             fast(),
         );

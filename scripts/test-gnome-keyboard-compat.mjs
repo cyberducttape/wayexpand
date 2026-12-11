@@ -157,8 +157,8 @@ assert.equal(activateSource(unsupported, 'xkb', 'de').error, 'unsupported-manage
 
     const { UserSwitchCounter, mayRetryActivation, switchBaseline } = await import(
         '../gnome-extension/wayexpand-window-tracker@cyberducttape.github.io/keyboard-compat.js');
-    assert.equal(new UserSwitchCounter({}).available, false, 'no manager, no counting');
-    const counter = new UserSwitchCounter(switchKeyboard);
+    assert.equal(new UserSwitchCounter({}, 'none').available, false, 'no manager, no counting');
+    const counter = new UserSwitchCounter(switchKeyboard, 'ext-1');
     assert.equal(counter.available, true);
     assert.equal(counter.count, 0);
 
@@ -189,7 +189,16 @@ assert.equal(activateSource(unsupported, 'xkb', 'de').error, 'unsupported-manage
     switchManager.inputSources.wayexpand.activate(true);
     assert.equal(mayRetryActivation(counter, baseline), false, 'the user switched: stop');
     assert.equal(mayRetryActivation(counter, null), false, 'no baseline: never retry');
-    assert.equal(switchBaseline(new UserSwitchCounter({})), null);
+    // WE-1210-31: a counter of another extension instance (disabled and
+    // enabled again) can show the same number; it must not match.
+    const sameCount = {instance: 'ext-0', count: counter.count};
+    assert.equal(mayRetryActivation(counter, sameCount), false,
+        'a count from another extension instance never matches');
+    const reloaded = new UserSwitchCounter(switchKeyboard, 'ext-reloaded');
+    assert.equal(mayRetryActivation(reloaded, switchBaseline(counter)), false,
+        'an activation spanning an extension reload is refused');
+    reloaded.stop();
+    assert.equal(switchBaseline(new UserSwitchCounter({}, 'none')), null);
 
     // A reload whose sources cannot all be watched makes the counter
     // unavailable and bumps the count, so a comparison across the gap fails.
@@ -224,7 +233,7 @@ assert.equal(activateSource(unsupported, 'xkb', 'de').error, 'unsupported-manage
     Object.defineProperty(replacement, 'currentSource', {get() { return this.current; }});
     let currentManager = oldManager;
     const replaceableKeyboard = {getInputSourceManager: () => currentManager};
-    const followed = new UserSwitchCounter(replaceableKeyboard);
+    const followed = new UserSwitchCounter(replaceableKeyboard, 'ext-2');
     assert.equal(followed.available, true);
     const startCount = followed.count;
     currentManager = replacement;

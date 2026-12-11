@@ -36,7 +36,14 @@ All notable changes to WayExpand are documented here.
   between WayExpand's check and its next request is not undone either; and they also stop when
   WayExpand stops waiting. The count only vouches for "no switch" while
   every source is watched; a source it cannot watch, or a replaced input
-  source manager, makes it unavailable. A source someone else switched to meanwhile is
+  source manager, makes it unavailable. Each count is tied to the
+  extension instance that kept it, so a count from before the extension
+  was reloaded never matches one from after. WayExpand uses the count only
+  when the extension advertises the switch protocol
+  (`InputSourceSwitchProtocol` = 1); without it, it makes one
+  unconditional request and no retry. An extension that advertises the
+  protocol but lacks the conditional method is reported as an error,
+  never answered with an unconditional activation. A source someone else switched to meanwhile is
   left as chosen and reported, never overridden. The whole switch is
   bounded by one 12-second deadline, set before WayExpand looks for GNOME
   Shell, split between connecting and each call so neither can overrun it,

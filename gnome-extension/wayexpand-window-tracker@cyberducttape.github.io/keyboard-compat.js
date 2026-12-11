@@ -118,7 +118,13 @@ export function activateSource(keyboard, kind, id, refreshIfMissing = true, asSe
  * alone rather than assuming nothing happened.
  */
 export class UserSwitchCounter {
-    constructor(keyboard) {
+    /**
+     * `instanceId` names this counter: a new one (after the extension is
+     * disabled and enabled again) starts its count afresh, so a count is
+     * only comparable together with the instance that produced it.
+     */
+    constructor(keyboard, instanceId) {
+        this.instanceId = String(instanceId);
         this._keyboard = keyboard;
         this._manager = null;
         this._managerSignal = 0;
@@ -237,7 +243,7 @@ export class UserSwitchCounter {
  * may be made).
  */
 export function switchBaseline(counter) {
-    return counter.available ? counter.count : null;
+    return counter.available ? {instance: counter.instanceId, count: counter.count} : null;
 }
 
 /**
@@ -246,5 +252,6 @@ export function switchBaseline(counter) {
  * no switch since.
  */
 export function mayRetryActivation(counter, baseline) {
-    return baseline !== null && counter.available && counter.count === baseline;
+    return baseline !== null && counter.available &&
+        baseline.instance === counter.instanceId && counter.count === baseline.count;
 }
