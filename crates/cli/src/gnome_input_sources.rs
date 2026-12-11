@@ -36,35 +36,58 @@ impl Snapshot {
         // before anything is written, with its remedy in the error.
         let context = wayexpand_backend_gnome_window::ActivationContext::verify()
             .context("WayExpand cannot switch GNOME input sources yet")?;
-        // Capture immediately before writing. The session may have switched
-        // layouts or input sources while setup was refreshing IBus.
-        *rollback_snapshot = Some(
-            Self::capture().context("could not capture the live GNOME source before activation")?,
-        );
-        // Re-read before writing so a concurrent user change is retained.
-        let raw = get("sources").context("could not reread GNOME input sources")?;
-        let mut sources = variant::parse_sources(&raw)
-            .map_err(anyhow::Error::msg)
-            .context("GNOME sources is not a valid a(ss) tuple array")?;
-        let previous_len = sources.len();
-        variant::ensure_wayexpand_source(&mut sources);
-        if sources.len() != previous_len {
-            // Immediately before the first change: still the same Shell and
-            // extension build.
+        // Read, modify and write the source list with no D-Bus round trip
+        // in between, and only if the list is still what was read just
+        // before writing: a layout the user adds, removes or reorders
+        // meanwhile is never overwritten. GSettings offers no atomic
+        // read-modify-write, so a change is retried a few times, then
+        // setup stops without writing.
+        let mut registered = None;
+        for _ in 0..3 {
+            // The rollback snapshot is what this attempt starts from, so a
+            // rollback undoes only WayExpand's own change.
+            *rollback_snapshot = Some(
+                Self::capture()
+                    .context("could not capture the live GNOME source before activation")?,
+            );
             context.revalidate().context(
                 "GNOME Shell or its WayExpand extension changed during setup; nothing was changed",
             )?;
+            let raw = get("sources").context("could not reread GNOME input sources")?;
+            let mut sources = variant::parse_sources(&raw)
+                .map_err(anyhow::Error::msg)
+                .context("GNOME sources is not a valid a(ss) tuple array")?;
+            let read = sources.clone();
+            variant::ensure_wayexpand_source(&mut sources);
+            if sources == read {
+                registered = Some(sources);
+                break;
+            }
+            if get("sources").context("could not reread GNOME input sources")? != raw {
+                continue;
+            }
             set("sources", &variant::format_sources(&sources))?;
-            sources = variant::parse_sources(
-                &get("sources").context("could not verify GNOME input-source registration")?,
-            )
-            .map_err(anyhow::Error::msg)
-            .context("GNOME returned an invalid input-source list after registration")?;
+            registered = Some(
+                variant::parse_sources(
+                    &get("sources").context("could not verify GNOME input-source registration")?,
+                )
+                .map_err(anyhow::Error::msg)
+                .context("GNOME returned an invalid input-source list after registration")?,
+            );
+            break;
         }
+        let Some(sources) = registered else {
+            bail!("GNOME's input-source list kept changing during setup, so nothing was changed; try again when you are not changing keyboard layouts");
+        };
         if variant::wayexpand_index(&sources).is_none() {
             bail!("GNOME did not retain the WayExpand IBus input source");
         }
 
+        // Immediately before activating, whether or not the list was
+        // written: still the verified Shell, extension build and instance.
+        context.revalidate().context(
+            "GNOME Shell or its WayExpand extension changed during setup; WayExpand was not activated",
+        )?;
         let active = wayexpand_backend_gnome_window::activate_input_source_in(
             &context,
             "ibus",

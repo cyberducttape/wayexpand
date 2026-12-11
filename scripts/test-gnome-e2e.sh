@@ -1499,6 +1499,61 @@ run_qt_xim_case password ';e2e' ';e2e' true
 run_gtk_ibus_case password ';e2e' ';e2e' true
 run_gtk_ibus_case gtk4-password ';e2e' ';e2e' true 4
 
+# WE-1211-34: setup activates only through the Shell, extension build and
+# loaded extension instance it verified. Activating through a fresh context
+# works; one verified before the extension was reloaded (GNOME Shell keeps
+# running, and its bus name) is refused.
+if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --activate-in-context xkb us \
+    >"$E2E_WORK/context-activation.log" 2>&1 \
+    || ! grep -F 'activated-source xkb us' "$E2E_WORK/context-activation.log" >/dev/null; then
+    log "fail context-activation $(cat "$E2E_WORK/context-activation.log")"
+    exit 1
+fi
+log "pass context-activation"
+reload_fifo="$E2E_WORK/extension-reload.fifo"
+mkfifo "$reload_fifo"
+"$E2E_BIN_DIR/wx-e2e-gnome-tracker" --expect-reload-refusal ibus wayexpand \
+    <"$reload_fifo" >"$E2E_WORK/context-reload.log" 2>&1 &
+reload_pid=$!
+exec 9>"$reload_fifo"
+tries=200
+until grep -F 'context-verified' "$E2E_WORK/context-reload.log" >/dev/null 2>&1; do
+    tries=$((tries - 1))
+    if [ "$tries" -le 0 ] || ! kill -0 "$reload_pid" 2>/dev/null; then
+        log "fail context-reload-refused the context was not verified: $(cat "$E2E_WORK/context-reload.log")"
+        exit 1
+    fi
+    sleep 0.1
+done
+gnome_shell_extensions_call DisableExtension "$E2E_UUID" >/dev/null || true
+tries=100
+until gnome_extension_state_inactive "$(extension_state)"; do
+    tries=$((tries - 1))
+    if [ "$tries" -le 0 ]; then
+        log "fail context-reload-refused could not disable the extension: $(extension_state)"
+        exit 1
+    fi
+    sleep 0.1
+done
+gnome_shell_extensions_call EnableExtension "$E2E_UUID" >/dev/null || true
+tries=100
+until gnome_extension_state_active "$(extension_state)"; do
+    tries=$((tries - 1))
+    if [ "$tries" -le 0 ]; then
+        log "fail context-reload-refused could not enable the extension again: $(extension_state)"
+        exit 1
+    fi
+    sleep 0.1
+done
+echo go >&9
+exec 9>&-
+if ! wait "$reload_pid" \
+    || ! grep -F 'pass refused-extension-reloaded' "$E2E_WORK/context-reload.log" >/dev/null; then
+    log "fail context-reload-refused $(cat "$E2E_WORK/context-reload.log")"
+    exit 1
+fi
+log "pass context-reload-refused"
+
 if ! gnome_shell_extensions_call DisableExtension "$E2E_UUID" >/dev/null; then
     log "fail extension-disabled could not disable the extension through GNOME Shell D-Bus"
     exit 1

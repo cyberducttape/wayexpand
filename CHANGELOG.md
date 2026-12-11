@@ -4,6 +4,23 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- GNOME setup's activation context now also pins the loaded extension
+  instance. Activation checks the Shell owner, the extension build and that
+  instance, so an extension reloaded or replaced without GNOME Shell
+  restarting is refused before anything is activated. When the extension
+  can vouch for user switches, Shell itself enforces the instance in the
+  same main-loop turn as the activation. Setup also revalidates the context
+  just before activating, even when WayExpand was already registered.
+- GNOME setup reads, modifies and writes the input-source list with no
+  D-Bus round trip in between. It writes only if the list is unchanged
+  since it was read, retries up to three times, and otherwise stops without
+  writing. A layout you add or reorder during setup is no longer
+  overwritten.
+- `recovery_withdrawals_unconfirmed` now also counts copies withdrawn by
+  `recovery-discard`, and copies kept on an item whose other text is still
+  held, each once. `recovery_withdrawals_tracking` becomes `degraded` once
+  any withdrawal went unwatched, so a zero count is not read as proof that
+  every cancelled session ended.
 - When organization policy drops one text of a recovery item, that text's
   pending copy is cancelled at once but stays on the item until it ends. A
   later discard of the remaining text still warns if that copy offered the

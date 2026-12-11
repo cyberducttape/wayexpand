@@ -1013,6 +1013,7 @@ fn status_json_matches_documented_stable_contract() {
          output_retiring_workers=0\n\
          recovery_withdrawals_unconfirmed=0\n\
          recovery_withdrawals_untracked_total=0\n\
+         recovery_withdrawals_tracking=complete\n\
          output_stalled_ms=0\n\
          backend_shutdown_workers_active=0\n\
          backend_shutdown_workers_started_total=0\n\

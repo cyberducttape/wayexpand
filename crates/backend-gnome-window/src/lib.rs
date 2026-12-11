@@ -105,6 +105,10 @@ pub enum GnomeWindowError {
     /// WayExpand: logging in again does not help, updating WayExpand does.
     #[error("the loaded WayExpand GNOME Shell extension speaks input-source switch protocol {0}, newer than this WayExpand ({INPUT_SOURCE_SWITCH_PROTOCOL}); update WayExpand so it matches the extension")]
     InputSourceSwitchProtocolNewer(u32),
+    /// The extension was reloaded, re-enabled or replaced (without GNOME
+    /// Shell restarting) since it was verified.
+    #[error("the WayExpand GNOME Shell extension was reloaded or replaced since setup checked it; nothing was activated. Run setup again")]
+    ExtensionReloaded,
     /// GNOME has not registered the source yet, or its IBus connection or
     /// engine is not ready. Usually transient: trying again can succeed.
     #[error("GNOME Shell has not made the requested input source available yet ({0})")]
@@ -515,6 +519,19 @@ fn activate(
     timing.call(|remaining| {
         input_source_switch_protocol(&activation_connection(remaining)?, &owner)
     })?;
+    // Through a verified context, the same extension build and loaded
+    // instance must still be in place: GNOME Shell keeps its bus name when
+    // only the extension is reloaded or replaced.
+    if let Some(context) = context {
+        let build = timing
+            .call(|remaining| read_build_identity(&activation_connection(remaining)?, &owner))?;
+        let instance = timing.call(|remaining| {
+            read_extension_instance(&activation_connection(remaining)?, &owner)
+        })?;
+        if build != context.build_identity || instance != context.extension_instance {
+            return Err(GnomeWindowError::ExtensionReloaded);
+        }
+    }
     let previous = timing
         .call(|remaining| read_active_input_source(&activation_connection(remaining)?, &owner))?;
     let requested = (kind.to_owned(), id.to_owned());
@@ -524,6 +541,20 @@ fn activate(
         ActivationCalls {
             request: |remaining, expected: Option<&SwitchToken>| {
                 let connection = activation_connection(remaining)?;
+                // The verified extension instance, checked as late as
+                // possible. With a token it is the token's instance, which
+                // Shell then enforces in the same main-loop turn as the
+                // activation; without one it is read again just before the
+                // request.
+                if let Some(context) = context {
+                    let instance = match expected {
+                        Some(token) => token.instance.clone(),
+                        None => read_extension_instance(&connection, &owner)?,
+                    };
+                    if instance != context.extension_instance {
+                        return Err(GnomeWindowError::ExtensionReloaded);
+                    }
+                }
                 // With a switch token, Shell itself checks that the counter
                 // instance and count are unchanged in the same main-loop
                 // turn as the activation, so a switch made after our own
@@ -590,6 +621,8 @@ fn activate(
 pub struct ActivationContext {
     owner: String,
     build_identity: String,
+    /// The loaded extension instance (its switch-counter instance).
+    extension_instance: String,
 }
 
 impl ActivationContext {
@@ -602,9 +635,11 @@ impl ActivationContext {
         input_source_control_version(&connection, &owner)?;
         input_source_switch_protocol(&connection, &owner)?;
         let build_identity = read_build_identity(&connection, &owner)?;
+        let extension_instance = read_extension_instance(&connection, &owner)?;
         Ok(Self {
             owner,
             build_identity,
+            extension_instance,
         })
     }
 
@@ -615,10 +650,10 @@ impl ActivationContext {
         if current.owner != self.owner {
             return Err(GnomeWindowError::ShellRestarted);
         }
-        if current.build_identity != self.build_identity {
-            return Err(GnomeWindowError::BuildIdentityMismatch(
-                current.build_identity,
-            ));
+        if current.build_identity != self.build_identity
+            || current.extension_instance != self.extension_instance
+        {
+            return Err(GnomeWindowError::ExtensionReloaded);
         }
         Ok(())
     }
@@ -724,6 +759,32 @@ fn read_user_switches(
         .deserialize::<(bool, String, u32)>()
         .map_err(GnomeWindowError::DBus)?;
     Ok(available.then_some(SwitchToken { instance, count }))
+}
+
+/// The extension's counter instance: new whenever the extension is
+/// enabled again, so it identifies this loaded instance of it. Reported
+/// whether or not the extension can vouch for user switches.
+fn read_extension_instance(
+    connection: &Connection,
+    owner: &str,
+) -> Result<String, GnomeWindowError> {
+    let reply = connection
+        .call_method(
+            Some(owner),
+            TRACKER_PATH,
+            Some(TRACKER_IFACE),
+            "GetInputSourceUserSwitches",
+            &(),
+        )
+        .map_err(activation_call_error)?;
+    if reply.header().sender().map(|name| name.as_str()) != Some(owner) {
+        return Err(GnomeWindowError::ShellRestarted);
+    }
+    let (_, instance, _) = reply
+        .body()
+        .deserialize::<(bool, String, u32)>()
+        .map_err(GnomeWindowError::DBus)?;
+    Ok(instance)
 }
 
 /// The extension names a source it cannot activate yet (not registered, or

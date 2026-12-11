@@ -145,6 +145,9 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
                     "recovery_withdrawals": {
                         "unconfirmed": snapshot.get("recovery_withdrawals_unconfirmed"),
                         "untracked_total": snapshot.get("recovery_withdrawals_untracked_total"),
+                        // `degraded`: some went unwatched, so zero
+                        // unconfirmed does not prove they all ended.
+                        "tracking": snapshot.get("recovery_withdrawals_tracking"),
                     },
                     "insertion": insertion_from_status(&snapshot),
                     "session_capabilities": session_capabilities_from_status(&snapshot, &services),

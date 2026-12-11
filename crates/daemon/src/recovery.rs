@@ -291,7 +291,7 @@ impl Store {
     fn track_unconfirmed(&mut self, tickets: impl IntoIterator<Item = CopyTicket>) {
         self.unconfirmed.retain(|ticket| !ticket.is_done());
         for ticket in tickets {
-            if ticket.is_done() {
+            if ticket.is_done() || self.unconfirmed.contains(&ticket) {
                 continue;
             }
             if self.unconfirmed.len() == MAX_UNCONFIRMED {
@@ -769,12 +769,49 @@ pub(crate) fn status_json(now: Instant) -> serde_json::Value {
     })
 }
 
-/// Content-free counts for `status`: withdrawals still unconfirmed (being
-/// watched), and those no longer watched because the bound was reached.
-pub(crate) fn withdrawal_counts() -> (usize, u64) {
+/// Content-free withdrawal health for `status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WithdrawalHealth {
+    /// Cancelled copies whose session has not confirmed ending: those the
+    /// store watches after a withdrawal (automatic or a discard) and those
+    /// kept on items whose text was dropped, each counted once.
+    pub(crate) unconfirmed: usize,
+    /// Unconfirmed withdrawals no longer watched because the bound was hit.
+    pub(crate) untracked_total: u64,
+}
+
+impl WithdrawalHealth {
+    /// `degraded` once any withdrawal went unwatched: then zero unconfirmed
+    /// does not prove every cancelled session has ended.
+    pub(crate) fn tracking(self) -> &'static str {
+        if self.untracked_total > 0 {
+            "degraded"
+        } else {
+            "complete"
+        }
+    }
+}
+
+/// See [`WithdrawalHealth`].
+pub(crate) fn withdrawal_health() -> WithdrawalHealth {
     let mut store = store();
     store.track_unconfirmed(std::iter::empty());
-    (store.unconfirmed.len(), store.unconfirmed_untracked_total)
+    let mut seen: Vec<&CopyTicket> = store.unconfirmed.iter().collect();
+    for ticket in store.items.iter().flat_map(|item| item.retired.iter()) {
+        if !ticket.is_done() && !seen.contains(&ticket) {
+            seen.push(ticket);
+        }
+    }
+    WithdrawalHealth {
+        unconfirmed: seen.len(),
+        untracked_total: store.unconfirmed_untracked_total,
+    }
+}
+
+/// Watch copies a discard withdrew that did not confirm ending, as the
+/// sweeper does for its own withdrawals. Never waits.
+pub(crate) fn track_withdrawals(tickets: &[CopyTicket]) {
+    store().track_unconfirmed(tickets.iter().cloned());
 }
 
 /// Serializes the tests that use the process-wide store.
@@ -1225,6 +1262,40 @@ mod tests {
         store.track_unconfirmed((0..MAX_UNCONFIRMED + 3).map(|_| ticket()));
         assert_eq!(store.unconfirmed.len(), MAX_UNCONFIRMED);
         assert_eq!(store.unconfirmed_untracked_total, 3);
+    }
+
+    // WE-1211-36, -37, -38: every cancelled session that has not confirmed
+    // ending is counted once, whether the store watches it after a
+    // withdrawal or a discard, or it is kept on an item whose text was
+    // dropped; overflow makes tracking degraded.
+    #[test]
+    fn withdrawal_health_counts_every_cancelled_session_once() {
+        let _guard = global_store_test_lock();
+        clear_for_test();
+        let now = Instant::now();
+        let id = record("interrupted", text("secret"), text(";t"), now).unwrap();
+        let dropped = ticket();
+        {
+            let mut store = store();
+            let item = store.items.iter_mut().find(|item| item.id == id).unwrap();
+            item.snippet_copy = CopyState::Pending {
+                op: 1,
+                ticket: Some(dropped.clone()),
+            };
+            item.drop_part(Part::Snippet);
+        }
+        let discarded = ticket();
+        track_withdrawals(&[discarded.clone(), discarded.clone(), dropped.clone()]);
+        let health = withdrawal_health();
+        assert_eq!(health.unconfirmed, 2, "each session once");
+        assert_eq!(health.tracking(), "complete");
+        dropped.finish_for_test();
+        discarded.finish_for_test();
+        assert_eq!(withdrawal_health().unconfirmed, 0);
+
+        store().unconfirmed_untracked_total = 1;
+        assert_eq!(withdrawal_health().tracking(), "degraded");
+        clear_for_test();
     }
 
     // The store is process-global; one test exercises it end to end so

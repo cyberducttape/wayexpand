@@ -1,4 +1,10 @@
-//! `wx-e2e-gnome-tracker --expect-transition APP_ID | --expect-transition-empty | --expect-unavailable | --active-source | --active-layout | --activate-source KIND ID`
+//! `wx-e2e-gnome-tracker --expect-transition APP_ID | --expect-transition-empty | --expect-unavailable | --active-source | --active-layout | --activate-source KIND ID | --activate-in-context KIND ID | --expect-reload-refusal KIND ID`
+//!
+//! `--activate-in-context` verifies an activation context and activates
+//! through it at once. `--expect-reload-refusal` verifies one, prints
+//! "context-verified", waits for a line on standard input (the controller
+//! reloads the extension meanwhile, without restarting GNOME Shell), then
+//! expects activation through the stale context to be refused.
 //!
 //! For `scripts/test-gnome-e2e.sh`: connects WayExpand's GNOME window
 //! tracker to a private, headless GNOME Shell running the WayExpand
@@ -14,7 +20,8 @@ use std::{
 };
 
 use wayexpand_backend_gnome_window::{
-    activate_input_source, active_input_source, active_keyboard_layout, GnomeWindowTracker,
+    activate_input_source, activate_input_source_in, active_input_source, active_keyboard_layout,
+    ActivationContext, GnomeWindowError, GnomeWindowTracker,
 };
 use wayexpand_core::WindowTracker;
 
@@ -54,6 +61,32 @@ fn main() {
                     println!("activated-source {active_kind} {active_id}")
                 }
                 Err(error) => fail(format!("could not activate input source: {error}")),
+            }
+        }
+        (Some(mode @ ("--activate-in-context" | "--expect-reload-refusal")), Some(kind)) => {
+            let Some(id) = arguments.next() else {
+                fail(format!("{mode} requires KIND ID"));
+            };
+            let context = ActivationContext::verify()
+                .unwrap_or_else(|error| fail(format!("could not verify the context: {error}")));
+            if mode == "--expect-reload-refusal" {
+                println!("context-verified");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                match activate_input_source_in(&context, &kind, &id) {
+                    Err(GnomeWindowError::ExtensionReloaded) => {
+                        println!("pass refused-extension-reloaded")
+                    }
+                    other => fail(format!("expected a reload refusal, got {other:?}")),
+                }
+            } else {
+                match activate_input_source_in(&context, &kind, &id) {
+                    Ok((active_kind, active_id)) => {
+                        println!("activated-source {active_kind} {active_id}")
+                    }
+                    Err(error) => fail(format!("could not activate in context: {error}")),
+                }
             }
         }
         (Some("--expect-unavailable"), None) => match GnomeWindowTracker::probe() {
