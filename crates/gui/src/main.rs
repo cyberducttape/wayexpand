@@ -684,6 +684,9 @@ struct GuiApp {
     /// Setup paused in this run because GNOME needs a fresh login; the first
     /// run guide shows the logout card instead of "Finish setup".
     logout_to_finish_setup: bool,
+    /// "Remind me later" on the setup continuation card, for this run only;
+    /// the continuation and its login entry are kept.
+    resume_card_postponed: bool,
     onboarding_show_troubleshooting: bool,
     language: Language,
     strings: Strings,
@@ -1254,6 +1257,7 @@ impl GuiApp {
             finish_setup_on_launch: false,
             finish_paused_setup_requested: false,
             logout_to_finish_setup: false,
+            resume_card_postponed: false,
             onboarding_show_troubleshooting: false,
             language: prefs.language,
             strings,
@@ -1556,6 +1560,14 @@ fn main() -> Result<()> {
     }
     let finish_setup = env::args().nth(1).as_deref() == Some(wayexpand_core::FINISH_SETUP_ARGUMENT);
     let path = config_path_argument(env::args().nth(if finish_setup { 2 } else { 1 }))?;
+    if finish_setup {
+        // One-shot: remove the login entry before anything can fail, so even
+        // a library that opens the recovery screen is not reopened at every
+        // login.
+        if let Err(error) = wayexpand_core::remove_finish_setup_autostart() {
+            eprintln!("could not remove the one-time WayExpand login entry: {error}");
+        }
+    }
     // A library that fails to load opens a recovery screen instead of
     // stopping the GUI before its window appears.
     let mut app = match GuiApp::load(path.clone()) {

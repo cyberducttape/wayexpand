@@ -732,6 +732,24 @@ impl GuiApp {
         }
     }
 
+    /// The user's explicit choice on the logout card: reopen WayExpand once
+    /// after the next login to finish, or not.
+    fn set_finish_setup_reopen(&mut self, reopen: bool) {
+        let result = if reopen {
+            std::env::current_exe().and_then(|gui| {
+                wayexpand_core::install_finish_setup_autostart(
+                    &wayexpand_core::stable_gui_executable(&gui),
+                )
+                .map(drop)
+            })
+        } else {
+            wayexpand_core::remove_finish_setup_autostart().map(drop)
+        };
+        if result.is_err() {
+            self.status = Status::warning(self.strings.logout_to_finish_auto_failed());
+        }
+    }
+
     /// Ask GNOME to log out. `gnome-session-quit` shows GNOME's own
     /// confirmation, so unsaved work elsewhere is never closed silently.
     fn log_out_to_finish_setup(&mut self) {
@@ -1150,7 +1168,9 @@ impl GuiApp {
                     );
                 });
                 ui.add_space(if compact_first_run { 8.0 } else { 14.0 });
-                if self.gnome_setup_resume_pending && self.logout_to_finish_setup {
+                let resume_card_visible =
+                    self.gnome_setup_resume_pending && !self.resume_card_postponed;
+                if resume_card_visible && self.logout_to_finish_setup {
                     theme::card(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
@@ -1158,11 +1178,18 @@ impl GuiApp {
                                 .strong()
                                 .color(palette.accent),
                         );
-                        ui.label(if wayexpand_core::finish_setup_autostart_installed() {
+                        let mut reopen = wayexpand_core::finish_setup_autostart_installed();
+                        ui.label(if reopen {
                             self.strings.logout_to_finish_body_reopens()
                         } else {
                             self.strings.logout_to_finish_body_manual()
                         });
+                        if ui
+                            .checkbox(&mut reopen, self.strings.logout_to_finish_auto_checkbox())
+                            .changed()
+                        {
+                            self.set_finish_setup_reopen(reopen);
+                        }
                         ui.horizontal_wrapped(|ui| {
                             if theme::primary_button(
                                 ui,
@@ -1173,6 +1200,9 @@ impl GuiApp {
                             {
                                 self.log_out_to_finish_setup();
                             }
+                            if ui.button(self.strings.logout_to_finish_later()).clicked() {
+                                self.resume_card_postponed = true;
+                            }
                             if ui
                                 .button(self.strings.gnome_resume_cancel_button())
                                 .clicked()
@@ -1182,7 +1212,7 @@ impl GuiApp {
                         });
                     });
                     ui.add_space(10.0);
-                } else if self.gnome_setup_resume_pending {
+                } else if resume_card_visible {
                     theme::card(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
@@ -1204,6 +1234,9 @@ impl GuiApp {
                             if ui.button(self.strings.logout_to_finish_button()).clicked() {
                                 self.log_out_to_finish_setup();
                             }
+                            if ui.button(self.strings.logout_to_finish_later()).clicked() {
+                                self.resume_card_postponed = true;
+                            }
                             if ui
                                 .button(self.strings.gnome_resume_cancel_button())
                                 .clicked()
@@ -1213,7 +1246,7 @@ impl GuiApp {
                         });
                     });
                     ui.add_space(10.0);
-                } else if gnome_resume_marker_present {
+                } else if gnome_resume_marker_present && !self.gnome_setup_resume_pending {
                     theme::card(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
                         ui.colored_label(palette.warning, self.strings.gnome_resume_stale_title());

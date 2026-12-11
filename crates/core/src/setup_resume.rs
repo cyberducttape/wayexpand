@@ -238,6 +238,19 @@ pub fn clear_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> 
     }
 }
 
+/// The exact line setup prints when it stops on purpose so GNOME can load
+/// the WayExpand extension at the next login. Front ends recognize the pause
+/// by this line alone, never by looser remediation wording that a real
+/// failure can also print.
+pub const SETUP_PAUSED_FOR_LOGOUT_LINE: &str = "WX-GNOME-SESSION-RESTART-001: GNOME must load the WayExpand Shell extension before IBus setup can continue.";
+
+/// Whether setup output reports the intentional pause for a GNOME logout.
+pub fn setup_output_paused_for_logout(output: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.trim() == SETUP_PAUSED_FOR_LOGOUT_LINE)
+}
+
 /// The argument a one-time login entry passes to `wayexpand-gui` so it
 /// continues a pending GNOME setup without another click.
 pub const FINISH_SETUP_ARGUMENT: &str = "--finish-setup";
@@ -342,6 +355,25 @@ fn install_finish_setup_autostart_in(dir: &Path, gui: &Path) -> std::io::Result<
     Ok(path)
 }
 
+/// The path a login entry should name for the installed GUI at `gui`:
+/// a stable installer symlink (such as `~/.local/bin/wayexpand-gui`) that
+/// resolves to it when one exists, so the entry survives an upgrade that
+/// replaces the versioned directory; otherwise `gui` itself.
+pub fn stable_gui_executable(gui: &Path) -> PathBuf {
+    let Ok(resolved) = fs::canonicalize(gui) else {
+        return gui.to_path_buf();
+    };
+    [
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/wayexpand-gui")),
+        Some(PathBuf::from("/usr/bin/wayexpand-gui")),
+        Some(PathBuf::from("/usr/local/bin/wayexpand-gui")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|candidate| fs::canonicalize(candidate).is_ok_and(|path| path == resolved))
+    .unwrap_or(resolved)
+}
+
 /// Whether WayExpand's one-time login entry is in place, so the GUI can say
 /// truthfully whether it will reopen by itself after the logout.
 pub fn finish_setup_autostart_installed() -> bool {
@@ -410,6 +442,30 @@ mod tests {
         assert!(remove_finish_setup_autostart_in(&autostart).unwrap());
         assert!(!path.exists());
         assert!(!remove_finish_setup_autostart_in(&autostart).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_exact_pause_line_reports_a_logout_pause() {
+        assert!(setup_output_paused_for_logout(&format!(
+            "SETUP RESULT: ACTION REQUIRED\n{SETUP_PAUSED_FOR_LOGOUT_LINE}\n"
+        )));
+        assert!(!setup_output_paused_for_logout(
+            "Fix: log out of GNOME and log back in only after confirming the installed extension"
+        ));
+        assert!(!setup_output_paused_for_logout(
+            "WX-GNOME-SESSION-RESTART-001: GNOME requires a logout/login, but WayExpand could not save the resume marker"
+        ));
+    }
+
+    #[test]
+    fn stable_gui_path_falls_back_to_the_resolved_program() {
+        let dir = scratch_dir("stable-gui");
+        let gui = dir.join("wayexpand-gui");
+        fs::write(&gui, "").unwrap();
+        assert_eq!(stable_gui_executable(&gui), fs::canonicalize(&gui).unwrap());
+        let missing = dir.join("missing-gui");
+        assert_eq!(stable_gui_executable(&missing), missing);
         fs::remove_dir_all(dir).unwrap();
     }
 

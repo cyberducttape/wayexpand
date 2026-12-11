@@ -7,9 +7,14 @@ All notable changes to WayExpand are documented here.
 - First-time GNOME setup no longer stalls at the required logout. When setup
   pauses so GNOME can load the WayExpand extension, the GUI shows a
   **Log out now** card instead of a setup failure report, and a one-time login
-  entry reopens WayExpand after the next login to finish. The entry runs only
-  in GNOME sessions and is removed as soon as WayExpand opens, setup finishes,
-  or the continuation is cancelled. Finishing skips the review dialog only
+  entry reopens WayExpand after the next login to finish. The card's
+  **Continue setup automatically after login** checkbox controls the entry,
+  and **Remind me later** hides the card for now. The entry runs only in GNOME
+  sessions, is added only for the first pause of a continuation, and is
+  removed as soon as WayExpand opens (even on the recovery screen), setup
+  finishes, or the continuation is cancelled. Only setup's exact pause line
+  shows the logout card; a failure that merely suggests logging out still
+  shows its report. Finishing skips the review dialog only
   when replacement consent was already saved before the logout and no
   administrator step is needed. The resume card, logout message and
   replacement-consent checkbox use plainer wording in English, German and

@@ -90,12 +90,11 @@ pub(super) fn current_guided_setup_backend(
 }
 
 /// Setup stopped on purpose because GNOME must load WayExpand's helper at
-/// the next login. This is an expected step, not a failure.
+/// the next login. This is an expected step, not a failure, and is
+/// recognized only by setup's exact pause line: a real failure's
+/// remediation can also mention logging out.
 pub(crate) fn setup_paused_for_logout(output: &str) -> bool {
-    let lower = output.to_ascii_lowercase();
-    output.contains("WX-GNOME-SESSION-RESTART-001")
-        || lower.contains("log out of gnome and log back in")
-        || lower.contains("restart your gnome session")
+    wayexpand_core::setup_output_paused_for_logout(output)
 }
 
 /// Finishing a GNOME setup paused for logout may skip the review dialog only
@@ -1554,6 +1553,9 @@ impl GuiApp {
     }
 
     fn setup_preflight_result(&mut self, output: &str) -> Status {
+        // Consumed by this preflight however it ends, so it can never carry
+        // over to a later, ordinary Turn on.
+        let finishing_paused_setup = std::mem::take(&mut self.finish_paused_setup_requested);
         let Ok(report) = serde_json::from_str::<serde_json::Value>(output) else {
             self.diagnostics_open = true;
             return Status::error(self.strings.setup_checks_unreadable());
@@ -1568,7 +1570,6 @@ impl GuiApp {
         self.setup_system_integration_required = registration_needed;
         self.setup_consent_acknowledged =
             self.config.settings.compatibility_mode != wayexpand_core::CompatibilityMode::Off;
-        let finishing_paused_setup = std::mem::take(&mut self.finish_paused_setup_requested);
         if finish_paused_setup_without_review(
             finishing_paused_setup,
             self.config.settings.compatibility_mode,
@@ -2139,6 +2140,7 @@ impl GuiApp {
                             self.picker_shortcut_error = Some(reason.clone());
                             Status::warning(reason)
                         } else if task_kind.as_deref() == Some("setup-preflight") {
+                            self.finish_paused_setup_requested = false;
                             self.diagnostics_open = true;
                             Status::error(self.strings.setup_could_not_check_stages(&detail))
                         } else if task_kind.as_deref() == Some("upgrade-check") {
@@ -2214,6 +2216,7 @@ impl GuiApp {
                     self.diagnostics_open = true;
                     self.status = Status::error(self.strings.status_setup_failed(&summary));
                 } else if task_kind.as_deref() == Some("setup-preflight") {
+                    self.finish_paused_setup_requested = false;
                     self.diagnostics_open = true;
                     self.status = Status::error(self.strings.setup_preflight_stopped());
                 } else if task_kind.as_deref() == Some("upgrade-check") {
@@ -3616,14 +3619,17 @@ mod tests {
 
     #[test]
     fn logout_pause_is_recognized_as_an_expected_step() {
-        assert!(setup_paused_for_logout(
-            "SETUP RESULT: ACTION REQUIRED\nWX-GNOME-SESSION-RESTART-001: GNOME must load the WayExpand Shell extension"
-        ));
-        assert!(setup_paused_for_logout(
-            "Next: log out of GNOME and log back in. Setup then finishes in WayExpand"
-        ));
+        assert!(setup_paused_for_logout(&format!(
+            "SETUP RESULT: ACTION REQUIRED\n{}\nNext: log out",
+            wayexpand_core::SETUP_PAUSED_FOR_LOGOUT_LINE
+        )));
+        // A real failure whose remedy mentions logging out is still a failure.
         assert!(!setup_paused_for_logout(
-            "WX-GNOME-EXTENSION-001: GNOME extension readiness could not be verified"
+            "  readiness: not-loaded-this-session — GNOME Shell did not accept activation\n  Fix: log out of GNOME and log back in only after confirming the installed extension\nWX-GNOME-EXTENSION-001: GNOME extension readiness could not be verified"
+        ));
+        // Failing to save the continuation is not a pause either.
+        assert!(!setup_paused_for_logout(
+            "WX-GNOME-SESSION-RESTART-001: GNOME requires a logout/login, but WayExpand could not save the resume marker"
         ));
     }
 
@@ -3659,7 +3665,7 @@ mod tests {
     fn setup_status_explains_restart_and_replacement_authorization_states() {
         let (restart, open_diagnostics) = GuiApp::setup_completion_status(
             &crate::lang::Strings::new(crate::lang::Language::English),
-            "WX-GNOME-SESSION-RESTART-001: log out of GNOME and log back in",
+            wayexpand_core::SETUP_PAUSED_FOR_LOGOUT_LINE,
             "setup failed".into(),
         );
         assert!(restart.text().contains("log out and back in"));

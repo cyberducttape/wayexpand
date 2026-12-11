@@ -1968,8 +1968,13 @@ fn persist_gnome_setup_resume(
 }
 
 /// Reopen WayExpand once after the logout so the user does not have to
-/// remember to come back. Setup is already paused safely without it.
-fn install_finish_setup_reopen() {
+/// remember to come back. Setup is already paused safely without it. Only
+/// the first pause of a continuation reopens automatically.
+fn install_finish_setup_reopen(already_resuming: bool) {
+    if already_resuming {
+        println!("Setup paused again after a login. After you log back in, open WayExpand and choose Finish setup, or run `wayexpand doctor --gnome` to see why GNOME has not loaded the extension.");
+        return;
+    }
     match crate::setup_service::desktop_gui_executable() {
         Some(gui) => match wayexpand_core::install_finish_setup_autostart(&gui) {
             Ok(_) => println!("WayExpand will reopen after you log back in to finish setup."),
@@ -3483,6 +3488,11 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
             crate::gnome_extension::SetupOutcome::SessionRestartRequired(extension_transaction) => {
                 transaction.gnome_extension = Some(extension_transaction);
                 let config_path = default_config_path();
+                // A continuation already pending means this run is itself the
+                // resume. Reopening automatically again could repeat at every
+                // login, so a second pause falls back to the manual card.
+                let already_resuming =
+                    wayexpand_core::gnome_ibus_setup_resume_transaction_pending(&config_path);
                 let resume_marker_durability_uncertain = match persist_gnome_setup_resume(
                     true,
                     &config_path,
@@ -3499,7 +3509,7 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
                     }
                 };
                 println!("SETUP RESULT: ACTION REQUIRED");
-                println!("WX-GNOME-SESSION-RESTART-001: GNOME must load the WayExpand Shell extension before IBus setup can continue.");
+                println!("{}", wayexpand_core::SETUP_PAUSED_FOR_LOGOUT_LINE);
                 println!("The verified extension build is installed and enabled. IBus activation has not started.");
                 println!("Next: log out of GNOME and log back in. Setup then finishes in WayExpand, or run `wayexpand setup` to finish it here. Nothing you have not already approved is changed without asking.");
                 if resume_marker_durability_uncertain {
@@ -3512,7 +3522,7 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
                 // complete, verified extension at the next login before the
                 // remaining IBus activation can proceed.
                 transaction.commit()?;
-                install_finish_setup_reopen();
+                install_finish_setup_reopen(already_resuming);
                 bail!("WX-GNOME-SESSION-RESTART-001: restart the GNOME session to continue setup");
             }
             crate::gnome_extension::SetupOutcome::Unavailable => {
