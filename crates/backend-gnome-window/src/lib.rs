@@ -133,6 +133,11 @@ pub enum GnomeWindowError {
     /// source for every confirming read.
     #[error("GNOME Shell did not keep the requested input source active long enough to confirm it; try again")]
     InputSourceActivationUnconfirmed,
+    /// A conditional activation needs the extension to vouch for user
+    /// switches, and right now it cannot: activating could override a
+    /// switch the user just made, so nothing was activated.
+    #[error("the WayExpand GNOME Shell extension cannot confirm right now that the input source was not switched by hand; nothing was activated")]
+    UserSwitchesUnverifiable,
     #[error("GNOME Shell restarted; the window tracker reconnects")]
     ShellRestarted,
     #[error("window tracking setup was cancelled")]
@@ -471,7 +476,7 @@ const USER_SWITCHED_ERROR: &str = "org.wayexpand.ShellWindowTracker1.Error.UserS
 /// too old for the switch protocol is refused before anything is requested:
 /// it could only activate unconditionally, with no deadline in Shell.
 pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), GnomeWindowError> {
-    activate(None, kind, id)
+    activate(None, kind, id, None)
 }
 
 /// For the GNOME e2e only: send one instance-fenced activation request
@@ -507,13 +512,29 @@ pub fn activate_input_source_in(
     kind: &str,
     id: &str,
 ) -> Result<(String, String), GnomeWindowError> {
-    activate(Some(context), kind, id)
+    activate(Some(context), kind, id, None)
+}
+
+/// As [`activate_input_source_in`], but only while `expected_current` is the
+/// active source. The user-switch counter is read before that source is
+/// checked and every request carries it, so Shell itself refuses the
+/// activation if the user switched at any moment after the check, not only
+/// during confirmation. An extension that cannot vouch for user switches
+/// gets no activation ([`GnomeWindowError::UserSwitchesUnverifiable`]).
+pub fn activate_input_source_in_if_current(
+    context: &ActivationContext,
+    kind: &str,
+    id: &str,
+    expected_current: (&str, &str),
+) -> Result<(String, String), GnomeWindowError> {
+    activate(Some(context), kind, id, Some(expected_current))
 }
 
 fn activate(
     context: Option<&ActivationContext>,
     kind: &str,
     id: &str,
+    expected_current: Option<(&str, &str)>,
 ) -> Result<(String, String), GnomeWindowError> {
     if !matches!(kind, "ibus" | "xkb") || id.is_empty() || id.len() > 256 {
         return Err(GnomeWindowError::InputSourceActivationFailed);
@@ -556,8 +577,21 @@ fn activate(
             return Err(GnomeWindowError::ExtensionReloaded);
         }
     }
+    // For a conditional activation, take the user-switch token first and
+    // only then confirm the expected source: the token then predates the
+    // check, and Shell refuses every request made with it once the user has
+    // switched since.
+    let mut fenced_token = match expected_current {
+        Some(_) => Some(
+            timing
+                .call(|remaining| read_user_switches(&activation_connection(remaining)?, &owner))?
+                .ok_or(GnomeWindowError::UserSwitchesUnverifiable)?,
+        ),
+        None => None,
+    };
     let previous = timing
         .call(|remaining| read_active_input_source(&activation_connection(remaining)?, &owner))?;
+    check_expected_current(&previous, expected_current)?;
     let requested = (kind.to_owned(), id.to_owned());
     confirm_activation(
         &requested,
@@ -652,12 +686,32 @@ fn activate(
             observe: |remaining| {
                 read_active_input_source(&activation_connection(remaining)?, &owner)
             },
-            user_switches: |remaining| {
-                read_user_switches(&activation_connection(remaining)?, &owner)
+            // The first read is the token taken before the expected-source
+            // check, when there is one; later reads are fresh.
+            user_switches: |remaining| match fenced_token.take() {
+                Some(token) => Ok(Some(token)),
+                None => read_user_switches(&activation_connection(remaining)?, &owner),
             },
         },
         timing,
     )
+}
+
+/// A conditional activation goes ahead only while the expected source is
+/// still the active one; another source is the user's choice and is kept.
+fn check_expected_current(
+    active: &(String, String),
+    expected_current: Option<(&str, &str)>,
+) -> Result<(), GnomeWindowError> {
+    match expected_current {
+        Some((kind, id)) if (active.0.as_str(), active.1.as_str()) != (kind, id) => {
+            Err(GnomeWindowError::InputSourceChangedDuringActivation(
+                active.0.clone(),
+                active.1.clone(),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The GNOME Shell instance and extension build that were checked able to
@@ -1562,6 +1616,19 @@ mod tests {
             Err(GnomeWindowError::InputSourceActivationReverted(_, _))
         ));
         assert_eq!(expected_seen, vec![None]);
+    }
+
+    #[test]
+    fn a_conditional_activation_keeps_a_source_the_user_switched_to() {
+        let active = ("xkb".to_owned(), "de".to_owned());
+        assert!(check_expected_current(&active, None).is_ok());
+        assert!(check_expected_current(&active, Some(("xkb", "de"))).is_ok());
+        match check_expected_current(&active, Some(("ibus", "wayexpand"))) {
+            Err(GnomeWindowError::InputSourceChangedDuringActivation(kind, id)) => {
+                assert_eq!((kind.as_str(), id.as_str()), ("xkb", "de"));
+            }
+            other => panic!("expected the user's source to be kept, got {other:?}"),
+        }
     }
 
     #[test]

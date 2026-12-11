@@ -14,8 +14,18 @@ OUTPUT_NAMES = ("integration", "kwin", "sway", "ibus", "gnome_extension", "x11",
 
 # Code whose correctness depends on thread and process interleavings: the
 # daemon's clipboard, recovery, output transactions and control socket, the
-# engine's transactions, and capture/output ownership in the backends. A PR
-# touching any of it gets the concurrent stress, seeded fault and soak jobs.
+# engine's transactions, capture/output ownership in the backends, the CLI's
+# and GUI's setup tasks and rollback, the action broker and its protocol, and
+# child-process supervision. Every package in ci.yml's rust-concurrency
+# matrix has its directory here (scripts/test-ci-change-scope.py checks it),
+# so a PR touching only that package still runs its stress tests. The GNOME
+# window backend is included because the CLI's setup and rollback drive its
+# timed input-source activation. A PR touching any of it gets the concurrent
+# stress, seeded fault and soak jobs.
+#
+# gnome-extension/ is deliberately absent: none of these jobs runs its
+# JavaScript. The gnome_extension output runs the GNOME Shell end-to-end job,
+# which exercises the extension's switch counter and activation fencing.
 CONCURRENCY_ROOTS = (
     "crates/daemon",
     "crates/core",
@@ -24,6 +34,15 @@ CONCURRENCY_ROOTS = (
     "crates/backend-input-method",
     "crates/backend-libei",
     "crates/backend-wlroots",
+    "crates/backend-selection",
+    "crates/backend-gnome-window",
+    "crates/cli",
+    "crates/gui",
+    "crates/ui",
+    "crates/action-broker",
+    "crates/broker-client",
+    "crates/broker-protocol",
+    "crates/process-supervisor",
 )
 CONCURRENCY_SCRIPTS = (
     "scripts/test-concurrency-faults.sh",

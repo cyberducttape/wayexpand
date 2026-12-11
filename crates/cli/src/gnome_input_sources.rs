@@ -192,18 +192,22 @@ impl Snapshot {
         Ok(())
     }
 
-    /// How to finish a rollback by hand, naming the previous source.
+    /// How to finish a rollback by hand, in the same order as the automatic
+    /// rollback: switch away first, then remove WayExpand. Sources are named
+    /// as GNOME shows them, and the stable problem ID lets front ends offer
+    /// to open the keyboard settings.
     fn manual_recovery(&self) -> String {
         let remove = if self.changes.source_added.attempted()
             && variant::wayexpand_index(&self.sources).is_none()
         {
-            "remove WayExpand from Settings > Keyboard > Input Sources, then "
+            ", then remove WayExpand under Settings > Keyboard > Input Sources"
         } else {
             ""
         };
         format!(
-            "to finish by hand, {remove}switch back to {}:{} with Super+Space or the keyboard menu in the top bar, and run `wayexpand doctor`",
-            self.active.kind, self.active.id
+            "[{}] to finish by hand, first switch to {} with Super+Space or the keyboard menu in the top bar{remove}, and run `wayexpand doctor`",
+            wayexpand_core::GNOME_INPUT_SOURCE_MANUAL_RECOVERY_ID,
+            display_name(&self.active)
         )
     }
 
@@ -243,9 +247,8 @@ impl Snapshot {
         if current_active != target_active {
             if let Err(error) = activate(&target_active, &current_active) {
                 bail!(
-                    "could not restore GNOME Shell's previous active input source ({}:{}): {error:#}; if WayExpand said its GNOME extension is outdated, log out and back in first; {}",
-                    target_active.kind,
-                    target_active.id,
+                    "could not switch back to {}: {error:#}; if WayExpand said its GNOME extension is outdated, log out and back in first; {}",
+                    display_name(&target_active),
                     self.manual_recovery()
                 );
             }
@@ -267,9 +270,8 @@ impl Snapshot {
             }
             if !plan.contains(&active) {
                 bail!(
-                    "GNOME's active input source ({}:{}) would be removed by rollback, so the source list was left alone; {}",
-                    active.kind,
-                    active.id,
+                    "the input source in use ({}) would be removed by rollback, so the source list was left alone; {}",
+                    display_name(&active),
                     self.manual_recovery()
                 );
             }
@@ -304,6 +306,72 @@ impl Snapshot {
         }
         Ok(())
     }
+}
+
+/// An input source as GNOME's keyboard menu names it: "WayExpand" for its
+/// own engine, the xkeyboard-config description for a layout (such as
+/// "German (no dead keys)"), and the plain identifier otherwise.
+pub(crate) fn display_name(source: &InputSource) -> String {
+    if source.kind == "ibus" && source.id == "wayexpand" {
+        return "WayExpand".to_owned();
+    }
+    if source.kind == "xkb" {
+        let description = [
+            "/usr/share/X11/xkb/rules/evdev.xml",
+            "/usr/share/X11/xkb/rules/base.xml",
+        ]
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+        .and_then(|rules| xkb_description(&rules, &source.id));
+        if let Some(description) = description {
+            return description;
+        }
+    }
+    format!("{} ({})", source.id, source.kind)
+}
+
+/// The description of an XKB layout ID (`de` or `de+nodeadkeys`) in an
+/// xkeyboard-config rules registry.
+fn xkb_description(rules: &str, id: &str) -> Option<String> {
+    let (layout, variant) = match id.split_once('+') {
+        Some((layout, variant)) => (layout, Some(variant)),
+        None => (id, None),
+    };
+    let item = |block: &str| -> Option<(String, String)> {
+        let config = block.split("</configItem>").next()?;
+        let field = |tag: &str| {
+            let start = config.find(&format!("<{tag}>"))? + tag.len() + 2;
+            let end = config[start..].find(&format!("</{tag}>"))? + start;
+            Some(config[start..end].trim().to_owned())
+        };
+        Some((field("name")?, field("description")?))
+    };
+    let unescape = |text: String| {
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+    };
+    for block in rules.split("<layout>").skip(1) {
+        let block = block.split("</layout>").next().unwrap_or(block);
+        let Some((name, description)) = item(block) else {
+            continue;
+        };
+        if name != layout {
+            continue;
+        }
+        let Some(variant) = variant else {
+            return Some(unescape(description));
+        };
+        return block
+            .split("<variant>")
+            .skip(1)
+            .filter_map(item)
+            .find(|(name, _)| name == variant)
+            .map(|(_, description)| unescape(description));
+    }
+    None
 }
 
 /// Build a rollback target without overriding a different source the user
@@ -362,26 +430,23 @@ pub(crate) fn sources_raw() -> Result<String> {
 /// Rollback's activation: through its own freshly verified GNOME Shell
 /// context (Shell owner, extension build and loaded instance, enforced by
 /// Shell in the request), and only while `expected_current` is still the
-/// active source. A source someone switched to meanwhile is left as chosen.
+/// active source. The user-switch counter is read before that check and
+/// Shell enforces it on the request, so a switch made at any moment after
+/// the check is left as chosen. When the extension cannot vouch for user
+/// switches, nothing is activated and the caller's manual recovery applies.
 pub(crate) fn rollback_activate(
     target: &InputSource,
     expected_current: &InputSource,
 ) -> Result<()> {
     let context = wayexpand_backend_gnome_window::ActivationContext::verify()
         .context("WayExpand cannot verify GNOME Shell for rollback")?;
-    let current = active_source()?;
-    if &current != expected_current {
-        bail!(
-            "the active input source changed to {}:{} during rollback; leaving it as chosen",
-            current.kind,
-            current.id
-        );
-    }
-    let actual = wayexpand_backend_gnome_window::activate_input_source_in(
+    let actual = wayexpand_backend_gnome_window::activate_input_source_in_if_current(
         &context,
         &target.kind,
         &target.id,
-    )?;
+        (&expected_current.kind, &expected_current.id),
+    )
+    .context("rollback left the current input source as it is")?;
     if actual != (target.kind.clone(), target.id.clone()) {
         bail!("GNOME Shell activated a different input source");
     }
@@ -729,8 +794,46 @@ mod tests {
             )
             .unwrap_err()
             .to_string();
-        assert!(error.contains("xkb:us"), "{error}");
-        assert!(error.contains("Input Sources"), "{error}");
+        assert!(
+            error.contains(&display_name(&source("xkb", "us"))),
+            "{error}"
+        );
+        assert!(!error.contains("xkb:us"), "{error}");
+        assert!(
+            error.contains(wayexpand_core::GNOME_INPUT_SOURCE_MANUAL_RECOVERY_ID),
+            "{error}"
+        );
+        // Same order as the automatic rollback: switch away, then remove.
+        let switch = error.find("first switch to").expect("switch step");
+        let remove = error.find("remove WayExpand").expect("remove step");
+        assert!(switch < remove, "{error}");
+    }
+
+    #[test]
+    fn layouts_are_named_as_gnome_shows_them() {
+        let rules = "<xkbConfigRegistry><layoutList>\
+            <layout><configItem><name>us</name><description>English (US)</description></configItem>\
+              <variantList><variant><configItem><name>intl</name><description>English (US, intl., with dead keys)</description></configItem></variant></variantList></layout>\
+            <layout><configItem><name>de</name><description>German</description></configItem>\
+              <variantList><variant><configItem><name>nodeadkeys</name><description>German (no dead keys)</description></configItem></variant></variantList></layout>\
+            <layout><configItem><name>ca</name><description>English &amp; French</description></configItem></layout>\
+            </layoutList></xkbConfigRegistry>";
+        assert_eq!(
+            xkb_description(rules, "us").as_deref(),
+            Some("English (US)")
+        );
+        assert_eq!(
+            xkb_description(rules, "de+nodeadkeys").as_deref(),
+            Some("German (no dead keys)")
+        );
+        assert_eq!(
+            xkb_description(rules, "ca").as_deref(),
+            Some("English & French")
+        );
+        assert_eq!(xkb_description(rules, "de+missing"), None);
+        assert_eq!(xkb_description(rules, "fr"), None);
+        assert_eq!(display_name(&source("ibus", "wayexpand")), "WayExpand");
+        assert_eq!(display_name(&source("ibus", "anthy")), "anthy (ibus)");
     }
 
     // With nothing journaled, rollback changes nothing at all.

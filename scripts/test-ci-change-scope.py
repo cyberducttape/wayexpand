@@ -32,12 +32,40 @@ class ChangeScopeTests(unittest.TestCase):
             "crates/core/src/engine/transaction.rs",
             "crates/backend-ibus/src/lib.rs",
             "crates/backend-evdev/src/lib.rs",
+            "crates/cli/src/gnome_input_sources.rs",
+            "crates/gui/src/app/setup.rs",
+            "crates/backend-gnome-window/src/lib.rs",
+            "crates/backend-selection/src/lib.rs",
+            "crates/action-broker/src/main.rs",
+            "crates/process-supervisor/src/lib.rs",
             "scripts/test-concurrency-faults.sh",
             "Cargo.lock",
         ):
             self.assertTrue(classifier.classify([path])["concurrency"], path)
-        for path in ("crates/gui/src/main.rs", "gnome-extension/x/extension.js", "docs/BACKENDS.md"):
-            self.assertFalse(classifier.classify([path])["concurrency"], path)
+        # The extension's JavaScript runs only in the GNOME Shell job.
+        extension = classifier.classify(["gnome-extension/x/extension.js"])
+        self.assertFalse(extension["concurrency"])
+        self.assertTrue(extension["gnome_extension"])
+        self.assertFalse(classifier.classify(["docs/BACKENDS.md"])["concurrency"])
+
+    def test_every_stress_matrix_package_is_a_concurrency_root(self):
+        root = Path(__file__).resolve().parent.parent
+        packages = {}
+        for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
+            for line in manifest.read_text(encoding="utf-8").splitlines():
+                if line.startswith("name"):
+                    packages[line.split("=", 1)[1].strip().strip('"')] = (
+                        f"crates/{manifest.parent.name}"
+                    )
+                    break
+        workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = workflow.split("\n  rust-concurrency:\n", 1)[1].split("\n  concurrency-fault-regressions:", 1)[0]
+        matrix = job.split("package:\n", 1)[1].split("\n    env:", 1)[0]
+        stressed = [line.strip()[2:] for line in matrix.splitlines() if line.strip().startswith("- ")]
+        self.assertTrue(stressed)
+        for package in stressed:
+            self.assertIn(package, packages, package)
+            self.assertIn(packages[package], classifier.CONCURRENCY_ROOTS, package)
 
     def test_shared_core_change_runs_all_desktop_regressions(self):
         result = classifier.classify(["crates/core/src/engine/matching.rs"])
