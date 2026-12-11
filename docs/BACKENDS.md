@@ -535,7 +535,14 @@ loaded in a session that has not logged in again since an upgrade, offers
 only an unconditional activation that Shell could still perform after
 WayExpand stopped waiting. WayExpand therefore refuses to switch the source
 through it, before requesting anything, and says to log out and back in so
-the installed extension is loaded. `wayexpand doctor` also reports a loaded
+the installed extension is loaded. An extension that speaks a newer switch
+protocol than WayExpand is refused too, with advice to update WayExpand
+instead. Setup verifies the Shell instance and extension build once, checks
+them again immediately before it changes GNOME's input-source list, and
+activates only through that same Shell, so a Shell or extension reload
+during setup stops it before anything changes. If rollback cannot switch
+back to the previous source, the error names that source and how to select
+it by hand. `wayexpand doctor` also reports a loaded
 extension that does not match the installed one.
 
 ## uinput output (opt-in)

@@ -31,9 +31,10 @@ impl Snapshot {
     }
 
     pub(crate) fn register_and_activate(rollback_snapshot: &mut Option<Snapshot>) -> Result<()> {
-        // An extension too old to switch sources safely is refused before
-        // anything is written, with the log-in-again advice in the error.
-        wayexpand_backend_gnome_window::check_input_source_switching()
+        // Bind the whole transaction to one verified Shell and extension
+        // build. An extension that cannot switch sources safely is refused
+        // before anything is written, with its remedy in the error.
+        let context = wayexpand_backend_gnome_window::ActivationContext::verify()
             .context("WayExpand cannot switch GNOME input sources yet")?;
         // Capture immediately before writing. The session may have switched
         // layouts or input sources while setup was refreshing IBus.
@@ -48,6 +49,11 @@ impl Snapshot {
         let previous_len = sources.len();
         variant::ensure_wayexpand_source(&mut sources);
         if sources.len() != previous_len {
+            // Immediately before the first change: still the same Shell and
+            // extension build.
+            context.revalidate().context(
+                "GNOME Shell or its WayExpand extension changed during setup; nothing was changed",
+            )?;
             set("sources", &variant::format_sources(&sources))?;
             sources = variant::parse_sources(
                 &get("sources").context("could not verify GNOME input-source registration")?,
@@ -59,10 +65,14 @@ impl Snapshot {
             bail!("GNOME did not retain the WayExpand IBus input source");
         }
 
-        let active = wayexpand_backend_gnome_window::activate_input_source("ibus", "wayexpand")
-            .context(
-                "GNOME Shell could not activate WayExpand through its live input-source manager",
-            )?;
+        let active = wayexpand_backend_gnome_window::activate_input_source_in(
+            &context,
+            "ibus",
+            "wayexpand",
+        )
+        .context(
+            "GNOME Shell could not activate WayExpand through its live input-source manager",
+        )?;
         if active != ("ibus".to_owned(), "wayexpand".to_owned()) {
             bail!(
                 "GNOME Shell did not report WayExpand as the active input source after activation"
@@ -101,7 +111,11 @@ impl Snapshot {
 
         // Switch away before removing a source that may currently be active.
         if current_active != target_active && !activate(&target_active) {
-            bail!("could not restore GNOME Shell's previous active input source");
+            bail!(
+                "could not restore GNOME Shell's previous active input source ({}:{}); switch to it yourself with Super+Space or the keyboard menu in the top bar, and if WayExpand said its GNOME extension is outdated, log out and back in first; then run `wayexpand doctor`",
+                target_active.kind,
+                target_active.id
+            );
         }
         if current_sources != restored_sources {
             let sources = variant::format_sources(&restored_sources);

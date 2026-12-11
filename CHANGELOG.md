@@ -4,6 +4,22 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- When organization policy drops one text of a recovery item, that text's
+  pending copy is cancelled at once but stays on the item until it ends. A
+  later discard of the remaining text still warns if that copy offered the
+  text.
+- Recovery copies withdrawn on expiry, eviction or a policy change that do
+  not confirm stopping in time are now watched until they end, without being
+  waited on again. `status` reports `recovery_withdrawals_unconfirmed` and
+  `recovery_withdrawals_untracked_total`, and `wayexpand doctor --json`
+  reports them under `daemon.recovery_withdrawals`.
+- GNOME setup binds the input-source change to one verified Shell instance
+  and extension build. It checks them again immediately before changing
+  GNOME's source list, and activates only through that Shell. A failed
+  rollback now names the source to restore by hand.
+- An extension with a newer switch protocol than WayExpand now gets "update
+  WayExpand" advice. Before, it got the "log out and back in" advice meant
+  for an old extension.
 - Setup now refuses to switch GNOME's input source through a loaded
   WayExpand extension that predates the switch protocol. That older
   extension can only activate unconditionally, with no deadline in Shell.

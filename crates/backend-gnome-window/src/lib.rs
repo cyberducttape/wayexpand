@@ -101,6 +101,10 @@ pub enum GnomeWindowError {
     /// Shell could not honour a deadline or leave a user's switch alone.
     #[error("the loaded WayExpand GNOME Shell extension is too old to switch input sources safely (it cannot enforce a deadline); log out and back in to load the installed version, then try again")]
     InputSourceSwitchProtocolOutdated,
+    /// The loaded extension speaks a newer switch protocol than this
+    /// WayExpand: logging in again does not help, updating WayExpand does.
+    #[error("the loaded WayExpand GNOME Shell extension speaks input-source switch protocol {0}, newer than this WayExpand ({INPUT_SOURCE_SWITCH_PROTOCOL}); update WayExpand so it matches the extension")]
+    InputSourceSwitchProtocolNewer(u32),
     /// GNOME has not registered the source yet, or its IBus connection or
     /// engine is not ready. Usually transient: trying again can succeed.
     #[error("GNOME Shell has not made the requested input source available yet ({0})")]
@@ -463,6 +467,26 @@ const USER_SWITCHED_ERROR: &str = "org.wayexpand.ShellWindowTracker1.Error.UserS
 /// too old for the switch protocol is refused before anything is requested:
 /// it could only activate unconditionally, with no deadline in Shell.
 pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), GnomeWindowError> {
+    activate(None, kind, id)
+}
+
+/// As [`activate_input_source`], but only through the Shell and extension
+/// build that `context` verified: if GNOME Shell was replaced since, it
+/// fails with [`GnomeWindowError::ShellRestarted`] before requesting
+/// anything.
+pub fn activate_input_source_in(
+    context: &ActivationContext,
+    kind: &str,
+    id: &str,
+) -> Result<(String, String), GnomeWindowError> {
+    activate(Some(context), kind, id)
+}
+
+fn activate(
+    context: Option<&ActivationContext>,
+    kind: &str,
+    id: &str,
+) -> Result<(String, String), GnomeWindowError> {
     if !matches!(kind, "ibus" | "xkb") || id.is_empty() || id.len() > 256 {
         return Err(GnomeWindowError::InputSourceActivationFailed);
     }
@@ -478,21 +502,19 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
     // it.
     let shell_deadline = shell_deadline_us(timing.deadline);
     let owner = timing.call(|remaining| shell_owner(&activation_connection(remaining)?))?;
+    if context.is_some_and(|context| context.owner != owner) {
+        return Err(GnomeWindowError::ShellRestarted);
+    }
     timing.call(|remaining| {
         input_source_control_version(&activation_connection(remaining)?, &owner)
     })?;
     // Trust the switch protocol only when the extension says it speaks it;
-    // never guess from which methods happen to exist.
-    let switch_protocol = timing.call(|remaining| {
+    // never guess from which methods happen to exist. An extension without
+    // it offers only an unconditional activation that Shell could perform
+    // after WayExpand stopped waiting, so it is refused.
+    timing.call(|remaining| {
         input_source_switch_protocol(&activation_connection(remaining)?, &owner)
     })?;
-    // An extension without the protocol offers only an unconditional
-    // activation that Shell could perform after WayExpand stopped waiting.
-    // Refuse instead: it is an older build still loaded after an upgrade,
-    // and logging in again loads the installed one.
-    if !switch_protocol {
-        return Err(GnomeWindowError::InputSourceSwitchProtocolOutdated);
-    }
     let previous = timing
         .call(|remaining| read_active_input_source(&activation_connection(remaining)?, &owner))?;
     let requested = (kind.to_owned(), id.to_owned());
@@ -560,17 +582,46 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
     )
 }
 
-/// Check, without changing anything, that the loaded extension can switch
-/// input sources safely (input-source control and the switch protocol), so
-/// setup can stop before it registers a source it could not then activate.
-pub fn check_input_source_switching() -> Result<(), GnomeWindowError> {
-    let connection = plain_connection()?;
-    let owner = shell_owner(&connection)?;
-    input_source_control_version(&connection, &owner)?;
-    if !input_source_switch_protocol(&connection, &owner)? {
-        return Err(GnomeWindowError::InputSourceSwitchProtocolOutdated);
+/// The GNOME Shell instance and extension build that were checked able to
+/// switch input sources safely. Setup takes one before changing GNOME's
+/// configuration, revalidates it immediately before each change, and
+/// activates only through it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivationContext {
+    owner: String,
+    build_identity: String,
+}
+
+impl ActivationContext {
+    /// Check, without changing anything, that the loaded extension can
+    /// switch input sources safely: input-source control, the switch
+    /// protocol, and a build identity.
+    pub fn verify() -> Result<Self, GnomeWindowError> {
+        let connection = plain_connection()?;
+        let owner = shell_owner(&connection)?;
+        input_source_control_version(&connection, &owner)?;
+        input_source_switch_protocol(&connection, &owner)?;
+        let build_identity = read_build_identity(&connection, &owner)?;
+        Ok(Self {
+            owner,
+            build_identity,
+        })
     }
-    Ok(())
+
+    /// Whether the same Shell and extension build are still in place and
+    /// still able to switch sources: run immediately before a change.
+    pub fn revalidate(&self) -> Result<(), GnomeWindowError> {
+        let current = Self::verify()?;
+        if current.owner != self.owner {
+            return Err(GnomeWindowError::ShellRestarted);
+        }
+        if current.build_identity != self.build_identity {
+            return Err(GnomeWindowError::BuildIdentityMismatch(
+                current.build_identity,
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A connection for one activation call. zbus fixes a connection's method
@@ -608,14 +659,14 @@ struct SwitchToken {
 /// The input-source switch protocol this WayExpand speaks.
 const INPUT_SOURCE_SWITCH_PROTOCOL: u32 = 1;
 
-/// Whether the extension speaks [`INPUT_SOURCE_SWITCH_PROTOCOL`]. An
-/// extension without the property predates it; one with another version is
-/// not used for it either. Either way activation is refused
-/// ([`GnomeWindowError::InputSourceSwitchProtocolOutdated`]).
+/// Check that the extension speaks [`INPUT_SOURCE_SWITCH_PROTOCOL`]. An
+/// extension without the property, or with an older version, is an older
+/// build still loaded (log in again); a newer version needs a newer
+/// WayExpand. Either way activation is refused.
 fn input_source_switch_protocol(
     connection: &Connection,
     owner: &str,
-) -> Result<bool, GnomeWindowError> {
+) -> Result<(), GnomeWindowError> {
     let reply = match connection.call_method(
         Some(owner),
         TRACKER_PATH,
@@ -624,18 +675,30 @@ fn input_source_switch_protocol(
         &(TRACKER_IFACE, "InputSourceSwitchProtocol"),
     ) {
         Ok(reply) => reply,
-        Err(error) if is_missing_object(&error) => return Ok(false),
-        Err(error) => return Err(GnomeWindowError::DBus(error)),
+        Err(error) if is_missing_object(&error) => {
+            return Err(GnomeWindowError::InputSourceSwitchProtocolOutdated)
+        }
+        Err(error) => return Err(activation_call_error(error)),
     };
     if reply.header().sender().map(|name| name.as_str()) != Some(owner) {
         return Err(GnomeWindowError::ShellRestarted);
     }
-    Ok(reply
+    let version = reply
         .body()
         .deserialize::<OwnedValue>()
         .ok()
-        .and_then(|value| u32::try_from(value).ok())
-        == Some(INPUT_SOURCE_SWITCH_PROTOCOL))
+        .and_then(|value| u32::try_from(value).ok());
+    switch_protocol_verdict(version)
+}
+
+fn switch_protocol_verdict(version: Option<u32>) -> Result<(), GnomeWindowError> {
+    match version {
+        Some(INPUT_SOURCE_SWITCH_PROTOCOL) => Ok(()),
+        Some(newer) if newer > INPUT_SOURCE_SWITCH_PROTOCOL => {
+            Err(GnomeWindowError::InputSourceSwitchProtocolNewer(newer))
+        }
+        _ => Err(GnomeWindowError::InputSourceSwitchProtocolOutdated),
+    }
 }
 
 /// The user-switch token, or `None` when the extension cannot vouch for
@@ -1401,6 +1464,28 @@ mod tests {
             other => panic!("expected the user's switch to be left alone, got {other:?}"),
         }
         assert_eq!(requests, 1, "the activation is not requested again");
+    }
+
+    #[test]
+    fn switch_protocol_mismatches_get_distinct_remedies() {
+        // WE-1211-32: an old extension needs a new login; a newer one needs
+        // a newer WayExpand. Neither may fall back to unfenced activation.
+        assert!(switch_protocol_verdict(Some(INPUT_SOURCE_SWITCH_PROTOCOL)).is_ok());
+        for old in [None, Some(0)] {
+            assert!(matches!(
+                switch_protocol_verdict(old),
+                Err(GnomeWindowError::InputSourceSwitchProtocolOutdated)
+            ));
+        }
+        match switch_protocol_verdict(Some(INPUT_SOURCE_SWITCH_PROTOCOL + 1)) {
+            Err(error @ GnomeWindowError::InputSourceSwitchProtocolNewer(_)) => {
+                assert!(error.to_string().contains("update WayExpand"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(GnomeWindowError::InputSourceSwitchProtocolOutdated
+            .to_string()
+            .contains("log out and back in"));
     }
 
     #[test]

@@ -120,6 +120,8 @@
     "output_health": "string",
     "output_uncertain_total": "integer",
     "output_retiring_workers": "integer",
+    "recovery_withdrawals_unconfirmed": "integer",
+    "recovery_withdrawals_untracked_total": "integer",
     "output_stalled_ms": "integer",
     "insertion_assurance": "string",
     "replacement_assurance": "string",
