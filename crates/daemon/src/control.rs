@@ -913,19 +913,18 @@ fn recovery_request(command: &str) -> Option<String> {
             // Discarding cancels and erases: an export still pending for a
             // discarded text is withdrawn, and the reply says whether that
             // was confirmed.
+            // All are cancelled at once; the wait for confirmation is
+            // bounded in total. Withdrawing stops WayExpand offering a
+            // text, but cannot erase a copy a clipboard manager already
+            // took: `copies_already_offered` counts copies that had
+            // offered the text before they were stopped.
             let (discarded, tickets) = crate::recovery::discard(id);
-            let (mut withdrawn, mut unconfirmed) = (0, 0);
-            for ticket in tickets {
-                match crate::clipboard::withdraw_copy(ticket, crate::recovery::WITHDRAW_WAIT) {
-                    crate::clipboard::Withdrawal::Cancelled => withdrawn += 1,
-                    crate::clipboard::Withdrawal::NotRunning => {}
-                    crate::clipboard::Withdrawal::Unconfirmed => unconfirmed += 1,
-                }
-            }
+            let summary = crate::clipboard::withdraw_all(&tickets, crate::recovery::WITHDRAW_WAIT);
             serde_json::json!({
                 "discarded": discarded,
-                "copies_withdrawn": withdrawn,
-                "copies_unconfirmed": unconfirmed,
+                "copies_withdrawn": summary.withdrawn,
+                "copies_unconfirmed": summary.unconfirmed,
+                "copies_already_offered": summary.offered,
             })
         }
         _ => return Some("{\"error\":\"usage\"}\n".to_owned()),
