@@ -149,6 +149,14 @@ fn print_human(action: &str, value: &serde_json::Value) {
                     .any(|state| *state == "pending")
                 {
                     " · copy pending".to_owned()
+                } else if let Some(reason) = item["copy_failure"].as_str().filter(|_| {
+                    [&item["snippet_copy"], &item["trigger_copy"]]
+                        .iter()
+                        .any(|state| *state == "unconfirmed")
+                }) {
+                    format!(
+                        " · copy not confirmed: {reason} (retrying or discarding stops it first)"
+                    )
                 } else if let Some(reason) = item["copy_failure"].as_str() {
                     format!(" · last copy failed: {reason}")
                 } else {

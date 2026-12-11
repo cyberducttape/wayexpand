@@ -504,7 +504,8 @@ impl CopyTicket {
         self.0.finished.notify_all();
     }
 
-    fn is_done(&self) -> bool {
+    /// Whether the request is gone: no session offers its text any more.
+    pub(crate) fn is_done(&self) -> bool {
         *self.0.done.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -540,6 +541,25 @@ struct TicketDone(CopyTicket);
 impl Drop for TicketDone {
     fn drop(&mut self) {
         self.0.finish();
+    }
+}
+
+#[cfg(test)]
+impl CopyTicket {
+    /// A ticket whose request is already gone, as after a session exited.
+    pub(crate) fn finished_for_test() -> Self {
+        let ticket = Self::new().unwrap();
+        ticket.finish();
+        ticket
+    }
+
+    pub(crate) fn is_cancelled_for_test(&self) -> bool {
+        self.0.cancellation.is_cancelled()
+    }
+
+    /// End the request, as its session exiting does.
+    pub(crate) fn finish_for_test(&self) {
+        self.finish();
     }
 }
 
@@ -679,6 +699,10 @@ impl CopyRequest {
 pub(super) struct CopyCancellation {
     cancelled: Arc<AtomicBool>,
     offered: Arc<AtomicBool>,
+    /// Serializes [`Self::cancel`] with [`Self::try_offer`], so exactly one
+    /// of them wins: a cancelled copy is never offered, and a cancellation
+    /// that comes after the offer knows it.
+    decision: Arc<Mutex<()>>,
     waker: crate::waker::Waker,
 }
 
@@ -687,13 +711,25 @@ impl CopyCancellation {
         Ok(Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             offered: Arc::new(AtomicBool::new(false)),
+            decision: Arc::new(Mutex::new(())),
             waker: crate::waker::Waker::new()?,
         })
     }
 
-    /// Record that the text is about to be offered to other clients.
-    pub(super) fn mark_offered(&self) {
+    /// Decide, atomically with any cancellation, that the text may be
+    /// offered to other clients. `false` means it was cancelled first and
+    /// must never be published; `true` means any later cancellation will be
+    /// reported as coming after the offer.
+    pub(super) fn try_offer(&self) -> bool {
+        let _decision = self
+            .decision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
         self.offered.store(true, Ordering::Release);
+        true
     }
 
     fn was_offered(&self) -> bool {
@@ -701,7 +737,13 @@ impl CopyCancellation {
     }
 
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        {
+            let _decision = self
+                .decision
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.cancelled.store(true, Ordering::Release);
+        }
         self.waker.wake();
     }
 
@@ -1402,6 +1444,46 @@ fn clipboard_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_and_offer_are_decided_once() {
+        // WE-1211-09: a session's "may I publish?" and a withdrawal are one
+        // decision. Cancelled first: the offer is refused. Offered first:
+        // the withdrawal sees it was offered.
+        let ticket = CopyTicket::new().unwrap();
+        ticket.0.cancellation.cancel();
+        assert!(!ticket.0.cancellation.try_offer());
+        assert!(!ticket.was_offered());
+
+        let ticket = CopyTicket::new().unwrap();
+        assert!(ticket.0.cancellation.try_offer());
+        assert_eq!(
+            withdraw_copy(&ticket, Duration::ZERO),
+            Withdrawal::Unconfirmed
+        );
+        assert!(ticket.was_offered(), "a later withdrawal knows");
+
+        // Racing, the two always agree on who won.
+        for _ in 0..500 {
+            let ticket = CopyTicket::new().unwrap();
+            let cancellation = ticket.0.cancellation.clone();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let worker_start = Arc::clone(&start);
+            let worker = std::thread::spawn(move || {
+                worker_start.wait();
+                cancellation.try_offer()
+            });
+            start.wait();
+            ticket.0.cancellation.cancel();
+            let offered_after_cancel = ticket.was_offered();
+            let published = worker.join().unwrap();
+            if published {
+                assert!(ticket.was_offered());
+            } else {
+                assert!(!offered_after_cancel && !ticket.was_offered());
+            }
+        }
+    }
 
     // WE-1211-03: a copy withdrawn before it was dispatched (a discard that
     // won the race against the export) is dropped by the supervisor and

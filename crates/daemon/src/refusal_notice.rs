@@ -1093,10 +1093,12 @@ mod tests {
                 crate::clipboard::CopyResult::Failed("clipboard unavailable"),
             ),
         ] {
+            // As for a real session, the ticket is done once the result
+            // is in: a failure is then final.
             let crate::recovery::CopyStart::Started(op) = crate::recovery::begin_copy(
                 id,
                 Part::Snippet,
-                crate::clipboard::CopyTicket::new().unwrap(),
+                crate::clipboard::CopyTicket::finished_for_test(),
             ) else {
                 panic!("a copy should start");
             };

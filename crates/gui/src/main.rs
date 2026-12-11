@@ -579,6 +579,9 @@ struct GuiApp {
     runtime_receiver: Option<mpsc::Receiver<runtime::Completion>>,
     /// Items the service keeps for `wayexpand recovery`, without text.
     recovery_items: Vec<serde_json::Value>,
+    /// The service run the shown items came from; sent back with copy and
+    /// discard so IDs from before a restart cannot reach other items.
+    recovery_instance: Option<String>,
     /// Why this session can never copy recovery text, from `recovery-status`.
     recovery_export_unavailable: Option<String>,
     /// Why the clipboard is unreachable right now (copies may still work later).
@@ -1165,6 +1168,7 @@ impl GuiApp {
             runtime_sender: None,
             runtime_receiver: None,
             recovery_items: Vec::new(),
+            recovery_instance: None,
             recovery_export_unavailable: None,
             recovery_export_temporary: None,
             recovery_refresh_at: None,

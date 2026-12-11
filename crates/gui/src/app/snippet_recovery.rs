@@ -28,6 +28,7 @@ impl GuiApp {
                 // An older or stopped service: show nothing rather than a
                 // stale list.
                 self.recovery_items.clear();
+                self.recovery_instance = None;
                 self.recovery_export_unavailable = None;
                 self.recovery_export_temporary = None;
                 return;
@@ -39,6 +40,7 @@ impl GuiApp {
         };
         if command == "recovery-status" {
             self.recovery_items = value["items"].as_array().cloned().unwrap_or_default();
+            self.recovery_instance = value["instance"].as_str().map(str::to_owned);
             self.recovery_status_at = Some(Instant::now());
             let export = &value["clipboard_export"];
             let reason = || export["reason"].as_str().unwrap_or("unknown").to_owned();
@@ -54,7 +56,22 @@ impl GuiApp {
             self.recovery_export_temporary = (state == "temporarily-unavailable").then(reason);
             return;
         }
-        if command.starts_with("recovery-copy") {
+        if value["error"] == "stale-instance" {
+            self.status = Status::warning(self.strings.snippet_recovery_stale());
+        } else if command.starts_with("recovery-discard") {
+            let unconfirmed = value["copies_unconfirmed"].as_u64().unwrap_or(0);
+            let offered = value["copies_already_offered"].as_u64().unwrap_or(0);
+            self.status = if unconfirmed > 0 {
+                Status::warning(
+                    self.strings
+                        .snippet_recovery_discard_unconfirmed(unconfirmed),
+                )
+            } else if offered > 0 {
+                Status::warning(self.strings.snippet_recovery_discard_offered())
+            } else {
+                Status::success(self.strings.snippet_recovery_discarded())
+            };
+        } else if command.starts_with("recovery-copy") {
             self.status = match value["result"].as_str() {
                 Some("copied") => Status::success(self.strings.snippet_recovery_copied()),
                 Some("pending") => Status::warning(self.strings.snippet_recovery_pending()),
@@ -129,7 +146,7 @@ impl GuiApp {
                                     egui::Button::new(self.strings.snippet_recovery_copy_pending()),
                                 );
                             }
-                            "failed" => {
+                            "failed" | "unconfirmed" => {
                                 if ui.button(self.strings.snippet_recovery_retry()).clicked() {
                                     command = Some(format!("recovery-copy {part} {id}"));
                                 }
@@ -146,15 +163,24 @@ impl GuiApp {
                     }
                 });
                 if let Some(failure) = item["copy_failure"].as_str() {
-                    ui.label(
-                        RichText::new(self.strings.snippet_recovery_last_failed(failure))
-                            .color(palette.muted),
-                    );
+                    let unconfirmed = ["snippet_copy", "trigger_copy"]
+                        .iter()
+                        .any(|key| item[*key] == "unconfirmed");
+                    let text = if unconfirmed {
+                        self.strings.snippet_recovery_last_unconfirmed(failure)
+                    } else {
+                        self.strings.snippet_recovery_last_failed(failure)
+                    };
+                    ui.label(RichText::new(text).color(palette.muted));
                 }
             }
         });
         ui.add_space(8.0);
         if let Some(command) = command {
+            let command = match &self.recovery_instance {
+                Some(instance) => format!("{command} instance={instance}"),
+                None => command,
+            };
             self.request_recovery(command);
         }
         // Ask the service again each second while a copy is pending, and

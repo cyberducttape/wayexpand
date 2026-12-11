@@ -6514,6 +6514,72 @@ fn snippet_list_route_verdicts_follow_the_daemons_output_route() {
 }
 
 #[test]
+fn snippet_recovery_discards_report_their_outcome_and_name_the_service_run() {
+    // WE-1211-13: the discard result is shown, including copies that did
+    // not confirm stopping or had already offered the text. WE-1211-11: the
+    // shown list's service run is remembered, and a refusal because the
+    // service restarted says so.
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-recovery-discard-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.finish_recovery(
+        "recovery-status",
+        Ok(
+            serde_json::json!({"items": [{"id": 1, "reason": "character", "snippet": true}],
+            "instance": "run-a"}),
+        ),
+    );
+    assert_eq!(app.recovery_instance.as_deref(), Some("run-a"));
+    let discard = |copies: serde_json::Value| {
+        let mut reply = serde_json::json!({"discarded": 1, "copies_withdrawn": 0,
+            "copies_unconfirmed": 0, "copies_already_offered": 0});
+        for (key, value) in copies.as_object().unwrap() {
+            reply[key] = value.clone();
+        }
+        reply
+    };
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(serde_json::json!({}))),
+    );
+    assert!(app.status.is_success());
+    assert_eq!(app.status.text(), app.strings.snippet_recovery_discarded());
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(
+            serde_json::json!({"copies_withdrawn": 1, "copies_already_offered": 1}),
+        )),
+    );
+    assert!(!app.status.is_success() && !app.status.is_error());
+    assert_eq!(
+        app.status.text(),
+        app.strings.snippet_recovery_discard_offered()
+    );
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(serde_json::json!({"copies_unconfirmed": 2}))),
+    );
+    assert_eq!(
+        app.status.text(),
+        app.strings.snippet_recovery_discard_unconfirmed(2)
+    );
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(serde_json::json!({"discarded": 0, "error": "stale-instance"})),
+    );
+    assert_eq!(app.status.text(), app.strings.snippet_recovery_stale());
+    app.finish_recovery(
+        "recovery-copy snippet 1 instance=run-a",
+        Ok(serde_json::json!({"result": "unavailable", "error": "stale-instance"})),
+    );
+    assert_eq!(app.status.text(), app.strings.snippet_recovery_stale());
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
 fn snippet_recovery_completions_update_the_list_and_status() {
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-recovery-{}.toml",

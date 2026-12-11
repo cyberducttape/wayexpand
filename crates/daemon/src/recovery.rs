@@ -34,6 +34,34 @@ use wayexpand_core::{clipboard_action_allowed, ClipboardAction, ClipboardContent
 use zeroize::Zeroizing;
 
 pub(crate) const RECOVERY_WINDOW: Duration = Duration::from_secs(600);
+
+/// This daemon run's recovery instance: random, never reused by a later
+/// run. Item IDs start again at 1 after a restart, so a client that shows
+/// items sends this back with its copy or discard and is refused, instead
+/// of acting on a different item that happens to have the same ID.
+pub(crate) fn instance() -> &'static str {
+    static INSTANCE: OnceLock<String> = OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        let mut bytes = [0u8; 16];
+        let random = std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut bytes));
+        if random.is_err() {
+            // Unique per run even then: this process at this instant.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            bytes[..8].copy_from_slice(&(now as u64).to_le_bytes());
+            bytes[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+        }
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    })
+}
+
+/// Whether a client's `instance=` token (if it sent one) names this run.
+pub(crate) fn instance_matches(token: Option<&str>) -> bool {
+    token.is_none_or(|token| token == instance())
+}
 pub(crate) const MAX_ITEMS: usize = 3;
 /// How often the sweeper re-reads organization policy while texts are held.
 pub(crate) const POLICY_RECHECK: Duration = Duration::from_secs(30);
@@ -52,7 +80,17 @@ pub(crate) enum CopyState {
     /// `ticket` withdraws the export if the text is dropped meanwhile; it
     /// is recorded before the export is dispatched.
     Pending { op: u64, ticket: Option<CopyTicket> },
-    /// Operation `op` failed or never confirmed; the text is kept.
+    /// Operation `op` reported no success (`reason`), but its clipboard
+    /// session has not been seen to stop: not knowing the result is not
+    /// knowing it stopped. The text is kept and `ticket` is kept with it,
+    /// so a discard, expiry or retry still withdraws that session. Once the
+    /// session is known to have ended, this reads as [`Self::Failed`].
+    Unconfirmed {
+        op: u64,
+        reason: &'static str,
+        ticket: CopyTicket,
+    },
+    /// Operation `op` failed and its session has ended; the text is kept.
     Failed { op: u64, reason: &'static str },
 }
 
@@ -61,7 +99,33 @@ impl CopyState {
         match self {
             Self::Idle => "idle",
             Self::Pending { .. } => "pending",
+            Self::Unconfirmed { .. } => "unconfirmed",
             Self::Failed { .. } => "failed",
+        }
+    }
+
+    /// The cancellation handle of a session that may still be running.
+    fn ticket(&self) -> Option<&CopyTicket> {
+        match self {
+            Self::Pending { ticket, .. } => ticket.as_ref(),
+            Self::Unconfirmed { ticket, .. } => Some(ticket),
+            _ => None,
+        }
+    }
+
+    fn failure(&self) -> Option<&'static str> {
+        match self {
+            Self::Unconfirmed { reason, .. } | Self::Failed { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// An unconfirmed copy whose session has since ended is a failed one.
+    fn settle(&mut self) {
+        if let Self::Unconfirmed { op, reason, ticket } = self {
+            if ticket.is_done() {
+                *self = Self::Failed { op: *op, reason };
+            }
         }
     }
 }
@@ -126,14 +190,12 @@ impl Item {
         }
     }
 
-    /// The tickets of exports still pending for this item's texts.
+    /// The tickets of exports that may still be running for this item's
+    /// texts: pending, or unconfirmed.
     fn pending_tickets(&self) -> impl Iterator<Item = CopyTicket> + '_ {
         [&self.snippet_copy, &self.trigger_copy]
             .into_iter()
-            .filter_map(|state| match state {
-                CopyState::Pending { ticket, .. } => ticket.clone(),
-                _ => None,
-            })
+            .filter_map(|state| state.ticket().cloned())
     }
 
     /// Drop one text, returning its pending export's ticket, if any.
@@ -142,10 +204,7 @@ impl Item {
             Part::Snippet => self.snippet = None,
             Part::Trigger => self.trigger = None,
         }
-        match std::mem::take(self.copy_state_mut(part)) {
-            CopyState::Pending { ticket, .. } => ticket,
-            _ => None,
-        }
+        std::mem::take(self.copy_state_mut(part)).ticket().cloned()
     }
 
     fn copy_state_mut(&mut self, part: Part) -> &mut CopyState {
@@ -280,7 +339,7 @@ fn store() -> MutexGuard<'static, Store> {
 fn sweep<P, W>(shared: &Shared, recheck: Duration, export_check: P, withdraw: W) -> !
 where
     P: Fn() -> Box<dyn Fn(ClipboardContentClass) -> bool>,
-    W: Fn(CopyTicket),
+    W: Fn(&[CopyTicket]),
 {
     loop {
         let held = {
@@ -295,10 +354,11 @@ where
         }
         // A text dropped while its copy was pending (expired, no longer
         // allowed, evicted) must not reach the clipboard late: withdraw
-        // its export, outside the lock.
+        // its export, outside the lock. All are cancelled at once, before
+        // any wait, so a slow one cannot delay the others.
         let tickets = std::mem::take(&mut shared.lock().to_withdraw);
-        for ticket in tickets {
-            withdraw(ticket);
+        if !tickets.is_empty() {
+            withdraw(&tickets);
         }
         let mut store = shared.lock();
         let now = Instant::now();
@@ -355,8 +415,8 @@ fn ensure_sweeper() {
         std::thread::Builder::new()
             .name("wayexpand-recovery-sweep".into())
             .spawn(|| {
-                sweep(&SHARED, POLICY_RECHECK, organization_export_check, |ticket| {
-                    let _ = crate::clipboard::withdraw_copy(&ticket, WITHDRAW_WAIT);
+                sweep(&SHARED, POLICY_RECHECK, organization_export_check, |tickets| {
+                    let _ = crate::clipboard::withdraw_all(tickets, WITHDRAW_WAIT);
                 })
             })
             .map_err(|error| {
@@ -463,8 +523,16 @@ pub(crate) fn begin_copy(id: u64, part: Part, ticket: CopyTicket) -> CopyStart {
     if item.part(part).is_none() {
         return CopyStart::Gone;
     }
-    if let CopyState::Pending { op, .. } = *item.copy_state_mut(part) {
-        return CopyStart::AlreadyPending(op);
+    let state = item.copy_state_mut(part);
+    state.settle();
+    match state {
+        CopyState::Pending { op, .. } => return CopyStart::AlreadyPending(*op),
+        // Retrying while an earlier session may still be running: stop
+        // that one first (cancelling never blocks), so two never race.
+        CopyState::Unconfirmed { ticket, .. } => {
+            let _ = crate::clipboard::withdraw_copy(ticket, Duration::ZERO);
+        }
+        CopyState::Idle | CopyState::Failed { .. } => {}
     }
     *item.copy_state_mut(part) = CopyState::Pending {
         op: next,
@@ -475,7 +543,8 @@ pub(crate) fn begin_copy(id: u64, part: Part, ticket: CopyTicket) -> CopyStart {
 }
 
 /// Record how copy operation `op` ended: success wipes the text, failure
-/// marks it failed and keeps it. Ignored unless `op` is still the latest
+/// keeps it and marks it failed, or unconfirmed while its session has not
+/// been seen to stop. Ignored unless `op` is still the latest
 /// operation on that text (a newer copy started since, or the text is
 /// gone). Returns whether it was recorded.
 pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'static str>) -> bool {
@@ -496,7 +565,18 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
             *item.copy_state_mut(part) = CopyState::Idle;
             store.items.retain(|item| !item.is_empty());
         }
-        Err(reason) => *item.copy_state_mut(part) = CopyState::Failed { op, reason },
+        Err(reason) => {
+            let state = item.copy_state_mut(part);
+            *state = match std::mem::take(state) {
+                // No result is not proof the session stopped: keep its
+                // ticket until it is known to have ended.
+                CopyState::Pending {
+                    ticket: Some(ticket),
+                    ..
+                } if !ticket.is_done() => CopyState::Unconfirmed { op, reason, ticket },
+                _ => CopyState::Failed { op, reason },
+            };
+        }
     }
     true
 }
@@ -522,6 +602,10 @@ pub(crate) fn discard(id: Option<u64>) -> (usize, Vec<CopyTicket>) {
 pub(crate) fn status_json(now: Instant) -> serde_json::Value {
     let mut store = store();
     store.expire(now);
+    for item in &mut store.items {
+        item.snippet_copy.settle();
+        item.trigger_copy.settle();
+    }
     let items = store
         .items
         .iter()
@@ -529,10 +613,7 @@ pub(crate) fn status_json(now: Instant) -> serde_json::Value {
         .map(|item| {
             let failure = [&item.snippet_copy, &item.trigger_copy]
                 .into_iter()
-                .find_map(|state| match state {
-                    CopyState::Failed { reason, .. } => Some(*reason),
-                    _ => None,
-                });
+                .find_map(CopyState::failure);
             serde_json::json!({
                 "id": item.id,
                 "reason": item.reason,
@@ -552,6 +633,7 @@ pub(crate) fn status_json(now: Instant) -> serde_json::Value {
         "max_items": MAX_ITEMS,
         "persisted": false,
         "timed_eviction": true,
+        "instance": instance(),
     })
 }
 
@@ -687,7 +769,7 @@ mod tests {
                     let allowed = ALLOWED.load(std::sync::atomic::Ordering::SeqCst);
                     Box::new(move |_| allowed)
                 },
-                |ticket| WITHDRAWN.lock().unwrap().push(ticket),
+                |tickets| WITHDRAWN.lock().unwrap().extend_from_slice(tickets),
             )
         });
         let id = keep(shared, "pending at expiry", Duration::from_millis(150));
@@ -742,6 +824,63 @@ mod tests {
         assert_eq!(held_after_sweep(shared, 0), Vec::<u64>::new());
     }
 
+    // WE-1211-10: a copy whose result never came is unconfirmed, not
+    // failed: its ticket is kept, so discarding or retrying still withdraws
+    // the session, which may yet publish. It reads as failed only once the
+    // session is known to have ended.
+    #[test]
+    fn an_unconfirmed_copy_keeps_its_ticket_until_its_session_ends() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let id = store
+            .record("character", text("secret"), None, now, RECOVERY_WINDOW)
+            .unwrap();
+        let running = ticket();
+        store.items[0].snippet_copy = CopyState::Pending {
+            op: 1,
+            ticket: Some(running.clone()),
+        };
+        // finish_copy's rule, applied to this private store.
+        let item = &mut store.items[0];
+        let state = std::mem::take(&mut item.snippet_copy);
+        item.snippet_copy = match state {
+            CopyState::Pending {
+                ticket: Some(ticket),
+                ..
+            } if !ticket.is_done() => CopyState::Unconfirmed {
+                op: 1,
+                reason: "not confirmed",
+                ticket,
+            },
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(item.snippet_copy.as_str(), "unconfirmed");
+        assert_eq!(
+            item.pending_tickets().collect::<Vec<_>>(),
+            vec![running.clone()]
+        );
+        // Expiry hands the ticket to the sweeper for withdrawal.
+        store.expire(now + RECOVERY_WINDOW);
+        assert_eq!(store.to_withdraw, vec![running.clone()], "{id}");
+        // Once the session ends, the state settles to failed.
+        let mut state = CopyState::Unconfirmed {
+            op: 1,
+            reason: "not confirmed",
+            ticket: running.clone(),
+        };
+        state.settle();
+        assert_eq!(state.as_str(), "unconfirmed");
+        running.finish_for_test();
+        state.settle();
+        assert_eq!(
+            state,
+            CopyState::Failed {
+                op: 1,
+                reason: "not confirmed"
+            }
+        );
+    }
+
     // The store is process-global; one test exercises it end to end so
     // parallel tests cannot interleave.
     #[test]
@@ -789,7 +928,9 @@ mod tests {
         assert!(!status.contains("snippet one"));
 
         // Copy states are reported, and only for texts the item holds.
-        let CopyStart::Started(first) = begin_copy(refused, Part::Snippet, ticket()) else {
+        let first_ticket = ticket();
+        let CopyStart::Started(first) = begin_copy(refused, Part::Snippet, first_ticket.clone())
+        else {
             panic!("a copy should start");
         };
         assert_eq!(
@@ -810,9 +951,21 @@ mod tests {
         // Once it failed, a retry is a new operation, and the first one's
         // late outcome, success or failure, is ignored.
         assert!(finish_copy(refused, Part::Snippet, first, Err("timed out")));
-        let CopyStart::Started(second) = begin_copy(refused, Part::Snippet, ticket()) else {
+        assert_eq!(
+            status_json(now)["items"][0]["snippet_copy"],
+            "unconfirmed",
+            "its session was never seen to stop"
+        );
+        // (Its session is known to have exited, so a failure is final.)
+        let CopyStart::Started(second) =
+            begin_copy(refused, Part::Snippet, CopyTicket::finished_for_test())
+        else {
             panic!("a retry should start");
         };
+        assert!(
+            first_ticket.is_cancelled_for_test(),
+            "the retry stopped the unconfirmed session first"
+        );
         assert_ne!(first, second);
         assert!(!finish_copy(
             refused,
