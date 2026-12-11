@@ -192,7 +192,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run tests (locked, debug)
@@ -306,7 +306,7 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Run concurrent tests repeatedly
         shell: bash
         run: |
@@ -331,7 +331,7 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Run seeded snapshot races and injected failure cases
         run: bash scripts/test-concurrency-faults.sh
 
@@ -349,7 +349,7 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Soak the daemon with typing, reloads, and control requests
         env:
           SOAK_REPORT_DIR: ${{ runner.temp }}/wayexpand-soak
@@ -389,7 +389,7 @@ jobs:
           toolchain: 1.92.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Verify selected MSRV toolchain
         run: rustc +1.92.0 --version && cargo +1.92.0 --version
       - name: Check workspace at MSRV
@@ -409,7 +409,7 @@ jobs:
         with:
           toolchain: 1.96.0
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Record the checked-out source identity
         run: printf 'WAYEXPAND_BUILD_SHA=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - name: Create git archive (simulate release tarball)
@@ -451,7 +451,7 @@ jobs:
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
       - name: Install ShellCheck and supported shell interpreters
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fish zsh shellcheck && shellcheck --version
+        run: sh scripts/ci-apt-install.sh --no-install-recommends fish zsh shellcheck && shellcheck --version
       - name: ShellCheck scripts
         run: shellcheck scripts/*.sh crates/cli/integrations/wayexpand.bash
       - name: Verify daemon soak environment isolation
@@ -561,7 +561,7 @@ jobs:
             bash scripts/check-commit-identity.sh --allow-dependabot --allow-web-merges 'HEAD^!'
           fi
       - name: Install metadata validators
-        run: sudo apt-get update && sudo apt-get install -y appstream desktop-file-utils libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh appstream desktop-file-utils libwayland-dev libxkbcommon-dev pkg-config
       - name: Validate desktop metadata
         run: |
           appstreamcli validate --no-net io.github.cyberducttape.WayExpand.metainfo.xml
@@ -592,7 +592,7 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Install Ansible for generated role regression
         run: |
           python3 -m venv "$RUNNER_TEMP/wayexpand-ansible"
@@ -667,8 +667,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install headless compositor dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sh scripts/ci-apt-install.sh --no-install-recommends \
             dbus-daemon jq konsole kwin-common kwin-wayland libglib2.0-bin \
             libwayland-dev libxkbcommon-dev pkg-config qt6-wayland wl-clipboard
       - name: Install pinned Chrome for browser insertion tests
@@ -735,7 +734,7 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install headless compositor dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq sway libwayland-dev libxkbcommon-dev pkg-config wl-clipboard
+        run: sh scripts/ci-apt-install.sh --no-install-recommends jq sway libwayland-dev libxkbcommon-dev pkg-config wl-clipboard
       - name: Test production wlroots output under Sway
         run: bash scripts/test-sway-e2e.sh --keep
       - name: Run headless Sway input-method tests
@@ -773,7 +772,7 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Xvfb
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends jq xvfb libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh --no-install-recommends jq xvfb libwayland-dev libxkbcommon-dev pkg-config
       - name: Test production XTEST output and EWMH focus under Xvfb
         run: bash scripts/test-x11-e2e.sh --keep
       - name: Upload headless X11 diagnostics
@@ -800,7 +799,7 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install IBus and D-Bus
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ibus dbus-daemon libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh --no-install-recommends ibus dbus-daemon libwayland-dev libxkbcommon-dev pkg-config
       - name: Record tested revision
         id: tested_revision
         run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -1373,7 +1372,7 @@ jobs:
         with:
           toolchain: 1.96.0
       - name: Install broker build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Build Action Broker for sandbox test
         run: cargo build --locked -p action-broker
       - name: Create dummy binaries for systemd verification
@@ -1431,6 +1430,6 @@ jobs:
         with:
           toolchain: 1.96.0
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Test documented policy shape
         run: cargo test --locked -p wayexpand-daemon policy::tests::load_policy_accepts_published_ansible_shape
