@@ -4,6 +4,20 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Setup now refuses to switch GNOME's input source through a loaded
+  WayExpand extension that predates the switch protocol. That older
+  extension can only activate unconditionally, with no deadline in Shell.
+  Setup checks this before it registers anything, and the error says to log
+  out and back in so the installed extension loads.
+- A recovery copy's clipboard exposure is now read only after its session
+  is seen to have ended, and before its ticket is forgotten. A copy that
+  offers the text and ends at that moment is no longer missed.
+- Documented what cancelling a recovery copy guarantees. A copy cancelled
+  before it began publishing never sends its selection. One that had begun
+  is always counted as possibly offered. Only `copies_withdrawn` means the
+  copy has stopped.
+- Fixed a race in a clipboard withdrawal test that failed CI's concurrent
+  stress job.
 - Withdrawing a recovery copy no longer waits for that copy, even while it
   is writing its clipboard selection. Cancellation and the copy's progress
   now share one atomic state, so a withdrawal returns within its time limit.

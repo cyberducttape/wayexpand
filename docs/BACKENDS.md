@@ -532,12 +532,11 @@ an absolute deadline, fixed when the activation starts, after which Shell
 activates nothing. Every request goes to the unique bus name of the Shell
 WayExpand verified, not to `org.gnome.Shell`. An older extension, still
 loaded in a session that has not logged in again since an upgrade, offers
-only the unconditional `ActivateInputSource`: it gets one request and no
-retry, but no Shell-side deadline. If its reply comes after WayExpand's
-deadline, WayExpand reports the activation as unconfirmed, yet Shell may
-still switch the source afterwards. `wayexpand doctor` reports a loaded
-extension that does not match the installed one. Log in again before
-running setup, so the activation has the full guarantee.
+only an unconditional activation that Shell could still perform after
+WayExpand stopped waiting. WayExpand therefore refuses to switch the source
+through it, before requesting anything, and says to log out and back in so
+the installed extension is loaded. `wayexpand doctor` also reports a loaded
+extension that does not match the installed one.
 
 ## uinput output (opt-in)
 

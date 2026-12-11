@@ -121,12 +121,19 @@ impl CopyState {
     }
 
     /// An unconfirmed copy whose session has since ended is a failed one.
-    fn settle(&mut self) {
+    /// Returns whether the ended session may have offered the text, read
+    /// after it was seen to end (so it is final) and before its ticket is
+    /// forgotten.
+    #[must_use]
+    fn settle(&mut self) -> bool {
         if let Self::Unconfirmed { op, reason, ticket } = self {
             if ticket.is_done() {
+                let offered = ticket.was_offered();
                 *self = Self::Failed { op: *op, reason };
+                return offered;
             }
         }
+        false
     }
 }
 
@@ -217,11 +224,19 @@ impl Item {
     }
 
     /// Settle both copy states and forget retired sessions that ended.
+    /// Exposure of a ticket being forgotten is read only after it is seen
+    /// to be done, when its stage can no longer change.
     fn settle(&mut self) {
-        self.note_exposure();
-        self.snippet_copy.settle();
-        self.trigger_copy.settle();
-        self.retired.retain(|ticket| !ticket.is_done());
+        let mut offered = self.snippet_copy.settle();
+        offered |= self.trigger_copy.settle();
+        self.retired.retain(|ticket| {
+            if !ticket.is_done() {
+                return true;
+            }
+            offered |= ticket.was_offered();
+            false
+        });
+        self.offered_earlier |= offered;
     }
 
     /// Drop one text, returning its pending export's ticket, if any.
@@ -624,16 +639,23 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
             store.remove_empty();
         }
         Err(reason) => {
-            let state = item.copy_state_mut(part);
-            *state = match std::mem::take(state) {
+            let (next, offered) = match std::mem::take(item.copy_state_mut(part)) {
                 // No result is not proof the session stopped: keep its
                 // ticket until it is known to have ended.
                 CopyState::Pending {
                     ticket: Some(ticket),
                     ..
-                } if !ticket.is_done() => CopyState::Unconfirmed { op, reason, ticket },
-                _ => CopyState::Failed { op, reason },
+                } if !ticket.is_done() => (CopyState::Unconfirmed { op, reason, ticket }, false),
+                // Ended: its exposure is final now, read before the ticket
+                // is forgotten.
+                CopyState::Pending {
+                    ticket: Some(ticket),
+                    ..
+                } => (CopyState::Failed { op, reason }, ticket.was_offered()),
+                _ => (CopyState::Failed { op, reason }, false),
             };
+            *item.copy_state_mut(part) = next;
+            item.offered_earlier |= offered;
         }
     }
     true
@@ -943,10 +965,10 @@ mod tests {
             reason: "not confirmed",
             ticket: running.clone(),
         };
-        state.settle();
+        assert!(!state.settle());
         assert_eq!(state.as_str(), "unconfirmed");
         running.finish_for_test();
-        state.settle();
+        assert!(!state.settle(), "it never offered the text");
         assert_eq!(
             state,
             CopyState::Failed {
@@ -1069,6 +1091,37 @@ mod tests {
         let id = record("character", text("never offered"), None, now).unwrap();
         assert_eq!(discard(Some(id)).offered_earlier, 0);
         clear_for_test();
+    }
+
+    // WE-1211-26: a session that offers the text and ends just before its
+    // ticket is settled is still recorded: exposure is read after it is
+    // seen to be done, for active, retired and failed-on-completion copies.
+    #[test]
+    fn exposure_is_read_after_completion_before_the_ticket_is_forgotten() {
+        let late = ticket();
+        let mut state = CopyState::Unconfirmed {
+            op: 1,
+            reason: "not confirmed",
+            ticket: late.clone(),
+        };
+        late.offer_for_test();
+        late.finish_for_test();
+        assert!(state.settle(), "offered, then ended: counted");
+
+        let mut store = Store::default();
+        let now = Instant::now();
+        store
+            .record("character", text("secret"), None, now, RECOVERY_WINDOW)
+            .unwrap();
+        let retired = ticket();
+        store.items[0].retired.push(retired.clone());
+        store.items[0].settle();
+        assert!(!store.items[0].offered_earlier);
+        retired.offer_for_test();
+        retired.finish_for_test();
+        store.items[0].settle();
+        assert!(store.items[0].retired.is_empty());
+        assert!(store.items[0].offered_earlier, "retired, offered, ended");
     }
 
     // The store is process-global; one test exercises it end to end so

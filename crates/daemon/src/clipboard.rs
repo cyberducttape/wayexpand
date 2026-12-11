@@ -1639,10 +1639,17 @@ mod tests {
             Ok(CopyResult::Failed("the copy was withdrawn"))
         );
         assert!(!ticket.was_offered());
-        assert_eq!(
-            withdraw_copy(&ticket, Duration::from_secs(5)),
-            Withdrawal::NotRunning
+        // WE-1211-24: the result is sent before the request, and with it
+        // the ticket's completion guard, is dropped. Wait for completion
+        // itself: already done (NotRunning) or confirmed while waiting
+        // (Cancelled) are both a confirmed end.
+        let confirmed = withdraw_copy(&ticket, Duration::from_secs(5));
+        assert!(
+            matches!(confirmed, Withdrawal::Cancelled | Withdrawal::NotRunning),
+            "{confirmed:?}"
         );
+        assert!(ticket.is_done());
+        assert!(!ticket.was_offered(), "it was never offered");
     }
 
     // WE-1211-01, -02: withdrawing never waits on the copy supervisor. With
