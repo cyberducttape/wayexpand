@@ -97,6 +97,17 @@ pub enum GnomeWindowError {
     InputSourceControlProtocolMismatch(u32),
     #[error("GNOME Shell did not activate the requested input source")]
     InputSourceActivationFailed,
+    /// GNOME has not registered the source yet, or its IBus connection or
+    /// engine is not ready. Usually transient: trying again can succeed.
+    #[error("GNOME Shell has not made the requested input source available yet ({0})")]
+    InputSourceUnavailable(String),
+    /// GNOME activated the source, then switched to another one, typically
+    /// because a source-list change or IBus becoming ready reloaded its
+    /// input-source manager. The source GNOME ended on is named.
+    #[error(
+        "GNOME Shell switched to {0}:{1} after activating the requested input source; try again"
+    )]
+    InputSourceActivationReverted(String, String),
     #[error("GNOME Shell restarted; the window tracker reconnects")]
     ShellRestarted,
     #[error("window tracking setup was cancelled")]
@@ -400,8 +411,26 @@ fn read_active_input_source(
         .map_err(GnomeWindowError::DBus)
 }
 
+/// How long after GNOME first acknowledges an activation the result is
+/// still confirmed, and the request repeated if GNOME switched away.
+const ACTIVATION_CONFIRM_DEADLINE: Duration = Duration::from_secs(3);
+/// Spacing of the read-backs that confirm an activation.
+const ACTIVATION_CONFIRM_POLL: Duration = Duration::from_millis(100);
+/// Consecutive read-backs that must show the requested source. An
+/// asynchronous reload of GNOME's input-source manager (after a source-list
+/// change, or when IBus becomes ready) can re-activate another source just
+/// after the acknowledgement; one read is not enough to see that.
+const ACTIVATION_STABLE_READS: u32 = 3;
+/// How many times the activation is requested before a revert is reported.
+const ACTIVATION_MAX_REQUESTS: u32 = 3;
+
+const INPUT_SOURCE_UNAVAILABLE_ERROR: &str =
+    "org.wayexpand.ShellWindowTracker1.Error.InputSourceUnavailable";
+
 /// Activate an input source through GNOME Shell's own InputSourceManager,
-/// then independently read its active-source state back from that manager.
+/// then confirm it by reading the active source back from that manager
+/// until it holds. If GNOME switches to another source in the meantime, the
+/// activation is requested again, a bounded number of times.
 pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), GnomeWindowError> {
     if !matches!(kind, "ibus" | "xkb") || id.is_empty() || id.len() > 256 {
         return Err(GnomeWindowError::InputSourceActivationFailed);
@@ -412,23 +441,90 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
     let connection = plain_connection_with_method_timeout(DBUS_INPUT_SOURCE_METHOD_TIMEOUT)?;
     let owner = shell_owner(&connection)?;
     input_source_control_version(&connection, &owner)?;
-    let reply = connection.call_method(
-        Some(SHELL_NAME),
-        TRACKER_PATH,
-        Some(TRACKER_IFACE),
-        "ActivateInputSource",
-        &(kind, id),
-    )?;
-    if reply.header().sender().map(|name| name.as_str()) != Some(owner.as_str()) {
-        return Err(GnomeWindowError::ShellRestarted);
-    }
     let requested = (kind.to_owned(), id.to_owned());
-    let acknowledged: (String, String) = reply.body().deserialize()?;
-    let observed = read_active_input_source(&connection, &owner)?;
-    if acknowledged != requested || observed != requested {
-        return Err(GnomeWindowError::InputSourceActivationFailed);
+    confirm_activation(
+        &requested,
+        || {
+            let reply = connection
+                .call_method(
+                    Some(SHELL_NAME),
+                    TRACKER_PATH,
+                    Some(TRACKER_IFACE),
+                    "ActivateInputSource",
+                    &(kind, id),
+                )
+                .map_err(activation_call_error)?;
+            if reply.header().sender().map(|name| name.as_str()) != Some(owner.as_str()) {
+                return Err(GnomeWindowError::ShellRestarted);
+            }
+            reply.body().deserialize().map_err(GnomeWindowError::DBus)
+        },
+        || read_active_input_source(&connection, &owner),
+        ActivationTiming {
+            deadline: ACTIVATION_CONFIRM_DEADLINE,
+            poll: ACTIVATION_CONFIRM_POLL,
+        },
+    )
+}
+
+/// The extension names a source it cannot activate yet (not registered, or
+/// IBus not ready) with its own D-Bus error; keep that apart from failures.
+fn activation_call_error(error: zbus::Error) -> GnomeWindowError {
+    if let zbus::Error::MethodError(name, detail, _) = &error {
+        if name.as_str() == INPUT_SOURCE_UNAVAILABLE_ERROR {
+            return GnomeWindowError::InputSourceUnavailable(detail.clone().unwrap_or_default());
+        }
     }
-    Ok(observed)
+    GnomeWindowError::DBus(error)
+}
+
+#[derive(Clone, Copy)]
+struct ActivationTiming {
+    deadline: Duration,
+    poll: Duration,
+}
+
+/// Request `requested` and confirm it through `observe`: it must read back
+/// [`ACTIVATION_STABLE_READS`] times in a row. A read showing another source
+/// means GNOME switched away; request again until
+/// [`ACTIVATION_MAX_REQUESTS`] or the deadline (from the first
+/// acknowledgement), then report the source GNOME ended on.
+fn confirm_activation(
+    requested: &(String, String),
+    mut request: impl FnMut() -> Result<(String, String), GnomeWindowError>,
+    mut observe: impl FnMut() -> Result<(String, String), GnomeWindowError>,
+    timing: ActivationTiming,
+) -> Result<(String, String), GnomeWindowError> {
+    let mut deadline = None;
+    let mut requests = 0;
+    loop {
+        let acknowledged = request()?;
+        requests += 1;
+        if &acknowledged != requested {
+            return Err(GnomeWindowError::InputSourceActivationFailed);
+        }
+        let deadline = *deadline.get_or_insert_with(|| Instant::now() + timing.deadline);
+        let mut stable = 0;
+        let observed = loop {
+            let observed = observe()?;
+            if &observed != requested {
+                break observed;
+            }
+            stable += 1;
+            // Past the deadline, a source that still reads back as requested
+            // is accepted: GNOME kept it for the whole confirmation window.
+            if stable >= ACTIVATION_STABLE_READS || Instant::now() >= deadline {
+                return Ok(observed);
+            }
+            std::thread::sleep(timing.poll);
+        };
+        if requests >= ACTIVATION_MAX_REQUESTS || Instant::now() >= deadline {
+            return Err(GnomeWindowError::InputSourceActivationReverted(
+                observed.0, observed.1,
+            ));
+        }
+        std::thread::sleep(timing.poll);
+    }
 }
 
 /// What a `Version` property read says about the extension.
@@ -815,6 +911,78 @@ pub fn disable_extension() -> Result<bool, GnomeWindowError> {
 
 #[cfg(test)]
 mod tests {
+    fn source(kind: &str, id: &str) -> (String, String) {
+        (kind.to_owned(), id.to_owned())
+    }
+
+    const FAST: ActivationTiming = ActivationTiming {
+        deadline: Duration::from_secs(5),
+        poll: Duration::from_millis(1),
+    };
+
+    /// Drive `confirm_activation` with an acknowledging request and the given
+    /// read-backs; returns the result and how many requests were made.
+    fn confirm_with(reads: &[(&str, &str)]) -> (Result<(String, String), GnomeWindowError>, u32) {
+        let requested = source("ibus", "wayexpand");
+        let mut requests = 0;
+        let mut reads = reads.iter().map(|(kind, id)| source(kind, id));
+        let result = confirm_activation(
+            &requested,
+            || {
+                requests += 1;
+                Ok(requested.clone())
+            },
+            || Ok(reads.next().expect("no more read-backs scripted")),
+            FAST,
+        );
+        (result, requests)
+    }
+
+    #[test]
+    fn activation_is_confirmed_by_consecutive_read_backs() {
+        let ibus = ("ibus", "wayexpand");
+        let (result, requests) = confirm_with(&[ibus, ibus, ibus]);
+        assert_eq!(result.unwrap(), source("ibus", "wayexpand"));
+        assert_eq!(requests, 1);
+    }
+
+    #[test]
+    fn activation_reverted_by_a_reload_is_requested_again() {
+        // GNOME acknowledged, then a manager reload went back to the XKB
+        // layout (the GNOME 51 CI failure); the second request holds.
+        let ibus = ("ibus", "wayexpand");
+        let (result, requests) = confirm_with(&[ibus, ("xkb", "us"), ibus, ibus, ibus]);
+        assert_eq!(result.unwrap(), source("ibus", "wayexpand"));
+        assert_eq!(requests, 2);
+    }
+
+    #[test]
+    fn activation_that_keeps_reverting_names_the_source_gnome_ended_on() {
+        let us = ("xkb", "us");
+        let (result, requests) = confirm_with(&[us, us, us]);
+        match result {
+            Err(GnomeWindowError::InputSourceActivationReverted(kind, id)) => {
+                assert_eq!((kind.as_str(), id.as_str()), ("xkb", "us"));
+            }
+            other => panic!("expected a reverted activation, got {other:?}"),
+        }
+        assert_eq!(requests, ACTIVATION_MAX_REQUESTS);
+    }
+
+    #[test]
+    fn an_acknowledgement_for_another_source_is_a_failure() {
+        let result = confirm_activation(
+            &source("xkb", "de"),
+            || Ok(source("xkb", "us")),
+            || panic!("nothing to confirm after a wrong acknowledgement"),
+            FAST,
+        );
+        assert!(matches!(
+            result,
+            Err(GnomeWindowError::InputSourceActivationFailed)
+        ));
+    }
+
     use super::*;
     use std::collections::HashMap;
 
