@@ -18,14 +18,16 @@ All notable changes to WayExpand are documented here.
   a lagging report could delete the trigger text in the wrong field.
 - GNOME: switching input sources (for example to WayExpand's IBus source
   during setup) is now confirmed by watching GNOME's active source rather
-  than by a single read after the request. GNOME can reload its
-  input-source manager just after activating a source, when the source
-  list was changed or IBus became ready, and switch back to another one.
-  WayExpand now requests the source again (up to three times within
-  3 seconds) and, if GNOME keeps switching away, says which source it
-  ended on. A source GNOME has not registered yet, or whose IBus engine is
-  not ready, is reported as not available yet instead of as a failed
-  activation.
+  than by a single read after the request: three reads in a row must show
+  it. GNOME can reload its input-source manager just after activating a
+  source, when the source list was changed or IBus became ready, and
+  restore the previous one. WayExpand then requests the source again (up to
+  three times) and, if GNOME keeps restoring it, says which source it ended
+  on. A source someone else switched to meanwhile is left as chosen and
+  reported, never overridden. The whole switch, every D-Bus call included,
+  is bounded by 12 seconds; running out of time is reported as unconfirmed.
+  A source GNOME has not registered yet, or whose IBus engine is not ready,
+  is reported as not available yet instead of as a failed activation.
 - Input method v2: an expansion is no longer refused because the field's
   report lags behind characters the input method has just committed. When
   the field answered a commit later than the 50 ms pacing wait, an answer

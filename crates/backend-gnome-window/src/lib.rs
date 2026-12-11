@@ -108,6 +108,15 @@ pub enum GnomeWindowError {
         "GNOME Shell switched to {0}:{1} after activating the requested input source; try again"
     )]
     InputSourceActivationReverted(String, String),
+    /// Another source became active during confirmation that is not the
+    /// one GNOME's reload would restore: someone chose it, so it is left
+    /// alone rather than overridden.
+    #[error("the input source changed to {0}:{1} while WayExpand was activating another one; it was left as chosen")]
+    InputSourceChangedDuringActivation(String, String),
+    /// The activation time budget ran out before GNOME showed the requested
+    /// source for every confirming read.
+    #[error("GNOME Shell did not keep the requested input source active long enough to confirm it; try again")]
+    InputSourceActivationUnconfirmed,
     #[error("GNOME Shell restarted; the window tracker reconnects")]
     ShellRestarted,
     #[error("window tracking setup was cancelled")]
@@ -411,9 +420,6 @@ fn read_active_input_source(
         .map_err(GnomeWindowError::DBus)
 }
 
-/// How long after GNOME first acknowledges an activation the result is
-/// still confirmed, and the request repeated if GNOME switched away.
-const ACTIVATION_CONFIRM_DEADLINE: Duration = Duration::from_secs(3);
 /// Spacing of the read-backs that confirm an activation.
 const ACTIVATION_CONFIRM_POLL: Duration = Duration::from_millis(100);
 /// Consecutive read-backs that must show the requested source. An
@@ -423,14 +429,18 @@ const ACTIVATION_CONFIRM_POLL: Duration = Duration::from_millis(100);
 const ACTIVATION_STABLE_READS: u32 = 3;
 /// How many times the activation is requested before a revert is reported.
 const ACTIVATION_MAX_REQUESTS: u32 = 3;
+/// A D-Bus call is not started with less time than this left in the budget.
+const ACTIVATION_MIN_CALL: Duration = Duration::from_millis(100);
 
 const INPUT_SOURCE_UNAVAILABLE_ERROR: &str =
     "org.wayexpand.ShellWindowTracker1.Error.InputSourceUnavailable";
 
 /// Activate an input source through GNOME Shell's own InputSourceManager,
 /// then confirm it by reading the active source back from that manager
-/// until it holds. If GNOME switches to another source in the meantime, the
-/// activation is requested again, a bounded number of times.
+/// until it holds. If GNOME's reload restores the previously active source
+/// in the meantime, the activation is requested again, a bounded number of
+/// times. The whole operation, every D-Bus call included, fits in
+/// `DBUS_INPUT_SOURCE_METHOD_TIMEOUT`.
 pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), GnomeWindowError> {
     if !matches!(kind, "ibus" | "xkb") || id.is_empty() || id.len() > 256 {
         return Err(GnomeWindowError::InputSourceActivationFailed);
@@ -441,11 +451,18 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
     let connection = plain_connection_with_method_timeout(DBUS_INPUT_SOURCE_METHOD_TIMEOUT)?;
     let owner = shell_owner(&connection)?;
     input_source_control_version(&connection, &owner)?;
+    let previous = read_active_input_source(&connection, &owner)?;
     let requested = (kind.to_owned(), id.to_owned());
+    // Each call gets a connection whose method timeout is what is left of
+    // the budget, so no single call can overrun it.
+    let bounded = |remaining: Duration| {
+        plain_connection_with_method_timeout(remaining.min(DBUS_INPUT_SOURCE_METHOD_TIMEOUT))
+    };
     confirm_activation(
         &requested,
-        || {
-            let reply = connection
+        &previous,
+        |remaining| {
+            let reply = bounded(remaining)?
                 .call_method(
                     Some(SHELL_NAME),
                     TRACKER_PATH,
@@ -459,9 +476,9 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
             }
             reply.body().deserialize().map_err(GnomeWindowError::DBus)
         },
-        || read_active_input_source(&connection, &owner),
+        |remaining| read_active_input_source(&bounded(remaining)?, &owner),
         ActivationTiming {
-            deadline: ACTIVATION_CONFIRM_DEADLINE,
+            budget: DBUS_INPUT_SOURCE_METHOD_TIMEOUT,
             poll: ACTIVATION_CONFIRM_POLL,
         },
     )
@@ -480,50 +497,80 @@ fn activation_call_error(error: zbus::Error) -> GnomeWindowError {
 
 #[derive(Clone, Copy)]
 struct ActivationTiming {
-    deadline: Duration,
+    /// For the whole activation, every request and read included.
+    budget: Duration,
     poll: Duration,
 }
 
 /// Request `requested` and confirm it through `observe`: it must read back
-/// [`ACTIVATION_STABLE_READS`] times in a row. A read showing another source
-/// means GNOME switched away; request again until
-/// [`ACTIVATION_MAX_REQUESTS`] or the deadline (from the first
-/// acknowledgement), then report the source GNOME ended on.
+/// [`ACTIVATION_STABLE_READS`] times in a row, all within the budget.
+/// `request` and `observe` get the time left and must not take longer.
+///
+/// A read showing `previous`, the source active before the first request,
+/// is GNOME's reload restoring it: request again, up to
+/// [`ACTIVATION_MAX_REQUESTS`]. Any other source was chosen by someone and is
+/// reported, not overridden. Running out of budget, before a call or before
+/// the last confirming read, is `InputSourceActivationUnconfirmed`.
 fn confirm_activation(
     requested: &(String, String),
-    mut request: impl FnMut() -> Result<(String, String), GnomeWindowError>,
-    mut observe: impl FnMut() -> Result<(String, String), GnomeWindowError>,
+    previous: &(String, String),
+    mut request: impl FnMut(Duration) -> Result<(String, String), GnomeWindowError>,
+    mut observe: impl FnMut(Duration) -> Result<(String, String), GnomeWindowError>,
     timing: ActivationTiming,
 ) -> Result<(String, String), GnomeWindowError> {
-    let mut deadline = None;
+    let deadline = Instant::now() + timing.budget;
+    // The time left for the next call, or an error if too little is left.
+    let budget_for_call = || {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < ACTIVATION_MIN_CALL {
+            Err(GnomeWindowError::InputSourceActivationUnconfirmed)
+        } else {
+            Ok(remaining)
+        }
+    };
+    // A call that failed because the budget ran out is a timeout, not a
+    // D-Bus problem.
+    let classify = |error: GnomeWindowError| {
+        if Instant::now() >= deadline {
+            GnomeWindowError::InputSourceActivationUnconfirmed
+        } else {
+            error
+        }
+    };
+    let pause = || {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(timing.poll.min(remaining));
+    };
     let mut requests = 0;
     loop {
-        let acknowledged = request()?;
+        let acknowledged = request(budget_for_call()?).map_err(classify)?;
         requests += 1;
         if &acknowledged != requested {
             return Err(GnomeWindowError::InputSourceActivationFailed);
         }
-        let deadline = *deadline.get_or_insert_with(|| Instant::now() + timing.deadline);
         let mut stable = 0;
         let observed = loop {
-            let observed = observe()?;
+            let observed = observe(budget_for_call()?).map_err(classify)?;
             if &observed != requested {
                 break observed;
             }
             stable += 1;
-            // Past the deadline, a source that still reads back as requested
-            // is accepted: GNOME kept it for the whole confirmation window.
-            if stable >= ACTIVATION_STABLE_READS || Instant::now() >= deadline {
+            if stable >= ACTIVATION_STABLE_READS {
                 return Ok(observed);
             }
-            std::thread::sleep(timing.poll);
+            pause();
         };
-        if requests >= ACTIVATION_MAX_REQUESTS || Instant::now() >= deadline {
+        if &observed != previous {
+            return Err(GnomeWindowError::InputSourceChangedDuringActivation(
+                observed.0, observed.1,
+            ));
+        }
+        if requests >= ACTIVATION_MAX_REQUESTS {
             return Err(GnomeWindowError::InputSourceActivationReverted(
                 observed.0, observed.1,
             ));
         }
-        std::thread::sleep(timing.poll);
+        pause();
     }
 }
 
@@ -916,23 +963,25 @@ mod tests {
     }
 
     const FAST: ActivationTiming = ActivationTiming {
-        deadline: Duration::from_secs(5),
+        budget: Duration::from_secs(5),
         poll: Duration::from_millis(1),
     };
 
-    /// Drive `confirm_activation` with an acknowledging request and the given
-    /// read-backs; returns the result and how many requests were made.
+    /// Drive `confirm_activation` from `xkb:us` to `ibus:wayexpand` with an
+    /// acknowledging request and the given read-backs; returns the result
+    /// and how many requests were made.
     fn confirm_with(reads: &[(&str, &str)]) -> (Result<(String, String), GnomeWindowError>, u32) {
         let requested = source("ibus", "wayexpand");
         let mut requests = 0;
         let mut reads = reads.iter().map(|(kind, id)| source(kind, id));
         let result = confirm_activation(
             &requested,
-            || {
+            &source("xkb", "us"),
+            |_| {
                 requests += 1;
                 Ok(requested.clone())
             },
-            || Ok(reads.next().expect("no more read-backs scripted")),
+            |_| Ok(reads.next().expect("no more read-backs scripted")),
             FAST,
         );
         (result, requests)
@@ -949,7 +998,8 @@ mod tests {
     #[test]
     fn activation_reverted_by_a_reload_is_requested_again() {
         // GNOME acknowledged, then a manager reload went back to the XKB
-        // layout (the GNOME 51 CI failure); the second request holds.
+        // layout that was active before (the GNOME 51 CI failure); the
+        // second request holds.
         let ibus = ("ibus", "wayexpand");
         let (result, requests) = confirm_with(&[ibus, ("xkb", "us"), ibus, ibus, ibus]);
         assert_eq!(result.unwrap(), source("ibus", "wayexpand"));
@@ -970,11 +1020,97 @@ mod tests {
     }
 
     #[test]
+    fn a_source_someone_chose_during_confirmation_is_not_overridden() {
+        // Not the previous source, so not a reload: the user picked it.
+        let (result, requests) = confirm_with(&[("ibus", "wayexpand"), ("xkb", "fr")]);
+        match result {
+            Err(GnomeWindowError::InputSourceChangedDuringActivation(kind, id)) => {
+                assert_eq!((kind.as_str(), id.as_str()), ("xkb", "fr"));
+            }
+            other => panic!("expected the user's choice to be left alone, got {other:?}"),
+        }
+        assert_eq!(requests, 1, "the activation is not requested again");
+    }
+
+    /// Confirm with read-backs that each take `read`, in a `budget` that
+    /// runs out after `reads` of them.
+    fn confirm_slowly(
+        read: Duration,
+        budget: Duration,
+    ) -> Result<(String, String), GnomeWindowError> {
+        let requested = source("ibus", "wayexpand");
+        confirm_activation(
+            &requested,
+            &source("xkb", "us"),
+            |_| Ok(requested.clone()),
+            |_| {
+                std::thread::sleep(read);
+                Ok(requested.clone())
+            },
+            ActivationTiming {
+                budget,
+                poll: Duration::from_millis(1),
+            },
+        )
+    }
+
+    #[test]
+    fn a_budget_that_ends_after_one_good_read_is_unconfirmed() {
+        // The first read already uses up the budget.
+        let result = confirm_slowly(Duration::from_millis(250), Duration::from_millis(200));
+        assert!(matches!(
+            result,
+            Err(GnomeWindowError::InputSourceActivationUnconfirmed)
+        ));
+    }
+
+    #[test]
+    fn a_budget_that_ends_after_two_good_reads_is_unconfirmed() {
+        // Two reads fit, the third does not have ACTIVATION_MIN_CALL left.
+        let result = confirm_slowly(Duration::from_millis(150), Duration::from_millis(350));
+        assert!(matches!(
+            result,
+            Err(GnomeWindowError::InputSourceActivationUnconfirmed)
+        ));
+    }
+
+    #[test]
+    fn every_call_gets_no_more_than_the_time_left() {
+        let requested = source("ibus", "wayexpand");
+        let budget = Duration::from_secs(2);
+        let given = std::cell::RefCell::new(Vec::new());
+        let mut reads = 0;
+        let result = confirm_activation(
+            &requested,
+            &source("xkb", "us"),
+            |remaining| {
+                given.borrow_mut().push(remaining);
+                Ok(requested.clone())
+            },
+            |remaining| {
+                given.borrow_mut().push(remaining);
+                reads += 1;
+                Ok(requested.clone())
+            },
+            ActivationTiming {
+                budget,
+                poll: Duration::from_millis(1),
+            },
+        );
+        assert!(result.is_ok());
+        assert_eq!(reads, ACTIVATION_STABLE_READS);
+        let given = given.into_inner();
+        assert!(given.iter().all(|remaining| *remaining <= budget));
+        assert!(given.windows(2).all(|pair| pair[1] <= pair[0]), "{given:?}");
+    }
+
+    #[test]
     fn an_acknowledgement_for_another_source_is_a_failure() {
         let result = confirm_activation(
             &source("xkb", "de"),
-            || Ok(source("xkb", "us")),
-            || panic!("nothing to confirm after a wrong acknowledgement"),
+            &source("xkb", "us"),
+            |_| Ok(source("xkb", "us")),
+            |_| panic!("nothing to confirm after a wrong acknowledgement"),
             FAST,
         );
         assert!(matches!(
