@@ -18,6 +18,10 @@ enum FakeWaylandEvent {
     /// In one dispatch: focus leaves the field, another normal field is
     /// activated, and it reports this text.
     SwitchFieldReporting(&'static str),
+    /// The client reports this text with the cursor at the given byte.
+    ReportAt(&'static str, u32),
+    /// The same field becomes a password field and reports this text.
+    BecomeSensitiveReporting(&'static str),
 }
 
 struct FakeWaylandTransport {
@@ -59,6 +63,22 @@ impl WaylandEventTransport for FakeWaylandTransport {
             }
             Some(FakeWaylandEvent::Deactivate) => state.deactivate(),
             Some(FakeWaylandEvent::Report(text)) => {
+                let end = u32::try_from(text.len()).unwrap();
+                state.set_surrounding_text(text.into(), end, end);
+                state.finish_protocol_batch();
+            }
+            Some(FakeWaylandEvent::ReportAt(text, cursor)) => {
+                state.set_surrounding_text(text.into(), cursor, cursor);
+                state.finish_protocol_batch();
+            }
+            Some(FakeWaylandEvent::BecomeSensitiveReporting(text)) => {
+                use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+                    ContentHint, ContentPurpose,
+                };
+                state.set_content_type(
+                    WEnum::Value(ContentHint::None),
+                    WEnum::Value(ContentPurpose::Password),
+                );
                 let end = u32::try_from(text.len()).unwrap();
                 state.set_surrounding_text(text.into(), end, end);
                 state.finish_protocol_batch();
@@ -160,7 +180,9 @@ fn a_report_lagging_behind_sent_text_is_waited_for_before_refusing() {
     source.state.pacer.note_sent(Instant::now());
     writer.write_all(b"r").unwrap();
 
-    source.await_trigger_report(";g").unwrap();
+    source
+        .await_trigger_report(";g", source.state.context_generation)
+        .unwrap();
     assert_eq!(
         trigger_delete_length(source.state.surrounding_text.as_ref(), ";g").unwrap(),
         2
@@ -205,6 +227,74 @@ fn a_boundary_queued_behind_the_matched_key_refuses_the_replacement() {
 }
 
 #[test]
+fn several_delayed_reports_are_read_until_the_current_one_arrives() {
+    // Two answers to older commits arrive before the one that includes the
+    // trigger's last character.
+    let (mut source, mut writer) = source_reporting(
+        ";o;",
+        [
+            FakeWaylandEvent::Report(";o"),
+            FakeWaylandEvent::Report(";o;"),
+            FakeWaylandEvent::Report(";o;g"),
+        ],
+    );
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"abc").unwrap();
+
+    assert_eq!(source.prepare_replacement(";g").unwrap(), 2);
+}
+
+#[test]
+fn a_cursor_moved_away_from_the_trigger_in_the_same_field_is_refused() {
+    // Same field, same text, but the user moved the cursor to the start:
+    // the trigger is no longer before the cursor, and no report puts it
+    // back before the grace ends.
+    let (mut source, mut writer) = source_reporting(";o;", [FakeWaylandEvent::ReportAt(";o;g", 0)]);
+    source
+        .state
+        .pacer
+        .note_sent(Instant::now() - (pacing::REPORT_GRACE - Duration::from_millis(60)));
+    writer.write_all(b"m").unwrap();
+
+    let error = source.prepare_replacement(";g").unwrap_err();
+    assert_eq!(error.message, InjectorError::REFUSAL_TARGET_TEXT_MISMATCH);
+}
+
+#[test]
+fn a_trigger_before_a_cursor_moved_within_the_same_field_is_still_replaced() {
+    // The cursor sits right after the trigger with text following it: the
+    // deletion is relative to the cursor, so this is still the trigger.
+    let (mut source, mut writer) =
+        source_reporting(";o;", [FakeWaylandEvent::ReportAt(";o;g tail", 4)]);
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"m").unwrap();
+
+    assert_eq!(source.prepare_replacement(";g").unwrap(), 2);
+}
+
+#[test]
+fn a_field_turning_sensitive_while_output_is_pending_refuses_the_replacement() {
+    // The field becomes a password field and even reports text ending with
+    // the trigger; nothing may be deleted there.
+    let (mut source, mut writer) =
+        source_reporting(";o;", [FakeWaylandEvent::BecomeSensitiveReporting(";o;g")]);
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"p").unwrap();
+
+    let start = Instant::now();
+    let error = source.prepare_replacement(";g").unwrap_err();
+    assert_eq!(error.message, InjectorError::REFUSAL_TARGET_TEXT_MISMATCH);
+    assert!(
+        start.elapsed() < pacing::REPORT_GRACE,
+        "refused at the boundary"
+    );
+    assert!(
+        source.state.surrounding_text.is_none(),
+        "sensitive text is not kept"
+    );
+}
+
+#[test]
 fn a_trigger_the_client_never_reports_is_still_refused_after_the_grace() {
     let (mut source, _writer) = source_reporting(";o;", []);
     // Most of the grace has passed already; nothing else arrives.
@@ -212,7 +302,9 @@ fn a_trigger_the_client_never_reports_is_still_refused_after_the_grace() {
     source.state.pacer.note_sent(sent);
 
     let start = Instant::now();
-    source.await_trigger_report(";g").unwrap();
+    source
+        .await_trigger_report(";g", source.state.context_generation)
+        .unwrap();
     assert!(start.elapsed() < Duration::from_secs(1));
     assert_eq!(
         trigger_delete_length(source.state.surrounding_text.as_ref(), ";g")
@@ -228,7 +320,9 @@ fn without_recent_output_a_missing_trigger_is_refused_at_once() {
     // fails the test if it is asked to dispatch.
     let (mut source, _writer) = source_reporting("moved", []);
 
-    source.await_trigger_report(";g").unwrap();
+    source
+        .await_trigger_report(";g", source.state.context_generation)
+        .unwrap();
     assert!(trigger_delete_length(source.state.surrounding_text.as_ref(), ";g").is_err());
 }
 
@@ -239,7 +333,9 @@ fn a_focus_change_while_waiting_ends_the_wait_and_refuses() {
     writer.write_all(b"d").unwrap();
 
     let start = Instant::now();
-    source.await_trigger_report(";g").unwrap();
+    source
+        .await_trigger_report(";g", source.state.context_generation)
+        .unwrap();
     assert!(
         start.elapsed() < pacing::REPORT_GRACE,
         "the focus boundary ends the wait"
