@@ -527,7 +527,7 @@ Shell.
 
 When setup switches GNOME's input source (for the IBus route), it asks the
 extension to activate it. An extension that speaks the input-source switch
-protocol (`InputSourceSwitchProtocol` 1, shipped with this release) is given
+protocol (`InputSourceSwitchProtocol` 2, shipped with this release) is given
 an absolute deadline, fixed when the activation starts, after which Shell
 activates nothing. Every request goes to the unique bus name of the Shell
 WayExpand verified, not to `org.gnome.Shell`. An older extension, still
@@ -544,6 +544,22 @@ during setup stops it before anything changes. If rollback cannot switch
 back to the previous source, the error names that source and how to select
 it by hand. `wayexpand doctor` also reports a loaded
 extension that does not match the installed one.
+
+Setup's activation context pins the GNOME Shell bus owner, the extension
+build and the loaded extension instance. Every activation request through it
+names that instance, and Shell checks it in the same main-loop turn as each
+attempt: through `ActivateInputSourceIfUnchanged` when the extension can
+vouch for user switches, otherwise through `ActivateInputSourceInInstance`.
+An extension reloaded or replaced without Shell restarting therefore never
+performs a stale activation.
+
+The source-list update is best-effort conflict detection, not an atomic
+compare-and-set: GSettings offers none. Setup writes only if the list is
+unchanged just before the write and retries a detected change, but a change
+landing between that check and the write can still be overwritten. If setup
+fails, rollback undoes only the changes its journal records: it removes the
+WayExpand source only if setup wrote it (or a failed write may have), and
+restores the previous source only if setup requested activation.
 
 ## uinput output (opt-in)
 

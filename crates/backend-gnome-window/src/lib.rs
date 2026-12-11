@@ -474,6 +474,30 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
     activate(None, kind, id)
 }
 
+/// For the GNOME e2e only: send one instance-fenced activation request
+/// naming `instance`, with none of WayExpand's own checks first, so the
+/// fence Shell itself enforces is what answers. Not for production use.
+#[doc(hidden)]
+pub fn request_activation_in_instance_for_test(
+    kind: &str,
+    id: &str,
+    instance: &str,
+) -> Result<(String, String), GnomeWindowError> {
+    let connection = plain_connection()?;
+    let owner = shell_owner(&connection)?;
+    let deadline = shell_deadline_us(Instant::now() + Duration::from_secs(5));
+    let reply = connection
+        .call_method(
+            Some(owner.as_str()),
+            TRACKER_PATH,
+            Some(TRACKER_IFACE),
+            "ActivateInputSourceInInstance",
+            &(kind, id, instance, deadline),
+        )
+        .map_err(activation_call_error)?;
+    reply.body().deserialize().map_err(GnomeWindowError::DBus)
+}
+
 /// As [`activate_input_source`], but only through the Shell and extension
 /// build that `context` verified: if GNOME Shell was replaced since, it
 /// fails with [`GnomeWindowError::ShellRestarted`] before requesting
@@ -541,17 +565,14 @@ fn activate(
         ActivationCalls {
             request: |remaining, expected: Option<&SwitchToken>| {
                 let connection = activation_connection(remaining)?;
-                // The verified extension instance, checked as late as
-                // possible. With a token it is the token's instance, which
-                // Shell then enforces in the same main-loop turn as the
-                // activation; without one it is read again just before the
-                // request.
-                if let Some(context) = context {
-                    let instance = match expected {
-                        Some(token) => token.instance.clone(),
-                        None => read_extension_instance(&connection, &owner)?,
-                    };
-                    if instance != context.extension_instance {
+                // Through a verified context, every request names the
+                // verified extension instance and Shell enforces it in the
+                // same main-loop turn as each attempt: the token's instance
+                // must be that one, and without a token the instance-fenced
+                // method carries it. Nothing here relies on a read made
+                // before the request.
+                if let (Some(context), Some(token)) = (context, expected) {
+                    if token.instance != context.extension_instance {
                         return Err(GnomeWindowError::ExtensionReloaded);
                     }
                 }
@@ -586,8 +607,34 @@ fn activate(
                                 error
                             }
                         }),
-                    // The extension takes a deadline even when it cannot
-                    // vouch for user switches.
+                    // Without a token, a verified context still fences the
+                    // instance in Shell.
+                    None if context.is_some() => connection
+                        .call_method(
+                            Some(owner.as_str()),
+                            TRACKER_PATH,
+                            Some(TRACKER_IFACE),
+                            "ActivateInputSourceInInstance",
+                            &(
+                                kind,
+                                id,
+                                context
+                                    .map(|context| context.extension_instance.as_str())
+                                    .unwrap_or_default(),
+                                shell_deadline,
+                            ),
+                        )
+                        .map_err(|error| {
+                            if is_missing_object(&error) {
+                                zbus::Error::Failure(
+                                    "the extension lacks ActivateInputSourceInInstance".into(),
+                                )
+                            } else {
+                                error
+                            }
+                        }),
+                    // Without a context there is no verified instance; the
+                    // extension still takes a deadline.
                     None => connection.call_method(
                         Some(owner.as_str()),
                         TRACKER_PATH,
@@ -692,7 +739,7 @@ struct SwitchToken {
 }
 
 /// The input-source switch protocol this WayExpand speaks.
-const INPUT_SOURCE_SWITCH_PROTOCOL: u32 = 1;
+const INPUT_SOURCE_SWITCH_PROTOCOL: u32 = 2;
 
 /// Check that the extension speaks [`INPUT_SOURCE_SWITCH_PROTOCOL`]. An
 /// extension without the property, or with an older version, is an older
@@ -797,6 +844,7 @@ fn activation_call_error(error: zbus::Error) -> GnomeWindowError {
             }
             USER_SWITCHED_ERROR => return user_switched_error(detail.as_deref()),
             ACTIVATION_EXPIRED_ERROR => return GnomeWindowError::InputSourceActivationExpired,
+            INSTANCE_CHANGED_ERROR => return GnomeWindowError::ExtensionReloaded,
             // Requests go to the unique name of the Shell we verified; when
             // it is gone the bus says so and nothing else received them.
             "org.freedesktop.DBus.Error.ServiceUnknown"
@@ -817,6 +865,10 @@ fn user_switched_error(detail: Option<&str>) -> GnomeWindowError {
         .unwrap_or(("", ""));
     GnomeWindowError::InputSourceChangedDuringActivation(kind.to_owned(), id.to_owned())
 }
+
+/// The extension's answer to a conditional request that reached an
+/// extension instance other than the one named: it activated nothing.
+const INSTANCE_CHANGED_ERROR: &str = "org.wayexpand.ShellWindowTracker1.Error.InstanceChanged";
 
 /// The extension's answer to a request it handled after its deadline: it
 /// activated nothing.

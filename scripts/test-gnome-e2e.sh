@@ -1553,6 +1553,23 @@ if ! wait "$reload_pid" \
     exit 1
 fi
 log "pass context-reload-refused"
+# WE-1211-39: the fence is enforced by Shell itself, in the same main-loop
+# turn as the activation, so a reload after WayExpand's last read is refused
+# too. A request naming an instance that is not loaded stands in for it, and
+# the active source must be left alone.
+"$E2E_BIN_DIR/wx-e2e-gnome-tracker" --active-source >"$E2E_WORK/fence-before.log" 2>&1 || true
+if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --expect-instance-fence xkb us \
+    >"$E2E_WORK/instance-fence.log" 2>&1 \
+    || ! grep -F 'pass refused-by-shell-fence' "$E2E_WORK/instance-fence.log" >/dev/null; then
+    log "fail instance-fence $(cat "$E2E_WORK/instance-fence.log")"
+    exit 1
+fi
+"$E2E_BIN_DIR/wx-e2e-gnome-tracker" --active-source >"$E2E_WORK/fence-after.log" 2>&1 || true
+if ! cmp -s "$E2E_WORK/fence-before.log" "$E2E_WORK/fence-after.log"; then
+    log "fail instance-fence the refused request changed the active source: $(cat "$E2E_WORK/fence-before.log") -> $(cat "$E2E_WORK/fence-after.log")"
+    exit 1
+fi
+log "pass instance-fence"
 
 if ! gnome_shell_extensions_call DisableExtension "$E2E_UUID" >/dev/null; then
     log "fail extension-disabled could not disable the extension through GNOME Shell D-Bus"

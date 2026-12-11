@@ -83,6 +83,14 @@ const TRACKER_IFACE = `
       <arg type="s" direction="out" name="active_kind"/>
       <arg type="s" direction="out" name="active_id"/>
     </method>
+    <method name="ActivateInputSourceInInstance">
+      <arg type="s" direction="in" name="kind"/>
+      <arg type="s" direction="in" name="id"/>
+      <arg type="s" direction="in" name="expected_counter_instance"/>
+      <arg type="x" direction="in" name="deadline_monotonic_us"/>
+      <arg type="s" direction="out" name="active_kind"/>
+      <arg type="s" direction="out" name="active_id"/>
+    </method>
     <method name="ActivateInputSourceBefore">
       <arg type="s" direction="in" name="kind"/>
       <arg type="s" direction="in" name="id"/>
@@ -227,10 +235,13 @@ export default class WayExpandWindowTracker extends Extension {
     /**
      * 1: GetInputSourceUserSwitches returns (available, counter instance,
      * count) and ActivateInputSourceIfUnchanged takes the instance and
-     * count. Absent in extensions without either method.
+     * count. 2: also ActivateInputSourceInInstance, and both conditional
+     * methods refuse with InstanceChanged when this is not the extension
+     * instance the caller verified. Absent in extensions without either
+     * method.
      */
     get InputSourceSwitchProtocol() {
-        return 1;
+        return 2;
     }
 
     get InputSourceControlVersion() {
@@ -322,7 +333,19 @@ export default class WayExpandWindowTracker extends Extension {
 
     ActivateInputSourceAsync([kind, id], invocation) {
         this._withAuthorizedClient(invocation,
-            () => this._activateInputSource(kind, id, invocation, null, null));
+            () => this._activateInputSource(kind, id, invocation, null, null, null));
+    }
+
+    /**
+     * As ActivateInputSourceBefore, but only in the extension instance
+     * `instance` (the counter instance the caller verified), checked here,
+     * in Shell, before every attempt: a request that reaches an extension
+     * reloaded or replaced since is refused, whether or not this instance
+     * can vouch for user switches.
+     */
+    ActivateInputSourceInInstanceAsync([kind, id, instance, deadlineUs], invocation) {
+        this._withAuthorizedClient(invocation,
+            () => this._activateInputSource(kind, id, invocation, null, deadlineUs, instance));
     }
 
     /**
@@ -332,7 +355,7 @@ export default class WayExpandWindowTracker extends Extension {
      */
     ActivateInputSourceBeforeAsync([kind, id, deadlineUs], invocation) {
         this._withAuthorizedClient(invocation,
-            () => this._activateInputSource(kind, id, invocation, null, deadlineUs));
+            () => this._activateInputSource(kind, id, invocation, null, deadlineUs, null));
     }
 
     /**
@@ -342,10 +365,11 @@ export default class WayExpandWindowTracker extends Extension {
      */
     ActivateInputSourceIfUnchangedAsync([kind, id, instance, count, deadlineUs], invocation) {
         this._withAuthorizedClient(invocation,
-            () => this._activateInputSource(kind, id, invocation, {instance, count}, deadlineUs));
+            () => this._activateInputSource(kind, id, invocation, {instance, count}, deadlineUs,
+                instance));
     }
 
-    _activateInputSource(kind, id, invocation, expected, deadlineUs) {
+    _activateInputSource(kind, id, invocation, expected, deadlineUs, expectedInstance) {
         if (!['ibus', 'xkb'].includes(kind) || !id || id.length > 256) {
             invocation.return_dbus_error(
                 'org.wayexpand.ShellWindowTracker1.Error.InvalidInputSource',
@@ -381,6 +405,13 @@ export default class WayExpandWindowTracker extends Extension {
                 return;
             if (result.error === 'caller-gone')
                 return;
+            if (result.error === 'instance-changed') {
+                invocation.return_dbus_error(
+                    'org.wayexpand.ShellWindowTracker1.Error.InstanceChanged',
+                    'the WayExpand extension was reloaded since the caller verified it; nothing was activated',
+                );
+                return;
+            }
             if (result.error === 'expired') {
                 invocation.return_dbus_error(
                     'org.wayexpand.ShellWindowTracker1.Error.Expired',
@@ -433,6 +464,13 @@ export default class WayExpandWindowTracker extends Extension {
         const activate = () => {
             if (!sources.isCurrent(generation) || callerGone)
                 return;
+            // Only in the extension instance the caller verified. A reload
+            // replaces this object, so this is checked in the same
+            // main-loop turn as every attempt.
+            if (expectedInstance !== null && expectedInstance !== counter.instanceId) {
+                finish({error: 'instance-changed'});
+                return;
+            }
             const step = activationStep({
                 deadlineUs,
                 nowUs: GLib.get_monotonic_time(),

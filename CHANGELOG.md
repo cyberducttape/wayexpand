@@ -7,18 +7,33 @@ All notable changes to WayExpand are documented here.
 - GNOME setup's activation context now also pins the loaded extension
   instance. Activation checks the Shell owner, the extension build and that
   instance, so an extension reloaded or replaced without GNOME Shell
-  restarting is refused before anything is activated. When the extension
-  can vouch for user switches, Shell itself enforces the instance in the
-  same main-loop turn as the activation. Setup also revalidates the context
-  just before activating, even when WayExpand was already registered.
+  restarting is refused before anything is activated. Every activation
+  request made through the context names that instance, and GNOME Shell
+  enforces it in the same main-loop turn as each attempt. This holds
+  whether or not the extension can vouch for user switches: the new
+  `ActivateInputSourceInInstance` method replaces the unfenced fallback,
+  and the extension's `InputSourceSwitchProtocol` is now 2, so an
+  extension still loaded from before the upgrade is refused until you log
+  in again. Setup also revalidates the context just before activating,
+  even when WayExpand was already registered.
 - GNOME setup reads, modifies and writes the input-source list with no
   D-Bus round trip in between. It writes only if the list is unchanged
   since it was read, retries up to three times, and otherwise stops without
-  writing. A layout you add or reorder during setup is no longer
+  writing. This is best-effort conflict detection, not an atomic update:
+  GSettings has no compare-and-set, so a layout change that lands in the
+  moment between setup's last check and its write can still be
   overwritten.
+- Rollback after a failed GNOME setup undoes only what setup itself did. A
+  journal records whether setup wrote the WayExpand source and whether it
+  requested activation, each as not attempted, uncertain or applied. A
+  WayExpand source you registered or activated yourself during setup is
+  left alone; an uncertain change is undone like an applied one.
 - `recovery_withdrawals_unconfirmed` now also counts copies withdrawn by
   `recovery-discard`, and copies kept on an item whose other text is still
-  held, each once. `recovery_withdrawals_tracking` becomes `degraded` once
+  held, each once. Withdrawals count from the moment they are made: a
+  discard's copies are watched before it waits on them, and the sweeper's
+  batch stays visible while it waits. A discard also wakes the sweeper.
+  `recovery_withdrawals_tracking` becomes `degraded` once
   any withdrawal went unwatched, so a zero count is not read as proof that
   every cancelled session ended.
 - When organization policy drops one text of a recovery item, that text's

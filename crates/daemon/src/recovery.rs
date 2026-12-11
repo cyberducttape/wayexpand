@@ -277,9 +277,13 @@ struct Store {
     /// Exports of texts that were dropped while their copy was pending;
     /// the sweeper withdraws them outside the lock.
     to_withdraw: Vec<CopyTicket>,
-    /// Withdrawals the sweeper made whose session had not confirmed ending
-    /// by the end of its wait: still cancelled, and watched here (never
-    /// waited on again) until they end. Bounded; see [`MAX_UNCONFIRMED`].
+    /// The batch the sweeper is waiting on right now, outside the lock:
+    /// still listed here so `status` never loses sight of it meanwhile.
+    in_flight: Vec<CopyTicket>,
+    /// Withdrawals whose session had not confirmed ending: those a discard
+    /// made (registered before it waits) and those the sweeper's wait did
+    /// not see end. Still cancelled, and watched here (never waited on
+    /// again) until they end. Bounded; see [`MAX_UNCONFIRMED`].
     unconfirmed: VecDeque<CopyTicket>,
     /// Unconfirmed withdrawals no longer watched because the bound was hit.
     unconfirmed_untracked_total: u64,
@@ -412,6 +416,7 @@ impl Shared {
                 next_op: 0,
                 items: VecDeque::new(),
                 to_withdraw: Vec::new(),
+                in_flight: Vec::new(),
                 unconfirmed: VecDeque::new(),
                 unconfirmed_untracked_total: 0,
             }),
@@ -456,12 +461,20 @@ where
         // allowed, evicted) must not reach the clipboard late: withdraw
         // its export, outside the lock. All are cancelled at once, before
         // any wait, so a slow one cannot delay the others.
-        let tickets = std::mem::take(&mut shared.lock().to_withdraw);
+        // The batch stays visible as in flight while it is waited on.
+        let tickets = {
+            let mut store = shared.lock();
+            let tickets = std::mem::take(&mut store.to_withdraw);
+            store.in_flight.clone_from(&tickets);
+            tickets
+        };
         if !tickets.is_empty() {
             withdraw(&tickets);
         }
         let mut store = shared.lock();
-        // Those that did not confirm stay watched, without waiting again.
+        // Those that did not confirm stay watched, without waiting again;
+        // in the same critical section, so none is ever out of sight.
+        store.in_flight.clear();
         store.track_unconfirmed(tickets);
         let now = Instant::now();
         store.expire(now);
@@ -700,7 +713,16 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
 /// cancel and erase: returns how many items were removed and the tickets of
 /// their pending exports, which the caller must withdraw.
 pub(crate) fn discard(id: Option<u64>) -> Discarded {
-    let mut store = store();
+    let discarded = discard_locked(&mut store(), id);
+    // The sweeper rechecks the newly watched withdrawals even if it was
+    // sleeping with nothing held.
+    if !discarded.tickets.is_empty() {
+        SHARED.changed.notify_all();
+    }
+    discarded
+}
+
+fn discard_locked(store: &mut Store, id: Option<u64>) -> Discarded {
     let before = store.items.len();
     let mut tickets = Vec::new();
     let mut offered_earlier = 0;
@@ -713,6 +735,13 @@ pub(crate) fn discard(id: Option<u64>) -> Discarded {
         }
         !remove
     });
+    // Cancelled and watched before the caller waits on them, in the same
+    // critical section that dropped their texts, so `status` sees them as
+    // unconfirmed from the start until they confirm ending.
+    for ticket in &tickets {
+        crate::clipboard::cancel_copy(ticket);
+    }
+    store.track_unconfirmed(tickets.iter().cloned());
     Discarded {
         items: before - store.items.len(),
         tickets,
@@ -772,9 +801,10 @@ pub(crate) fn status_json(now: Instant) -> serde_json::Value {
 /// Content-free withdrawal health for `status`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WithdrawalHealth {
-    /// Cancelled copies whose session has not confirmed ending: those the
-    /// store watches after a withdrawal (automatic or a discard) and those
-    /// kept on items whose text was dropped, each counted once.
+    /// Cancelled copies whose session has not confirmed ending, each counted
+    /// once: queued for the sweeper, being waited on by it, watched after a
+    /// withdrawal (automatic or a discard, registered before any wait), and
+    /// kept on items whose text was dropped.
     pub(crate) unconfirmed: usize,
     /// Unconfirmed withdrawals no longer watched because the bound was hit.
     pub(crate) untracked_total: u64,
@@ -797,7 +827,9 @@ pub(crate) fn withdrawal_health() -> WithdrawalHealth {
     let mut store = store();
     store.track_unconfirmed(std::iter::empty());
     let mut seen: Vec<&CopyTicket> = store.unconfirmed.iter().collect();
-    for ticket in store.items.iter().flat_map(|item| item.retired.iter()) {
+    let queued = store.to_withdraw.iter().chain(&store.in_flight);
+    let retired = store.items.iter().flat_map(|item| item.retired.iter());
+    for ticket in queued.chain(retired) {
         if !ticket.is_done() && !seen.contains(&ticket) {
             seen.push(ticket);
         }
@@ -806,12 +838,6 @@ pub(crate) fn withdrawal_health() -> WithdrawalHealth {
         unconfirmed: seen.len(),
         untracked_total: store.unconfirmed_untracked_total,
     }
-}
-
-/// Watch copies a discard withdrew that did not confirm ending, as the
-/// sweeper does for its own withdrawals. Never waits.
-pub(crate) fn track_withdrawals(tickets: &[CopyTicket]) {
-    store().track_unconfirmed(tickets.iter().cloned());
 }
 
 /// Serializes the tests that use the process-wide store.
@@ -1285,7 +1311,7 @@ mod tests {
             item.drop_part(Part::Snippet);
         }
         let discarded = ticket();
-        track_withdrawals(&[discarded.clone(), discarded.clone(), dropped.clone()]);
+        store().track_unconfirmed([discarded.clone(), discarded.clone(), dropped.clone()]);
         let health = withdrawal_health();
         assert_eq!(health.unconfirmed, 2, "each session once");
         assert_eq!(health.tracking(), "complete");
@@ -1427,6 +1453,47 @@ mod tests {
             get(None, Part::Snippet, now).unwrap_err(),
             LookupError::NotFound
         );
+        clear_for_test();
+    }
+
+    // WE-1211-42: a discard's copies are watched from the moment their text
+    // is dropped, before anyone waits on them; queued and in-flight sweeper
+    // batches count too, so a status read mid-wait never reports zero.
+    #[test]
+    fn withdrawals_are_visible_before_and_while_they_are_waited_on() {
+        let _guard = global_store_test_lock();
+        clear_for_test();
+        let now = Instant::now();
+        let id = record("interrupted", text("secret"), text(";t"), now).unwrap();
+        let pending = ticket();
+        {
+            let mut store = store();
+            let item = store.items.iter_mut().find(|item| item.id == id).unwrap();
+            item.snippet_copy = CopyState::Pending {
+                op: 1,
+                ticket: Some(pending.clone()),
+            };
+        }
+        let discarded = discard(Some(id));
+        assert_eq!(discarded.tickets, vec![pending.clone()]);
+        assert_eq!(
+            withdrawal_health().unconfirmed,
+            1,
+            "watched before any wait"
+        );
+        pending.finish_for_test();
+        assert_eq!(withdrawal_health().unconfirmed, 0);
+
+        let queued = ticket();
+        let in_flight = ticket();
+        {
+            let mut store = store();
+            store.to_withdraw.push(queued.clone());
+            store.in_flight.push(in_flight.clone());
+        }
+        assert_eq!(withdrawal_health().unconfirmed, 2);
+        queued.finish_for_test();
+        in_flight.finish_for_test();
         clear_for_test();
     }
 }

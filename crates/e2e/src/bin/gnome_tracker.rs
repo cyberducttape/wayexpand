@@ -1,10 +1,14 @@
-//! `wx-e2e-gnome-tracker --expect-transition APP_ID | --expect-transition-empty | --expect-unavailable | --active-source | --active-layout | --activate-source KIND ID | --activate-in-context KIND ID | --expect-reload-refusal KIND ID`
+//! `wx-e2e-gnome-tracker --expect-transition APP_ID | --expect-transition-empty | --expect-unavailable | --active-source | --active-layout | --activate-source KIND ID | --activate-in-context KIND ID | --expect-reload-refusal KIND ID | --expect-instance-fence KIND ID`
 //!
 //! `--activate-in-context` verifies an activation context and activates
 //! through it at once. `--expect-reload-refusal` verifies one, prints
 //! "context-verified", waits for a line on standard input (the controller
 //! reloads the extension meanwhile, without restarting GNOME Shell), then
 //! expects activation through the stale context to be refused.
+//! `--expect-instance-fence` sends Shell an instance-fenced request naming
+//! an instance that is not loaded, with no client-side check first, and
+//! expects Shell itself to refuse it: a reload after WayExpand's last
+//! read lands exactly there.
 //!
 //! For `scripts/test-gnome-e2e.sh`: connects WayExpand's GNOME window
 //! tracker to a private, headless GNOME Shell running the WayExpand
@@ -21,7 +25,8 @@ use std::{
 
 use wayexpand_backend_gnome_window::{
     activate_input_source, activate_input_source_in, active_input_source, active_keyboard_layout,
-    ActivationContext, GnomeWindowError, GnomeWindowTracker,
+    request_activation_in_instance_for_test, ActivationContext, GnomeWindowError,
+    GnomeWindowTracker,
 };
 use wayexpand_core::WindowTracker;
 
@@ -87,6 +92,15 @@ fn main() {
                     }
                     Err(error) => fail(format!("could not activate in context: {error}")),
                 }
+            }
+        }
+        (Some("--expect-instance-fence"), Some(kind)) => {
+            let Some(id) = arguments.next() else {
+                fail("--expect-instance-fence requires KIND ID");
+            };
+            match request_activation_in_instance_for_test(&kind, &id, "not-the-loaded-instance") {
+                Err(GnomeWindowError::ExtensionReloaded) => println!("pass refused-by-shell-fence"),
+                other => fail(format!("expected Shell to refuse, got {other:?}")),
             }
         }
         (Some("--expect-unavailable"), None) => match GnomeWindowTracker::probe() {

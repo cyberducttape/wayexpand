@@ -950,9 +950,6 @@ fn recovery_request(command: &str) -> Option<String> {
             let discarded = crate::recovery::discard(id);
             let summary =
                 crate::clipboard::withdraw_all(&discarded.tickets, crate::recovery::WITHDRAW_WAIT);
-            // Those that did not confirm ending stay watched, as automatic
-            // withdrawals do, so `status` and doctor still show them.
-            crate::recovery::track_withdrawals(&discarded.tickets);
             serde_json::json!({
                 "discarded": discarded.items,
                 "copies_withdrawn": summary.withdrawn,

@@ -14,6 +14,86 @@ const SCHEMA: &str = "org.gnome.desktop.input-sources";
 pub(crate) struct Snapshot {
     sources: Vec<InputSource>,
     active: InputSource,
+    /// What setup itself changed after this snapshot was taken. A snapshot
+    /// records earlier state, not who changed what since: rollback undoes
+    /// only what this journal says setup did, or may have done.
+    changes: SetupChanges,
+}
+
+/// Whether setup made one change: never tried, tried with an unknown
+/// outcome (a failed or timed-out write may still have landed), or done.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Change {
+    #[default]
+    NotAttempted,
+    Uncertain,
+    Applied,
+}
+
+impl Change {
+    fn attempted(self) -> bool {
+        self != Change::NotAttempted
+    }
+}
+
+/// The GNOME changes setup made, for rollback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SetupChanges {
+    /// Setup wrote a source list adding the WayExpand source.
+    pub(crate) source_added: Change,
+    /// Setup asked GNOME Shell to activate the WayExpand source.
+    pub(crate) activation: Change,
+}
+
+/// The outcome of [`register_with`].
+#[derive(Debug, PartialEq, Eq)]
+enum Registration {
+    /// The list as it stands after registration, with WayExpand in it.
+    Registered(Vec<InputSource>),
+    /// The list kept changing; nothing was written.
+    KeptChanging,
+}
+
+/// Add the WayExpand source to the list read by `get`, writing with `set`
+/// only if the list is unchanged since it was read: best-effort conflict
+/// detection, not an atomic compare-and-set. GSettings has no atomic
+/// read-modify-write, so a change made by someone else between the last
+/// comparison and the write (two back-to-back `gsettings` calls) is still
+/// overwritten. A change detected earlier is retried up to three times,
+/// then nothing is written. `before_attempt` runs first in every attempt
+/// (setup takes the rollback snapshot and revalidates GNOME Shell there).
+/// `journal` records whether WayExpand wrote the source itself.
+fn register_with(
+    mut get: impl FnMut() -> Result<String>,
+    mut set: impl FnMut(&str) -> Result<()>,
+    mut before_attempt: impl FnMut() -> Result<()>,
+    mut journal: impl FnMut(Change),
+) -> Result<Registration> {
+    for _ in 0..3 {
+        before_attempt()?;
+        let raw = get().context("could not reread GNOME input sources")?;
+        let mut sources = variant::parse_sources(&raw)
+            .map_err(anyhow::Error::msg)
+            .context("GNOME sources is not a valid a(ss) tuple array")?;
+        let read = sources.clone();
+        variant::ensure_wayexpand_source(&mut sources);
+        if sources == read {
+            return Ok(Registration::Registered(sources));
+        }
+        if get().context("could not reread GNOME input sources")? != raw {
+            continue;
+        }
+        journal(Change::Uncertain);
+        set(&variant::format_sources(&sources))?;
+        journal(Change::Applied);
+        return variant::parse_sources(
+            &get().context("could not verify GNOME input-source registration")?,
+        )
+        .map(Registration::Registered)
+        .map_err(anyhow::Error::msg)
+        .context("GNOME returned an invalid input-source list after registration");
+    }
+    Ok(Registration::KeptChanging)
 }
 
 impl Snapshot {
@@ -27,7 +107,11 @@ impl Snapshot {
         if !sources.contains(&active) {
             bail!("GNOME Shell's active input source is missing from the configured source list");
         }
-        Ok(Self { sources, active })
+        Ok(Self {
+            sources,
+            active,
+            changes: SetupChanges::default(),
+        })
     }
 
     pub(crate) fn register_and_activate(rollback_snapshot: &mut Option<Snapshot>) -> Result<()> {
@@ -37,46 +121,34 @@ impl Snapshot {
         let context = wayexpand_backend_gnome_window::ActivationContext::verify()
             .context("WayExpand cannot switch GNOME input sources yet")?;
         // Read, modify and write the source list with no D-Bus round trip
-        // in between, and only if the list is still what was read just
-        // before writing: a layout the user adds, removes or reorders
-        // meanwhile is never overwritten. GSettings offers no atomic
-        // read-modify-write, so a change is retried a few times, then
-        // setup stops without writing.
-        let mut registered = None;
-        for _ in 0..3 {
-            // The rollback snapshot is what this attempt starts from, so a
-            // rollback undoes only WayExpand's own change.
-            *rollback_snapshot = Some(
-                Self::capture()
-                    .context("could not capture the live GNOME source before activation")?,
-            );
-            context.revalidate().context(
-                "GNOME Shell or its WayExpand extension changed during setup; nothing was changed",
-            )?;
-            let raw = get("sources").context("could not reread GNOME input sources")?;
-            let mut sources = variant::parse_sources(&raw)
-                .map_err(anyhow::Error::msg)
-                .context("GNOME sources is not a valid a(ss) tuple array")?;
-            let read = sources.clone();
-            variant::ensure_wayexpand_source(&mut sources);
-            if sources == read {
-                registered = Some(sources);
-                break;
-            }
-            if get("sources").context("could not reread GNOME input sources")? != raw {
-                continue;
-            }
-            set("sources", &variant::format_sources(&sources))?;
-            registered = Some(
-                variant::parse_sources(
-                    &get("sources").context("could not verify GNOME input-source registration")?,
-                )
-                .map_err(anyhow::Error::msg)
-                .context("GNOME returned an invalid input-source list after registration")?,
-            );
-            break;
-        }
-        let Some(sources) = registered else {
+        // in between, writing only if it is unchanged: see register_with
+        // for what this does and does not guarantee.
+        // The journal lives in the snapshot; both closures update it.
+        let snapshot = std::cell::RefCell::new(rollback_snapshot.take());
+        let registration = register_with(
+            || get("sources"),
+            |value| set("sources", value),
+            || {
+                // Each attempt starts a new journal from a fresh snapshot,
+                // so rollback undoes only what this attempt changed.
+                *snapshot.borrow_mut() = Some(
+                    Self::capture()
+                        .context("could not capture the live GNOME source before activation")?,
+                );
+                context.revalidate().context(
+                    "GNOME Shell or its WayExpand extension changed during setup; nothing was changed",
+                )?;
+                Ok(())
+            },
+            |change| {
+                if let Some(snapshot) = snapshot.borrow_mut().as_mut() {
+                    snapshot.changes.source_added = change;
+                }
+            },
+        );
+        *rollback_snapshot = snapshot.into_inner();
+        let registration = registration?;
+        let Registration::Registered(sources) = registration else {
             bail!("GNOME's input-source list kept changing during setup, so nothing was changed; try again when you are not changing keyboard layouts");
         };
         if variant::wayexpand_index(&sources).is_none() {
@@ -88,6 +160,12 @@ impl Snapshot {
         context.revalidate().context(
             "GNOME Shell or its WayExpand extension changed during setup; WayExpand was not activated",
         )?;
+        let mut journal_activation = |change| {
+            if let Some(snapshot) = rollback_snapshot.as_mut() {
+                snapshot.changes.activation = change;
+            }
+        };
+        journal_activation(Change::Uncertain);
         let active = wayexpand_backend_gnome_window::activate_input_source_in(
             &context,
             "ibus",
@@ -96,7 +174,9 @@ impl Snapshot {
         .context(
             "GNOME Shell could not activate WayExpand through its live input-source manager",
         )?;
-        if active != ("ibus".to_owned(), "wayexpand".to_owned()) {
+        if active == ("ibus".to_owned(), "wayexpand".to_owned()) {
+            journal_activation(Change::Applied);
+        } else {
             bail!(
                 "GNOME Shell did not report WayExpand as the active input source after activation"
             );
@@ -128,6 +208,7 @@ impl Snapshot {
         let (restored_sources, target_active) = restore_plan(
             &self.sources,
             &self.active,
+            self.changes,
             &current_sources,
             &current_active,
         )?;
@@ -162,19 +243,26 @@ impl Snapshot {
 
 /// Build a rollback target without overriding a different source the user
 /// selected while setup was running.
+/// What rollback restores: only what `changes` says setup did or may have
+/// done. The WayExpand source is removed only if setup wrote it (or a
+/// write with an unknown outcome may have) and it was absent before; the
+/// previous active source is restored only if setup asked to activate
+/// WayExpand. A source someone else registered or activated is left alone.
 fn restore_plan(
     original_sources: &[InputSource],
     original_active: &InputSource,
+    changes: SetupChanges,
     current_sources: &[InputSource],
     current_active: &InputSource,
 ) -> Result<(Vec<InputSource>, InputSource)> {
     let mut restored_sources = current_sources.to_vec();
-    if variant::wayexpand_index(original_sources).is_none() {
+    if changes.source_added.attempted() && variant::wayexpand_index(original_sources).is_none() {
         if let Some(index) = variant::wayexpand_index(&restored_sources) {
             restored_sources.remove(index);
         }
     }
-    let target_active = if current_active.kind != "ibus" || current_active.id != "wayexpand" {
+    let current_is_wayexpand = current_active.kind == "ibus" && current_active.id == "wayexpand";
+    let target_active = if !current_is_wayexpand || !changes.activation.attempted() {
         restored_sources
             .iter()
             .find(|source| *source == current_active)
@@ -228,6 +316,11 @@ fn set(key: &str, value: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    const ALL_APPLIED: SetupChanges = SetupChanges {
+        source_added: Change::Applied,
+        activation: Change::Applied,
+    };
+
     fn source(kind: &str, id: &str) -> InputSource {
         InputSource {
             kind: kind.into(),
@@ -247,6 +340,7 @@ mod tests {
         let (restored, active) = restore_plan(
             &original_sources,
             &original_active,
+            ALL_APPLIED,
             &current_sources,
             &source("ibus", "wayexpand"),
         )
@@ -264,6 +358,7 @@ mod tests {
         let (restored, active) = restore_plan(
             &original_sources,
             &original_active,
+            ALL_APPLIED,
             &current_sources,
             &source("xkb", "fr"),
         )
@@ -286,11 +381,187 @@ mod tests {
         let (restored, active) = restore_plan(
             &original_sources,
             &original_active,
+            ALL_APPLIED,
             &original_sources,
             &original_active,
         )
         .unwrap();
         assert_eq!(restored, original_sources);
         assert_eq!(active, original_active);
+    }
+
+    // WE-1211-41: a snapshot is earlier state, not ownership. A WayExpand
+    // source the user registered and activated meanwhile, with setup
+    // writing nothing and requesting nothing, is left in place and active.
+    #[test]
+    fn rollback_leaves_a_source_setup_never_registered_or_activated() {
+        let original_sources = vec![source("xkb", "us")];
+        let original_active = source("xkb", "us");
+        let current_sources = vec![source("xkb", "us"), source("ibus", "wayexpand")];
+        let (restored, active) = restore_plan(
+            &original_sources,
+            &original_active,
+            SetupChanges::default(),
+            &current_sources,
+            &source("ibus", "wayexpand"),
+        )
+        .unwrap();
+        assert_eq!(restored, current_sources);
+        assert_eq!(active, source("ibus", "wayexpand"));
+    }
+
+    // An uncertain write or activation (it failed, but may have landed) is
+    // undone like a successful one; activation alone does not remove a
+    // source setup did not write.
+    #[test]
+    fn rollback_undoes_uncertain_changes_and_only_those() {
+        let original_sources = vec![source("xkb", "us")];
+        let original_active = source("xkb", "us");
+        let current_sources = vec![source("xkb", "us"), source("ibus", "wayexpand")];
+        let uncertain = SetupChanges {
+            source_added: Change::Uncertain,
+            activation: Change::Uncertain,
+        };
+        let (restored, active) = restore_plan(
+            &original_sources,
+            &original_active,
+            uncertain,
+            &current_sources,
+            &source("ibus", "wayexpand"),
+        )
+        .unwrap();
+        assert_eq!(restored, original_sources);
+        assert_eq!(active, original_active);
+
+        let activated_only = SetupChanges {
+            source_added: Change::NotAttempted,
+            activation: Change::Applied,
+        };
+        let (restored, active) = restore_plan(
+            &original_sources,
+            &original_active,
+            activated_only,
+            &current_sources,
+            &source("ibus", "wayexpand"),
+        )
+        .unwrap();
+        assert_eq!(restored, current_sources);
+        assert_eq!(active, original_active);
+    }
+
+    /// A gsettings stand-in for register_with: `hook` runs on every `get`
+    /// with the call number and may change the stored list, as a user
+    /// changing layouts would.
+    struct FakeSources {
+        value: std::cell::RefCell<String>,
+        gets: std::cell::Cell<usize>,
+        sets: std::cell::Cell<usize>,
+    }
+
+    impl FakeSources {
+        fn new(value: &str) -> Self {
+            Self {
+                value: std::cell::RefCell::new(value.into()),
+                gets: std::cell::Cell::new(0),
+                sets: std::cell::Cell::new(0),
+            }
+        }
+
+        fn run(
+            &self,
+            mut on_get: impl FnMut(usize, &mut String),
+            mut on_set: impl FnMut(&mut String),
+            journal: &mut Vec<Change>,
+        ) -> Registration {
+            register_with(
+                || {
+                    let call = self.gets.get();
+                    self.gets.set(call + 1);
+                    on_get(call, &mut self.value.borrow_mut());
+                    Ok(self.value.borrow().clone())
+                },
+                |value| {
+                    self.sets.set(self.sets.get() + 1);
+                    on_set(&mut self.value.borrow_mut());
+                    *self.value.borrow_mut() = value.into();
+                    Ok(())
+                },
+                || Ok(()),
+                |change| journal.push(change),
+            )
+            .unwrap()
+        }
+    }
+
+    const US: &str = "[('xkb', 'us')]";
+    const US_DE: &str = "[('xkb', 'us'), ('xkb', 'de')]";
+
+    fn has(sources: &[InputSource], kind: &str, id: &str) -> bool {
+        sources.contains(&source(kind, id))
+    }
+
+    // WE-1211-40: a layout added between the first read and the check just
+    // before the write is detected; the next attempt keeps it.
+    #[test]
+    fn registration_retries_a_change_seen_before_the_write_and_keeps_it() {
+        let fake = FakeSources::new(US);
+        let mut journal = Vec::new();
+        let result = fake.run(
+            |call, value| {
+                if call == 1 {
+                    *value = US_DE.into();
+                }
+            },
+            |_| {},
+            &mut journal,
+        );
+        let Registration::Registered(sources) = result else {
+            panic!("expected registration, got {result:?}");
+        };
+        assert!(has(&sources, "xkb", "de"), "the user's layout is kept");
+        assert!(has(&sources, "ibus", "wayexpand"));
+        assert_eq!(fake.sets.get(), 1);
+        assert_eq!(journal, [Change::Uncertain, Change::Applied]);
+    }
+
+    // A list that keeps changing is never written.
+    #[test]
+    fn registration_gives_up_without_writing_when_the_list_keeps_changing() {
+        let fake = FakeSources::new(US);
+        let mut journal = Vec::new();
+        let result = fake.run(
+            |call, value| *value = format!("[('xkb', 'us'), ('xkb', 'v{call}')]"),
+            |_| {},
+            &mut journal,
+        );
+        assert_eq!(result, Registration::KeptChanging);
+        assert_eq!(fake.sets.get(), 0);
+        assert!(journal.is_empty(), "nothing to roll back");
+    }
+
+    // Already registered: nothing written, nothing journaled.
+    #[test]
+    fn registration_writes_nothing_when_wayexpand_is_already_listed() {
+        let fake = FakeSources::new("[('xkb', 'us'), ('ibus', 'wayexpand')]");
+        let mut journal = Vec::new();
+        let result = fake.run(|_, _| {}, |_| {}, &mut journal);
+        assert!(matches!(result, Registration::Registered(_)));
+        assert_eq!(fake.sets.get(), 0);
+        assert!(journal.is_empty());
+    }
+
+    // The documented limit: GSettings has no compare-and-set, so a change
+    // landing between the last comparison and the write is overwritten.
+    // This pins that the guarantee is best-effort, not atomic.
+    #[test]
+    fn a_change_between_the_last_check_and_the_write_is_the_documented_limit() {
+        let fake = FakeSources::new(US);
+        let mut journal = Vec::new();
+        let result = fake.run(|_, _| {}, |value| *value = US_DE.into(), &mut journal);
+        let Registration::Registered(sources) = result else {
+            panic!("expected registration, got {result:?}");
+        };
+        assert!(!has(&sources, "xkb", "de"), "overwritten: the known limit");
+        assert_eq!(journal, [Change::Uncertain, Change::Applied]);
     }
 }
