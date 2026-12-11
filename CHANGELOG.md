@@ -11,6 +11,11 @@ All notable changes to WayExpand are documented here.
   enable or roll back the WayExpand extension, and `app_filter` snippets
   never matched. Both paths are now tried, in the same order as the
   end-to-end scripts.
+- `wayexpand setup` on GNOME no longer rolls back a freshly installed
+  extension when GNOME Shell refuses to enable it because the extension was
+  installed after this login. Setup keeps the installed copy and reports
+  `not-loaded-this-session`, asking for one logout and login, instead of
+  removing the files the next login needs.
 - GNOME setup's activation context now also pins the loaded extension
   instance. Activation checks the Shell owner, the extension build and that
   instance, so an extension reloaded or replaced without GNOME Shell
