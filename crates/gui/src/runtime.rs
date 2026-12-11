@@ -39,6 +39,10 @@ pub(crate) enum Request {
     ReloadConfig {
         path: PathBuf,
     },
+    /// A `recovery-*` control request (see `wayexpand recovery`).
+    Recovery {
+        command: String,
+    },
     SaveConfig {
         request_id: u64,
         path: PathBuf,
@@ -67,6 +71,10 @@ pub(crate) enum Completion {
         result: anyhow::Result<String>,
     },
     ConfigReloaded(Box<Result<ReloadSnapshot, String>>),
+    Recovery {
+        command: String,
+        result: Result<serde_json::Value, String>,
+    },
     ConfigSaved {
         request_id: u64,
         result: Box<Result<CommittedConfig, SaveFailure>>,
@@ -784,6 +792,10 @@ pub(crate) fn start() -> std::io::Result<(
                     Request::ReloadConfig { path } => {
                         Completion::ConfigReloaded(Box::new(load_config_snapshot(path)))
                     }
+                    Request::Recovery { command } => {
+                        let result = recovery_request(&command);
+                        Completion::Recovery { command, result }
+                    }
                     Request::SaveConfig {
                         request_id,
                         path,
@@ -1332,6 +1344,19 @@ pub(crate) fn insert_target_tracked(
             trigger: trigger.to_owned(),
         })
         .map_err(Into::into)
+}
+
+/// One `recovery-*` request; the reply never contains snippet text.
+fn recovery_request(command: &str) -> Result<serde_json::Value, String> {
+    let response = wayexpand_core::DaemonClient::from_environment()
+        .and_then(|client| client.request(command))
+        .map_err(|error| error.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(response.trim())
+        .map_err(|_| "the running service does not support recovery; restart it".to_owned())?;
+    if value.get("error").is_some() {
+        return Err("the running service rejected the recovery request".to_owned());
+    }
+    Ok(value)
 }
 
 pub(crate) fn insert_result(id: u64) -> anyhow::Result<String> {

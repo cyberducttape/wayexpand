@@ -90,6 +90,71 @@ All notable changes to WayExpand are documented here.
   Devices that are not full keyboards but can hold a modifier or change a
   lock (a Shift pedal, a macro pad with Caps Lock) are now checked too, so a
   modifier held on one pauses output instead of being ignored.
+- uinput output now honours `terminal_paste`: in listed terminals and
+  `raw_capture_apps`, multi-line and long replacements are pasted through
+  the clipboard instead of being refused. uinput presses the paste shortcut
+  itself after checking that no physical modifier is held.
+- Paste mode now switches to clipboard delivery only when the typing
+  backend refused the text itself: a character the active layout cannot
+  type, text over the keystroke limit, or a line break. Previously any
+  preflight refusal did. A held physical modifier, a focus change, an
+  unavailable layout or policy now refuses, and a lost connection
+  reconnects. libei keeps clipboard delivery when its server omits the
+  active layout group, because the paste shortcut uses fixed keycodes.
+- A replacement refused because it contains a line break or tab (uinput,
+  or a terminal with paste disabled), or a character the active layout
+  cannot type on uinput, now shows the refusal notification with its
+  "Copy snippet" action. Nothing is erased or typed. Status reports
+  `output_last_unsupported: "control-characters"` for line breaks and tabs.
+- When output stops after it started (for example, clipboard ownership
+  changes after the trigger was erased and restoring the trigger is not
+  safe), the daemon now shows a notification that the trigger may be gone
+  and the snippet missing or incomplete. It offers **Copy snippet** and
+  **Copy trigger**; each copies only when pressed, and nothing is replayed
+  automatically. `refusal_notifications = false` turns the notification off.
+- Refused and interrupted snippets stay recoverable without the
+  notification: new `wayexpand recovery status|copy-snippet|copy-trigger|
+  discard` and a **Recover a snippet** card in the GUI diagnostics. This also
+  works when notifications are off, dismissed or replaced by a newer one. A
+  copy removes the text only after the clipboard confirms it, so a failed
+  copy can be retried; before, pressing the button consumed the text even
+  when the copy failed. Up to three items are kept for ten minutes, in
+  memory only, and a sweeper wipes them when they expire even if nothing
+  reads them again (notifications off or unreachable, GUI closed, no later
+  expansion). It also wipes held texts once organization policy stops
+  allowing their export. A copy still unconfirmed when `wayexpand recovery`
+  stops waiting is followed up: a later confirmation removes the text and
+  a failure shows in `wayexpand recovery status`.
+- Snippet recovery needs `ext-data-control-v1`, so it is **not available on
+  GNOME** (Mutter does not offer it). There the notification shows no copy
+  button, `wayexpand recovery status` and the GUI explain why, a copy request
+  returns `unsupported` instead of a generic failure, and no text is kept.
+  A clipboard that is only unreachable for now (the compositor did not
+  answer) is reported as temporary: texts are kept until they expire and
+  copies are still attempted.
+- The GUI's **Recover a snippet** card shows each item's time left. A copy
+  waiting for confirmation shows as pending and cannot be started again
+  until it finishes. A failed copy shows its reason and a **Retry copy**
+  button, and the card refreshes by itself while a copy is pending. The
+  time left counts down locally, and expired items drop off on their own.
+  Each copy has an operation ID, and only the latest copy of a text can
+  change its state. The daemon runs one copy of a text at a time: a second
+  request from the CLI, another GUI or a notification gets the pending
+  operation instead of starting another.
+- A notification's copy buttons now name the recovery item they copy, and
+  a click copies only the item that notification currently shows. Before,
+  a notification server that kept the ID when a newer refusal replaced the
+  notice could make the button copy the older snippet. Clicks on replaced
+  notices, or from before a notification-service restart, copy nothing.
+  Actions also count only from the notification service instance (its
+  unique bus name) that showed the notice. A service that restarts between
+  two notices is noticed before the next one is shown, and its successor's
+  reused IDs are never replaced.
+- Discarding a recovery item cancels and erases it: a clipboard copy of it
+  that has not finished is withdrawn, so its text is not offered on the
+  clipboard afterwards, and `wayexpand recovery discard` reports whether
+  that was confirmed. Texts that expire, or that organization policy stops
+  allowing, have pending copies withdrawn the same way.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

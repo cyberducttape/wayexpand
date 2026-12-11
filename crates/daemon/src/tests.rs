@@ -26,6 +26,28 @@ fn libei_refusal_diagnostics_are_content_free_and_actionable() {
 }
 
 #[test]
+fn uinput_refusals_offer_the_copy_notice() {
+    assert_eq!(
+        backend_refusal_category(crate::uinput::REFUSAL_CONTROL_CHARACTERS),
+        Some("control-characters")
+    );
+    assert_eq!(
+        backend_refusal_category(
+            "[terminal-paste:terminal_control_keys_refused] terminal multiline replacement was refused"
+        ),
+        Some("control-characters")
+    );
+    assert_eq!(
+        backend_refusal_category(crate::uinput::REFUSAL_LAYOUT_CHARACTER),
+        Some("unicode-keymap")
+    );
+    assert_eq!(
+        crate::refusal_notice::Reason::from_backend_category("control-characters"),
+        Some(crate::refusal_notice::Reason::LineBreak)
+    );
+}
+
+#[test]
 fn startup_worker_failure_remains_command_disabled_in_audit_mode() {
     let policy = wayexpand_core::OrganizationPolicy::default();
     assert!(commands_disabled_for_startup(&policy, true));
@@ -1190,6 +1212,38 @@ fn text_the_route_cannot_type_is_classified_as_unsupported() {
         },
     };
     assert_eq!(other.route_limit(&injector.capabilities()), None);
+}
+
+#[test]
+fn only_partial_failures_offer_trigger_recovery() {
+    let result = wayexpand_core::ExpansionResult {
+        snippet_id: std::sync::Arc::from("test"),
+        trigger: std::sync::Arc::from(":x"),
+        matched_text: ":x".into(),
+        insert: "replacement".into(),
+        cursor_offset: None,
+        reinsert_after: None,
+        command_backed: false,
+        undoable: false,
+        folded_suffix_chars: 0,
+    };
+    let source = || InjectorError {
+        backend: "test",
+        message: "clipboard ownership changed after trigger erasure".into(),
+        retryable: false,
+    };
+    let partial = EventError {
+        result: result.clone(),
+        source: wayexpand_core::TransactionOutcome::UnknownPartialFailure { source: source() },
+    };
+    assert!(partial.may_have_erased_trigger());
+    // Refused before output: the trigger is still there, so the ordinary
+    // refusal notice (which says so) applies instead.
+    let refused = EventError {
+        result,
+        source: wayexpand_core::TransactionOutcome::NotApplied { source: source() },
+    };
+    assert!(!refused.may_have_erased_trigger());
 }
 
 #[test]

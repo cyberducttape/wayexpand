@@ -1,0 +1,869 @@
+//! Manual recovery of refused or interrupted output.
+//!
+//! When the route refuses a snippet, or output stops after the trigger may
+//! have been erased, the snippet (and, for an interruption, the trigger the
+//! user typed) is kept here so the user can copy it and paste it themselves.
+//! The desktop notification's copy buttons and `wayexpand recovery` both
+//! read from this store, so recovery does not depend on the notification:
+//! it still works when notifications are disabled, dismissed, replaced by a
+//! newer one, or never shown.
+//!
+//! A copy never removes the text by itself. Only a clipboard copy that
+//! reports success retires that part, so a failed or unconfirmed export can
+//! be retried. Items are kept in memory only (never written to disk, lost
+//! when the daemon restarts), at most [`MAX_ITEMS`] at a time, and are wiped
+//! after [`RECOVERY_WINDOW`] or when discarded.
+//!
+//! Expiry does not wait for anyone to read the store: a sweeper thread wakes
+//! at the earliest expiry and wipes what is due, whether or not
+//! notifications are enabled or reachable, the GUI is open, or another
+//! expansion happens. While anything is held it also re-reads organization
+//! policy every [`POLICY_RECHECK`] and wipes texts the policy no longer lets
+//! the user export (all of them when the policy cannot be read), and wipes
+//! everything when this session can never export to the clipboard (no
+//! `ext-data-control-v1`, as on GNOME): text that can never be copied is
+//! not kept. A clipboard that is only temporarily unreachable keeps the
+//! texts until they expire; a security restriction always wipes them.
+
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::clipboard::CopyTicket;
+use wayexpand_core::{clipboard_action_allowed, ClipboardAction, ClipboardContentClass};
+use zeroize::Zeroizing;
+
+pub(crate) const RECOVERY_WINDOW: Duration = Duration::from_secs(600);
+pub(crate) const MAX_ITEMS: usize = 3;
+/// How often the sweeper re-reads organization policy while texts are held.
+pub(crate) const POLICY_RECHECK: Duration = Duration::from_secs(30);
+/// How long a withdrawal waits for the clipboard service to confirm.
+pub(crate) const WITHDRAW_WAIT: Duration = Duration::from_secs(1);
+
+/// The state of the latest clipboard copy of one text. Each copy has an
+/// operation ID; only the outcome of the latest operation is recorded, so a
+/// slow earlier copy cannot overwrite the state of a newer one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CopyState {
+    #[default]
+    Idle,
+    /// Operation `op` started and has not confirmed yet. A later
+    /// confirmation retires the text even when nobody waits for it.
+    /// `ticket` withdraws the export if the text is dropped meanwhile.
+    Pending { op: u64, ticket: Option<CopyTicket> },
+    /// Operation `op` failed or never confirmed; the text is kept.
+    Failed { op: u64, reason: &'static str },
+}
+
+impl CopyState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Pending { .. } => "pending",
+            Self::Failed { .. } => "failed",
+        }
+    }
+}
+
+/// Which text of an item to copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    Snippet,
+    Trigger,
+}
+
+impl Part {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Snippet => "snippet",
+            Self::Trigger => "trigger",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "snippet" => Some(Self::Snippet),
+            "trigger" => Some(Self::Trigger),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ExportableText {
+    pub(crate) text: Zeroizing<String>,
+    pub(crate) class: ClipboardContentClass,
+}
+
+// Never print the text: debug output can reach logs.
+impl std::fmt::Debug for ExportableText {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExportableText")
+            .field("chars", &self.text.chars().count())
+            .field("class", &self.class)
+            .finish()
+    }
+}
+
+struct Item {
+    id: u64,
+    reason: &'static str,
+    snippet: Option<ExportableText>,
+    trigger: Option<ExportableText>,
+    created: Instant,
+    until: Instant,
+    snippet_copy: CopyState,
+    trigger_copy: CopyState,
+}
+
+impl Item {
+    fn part(&self, part: Part) -> Option<&ExportableText> {
+        match part {
+            Part::Snippet => self.snippet.as_ref(),
+            Part::Trigger => self.trigger.as_ref(),
+        }
+    }
+
+    /// The tickets of exports still pending for this item's texts.
+    fn pending_tickets(&self) -> impl Iterator<Item = CopyTicket> + '_ {
+        [self.snippet_copy, self.trigger_copy]
+            .into_iter()
+            .filter_map(|state| match state {
+                CopyState::Pending { ticket, .. } => ticket,
+                _ => None,
+            })
+    }
+
+    /// Drop one text, returning its pending export's ticket, if any.
+    fn drop_part(&mut self, part: Part) -> Option<CopyTicket> {
+        match part {
+            Part::Snippet => self.snippet = None,
+            Part::Trigger => self.trigger = None,
+        }
+        match std::mem::take(self.copy_state_mut(part)) {
+            CopyState::Pending { ticket, .. } => ticket,
+            _ => None,
+        }
+    }
+
+    fn copy_state_mut(&mut self, part: Part) -> &mut CopyState {
+        match part {
+            Part::Snippet => &mut self.snippet_copy,
+            Part::Trigger => &mut self.trigger_copy,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.snippet.is_none() && self.trigger.is_none()
+    }
+}
+
+#[derive(Default)]
+struct Store {
+    next_id: u64,
+    next_op: u64,
+    items: VecDeque<Item>,
+    /// Exports of texts that were dropped while their copy was pending;
+    /// the sweeper withdraws them outside the lock.
+    to_withdraw: Vec<CopyTicket>,
+}
+
+impl Store {
+    fn expire(&mut self, now: Instant) {
+        let mut withdraw = Vec::new();
+        self.items.retain(|item| {
+            let keep = now < item.until && !item.is_empty();
+            if !keep {
+                withdraw.extend(item.pending_tickets());
+            }
+            keep
+        });
+        self.to_withdraw.extend(withdraw);
+    }
+
+    /// Wipe every text whose class `allowed` no longer permits to export.
+    fn retain_allowed(&mut self, allowed: &dyn Fn(ClipboardContentClass) -> bool) {
+        for item in &mut self.items {
+            if item
+                .snippet
+                .as_ref()
+                .is_some_and(|text| !allowed(text.class))
+            {
+                self.to_withdraw.extend(item.drop_part(Part::Snippet));
+            }
+            if item
+                .trigger
+                .as_ref()
+                .is_some_and(|text| !allowed(text.class))
+            {
+                self.to_withdraw.extend(item.drop_part(Part::Trigger));
+            }
+        }
+        self.items.retain(|item| !item.is_empty());
+    }
+
+    fn next_expiry(&self) -> Option<Instant> {
+        self.items.iter().map(|item| item.until).min()
+    }
+
+    fn record(
+        &mut self,
+        reason: &'static str,
+        snippet: Option<ExportableText>,
+        trigger: Option<ExportableText>,
+        now: Instant,
+        window: Duration,
+    ) -> Option<u64> {
+        if snippet.is_none() && trigger.is_none() {
+            return None;
+        }
+        self.expire(now);
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        while self.items.len() >= MAX_ITEMS {
+            if let Some(oldest) = self.items.pop_front() {
+                self.to_withdraw.extend(oldest.pending_tickets());
+            }
+        }
+        self.items.push_back(Item {
+            id,
+            reason,
+            snippet,
+            trigger,
+            created: now,
+            until: now + window,
+            snippet_copy: CopyState::Idle,
+            trigger_copy: CopyState::Idle,
+        });
+        Some(id)
+    }
+}
+
+/// The store and the condition variable its sweeper sleeps on.
+struct Shared {
+    store: Mutex<Store>,
+    changed: Condvar,
+}
+
+impl Shared {
+    const fn new() -> Self {
+        Self {
+            store: Mutex::new(Store {
+                next_id: 0,
+                next_op: 0,
+                items: VecDeque::new(),
+                to_withdraw: Vec::new(),
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Store> {
+        self.store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+static SHARED: Shared = Shared::new();
+
+fn store() -> MutexGuard<'static, Store> {
+    SHARED.lock()
+}
+
+/// Wipe expired texts without waiting for a reader, and texts organization
+/// policy no longer lets the user export. Runs for the life of the process;
+/// it sleeps without a timeout while nothing is held. `export_check` loads
+/// the policy and returns whether it permits exporting a class.
+fn sweep<P, W>(shared: &Shared, recheck: Duration, export_check: P, withdraw: W) -> !
+where
+    P: Fn() -> Box<dyn Fn(ClipboardContentClass) -> bool>,
+    W: Fn(CopyTicket),
+{
+    loop {
+        let held = {
+            let mut store = shared.lock();
+            store.expire(Instant::now());
+            !store.items.is_empty()
+        };
+        if held {
+            // Policy is read without holding the store: it is file I/O.
+            let allowed = export_check();
+            shared.lock().retain_allowed(&*allowed);
+        }
+        // A text dropped while its copy was pending (expired, no longer
+        // allowed, evicted) must not reach the clipboard late: withdraw
+        // its export, outside the lock.
+        let tickets = std::mem::take(&mut shared.lock().to_withdraw);
+        for ticket in tickets {
+            withdraw(ticket);
+        }
+        let mut store = shared.lock();
+        let now = Instant::now();
+        store.expire(now);
+        if !store.to_withdraw.is_empty() {
+            continue;
+        }
+        // Checking and sleeping under one guard: a record() in between
+        // cannot be missed, because it notifies while holding the store.
+        match store.next_expiry() {
+            None => drop(
+                shared
+                    .changed
+                    .wait(store)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ),
+            Some(until) => drop(
+                shared
+                    .changed
+                    .wait_timeout(store, until.saturating_duration_since(now).min(recheck))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            ),
+        }
+    }
+}
+
+fn organization_export_check() -> Box<dyn Fn(ClipboardContentClass) -> bool> {
+    if let crate::clipboard::CopySupport::Unsupported(_) = crate::clipboard::copy_support() {
+        return Box::new(|_| false);
+    }
+    match wayexpand_core::load_organization_policy() {
+        Ok(policy) => Box::new(move |class| {
+            clipboard_action_allowed(
+                &policy,
+                class,
+                ClipboardAction::ManualSnippetExport {
+                    verified_focus: false,
+                },
+            )
+        }),
+        // Fail closed: a policy that cannot be read permits nothing.
+        Err(_) => Box::new(|_| false),
+    }
+}
+
+/// Start the process-wide sweeper once. Not in unit tests: they use their
+/// own stores, and the real policy file must not decide their outcome.
+fn ensure_sweeper() {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    if cfg!(test) {
+        return;
+    }
+    let started = *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("wayexpand-recovery-sweep".into())
+            .spawn(|| {
+                sweep(&SHARED, POLICY_RECHECK, organization_export_check, |ticket| {
+                    let _ = crate::clipboard::withdraw_copy(ticket, WITHDRAW_WAIT);
+                })
+            })
+            .map_err(|error| {
+                tracing::warn!(%error, "could not start the recovery sweeper; recovery is off")
+            })
+            .is_ok()
+    });
+    if !started {
+        // Without a sweeper nothing would bound how long text is held, so
+        // keep none.
+        store().items.clear();
+    }
+}
+
+/// Why an item cannot be copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LookupError {
+    /// No item with that ID (or none at all) is held.
+    NotFound,
+    /// The item holds no such text: a trigger is kept only for interrupted
+    /// output, and a part that was copied successfully is retired.
+    PartUnavailable,
+}
+
+impl LookupError {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "not-found",
+            Self::PartUnavailable => "part-unavailable",
+        }
+    }
+}
+
+/// Keep texts for manual recovery and return the item's ID, or `None` when
+/// there is nothing to keep (policy forbids export).
+pub(crate) fn record(
+    reason: &'static str,
+    snippet: Option<ExportableText>,
+    trigger: Option<ExportableText>,
+    now: Instant,
+) -> Option<u64> {
+    let id = SHARED
+        .lock()
+        .record(reason, snippet, trigger, now, RECOVERY_WINDOW)?;
+    SHARED.changed.notify_all();
+    ensure_sweeper();
+    // A sweeper that could not start has wiped the store.
+    store().items.iter().any(|item| item.id == id).then_some(id)
+}
+
+/// A copy of the text for `part` of item `id`, or of the newest item that
+/// has it when `id` is `None`. The item keeps its text.
+pub(crate) fn get(
+    id: Option<u64>,
+    part: Part,
+    now: Instant,
+) -> Result<(u64, ExportableText), LookupError> {
+    let mut store = store();
+    store.expire(now);
+    let item = match id {
+        Some(id) => store
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or(LookupError::NotFound)?,
+        None => {
+            if store.items.is_empty() {
+                return Err(LookupError::NotFound);
+            }
+            store
+                .items
+                .iter()
+                .rev()
+                .find(|item| item.part(part).is_some())
+                .ok_or(LookupError::PartUnavailable)?
+        }
+    };
+    let text = item.part(part).ok_or(LookupError::PartUnavailable)?;
+    Ok((item.id, text.clone()))
+}
+
+/// What [`begin_copy`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyStart {
+    /// A new copy operation `op` started; the caller must run it.
+    Started(u64),
+    /// Operation `op` on this text is still waiting for confirmation. Only
+    /// one copy of a text runs at a time, whoever asks (CLI, GUI or a
+    /// notification), so the caller starts nothing and reports `op`.
+    AlreadyPending(u64),
+    /// The item no longer holds that text.
+    Gone,
+}
+
+/// Start a copy of `part` of item `id`, unless one is already pending.
+pub(crate) fn begin_copy(id: u64, part: Part) -> CopyStart {
+    let mut store = store();
+    let next = store.next_op.wrapping_add(1).max(1);
+    let Some(item) = store.items.iter_mut().find(|item| item.id == id) else {
+        return CopyStart::Gone;
+    };
+    if item.part(part).is_none() {
+        return CopyStart::Gone;
+    }
+    if let CopyState::Pending { op, .. } = *item.copy_state_mut(part) {
+        return CopyStart::AlreadyPending(op);
+    }
+    *item.copy_state_mut(part) = CopyState::Pending {
+        op: next,
+        ticket: None,
+    };
+    store.next_op = next;
+    CopyStart::Started(next)
+}
+
+/// Record how copy operation `op` ended: success wipes the text, failure
+/// marks it failed and keeps it. Ignored unless `op` is still the latest
+/// operation on that text (a newer copy started since, or the text is
+/// gone). Returns whether it was recorded.
+pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'static str>) -> bool {
+    let mut store = store();
+    let Some(item) = store.items.iter_mut().find(|item| item.id == id) else {
+        return false;
+    };
+    if !matches!(*item.copy_state_mut(part), CopyState::Pending { op: pending, .. } if pending == op)
+    {
+        return false;
+    }
+    match outcome {
+        Ok(()) => {
+            match part {
+                Part::Snippet => item.snippet = None,
+                Part::Trigger => item.trigger = None,
+            }
+            *item.copy_state_mut(part) = CopyState::Idle;
+            store.items.retain(|item| !item.is_empty());
+        }
+        Err(reason) => *item.copy_state_mut(part) = CopyState::Failed { op, reason },
+    }
+    true
+}
+
+/// Record the clipboard ticket of copy operation `op`, so dropping the text
+/// withdraws the export. Returns `false` when the text was dropped (or a
+/// newer operation started) in the meantime: the caller must then withdraw
+/// the export itself.
+pub(crate) fn attach_ticket(id: u64, part: Part, op: u64, ticket: CopyTicket) -> bool {
+    let mut store = store();
+    let Some(item) = store.items.iter_mut().find(|item| item.id == id) else {
+        return false;
+    };
+    match item.copy_state_mut(part) {
+        CopyState::Pending {
+            op: pending,
+            ticket: slot,
+        } if *pending == op => {
+            *slot = Some(ticket);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Wipe item `id`, or every item when `id` is `None`. Discarding means
+/// cancel and erase: returns how many items were removed and the tickets of
+/// their pending exports, which the caller must withdraw.
+pub(crate) fn discard(id: Option<u64>) -> (usize, Vec<CopyTicket>) {
+    let mut store = store();
+    let before = store.items.len();
+    let mut tickets = Vec::new();
+    store.items.retain(|item| {
+        let remove = id.is_none_or(|id| item.id == id);
+        if remove {
+            tickets.extend(item.pending_tickets());
+        }
+        !remove
+    });
+    (before - store.items.len(), tickets)
+}
+
+/// What is held, without any text: IDs, reasons, which parts, and ages.
+pub(crate) fn status_json(now: Instant) -> serde_json::Value {
+    let mut store = store();
+    store.expire(now);
+    let items = store
+        .items
+        .iter()
+        .rev()
+        .map(|item| {
+            let failure = [item.snippet_copy, item.trigger_copy]
+                .into_iter()
+                .find_map(|state| match state {
+                    CopyState::Failed { reason, .. } => Some(reason),
+                    _ => None,
+                });
+            serde_json::json!({
+                "id": item.id,
+                "reason": item.reason,
+                "snippet": item.snippet.is_some(),
+                "trigger": item.trigger.is_some(),
+                "snippet_copy": item.snippet.as_ref().map(|_| item.snippet_copy.as_str()),
+                "trigger_copy": item.trigger.as_ref().map(|_| item.trigger_copy.as_str()),
+                "copy_failure": failure,
+                "age_seconds": now.saturating_duration_since(item.created).as_secs(),
+                "expires_in_seconds": item.until.saturating_duration_since(now).as_secs(),
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "items": items,
+        "window_seconds": RECOVERY_WINDOW.as_secs(),
+        "max_items": MAX_ITEMS,
+        "persisted": false,
+        "timed_eviction": true,
+    })
+}
+
+/// Serializes the tests that use the process-wide store.
+#[cfg(test)]
+pub(crate) fn global_store_test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn clear_for_test() {
+    *store() = Store::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(value: &str) -> Option<ExportableText> {
+        Some(ExportableText {
+            text: Zeroizing::new(value.into()),
+            class: ClipboardContentClass::public_text(),
+        })
+    }
+
+    /// A private store with its own sweeper, as the daemon runs it.
+    fn swept_store(
+        recheck: Duration,
+        allowed: &'static std::sync::atomic::AtomicBool,
+    ) -> &'static Shared {
+        let shared: &'static Shared = Box::leak(Box::new(Shared::new()));
+        std::thread::spawn(move || {
+            sweep(
+                shared,
+                recheck,
+                move || {
+                    let allowed = allowed.load(std::sync::atomic::Ordering::SeqCst);
+                    Box::new(move |_| allowed)
+                },
+                |_| {},
+            )
+        });
+        shared
+    }
+
+    fn keep(shared: &Shared, value: &str, window: Duration) -> u64 {
+        let id = shared
+            .lock()
+            .record("character", text(value), text(";t"), Instant::now(), window)
+            .unwrap();
+        shared.changed.notify_all();
+        id
+    }
+
+    /// Wait for the sweeper, reading the store without expiring anything
+    /// ourselves: nothing but the sweeper may wipe here.
+    fn held_after_sweep(shared: &Shared, expected: usize) -> Vec<u64> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ids: Vec<u64> = shared.lock().items.iter().map(|item| item.id).collect();
+            if ids.len() == expected || Instant::now() >= deadline {
+                return ids;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // WE-1210-33: discarding a text whose copy is still pending hands back
+    // that copy's ticket for withdrawal, and the copy's late outcome is
+    // ignored, so it cannot retire or mark anything.
+    #[test]
+    fn discarding_during_a_pending_copy_withdraws_it() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let id = store
+            .record(
+                "interrupted",
+                text("secret"),
+                text(";t"),
+                now,
+                RECOVERY_WINDOW,
+            )
+            .unwrap();
+        let ticket = CopyTicket::for_test(77);
+        let item = store.items.iter_mut().find(|item| item.id == id).unwrap();
+        *item.copy_state_mut(Part::Snippet) = CopyState::Pending {
+            op: 5,
+            ticket: Some(ticket),
+        };
+        assert_eq!(item.pending_tickets().collect::<Vec<_>>(), vec![ticket]);
+
+        // The same ticket is queued when the text expires or policy wipes it.
+        let mut expiring = Store::default();
+        let gone = expiring
+            .record("character", text("x"), None, now, Duration::from_millis(1))
+            .unwrap();
+        expiring.items[0].snippet_copy = CopyState::Pending {
+            op: 1,
+            ticket: Some(ticket),
+        };
+        expiring.expire(now + Duration::from_secs(1));
+        assert!(expiring.items.iter().all(|item| item.id != gone));
+        assert_eq!(expiring.to_withdraw, vec![ticket]);
+        let mut wiped = Store::default();
+        wiped.record("character", text("x"), None, now, RECOVERY_WINDOW);
+        wiped.items[0].snippet_copy = CopyState::Pending {
+            op: 1,
+            ticket: Some(ticket),
+        };
+        wiped.retain_allowed(&|_| false);
+        assert!(wiped.items.is_empty());
+        assert_eq!(wiped.to_withdraw, vec![ticket]);
+    }
+
+    #[test]
+    fn the_sweeper_withdraws_exports_of_texts_it_drops() {
+        static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        static WITHDRAWN: Mutex<Vec<CopyTicket>> = Mutex::new(Vec::new());
+        let shared: &'static Shared = Box::leak(Box::new(Shared::new()));
+        std::thread::spawn(move || {
+            sweep(
+                shared,
+                Duration::from_secs(3600),
+                || {
+                    let allowed = ALLOWED.load(std::sync::atomic::Ordering::SeqCst);
+                    Box::new(move |_| allowed)
+                },
+                |ticket| WITHDRAWN.lock().unwrap().push(ticket),
+            )
+        });
+        let id = keep(shared, "pending at expiry", Duration::from_millis(150));
+        {
+            let mut store = shared.lock();
+            store.items[0].snippet_copy = CopyState::Pending {
+                op: 1,
+                ticket: Some(CopyTicket::for_test(9)),
+            };
+        }
+        assert_eq!(held_after_sweep(shared, 0), Vec::<u64>::new(), "{id}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while WITHDRAWN.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*WITHDRAWN.lock().unwrap(), vec![CopyTicket::for_test(9)]);
+    }
+
+    // No notification, GUI, control request or later expansion reads the
+    // store here, so only the sweeper can wipe the text.
+    #[test]
+    fn expired_text_is_wiped_with_no_reader() {
+        static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let shared = swept_store(Duration::from_secs(3600), &ALLOWED);
+        let short = keep(shared, "short-lived", Duration::from_millis(150));
+        let long = keep(shared, "long-lived", Duration::from_secs(3600));
+        assert_eq!(held_after_sweep(shared, 1), vec![long]);
+        assert_ne!(short, long);
+        // The sweeper sleeps without a timeout once the store is empty and
+        // still wakes for the next item.
+        shared.lock().items.clear();
+        let next = keep(shared, "after idle", Duration::from_millis(100));
+        assert_eq!(held_after_sweep(shared, 1), vec![next]);
+        assert_eq!(held_after_sweep(shared, 0), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn a_policy_that_stops_permitting_export_wipes_held_text() {
+        static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let shared = swept_store(Duration::from_millis(50), &ALLOWED);
+        keep(shared, "held", Duration::from_secs(3600));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            held_after_sweep(shared, 1).len(),
+            1,
+            "a permitting policy keeps it"
+        );
+        // Covers both a policy change and a policy file that cannot be read:
+        // either way the check permits nothing.
+        ALLOWED.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(held_after_sweep(shared, 0), Vec::<u64>::new());
+    }
+
+    // The store is process-global; one test exercises it end to end so
+    // parallel tests cannot interleave.
+    #[test]
+    fn recovery_survives_until_a_successful_copy_or_expiry() {
+        let _guard = global_store_test_lock();
+        clear_for_test();
+        let now = Instant::now();
+        assert_eq!(record("character", None, None, now), None);
+        let refused = record("character", text("snippet one"), None, now).unwrap();
+        let interrupted = record("interrupted", text("snippet two"), text(";trig"), now).unwrap();
+
+        // Reading does not consume: a failed export can be retried.
+        for _ in 0..2 {
+            let (id, copy) = get(None, Part::Snippet, now).unwrap();
+            assert_eq!((id, copy.text.as_str()), (interrupted, "snippet two"));
+        }
+        let (id, copy) = get(None, Part::Trigger, now).unwrap();
+        assert_eq!((id, copy.text.as_str()), (interrupted, ";trig"));
+        assert_eq!(
+            get(Some(refused), Part::Trigger, now).unwrap_err(),
+            LookupError::PartUnavailable
+        );
+
+        // Only a successful copy retires a part; the item goes when empty.
+        let CopyStart::Started(op) = begin_copy(interrupted, Part::Snippet) else {
+            panic!("a copy should start");
+        };
+        assert!(finish_copy(interrupted, Part::Snippet, op, Ok(())));
+        assert_eq!(
+            get(Some(interrupted), Part::Snippet, now).unwrap_err(),
+            LookupError::PartUnavailable
+        );
+        let CopyStart::Started(op) = begin_copy(interrupted, Part::Trigger) else {
+            panic!("a copy should start");
+        };
+        assert!(finish_copy(interrupted, Part::Trigger, op, Ok(())));
+        assert_eq!(
+            get(Some(interrupted), Part::Snippet, now).unwrap_err(),
+            LookupError::NotFound
+        );
+
+        // Status never carries text.
+        let status = status_json(now).to_string();
+        assert!(status.contains("\"reason\":\"character\""));
+        assert!(!status.contains("snippet one"));
+
+        // Copy states are reported, and only for texts the item holds.
+        let CopyStart::Started(first) = begin_copy(refused, Part::Snippet) else {
+            panic!("a copy should start");
+        };
+        assert_eq!(begin_copy(refused, Part::Trigger), CopyStart::Gone);
+        // Single flight: a second request while the first is pending, from
+        // any client, starts nothing and gets the pending operation.
+        assert_eq!(
+            begin_copy(refused, Part::Snippet),
+            CopyStart::AlreadyPending(first)
+        );
+        let status = status_json(now);
+        let item = &status["items"][0];
+        assert_eq!(item["id"], refused);
+        assert_eq!(item["snippet_copy"], "pending");
+        assert!(item["trigger_copy"].is_null());
+        // Once it failed, a retry is a new operation, and the first one's
+        // late outcome, success or failure, is ignored.
+        assert!(finish_copy(refused, Part::Snippet, first, Err("timed out")));
+        let CopyStart::Started(second) = begin_copy(refused, Part::Snippet) else {
+            panic!("a retry should start");
+        };
+        assert_ne!(first, second);
+        assert!(!finish_copy(
+            refused,
+            Part::Snippet,
+            first,
+            Err("late failure")
+        ));
+        assert!(!finish_copy(refused, Part::Snippet, first, Ok(())));
+        assert_eq!(status_json(now)["items"][0]["snippet_copy"], "pending");
+        assert!(finish_copy(
+            refused,
+            Part::Snippet,
+            second,
+            Err("not confirmed")
+        ));
+        let status = status_json(now);
+        assert_eq!(status["items"][0]["snippet_copy"], "failed");
+        assert_eq!(status["items"][0]["copy_failure"], "not confirmed");
+        // A failed operation is final; only a new copy changes the state.
+        assert!(!finish_copy(refused, Part::Snippet, second, Ok(())));
+        assert!(get(Some(refused), Part::Snippet, now).is_ok());
+
+        // Bounded, oldest first out.
+        for index in 0..MAX_ITEMS {
+            record("too-long", text(&format!("filler {index}")), None, now);
+        }
+        assert_eq!(
+            get(Some(refused), Part::Snippet, now).unwrap_err(),
+            LookupError::NotFound
+        );
+
+        // Expiry and discard wipe.
+        assert_eq!(
+            get(None, Part::Snippet, now + RECOVERY_WINDOW).unwrap_err(),
+            LookupError::NotFound
+        );
+        let kept = record("too-long", text("kept"), None, now).unwrap();
+        record("too-long", text("other"), None, now).unwrap();
+        assert_eq!(discard(Some(kept)).0, 1);
+        assert_eq!(discard(None).0, 1);
+        assert_eq!(
+            get(None, Part::Snippet, now).unwrap_err(),
+            LookupError::NotFound
+        );
+        clear_for_test();
+    }
+}

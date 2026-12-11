@@ -66,7 +66,10 @@ impl LibeiSession {
         self.checkpoint = checkpoint;
     }
 
-    pub(super) fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
+    pub(super) fn preflight_route(
+        &mut self,
+        text: &str,
+    ) -> Result<(), wayexpand_core::PreflightFailure> {
         // Refresh device state before classifying. A configured Fcitx5 bridge
         // is layout-independent, so an EIS server that omits the active
         // group must not block its verified Unicode commit path.
@@ -81,10 +84,15 @@ impl LibeiSession {
         // retryable: a closed or revoked EIS connection must make the daemon
         // reconnect, not be filed as "this text cannot be typed" while every
         // later expansion fails against the same dead connection.
-        result.map_err(|error| InjectorError {
-            backend: BACKEND_NAME,
-            message: error.to_string(),
-            retryable: error.is_retryable(),
+        result.map_err(|error| {
+            wayexpand_core::PreflightFailure::new(
+                error.preflight_refusal(),
+                InjectorError {
+                    backend: BACKEND_NAME,
+                    message: error.to_string(),
+                    retryable: error.is_retryable(),
+                },
+            )
         })
     }
 
