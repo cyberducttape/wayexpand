@@ -23,9 +23,17 @@ All notable changes to WayExpand are documented here.
   source, when the source list was changed or IBus became ready, and
   restore the previous one. WayExpand then requests the source again (up to
   three times) and, if GNOME keeps restoring it, says which source it ended
-  on. A source someone else switched to meanwhile is left as chosen and
-  reported, never overridden. The whole switch, every D-Bus call included,
-  is bounded by 12 seconds; running out of time is reported as unconfirmed.
+  on. It requests again only when the WayExpand GNOME Shell extension shows
+  the user made no switch meanwhile (it counts the interactive switches
+  from the keyboard shortcut and the panel menu, which GNOME's reload does
+  not make). So a user who switches back to their previous layout during
+  setup is not overridden; with an extension that cannot tell, WayExpand
+  does not request again. A source someone else switched to meanwhile is
+  left as chosen and reported, never overridden. The whole switch is
+  bounded by one 12-second deadline, set before WayExpand looks for GNOME
+  Shell and checked after every D-Bus call, so a result that arrives late,
+  including the last confirming read, is reported as unconfirmed rather
+  than as success.
   A source GNOME has not registered yet, or whose IBus engine is not ready,
   is reported as not available yet instead of as a failed activation.
 - Input method v2: an expansion is no longer refused because the field's

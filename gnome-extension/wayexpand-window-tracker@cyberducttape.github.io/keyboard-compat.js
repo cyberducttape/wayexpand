@@ -40,7 +40,7 @@ export function keyboardLayoutSettings(manager) {
     return {model, options};
 }
 
-export function activateSource(keyboard, kind, id, refreshIfMissing = true) {
+export function activateSource(keyboard, kind, id, refreshIfMissing = true, asSelf = action => action()) {
     const manager = inputSourceManager(keyboard);
     if (!manager || typeof manager.reload !== 'function' ||
         !manager.inputSources || typeof manager.inputSources !== 'object')
@@ -87,7 +87,7 @@ export function activateSource(keyboard, kind, id, refreshIfMissing = true) {
         const current = manager.currentSource;
         if (!current || current.type !== kind || current.id !== id ||
             (kind === 'ibus' && ibusManager._currentEngineName !== id))
-            source.activate(true);
+            asSelf(() => source.activate(true));
         const active = manager.currentSource;
         if (!active || active.type !== kind || active.id !== id)
             return {error: 'activation-unverified'};
@@ -96,5 +96,97 @@ export function activateSource(keyboard, kind, id, refreshIfMissing = true) {
         return {source: active};
     } catch (_error) {
         return {error: 'activation-failed'};
+    }
+}
+
+/**
+ * Counts input-source switches the user made, so WayExpand can tell them
+ * apart from GNOME's own re-activations while it confirms an activation.
+ *
+ * Every Shell `InputSource` emits `activate(interactive)`. The switcher
+ * keybinding and the panel menu pass `true`; the manager's reload and the
+ * per-window restore pass `false`. Activations WayExpand itself makes run
+ * inside `whileSelf()` and are not counted. The manager replaces its source
+ * objects on every reload and emits `sources-changed` before re-activating
+ * one, so the handlers move to the new objects first.
+ */
+export class UserSwitchCounter {
+    constructor(keyboard) {
+        this._keyboard = keyboard;
+        this._manager = null;
+        this._managerSignal = 0;
+        this._sourceSignals = [];
+        this._self = 0;
+        this.count = 0;
+    }
+
+    /** Whether switches are being counted; starts counting when it can. */
+    get available() {
+        if (this._manager)
+            return true;
+        const manager = inputSourceManager(this._keyboard);
+        if (!manager || typeof manager.connect !== 'function' ||
+            !manager.inputSources || typeof manager.inputSources !== 'object')
+            return false;
+        try {
+            this._managerSignal = manager.connect('sources-changed', () => this._watchSources());
+        } catch (_error) {
+            return false;
+        }
+        this._manager = manager;
+        this._watchSources();
+        return true;
+    }
+
+    _watchSources() {
+        this._disconnectSources();
+        for (const source of Object.values(this._manager.inputSources)) {
+            if (!source || typeof source.connect !== 'function')
+                continue;
+            try {
+                const id = source.connect('activate', (_source, interactive) => {
+                    if (interactive && this._self === 0)
+                        this.count = (this.count + 1) >>> 0;
+                });
+                this._sourceSignals.push([source, id]);
+            } catch (_error) {
+                // A source that cannot be watched is not counted; Shell
+                // sources always can.
+            }
+        }
+    }
+
+    _disconnectSources() {
+        for (const [source, id] of this._sourceSignals) {
+            try {
+                source.disconnect(id);
+            } catch (_error) {
+                // Already gone with its manager.
+            }
+        }
+        this._sourceSignals = [];
+    }
+
+    /** Run `action` without counting the activations it makes. */
+    whileSelf(action) {
+        this._self++;
+        try {
+            return action();
+        } finally {
+            this._self--;
+        }
+    }
+
+    stop() {
+        this._disconnectSources();
+        if (this._manager && this._managerSignal) {
+            try {
+                this._manager.disconnect(this._managerSignal);
+            } catch (_error) {
+                // Already gone.
+            }
+        }
+        this._manager = null;
+        this._managerSignal = 0;
     }
 }

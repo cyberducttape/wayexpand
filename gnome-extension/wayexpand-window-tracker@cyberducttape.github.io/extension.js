@@ -25,6 +25,7 @@ import {
     activateSource,
     inputSourceManager,
     keyboardLayoutSettings,
+    UserSwitchCounter,
 } from './keyboard-compat.js';
 import {
     CancellableSources,
@@ -70,6 +71,10 @@ const TRACKER_IFACE = `
       <arg type="s" direction="in" name="id"/>
       <arg type="s" direction="out" name="active_kind"/>
       <arg type="s" direction="out" name="active_id"/>
+    </method>
+    <method name="GetInputSourceUserSwitches">
+      <arg type="b" direction="out" name="available"/>
+      <arg type="u" direction="out" name="count"/>
     </method>
     <property name="Version" type="u" access="read"/>
     <property name="BuildIdentity" type="s" access="read"/>
@@ -127,6 +132,10 @@ export default class WayExpandWindowTracker extends Extension {
         this._titleChangedId = 0;
         this._activationSources = new CancellableSources(sourceId => GLib.source_remove(sourceId));
         this._activationCalls = new Set();
+        this._userSwitches = new UserSwitchCounter(Keyboard);
+        // Start counting now if Shell's manager is ready, so a switch made
+        // before the first activation request is not missed.
+        void this._userSwitches.available;
         this._exported = Gio.DBusExportedObject.wrapJSObject(TRACKER_IFACE, this);
         this._exported.export(Gio.DBus.session, TRACKER_PATH);
         this._focusChangedId = global.display.connect('notify::focus-window',
@@ -143,6 +152,8 @@ export default class WayExpandWindowTracker extends Extension {
             );
         }
         this._activationCalls.clear();
+        this._userSwitches.stop();
+        this._userSwitches = null;
         this._clearTitleWatch();
         global.display.disconnect(this._focusChangedId);
         this._focusChangedId = 0;
@@ -252,6 +263,28 @@ export default class WayExpandWindowTracker extends Extension {
         invocation.return_value(new GLib.Variant('(ssssas)', [source.type, source.id, source.xkbId, xkbSettings.model, xkbSettings.options]));
     }
 
+    /**
+     * How many input-source switches the user has made since the extension
+     * started counting, excluding WayExpand's own. WayExpand reads it before
+     * and during an activation: a change means a source that came back was
+     * the user's choice, not GNOME's reload.
+     */
+    GetInputSourceUserSwitchesAsync(_parameters, invocation) {
+        this._withAuthorizedClient(invocation, () => {
+            if (!this._userSwitches) {
+                invocation.return_dbus_error(
+                    'org.wayexpand.ShellWindowTracker1.Error.Unavailable',
+                    'the GNOME window tracker is disabled',
+                );
+                return;
+            }
+            const available = this._userSwitches.available;
+            invocation.return_value(new GLib.Variant('(bu)', [
+                available, available ? this._userSwitches.count : 0,
+            ]));
+        });
+    }
+
     ActivateInputSourceAsync([kind, id], invocation) {
         this._withAuthorizedClient(invocation, () => this._activateInputSource(kind, id, invocation));
     }
@@ -302,7 +335,8 @@ export default class WayExpandWindowTracker extends Extension {
             if (!sources.isCurrent(generation))
                 return;
             const refreshIfMissing = attempts % 5 === 0;
-            const result = activateSource(Keyboard, kind, id, refreshIfMissing);
+            const result = activateSource(Keyboard, kind, id, refreshIfMissing,
+                action => this._userSwitches.whileSelf(action));
             const pending = result.error === 'source-pending'
                 || result.error === 'activation-unverified'
                 || result.error === 'ibus-not-ready'
