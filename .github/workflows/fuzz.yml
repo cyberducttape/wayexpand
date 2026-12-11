@@ -62,7 +62,7 @@ jobs:
           # fuzz targets in the 2026-10-30 verification run.
           toolchain: nightly-2026-10-30
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Install cargo-fuzz
         run: |
           set -euo pipefail

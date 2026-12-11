@@ -69,7 +69,7 @@ jobs:
         with:
           toolchain: 1.96.0
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config
       - name: Build release binaries natively on arm64
         run: cargo build --locked --release -p wayexpand -p wayexpand-daemon -p action-broker -p wayexpand-ui -p wayexpand-gui -p wayexpand-backend-ibus -p wayexpand-e2e
       - name: Package aarch64 archive
@@ -107,7 +107,7 @@ jobs:
         with:
           toolchain: 1.96.0
       - name: Install build and package dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev pkg-config build-essential debhelper devscripts dpkg-dev rpm
+        run: sh scripts/ci-apt-install.sh libwayland-dev libxkbcommon-dev pkg-config build-essential debhelper devscripts dpkg-dev rpm
       - name: Build release binaries
         run: cargo build --locked --release -p wayexpand -p wayexpand-daemon -p action-broker -p wayexpand-ui -p wayexpand-gui -p wayexpand-backend-ibus -p wayexpand-e2e
       - name: Package x86_64 archive
