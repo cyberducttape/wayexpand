@@ -910,7 +910,23 @@ fn recovery_request(command: &str) -> Option<String> {
                 return Some("{\"error\":\"usage\"}\n".to_owned());
             };
             let id = (id != 0).then_some(id);
-            serde_json::json!({"discarded": crate::recovery::discard(id)})
+            // Discarding cancels and erases: an export still pending for a
+            // discarded text is withdrawn, and the reply says whether that
+            // was confirmed.
+            let (discarded, tickets) = crate::recovery::discard(id);
+            let (mut withdrawn, mut unconfirmed) = (0, 0);
+            for ticket in tickets {
+                match crate::clipboard::withdraw_copy(ticket, crate::recovery::WITHDRAW_WAIT) {
+                    crate::clipboard::Withdrawal::Cancelled => withdrawn += 1,
+                    crate::clipboard::Withdrawal::NotRunning => {}
+                    crate::clipboard::Withdrawal::Unconfirmed => unconfirmed += 1,
+                }
+            }
+            serde_json::json!({
+                "discarded": discarded,
+                "copies_withdrawn": withdrawn,
+                "copies_unconfirmed": unconfirmed,
+            })
         }
         _ => return Some("{\"error\":\"usage\"}\n".to_owned()),
     };

@@ -146,6 +146,15 @@ All notable changes to WayExpand are documented here.
   a notification server that kept the ID when a newer refusal replaced the
   notice could make the button copy the older snippet. Clicks on replaced
   notices, or from before a notification-service restart, copy nothing.
+  Actions also count only from the notification service instance (its
+  unique bus name) that showed the notice. A service that restarts between
+  two notices is noticed before the next one is shown, and its successor's
+  reused IDs are never replaced.
+- Discarding a recovery item cancels and erases it: a clipboard copy of it
+  that has not finished is withdrawn, so its text is not offered on the
+  clipboard afterwards, and `wayexpand recovery discard` reports whether
+  that was confirmed. Texts that expire, or that organization policy stops
+  allowing, have pending copies withdrawn the same way.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

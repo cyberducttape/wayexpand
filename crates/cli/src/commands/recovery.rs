@@ -169,7 +169,17 @@ fn print_human(action: &str, value: &serde_json::Value) {
                 "Copy with `wayexpand recovery copy-snippet` or `copy-trigger` (newest first, or --id N). Kept in memory only, never on disk."
             );
         }
-        "discard" => println!("Discarded {} item(s).", value["discarded"]),
+        "discard" => {
+            println!("Discarded {} item(s).", value["discarded"]);
+            if let Some(withdrawn) = value["copies_withdrawn"].as_u64().filter(|n| *n > 0) {
+                println!("Stopped {withdrawn} clipboard copy(ies) that had not finished.");
+            }
+            if let Some(unconfirmed) = value["copies_unconfirmed"].as_u64().filter(|n| *n > 0) {
+                println!(
+                    "{unconfirmed} clipboard copy(ies) could not be confirmed as stopped; check your clipboard."
+                );
+            }
+        }
         _ => {
             if value["result"] == "copied" {
                 println!(

@@ -1148,7 +1148,14 @@ change its state, so a slow earlier copy cannot overwrite a newer one),
 cannot export to the clipboard), or `unavailable` with `error` `not-found`
 or `part-unavailable`. Without an
 id it copies from the newest item that has that part; `recovery-discard`
-without an id discards every item. A malformed request returns
+without an id discards every item. Discarding cancels and erases: a copy
+of a discarded text that is still pending is withdrawn (its text is no
+longer offered on the clipboard), and the reply has `discarded`,
+`copies_withdrawn` and `copies_unconfirmed` (withdrawals the clipboard
+service did not confirm within 1 s). A text that expires or that
+organization policy no longer allows is withdrawn the same way. Only one
+copy of a text runs at a time: `recovery-copy` while one is pending
+returns `pending` with that copy's `operation`. A malformed request returns
 `{"error":"usage"}` and changes nothing. `recovery-status` is read-only;
 `recovery-copy` and `recovery-discard` are refused when
 `disable_control_socket_mutations` is true. `wayexpand recovery copy-*` exits

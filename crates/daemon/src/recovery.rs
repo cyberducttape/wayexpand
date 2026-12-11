@@ -29,6 +29,7 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::clipboard::CopyTicket;
 use wayexpand_core::{clipboard_action_allowed, ClipboardAction, ClipboardContentClass};
 use zeroize::Zeroizing;
 
@@ -36,6 +37,8 @@ pub(crate) const RECOVERY_WINDOW: Duration = Duration::from_secs(600);
 pub(crate) const MAX_ITEMS: usize = 3;
 /// How often the sweeper re-reads organization policy while texts are held.
 pub(crate) const POLICY_RECHECK: Duration = Duration::from_secs(30);
+/// How long a withdrawal waits for the clipboard service to confirm.
+pub(crate) const WITHDRAW_WAIT: Duration = Duration::from_secs(1);
 
 /// The state of the latest clipboard copy of one text. Each copy has an
 /// operation ID; only the outcome of the latest operation is recorded, so a
@@ -46,7 +49,8 @@ pub(crate) enum CopyState {
     Idle,
     /// Operation `op` started and has not confirmed yet. A later
     /// confirmation retires the text even when nobody waits for it.
-    Pending { op: u64 },
+    /// `ticket` withdraws the export if the text is dropped meanwhile.
+    Pending { op: u64, ticket: Option<CopyTicket> },
     /// Operation `op` failed or never confirmed; the text is kept.
     Failed { op: u64, reason: &'static str },
 }
@@ -121,6 +125,28 @@ impl Item {
         }
     }
 
+    /// The tickets of exports still pending for this item's texts.
+    fn pending_tickets(&self) -> impl Iterator<Item = CopyTicket> + '_ {
+        [self.snippet_copy, self.trigger_copy]
+            .into_iter()
+            .filter_map(|state| match state {
+                CopyState::Pending { ticket, .. } => ticket,
+                _ => None,
+            })
+    }
+
+    /// Drop one text, returning its pending export's ticket, if any.
+    fn drop_part(&mut self, part: Part) -> Option<CopyTicket> {
+        match part {
+            Part::Snippet => self.snippet = None,
+            Part::Trigger => self.trigger = None,
+        }
+        match std::mem::take(self.copy_state_mut(part)) {
+            CopyState::Pending { ticket, .. } => ticket,
+            _ => None,
+        }
+    }
+
     fn copy_state_mut(&mut self, part: Part) -> &mut CopyState {
         match part {
             Part::Snippet => &mut self.snippet_copy,
@@ -138,12 +164,22 @@ struct Store {
     next_id: u64,
     next_op: u64,
     items: VecDeque<Item>,
+    /// Exports of texts that were dropped while their copy was pending;
+    /// the sweeper withdraws them outside the lock.
+    to_withdraw: Vec<CopyTicket>,
 }
 
 impl Store {
     fn expire(&mut self, now: Instant) {
-        self.items
-            .retain(|item| now < item.until && !item.is_empty());
+        let mut withdraw = Vec::new();
+        self.items.retain(|item| {
+            let keep = now < item.until && !item.is_empty();
+            if !keep {
+                withdraw.extend(item.pending_tickets());
+            }
+            keep
+        });
+        self.to_withdraw.extend(withdraw);
     }
 
     /// Wipe every text whose class `allowed` no longer permits to export.
@@ -154,14 +190,14 @@ impl Store {
                 .as_ref()
                 .is_some_and(|text| !allowed(text.class))
             {
-                item.snippet = None;
+                self.to_withdraw.extend(item.drop_part(Part::Snippet));
             }
             if item
                 .trigger
                 .as_ref()
                 .is_some_and(|text| !allowed(text.class))
             {
-                item.trigger = None;
+                self.to_withdraw.extend(item.drop_part(Part::Trigger));
             }
         }
         self.items.retain(|item| !item.is_empty());
@@ -186,7 +222,9 @@ impl Store {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
         while self.items.len() >= MAX_ITEMS {
-            self.items.pop_front();
+            if let Some(oldest) = self.items.pop_front() {
+                self.to_withdraw.extend(oldest.pending_tickets());
+            }
         }
         self.items.push_back(Item {
             id,
@@ -215,6 +253,7 @@ impl Shared {
                 next_id: 0,
                 next_op: 0,
                 items: VecDeque::new(),
+                to_withdraw: Vec::new(),
             }),
             changed: Condvar::new(),
         }
@@ -237,9 +276,10 @@ fn store() -> MutexGuard<'static, Store> {
 /// policy no longer lets the user export. Runs for the life of the process;
 /// it sleeps without a timeout while nothing is held. `export_check` loads
 /// the policy and returns whether it permits exporting a class.
-fn sweep<P>(shared: &Shared, recheck: Duration, export_check: P) -> !
+fn sweep<P, W>(shared: &Shared, recheck: Duration, export_check: P, withdraw: W) -> !
 where
     P: Fn() -> Box<dyn Fn(ClipboardContentClass) -> bool>,
+    W: Fn(CopyTicket),
 {
     loop {
         let held = {
@@ -252,9 +292,19 @@ where
             let allowed = export_check();
             shared.lock().retain_allowed(&*allowed);
         }
+        // A text dropped while its copy was pending (expired, no longer
+        // allowed, evicted) must not reach the clipboard late: withdraw
+        // its export, outside the lock.
+        let tickets = std::mem::take(&mut shared.lock().to_withdraw);
+        for ticket in tickets {
+            withdraw(ticket);
+        }
         let mut store = shared.lock();
         let now = Instant::now();
         store.expire(now);
+        if !store.to_withdraw.is_empty() {
+            continue;
+        }
         // Checking and sleeping under one guard: a record() in between
         // cannot be missed, because it notifies while holding the store.
         match store.next_expiry() {
@@ -303,7 +353,11 @@ fn ensure_sweeper() {
     let started = *STARTED.get_or_init(|| {
         std::thread::Builder::new()
             .name("wayexpand-recovery-sweep".into())
-            .spawn(|| sweep(&SHARED, POLICY_RECHECK, organization_export_check))
+            .spawn(|| {
+                sweep(&SHARED, POLICY_RECHECK, organization_export_check, |ticket| {
+                    let _ = crate::clipboard::withdraw_copy(ticket, WITHDRAW_WAIT);
+                })
+            })
             .map_err(|error| {
                 tracing::warn!(%error, "could not start the recovery sweeper; recovery is off")
             })
@@ -406,10 +460,13 @@ pub(crate) fn begin_copy(id: u64, part: Part) -> CopyStart {
     if item.part(part).is_none() {
         return CopyStart::Gone;
     }
-    if let CopyState::Pending { op } = *item.copy_state_mut(part) {
+    if let CopyState::Pending { op, .. } = *item.copy_state_mut(part) {
         return CopyStart::AlreadyPending(op);
     }
-    *item.copy_state_mut(part) = CopyState::Pending { op: next };
+    *item.copy_state_mut(part) = CopyState::Pending {
+        op: next,
+        ticket: None,
+    };
     store.next_op = next;
     CopyStart::Started(next)
 }
@@ -423,7 +480,8 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
     let Some(item) = store.items.iter_mut().find(|item| item.id == id) else {
         return false;
     };
-    if *item.copy_state_mut(part) != (CopyState::Pending { op }) {
+    if !matches!(*item.copy_state_mut(part), CopyState::Pending { op: pending, .. } if pending == op)
+    {
         return false;
     }
     match outcome {
@@ -440,16 +498,42 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
     true
 }
 
-/// Wipe item `id`, or every item when `id` is `None`. Returns how many
-/// items were removed.
-pub(crate) fn discard(id: Option<u64>) -> usize {
+/// Record the clipboard ticket of copy operation `op`, so dropping the text
+/// withdraws the export. Returns `false` when the text was dropped (or a
+/// newer operation started) in the meantime: the caller must then withdraw
+/// the export itself.
+pub(crate) fn attach_ticket(id: u64, part: Part, op: u64, ticket: CopyTicket) -> bool {
+    let mut store = store();
+    let Some(item) = store.items.iter_mut().find(|item| item.id == id) else {
+        return false;
+    };
+    match item.copy_state_mut(part) {
+        CopyState::Pending {
+            op: pending,
+            ticket: slot,
+        } if *pending == op => {
+            *slot = Some(ticket);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Wipe item `id`, or every item when `id` is `None`. Discarding means
+/// cancel and erase: returns how many items were removed and the tickets of
+/// their pending exports, which the caller must withdraw.
+pub(crate) fn discard(id: Option<u64>) -> (usize, Vec<CopyTicket>) {
     let mut store = store();
     let before = store.items.len();
-    match id {
-        Some(id) => store.items.retain(|item| item.id != id),
-        None => store.items.clear(),
-    }
-    before - store.items.len()
+    let mut tickets = Vec::new();
+    store.items.retain(|item| {
+        let remove = id.is_none_or(|id| item.id == id);
+        if remove {
+            tickets.extend(item.pending_tickets());
+        }
+        !remove
+    });
+    (before - store.items.len(), tickets)
 }
 
 /// What is held, without any text: IDs, reasons, which parts, and ages.
@@ -519,10 +603,15 @@ mod tests {
     ) -> &'static Shared {
         let shared: &'static Shared = Box::leak(Box::new(Shared::new()));
         std::thread::spawn(move || {
-            sweep(shared, recheck, move || {
-                let allowed = allowed.load(std::sync::atomic::Ordering::SeqCst);
-                Box::new(move |_| allowed)
-            })
+            sweep(
+                shared,
+                recheck,
+                move || {
+                    let allowed = allowed.load(std::sync::atomic::Ordering::SeqCst);
+                    Box::new(move |_| allowed)
+                },
+                |_| {},
+            )
         });
         shared
     }
@@ -547,6 +636,85 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    // WE-1210-33: discarding a text whose copy is still pending hands back
+    // that copy's ticket for withdrawal, and the copy's late outcome is
+    // ignored, so it cannot retire or mark anything.
+    #[test]
+    fn discarding_during_a_pending_copy_withdraws_it() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let id = store
+            .record(
+                "interrupted",
+                text("secret"),
+                text(";t"),
+                now,
+                RECOVERY_WINDOW,
+            )
+            .unwrap();
+        let ticket = CopyTicket::for_test(77);
+        let item = store.items.iter_mut().find(|item| item.id == id).unwrap();
+        *item.copy_state_mut(Part::Snippet) = CopyState::Pending {
+            op: 5,
+            ticket: Some(ticket),
+        };
+        assert_eq!(item.pending_tickets().collect::<Vec<_>>(), vec![ticket]);
+
+        // The same ticket is queued when the text expires or policy wipes it.
+        let mut expiring = Store::default();
+        let gone = expiring
+            .record("character", text("x"), None, now, Duration::from_millis(1))
+            .unwrap();
+        expiring.items[0].snippet_copy = CopyState::Pending {
+            op: 1,
+            ticket: Some(ticket),
+        };
+        expiring.expire(now + Duration::from_secs(1));
+        assert!(expiring.items.iter().all(|item| item.id != gone));
+        assert_eq!(expiring.to_withdraw, vec![ticket]);
+        let mut wiped = Store::default();
+        wiped.record("character", text("x"), None, now, RECOVERY_WINDOW);
+        wiped.items[0].snippet_copy = CopyState::Pending {
+            op: 1,
+            ticket: Some(ticket),
+        };
+        wiped.retain_allowed(&|_| false);
+        assert!(wiped.items.is_empty());
+        assert_eq!(wiped.to_withdraw, vec![ticket]);
+    }
+
+    #[test]
+    fn the_sweeper_withdraws_exports_of_texts_it_drops() {
+        static ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        static WITHDRAWN: Mutex<Vec<CopyTicket>> = Mutex::new(Vec::new());
+        let shared: &'static Shared = Box::leak(Box::new(Shared::new()));
+        std::thread::spawn(move || {
+            sweep(
+                shared,
+                Duration::from_secs(3600),
+                || {
+                    let allowed = ALLOWED.load(std::sync::atomic::Ordering::SeqCst);
+                    Box::new(move |_| allowed)
+                },
+                |ticket| WITHDRAWN.lock().unwrap().push(ticket),
+            )
+        });
+        let id = keep(shared, "pending at expiry", Duration::from_millis(150));
+        {
+            let mut store = shared.lock();
+            store.items[0].snippet_copy = CopyState::Pending {
+                op: 1,
+                ticket: Some(CopyTicket::for_test(9)),
+            };
+        }
+        assert_eq!(held_after_sweep(shared, 0), Vec::<u64>::new(), "{id}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while WITHDRAWN.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*WITHDRAWN.lock().unwrap(), vec![CopyTicket::for_test(9)]);
     }
 
     // No notification, GUI, control request or later expansion reads the
@@ -690,8 +858,8 @@ mod tests {
         );
         let kept = record("too-long", text("kept"), None, now).unwrap();
         record("too-long", text("other"), None, now).unwrap();
-        assert_eq!(discard(Some(kept)), 1);
-        assert_eq!(discard(None), 1);
+        assert_eq!(discard(Some(kept)).0, 1);
+        assert_eq!(discard(None).0, 1);
         assert_eq!(
             get(None, Part::Snippet, now).unwrap_err(),
             LookupError::NotFound
