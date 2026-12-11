@@ -6541,6 +6541,40 @@ fn snippet_recovery_completions_update_the_list_and_status() {
     app.finish_recovery("recovery-status", Err("not reachable".into()));
     assert!(app.recovery_items.is_empty());
 
+    // A pending copy is visible, so the card can hold further copies of
+    // that text until it is confirmed or fails.
+    app.finish_recovery(
+        "recovery-status",
+        Ok(
+            serde_json::json!({"items": [{"id": 3, "reason": "character", "snippet": true,
+            "trigger": false, "snippet_copy": "pending", "trigger_copy": null,
+            "expires_in_seconds": 400}]}),
+        ),
+    );
+    assert!(app.recovery_copy_pending());
+    app.finish_recovery(
+        "recovery-status",
+        Ok(
+            serde_json::json!({"items": [{"id": 3, "reason": "character", "snippet": true,
+            "trigger": false, "snippet_copy": "failed", "copy_failure": "not confirmed"}]}),
+        ),
+    );
+    assert!(!app.recovery_copy_pending());
+
+    // A clipboard that is only unreachable right now keeps the copy buttons.
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [], "clipboard_export": {
+            "available": false, "state": "temporarily-unavailable",
+            "reason": "the compositor did not answer"
+        }})),
+    );
+    assert!(app.recovery_export_unavailable.is_none());
+    assert_eq!(
+        app.recovery_export_temporary.as_deref(),
+        Some("the compositor did not answer")
+    );
+
     // A desktop without clipboard export is reported as such, not as a
     // failed copy, and the card explains it instead of offering copies.
     app.finish_recovery(

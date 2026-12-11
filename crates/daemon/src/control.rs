@@ -875,8 +875,9 @@ fn recovery_request(command: &str) -> Option<String> {
             let mut status = crate::recovery::status_json(std::time::Instant::now());
             let support = crate::clipboard::copy_support();
             status["clipboard_export"] = serde_json::json!({
-                "available": support.is_ok(),
-                "reason": support.err(),
+                "available": support == crate::clipboard::CopySupport::Available,
+                "state": support.as_str(),
+                "reason": support.reason(),
             });
             status
         }
@@ -890,9 +891,9 @@ fn recovery_request(command: &str) -> Option<String> {
                 ControlCopy::Copied(id) => {
                     serde_json::json!({"result": "copied", "id": id, "part": part.as_str()})
                 }
-                ControlCopy::Pending(id) => {
-                    serde_json::json!({"result": "pending", "id": id, "part": part.as_str()})
-                }
+                ControlCopy::Pending(id, op) => serde_json::json!({
+                    "result": "pending", "id": id, "part": part.as_str(), "operation": op
+                }),
                 ControlCopy::Failed(id, reason) => serde_json::json!({
                     "result": "failed", "id": id, "part": part.as_str(), "reason": reason
                 }),

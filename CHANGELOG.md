@@ -129,6 +129,15 @@ All notable changes to WayExpand are documented here.
   GNOME** (Mutter does not offer it). There the notification shows no copy
   button, `wayexpand recovery status` and the GUI explain why, a copy request
   returns `unsupported` instead of a generic failure, and no text is kept.
+  A clipboard that is only unreachable for now (the compositor did not
+  answer) is reported as temporary: texts are kept until they expire and
+  copies are still attempted.
+- The GUI's **Recover a snippet** card shows each item's time left. A copy
+  waiting for confirmation shows as pending and cannot be started again
+  until it finishes. A failed copy shows its reason and a **Retry copy**
+  button, and the card refreshes by itself while a copy is pending. Each
+  copy has an operation ID, and only the latest copy of a text can change
+  its state.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

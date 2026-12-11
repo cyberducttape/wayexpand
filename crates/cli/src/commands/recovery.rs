@@ -119,13 +119,18 @@ fn outcome(value: &serde_json::Value) -> Result<()> {
 fn print_human(action: &str, value: &serde_json::Value) {
     match action {
         "status" => {
-            if value["clipboard_export"]["available"] == false {
-                println!(
-                    "Snippet recovery is not available on this desktop: {}. WayExpand keeps no text it cannot copy.",
-                    value["clipboard_export"]["reason"]
-                        .as_str()
-                        .unwrap_or("the clipboard cannot be used")
-                );
+            let export = &value["clipboard_export"];
+            let export_reason = export["reason"]
+                .as_str()
+                .unwrap_or("the clipboard cannot be used");
+            match export["state"].as_str() {
+                Some("temporarily-unavailable") => println!(
+                    "The clipboard is not reachable right now ({export_reason}); copies may fail until it is. The texts are kept until they expire."
+                ),
+                Some("unsupported") => println!(
+                    "Snippet recovery is not available on this desktop: {export_reason}. WayExpand keeps no text it cannot copy."
+                ),
+                _ => {}
             }
             let items = value["items"].as_array().cloned().unwrap_or_default();
             if items.is_empty() {

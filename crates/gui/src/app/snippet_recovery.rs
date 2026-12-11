@@ -29,6 +29,7 @@ impl GuiApp {
                 // stale list.
                 self.recovery_items.clear();
                 self.recovery_export_unavailable = None;
+                self.recovery_export_temporary = None;
                 return;
             }
             Err(error) => {
@@ -39,8 +40,17 @@ impl GuiApp {
         if command == "recovery-status" {
             self.recovery_items = value["items"].as_array().cloned().unwrap_or_default();
             let export = &value["clipboard_export"];
-            self.recovery_export_unavailable = (export["available"] == false)
-                .then(|| export["reason"].as_str().unwrap_or("unknown").to_owned());
+            let reason = || export["reason"].as_str().unwrap_or("unknown").to_owned();
+            // An older service sends only `available`; treat "not available"
+            // without a state as unsupported, as it meant then.
+            let state = export["state"]
+                .as_str()
+                .unwrap_or(match export["available"] {
+                    serde_json::Value::Bool(false) => "unsupported",
+                    _ => "available",
+                });
+            self.recovery_export_unavailable = (state == "unsupported").then(reason);
+            self.recovery_export_temporary = (state == "temporarily-unavailable").then(reason);
             return;
         }
         if command.starts_with("recovery-copy") {
@@ -61,6 +71,7 @@ impl GuiApp {
 
     pub(crate) fn render_recovery_card(&mut self, ui: &mut egui::Ui, palette: &Palette) {
         if self.recovery_items.is_empty() && self.recovery_export_unavailable.is_none() {
+            self.recovery_refresh_at = None;
             return;
         }
         let exportable = self.recovery_export_unavailable.is_none();
@@ -72,6 +83,12 @@ impl GuiApp {
             } else {
                 ui.label(
                     RichText::new(self.strings.snippet_recovery_no_clipboard())
+                        .color(palette.muted),
+                );
+            }
+            if let Some(reason) = &self.recovery_export_temporary {
+                ui.label(
+                    RichText::new(self.strings.snippet_recovery_clipboard_temporary(reason))
                         .color(palette.muted),
                 );
             }
@@ -87,31 +104,76 @@ impl GuiApp {
                         self.strings.snippet_recovery_reason_refused()
                     };
                     ui.label(format!("#{id} · {label}"));
-                    if exportable
-                        && item["snippet"] == true
-                        && ui
-                            .button(self.strings.snippet_recovery_copy_snippet())
-                            .clicked()
-                    {
-                        command = Some(format!("recovery-copy snippet {id}"));
+                    if let Some(seconds) = item["expires_in_seconds"].as_u64() {
+                        ui.label(
+                            RichText::new(
+                                self.strings
+                                    .snippet_recovery_minutes_left(seconds.div_ceil(60)),
+                            )
+                            .color(palette.muted),
+                        );
                     }
-                    if exportable
-                        && item["trigger"] == true
-                        && ui
-                            .button(self.strings.snippet_recovery_copy_trigger())
-                            .clicked()
-                    {
-                        command = Some(format!("recovery-copy trigger {id}"));
+                    for (part, copy_label) in [
+                        ("snippet", self.strings.snippet_recovery_copy_snippet()),
+                        ("trigger", self.strings.snippet_recovery_copy_trigger()),
+                    ] {
+                        if !exportable || item[part] != true {
+                            continue;
+                        }
+                        match item[format!("{part}_copy")].as_str().unwrap_or("idle") {
+                            // One copy at a time per text: wait for this one.
+                            "pending" => {
+                                ui.add_enabled(
+                                    false,
+                                    egui::Button::new(self.strings.snippet_recovery_copy_pending()),
+                                );
+                            }
+                            "failed" => {
+                                if ui.button(self.strings.snippet_recovery_retry()).clicked() {
+                                    command = Some(format!("recovery-copy {part} {id}"));
+                                }
+                            }
+                            _ => {
+                                if ui.button(copy_label).clicked() {
+                                    command = Some(format!("recovery-copy {part} {id}"));
+                                }
+                            }
+                        }
                     }
                     if ui.button(self.strings.snippet_recovery_discard()).clicked() {
                         command = Some(format!("recovery-discard {id}"));
                     }
                 });
+                if let Some(failure) = item["copy_failure"].as_str() {
+                    ui.label(
+                        RichText::new(self.strings.snippet_recovery_last_failed(failure))
+                            .color(palette.muted),
+                    );
+                }
             }
         });
         ui.add_space(8.0);
         if let Some(command) = command {
             self.request_recovery(command);
         }
+        // While a copy is pending, ask again each second so the card shows
+        // its outcome without the user doing anything.
+        if self.recovery_copy_pending() {
+            let now = Instant::now();
+            if self.recovery_refresh_at.is_none_or(|at| now >= at) {
+                self.recovery_refresh_at = Some(now + Duration::from_secs(1));
+                self.request_recovery("recovery-status".into());
+            }
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        } else {
+            self.recovery_refresh_at = None;
+        }
+    }
+
+    /// Whether any recovery text has a copy awaiting confirmation.
+    pub(crate) fn recovery_copy_pending(&self) -> bool {
+        self.recovery_items
+            .iter()
+            .any(|item| item["snippet_copy"] == "pending" || item["trigger_copy"] == "pending")
     }
 }

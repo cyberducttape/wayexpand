@@ -412,27 +412,65 @@ fn preparation_timeout_outcome(mutation_started: bool) -> PasteOutcome {
     })
 }
 
-/// Whether a user-requested copy can work in this session. A definite
-/// answer (the protocol is missing, or there is no Wayland display) is kept
-/// for the life of the process, because the compositor cannot gain the
-/// protocol later; a compositor that did not answer is asked again next
-/// time. Blocks for up to half a second the first time: never call it on
-/// the output path.
-pub(crate) fn copy_support() -> Result<(), &'static str> {
-    static KNOWN: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
+/// Whether a user-requested copy can work in this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopySupport {
+    Available,
+    /// Not now (the compositor did not answer, the display could not be
+    /// reached), but it may work later: asked again next time.
+    TemporarilyUnavailable(&'static str),
+    /// Never in this session: there is no Wayland display, or the
+    /// compositor does not offer `ext-data-control-v1` (GNOME's Mutter).
+    Unsupported(&'static str),
+}
+
+impl CopySupport {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::TemporarilyUnavailable(_) => "temporarily-unavailable",
+            Self::Unsupported(_) => "unsupported",
+        }
+    }
+
+    pub(crate) fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Available => None,
+            Self::TemporarilyUnavailable(reason) | Self::Unsupported(reason) => Some(reason),
+        }
+    }
+
+    fn from_probe(result: Result<(), &'static str>) -> Self {
+        match result {
+            Ok(()) => Self::Available,
+            Err(reason @ (data_control::NO_DATA_CONTROL | data_control::NO_WAYLAND_DISPLAY)) => {
+                Self::Unsupported(reason)
+            }
+            Err(reason) => Self::TemporarilyUnavailable(reason),
+        }
+    }
+}
+
+/// Probe whether a copy can work. A definite answer (available, or
+/// unsupported) is kept for the life of the process, because the compositor
+/// cannot gain or lose the protocol later; a temporary failure is asked
+/// again next time. Blocks for up to half a second when it probes: never
+/// call it on the output path.
+pub(crate) fn copy_support() -> CopySupport {
+    static KNOWN: std::sync::OnceLock<CopySupport> = std::sync::OnceLock::new();
     if cfg!(test) {
         // Unit tests must not depend on the developer's desktop.
-        return Ok(());
+        return CopySupport::Available;
     }
     if let Some(known) = KNOWN.get() {
         return *known;
     }
-    let result = data_control::probe_copy_support(Instant::now() + Duration::from_millis(500));
-    match result {
-        Ok(()) | Err(data_control::NO_DATA_CONTROL) | Err(data_control::NO_WAYLAND_DISPLAY) => {
-            *KNOWN.get_or_init(|| result)
-        }
-        Err(_) => result,
+    let support = CopySupport::from_probe(data_control::probe_copy_support(
+        Instant::now() + Duration::from_millis(500),
+    ));
+    match support {
+        CopySupport::TemporarilyUnavailable(_) => support,
+        _ => *KNOWN.get_or_init(|| support),
     }
 }
 
@@ -1197,6 +1235,29 @@ fn clipboard_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_protocol_or_display_makes_copying_unsupported() {
+        assert_eq!(CopySupport::from_probe(Ok(())), CopySupport::Available);
+        for reason in [
+            data_control::NO_DATA_CONTROL,
+            data_control::NO_WAYLAND_DISPLAY,
+        ] {
+            assert_eq!(
+                CopySupport::from_probe(Err(reason)),
+                CopySupport::Unsupported(reason)
+            );
+        }
+        for reason in [
+            "the compositor did not answer",
+            "cannot connect to the Wayland display",
+        ] {
+            assert_eq!(
+                CopySupport::from_probe(Err(reason)),
+                CopySupport::TemporarilyUnavailable(reason)
+            );
+        }
+    }
 
     fn copy_request(text: &str) -> CopyRequest {
         let (result, _receiver) = mpsc::sync_channel(1);

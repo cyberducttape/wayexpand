@@ -20,9 +20,10 @@
 //! expansion happens. While anything is held it also re-reads organization
 //! policy every [`POLICY_RECHECK`] and wipes texts the policy no longer lets
 //! the user export (all of them when the policy cannot be read), and wipes
-//! everything when this session cannot export to the clipboard at all (no
+//! everything when this session can never export to the clipboard (no
 //! `ext-data-control-v1`, as on GNOME): text that can never be copied is
-//! not kept.
+//! not kept. A clipboard that is only temporarily unreachable keeps the
+//! texts until they expire; a security restriction always wipes them.
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -36,24 +37,26 @@ pub(crate) const MAX_ITEMS: usize = 3;
 /// How often the sweeper re-reads organization policy while texts are held.
 pub(crate) const POLICY_RECHECK: Duration = Duration::from_secs(30);
 
-/// The state of the latest clipboard copy of one text.
+/// The state of the latest clipboard copy of one text. Each copy has an
+/// operation ID; only the outcome of the latest operation is recorded, so a
+/// slow earlier copy cannot overwrite the state of a newer one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CopyState {
     #[default]
     Idle,
-    /// An export started and has not confirmed yet. A later confirmation
-    /// retires the text even when nobody waits for it any more.
-    Pending,
-    /// The latest export failed or never confirmed; the text is kept.
-    Failed(&'static str),
+    /// Operation `op` started and has not confirmed yet. A later
+    /// confirmation retires the text even when nobody waits for it.
+    Pending { op: u64 },
+    /// Operation `op` failed or never confirmed; the text is kept.
+    Failed { op: u64, reason: &'static str },
 }
 
 impl CopyState {
     fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
-            Self::Pending => "pending",
-            Self::Failed(_) => "failed",
+            Self::Pending { .. } => "pending",
+            Self::Failed { .. } => "failed",
         }
     }
 }
@@ -134,6 +137,7 @@ impl Item {
 #[derive(Default)]
 struct Store {
     next_id: u64,
+    next_op: u64,
     items: VecDeque<Item>,
 }
 
@@ -211,6 +215,7 @@ impl Shared {
         Self {
             store: Mutex::new(Store {
                 next_id: 0,
+                next_op: 0,
                 items: VecDeque::new(),
             }),
             changed: Condvar::new(),
@@ -272,7 +277,7 @@ where
 }
 
 fn organization_export_check() -> Box<dyn Fn(ClipboardContentClass) -> bool> {
-    if crate::clipboard::copy_support().is_err() {
+    if let crate::clipboard::CopySupport::Unsupported(_) = crate::clipboard::copy_support() {
         return Box::new(|_| false);
     }
     match wayexpand_core::load_organization_policy() {
@@ -405,27 +410,43 @@ pub(crate) fn get_for_notice(
     get(Some(id), part, now).ok()
 }
 
-/// Record the state of the latest copy of `part` of item `id`. A copy that
-/// succeeded is not recorded here: [`retire`] wipes the text instead.
-pub(crate) fn set_copy_state(id: u64, part: Part, state: CopyState) {
-    if let Some(item) = store().items.iter_mut().find(|item| item.id == id) {
-        if item.part(part).is_some() {
-            *item.copy_state_mut(part) = state;
-        }
-    }
+/// Start a copy of `part` of item `id`: mark it pending under a new
+/// operation ID and return that ID, or `None` when the item no longer
+/// holds that text.
+pub(crate) fn begin_copy(id: u64, part: Part) -> Option<u64> {
+    let mut store = store();
+    store.next_op = store.next_op.wrapping_add(1).max(1);
+    let op = store.next_op;
+    let item = store.items.iter_mut().find(|item| item.id == id)?;
+    item.part(part)?;
+    *item.copy_state_mut(part) = CopyState::Pending { op };
+    Some(op)
 }
 
-/// A clipboard copy of `part` succeeded: wipe that text. The item goes
-/// once both texts are gone.
-pub(crate) fn retire(id: u64, part: Part) {
+/// Record how copy operation `op` ended: success wipes the text, failure
+/// marks it failed and keeps it. Ignored unless `op` is still the latest
+/// operation on that text (a newer copy started since, or the text is
+/// gone). Returns whether it was recorded.
+pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'static str>) -> bool {
     let mut store = store();
-    if let Some(item) = store.items.iter_mut().find(|item| item.id == id) {
-        match part {
-            Part::Snippet => item.snippet = None,
-            Part::Trigger => item.trigger = None,
-        }
+    let Some(item) = store.items.iter_mut().find(|item| item.id == id) else {
+        return false;
+    };
+    if *item.copy_state_mut(part) != (CopyState::Pending { op }) {
+        return false;
     }
-    store.items.retain(|item| !item.is_empty());
+    match outcome {
+        Ok(()) => {
+            match part {
+                Part::Snippet => item.snippet = None,
+                Part::Trigger => item.trigger = None,
+            }
+            *item.copy_state_mut(part) = CopyState::Idle;
+            store.items.retain(|item| !item.is_empty());
+        }
+        Err(reason) => *item.copy_state_mut(part) = CopyState::Failed { op, reason },
+    }
+    true
 }
 
 /// Wipe item `id`, or every item when `id` is `None`. Returns how many
@@ -452,7 +473,7 @@ pub(crate) fn status_json(now: Instant) -> serde_json::Value {
             let failure = [item.snippet_copy, item.trigger_copy]
                 .into_iter()
                 .find_map(|state| match state {
-                    CopyState::Failed(reason) => Some(reason),
+                    CopyState::Failed { reason, .. } => Some(reason),
                     _ => None,
                 });
             serde_json::json!({
@@ -602,12 +623,14 @@ mod tests {
         assert!(get_for_notice(7, Part::Snippet, now).is_none());
 
         // Only a successful copy retires a part; the item goes when empty.
-        retire(interrupted, Part::Snippet);
+        let op = begin_copy(interrupted, Part::Snippet).unwrap();
+        assert!(finish_copy(interrupted, Part::Snippet, op, Ok(())));
         assert_eq!(
             get(Some(interrupted), Part::Snippet, now).unwrap_err(),
             LookupError::PartUnavailable
         );
-        retire(interrupted, Part::Trigger);
+        let op = begin_copy(interrupted, Part::Trigger).unwrap();
+        assert!(finish_copy(interrupted, Part::Trigger, op, Ok(())));
         assert_eq!(
             get(Some(interrupted), Part::Snippet, now).unwrap_err(),
             LookupError::NotFound
@@ -619,17 +642,36 @@ mod tests {
         assert!(!status.contains("snippet one"));
 
         // Copy states are reported, and only for texts the item holds.
-        set_copy_state(refused, Part::Snippet, CopyState::Pending);
-        set_copy_state(refused, Part::Trigger, CopyState::Pending);
+        let first = begin_copy(refused, Part::Snippet).unwrap();
+        assert_eq!(begin_copy(refused, Part::Trigger), None);
         let status = status_json(now);
         let item = &status["items"][0];
         assert_eq!(item["id"], refused);
         assert_eq!(item["snippet_copy"], "pending");
         assert!(item["trigger_copy"].is_null());
-        set_copy_state(refused, Part::Snippet, CopyState::Failed("not confirmed"));
+        // A newer copy supersedes the first: the first one's late outcome,
+        // success or failure, is ignored.
+        let second = begin_copy(refused, Part::Snippet).unwrap();
+        assert!(!finish_copy(
+            refused,
+            Part::Snippet,
+            first,
+            Err("late failure")
+        ));
+        assert!(!finish_copy(refused, Part::Snippet, first, Ok(())));
+        assert_eq!(status_json(now)["items"][0]["snippet_copy"], "pending");
+        assert!(finish_copy(
+            refused,
+            Part::Snippet,
+            second,
+            Err("not confirmed")
+        ));
         let status = status_json(now);
         assert_eq!(status["items"][0]["snippet_copy"], "failed");
         assert_eq!(status["items"][0]["copy_failure"], "not confirmed");
+        // A failed operation is final; only a new copy changes the state.
+        assert!(!finish_copy(refused, Part::Snippet, second, Ok(())));
+        assert!(get(Some(refused), Part::Snippet, now).is_ok());
 
         // Bounded, oldest first out.
         for index in 0..MAX_ITEMS {

@@ -1134,12 +1134,16 @@ part-way. Each reply is one JSON object and never contains the texts.
 does not hold) and `copy_failure` (the latest failure reason, or null)),
 `window_seconds`, `max_items`, `persisted` (always `false`),
 `timed_eviction` (always `true`: texts are wiped when they expire even if
-nothing reads the store) and `clipboard_export` (`available`, and `reason`
-when it is not, for example on GNOME, which does not offer
-`ext-data-control-v1`; no texts are kept then). `recovery-copy` returns
+nothing reads the store) and `clipboard_export` (`available`, `state` and
+`reason`). `state` is `available`, `temporarily-unavailable` (the
+compositor did not answer; texts are kept until they expire and copies are
+still attempted) or `unsupported` (no Wayland display, or no
+`ext-data-control-v1`, as on GNOME; no texts are kept). `recovery-copy` returns
 `result`: `copied` (the text is then removed), `pending` (the clipboard did
 not confirm within 1.5 s; the text is kept, and the daemon keeps waiting:
-a later confirmation removes it, a failure shows in `recovery-status`),
+a later confirmation removes it, a failure shows in `recovery-status`;
+`operation` identifies the copy, and only the latest copy of a text may
+change its state, so a slow earlier copy cannot overwrite a newer one),
 `failed` with `reason` (kept), `unsupported` with `reason` (this session
 cannot export to the clipboard), or `unavailable` with `error` `not-found`
 or `part-unavailable`. Without an
