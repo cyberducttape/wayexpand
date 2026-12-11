@@ -30,7 +30,10 @@ All notable changes to WayExpand are documented here.
   setup is not overridden; with an extension that cannot tell, WayExpand
   does not request again. The extension follows the same rule in its own
   retries while GNOME is still registering a source or starting IBus: a
-  user switch stops them and is reported, and they also stop when
+  user switch stops them and is reported. Every request, retries included,
+  carries the switch count WayExpand took before the first one, and GNOME
+  Shell checks it in the same step as the activation, so a switch made
+  between WayExpand's check and its next request is not undone either; and they also stop when
   WayExpand stops waiting. The count only vouches for "no switch" while
   every source is watched; a source it cannot watch, or a replaced input
   source manager, makes it unavailable. A source someone else switched to meanwhile is

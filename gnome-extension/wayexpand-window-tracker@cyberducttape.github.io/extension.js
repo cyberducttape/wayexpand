@@ -74,6 +74,13 @@ const TRACKER_IFACE = `
       <arg type="s" direction="out" name="active_kind"/>
       <arg type="s" direction="out" name="active_id"/>
     </method>
+    <method name="ActivateInputSourceIfUnchanged">
+      <arg type="s" direction="in" name="kind"/>
+      <arg type="s" direction="in" name="id"/>
+      <arg type="u" direction="in" name="expected_user_switches"/>
+      <arg type="s" direction="out" name="active_kind"/>
+      <arg type="s" direction="out" name="active_id"/>
+    </method>
     <method name="GetInputSourceUserSwitches">
       <arg type="b" direction="out" name="available"/>
       <arg type="u" direction="out" name="count"/>
@@ -292,10 +299,19 @@ export default class WayExpandWindowTracker extends Extension {
     }
 
     ActivateInputSourceAsync([kind, id], invocation) {
-        this._withAuthorizedClient(invocation, () => this._activateInputSource(kind, id, invocation));
+        this._withAuthorizedClient(invocation, () => this._activateInputSource(kind, id, invocation, null));
     }
 
-    _activateInputSource(kind, id, invocation) {
+    /**
+     * Activate only if the user-switch count is still `expected`: the check
+     * and every attempt happen here, in Shell, so a switch the user makes
+     * between WayExpand's own check and its request cannot be undone.
+     */
+    ActivateInputSourceIfUnchangedAsync([kind, id, expected], invocation) {
+        this._withAuthorizedClient(invocation, () => this._activateInputSource(kind, id, invocation, expected));
+    }
+
+    _activateInputSource(kind, id, invocation, expected) {
         if (!['ibus', 'xkb'].includes(kind) || !id || id.length > 256) {
             invocation.return_dbus_error(
                 'org.wayexpand.ShellWindowTracker1.Error.InvalidInputSource',
@@ -316,7 +332,9 @@ export default class WayExpandWindowTracker extends Extension {
         // user switches now and check it before every later attempt; when
         // the counter cannot vouch for every source, make no retries at all.
         const counter = this._userSwitches;
-        const switchesAtStart = switchBaseline(counter);
+        // A caller that names the count it last saw gets that as the
+        // baseline, checked before the first attempt too.
+        const switchesAtStart = expected === null ? switchBaseline(counter) : expected;
         let callerGone = false;
         let callerWatch = 0;
         const finish = result => {
@@ -374,7 +392,7 @@ export default class WayExpandWindowTracker extends Extension {
         const activate = () => {
             if (!sources.isCurrent(generation) || callerGone)
                 return;
-            if (attempts > 0) {
+            if (attempts > 0 || expected !== null) {
                 if (!mayRetryActivation(counter, switchesAtStart)) {
                     finish({
                         error: 'user-switched',

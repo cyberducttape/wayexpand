@@ -474,16 +474,28 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
         &requested,
         &previous,
         ActivationCalls {
-            request: |remaining| {
-                let reply = activation_connection(remaining)?
-                    .call_method(
+            request: |remaining, expected: Option<u32>| {
+                let connection = activation_connection(remaining)?;
+                // With a switch count, Shell itself checks it is unchanged
+                // in the same main-loop turn as the activation, so a switch
+                // made after our own check is never undone.
+                let reply = match expected {
+                    Some(expected) => connection.call_method(
+                        Some(SHELL_NAME),
+                        TRACKER_PATH,
+                        Some(TRACKER_IFACE),
+                        "ActivateInputSourceIfUnchanged",
+                        &(kind, id, expected),
+                    ),
+                    None => connection.call_method(
                         Some(SHELL_NAME),
                         TRACKER_PATH,
                         Some(TRACKER_IFACE),
                         "ActivateInputSource",
                         &(kind, id),
-                    )
-                    .map_err(activation_call_error)?;
+                    ),
+                }
+                .map_err(activation_call_error)?;
                 if reply.header().sender().map(|name| name.as_str()) != Some(owner.as_str()) {
                     return Err(GnomeWindowError::ShellRestarted);
                 }
@@ -635,14 +647,17 @@ fn confirm_activation<R, O, U>(
     timing: ActivationTiming,
 ) -> Result<(String, String), GnomeWindowError>
 where
-    R: FnMut(Duration) -> Result<(String, String), GnomeWindowError>,
+    R: FnMut(Duration, Option<u32>) -> Result<(String, String), GnomeWindowError>,
     O: FnMut(Duration) -> Result<(String, String), GnomeWindowError>,
     U: FnMut(Duration) -> Result<Option<u32>, GnomeWindowError>,
 {
     let switches_before = timing.call(&mut calls.user_switches)?;
     let mut requests = 0;
     loop {
-        let acknowledged = timing.call(&mut calls.request)?;
+        // Every request, the first and each retry, carries the count taken
+        // before the first one: a user switch at any point since then makes
+        // Shell refuse it.
+        let acknowledged = timing.call(|remaining| (calls.request)(remaining, switches_before))?;
         requests += 1;
         if &acknowledged != requested {
             return Err(GnomeWindowError::InputSourceActivationFailed);
@@ -1104,7 +1119,7 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_| {
+                request: |_, _| {
                     requests += 1;
                     Ok(requested.clone())
                 },
@@ -1171,6 +1186,55 @@ mod tests {
     }
 
     #[test]
+    fn every_request_carries_the_switch_count_from_before_the_first() {
+        // WE-1210-24: the retry must not let Shell take a fresh baseline,
+        // which would accept a switch the user made after our check. Shell
+        // gets the count from before the first request every time.
+        let requested = source("ibus", "wayexpand");
+        let mut expected_seen = Vec::new();
+        let mut reads = [("ibus", "wayexpand"), ("xkb", "us"), ("ibus", "wayexpand")]
+            .into_iter()
+            .chain(std::iter::repeat(("ibus", "wayexpand")))
+            .map(|(kind, id)| source(kind, id));
+        let result = confirm_activation(
+            &requested,
+            &source("xkb", "us"),
+            ActivationCalls {
+                request: |_, expected| {
+                    expected_seen.push(expected);
+                    Ok(requested.clone())
+                },
+                observe: |_| Ok(reads.next().unwrap()),
+                user_switches: |_| Ok(Some(11)),
+            },
+            fast(),
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(expected_seen, vec![Some(11), Some(11)]);
+
+        // Without a count, the plain request is used once, with no retry.
+        let mut expected_seen = Vec::new();
+        let result = confirm_activation(
+            &requested,
+            &source("xkb", "us"),
+            ActivationCalls {
+                request: |_, expected| {
+                    expected_seen.push(expected);
+                    Ok(requested.clone())
+                },
+                observe: |_| Ok(source("xkb", "us")),
+                user_switches: |_| Ok(None),
+            },
+            fast(),
+        );
+        assert!(matches!(
+            result,
+            Err(GnomeWindowError::InputSourceActivationReverted(_, _))
+        ));
+        assert_eq!(expected_seen, vec![None]);
+    }
+
+    #[test]
     fn a_user_switching_back_to_the_previous_source_is_not_overridden() {
         // The previous source came back and the user-switch count moved:
         // the user switched back on purpose (WE-1210-14).
@@ -1214,7 +1278,7 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_| Ok(requested.clone()),
+                request: |_, _| Ok(requested.clone()),
                 observe: |_| {
                     std::thread::sleep(read);
                     Ok(requested.clone())
@@ -1256,7 +1320,7 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_| Ok(requested.clone()),
+                request: |_, _| Ok(requested.clone()),
                 observe: |remaining| {
                     reads += 1;
                     if reads == ACTIVATION_STABLE_READS {
@@ -1293,7 +1357,7 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_| -> Result<(String, String), GnomeWindowError> {
+                request: |_, _| -> Result<(String, String), GnomeWindowError> {
                     panic!("no request with less than ACTIVATION_MIN_CALL left")
                 },
                 observe: |_| -> Result<(String, String), GnomeWindowError> {
@@ -1331,7 +1395,7 @@ mod tests {
             &requested,
             &source("xkb", "us"),
             ActivationCalls {
-                request: |remaining| {
+                request: |remaining, _| {
                     given.borrow_mut().push(remaining);
                     Ok(requested.clone())
                 },
@@ -1392,7 +1456,7 @@ mod tests {
             &source("xkb", "de"),
             &source("xkb", "us"),
             ActivationCalls {
-                request: |_| Ok(source("xkb", "us")),
+                request: |_, _| Ok(source("xkb", "us")),
                 observe: |_| -> Result<(String, String), GnomeWindowError> {
                     panic!("nothing to confirm after a wrong acknowledgement")
                 },
