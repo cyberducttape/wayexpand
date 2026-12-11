@@ -212,6 +212,12 @@ pub(crate) fn report_json(report: &IbusChainReport, overlap: &RouteOverlap) -> s
                 "problem_id": check.problem_id,
                 "detail": check.detail,
                 "fix": check.fix,
+                "install_package": wayexpand_backend_ibus::chain::ibus_package_install_for(check)
+                    .map(|install| serde_json::json!({
+                        "manager": install.manager,
+                        "package": install.package,
+                        "command": install.command,
+                    })),
             })
         })
         .collect();

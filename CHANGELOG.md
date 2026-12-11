@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand ibus status --json` (and the IBus route in `doctor --json`)
+  adds `install_package` to a failed `tools` check when the fix is
+  installing `ibus`: the package manager, package and exact command. The
+  GUI reads it instead of parsing the human-readable `fix`, offers
+  **Check again** next to the copy button, and re-runs the setup checks by
+  itself when you return to the window after copying the command.
 - First-time GNOME setup no longer stalls at the required logout. When setup
   pauses so GNOME can load the WayExpand extension, the GUI shows a
   **Log out now** card instead of a setup failure report, and a one-time login

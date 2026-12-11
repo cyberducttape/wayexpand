@@ -687,6 +687,10 @@ struct GuiApp {
     /// "Remind me later" on the setup continuation card, for this run only;
     /// the continuation and its login entry are kept.
     resume_card_postponed: bool,
+    /// The user copied the IBus install command from setup's review; re-run
+    /// the checks when they return to the window.
+    ibus_package_command_copied: bool,
+    setup_window_was_focused: bool,
     onboarding_show_troubleshooting: bool,
     language: Language,
     strings: Strings,
@@ -1258,6 +1262,8 @@ impl GuiApp {
             finish_paused_setup_requested: false,
             logout_to_finish_setup: false,
             resume_card_postponed: false,
+            ibus_package_command_copied: false,
+            setup_window_was_focused: true,
             onboarding_show_troubleshooting: false,
             language: prefs.language,
             strings,

@@ -13,10 +13,45 @@ use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
 const MAX_SETUP_OUTPUT_BYTES: usize = 128 * 1024;
 const SETUP_OUTPUT_READS_PER_DRAIN: usize = 64;
 
-fn copyable_ibus_package_command(fix: &str) -> Option<&'static str> {
-    let command = fix
-        .strip_prefix("Install IBus with: `")?
-        .strip_suffix("`.")?;
+/// What the user did with an offered package install command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageCommandAction {
+    Copied,
+    CheckAgain,
+}
+
+/// The advanced fallback for a missing package: copy the exact command, and
+/// check again once it has been run.
+fn package_command_actions(
+    ui: &mut egui::Ui,
+    strings: &Strings,
+    command: &'static str,
+) -> Option<PackageCommandAction> {
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .small_button(strings.setup_copy_package_command())
+            .clicked()
+        {
+            ui.ctx().copy_text(command.to_owned());
+            action = Some(PackageCommandAction::Copied);
+        }
+        if ui.small_button(strings.setup_check_again()).clicked() {
+            action = Some(PackageCommandAction::CheckAgain);
+        }
+    });
+    action
+}
+
+/// The copyable install command from a check's structured `install_package`
+/// field. Only the known package-manager commands are offered, so a report
+/// can never put an arbitrary command on the clipboard.
+fn copyable_ibus_package_command(check: &serde_json::Value) -> Option<&'static str> {
+    let command = check.get("install_package")?.get("command")?.as_str()?;
+    allowed_ibus_package_command(command)
+}
+
+fn allowed_ibus_package_command(command: &str) -> Option<&'static str> {
     [
         "sudo apt install ibus",
         "sudo dnf install ibus",
@@ -946,15 +981,7 @@ impl GuiApp {
             }
         }
         if ibus_route {
-            self.setup_ibus_preflight_report = None;
-            self.start_cli_task(
-                vec!["ibus".into(), "status".into(), "--json".into()],
-                self.strings.setup_checking_ibus().into(),
-                self.strings.setup_preflight_complete().into(),
-            );
-            if self.setup_task.is_some() {
-                self.cli_task_kind = Some("setup-preflight".into());
-            }
+            self.start_ibus_setup_preflight();
         } else if self.recommended_route.is_none() {
             let diagnostics_was_running = self.diagnostics_running;
             self.guided_setup_waiting_for_route = true;
@@ -2473,7 +2500,19 @@ impl GuiApp {
 
     pub(crate) fn render_setup_consent(&mut self, ctx: &egui::Context) {
         if !self.setup_consent_open {
+            self.ibus_package_command_copied = false;
             return;
+        }
+        // After copying the install command the user goes to a terminal;
+        // check again by itself when they come back to this window.
+        let focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
+        let focus_regained = focused && !self.setup_window_was_focused;
+        self.setup_window_was_focused = focused;
+        if focus_regained && self.ibus_package_command_copied {
+            self.recheck_ibus_setup_preflight();
+            if !self.setup_consent_open {
+                return;
+            }
         }
         let compositor = wayexpand_backend_selection::Compositor::detect();
         let (input_title, input_detail, tracking_title, tracking_detail) = match compositor {
@@ -2573,6 +2612,7 @@ impl GuiApp {
                                 .get("fix")
                                 .and_then(serde_json::Value::as_str)
                                 .map(str::to_owned),
+                            copyable_ibus_package_command(check),
                         ))
                     })
                     .collect::<Vec<_>>()
@@ -2586,6 +2626,7 @@ impl GuiApp {
         // Put one prioritized action in the default view. The complete list
         // remains available in the expandable checks below for support work.
         attention.truncate(1);
+        let mut package_action = None;
         egui::Modal::new(egui::Id::new("ibus_replacement_consent")).show(ctx, |ui| {
             ui.set_width(430.0);
             ui.heading(self.strings.setup_title());
@@ -2593,7 +2634,7 @@ impl GuiApp {
                 ui.add_space(6.0);
                 ui.group(|ui| {
                     ui.label(RichText::new(self.strings.setup_review_stages()).strong());
-                    for (symbol, problem_id, title, detail, fix) in &attention {
+                    for (symbol, problem_id, title, detail, fix, package_command) in &attention {
                         // Only a failed scope check is known to be unsafe; an
                         // unknown result keeps the check's own explanation.
                         let unsafe_shared_registration =
@@ -2633,14 +2674,13 @@ impl GuiApp {
                                     ))
                                     .small(),
                                 );
-                                if let Some(command) = copyable_ibus_package_command(fix) {
-                                    if ui
-                                        .small_button(self.strings.setup_copy_package_command())
-                                        .clicked()
-                                    {
-                                        ui.ctx().copy_text(command.to_owned());
-                                    }
-                                }
+                            }
+                            if let Some(command) = package_command {
+                                package_action = package_action.or(package_command_actions(
+                                    ui,
+                                    &self.strings,
+                                    command,
+                                ));
                             }
                         }
                     }
@@ -2661,7 +2701,7 @@ impl GuiApp {
                                     check.get("id").and_then(serde_json::Value::as_str) == Some(id)
                                 })
                             });
-                        let (state, check_detail, check_fix) = if self
+                        let (state, check_detail, check_fix, package_command) = if self
                             .setup_ibus_preflight_report
                             .is_some()
                         {
@@ -2697,11 +2737,13 @@ impl GuiApp {
                                             "The preflight did not include details for this check.",
                                         ),
                                         check.get("fix").and_then(serde_json::Value::as_str),
+                                        copyable_ibus_package_command(check),
                                     )
                                 }
                                 None => (
                                     Some(wayexpand_backend_ibus::chain::IbusCheckState::Unknown),
                                     "The preflight did not report this check.",
+                                    None,
                                     None,
                                 ),
                             }
@@ -2712,11 +2754,16 @@ impl GuiApp {
                                 Some(check.state),
                                 check.detail.as_str(),
                                 check.fix.as_deref(),
+                                wayexpand_backend_ibus::chain::ibus_package_install_for(check)
+                                    .and_then(|install| {
+                                        allowed_ibus_package_command(install.command)
+                                    }),
                             )
                         } else {
                             (
                                 Some(wayexpand_backend_ibus::chain::IbusCheckState::Unknown),
                                 "No current IBus diagnostic is available for this check.",
+                                None,
                                 None,
                             )
                         };
@@ -2759,14 +2806,13 @@ impl GuiApp {
                                         ))
                                         .small(),
                                     );
-                                    if let Some(command) = copyable_ibus_package_command(fix) {
-                                        if ui
-                                            .small_button(self.strings.setup_copy_package_command())
-                                            .clicked()
-                                        {
-                                            ui.ctx().copy_text(command.to_owned());
-                                        }
-                                    }
+                                }
+                                if let Some(command) = package_command {
+                                    package_action = package_action.or(package_command_actions(
+                                        ui,
+                                        &self.strings,
+                                        command,
+                                    ));
                                 }
                             });
                         }
@@ -2868,6 +2914,36 @@ impl GuiApp {
                 }
             });
         });
+        match package_action {
+            Some(PackageCommandAction::Copied) => self.ibus_package_command_copied = true,
+            Some(PackageCommandAction::CheckAgain) => self.recheck_ibus_setup_preflight(),
+            None => {}
+        }
+    }
+
+    /// Run the IBus preflight again and reopen the review with its fresh
+    /// results, after the user installed something it asked for.
+    fn recheck_ibus_setup_preflight(&mut self) {
+        self.ibus_package_command_copied = false;
+        if self.start_ibus_setup_preflight() {
+            self.setup_consent_open = false;
+        }
+    }
+
+    /// Start the `ibus status --json` preflight; false if another task runs.
+    fn start_ibus_setup_preflight(&mut self) -> bool {
+        self.setup_ibus_preflight_report = None;
+        self.start_cli_task(
+            vec!["ibus".into(), "status".into(), "--json".into()],
+            self.strings.setup_checking_ibus().into(),
+            self.strings.setup_preflight_complete().into(),
+        );
+        if self.setup_task.is_some() {
+            self.cli_task_kind = Some("setup-preflight".into());
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn render_installation_repair_dialog(
@@ -3196,24 +3272,28 @@ mod tests {
     }
 
     #[test]
-    fn copyable_package_command_accepts_only_known_ibus_commands() {
+    fn copyable_package_command_comes_only_from_structured_known_commands() {
         for command in [
             "sudo apt install ibus",
             "sudo dnf install ibus",
             "sudo pacman -S ibus",
             "sudo zypper install ibus",
         ] {
-            assert_eq!(
-                copyable_ibus_package_command(&format!("Install IBus with: `{command}`.")),
-                Some(command)
-            );
+            let check = serde_json::json!({
+                "id": "tools",
+                "fix": "anything",
+                "install_package": {"manager": "x", "package": "ibus", "command": command},
+            });
+            assert_eq!(copyable_ibus_package_command(&check), Some(command));
         }
-        for fix in [
-            "Install IBus with: `sudo apt install other`.",
-            "Install IBus with: `sudo apt install ibus; echo unsafe`.",
-            "Install the `ibus` package with your distribution's package manager.",
+        for check in [
+            serde_json::json!({"install_package": {"command": "sudo apt install other"}}),
+            serde_json::json!({"install_package": {"command": "sudo apt install ibus; echo unsafe"}}),
+            // The human-readable fix is never parsed for a command.
+            serde_json::json!({"fix": "Install IBus with: `sudo apt install ibus`."}),
+            serde_json::json!({"install_package": null}),
         ] {
-            assert_eq!(copyable_ibus_package_command(fix), None);
+            assert_eq!(copyable_ibus_package_command(&check), None, "{check}");
         }
     }
 
