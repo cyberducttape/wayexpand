@@ -585,6 +585,9 @@ struct GuiApp {
     recovery_export_temporary: Option<String>,
     /// When to ask the service again while a copy is pending.
     recovery_refresh_at: Option<Instant>,
+    /// When the last `recovery-status` arrived: item lifetimes count down
+    /// from it on the local monotonic clock.
+    recovery_status_at: Option<Instant>,
     diagnostics_running: bool,
     diagnostics_checked_at: Option<Instant>,
     pending_control: usize,
@@ -1165,6 +1168,7 @@ impl GuiApp {
             recovery_export_unavailable: None,
             recovery_export_temporary: None,
             recovery_refresh_at: None,
+            recovery_status_at: None,
             diagnostics_running: false,
             diagnostics_checked_at: None,
             pending_control: 0,

@@ -6552,6 +6552,18 @@ fn snippet_recovery_completions_update_the_list_and_status() {
         ),
     );
     assert!(app.recovery_copy_pending());
+    // The lifetime counts down locally from the report, without a refresh.
+    let item = app.recovery_items[0].clone();
+    let reported_at = app.recovery_status_at.unwrap();
+    assert_eq!(app.recovery_seconds_left(&item, reported_at), Some(400));
+    assert_eq!(
+        app.recovery_seconds_left(&item, reported_at + Duration::from_secs(150)),
+        Some(250)
+    );
+    assert_eq!(
+        app.recovery_seconds_left(&item, reported_at + Duration::from_secs(900)),
+        Some(0)
+    );
     app.finish_recovery(
         "recovery-status",
         Ok(

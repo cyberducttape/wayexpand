@@ -29,8 +29,13 @@ use zeroize::Zeroizing;
 const DESTINATION: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const INTERFACE: &str = "org.freedesktop.Notifications";
+/// Action IDs carry the recovery item they copy: `copy:<item>` and
+/// `copy-trigger:<item>`, so a click can only ever copy the item its
+/// notification was shown for.
 const COPY_ACTION: &str = "copy";
 const COPY_TRIGGER_ACTION: &str = "copy-trigger";
+/// How many shown notifications are remembered for their actions.
+const SHOWN_NOTICES: usize = 16;
 /// How long the notifier waits for a notice before checking again.
 const NOTIFIER_IDLE: Duration = Duration::from_secs(120);
 /// How long a `wayexpand recovery copy-*` request waits for the clipboard
@@ -387,20 +392,23 @@ fn notifier(receiver: Receiver<Notice>) {
             last_id,
             language,
             notice.reason,
+            notice.recovery_id,
             notice.snippet && exportable,
             notice.trigger && exportable,
         );
         match sent {
             Ok(id) => {
                 last_id = id;
-                if let Some(recovery_id) = notice.recovery_id {
-                    crate::recovery::link_notice(recovery_id, id);
-                }
+                shown_notices().record(id, notice.recovery_id);
             }
             Err(error) => {
                 debug!(%error, "refusal notification was not shown");
-                // Reconnect on the next notice; the bus may have restarted.
+                // Reconnect on the next notice; the bus may have restarted,
+                // and a restarted notification service reuses IDs, so its
+                // old notices' actions must not match anything any more.
                 connection = None;
+                last_id = 0;
+                shown_notices().clear();
             }
         }
     }
@@ -412,16 +420,22 @@ fn show(
     replaces: u32,
     language: Language,
     reason: Reason,
+    recovery_id: Option<u64>,
     copy_allowed: bool,
     trigger_allowed: bool,
 ) -> zbus::Result<u32> {
     let (summary, body, copy_label) = texts(language, reason);
-    let mut actions = Vec::new();
-    if copy_allowed {
-        actions.extend([COPY_ACTION, copy_label]);
-    }
-    if trigger_allowed {
-        actions.extend([COPY_TRIGGER_ACTION, trigger_label(language)]);
+    let mut actions: Vec<String> = Vec::new();
+    if let Some(recovery_id) = recovery_id {
+        if copy_allowed {
+            actions.extend([format!("{COPY_ACTION}:{recovery_id}"), copy_label.into()]);
+        }
+        if trigger_allowed {
+            actions.extend([
+                format!("{COPY_TRIGGER_ACTION}:{recovery_id}"),
+                trigger_label(language).into(),
+            ]);
+        }
     }
     let mut hints: HashMap<&str, Value> = HashMap::new();
     hints.insert("desktop-entry", Value::from("wayexpand"));
@@ -441,12 +455,57 @@ fn show(
     )
 }
 
-fn action_part(action: &str) -> Option<Part> {
-    match action {
-        COPY_ACTION => Some(Part::Snippet),
-        COPY_TRIGGER_ACTION => Some(Part::Trigger),
-        _ => None,
+/// Notifications this daemon showed, newest last, each with the recovery
+/// item it offers (if any). A notification ID maps to one item only: a
+/// replaced notification that keeps its ID now offers the newer item.
+#[derive(Default)]
+struct ShownNotices {
+    shown: std::collections::VecDeque<(u32, Option<u64>)>,
+}
+
+impl ShownNotices {
+    fn record(&mut self, notice_id: u32, recovery_id: Option<u64>) {
+        self.shown.retain(|(id, _)| *id != notice_id);
+        self.shown.push_back((notice_id, recovery_id));
+        while self.shown.len() > SHOWN_NOTICES {
+            self.shown.pop_front();
+        }
     }
+
+    fn clear(&mut self) {
+        self.shown.clear();
+    }
+
+    /// The recovery item and text an `ActionInvoked` signal asks for, or
+    /// `None` unless the action names an item and that item is exactly the
+    /// one this notification is currently showing. Another application's
+    /// action, an action of a notification that was since replaced, and a
+    /// delayed action from before a notification-service restart all
+    /// resolve to nothing.
+    fn resolve(&self, notice_id: u32, action: &str) -> Option<(u64, Part)> {
+        let (verb, item) = action.split_once(':')?;
+        let part = match verb {
+            COPY_ACTION => Part::Snippet,
+            COPY_TRIGGER_ACTION => Part::Trigger,
+            _ => return None,
+        };
+        let item = item.parse::<u64>().ok()?;
+        let shown = self
+            .shown
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == notice_id)?
+            .1?;
+        (shown == item).then_some((item, part))
+    }
+}
+
+fn shown_notices() -> std::sync::MutexGuard<'static, ShownNotices> {
+    static SHOWN: OnceLock<Mutex<ShownNotices>> = OnceLock::new();
+    SHOWN
+        .get_or_init(|| Mutex::new(ShownNotices::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Start exporting one recovery text, after checking organization policy
@@ -504,8 +563,14 @@ pub(crate) fn copy_for_control(id: Option<u64>, part: Part) -> ControlCopy {
         Ok(found) => found,
         Err(error) => return ControlCopy::Unavailable(error),
     };
-    let Some(op) = crate::recovery::begin_copy(id, part) else {
-        return ControlCopy::Unavailable(crate::recovery::LookupError::NotFound);
+    let op = match crate::recovery::begin_copy(id, part) {
+        crate::recovery::CopyStart::Started(op) => op,
+        // One copy at a time: report the pending one instead of starting a
+        // second, overlapping export.
+        crate::recovery::CopyStart::AlreadyPending(op) => return ControlCopy::Pending(id, op),
+        crate::recovery::CopyStart::Gone => {
+            return ControlCopy::Unavailable(crate::recovery::LookupError::NotFound)
+        }
     };
     let copy = CopyOperation { id, part, op };
     let receiver = start_copy(content);
@@ -592,16 +657,18 @@ fn notification_action_listener() {
             let Ok((id, action)) = message.body().deserialize::<(u32, String)>() else {
                 continue;
             };
-            let Some(part) = action_part(&action) else {
+            let Some((recovery_id, part)) = shown_notices().resolve(id, &action) else {
                 continue;
             };
-            let Some((recovery_id, content)) =
-                crate::recovery::get_for_notice(id, part, Instant::now())
+            let Ok((_, content)) = crate::recovery::get(Some(recovery_id), part, Instant::now())
             else {
                 continue;
             };
-            let Some(op) = crate::recovery::begin_copy(recovery_id, part) else {
-                continue;
+            let op = match crate::recovery::begin_copy(recovery_id, part) {
+                crate::recovery::CopyStart::Started(op) => op,
+                // One copy at a time: the pending one reports its outcome.
+                crate::recovery::CopyStart::AlreadyPending(_)
+                | crate::recovery::CopyStart::Gone => continue,
             };
             let copy = CopyOperation {
                 id: recovery_id,
@@ -901,7 +968,11 @@ mod tests {
                 crate::clipboard::CopyResult::Failed("clipboard unavailable"),
             ),
         ] {
-            let op = crate::recovery::begin_copy(id, Part::Snippet).unwrap();
+            let crate::recovery::CopyStart::Started(op) =
+                crate::recovery::begin_copy(id, Part::Snippet)
+            else {
+                panic!("a copy should start");
+            };
             let (late, receiver) = mpsc::sync_channel(1);
             assert!(report_copy_result_async(
                 None,
@@ -936,6 +1007,50 @@ mod tests {
         crate::recovery::clear_for_test();
     }
 
+    // WE-1210-23: a notification action copies only the item that exact
+    // notification shows now.
+    #[test]
+    fn notification_actions_resolve_only_to_the_item_shown() {
+        let mut shown = ShownNotices::default();
+        shown.record(42, Some(1));
+        assert_eq!(shown.resolve(42, "copy:1"), Some((1, Part::Snippet)));
+        assert_eq!(
+            shown.resolve(42, "copy-trigger:1"),
+            Some((1, Part::Trigger))
+        );
+
+        // The server kept ID 42 when the notice was replaced for item 2:
+        // its buttons now copy item 2, and a delayed click on the old
+        // button (still naming item 1) copies nothing.
+        shown.record(42, Some(2));
+        assert_eq!(shown.resolve(42, "copy:2"), Some((2, Part::Snippet)));
+        assert_eq!(shown.resolve(42, "copy:1"), None);
+
+        // A notice without recovery text offers no action.
+        shown.record(43, None);
+        assert_eq!(shown.resolve(43, "copy:2"), None);
+
+        // Not ours, malformed, or the old unnumbered form.
+        for (notice, action) in [(7, "copy:2"), (42, "copy"), (42, "copy:x"), (42, "open:2")] {
+            assert_eq!(shown.resolve(notice, action), None, "{notice} {action}");
+        }
+
+        // After a notification-service restart the map is cleared, and the
+        // new server reuses ID 42 for item 3: a delayed action from the old
+        // server for item 2 copies nothing.
+        shown.clear();
+        assert_eq!(shown.resolve(42, "copy:2"), None);
+        shown.record(42, Some(3));
+        assert_eq!(shown.resolve(42, "copy:2"), None);
+        assert_eq!(shown.resolve(42, "copy:3"), Some((3, Part::Snippet)));
+
+        // Bounded.
+        for id in 100..100 + SHOWN_NOTICES as u32 {
+            shown.record(id, Some(9));
+        }
+        assert_eq!(shown.resolve(42, "copy:3"), None, "the oldest is forgotten");
+    }
+
     #[test]
     fn locale_selects_language() {
         assert_eq!(Language::from_locale("de_DE.UTF-8"), Language::German);
@@ -963,15 +1078,24 @@ mod tests {
     #[ignore = "shows a notification on the desktop"]
     fn live_refusal_notice_is_shown_replaced_and_closed() {
         let bus = session().expect("session bus");
-        let first =
-            show(&bus, 0, Language::English, Reason::TooLong, false, false).expect("Notify");
+        let first = show(
+            &bus,
+            0,
+            Language::English,
+            Reason::TooLong,
+            Some(1),
+            true,
+            false,
+        )
+        .expect("Notify");
         assert_ne!(first, 0);
         let replaced = show(
             &bus,
             first,
             Language::German,
             Reason::Character,
-            false,
+            Some(2),
+            true,
             false,
         )
         .expect("Notify");

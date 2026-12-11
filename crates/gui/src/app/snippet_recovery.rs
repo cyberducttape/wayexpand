@@ -39,6 +39,7 @@ impl GuiApp {
         };
         if command == "recovery-status" {
             self.recovery_items = value["items"].as_array().cloned().unwrap_or_default();
+            self.recovery_status_at = Some(Instant::now());
             let export = &value["clipboard_export"];
             let reason = || export["reason"].as_str().unwrap_or("unknown").to_owned();
             // An older service sends only `available`; treat "not available"
@@ -104,7 +105,7 @@ impl GuiApp {
                         self.strings.snippet_recovery_reason_refused()
                     };
                     ui.label(format!("#{id} · {label}"));
-                    if let Some(seconds) = item["expires_in_seconds"].as_u64() {
+                    if let Some(seconds) = self.recovery_seconds_left(item, Instant::now()) {
                         ui.label(
                             RichText::new(
                                 self.strings
@@ -156,10 +157,15 @@ impl GuiApp {
         if let Some(command) = command {
             self.request_recovery(command);
         }
-        // While a copy is pending, ask again each second so the card shows
-        // its outcome without the user doing anything.
-        if self.recovery_copy_pending() {
-            let now = Instant::now();
+        // Ask the service again each second while a copy is pending, and
+        // once an item's time is up, so the card shows outcomes and drops
+        // expired items without the user doing anything.
+        let now = Instant::now();
+        let expired = self
+            .recovery_items
+            .iter()
+            .any(|item| self.recovery_seconds_left(item, now) == Some(0));
+        if self.recovery_copy_pending() || expired {
             if self.recovery_refresh_at.is_none_or(|at| now >= at) {
                 self.recovery_refresh_at = Some(now + Duration::from_secs(1));
                 self.request_recovery("recovery-status".into());
@@ -167,7 +173,35 @@ impl GuiApp {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         } else {
             self.recovery_refresh_at = None;
+            // Repaint when the shown minute count next changes, or an item
+            // expires, whichever comes first.
+            if let Some(next) = self
+                .recovery_items
+                .iter()
+                .filter_map(|item| self.recovery_seconds_left(item, now))
+                .map(|left| match left % 60 {
+                    0 => 60,
+                    rest => rest,
+                })
+                .min()
+            {
+                ui.ctx().request_repaint_after(Duration::from_secs(next));
+            }
         }
+    }
+
+    /// An item's remaining lifetime now: what the service reported, less
+    /// the time since that report on the local monotonic clock.
+    pub(crate) fn recovery_seconds_left(
+        &self,
+        item: &serde_json::Value,
+        now: Instant,
+    ) -> Option<u64> {
+        let reported = item["expires_in_seconds"].as_u64()?;
+        let elapsed = self
+            .recovery_status_at
+            .map_or(0, |at| now.saturating_duration_since(at).as_secs());
+        Some(reported.saturating_sub(elapsed))
     }
 
     /// Whether any recovery text has a copy awaiting confirmation.

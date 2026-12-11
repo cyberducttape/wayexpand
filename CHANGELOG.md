@@ -135,9 +135,17 @@ All notable changes to WayExpand are documented here.
 - The GUI's **Recover a snippet** card shows each item's time left. A copy
   waiting for confirmation shows as pending and cannot be started again
   until it finishes. A failed copy shows its reason and a **Retry copy**
-  button, and the card refreshes by itself while a copy is pending. Each
-  copy has an operation ID, and only the latest copy of a text can change
-  its state.
+  button, and the card refreshes by itself while a copy is pending. The
+  time left counts down locally, and expired items drop off on their own.
+  Each copy has an operation ID, and only the latest copy of a text can
+  change its state. The daemon runs one copy of a text at a time: a second
+  request from the CLI, another GUI or a notification gets the pending
+  operation instead of starting another.
+- A notification's copy buttons now name the recovery item they copy, and
+  a click copies only the item that notification currently shows. Before,
+  a notification server that kept the ID when a newer refusal replaced the
+  notice could make the button copy the older snippet. Clicks on replaced
+  notices, or from before a notification-service restart, copy nothing.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

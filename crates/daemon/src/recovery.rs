@@ -109,7 +109,6 @@ struct Item {
     trigger: Option<ExportableText>,
     created: Instant,
     until: Instant,
-    notice_id: Option<u32>,
     snippet_copy: CopyState,
     trigger_copy: CopyState,
 }
@@ -196,7 +195,6 @@ impl Store {
             trigger,
             created: now,
             until: now + window,
-            notice_id: None,
             snippet_copy: CopyState::Idle,
             trigger_copy: CopyState::Idle,
         });
@@ -354,13 +352,6 @@ pub(crate) fn record(
     store().items.iter().any(|item| item.id == id).then_some(id)
 }
 
-/// Remember which desktop notification offers item `id`.
-pub(crate) fn link_notice(id: u64, notice_id: u32) {
-    if let Some(item) = store().items.iter_mut().find(|item| item.id == id) {
-        item.notice_id = Some(notice_id);
-    }
-}
-
 /// A copy of the text for `part` of item `id`, or of the newest item that
 /// has it when `id` is `None`. The item keeps its text.
 pub(crate) fn get(
@@ -392,35 +383,35 @@ pub(crate) fn get(
     Ok((item.id, text.clone()))
 }
 
-/// The item offered by notification `notice_id`, for its copy button.
-pub(crate) fn get_for_notice(
-    notice_id: u32,
-    part: Part,
-    now: Instant,
-) -> Option<(u64, ExportableText)> {
-    let id = {
-        let mut store = store();
-        store.expire(now);
-        store
-            .items
-            .iter()
-            .find(|item| item.notice_id == Some(notice_id))?
-            .id
-    };
-    get(Some(id), part, now).ok()
+/// What [`begin_copy`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyStart {
+    /// A new copy operation `op` started; the caller must run it.
+    Started(u64),
+    /// Operation `op` on this text is still waiting for confirmation. Only
+    /// one copy of a text runs at a time, whoever asks (CLI, GUI or a
+    /// notification), so the caller starts nothing and reports `op`.
+    AlreadyPending(u64),
+    /// The item no longer holds that text.
+    Gone,
 }
 
-/// Start a copy of `part` of item `id`: mark it pending under a new
-/// operation ID and return that ID, or `None` when the item no longer
-/// holds that text.
-pub(crate) fn begin_copy(id: u64, part: Part) -> Option<u64> {
+/// Start a copy of `part` of item `id`, unless one is already pending.
+pub(crate) fn begin_copy(id: u64, part: Part) -> CopyStart {
     let mut store = store();
-    store.next_op = store.next_op.wrapping_add(1).max(1);
-    let op = store.next_op;
-    let item = store.items.iter_mut().find(|item| item.id == id)?;
-    item.part(part)?;
-    *item.copy_state_mut(part) = CopyState::Pending { op };
-    Some(op)
+    let next = store.next_op.wrapping_add(1).max(1);
+    let Some(item) = store.items.iter_mut().find(|item| item.id == id) else {
+        return CopyStart::Gone;
+    };
+    if item.part(part).is_none() {
+        return CopyStart::Gone;
+    }
+    if let CopyState::Pending { op } = *item.copy_state_mut(part) {
+        return CopyStart::AlreadyPending(op);
+    }
+    *item.copy_state_mut(part) = CopyState::Pending { op: next };
+    store.next_op = next;
+    CopyStart::Started(next)
 }
 
 /// Record how copy operation `op` ended: success wipes the text, failure
@@ -616,20 +607,18 @@ mod tests {
             LookupError::PartUnavailable
         );
 
-        // A notice links to its item; a replaced notice does not lose it.
-        link_notice(refused, 41);
-        link_notice(interrupted, 42);
-        assert_eq!(get_for_notice(41, Part::Snippet, now).unwrap().0, refused);
-        assert!(get_for_notice(7, Part::Snippet, now).is_none());
-
         // Only a successful copy retires a part; the item goes when empty.
-        let op = begin_copy(interrupted, Part::Snippet).unwrap();
+        let CopyStart::Started(op) = begin_copy(interrupted, Part::Snippet) else {
+            panic!("a copy should start");
+        };
         assert!(finish_copy(interrupted, Part::Snippet, op, Ok(())));
         assert_eq!(
             get(Some(interrupted), Part::Snippet, now).unwrap_err(),
             LookupError::PartUnavailable
         );
-        let op = begin_copy(interrupted, Part::Trigger).unwrap();
+        let CopyStart::Started(op) = begin_copy(interrupted, Part::Trigger) else {
+            panic!("a copy should start");
+        };
         assert!(finish_copy(interrupted, Part::Trigger, op, Ok(())));
         assert_eq!(
             get(Some(interrupted), Part::Snippet, now).unwrap_err(),
@@ -642,16 +631,28 @@ mod tests {
         assert!(!status.contains("snippet one"));
 
         // Copy states are reported, and only for texts the item holds.
-        let first = begin_copy(refused, Part::Snippet).unwrap();
-        assert_eq!(begin_copy(refused, Part::Trigger), None);
+        let CopyStart::Started(first) = begin_copy(refused, Part::Snippet) else {
+            panic!("a copy should start");
+        };
+        assert_eq!(begin_copy(refused, Part::Trigger), CopyStart::Gone);
+        // Single flight: a second request while the first is pending, from
+        // any client, starts nothing and gets the pending operation.
+        assert_eq!(
+            begin_copy(refused, Part::Snippet),
+            CopyStart::AlreadyPending(first)
+        );
         let status = status_json(now);
         let item = &status["items"][0];
         assert_eq!(item["id"], refused);
         assert_eq!(item["snippet_copy"], "pending");
         assert!(item["trigger_copy"].is_null());
-        // A newer copy supersedes the first: the first one's late outcome,
-        // success or failure, is ignored.
-        let second = begin_copy(refused, Part::Snippet).unwrap();
+        // Once it failed, a retry is a new operation, and the first one's
+        // late outcome, success or failure, is ignored.
+        assert!(finish_copy(refused, Part::Snippet, first, Err("timed out")));
+        let CopyStart::Started(second) = begin_copy(refused, Part::Snippet) else {
+            panic!("a retry should start");
+        };
+        assert_ne!(first, second);
         assert!(!finish_copy(
             refused,
             Part::Snippet,
