@@ -23,9 +23,37 @@ All notable changes to WayExpand are documented here.
   source, when the source list was changed or IBus became ready, and
   restore the previous one. WayExpand then requests the source again (up to
   three times) and, if GNOME keeps restoring it, says which source it ended
-  on. A source someone else switched to meanwhile is left as chosen and
-  reported, never overridden. The whole switch, every D-Bus call included,
-  is bounded by 12 seconds; running out of time is reported as unconfirmed.
+  on. It requests again only when the WayExpand GNOME Shell extension shows
+  the user made no switch meanwhile (it counts the interactive switches
+  from the keyboard shortcut and the panel menu, which GNOME's reload does
+  not make). So a user who switches back to their previous layout during
+  setup is not overridden; with an extension that cannot tell, WayExpand
+  does not request again. The extension follows the same rule in its own
+  retries while GNOME is still registering a source or starting IBus: a
+  user switch stops them and is reported. Every request, retries included,
+  carries the switch count WayExpand took before the first one, and GNOME
+  Shell checks it in the same step as the activation, so a switch made
+  between WayExpand's check and its next request is not undone either.
+  Shell also gets WayExpand's deadline, as an absolute monotonic time: a
+  request it handles late (its main loop was busy), or a retry that comes
+  due late, activates nothing and is reported as expired. Shell's deadline
+  ends 250 ms before WayExpand stops waiting, so nothing is switched after
+  WayExpand gave up. The count only vouches for "no switch" while
+  every source is watched; a source it cannot watch, or a replaced input
+  source manager, makes it unavailable. Each count is tied to the
+  extension instance that kept it, so a count from before the extension
+  was reloaded never matches one from after. WayExpand uses the count only
+  when the extension advertises the switch protocol
+  (`InputSourceSwitchProtocol` = 1); without it, it makes one
+  unconditional request and no retry. An extension that advertises the
+  protocol but lacks the conditional method is reported as an error,
+  never answered with an unconditional activation. A source someone else
+  switched to meanwhile is left as chosen and reported, never overridden. The whole switch is
+  bounded by one 12-second deadline, set before WayExpand looks for GNOME
+  Shell, split between connecting and each call so neither can overrun it,
+  and checked after every D-Bus call, so a result that arrives late,
+  including the last confirming read, is reported as unconfirmed rather
+  than as success.
   A source GNOME has not registered yet, or whose IBus engine is not ready,
   is reported as not available yet instead of as a failed activation.
 - Input method v2: an expansion is no longer refused because the field's

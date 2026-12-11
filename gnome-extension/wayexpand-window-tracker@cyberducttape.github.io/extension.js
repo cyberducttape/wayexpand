@@ -25,6 +25,9 @@ import {
     activateSource,
     inputSourceManager,
     keyboardLayoutSettings,
+    activationStep,
+    switchBaseline,
+    UserSwitchCounter,
 } from './keyboard-compat.js';
 import {
     CancellableSources,
@@ -71,9 +74,31 @@ const TRACKER_IFACE = `
       <arg type="s" direction="out" name="active_kind"/>
       <arg type="s" direction="out" name="active_id"/>
     </method>
+    <method name="ActivateInputSourceIfUnchanged">
+      <arg type="s" direction="in" name="kind"/>
+      <arg type="s" direction="in" name="id"/>
+      <arg type="s" direction="in" name="expected_counter_instance"/>
+      <arg type="u" direction="in" name="expected_user_switches"/>
+      <arg type="x" direction="in" name="deadline_monotonic_us"/>
+      <arg type="s" direction="out" name="active_kind"/>
+      <arg type="s" direction="out" name="active_id"/>
+    </method>
+    <method name="ActivateInputSourceBefore">
+      <arg type="s" direction="in" name="kind"/>
+      <arg type="s" direction="in" name="id"/>
+      <arg type="x" direction="in" name="deadline_monotonic_us"/>
+      <arg type="s" direction="out" name="active_kind"/>
+      <arg type="s" direction="out" name="active_id"/>
+    </method>
+    <method name="GetInputSourceUserSwitches">
+      <arg type="b" direction="out" name="available"/>
+      <arg type="s" direction="out" name="counter_instance"/>
+      <arg type="u" direction="out" name="count"/>
+    </method>
     <property name="Version" type="u" access="read"/>
     <property name="BuildIdentity" type="s" access="read"/>
     <property name="InputSourceControlVersion" type="u" access="read"/>
+    <property name="InputSourceSwitchProtocol" type="u" access="read"/>
     <property name="KeyboardLayoutVersion" type="u" access="read"/>
   </interface>
 </node>`;
@@ -127,6 +152,11 @@ export default class WayExpandWindowTracker extends Extension {
         this._titleChangedId = 0;
         this._activationSources = new CancellableSources(sourceId => GLib.source_remove(sourceId));
         this._activationCalls = new Set();
+        this._activationWatches = new Set();
+        this._userSwitches = new UserSwitchCounter(Keyboard, GLib.uuid_string_random());
+        // Start counting now if Shell's manager is ready, so a switch made
+        // before the first activation request is not missed.
+        void this._userSwitches.available;
         this._exported = Gio.DBusExportedObject.wrapJSObject(TRACKER_IFACE, this);
         this._exported.export(Gio.DBus.session, TRACKER_PATH);
         this._focusChangedId = global.display.connect('notify::focus-window',
@@ -143,6 +173,11 @@ export default class WayExpandWindowTracker extends Extension {
             );
         }
         this._activationCalls.clear();
+        for (const watch of this._activationWatches)
+            Gio.bus_unwatch_name(watch);
+        this._activationWatches.clear();
+        this._userSwitches.stop();
+        this._userSwitches = null;
         this._clearTitleWatch();
         global.display.disconnect(this._focusChangedId);
         this._focusChangedId = 0;
@@ -187,6 +222,15 @@ export default class WayExpandWindowTracker extends Extension {
 
     get BuildIdentity() {
         return this.metadata['x-wayexpand-build-id'] || '';
+    }
+
+    /**
+     * 1: GetInputSourceUserSwitches returns (available, counter instance,
+     * count) and ActivateInputSourceIfUnchanged takes the instance and
+     * count. Absent in extensions without either method.
+     */
+    get InputSourceSwitchProtocol() {
+        return 1;
     }
 
     get InputSourceControlVersion() {
@@ -252,11 +296,56 @@ export default class WayExpandWindowTracker extends Extension {
         invocation.return_value(new GLib.Variant('(ssssas)', [source.type, source.id, source.xkbId, xkbSettings.model, xkbSettings.options]));
     }
 
-    ActivateInputSourceAsync([kind, id], invocation) {
-        this._withAuthorizedClient(invocation, () => this._activateInputSource(kind, id, invocation));
+    /**
+     * How many input-source switches the user has made since the extension
+     * started counting, excluding WayExpand's own. WayExpand reads it before
+     * and during an activation: a change means a source that came back was
+     * the user's choice, not GNOME's reload.
+     */
+    GetInputSourceUserSwitchesAsync(_parameters, invocation) {
+        this._withAuthorizedClient(invocation, () => {
+            if (!this._userSwitches) {
+                invocation.return_dbus_error(
+                    'org.wayexpand.ShellWindowTracker1.Error.Unavailable',
+                    'the GNOME window tracker is disabled',
+                );
+                return;
+            }
+            const available = this._userSwitches.available;
+            invocation.return_value(new GLib.Variant('(bsu)', [
+                available,
+                this._userSwitches.instanceId,
+                available ? this._userSwitches.count : 0,
+            ]));
+        });
     }
 
-    _activateInputSource(kind, id, invocation) {
+    ActivateInputSourceAsync([kind, id], invocation) {
+        this._withAuthorizedClient(invocation,
+            () => this._activateInputSource(kind, id, invocation, null, null));
+    }
+
+    /**
+     * As ActivateInputSource, but nothing is activated at or after
+     * `deadlineUs` (absolute, on the monotonic clock): the caller has
+     * stopped waiting by then.
+     */
+    ActivateInputSourceBeforeAsync([kind, id, deadlineUs], invocation) {
+        this._withAuthorizedClient(invocation,
+            () => this._activateInputSource(kind, id, invocation, null, deadlineUs));
+    }
+
+    /**
+     * Activate only if the user-switch count is still `expected`: the check
+     * and every attempt happen here, in Shell, so a switch the user makes
+     * between WayExpand's own check and its request cannot be undone.
+     */
+    ActivateInputSourceIfUnchangedAsync([kind, id, instance, count, deadlineUs], invocation) {
+        this._withAuthorizedClient(invocation,
+            () => this._activateInputSource(kind, id, invocation, {instance, count}, deadlineUs));
+    }
+
+    _activateInputSource(kind, id, invocation, expected, deadlineUs) {
         if (!['ibus', 'xkb'].includes(kind) || !id || id.length > 256) {
             invocation.return_dbus_error(
                 'org.wayexpand.ShellWindowTracker1.Error.InvalidInputSource',
@@ -273,9 +362,41 @@ export default class WayExpandWindowTracker extends Extension {
         const sources = this._activationSources;
         const generation = sources.generation;
         this._activationCalls.add(invocation);
+        // A user's switch must never be undone by a retry. Take the count of
+        // user switches now and check it before every later attempt; when
+        // the counter cannot vouch for every source, make no retries at all.
+        const counter = this._userSwitches;
+        // A caller that names the count it last saw gets that as the
+        // baseline, checked before the first attempt too.
+        const switchesAtStart = expected === null ? switchBaseline(counter) : expected;
+        let callerGone = false;
+        let callerWatch = 0;
         const finish = result => {
+            if (callerWatch) {
+                this._activationWatches.delete(callerWatch);
+                Gio.bus_unwatch_name(callerWatch);
+                callerWatch = 0;
+            }
             if (!this._activationCalls.delete(invocation))
                 return;
+            if (result.error === 'caller-gone')
+                return;
+            if (result.error === 'expired') {
+                invocation.return_dbus_error(
+                    'org.wayexpand.ShellWindowTracker1.Error.Expired',
+                    'the caller\'s activation deadline passed; nothing was activated',
+                );
+                return;
+            }
+            if (result.error === 'user-switched') {
+                // The detail is exactly "<kind>:<id>" of the source the user
+                // chose, for WayExpand to report.
+                invocation.return_dbus_error(
+                    'org.wayexpand.ShellWindowTracker1.Error.UserSwitched',
+                    `${result.source?.type ?? ''}:${result.source?.id ?? ''}`,
+                );
+                return;
+            }
             if (!result.error) {
                 const active = result.source;
                 invocation.return_value(new GLib.Variant('(ss)', [active.type, active.id]));
@@ -298,16 +419,48 @@ export default class WayExpandWindowTracker extends Extension {
                 `GNOME Shell input-source activation failed (${result.error})${sourceDetails}${engineDetails}`,
             );
         };
+        // Stop retrying once the caller is gone (it gave up or exited).
+        const sender = invocation.get_sender();
+        if (sender) {
+            callerWatch = Gio.bus_watch_name_on_connection(
+                invocation.get_connection(), sender, Gio.BusNameWatcherFlags.NONE,
+                null, () => {
+                    callerGone = true;
+                    finish({error: 'caller-gone'});
+                });
+            this._activationWatches.add(callerWatch);
+        }
         const activate = () => {
-            if (!sources.isCurrent(generation))
+            if (!sources.isCurrent(generation) || callerGone)
                 return;
+            const step = activationStep({
+                deadlineUs,
+                nowUs: GLib.get_monotonic_time(),
+                checkSwitches: attempts > 0 || expected !== null,
+                counter,
+                baseline: switchesAtStart,
+            });
+            if (step === 'expired') {
+                finish({error: 'expired'});
+                return;
+            }
+            if (step === 'user-switched') {
+                finish({
+                    error: 'user-switched',
+                    source: inputSourceManager(Keyboard)?.currentSource,
+                });
+                return;
+            }
             const refreshIfMissing = attempts % 5 === 0;
-            const result = activateSource(Keyboard, kind, id, refreshIfMissing);
+            const result = activateSource(Keyboard, kind, id, refreshIfMissing,
+                action => this._userSwitches.whileSelf(action));
             const pending = result.error === 'source-pending'
                 || result.error === 'activation-unverified'
                 || result.error === 'ibus-not-ready'
                 || result.error === 'engine-pending';
-            if (!pending || attempts >= 80) {
+            // Without a trustworthy switch count, a retry could undo a user's
+            // switch: report the first answer instead.
+            if (!pending || attempts >= 80 || switchesAtStart === null) {
                 finish(result);
                 return;
             }
