@@ -28,7 +28,9 @@ attempts=3
 attempt=1
 while :; do
     # shellcheck disable=SC2086 # $sudo is empty or one word
-    if $sudo apt-get -o "$lock_wait" update &&
+    # Error-Mode=any: an index that failed to download fails the update
+    # instead of leaving a partial package list behind.
+    if $sudo apt-get -o "$lock_wait" -o APT::Update::Error-Mode=any update &&
         $sudo apt-get -o "$lock_wait" install -y "$@"; then
         exit 0
     fi
