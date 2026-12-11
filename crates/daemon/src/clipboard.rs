@@ -566,6 +566,26 @@ impl CopyTicket {
     pub(crate) fn offer_for_test(&self) {
         assert!(self.0.cancellation.publish(|| true));
     }
+
+    /// Start publishing on another thread and stall mid-submission until
+    /// the returned sender is used (or dropped); joins to the publish
+    /// result.
+    pub(crate) fn stalled_offer_for_test(
+        &self,
+    ) -> (mpsc::Sender<()>, std::thread::JoinHandle<bool>) {
+        let cancellation = self.0.cancellation.clone();
+        let (entered, submitting) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            cancellation.publish(|| {
+                entered.send(()).unwrap();
+                let _ = held.recv();
+                true
+            })
+        });
+        submitting.recv().unwrap();
+        (release, worker)
+    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,54 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- GNOME setup's activation context now also pins the loaded extension
+  instance. Activation checks the Shell owner, the extension build and that
+  instance, so an extension reloaded or replaced without GNOME Shell
+  restarting is refused before anything is activated. Every activation
+  request made through the context names that instance, and GNOME Shell
+  enforces it in the same main-loop turn as each attempt. This holds
+  whether or not the extension can vouch for user switches: the new
+  `ActivateInputSourceInInstance` method replaces the unfenced fallback,
+  and the extension's `InputSourceSwitchProtocol` is now 2, so an
+  extension still loaded from before the upgrade is refused until you log
+  in again. Setup also revalidates the context just before activating,
+  even when WayExpand was already registered.
+- GNOME setup reads, modifies and writes the input-source list with no
+  D-Bus round trip in between. It writes only if the list is unchanged
+  since it was read, retries up to three times, and otherwise stops without
+  writing. This is best-effort conflict detection, not an atomic update:
+  GSettings has no compare-and-set, so a layout change that lands in the
+  moment between setup's last check and its write can still be
+  overwritten.
+- Rollback after a failed GNOME setup undoes only what setup itself did. A
+  journal records whether setup wrote the WayExpand source and whether it
+  requested activation, each as not attempted, uncertain or applied. A
+  WayExpand source you registered or activated yourself during setup is
+  left alone; an uncertain change is undone like an applied one.
+- `recovery_withdrawals_unconfirmed` now also counts copies withdrawn by
+  `recovery-discard`, and copies kept on an item whose other text is still
+  held, each once. Withdrawals count from the moment they are made: a
+  discard's copies are watched before it waits on them, and the sweeper's
+  batch stays visible while it waits. A discard also wakes the sweeper.
+  `recovery_withdrawals_tracking` becomes `degraded` once
+  any withdrawal went unwatched, so a zero count is not read as proof that
+  every cancelled session ended.
+- When organization policy drops one text of a recovery item, that text's
+  pending copy is cancelled at once but stays on the item until it ends. A
+  later discard of the remaining text still warns if that copy offered the
+  text.
+- Recovery copies withdrawn on expiry, eviction or a policy change that do
+  not confirm stopping in time are now watched until they end, without being
+  waited on again. `status` reports `recovery_withdrawals_unconfirmed` and
+  `recovery_withdrawals_untracked_total`, and `wayexpand doctor --json`
+  reports them under `daemon.recovery_withdrawals`.
+- GNOME setup binds the input-source change to one verified Shell instance
+  and extension build. It checks them again immediately before changing
+  GNOME's source list, and activates only through that Shell. A failed
+  rollback now names the source to restore by hand.
+- An extension with a newer switch protocol than WayExpand now gets "update
+  WayExpand" advice. Before, it got the "log out and back in" advice meant
+  for an old extension.
 - Setup now refuses to switch GNOME's input source through a loaded
   WayExpand extension that predates the switch protocol. That older
   extension can only activate unconditionally, with no deadline in Shell.
