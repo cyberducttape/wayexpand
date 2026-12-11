@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- First-time GNOME setup no longer stalls at the required logout. When setup
+  pauses so GNOME can load the WayExpand extension, the GUI shows a
+  **Log out now** card instead of a setup failure report, and a one-time login
+  entry reopens WayExpand after the next login to finish. The entry runs only
+  in GNOME sessions and is removed as soon as WayExpand opens, setup finishes,
+  or the continuation is cancelled. Finishing skips the review dialog only
+  when replacement consent was already saved before the logout and no
+  administrator step is needed. The resume card, logout message and
+  replacement-consent checkbox use plainer wording in English, German and
+  Indonesian.
 - The GNOME window tracker now finds GNOME Shell's extension-management
   interface on GNOME Shell 50, which serves it only at `/org/gnome/Shell`.
   Before, `doctor`, `setup` and the daemon queried only

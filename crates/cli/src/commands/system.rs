@@ -501,6 +501,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         let _setup_lock = crate::setup_transaction::acquire_recovered_setup_lock()?;
         wayexpand_core::clear_gnome_ibus_setup_resume(&default_config_path())
             .map_err(|error| anyhow::anyhow!("could not cancel setup continuation: {error}"))?;
+        remove_finish_setup_reopen();
         println!("GNOME setup continuation cancelled. No backend or configuration was changed.");
         return Ok(());
     }
@@ -873,6 +874,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
                 "IBus setup completed, but its continuation marker could not be cleared: {error}"
             )
         })?;
+        remove_finish_setup_reopen();
     }
     let real_insertion_verified = verify_insertion;
     if real_insertion_verified {
@@ -886,6 +888,15 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
         println!("App-scoped evdev fallback is temporarily unavailable beside IBus; IBus remains the sole expansion owner.");
     }
     Ok(())
+}
+
+/// Remove the one-time login entry that reopens WayExpand to finish GNOME
+/// setup. Leaving it behind is harmless (the GUI removes it on start), so a
+/// failure is reported but does not fail setup.
+fn remove_finish_setup_reopen() {
+    if let Err(error) = wayexpand_core::remove_finish_setup_autostart() {
+        println!("Note: could not remove the one-time WayExpand login entry ({error}); WayExpand removes it the next time it opens.");
+    }
 }
 
 /// Pick only the exact bundled harmless tutorial for setup's optional real

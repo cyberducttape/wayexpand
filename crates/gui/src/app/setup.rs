@@ -89,6 +89,28 @@ pub(super) fn current_guided_setup_backend(
     route_is_available.then_some(backend)
 }
 
+/// Setup stopped on purpose because GNOME must load WayExpand's helper at
+/// the next login. This is an expected step, not a failure.
+pub(crate) fn setup_paused_for_logout(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    output.contains("WX-GNOME-SESSION-RESTART-001")
+        || lower.contains("log out of gnome and log back in")
+        || lower.contains("restart your gnome session")
+}
+
+/// Finishing a GNOME setup paused for logout may skip the review dialog only
+/// when nothing new needs approval: replacement consent was already saved
+/// before the logout and no administrator step is required.
+pub(crate) fn finish_paused_setup_without_review(
+    finishing_paused_setup: bool,
+    compatibility_mode: wayexpand_core::CompatibilityMode,
+    registration_needed: bool,
+) -> bool {
+    finishing_paused_setup
+        && compatibility_mode != wayexpand_core::CompatibilityMode::Off
+        && !registration_needed
+}
+
 /// A route that can continue through its consent-aware guided setup after the
 /// user clicks Turn on. Raw keyboard capture stays in its separate, explicit
 /// compatibility flow and is never treated as a one-click route.
@@ -1482,14 +1504,7 @@ impl GuiApp {
                 Status::warning(strings.status_setup_cancelled()),
                 !rollback_confirmed,
             )
-        } else if output.contains("WX-GNOME-SESSION-RESTART-001")
-            || output
-                .to_ascii_lowercase()
-                .contains("log out of gnome and log back in")
-            || output
-                .to_ascii_lowercase()
-                .contains("restart your gnome session")
-        {
+        } else if setup_paused_for_logout(output) {
             (
                 Status::warning(strings.setup_needs_desktop_restart()),
                 false,
@@ -1553,6 +1568,16 @@ impl GuiApp {
         self.setup_system_integration_required = registration_needed;
         self.setup_consent_acknowledged =
             self.config.settings.compatibility_mode != wayexpand_core::CompatibilityMode::Off;
+        let finishing_paused_setup = std::mem::take(&mut self.finish_paused_setup_requested);
+        if finish_paused_setup_without_review(
+            finishing_paused_setup,
+            self.config.settings.compatibility_mode,
+            registration_needed,
+        ) {
+            // Everything this step needs was approved before the logout.
+            self.start_setup_with_replacement_consent(false, false, Some("ibus"));
+            return Status::info(self.strings.setup_finishing_after_logout());
+        }
         self.setup_consent_open = true;
         Status::info(self.strings.setup_review_stages())
     }
@@ -2095,8 +2120,14 @@ impl GuiApp {
                                 &report,
                                 self.strings.status_setup_failed(&summary),
                             );
+                            // A pause for logout is the expected middle of
+                            // GNOME setup: show the logout card, not a
+                            // failure report.
+                            let paused_for_logout =
+                                self.gnome_setup_resume_pending && setup_paused_for_logout(&report);
+                            self.logout_to_finish_setup = paused_for_logout;
                             self.setup_failure_report = Some(report);
-                            self.setup_failure_report_open = true;
+                            self.setup_failure_report_open = !paused_for_logout;
                             self.setup_failure_report_copied = false;
                             self.diagnostics_open = open_diagnostics;
                             outcome
@@ -3584,13 +3615,54 @@ mod tests {
     }
 
     #[test]
+    fn logout_pause_is_recognized_as_an_expected_step() {
+        assert!(setup_paused_for_logout(
+            "SETUP RESULT: ACTION REQUIRED\nWX-GNOME-SESSION-RESTART-001: GNOME must load the WayExpand Shell extension"
+        ));
+        assert!(setup_paused_for_logout(
+            "Next: log out of GNOME and log back in. Setup then finishes in WayExpand"
+        ));
+        assert!(!setup_paused_for_logout(
+            "WX-GNOME-EXTENSION-001: GNOME extension readiness could not be verified"
+        ));
+    }
+
+    #[test]
+    fn finishing_a_paused_setup_skips_review_only_when_nothing_new_needs_approval() {
+        use wayexpand_core::CompatibilityMode;
+        assert!(finish_paused_setup_without_review(
+            true,
+            CompatibilityMode::TrackedFocus,
+            false
+        ));
+        // A fresh Turn on always shows the review.
+        assert!(!finish_paused_setup_without_review(
+            false,
+            CompatibilityMode::TrackedFocus,
+            false
+        ));
+        // Replacement consent was never saved: ask for it.
+        assert!(!finish_paused_setup_without_review(
+            true,
+            CompatibilityMode::Off,
+            false
+        ));
+        // An administrator step is still needed: ask before the password prompt.
+        assert!(!finish_paused_setup_without_review(
+            true,
+            CompatibilityMode::TrackedFocus,
+            true
+        ));
+    }
+
+    #[test]
     fn setup_status_explains_restart_and_replacement_authorization_states() {
         let (restart, open_diagnostics) = GuiApp::setup_completion_status(
             &crate::lang::Strings::new(crate::lang::Language::English),
             "WX-GNOME-SESSION-RESTART-001: log out of GNOME and log back in",
             "setup failed".into(),
         );
-        assert!(restart.text().contains("Needs desktop restart"));
+        assert!(restart.text().contains("log out and back in"));
         assert!(!open_diagnostics);
 
         let (permission, open_diagnostics) = GuiApp::setup_completion_status(

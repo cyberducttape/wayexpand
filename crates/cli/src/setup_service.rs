@@ -956,6 +956,28 @@ fn desktop_cli_executable() -> Result<PathBuf> {
     bail!("could not find the installed `wayexpand` CLI to create the session integration")
 }
 
+/// The installed `wayexpand-gui` beside this CLI, preferring a stable
+/// installer symlink (such as `~/.local/bin/wayexpand-gui`) so a login entry
+/// keeps working after an upgrade replaces the versioned directory.
+pub(crate) fn desktop_gui_executable() -> Option<PathBuf> {
+    let running = env::current_exe().ok()?;
+    let running = fs::canonicalize(&running).unwrap_or(running);
+    let sibling = running.parent()?.join("wayexpand-gui");
+    let sibling = fs::canonicalize(&sibling)
+        .ok()
+        .filter(|path| path.is_file())?;
+    let stable = [
+        env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin/wayexpand-gui")),
+        Some(PathBuf::from("/usr/bin/wayexpand-gui")),
+        Some(PathBuf::from("/usr/local/bin/wayexpand-gui")),
+    ];
+    stable
+        .into_iter()
+        .flatten()
+        .find(|candidate| fs::canonicalize(candidate).is_ok_and(|resolved| resolved == sibling))
+        .or(Some(sibling))
+}
+
 fn desktop_exec_quote(value: &str) -> String {
     format!(
         "\"{}\"",

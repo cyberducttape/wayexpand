@@ -675,6 +675,15 @@ struct GuiApp {
     /// its first real-app test is pending.
     setup_unverified_rollback_available: bool,
     gnome_setup_resume_pending: bool,
+    /// Opened by the one-time login entry after setup paused for a GNOME
+    /// logout: continue that setup once, as soon as no other task runs.
+    finish_setup_on_launch: bool,
+    /// Finishing a paused setup: skip the review dialog when nothing new
+    /// needs approval (see `finish_paused_setup_without_review`).
+    finish_paused_setup_requested: bool,
+    /// Setup paused in this run because GNOME needs a fresh login; the first
+    /// run guide shows the logout card instead of "Finish setup".
+    logout_to_finish_setup: bool,
     onboarding_show_troubleshooting: bool,
     language: Language,
     strings: Strings,
@@ -1242,6 +1251,9 @@ impl GuiApp {
             desktop_test_dialog_required,
             setup_unverified_rollback_available: false,
             gnome_setup_resume_pending,
+            finish_setup_on_launch: false,
+            finish_paused_setup_requested: false,
+            logout_to_finish_setup: false,
             onboarding_show_troubleshooting: false,
             language: prefs.language,
             strings,
@@ -1297,6 +1309,7 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
+        self.continue_finish_setup_launch();
         if let Some(capture) = self.screenshot.as_mut() {
             let view = capture.take_view();
             capture.tick(ctx);
@@ -1514,7 +1527,7 @@ fn config_path_argument(argument: Option<String>) -> Result<PathBuf> {
 fn main() -> Result<()> {
     if matches!(env::args().nth(1).as_deref(), Some("--help" | "-h")) {
         println!(
-            "Usage: wayexpand-gui [CONFIG]\n       wayexpand-gui --picker [--copy-only] [CONFIG]\n       wayexpand-gui --form SPEC\n\nNative Wayland settings editor for WayExpand.\n\n--picker     Quick-insert window for searching saved snippets.\n--copy-only  Copy the selected snippet for manual paste; do not request insertion.\n--form       Snippet form window; started by the daemon for snippets with fields."
+            "Usage: wayexpand-gui [CONFIG]\n       wayexpand-gui --finish-setup [CONFIG]\n       wayexpand-gui --picker [--copy-only] [CONFIG]\n       wayexpand-gui --form SPEC\n\nNative Wayland settings editor for WayExpand.\n\n--picker     Quick-insert window for searching saved snippets.\n--copy-only  Copy the selected snippet for manual paste; do not request insertion.\n--form       Snippet form window; started by the daemon for snippets with fields.\n--finish-setup  Continue a GNOME setup paused for logout; started once by a login entry."
         );
         return Ok(());
     }
@@ -1541,7 +1554,8 @@ fn main() -> Result<()> {
         let path = config_path_argument(config)?;
         return picker::run(path, copy_only);
     }
-    let path = config_path_argument(env::args().nth(1))?;
+    let finish_setup = env::args().nth(1).as_deref() == Some(wayexpand_core::FINISH_SETUP_ARGUMENT);
+    let path = config_path_argument(env::args().nth(if finish_setup { 2 } else { 1 }))?;
     // A library that fails to load opens a recovery screen instead of
     // stopping the GUI before its window appears.
     let mut app = match GuiApp::load(path.clone()) {
@@ -1555,6 +1569,7 @@ fn main() -> Result<()> {
     }
     app.ensure_onboarding_test_snippet();
     app.check_unverified_route_trial();
+    app.prepare_finish_setup_launch(finish_setup);
     if app.runtime_unavailable {
         app.status = Status::error(app.strings.background_runtime_unavailable(
             app.clipboard_fallback_allowed(),

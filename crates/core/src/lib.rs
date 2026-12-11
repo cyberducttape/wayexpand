@@ -123,10 +123,12 @@ pub use policy::{
 pub use profiles::{ProfileAssignments, ProfileAssignmentsError};
 pub use session_context::SessionContextReport;
 pub use setup_resume::{
-    clear_gnome_ibus_setup_resume, gnome_ibus_setup_resume_marker_present,
-    gnome_ibus_setup_resume_pending, gnome_ibus_setup_resume_pending_for_session,
-    gnome_ibus_setup_resume_transaction_pending, mark_gnome_ibus_setup_resume,
-    mark_gnome_ibus_setup_resume_detailed, SetupResumeError,
+    clear_gnome_ibus_setup_resume, finish_setup_autostart_installed,
+    gnome_ibus_setup_resume_marker_present, gnome_ibus_setup_resume_pending,
+    gnome_ibus_setup_resume_pending_for_session, gnome_ibus_setup_resume_transaction_pending,
+    install_finish_setup_autostart, mark_gnome_ibus_setup_resume,
+    mark_gnome_ibus_setup_resume_detailed, remove_finish_setup_autostart, SetupResumeError,
+    FINISH_SETUP_ARGUMENT,
 };
 pub use store::{ConfigSnapshot, ConfigStore, ConfigStoreStatus};
 pub use template::{
