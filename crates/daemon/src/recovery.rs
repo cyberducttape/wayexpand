@@ -121,12 +121,19 @@ impl CopyState {
     }
 
     /// An unconfirmed copy whose session has since ended is a failed one.
-    fn settle(&mut self) {
+    /// Returns whether the ended session may have offered the text, read
+    /// after it was seen to end (so it is final) and before its ticket is
+    /// forgotten.
+    #[must_use]
+    fn settle(&mut self) -> bool {
         if let Self::Unconfirmed { op, reason, ticket } = self {
             if ticket.is_done() {
+                let offered = ticket.was_offered();
                 *self = Self::Failed { op: *op, reason };
+                return offered;
             }
         }
+        false
     }
 }
 
@@ -180,9 +187,26 @@ struct Item {
     until: Instant,
     snippet_copy: CopyState,
     trigger_copy: CopyState,
+    /// Sessions of earlier copies replaced by a retry while unconfirmed:
+    /// cancelled, but kept until they are known to have stopped, so a
+    /// discard still waits for them and reports them.
+    retired: Vec<CopyTicket>,
+    /// Some copy of this item's texts may have offered it on the
+    /// clipboard, whether or not that copy is still running. Content-free,
+    /// and kept after the copy's ticket is gone, so a discard can still
+    /// warn that a clipboard manager may hold it.
+    offered_earlier: bool,
 }
 
 impl Item {
+    /// Record whether any copy still tracked has offered the text, before
+    /// its ticket is forgotten.
+    fn note_exposure(&mut self) {
+        if self.pending_tickets().any(|ticket| ticket.was_offered()) {
+            self.offered_earlier = true;
+        }
+    }
+
     fn part(&self, part: Part) -> Option<&ExportableText> {
         match part {
             Part::Snippet => self.snippet.as_ref(),
@@ -196,10 +220,28 @@ impl Item {
         [&self.snippet_copy, &self.trigger_copy]
             .into_iter()
             .filter_map(|state| state.ticket().cloned())
+            .chain(self.retired.iter().cloned())
+    }
+
+    /// Settle both copy states and forget retired sessions that ended.
+    /// Exposure of a ticket being forgotten is read only after it is seen
+    /// to be done, when its stage can no longer change.
+    fn settle(&mut self) {
+        let mut offered = self.snippet_copy.settle();
+        offered |= self.trigger_copy.settle();
+        self.retired.retain(|ticket| {
+            if !ticket.is_done() {
+                return true;
+            }
+            offered |= ticket.was_offered();
+            false
+        });
+        self.offered_earlier |= offered;
     }
 
     /// Drop one text, returning its pending export's ticket, if any.
     fn drop_part(&mut self, part: Part) -> Option<CopyTicket> {
+        self.note_exposure();
         match part {
             Part::Snippet => self.snippet = None,
             Part::Trigger => self.trigger = None,
@@ -230,6 +272,16 @@ struct Store {
 }
 
 impl Store {
+    /// Copies of texts that are no longer held: cancelled now, while the
+    /// text is dropped (cancelling never blocks), and handed to the sweeper
+    /// only to wait for them to confirm stopping.
+    fn retire(&mut self, tickets: impl IntoIterator<Item = CopyTicket>) {
+        for ticket in tickets {
+            crate::clipboard::cancel_copy(&ticket);
+            self.to_withdraw.push(ticket);
+        }
+    }
+
     fn expire(&mut self, now: Instant) {
         let mut withdraw = Vec::new();
         self.items.retain(|item| {
@@ -239,28 +291,43 @@ impl Store {
             }
             keep
         });
-        self.to_withdraw.extend(withdraw);
+        self.retire(withdraw);
     }
 
     /// Wipe every text whose class `allowed` no longer permits to export.
     fn retain_allowed(&mut self, allowed: &dyn Fn(ClipboardContentClass) -> bool) {
+        let mut dropped = Vec::new();
         for item in &mut self.items {
             if item
                 .snippet
                 .as_ref()
                 .is_some_and(|text| !allowed(text.class))
             {
-                self.to_withdraw.extend(item.drop_part(Part::Snippet));
+                dropped.extend(item.drop_part(Part::Snippet));
             }
             if item
                 .trigger
                 .as_ref()
                 .is_some_and(|text| !allowed(text.class))
             {
-                self.to_withdraw.extend(item.drop_part(Part::Trigger));
+                dropped.extend(item.drop_part(Part::Trigger));
             }
         }
-        self.items.retain(|item| !item.is_empty());
+        self.retire(dropped);
+        self.remove_empty();
+    }
+
+    /// Remove items that hold no text; their retired sessions, still
+    /// unconfirmed, go to the sweeper.
+    fn remove_empty(&mut self) {
+        let mut retired = Vec::new();
+        self.items.retain_mut(|item| {
+            if item.is_empty() {
+                retired.append(&mut item.retired);
+            }
+            !item.is_empty()
+        });
+        self.retire(retired);
     }
 
     fn next_expiry(&self) -> Option<Instant> {
@@ -283,7 +350,8 @@ impl Store {
         let id = self.next_id;
         while self.items.len() >= MAX_ITEMS {
             if let Some(oldest) = self.items.pop_front() {
-                self.to_withdraw.extend(oldest.pending_tickets());
+                let tickets: Vec<_> = oldest.pending_tickets().collect();
+                self.retire(tickets);
             }
         }
         self.items.push_back(Item {
@@ -295,6 +363,8 @@ impl Store {
             until: now + window,
             snippet_copy: CopyState::Idle,
             trigger_copy: CopyState::Idle,
+            retired: Vec::new(),
+            offered_earlier: false,
         });
         Some(id)
     }
@@ -523,14 +593,16 @@ pub(crate) fn begin_copy(id: u64, part: Part, ticket: CopyTicket) -> CopyStart {
     if item.part(part).is_none() {
         return CopyStart::Gone;
     }
-    let state = item.copy_state_mut(part);
-    state.settle();
-    match state {
+    item.settle();
+    match item.copy_state_mut(part) {
         CopyState::Pending { op, .. } => return CopyStart::AlreadyPending(*op),
         // Retrying while an earlier session may still be running: stop
-        // that one first (cancelling never blocks), so two never race.
+        // that one first (cancelling never blocks), and keep its ticket
+        // until it is known to have stopped, so it is never lost track of.
         CopyState::Unconfirmed { ticket, .. } => {
-            let _ = crate::clipboard::withdraw_copy(ticket, Duration::ZERO);
+            let ticket = ticket.clone();
+            crate::clipboard::cancel_copy(&ticket);
+            item.retired.push(ticket);
         }
         CopyState::Idle | CopyState::Failed { .. } => {}
     }
@@ -556,6 +628,7 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
     {
         return false;
     }
+    item.note_exposure();
     match outcome {
         Ok(()) => {
             match part {
@@ -563,19 +636,26 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
                 Part::Trigger => item.trigger = None,
             }
             *item.copy_state_mut(part) = CopyState::Idle;
-            store.items.retain(|item| !item.is_empty());
+            store.remove_empty();
         }
         Err(reason) => {
-            let state = item.copy_state_mut(part);
-            *state = match std::mem::take(state) {
+            let (next, offered) = match std::mem::take(item.copy_state_mut(part)) {
                 // No result is not proof the session stopped: keep its
                 // ticket until it is known to have ended.
                 CopyState::Pending {
                     ticket: Some(ticket),
                     ..
-                } if !ticket.is_done() => CopyState::Unconfirmed { op, reason, ticket },
-                _ => CopyState::Failed { op, reason },
+                } if !ticket.is_done() => (CopyState::Unconfirmed { op, reason, ticket }, false),
+                // Ended: its exposure is final now, read before the ticket
+                // is forgotten.
+                CopyState::Pending {
+                    ticket: Some(ticket),
+                    ..
+                } => (CopyState::Failed { op, reason }, ticket.was_offered()),
+                _ => (CopyState::Failed { op, reason }, false),
             };
+            *item.copy_state_mut(part) = next;
+            item.offered_earlier |= offered;
         }
     }
     true
@@ -584,18 +664,36 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
 /// Wipe item `id`, or every item when `id` is `None`. Discarding means
 /// cancel and erase: returns how many items were removed and the tickets of
 /// their pending exports, which the caller must withdraw.
-pub(crate) fn discard(id: Option<u64>) -> (usize, Vec<CopyTicket>) {
+pub(crate) fn discard(id: Option<u64>) -> Discarded {
     let mut store = store();
     let before = store.items.len();
     let mut tickets = Vec::new();
-    store.items.retain(|item| {
+    let mut offered_earlier = 0;
+    store.items.retain_mut(|item| {
         let remove = id.is_none_or(|id| item.id == id);
         if remove {
+            item.note_exposure();
+            offered_earlier += usize::from(item.offered_earlier);
             tickets.extend(item.pending_tickets());
         }
         !remove
     });
-    (before - store.items.len(), tickets)
+    Discarded {
+        items: before - store.items.len(),
+        tickets,
+        offered_earlier,
+    }
+}
+
+/// What [`discard`] removed.
+#[derive(Debug)]
+pub(crate) struct Discarded {
+    pub(crate) items: usize,
+    /// Copies that may still be running; the caller must withdraw them.
+    pub(crate) tickets: Vec<CopyTicket>,
+    /// Discarded items whose text some copy may have offered on the
+    /// clipboard at any time, including copies that have since ended.
+    pub(crate) offered_earlier: usize,
 }
 
 /// What is held, without any text: IDs, reasons, which parts, and ages.
@@ -603,8 +701,7 @@ pub(crate) fn status_json(now: Instant) -> serde_json::Value {
     let mut store = store();
     store.expire(now);
     for item in &mut store.items {
-        item.snippet_copy.settle();
-        item.trigger_copy.settle();
+        item.settle();
     }
     let items = store
         .items
@@ -868,10 +965,10 @@ mod tests {
             reason: "not confirmed",
             ticket: running.clone(),
         };
-        state.settle();
+        assert!(!state.settle());
         assert_eq!(state.as_str(), "unconfirmed");
         running.finish_for_test();
-        state.settle();
+        assert!(!state.settle(), "it never offered the text");
         assert_eq!(
             state,
             CopyState::Failed {
@@ -879,6 +976,152 @@ mod tests {
                 reason: "not confirmed"
             }
         );
+    }
+
+    // WE-1211-18: a copy of a text that expires, is evicted or is no longer
+    // allowed is cancelled right then, not when the sweeper gets to it;
+    // the sweeper only waits for confirmation.
+    #[test]
+    fn dropping_a_text_cancels_its_copy_at_once() {
+        let now = Instant::now();
+        for drop_it in [
+            &(|store: &mut Store| store.expire(now + RECOVERY_WINDOW)) as &dyn Fn(&mut Store),
+            &|store: &mut Store| store.retain_allowed(&|_| false),
+            &|store: &mut Store| {
+                for _ in 0..MAX_ITEMS {
+                    store.record("character", text("newer"), None, now, RECOVERY_WINDOW);
+                }
+            },
+        ] {
+            let mut store = Store::default();
+            store
+                .record("character", text("secret"), None, now, RECOVERY_WINDOW)
+                .unwrap();
+            let running = ticket();
+            store.items[0].snippet_copy = CopyState::Pending {
+                op: 1,
+                ticket: Some(running.clone()),
+            };
+            drop_it(&mut store);
+            assert!(running.is_cancelled_for_test(), "cancelled with the text");
+            assert_eq!(
+                store.to_withdraw,
+                vec![running],
+                "confirmation is left to the sweeper"
+            );
+        }
+    }
+
+    // WE-1211-15: retrying an unconfirmed copy cancels the earlier session
+    // and keeps its ticket; a discard right after, with that session still
+    // stalled, withdraws and reports both.
+    #[test]
+    fn a_retry_keeps_the_unconfirmed_session_for_discard() {
+        let _guard = global_store_test_lock();
+        clear_for_test();
+        let now = Instant::now();
+        let id = record("character", text("secret"), None, now).unwrap();
+        let stalled = ticket();
+        let CopyStart::Started(first) = begin_copy(id, Part::Snippet, stalled.clone()) else {
+            panic!("a copy should start");
+        };
+        assert!(finish_copy(id, Part::Snippet, first, Err("not confirmed")));
+        let retry = ticket();
+        assert!(matches!(
+            begin_copy(id, Part::Snippet, retry.clone()),
+            CopyStart::Started(_)
+        ));
+        assert!(stalled.is_cancelled_for_test());
+        let Discarded {
+            items: discarded,
+            tickets,
+            ..
+        } = discard(Some(id));
+        assert_eq!(discarded, 1);
+        assert_eq!(tickets.len(), 2, "the retired session is not lost");
+        assert!(tickets.contains(&stalled) && tickets.contains(&retry));
+        let summary = crate::clipboard::withdraw_all(&tickets, Duration::ZERO);
+        assert_eq!(summary.unconfirmed, 2);
+
+        // A retired session that ended is forgotten.
+        let id = record("character", text("again"), None, now).unwrap();
+        let ended = ticket();
+        let CopyStart::Started(op) = begin_copy(id, Part::Snippet, ended.clone()) else {
+            panic!("a copy should start");
+        };
+        assert!(finish_copy(id, Part::Snippet, op, Err("not confirmed")));
+        assert!(matches!(
+            begin_copy(id, Part::Snippet, CopyTicket::finished_for_test()),
+            CopyStart::Started(_)
+        ));
+        ended.finish_for_test();
+        let _ = status_json(now);
+        let tickets = discard(Some(id)).tickets;
+        assert!(!tickets.contains(&ended), "{tickets:?}");
+        clear_for_test();
+    }
+
+    // WE-1211-21: a copy that offered the text and then ended is still
+    // reported by a later discard, though its ticket is gone.
+    #[test]
+    fn a_discard_reports_texts_offered_by_copies_that_ended() {
+        let _guard = global_store_test_lock();
+        clear_for_test();
+        let now = Instant::now();
+        let id = record("character", text("secret"), None, now).unwrap();
+        let exposed = ticket();
+        let CopyStart::Started(op) = begin_copy(id, Part::Snippet, exposed.clone()) else {
+            panic!("a copy should start");
+        };
+        exposed.offer_for_test();
+        assert!(finish_copy(id, Part::Snippet, op, Err("not confirmed")));
+        assert!(matches!(
+            begin_copy(id, Part::Snippet, CopyTicket::finished_for_test()),
+            CopyStart::Started(_)
+        ));
+        exposed.finish_for_test();
+        let _ = status_json(now);
+        let discarded = discard(Some(id));
+        assert!(
+            !discarded.tickets.contains(&exposed),
+            "its ticket was pruned"
+        );
+        assert_eq!(discarded.offered_earlier, 1, "but not its exposure");
+
+        let id = record("character", text("never offered"), None, now).unwrap();
+        assert_eq!(discard(Some(id)).offered_earlier, 0);
+        clear_for_test();
+    }
+
+    // WE-1211-26: a session that offers the text and ends just before its
+    // ticket is settled is still recorded: exposure is read after it is
+    // seen to be done, for active, retired and failed-on-completion copies.
+    #[test]
+    fn exposure_is_read_after_completion_before_the_ticket_is_forgotten() {
+        let late = ticket();
+        let mut state = CopyState::Unconfirmed {
+            op: 1,
+            reason: "not confirmed",
+            ticket: late.clone(),
+        };
+        late.offer_for_test();
+        late.finish_for_test();
+        assert!(state.settle(), "offered, then ended: counted");
+
+        let mut store = Store::default();
+        let now = Instant::now();
+        store
+            .record("character", text("secret"), None, now, RECOVERY_WINDOW)
+            .unwrap();
+        let retired = ticket();
+        store.items[0].retired.push(retired.clone());
+        store.items[0].settle();
+        assert!(!store.items[0].offered_earlier);
+        retired.offer_for_test();
+        retired.finish_for_test();
+        store.items[0].settle();
+        assert!(store.items[0].retired.is_empty());
+        assert!(store.items[0].offered_earlier, "retired, offered, ended");
     }
 
     // The store is process-global; one test exercises it end to end so
@@ -1004,8 +1247,8 @@ mod tests {
         );
         let kept = record("too-long", text("kept"), None, now).unwrap();
         record("too-long", text("other"), None, now).unwrap();
-        assert_eq!(discard(Some(kept)).0, 1);
-        assert_eq!(discard(None).0, 1);
+        assert_eq!(discard(Some(kept)).items, 1);
+        assert_eq!(discard(None).items, 1);
         assert_eq!(
             get(None, Part::Snippet, now).unwrap_err(),
             LookupError::NotFound

@@ -6558,6 +6558,35 @@ fn snippet_recovery_discards_report_their_outcome_and_name_the_service_run() {
         app.status.text(),
         app.strings.snippet_recovery_discard_offered()
     );
+    // WE-1211-17: both warnings at once, and nothing discarded is not a
+    // success.
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(
+            serde_json::json!({"copies_unconfirmed": 1, "copies_already_offered": 1}),
+        )),
+    );
+    let text = app.status.text().to_owned();
+    assert!(text.contains(&app.strings.snippet_recovery_discard_unconfirmed(1)));
+    assert!(text.contains(app.strings.snippet_recovery_discard_offered()));
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(serde_json::json!({"discarded": 0}))),
+    );
+    assert!(!app.status.is_success());
+    assert_eq!(
+        app.status.text(),
+        app.strings.snippet_recovery_discard_none()
+    );
+    // WE-1211-21: a copy that ended before the discard still warns.
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(serde_json::json!({"texts_offered_earlier": 1}))),
+    );
+    assert_eq!(
+        app.status.text(),
+        app.strings.snippet_recovery_discard_offered()
+    );
     app.finish_recovery(
         "recovery-discard 1 instance=run-a",
         Ok(discard(serde_json::json!({"copies_unconfirmed": 2}))),

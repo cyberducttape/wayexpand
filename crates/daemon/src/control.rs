@@ -942,17 +942,21 @@ fn recovery_request(command: &str) -> Option<String> {
                         "copies_withdrawn": 0,
                         "copies_unconfirmed": 0,
                         "copies_already_offered": 0,
+                        "texts_offered_earlier": 0,
                         "error": "stale-instance",
                     })
                 ));
             }
-            let (discarded, tickets) = crate::recovery::discard(id);
-            let summary = crate::clipboard::withdraw_all(&tickets, crate::recovery::WITHDRAW_WAIT);
+            let discarded = crate::recovery::discard(id);
+            let summary =
+                crate::clipboard::withdraw_all(&discarded.tickets, crate::recovery::WITHDRAW_WAIT);
             serde_json::json!({
-                "discarded": discarded,
+                "discarded": discarded.items,
                 "copies_withdrawn": summary.withdrawn,
                 "copies_unconfirmed": summary.unconfirmed,
                 "copies_already_offered": summary.offered,
+                // Includes copies that ended before the discard.
+                "texts_offered_earlier": discarded.offered_earlier,
             })
         }
         _ => return Some("{\"error\":\"usage\"}\n".to_owned()),

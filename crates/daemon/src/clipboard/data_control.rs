@@ -738,17 +738,29 @@ pub(super) fn copy_session(
     for mime_type in TEXT_TYPES {
         source.offer(mime_type.to_owned());
     }
-    // Decided atomically with a withdrawal: one that came in while the
-    // device was opening keeps the text off the clipboard, and one that
-    // comes after this point is told the text was offered.
-    if !abort.try_offer() {
+    // Publication is decided against withdrawal atomically: one that came
+    // first keeps the request from ever being sent; one that comes while it
+    // is being written does not wait, and is told the text may have been
+    // offered. A write that fails part-way leaves the submission uncertain.
+    if !abort.publish(|| {
+        device.set_selection(Some(&source));
+        match connection.flush() {
+            Ok(()) => true,
+            // Buffered whole; the next flush (the sync below) sends it.
+            Err(wayland_client::backend::WaylandError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                true
+            }
+            Err(_) => false,
+        }
+    }) {
         source.destroy();
         device.destroy();
         manager.destroy();
         let _ = connection.flush();
         return Ok(());
     }
-    device.set_selection(Some(&source));
     if !sync_offer_events(
         &connection,
         &mut queue,
@@ -783,6 +795,20 @@ pub(super) fn copy_session(
         manager.destroy();
         let _ = connection.flush();
         return Err("clipboard ownership was not retained");
+    }
+    // Success is reported only if ownership is claimed before any
+    // withdrawal; a withdrawal after the claim knows the text was on the
+    // clipboard.
+    if !abort.claim_ownership() {
+        source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return if abort.is_cancelled() {
+            Ok(())
+        } else {
+            Err("the clipboard selection could not be submitted cleanly")
+        };
     }
     let _ = result.try_send(super::CopyResult::Copied);
     loop {

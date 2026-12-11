@@ -228,10 +228,10 @@ pub(crate) const COMMANDS: &[Command] = &[
     // Troubleshooting
     command("recovery", Troubleshoot, "Copy back a refused snippet or erased trigger", &[
         "recovery status [--json]",
-        "recovery copy-snippet|copy-trigger [--id N] [--json]",
-        "recovery discard (--id N | --all) [--json]",
+        "recovery copy-snippet|copy-trigger [--id N] [--instance TOKEN] [--json]",
+        "recovery discard (--id N | --all) [--instance TOKEN] [--json]",
     ])
-    .details("When a snippet is refused, or output stops after the trigger may have been erased, the running service keeps the snippet (and the erased trigger) for 10 minutes, at most 3 at a time, in memory only. This works even when refusal notifications are off or were dismissed. copy-* puts the text on the clipboard and prints nothing; the text is removed only after the clipboard confirms the copy, so a failed copy can be retried.")
+    .details("When a snippet is refused, or output stops after the trigger may have been erased, the running service keeps the snippet (and the erased trigger) for 10 minutes, at most 3 at a time, in memory only. This works even when refusal notifications are off or were dismissed. copy-* puts the text on the clipboard and prints nothing; the text is removed only after the clipboard confirms the copy, so a failed copy can be retried. IDs start again at 1 when the service restarts: pass --instance with the `instance` that status reports, and a copy or discard is refused instead of reaching a different item.")
     .examples(&[("wayexpand recovery copy-trigger", "Restore the trigger an interrupted expansion erased")])
     .advanced(),
     command("why", Troubleshoot, "Find the likely cause and next step for a missed trigger", &["why [--json]"])

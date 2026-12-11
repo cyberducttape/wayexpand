@@ -31,6 +31,10 @@ impl Snapshot {
     }
 
     pub(crate) fn register_and_activate(rollback_snapshot: &mut Option<Snapshot>) -> Result<()> {
+        // An extension too old to switch sources safely is refused before
+        // anything is written, with the log-in-again advice in the error.
+        wayexpand_backend_gnome_window::check_input_source_switching()
+            .context("WayExpand cannot switch GNOME input sources yet")?;
         // Capture immediately before writing. The session may have switched
         // layouts or input sources while setup was refreshing IBus.
         *rollback_snapshot = Some(

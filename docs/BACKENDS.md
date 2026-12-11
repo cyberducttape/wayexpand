@@ -525,6 +525,19 @@ Wayland loads a newly installed extension at the next login, which setup and
 `gnome-e2e`) runs the extension and tracker in a private, headless GNOME
 Shell.
 
+When setup switches GNOME's input source (for the IBus route), it asks the
+extension to activate it. An extension that speaks the input-source switch
+protocol (`InputSourceSwitchProtocol` 1, shipped with this release) is given
+an absolute deadline, fixed when the activation starts, after which Shell
+activates nothing. Every request goes to the unique bus name of the Shell
+WayExpand verified, not to `org.gnome.Shell`. An older extension, still
+loaded in a session that has not logged in again since an upgrade, offers
+only an unconditional activation that Shell could still perform after
+WayExpand stopped waiting. WayExpand therefore refuses to switch the source
+through it, before requesting anything, and says to log out and back in so
+the installed extension is loaded. `wayexpand doctor` also reports a loaded
+extension that does not match the installed one.
+
 ## uinput output (opt-in)
 
 WayExpand can use Linux `/dev/uinput` as an output-only virtual keyboard by

@@ -122,6 +122,7 @@ snippet_recovery_stale = "The service restarted since this list was shown, so no
 snippet_recovery_discarded = "Discarded."
 snippet_recovery_discard_unconfirmed = "Discarded, but {count} clipboard copy request(s) did not confirm stopping. They will not offer the text from now on; check your clipboard."
 snippet_recovery_discard_offered = "Discarded. The text had already been offered on the clipboard, so a clipboard manager may have kept a copy, which WayExpand cannot erase."
+snippet_recovery_discard_none = "Nothing was discarded: that item is no longer held."
 trace_progress = "Confirmed output progress: {erased} erased, {inserted} inserted units"
 cursor_placement = "Cursor placement: character {position}"
 template_error = "Template error: {error}"

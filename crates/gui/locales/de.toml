@@ -119,6 +119,7 @@ snippet_recovery_stale = "Der Dienst wurde neu gestartet, seit diese Liste angez
 snippet_recovery_discarded = "Verworfen."
 snippet_recovery_discard_unconfirmed = "Verworfen, aber {count} Kopiervorgang/-vorgänge haben das Beenden nicht bestätigt. Sie bieten den Text ab jetzt nicht mehr an; prüfen Sie Ihre Zwischenablage."
 snippet_recovery_discard_offered = "Verworfen. Der Text wurde bereits in der Zwischenablage angeboten; ein Zwischenablage-Manager hat eventuell eine Kopie behalten, die WayExpand nicht löschen kann."
+snippet_recovery_discard_none = "Nichts wurde verworfen: Dieser Eintrag wird nicht mehr aufbewahrt."
 trace_progress = "Bestätigter Ausgabefortschritt: {erased} gelöscht, {inserted} eingefügte Einheiten"
 cursor_placement = "Cursorposition: Zeichen {position}"
 template_error = "Vorlagenfehler: {error}"

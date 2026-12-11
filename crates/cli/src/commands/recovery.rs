@@ -8,18 +8,34 @@ use super::Args;
 use crate::errors::{classified_error, CliErrorKind};
 use crate::*;
 
-const USAGE: &str = "usage: wayexpand recovery status [--json] | copy-snippet [--id N] [--json] | copy-trigger [--id N] [--json] | discard (--id N | --all) [--json]";
+const USAGE: &str = "usage: wayexpand recovery status [--json] | copy-snippet [--id N] [--instance TOKEN] [--json] | copy-trigger [--id N] [--instance TOKEN] [--json] | discard (--id N | --all) [--instance TOKEN] [--json]";
+
+/// Why a request that named a daemon run was refused.
+const STALE_INSTANCE: &str = "the daemon restarted since that item list was read (its --instance no longer matches), so nothing was changed; run `wayexpand recovery status` again and use the new IDs and instance";
 
 pub(crate) fn recovery_command(mut args: Args) -> Result<()> {
     let action = args.next().ok_or_else(|| usage_error(USAGE))?;
     let options = parse_options(args.collect())?;
     let request = match (action.as_str(), options.id, options.all) {
-        ("status", None, false) => "recovery-status".to_owned(),
+        ("status", None, false) if options.instance.is_none() => "recovery-status".to_owned(),
         ("copy-snippet", id, false) => copy_request("snippet", id),
         ("copy-trigger", id, false) => copy_request("trigger", id),
         ("discard", Some(id), false) => format!("recovery-discard {id}"),
         ("discard", None, true) => "recovery-discard".to_owned(),
         _ => usage_bail!("{USAGE}"),
+    };
+    if options.id.is_some() && options.instance.is_none() {
+        // Still accepted, for existing scripts; a later major release may
+        // require it.
+        eprintln!(
+            "warning: --id without --instance acts on whichever item has that ID now; IDs start again at 1 when the daemon restarts. Pass the `instance` from `wayexpand recovery status --json`."
+        );
+    }
+    // Fences the request to the daemon run the IDs came from: IDs start
+    // again at 1 after a restart.
+    let request = match &options.instance {
+        Some(instance) => format!("{request} instance={instance}"),
+        None => request,
     };
     let response = wayexpand_core::DaemonClient::from_environment()
         .and_then(|client| client.request(&request))
@@ -29,6 +45,12 @@ pub(crate) fn recovery_command(mut args: Args) -> Result<()> {
             "the running daemon does not support `wayexpand recovery`; restart it after upgrading",
         )
     })?;
+    if value["error"] == "stale-instance" {
+        if options.json {
+            println!("{value}");
+        }
+        return Err(classified_error(CliErrorKind::Operational, STALE_INSTANCE));
+    }
     if value.get("error").is_some() {
         return Err(daemon_error(
             "the running daemon rejected the recovery request; restart it after upgrading",
@@ -46,6 +68,7 @@ struct Options {
     id: Option<u64>,
     all: bool,
     json: bool,
+    instance: Option<String>,
 }
 
 fn parse_options(args: Vec<String>) -> Result<Options> {
@@ -53,6 +76,7 @@ fn parse_options(args: Vec<String>) -> Result<Options> {
         id: None,
         all: false,
         json: false,
+        instance: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -66,6 +90,17 @@ fn parse_options(args: Vec<String>) -> Result<Options> {
                     .filter(|id| *id > 0)
                     .ok_or_else(|| usage_error(USAGE))?;
                 options.id = Some(id);
+            }
+            "--instance" => {
+                // The token `recovery status --json` reports as `instance`.
+                let instance = args
+                    .next()
+                    .filter(|value| {
+                        (1..=64).contains(&value.len())
+                            && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })
+                    .ok_or_else(|| usage_error(USAGE))?;
+                options.instance = Some(instance);
             }
             _ => usage_bail!("{USAGE}"),
         }
@@ -176,6 +211,11 @@ fn print_human(action: &str, value: &serde_json::Value) {
             println!(
                 "Copy with `wayexpand recovery copy-snippet` or `copy-trigger` (newest first, or --id N). Kept in memory only, never on disk."
             );
+            if let Some(instance) = value["instance"].as_str() {
+                println!(
+                    "These IDs belong to this daemon run; add `--instance {instance}` so a copy or discard is refused if the daemon restarted since."
+                );
+            }
         }
         "discard" => {
             println!("Discarded {} item(s).", value["discarded"]);
@@ -187,9 +227,11 @@ fn print_human(action: &str, value: &serde_json::Value) {
                     "{unconfirmed} clipboard copy(ies) could not be confirmed as stopped; check your clipboard."
                 );
             }
-            if let Some(offered) = value["copies_already_offered"].as_u64().filter(|n| *n > 0) {
+            let offered = value["copies_already_offered"].as_u64().unwrap_or(0);
+            let earlier = value["texts_offered_earlier"].as_u64().unwrap_or(0);
+            if offered > 0 || earlier > 0 {
                 println!(
-                    "{offered} of them had already offered the text on the clipboard: a clipboard manager may have kept a copy, which WayExpand cannot erase."
+                    "The text had already been offered on the clipboard (by a copy stopped now or one that ended earlier): a clipboard manager may have kept a copy, which WayExpand cannot erase."
                 );
             }
         }
@@ -236,6 +278,20 @@ mod tests {
         );
         assert_eq!(copy_request("trigger", Some(2)), "recovery-copy trigger 2");
         assert_eq!(copy_request("snippet", None), "recovery-copy snippet");
+    }
+
+    // WE-1211-16: scripts can fence copy and discard to the daemon run
+    // their IDs came from.
+    #[test]
+    fn instance_tokens_are_validated() {
+        let parse = |args: &[&str]| parse_options(args.iter().map(|arg| arg.to_string()).collect());
+        let options = parse(&["--id", "1", "--instance", "0a1b2c"]).unwrap();
+        assert_eq!(options.instance.as_deref(), Some("0a1b2c"));
+        assert!(parse(&["--instance"]).is_err());
+        assert!(parse(&["--instance", ""]).is_err());
+        assert!(parse(&["--instance", "a b"]).is_err());
+        assert!(parse(&["--instance", "x=1"]).is_err());
+        assert!(parse(&["--instance", &"a".repeat(65)]).is_err());
     }
 
     #[test]
