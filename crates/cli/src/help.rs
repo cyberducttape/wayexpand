@@ -226,6 +226,14 @@ pub(crate) const COMMANDS: &[Command] = &[
     command("upgrade", Service, "Finish, check or roll back a staged upgrade", &["upgrade --check|--apply|--rollback [--json]"]),
     command("upgrade-status", Service, "Check whether the running service matches this CLI", &["upgrade-status [--json]"]).advanced(),
     // Troubleshooting
+    command("recovery", Troubleshoot, "Copy back a refused snippet or erased trigger", &[
+        "recovery status [--json]",
+        "recovery copy-snippet|copy-trigger [--id N] [--json]",
+        "recovery discard (--id N | --all) [--json]",
+    ])
+    .details("When a snippet is refused, or output stops after the trigger may have been erased, the running service keeps the snippet (and the erased trigger) for 10 minutes, at most 3 at a time, in memory only. This works even when refusal notifications are off or were dismissed. copy-* puts the text on the clipboard and prints nothing; the text is removed only after the clipboard confirms the copy, so a failed copy can be retried.")
+    .examples(&[("wayexpand recovery copy-trigger", "Restore the trigger an interrupted expansion erased")])
+    .advanced(),
     command("why", Troubleshoot, "Find the likely cause and next step for a missed trigger", &["why [--json]"])
         .details("Reports one likely cause and one suggested next action from the running service and IBus engine's content-free status. It explains whether matching is on, whether typing arrives, and what happened to recent expansions. No typed text is recorded or shown.")
         .examples(&[("wayexpand why", "Type a trigger that did not expand, then run this")]),
@@ -639,8 +647,9 @@ mod tests {
                 assert!(line.chars().count() <= WIDTH, "too wide: {line:?}");
             }
         }
-        // One terminal screen.
-        assert!(plain_main_help("1.3.5", false).lines().count() <= 48);
+        // One terminal screen. 49 since `recovery` joined the advanced
+        // list and wrapped it onto one more line.
+        assert!(plain_main_help("1.3.5", false).lines().count() <= 49);
     }
 
     #[test]

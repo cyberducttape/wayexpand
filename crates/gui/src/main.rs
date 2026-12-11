@@ -577,6 +577,17 @@ struct GuiApp {
     diagnostics_sender: Option<SyncSender<runtime::Request>>,
     runtime_sender: Option<SyncSender<runtime::Request>>,
     runtime_receiver: Option<mpsc::Receiver<runtime::Completion>>,
+    /// Items the service keeps for `wayexpand recovery`, without text.
+    recovery_items: Vec<serde_json::Value>,
+    /// Why this session can never copy recovery text, from `recovery-status`.
+    recovery_export_unavailable: Option<String>,
+    /// Why the clipboard is unreachable right now (copies may still work later).
+    recovery_export_temporary: Option<String>,
+    /// When to ask the service again while a copy is pending.
+    recovery_refresh_at: Option<Instant>,
+    /// When the last `recovery-status` arrived: item lifetimes count down
+    /// from it on the local monotonic clock.
+    recovery_status_at: Option<Instant>,
     diagnostics_running: bool,
     diagnostics_checked_at: Option<Instant>,
     pending_control: usize,
@@ -1153,6 +1164,11 @@ impl GuiApp {
             diagnostics_sender: None,
             runtime_sender: None,
             runtime_receiver: None,
+            recovery_items: Vec::new(),
+            recovery_export_unavailable: None,
+            recovery_export_temporary: None,
+            recovery_refresh_at: None,
+            recovery_status_at: None,
             diagnostics_running: false,
             diagnostics_checked_at: None,
             pending_control: 0,

@@ -889,6 +889,15 @@ pub trait TextInjector: Send {
     fn preflight_text(&mut self, _text: &str) -> Result<(), InjectorError> {
         Ok(())
     }
+    /// [`TextInjector::preflight_text`] with a typed reason, for delivery
+    /// planning: only a [`PreflightRefusal::RouteSolvable`] refusal may be
+    /// answered by delivering the text another way (clipboard paste). The
+    /// default classifies only by `retryable`, so a backend that does not
+    /// classify its own refusals never has one rerouted.
+    fn preflight_route(&mut self, text: &str) -> Result<(), PreflightFailure> {
+        self.preflight_text(text)
+            .map_err(PreflightFailure::unclassified)
+    }
     /// Install a check for backends that type over time. They must call it
     /// before each synthesized character and stop with a non-retryable error
     /// when it fails. Backends that write in one burst may ignore it.
@@ -1027,6 +1036,10 @@ impl<T: TextInjector + ?Sized> TextInjector for Box<T> {
         (**self).preflight_text(text)
     }
 
+    fn preflight_route(&mut self, text: &str) -> Result<(), PreflightFailure> {
+        (**self).preflight_route(text)
+    }
+
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
         (**self).set_output_checkpoint(checkpoint)
     }
@@ -1090,6 +1103,59 @@ pub struct InjectorError {
     /// lets the daemon distinguish a lost compositor/session from invalid
     /// expansion data that must not be retried indefinitely.
     pub retryable: bool,
+}
+
+/// Why a backend's preflight refused a replacement text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightRefusal {
+    /// The text itself is the problem and another delivery route can carry
+    /// it: a character the active layout cannot type, text over the
+    /// keystroke limit, or control characters such as line breaks.
+    RouteSolvable,
+    /// A physical modifier is held. Typing now would corrupt the output;
+    /// another route would not fix that either. Refuse, or retry later.
+    ModifierHeld,
+    /// The backend's connection or session is gone; reconnect.
+    Disconnected,
+    /// Focus changed, the layout is unavailable, policy forbids it, or the
+    /// backend did not classify the refusal: refuse.
+    Refuse,
+}
+
+/// A typed preflight refusal; `error` is what the user and logs see.
+#[derive(Debug, Clone)]
+pub struct PreflightFailure {
+    pub refusal: PreflightRefusal,
+    pub error: InjectorError,
+}
+
+impl PreflightFailure {
+    pub fn new(refusal: PreflightRefusal, error: InjectorError) -> Self {
+        Self { refusal, error }
+    }
+
+    /// A refusal the backend did not classify: transport failures reconnect,
+    /// everything else is refused, never rerouted.
+    pub fn unclassified(error: InjectorError) -> Self {
+        let refusal = if error.retryable {
+            PreflightRefusal::Disconnected
+        } else {
+            PreflightRefusal::Refuse
+        };
+        Self { refusal, error }
+    }
+}
+
+impl From<InjectorError> for PreflightFailure {
+    fn from(error: InjectorError) -> Self {
+        Self::unclassified(error)
+    }
+}
+
+impl From<PreflightFailure> for InjectorError {
+    fn from(failure: PreflightFailure) -> Self {
+        failure.error
+    }
 }
 
 /// Classifies an injector failure for the daemon's recovery policy.

@@ -412,12 +412,108 @@ fn preparation_timeout_outcome(mutation_started: bool) -> PasteOutcome {
     })
 }
 
+/// Whether a user-requested copy can work in this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopySupport {
+    Available,
+    /// Not now (the compositor did not answer, the display could not be
+    /// reached), but it may work later: asked again next time.
+    TemporarilyUnavailable(&'static str),
+    /// Never in this session: there is no Wayland display, or the
+    /// compositor does not offer `ext-data-control-v1` (GNOME's Mutter).
+    Unsupported(&'static str),
+}
+
+impl CopySupport {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::TemporarilyUnavailable(_) => "temporarily-unavailable",
+            Self::Unsupported(_) => "unsupported",
+        }
+    }
+
+    pub(crate) fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Available => None,
+            Self::TemporarilyUnavailable(reason) | Self::Unsupported(reason) => Some(reason),
+        }
+    }
+
+    fn from_probe(result: Result<(), &'static str>) -> Self {
+        match result {
+            Ok(()) => Self::Available,
+            Err(reason @ (data_control::NO_DATA_CONTROL | data_control::NO_WAYLAND_DISPLAY)) => {
+                Self::Unsupported(reason)
+            }
+            Err(reason) => Self::TemporarilyUnavailable(reason),
+        }
+    }
+}
+
+/// Probe whether a copy can work. A definite answer (available, or
+/// unsupported) is kept for the life of the process, because the compositor
+/// cannot gain or lose the protocol later; a temporary failure is asked
+/// again next time. Blocks for up to half a second when it probes: never
+/// call it on the output path.
+pub(crate) fn copy_support() -> CopySupport {
+    static KNOWN: std::sync::OnceLock<CopySupport> = std::sync::OnceLock::new();
+    if cfg!(test) {
+        // Unit tests must not depend on the developer's desktop.
+        return CopySupport::Available;
+    }
+    if let Some(known) = KNOWN.get() {
+        return *known;
+    }
+    let support = CopySupport::from_probe(data_control::probe_copy_support(
+        Instant::now() + Duration::from_millis(500),
+    ));
+    match support {
+        CopySupport::TemporarilyUnavailable(_) => support,
+        _ => *KNOWN.get_or_init(|| support),
+    }
+}
+
+/// Identifies one copy request so it can be withdrawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyTicket(u64);
+
+#[cfg(test)]
+impl CopyTicket {
+    pub(crate) fn for_test(id: u64) -> Self {
+        Self(id)
+    }
+}
+
+/// What [`withdraw_copy`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Withdrawal {
+    /// The request was still queued, or its session was stopped and has
+    /// exited: the text is not, and will not be, offered on the clipboard.
+    Cancelled,
+    /// Nothing with that ticket is queued or running: it already ended
+    /// (failed, or replaced by a newer copy).
+    NotRunning,
+    /// The service did not answer in time; the outcome is unknown.
+    Unconfirmed,
+}
+
 /// Put `text` on the clipboard because the user asked to copy it, and keep
 /// offering it on a background thread until another client takes the
-/// clipboard. Never logs the text.
-pub(crate) fn copy_text(text: zeroize::Zeroizing<String>) -> CopyResultReceiver {
+/// clipboard. Never logs the text. Also returns a ticket that
+/// [`withdraw_copy`] accepts, so a copy the user no longer wants can be
+/// stopped.
+pub(crate) fn copy_text_withdrawable(
+    text: zeroize::Zeroizing<String>,
+) -> (CopyResultReceiver, CopyTicket) {
+    static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+    let ticket = CopyTicket(NEXT_TICKET.fetch_add(1, Ordering::Relaxed));
     let (result, receiver) = mpsc::sync_channel(1);
-    let request = CopyRequest { text, result };
+    let request = CopyRequest {
+        id: ticket.0,
+        text,
+        result,
+    };
     let mut service = COPY_SERVICE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -431,7 +527,32 @@ pub(crate) fn copy_text(text: zeroize::Zeroizing<String>) -> CopyResultReceiver 
         });
         tracing::warn!(reason, "clipboard copy request was dropped");
     }
-    receiver
+    (receiver, ticket)
+}
+
+/// Stop a copy: drop it if still queued, or stop its session (the text is
+/// then no longer offered to other clients) and wait for the session to
+/// exit. Waits at most `wait` for the service to confirm.
+pub(crate) fn withdraw_copy(ticket: CopyTicket, wait: Duration) -> Withdrawal {
+    let sender = match &*COPY_SERVICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        SupervisorState::Running(sender) => sender.clone(),
+        _ => return Withdrawal::NotRunning,
+    };
+    let (reply, answer) = mpsc::sync_channel(1);
+    if sender
+        .send(SupervisorMessage::Withdraw(ticket.0, reply))
+        .is_err()
+    {
+        return Withdrawal::NotRunning;
+    }
+    match answer.recv_timeout(wait) {
+        Ok(true) => Withdrawal::Cancelled,
+        Ok(false) => Withdrawal::NotRunning,
+        Err(_) => Withdrawal::Unconfirmed,
+    }
 }
 
 pub(crate) type CopyResultReceiver = mpsc::Receiver<CopyResult>;
@@ -445,6 +566,8 @@ pub(crate) enum CopyResult {
 }
 
 struct CopyRequest {
+    /// The [`CopyTicket`] of this request.
+    id: u64,
     text: zeroize::Zeroizing<String>,
     result: SyncSender<CopyResult>,
 }
@@ -485,6 +608,9 @@ impl CopyCancellation {
 enum SupervisorMessage {
     Copy(CopyRequest),
     WorkerFinished(u64),
+    /// Withdraw the request with this ticket; answer whether it was queued
+    /// or running (and is now stopped).
+    Withdraw(u64, SyncSender<bool>),
 }
 static COPY_SERVICE: Mutex<SupervisorState> = Mutex::new(SupervisorState::NotStarted);
 
@@ -529,9 +655,8 @@ fn enqueue_copy_at(
                 *state = SupervisorState::NotStarted;
                 return enqueue_copy_at(state, request, _now, spawn);
             }
-            Err(mpsc::TrySendError::Full(SupervisorMessage::WorkerFinished(_)))
-            | Err(mpsc::TrySendError::Disconnected(SupervisorMessage::WorkerFinished(_))) => {
-                unreachable!("copy requests cannot contain worker completion events")
+            Err(mpsc::TrySendError::Full(_)) | Err(mpsc::TrySendError::Disconnected(_)) => {
+                unreachable!("only a copy request was sent")
             }
         },
         SupervisorState::RetryPending { failures, .. } => *failures,
@@ -556,9 +681,8 @@ fn enqueue_copy_at(
                     *state = SupervisorState::Failed;
                     Err((request, "clipboard copy service stopped during startup"))
                 }
-                Err(mpsc::TrySendError::Full(SupervisorMessage::WorkerFinished(_)))
-                | Err(mpsc::TrySendError::Disconnected(SupervisorMessage::WorkerFinished(_))) => {
-                    unreachable!("fresh supervisor channel has no worker completion")
+                Err(mpsc::TrySendError::Full(_)) | Err(mpsc::TrySendError::Disconnected(_)) => {
+                    unreachable!("only a copy request was sent")
                 }
             }
         }
@@ -606,7 +730,8 @@ fn copy_supervisor(
 ) {
     COPY_SUPERVISOR_RUNNING.store(1, Ordering::Relaxed);
     let _health = CopySupervisorHealth;
-    let mut active: Option<(u64, CopyCancellation, std::thread::JoinHandle<()>)> = None;
+    // (session id, cancellation, worker, ticket of the request it serves)
+    let mut active: Option<(u64, CopyCancellation, std::thread::JoinHandle<()>, u64)> = None;
     let mut pending = None;
     let mut next_session_id = 1_u64;
     loop {
@@ -620,7 +745,7 @@ fn copy_supervisor(
 
         match receiver.recv() {
             Ok(SupervisorMessage::Copy(text)) => {
-                if let Some((_, cancel, _)) = active.as_ref() {
+                if let Some((_, cancel, _, _)) = active.as_ref() {
                     cancel.cancel();
                 }
                 // Requests represent the clipboard's current desired value;
@@ -630,15 +755,40 @@ fn copy_supervisor(
             Ok(SupervisorMessage::WorkerFinished(id)) => {
                 if active
                     .as_ref()
-                    .is_some_and(|(active_id, _, _)| *active_id == id)
+                    .is_some_and(|(active_id, _, _, _)| *active_id == id)
                 {
-                    if let Some((_, _, worker)) = active.take() {
+                    if let Some((_, _, worker, _)) = active.take() {
                         let _ = worker.join();
                     }
                 }
             }
+            Ok(SupervisorMessage::Withdraw(ticket, reply)) => {
+                let found = if pending
+                    .as_ref()
+                    .is_some_and(|request: &CopyRequest| request.id == ticket)
+                {
+                    if let Some(request) = pending.take() {
+                        request.report(CopyResult::Failed("the copy was withdrawn"));
+                    }
+                    true
+                } else if active
+                    .as_ref()
+                    .is_some_and(|(_, _, _, request)| *request == ticket)
+                {
+                    // Stop offering the text and wait for the session to
+                    // exit, so "cancelled" means it is gone.
+                    if let Some((_, cancel, worker, _)) = active.take() {
+                        cancel.cancel();
+                        let _ = worker.join();
+                    }
+                    true
+                } else {
+                    false
+                };
+                let _ = reply.try_send(found);
+            }
             Err(_) => {
-                if let Some((_, cancel, worker)) = active.take() {
+                if let Some((_, cancel, worker, _)) = active.take() {
                     cancel.cancel();
                     let _ = worker.join();
                 }
@@ -658,7 +808,8 @@ fn spawn_copy_session(
     request: CopyRequest,
     id: u64,
     events: SyncSender<SupervisorMessage>,
-) -> Option<(u64, CopyCancellation, std::thread::JoinHandle<()>)> {
+) -> Option<(u64, CopyCancellation, std::thread::JoinHandle<()>, u64)> {
+    let ticket = request.id;
     let cancellation = match CopyCancellation::new() {
         Ok(cancellation) => cancellation,
         Err(_) => {
@@ -693,7 +844,7 @@ fn spawn_copy_session(
                 let _ = request.result.try_send(CopyResult::Superseded);
             }
         }) {
-        Ok(worker) => Some((id, cancellation, worker)),
+        Ok(worker) => Some((id, cancellation, worker, ticket)),
         Err(error) => {
             let _ = result.try_send(CopyResult::Failed("could not start clipboard worker"));
             tracing::warn!(%error, "could not start the clipboard copy session");
@@ -1174,9 +1325,33 @@ fn clipboard_worker(
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_missing_protocol_or_display_makes_copying_unsupported() {
+        assert_eq!(CopySupport::from_probe(Ok(())), CopySupport::Available);
+        for reason in [
+            data_control::NO_DATA_CONTROL,
+            data_control::NO_WAYLAND_DISPLAY,
+        ] {
+            assert_eq!(
+                CopySupport::from_probe(Err(reason)),
+                CopySupport::Unsupported(reason)
+            );
+        }
+        for reason in [
+            "the compositor did not answer",
+            "cannot connect to the Wayland display",
+        ] {
+            assert_eq!(
+                CopySupport::from_probe(Err(reason)),
+                CopySupport::TemporarilyUnavailable(reason)
+            );
+        }
+    }
+
     fn copy_request(text: &str) -> CopyRequest {
         let (result, _receiver) = mpsc::sync_channel(1);
         CopyRequest {
+            id: 0,
             text: zeroize::Zeroizing::new(text.to_owned()),
             result,
         }
@@ -1276,6 +1451,7 @@ mod tests {
         retain_latest_copy_request(
             &mut pending,
             CopyRequest {
+                id: 0,
                 text: zeroize::Zeroizing::new("first".to_owned()),
                 result: first_result,
             },
@@ -1284,6 +1460,7 @@ mod tests {
         retain_latest_copy_request(
             &mut pending,
             CopyRequest {
+                id: 0,
                 text: zeroize::Zeroizing::new("latest".to_owned()),
                 result: latest_result,
             },

@@ -832,3 +832,31 @@ fn unavailable_device_errors_are_retryable_and_unknown_layout_is_not() {
     assert!(super::LibeiError::DeviceUnavailable("removed by the server").is_retryable());
     assert!(!super::LibeiError::UnknownActiveLayout(2).is_retryable());
 }
+
+#[test]
+fn only_text_properties_are_route_solvable_preflight_refusals() {
+    use wayexpand_core::PreflightRefusal;
+    for error in [
+        super::LibeiError::UnsupportedCharacter(0x1F600),
+        super::LibeiError::TextTooLarge {
+            length: 10,
+            maximum: 5,
+        },
+        super::LibeiError::ControlCharacter(0x0A),
+        super::LibeiError::UnknownActiveLayout(1),
+    ] {
+        assert_eq!(
+            error.preflight_refusal(),
+            PreflightRefusal::RouteSolvable,
+            "{error}"
+        );
+    }
+    assert_eq!(
+        super::LibeiError::DeviceUnavailable("removed by the server").preflight_refusal(),
+        PreflightRefusal::Disconnected
+    );
+    assert_eq!(
+        super::LibeiError::LayoutProviderMismatch.preflight_refusal(),
+        PreflightRefusal::Refuse
+    );
+}

@@ -202,14 +202,31 @@ long, a character the active layout lacks, a cursor move) is refused before
 the trigger is erased, so the trigger stays where you typed it. The daemon
 then shows a desktop notification naming the reason, never the trigger or
 text. Its **Copy snippet** button puts the text on the clipboard for you to
-paste; nothing is pasted automatically, and the text is forgotten after two
-minutes. Turn this off with `refusal_notifications = false` in `[settings]` or
-in the GUI's Engine settings. The copy button needs `ext-data-control-v1`
-(KWin 6, Sway, Hyprland); GNOME's Mutter does not offer it.
+paste; nothing is pasted automatically. The text is removed only after the
+clipboard confirms the copy, so a failed copy can be retried. Turn the
+notification off with `refusal_notifications = false` in `[settings]` or in
+the GUI's Engine settings; the snippet stays recoverable either way with
+`wayexpand recovery copy-snippet` or the GUI's **Recover a snippet** card,
+which also work after the notification was dismissed or replaced. The daemon
+keeps at most three such items for ten minutes, in memory only, so they are
+gone after it restarts. They are wiped when the ten minutes are up even if
+nothing reads them, and earlier when organization policy stops allowing
+their export. If output stops after it started, for
+example when clipboard ownership changes after the trigger was erased and
+restoring the trigger would not be safe, the notification says the trigger
+may be gone and offers **Copy trigger** next to **Copy snippet**, so you can
+restore either by pasting. The expansion is never retried automatically,
+because that could type into another window. Copying needs `ext-data-control-v1`
+(KWin 6, Sway, Hyprland). GNOME's Mutter does not offer it, so on GNOME
+snippet recovery is not available: the notification offers no copy button,
+`wayexpand recovery status` and the GUI say why, and no text is kept. A replacement
+containing a line break or tab that the route would have to type as Enter
+or Tab keys is refused the same way, so a terminal never runs a half-typed
+command.
 
 **Terminal paste mode.** In terminals, typing a multi-line replacement runs
 each line in the shell as its Enter arrives. With `terminal_paste` set, the
-libei route pastes replacements in `terminal_apps` instead:
+libei and uinput routes paste replacements in `terminal_apps` instead:
 
 ```toml
 [settings]

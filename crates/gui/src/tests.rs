@@ -6512,3 +6512,103 @@ fn snippet_list_route_verdicts_follow_the_daemons_output_route() {
         RouteFit::Refused(RouteLimit::Unicode { position: 3, .. })
     ));
 }
+
+#[test]
+fn snippet_recovery_completions_update_the_list_and_status() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-recovery-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [{"id": 2, "reason": "interrupted", "snippet": true, "trigger": true}]})),
+    );
+    assert_eq!(app.recovery_items.len(), 1);
+    app.finish_recovery(
+        "recovery-copy trigger 2",
+        Ok(serde_json::json!({"result": "copied", "id": 2, "part": "trigger"})),
+    );
+    assert!(app.status.is_success());
+    app.finish_recovery(
+        "recovery-copy snippet 2",
+        Ok(serde_json::json!({"result": "failed", "id": 2, "reason": "no clipboard"})),
+    );
+    assert!(app.status.is_error());
+    // A service that cannot answer clears the list instead of keeping a
+    // stale one.
+    app.finish_recovery("recovery-status", Err("not reachable".into()));
+    assert!(app.recovery_items.is_empty());
+
+    // A pending copy is visible, so the card can hold further copies of
+    // that text until it is confirmed or fails.
+    app.finish_recovery(
+        "recovery-status",
+        Ok(
+            serde_json::json!({"items": [{"id": 3, "reason": "character", "snippet": true,
+            "trigger": false, "snippet_copy": "pending", "trigger_copy": null,
+            "expires_in_seconds": 400}]}),
+        ),
+    );
+    assert!(app.recovery_copy_pending());
+    // The lifetime counts down locally from the report, without a refresh.
+    let item = app.recovery_items[0].clone();
+    let reported_at = app.recovery_status_at.unwrap();
+    assert_eq!(app.recovery_seconds_left(&item, reported_at), Some(400));
+    assert_eq!(
+        app.recovery_seconds_left(&item, reported_at + Duration::from_secs(150)),
+        Some(250)
+    );
+    assert_eq!(
+        app.recovery_seconds_left(&item, reported_at + Duration::from_secs(900)),
+        Some(0)
+    );
+    app.finish_recovery(
+        "recovery-status",
+        Ok(
+            serde_json::json!({"items": [{"id": 3, "reason": "character", "snippet": true,
+            "trigger": false, "snippet_copy": "failed", "copy_failure": "not confirmed"}]}),
+        ),
+    );
+    assert!(!app.recovery_copy_pending());
+
+    // A clipboard that is only unreachable right now keeps the copy buttons.
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [], "clipboard_export": {
+            "available": false, "state": "temporarily-unavailable",
+            "reason": "the compositor did not answer"
+        }})),
+    );
+    assert!(app.recovery_export_unavailable.is_none());
+    assert_eq!(
+        app.recovery_export_temporary.as_deref(),
+        Some("the compositor did not answer")
+    );
+
+    // A desktop without clipboard export is reported as such, not as a
+    // failed copy, and the card explains it instead of offering copies.
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [], "clipboard_export": {
+            "available": false,
+            "reason": "the compositor does not offer ext-data-control-v1"
+        }})),
+    );
+    assert_eq!(
+        app.recovery_export_unavailable.as_deref(),
+        Some("the compositor does not offer ext-data-control-v1")
+    );
+    app.finish_recovery(
+        "recovery-copy snippet 2",
+        Ok(serde_json::json!({"result": "unsupported", "reason": "no data control"})),
+    );
+    assert!(!app.status.is_error());
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [], "clipboard_export": {"available": true}})),
+    );
+    assert!(app.recovery_export_unavailable.is_none());
+    let _ = fs::remove_file(&path);
+}
