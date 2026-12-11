@@ -109,6 +109,13 @@ export function activateSource(keyboard, kind, id, refreshIfMissing = true, asSe
  * inside `whileSelf()` and are not counted. The manager replaces its source
  * objects on every reload and emits `sources-changed` before re-activating
  * one, so the handlers move to the new objects first.
+ *
+ * An unchanged count must mean "the user switched nothing", so the counter
+ * is only `available` while it watches *every* source of the *current*
+ * manager. Whenever coverage is lost (a source it cannot watch, a failed
+ * registration, a replaced manager), the count is also bumped: anyone
+ * comparing two reads across the gap sees a change and leaves the source
+ * alone rather than assuming nothing happened.
  */
 export class UserSwitchCounter {
     constructor(keyboard) {
@@ -116,44 +123,72 @@ export class UserSwitchCounter {
         this._manager = null;
         this._managerSignal = 0;
         this._sourceSignals = [];
+        this._complete = false;
         this._self = 0;
         this.count = 0;
     }
 
-    /** Whether switches are being counted; starts counting when it can. */
+    /** Whether every source is watched now; (re)starts watching if needed. */
     get available() {
-        if (this._manager)
-            return true;
         const manager = inputSourceManager(this._keyboard);
-        if (!manager || typeof manager.connect !== 'function' ||
+        if (manager !== this._manager) {
+            // First start, a replaced manager, or none at all.
+            if (this._manager)
+                this._lostCoverage();
+            this._detach();
+            if (manager)
+                this._attach(manager);
+        }
+        return this._manager !== null && this._complete;
+    }
+
+    _attach(manager) {
+        if (typeof manager.connect !== 'function' ||
             !manager.inputSources || typeof manager.inputSources !== 'object')
-            return false;
+            return;
         try {
             this._managerSignal = manager.connect('sources-changed', () => this._watchSources());
         } catch (_error) {
-            return false;
+            return;
         }
         this._manager = manager;
         this._watchSources();
-        return true;
     }
 
     _watchSources() {
         this._disconnectSources();
-        for (const source of Object.values(this._manager.inputSources)) {
-            if (!source || typeof source.connect !== 'function')
+        let complete = true;
+        const sources = this._manager.inputSources;
+        if (!sources || typeof sources !== 'object')
+            complete = false;
+        for (const source of Object.values(sources ?? {})) {
+            if (!source || typeof source.connect !== 'function') {
+                complete = false;
                 continue;
+            }
             try {
                 const id = source.connect('activate', (_source, interactive) => {
                     if (interactive && this._self === 0)
-                        this.count = (this.count + 1) >>> 0;
+                        this._bump();
                 });
                 this._sourceSignals.push([source, id]);
             } catch (_error) {
-                // A source that cannot be watched is not counted; Shell
-                // sources always can.
+                complete = false;
             }
         }
+        if (!complete && this._complete)
+            this._lostCoverage();
+        this._complete = complete;
+    }
+
+    _bump() {
+        this.count = (this.count + 1) >>> 0;
+    }
+
+    /** Switches may have gone unseen: make any comparison across it fail. */
+    _lostCoverage() {
+        this._complete = false;
+        this._bump();
     }
 
     _disconnectSources() {
@@ -167,6 +202,20 @@ export class UserSwitchCounter {
         this._sourceSignals = [];
     }
 
+    _detach() {
+        this._disconnectSources();
+        if (this._manager && this._managerSignal) {
+            try {
+                this._manager.disconnect(this._managerSignal);
+            } catch (_error) {
+                // Already gone.
+            }
+        }
+        this._manager = null;
+        this._managerSignal = 0;
+        this._complete = false;
+    }
+
     /** Run `action` without counting the activations it makes. */
     whileSelf(action) {
         this._self++;
@@ -178,15 +227,24 @@ export class UserSwitchCounter {
     }
 
     stop() {
-        this._disconnectSources();
-        if (this._manager && this._managerSignal) {
-            try {
-                this._manager.disconnect(this._managerSignal);
-            } catch (_error) {
-                // Already gone.
-            }
-        }
-        this._manager = null;
-        this._managerSignal = 0;
+        this._detach();
     }
+}
+
+/**
+ * The user-switch count to compare later attempts of one activation with,
+ * or `null` when the counter cannot vouch for every source (then no retry
+ * may be made).
+ */
+export function switchBaseline(counter) {
+    return counter.available ? counter.count : null;
+}
+
+/**
+ * Whether another attempt of an activation started at `baseline` may run:
+ * only while the counter still covers every source and the user has made
+ * no switch since.
+ */
+export function mayRetryActivation(counter, baseline) {
+    return baseline !== null && counter.available && counter.count === baseline;
 }

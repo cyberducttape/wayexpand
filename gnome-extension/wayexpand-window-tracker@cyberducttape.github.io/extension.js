@@ -25,6 +25,8 @@ import {
     activateSource,
     inputSourceManager,
     keyboardLayoutSettings,
+    mayRetryActivation,
+    switchBaseline,
     UserSwitchCounter,
 } from './keyboard-compat.js';
 import {
@@ -132,6 +134,7 @@ export default class WayExpandWindowTracker extends Extension {
         this._titleChangedId = 0;
         this._activationSources = new CancellableSources(sourceId => GLib.source_remove(sourceId));
         this._activationCalls = new Set();
+        this._activationWatches = new Set();
         this._userSwitches = new UserSwitchCounter(Keyboard);
         // Start counting now if Shell's manager is ready, so a switch made
         // before the first activation request is not missed.
@@ -152,6 +155,9 @@ export default class WayExpandWindowTracker extends Extension {
             );
         }
         this._activationCalls.clear();
+        for (const watch of this._activationWatches)
+            Gio.bus_unwatch_name(watch);
+        this._activationWatches.clear();
         this._userSwitches.stop();
         this._userSwitches = null;
         this._clearTitleWatch();
@@ -306,9 +312,32 @@ export default class WayExpandWindowTracker extends Extension {
         const sources = this._activationSources;
         const generation = sources.generation;
         this._activationCalls.add(invocation);
+        // A user's switch must never be undone by a retry. Take the count of
+        // user switches now and check it before every later attempt; when
+        // the counter cannot vouch for every source, make no retries at all.
+        const counter = this._userSwitches;
+        const switchesAtStart = switchBaseline(counter);
+        let callerGone = false;
+        let callerWatch = 0;
         const finish = result => {
+            if (callerWatch) {
+                this._activationWatches.delete(callerWatch);
+                Gio.bus_unwatch_name(callerWatch);
+                callerWatch = 0;
+            }
             if (!this._activationCalls.delete(invocation))
                 return;
+            if (result.error === 'caller-gone')
+                return;
+            if (result.error === 'user-switched') {
+                // The detail is exactly "<kind>:<id>" of the source the user
+                // chose, for WayExpand to report.
+                invocation.return_dbus_error(
+                    'org.wayexpand.ShellWindowTracker1.Error.UserSwitched',
+                    `${result.source?.type ?? ''}:${result.source?.id ?? ''}`,
+                );
+                return;
+            }
             if (!result.error) {
                 const active = result.source;
                 invocation.return_value(new GLib.Variant('(ss)', [active.type, active.id]));
@@ -331,9 +360,29 @@ export default class WayExpandWindowTracker extends Extension {
                 `GNOME Shell input-source activation failed (${result.error})${sourceDetails}${engineDetails}`,
             );
         };
+        // Stop retrying once the caller is gone (it gave up or exited).
+        const sender = invocation.get_sender();
+        if (sender) {
+            callerWatch = Gio.bus_watch_name_on_connection(
+                invocation.get_connection(), sender, Gio.BusNameWatcherFlags.NONE,
+                null, () => {
+                    callerGone = true;
+                    finish({error: 'caller-gone'});
+                });
+            this._activationWatches.add(callerWatch);
+        }
         const activate = () => {
-            if (!sources.isCurrent(generation))
+            if (!sources.isCurrent(generation) || callerGone)
                 return;
+            if (attempts > 0) {
+                if (!mayRetryActivation(counter, switchesAtStart)) {
+                    finish({
+                        error: 'user-switched',
+                        source: inputSourceManager(Keyboard)?.currentSource,
+                    });
+                    return;
+                }
+            }
             const refreshIfMissing = attempts % 5 === 0;
             const result = activateSource(Keyboard, kind, id, refreshIfMissing,
                 action => this._userSwitches.whileSelf(action));
@@ -341,7 +390,9 @@ export default class WayExpandWindowTracker extends Extension {
                 || result.error === 'activation-unverified'
                 || result.error === 'ibus-not-ready'
                 || result.error === 'engine-pending';
-            if (!pending || attempts >= 80) {
+            // Without a trustworthy switch count, a retry could undo a user's
+            // switch: report the first answer instead.
+            if (!pending || attempts >= 80 || switchesAtStart === null) {
                 finish(result);
                 return;
             }

@@ -155,7 +155,7 @@ assert.equal(activateSource(unsupported, 'xkb', 'de').error, 'unsupported-manage
     };
     const switchKeyboard = {getInputSourceManager: () => switchManager};
 
-    const { UserSwitchCounter } = await import(
+    const { UserSwitchCounter, mayRetryActivation, switchBaseline } = await import(
         '../gnome-extension/wayexpand-window-tracker@cyberducttape.github.io/keyboard-compat.js');
     assert.equal(new UserSwitchCounter({}).available, false, 'no manager, no counting');
     const counter = new UserSwitchCounter(switchKeyboard);
@@ -179,11 +179,68 @@ assert.equal(activateSource(unsupported, 'xkb', 'de').error, 'unsupported-manage
     switchManager.inputSources.us.activate(true);
     assert.equal(counter.count, 2, 'user switches are counted after a reload');
 
+    // The extension's retry rule: a baseline is taken at the request, and
+    // any user switch since (or lost coverage) stops further attempts.
+    const baseline = switchBaseline(counter);
+    assert.notEqual(baseline, null);
+    assert.equal(mayRetryActivation(counter, baseline), true, 'nothing happened: retry');
+    switchManager.reload();
+    assert.equal(mayRetryActivation(counter, baseline), true, "GNOME's reload: retry");
+    switchManager.inputSources.wayexpand.activate(true);
+    assert.equal(mayRetryActivation(counter, baseline), false, 'the user switched: stop');
+    assert.equal(mayRetryActivation(counter, null), false, 'no baseline: never retry');
+    assert.equal(switchBaseline(new UserSwitchCounter({})), null);
+
+    // A reload whose sources cannot all be watched makes the counter
+    // unavailable and bumps the count, so a comparison across the gap fails.
+    const beforeGap = counter.count;
+    const realMakeSources = makeSources;
+    switchManager.inputSources = {
+        ...realMakeSources(),
+        broken: {type: 'xkb', id: 'broken', activate() {}},  // no connect()
+    };
+    switchManager.emit('sources-changed');
+    assert.equal(counter.available, false, 'an unwatchable source means no coverage');
+    assert.notEqual(counter.count, beforeGap, 'losing coverage changes the count');
+
+    // A source whose registration throws counts as unwatched too.
+    const throwing = new Source('xkb', 'throws');
+    throwing.connect = () => { throw new Error('no such signal'); };
+    switchManager.inputSources = {...realMakeSources(), throwing};
+    switchManager.emit('sources-changed');
+    assert.equal(counter.available, false, 'a failed registration means no coverage');
+
+    // Full coverage again after a clean reload.
+    switchManager.reload();
+    assert.equal(counter.available, true, 'coverage returns after a clean reload');
+
+    // A replaced manager is detected: the old one is dropped, the new one
+    // watched, and the count changes across the replacement.
+    const beforeReplace = counter.count;
+    const oldManager = switchManager;
+    const replacement = new Emitter();
+    replacement.inputSources = {us: new Source('xkb', 'us')};
+    replacement.current = replacement.inputSources.us;
+    Object.defineProperty(replacement, 'currentSource', {get() { return this.current; }});
+    let currentManager = oldManager;
+    const replaceableKeyboard = {getInputSourceManager: () => currentManager};
+    const followed = new UserSwitchCounter(replaceableKeyboard);
+    assert.equal(followed.available, true);
+    const startCount = followed.count;
+    currentManager = replacement;
+    assert.equal(followed.available, true, 'the new manager is watched');
+    assert.notEqual(followed.count, startCount, 'a replaced manager changes the count');
+    assert.equal(oldManager.handlerCount, 1, 'only the first counter still watches the old manager');
+    followed.stop();
+    assert.equal(replacement.handlerCount, 0);
+    assert.equal(counter.count, beforeReplace, 'the other counter was not affected');
+
     counter.stop();
     assert.equal(switchManager.handlerCount, 0, 'stop disconnects from the manager');
     assert.equal(switchManager.inputSources.us.handlerCount, 0, 'and from its sources');
+    const stopped = counter.count;
     switchManager.inputSources.us.activate(true);
-    assert.equal(counter.count, 2, 'a stopped counter stays put');
+    assert.equal(counter.count, stopped, 'a stopped counter stays put');
 }
 
 console.log('GNOME keyboard compatibility checks passed');

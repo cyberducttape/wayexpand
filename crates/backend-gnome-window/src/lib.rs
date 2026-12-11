@@ -434,6 +434,9 @@ const ACTIVATION_MIN_CALL: Duration = Duration::from_millis(100);
 
 const INPUT_SOURCE_UNAVAILABLE_ERROR: &str =
     "org.wayexpand.ShellWindowTracker1.Error.InputSourceUnavailable";
+/// The extension stopped retrying because the user switched sources; the
+/// detail is exactly `<kind>:<id>` of the source the user chose.
+const USER_SWITCHED_ERROR: &str = "org.wayexpand.ShellWindowTracker1.Error.UserSwitched";
 
 /// Activate an input source through GNOME Shell's own InputSourceManager,
 /// then confirm it by reading the active source back from that manager
@@ -497,14 +500,27 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
     )
 }
 
-/// A connection for one activation call: connecting and the call itself
-/// each get at most `remaining`.
+/// A connection for one activation call. zbus fixes a connection's method
+/// timeout when it is built, and connecting and the call run one after the
+/// other, so `remaining` is split between them: see [`split_call_budget`].
 fn activation_connection(remaining: Duration) -> Result<Connection, GnomeWindowError> {
+    let (connect, method) = split_call_budget(remaining);
     bounded_session_connection(
-        zbus::connection::Builder::session()?
-            .method_timeout(remaining.min(DBUS_INPUT_SOURCE_METHOD_TIMEOUT)),
-        remaining.min(DBUS_CONNECTION_TIMEOUT),
+        zbus::connection::Builder::session()?.method_timeout(method),
+        connect,
     )
+}
+
+/// Split the time left for one call into a connection timeout and a method
+/// timeout whose sum never exceeds it. Connecting to the session bus takes
+/// milliseconds, so it gets at most a quarter (and at most
+/// `DBUS_CONNECTION_TIMEOUT`); the call gets the rest.
+fn split_call_budget(remaining: Duration) -> (Duration, Duration) {
+    let connect = (remaining / 4).min(DBUS_CONNECTION_TIMEOUT);
+    let method = remaining
+        .saturating_sub(connect)
+        .min(DBUS_INPUT_SOURCE_METHOD_TIMEOUT);
+    (connect, method)
 }
 
 /// How many input-source switches the user has made, as counted by the
@@ -539,11 +555,24 @@ fn read_user_switches(
 /// IBus not ready) with its own D-Bus error; keep that apart from failures.
 fn activation_call_error(error: zbus::Error) -> GnomeWindowError {
     if let zbus::Error::MethodError(name, detail, _) = &error {
-        if name.as_str() == INPUT_SOURCE_UNAVAILABLE_ERROR {
-            return GnomeWindowError::InputSourceUnavailable(detail.clone().unwrap_or_default());
+        match name.as_str() {
+            INPUT_SOURCE_UNAVAILABLE_ERROR => {
+                return GnomeWindowError::InputSourceUnavailable(detail.clone().unwrap_or_default())
+            }
+            USER_SWITCHED_ERROR => return user_switched_error(detail.as_deref()),
+            _ => {}
         }
     }
     GnomeWindowError::DBus(error)
+}
+
+/// The user switched sources while the extension was still retrying: leave
+/// their choice alone and name it. Kinds never contain `:`, ids may.
+fn user_switched_error(detail: Option<&str>) -> GnomeWindowError {
+    let (kind, id) = detail
+        .and_then(|detail| detail.split_once(':'))
+        .unwrap_or(("", ""));
+    GnomeWindowError::InputSourceChangedDuringActivation(kind.to_owned(), id.to_owned())
 }
 
 #[derive(Clone, Copy)]
@@ -1323,6 +1352,38 @@ mod tests {
         let given = given.into_inner();
         assert!(given.iter().all(|remaining| *remaining <= budget));
         assert!(given.windows(2).all(|pair| pair[1] <= pair[0]), "{given:?}");
+    }
+
+    #[test]
+    fn connecting_and_calling_together_never_exceed_the_time_left() {
+        for millis in [0, 1, 99, 100, 400, 1_000, 4_000, 12_000, 60_000] {
+            let remaining = Duration::from_millis(millis);
+            let (connect, method) = split_call_budget(remaining);
+            assert!(connect + method <= remaining, "{remaining:?}");
+            assert!(connect <= DBUS_CONNECTION_TIMEOUT);
+            assert!(method <= DBUS_INPUT_SOURCE_METHOD_TIMEOUT);
+            if remaining >= ACTIVATION_MIN_CALL && remaining <= DBUS_INPUT_SOURCE_METHOD_TIMEOUT {
+                assert!(method >= remaining / 2, "the call gets most of it");
+            }
+        }
+    }
+
+    #[test]
+    fn the_extension_stopping_for_a_user_switch_names_their_choice() {
+        let error = activation_call_error(zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from(USER_SWITCHED_ERROR).unwrap(),
+            Some("ibus:xkb:us::eng".into()),
+            zbus::message::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
+        ));
+        match error {
+            GnomeWindowError::InputSourceChangedDuringActivation(kind, id) => {
+                assert_eq!((kind.as_str(), id.as_str()), ("ibus", "xkb:us::eng"));
+            }
+            other => panic!("expected the user's choice, got {other:?}"),
+        }
     }
 
     #[test]

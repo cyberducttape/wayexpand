@@ -28,10 +28,16 @@ All notable changes to WayExpand are documented here.
   from the keyboard shortcut and the panel menu, which GNOME's reload does
   not make). So a user who switches back to their previous layout during
   setup is not overridden; with an extension that cannot tell, WayExpand
-  does not request again. A source someone else switched to meanwhile is
+  does not request again. The extension follows the same rule in its own
+  retries while GNOME is still registering a source or starting IBus: a
+  user switch stops them and is reported, and they also stop when
+  WayExpand stops waiting. The count only vouches for "no switch" while
+  every source is watched; a source it cannot watch, or a replaced input
+  source manager, makes it unavailable. A source someone else switched to meanwhile is
   left as chosen and reported, never overridden. The whole switch is
   bounded by one 12-second deadline, set before WayExpand looks for GNOME
-  Shell and checked after every D-Bus call, so a result that arrives late,
+  Shell, split between connecting and each call so neither can overrun it,
+  and checked after every D-Bus call, so a result that arrives late,
   including the last confirming read, is reported as unconfirmed rather
   than as success.
   A source GNOME has not registered yet, or whose IBus engine is not ready,
