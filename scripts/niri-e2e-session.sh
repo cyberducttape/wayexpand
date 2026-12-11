@@ -89,8 +89,10 @@ trap end_case EXIT
 trap 'exit 1' INT TERM
 
 if [ "$e2e_input_source" = input-method ]; then
-    run_backend_conformance_suite input-method app-filter-follows-focus layer-shell-focus-identity
+    run_backend_conformance_suite input-method app-filter-follows-focus layer-shell-focus-identity \
+        focus-transition-stress
     exit 0
 fi
 
-run_backend_conformance_suite output app-filter-follows-focus layer-shell-focus-identity
+run_backend_conformance_suite output app-filter-follows-focus layer-shell-focus-identity \
+    focus-transition-stress

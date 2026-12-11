@@ -83,8 +83,10 @@ trap end_case EXIT
 trap 'exit 1' INT TERM
 
 if [ "$e2e_input_source" = input-method ]; then
-    run_backend_conformance_suite input-method app-filter-withheld-identity
+    run_backend_conformance_suite input-method app-filter-withheld-identity \
+        focus-transition-stress-withheld-identity
     exit 0
 fi
 
-run_backend_conformance_suite output app-filter-withheld-identity
+run_backend_conformance_suite output app-filter-withheld-identity \
+    focus-transition-stress-withheld-identity

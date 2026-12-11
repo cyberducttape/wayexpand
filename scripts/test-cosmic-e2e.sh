@@ -201,6 +201,8 @@ env -i "${session_env[@]}" \
     E2E_INPUT_SOURCE="${E2E_INPUT_SOURCE:-stdin}" \
     E2E_COSMIC_STARTUP_SECONDS="$startup_seconds" \
     E2E_SOAK_SECONDS="${E2E_SOAK_SECONDS:-90}" \
+    E2E_FOCUS_STRESS_ROUNDS="${E2E_FOCUS_STRESS_ROUNDS:-12}" \
+    E2E_FOCUS_STRESS_SEED="${E2E_FOCUS_STRESS_SEED:-}" \
     E2E_SOAK_RESTART_EVERY="${E2E_SOAK_RESTART_EVERY:-1}" \
     E2E_SOAK_MAX_RSS_GROWTH_KIB="${E2E_SOAK_MAX_RSS_GROWTH_KIB:-65536}" \
     timeout "$session_timeout" "$project_dir/scripts/cosmic-e2e-session.sh" \
