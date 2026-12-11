@@ -17,6 +17,14 @@ removed, and the rule they broke is now stated once, as the
 "Ownership recovery invariant", which every transition into Owner must
 satisfy.
 
+Revision 4 (WE-1210-22): messages are fenced. Every request and reply names
+the exact daemon instance, IBus instance and epoch. IBus instances are
+ordered by process identity, so a delayed message from a retired instance
+can neither reclaim ownership nor cancel a newer instance's lease. A
+duplicate offer gets the same answer again, and only an explicit
+`never-held` refusal counts as proof that the daemon never accepted an
+epoch. See "Message fencing".
+
 ## Problem
 
 On GNOME, KDE and other IBus desktops, IBus is the safe default route. It
@@ -101,7 +109,7 @@ Non-goals:
 |---|---|
 | `v` | Protocol version, starting at 1. A mismatch means refused. |
 | `session` | `XDG_SESSION_ID` plus the uid. The uid is also checked through `SO_PEERCRED` on the control socket, as today. |
-| `ibus_instance` | Random 128-bit ID of this IBus engine process, new at every start. |
+| `ibus_instance` | The IBus engine's process identity `(pid, start_time)`, checked by the daemon against `SO_PEERCRED`; see "Message fencing". |
 | `daemon_instance` | The daemon's existing `daemon_instance_id`, learned from status. |
 | `epoch` | `u64` counter, strictly increasing per `ibus_instance`. |
 | `focus` | Tracker kind, exact window instance ID and normalized app ID (see below). |
@@ -113,19 +121,31 @@ Non-goals:
 These are new control-socket commands in the existing line format. The
 socket already enforces same-uid peers.
 
+Every request carries `daemon=D ibus=I epoch=N` (`epoch=0` for `reset`), and
+every reply echoes all three, so a reply can be matched to exactly one
+request. `D` is the daemon's `daemon_instance`, `I` the IBus instance's ID
+(see "Message fencing").
+
 - `ownership offer <lease>` (IBus → daemon). The reply is
-  `granted epoch=N` or `refused reason=<code>`.
-- `ownership renew epoch=N deadline_ns=T` (IBus → daemon). The reply is
+  `granted deadline_ns=T`, `refused never-held reason=<code>` (the daemon
+  has not held and will never hold this epoch) or `stale` (the epoch is
+  not newer than one the daemon already saw from this instance: it may
+  have been held). A repeated offer for an epoch that is still held gets
+  `granted` again with the deadline in force: offers are idempotent.
+- `ownership renew deadline_ns=T` (IBus → daemon). The reply is
   `renewed` or `refused reason=<code>`. Same lease, later deadline. Sent
   every TTL/3 while IBus still sees the same focus.
-- `ownership revoke epoch=N` (IBus → daemon). The reply is
-  `released epoch=N idle=true|false`. With `idle=true`, the daemon has
-  stopped matching for this epoch and has no output transaction left from
-  it.
-- `ownership reset ibus_instance=I` (IBus → daemon), sent by a starting
-  IBus engine. The daemon drops every lease from any other `ibus_instance`,
-  stops matching for it, and replies `released idle=true|false` with the
-  same meaning as for `revoke`. See "Restart quarantine".
+- `ownership revoke` (IBus → daemon). The reply is `released idle=true|false`.
+  With `idle=true`, the daemon has stopped matching for this epoch and has
+  no output transaction left from it. Revoking an epoch that has already
+  ended answers `released idle=true` again once its worker is idle:
+  revokes are idempotent.
+- `ownership reset` (IBus → daemon), sent by a starting IBus engine. If
+  `I` is the newest IBus instance the daemon has seen, it drops every
+  lease from older instances, stops matching for them, and replies
+  `released idle=true|false` with the same meaning as for `revoke`. A
+  reset from an older instance gets `superseded` and changes nothing. See
+  "Restart quarantine" and "Message fencing".
 - `ownership status`, read-only, for diagnostics.
 
 The daemon never initiates. That keeps one direction of trust and one
@@ -177,9 +197,11 @@ satisfies the "Ownership recovery invariant" below.
 - **Offering:** IBus stops matching *before* sending the offer, and cancels
   pending async or command expansions (bumping the input generation). It
   also clears this context's matcher buffer and surrounding-text model, so
-  no trigger can span the handoff. If the offer is refused, IBus returns to
-  Owner. If it times out or the reply is unreadable, IBus cannot know
-  whether the daemon accepted, so it goes to Revoking for that epoch.
+  no trigger can span the handoff. Only `refused never-held` for this exact
+  `daemon`, `ibus` and `epoch` returns IBus to Owner. Any other outcome
+  (timeout, unreadable reply, `stale`, a reply naming another epoch or
+  instance) leaves open whether the daemon holds the epoch, so IBus goes to
+  Revoking for it.
 - **Yielded:** IBus does not match. It renews while its own tracker still
   reports the leased focus.
 - **Revoking:** IBus still does not match. It returns to Owner on
@@ -220,9 +242,12 @@ during the yield must not complete a trigger.
   `UnknownPartialFailure`, which now offers manual recovery (PR #335).
   This check alone does not fence a worker that stalls between the check
   and the write; see "Output fencing".
-- **A lease belongs to one `ibus_instance`.** An offer, renewal or reset
-  from a different instance first drops the current lease, as if revoked,
-  before it is considered.
+- **A lease belongs to one `ibus_instance`.** Revision 2 said a message
+  from a different instance drops the current lease. That let a delayed
+  message from a retired instance cancel a newer instance's lease, so it
+  is replaced by the ordering rules in "Message fencing": only a `reset`
+  from a *newer* instance drops leases, and messages from older instances
+  are refused without effect.
 
 ### Validation of an offer (daemon side)
 
@@ -273,11 +298,12 @@ existence cannot be ruled out, IBus stays in Quarantine and re-sends
 responsive"; that included a daemon alive but stalled, so it is removed.
 
 To rule a daemon out, IBus needs positive evidence: `connect` fails with
-`ENOENT` or `ECONNREFUSED` *and* the pid recorded in the session runtime
-directory is not running (`pidfd_open` fails with `ESRCH`). A connection
-that the kernel accepted into the listen backlog already yields the
-listener's pid through `SO_PEERCRED`, even if the daemon never reads it,
-so a stalled daemon cannot pass for an absent one.
+`ENOENT` or `ECONNREFUSED` *and* the process identity recorded in the
+session runtime directory (pid plus start time; see "Message fencing") no
+longer names a running process. A connection that the kernel accepted into
+the listen backlog already yields the listener's pid through
+`SO_PEERCRED`, even if the daemon never reads it, so a stalled daemon
+cannot pass for an absent one.
 
 ### Ownership recovery invariant
 
@@ -297,9 +323,57 @@ proofs count:
 A lease deadline, a timer, IBus's own clock, a refused or lost message and
 a failed revoke are never proofs: a lease can have expired while a worker
 that passed its output checkpoint is still stopped before its write. The
-one exception is a refused **offer**: the daemon never held that epoch, so
-IBus may go straight back to Owner (it held ownership a moment ago and no
-earlier epoch is outstanding, or it would be in Revoking).
+one exception is an offer refused with `never-held` for this exact daemon,
+IBus instance and epoch: the daemon never held that epoch, so IBus may go
+straight back to Owner (it held ownership a moment ago and no earlier
+epoch is outstanding, or it would be in Revoking). A plain refusal, `stale`
+or a refusal of a duplicate offer does not count.
+
+A release counts only if it names the daemon instance IBus is talking to,
+IBus's own instance, and the epoch it is waiting for (or, for `reset`, its
+own instance). A release for any other triple is ignored.
+
+### Message fencing
+
+**Process identity.** Each process is identified by `(pid, start_time)`,
+where `start_time` is field 22 of `/proc/<pid>/stat` (clock ticks since
+boot). A pid can be reused, the pair cannot within a boot, and start
+times order processes by when they started. The daemon reads the IBus
+engine's identity from `SO_PEERCRED` on the connection and
+`/proc/<pid>/stat`, never from the message. IBus records the daemon's
+identity the same way and holds a pidfd on it. A pidfd stays bound to the
+process it was opened for, so its becoming readable proves that process
+exited, which is the only exit evidence IBus accepts. A pid lookup alone
+can name a reused pid.
+
+**Instance IDs.** `I` is the IBus engine's process identity. The daemon
+keeps the newest IBus identity it has accepted a `reset` from, `I_cur`:
+
+- A `reset` from an identity newer than `I_cur` (later start time) becomes
+  `I_cur`. It drops every lease from older identities and is answered as
+  above.
+- A `reset` from `I_cur` again (a retransmission) is answered again and
+  changes nothing.
+- A `reset` from an older identity, or from a process that is no longer
+  alive (its pidfd is readable when the daemon reads the message), is
+  answered `superseded` and changes nothing. So a delayed reset from a
+  retired instance cannot cancel a newer instance's lease.
+- `offer`, `renew` and `revoke` are accepted only from `I_cur`, and only on
+  a connection whose peer is that live process. Anything else is refused
+  without changing state, so a retired instance cannot reclaim ownership.
+
+**Epochs.** Per `I_cur`, the daemon records the highest epoch it has seen
+and whether that epoch was granted. An offer for that same epoch is
+answered as before (`granted` with the current deadline while held, or
+`stale` once it ended). An offer for a lower epoch is `stale`. Only an
+offer the daemon examined and rejected *before* recording its epoch gets
+`refused never-held`, and the daemon then records that epoch as seen,
+so it can never be granted later.
+
+**Replies.** Every reply echoes `daemon`, `ibus` and `epoch`. IBus drops a
+reply whose triple does not match a request it is still waiting for.
+
+### Lost renewal acknowledgements
 
 The simulator checks this invariant directly: every transition into Owner
 must carry one of the two proofs.
@@ -427,14 +501,30 @@ It must model, at minimum:
   including between an output checkpoint and its write;
 - each message (offer, renew, revoke, reset and every reply) lost, delayed
   past later messages, or delivered twice;
-- an output transaction in flight at every revoke, reset and expiry.
+- an output transaction in flight at every revoke, reset and expiry;
+- several IBus instances alive at once (an old one not yet exited when the
+  new one starts), with the old one still sending, and pid reuse.
 
-It asserts G1 (no instant at which both match, and no daemon write after
-IBus resumed matching) and the ownership recovery invariant (every entry
-into Owner carries a release or an exit) in every scenario, and G3 (IBus back to Owner within
-the stated bound) in every scenario where the daemon answers or has exited.
-The handoff is not enabled, even experimentally, until G1 holds in all of
-them.
+It asserts in every scenario:
+
+- G1: no instant at which both match, and no daemon write after IBus
+  resumed matching;
+- the ownership recovery invariant: every entry into Owner carries a
+  release or an exit, or a `never-held` refusal of the epoch just offered;
+- a retired IBus instance never causes a grant, a renewal or a dropped
+  lease after a newer instance's `reset` was accepted;
+- a duplicate offer gets the same answer as the first, and a refused
+  duplicate never sends IBus to Owner;
+- an old `reset` never invalidates the lease of a newer instance;
+- every release IBus acts on names the exact daemon instance, IBus
+  instance and epoch it was waiting for;
+- IBus treats a daemon as exited only on pidfd evidence for that exact
+  process (pid reuse is modelled);
+
+It also asserts G3 (IBus back to Owner within the stated bound) in every
+scenario where the daemon answers or has exited. The handoff is not
+enabled, even experimentally, until every safety assertion above holds in
+all of them.
 
 ## Testing
 
@@ -467,7 +557,8 @@ Daemon status (additive):
 - `ownership_refusals_total`
 - `ownership_last_refusal`: `focus-mismatch`, `focus-inexact`,
   `config-mismatch`, `expired`, `replayed-epoch`, `busy`, `paused`,
-  `output-disconnected`, `version`, `session`
+  `output-disconnected`, `version`, `session`, `superseded-instance`,
+  `retired-instance`
 - `ownership_late_events_dropped_total`
 
 IBus telemetry: the per-context owner (`quarantine`, `ibus`, `offering`,
