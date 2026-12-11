@@ -30,7 +30,10 @@ const BACKEND_NAME: &str = "gnome-window";
 const SHELL_NAME: &str = "org.gnome.Shell";
 const TRACKER_PATH: &str = "/org/wayexpand/ShellWindowTracker";
 const TRACKER_IFACE: &str = "org.wayexpand.ShellWindowTracker1";
-const EXTENSIONS_PATH: &str = "/org/gnome/Shell/Extensions";
+/// GNOME Shell has served `org.gnome.Shell.Extensions` at both object paths
+/// across supported releases (GNOME 50 serves it only at `/org/gnome/Shell`).
+/// Try them in this order, the same order as `scripts/gnome-extension-dbus.sh`.
+const EXTENSIONS_PATHS: [&str; 2] = ["/org/gnome/Shell/Extensions", "/org/gnome/Shell"];
 const EXTENSIONS_IFACE: &str = "org.gnome.Shell.Extensions";
 /// The extension protocol this tracker speaks.
 const PROTOCOL_VERSION: u32 = 2;
@@ -1327,6 +1330,54 @@ fn extension_state_from_info(
     }
 }
 
+/// Whether a reply means the extension-management interface is not served at
+/// this object path, so the next candidate path should be tried. GDBus reports
+/// a missing object as `UnknownMethod`.
+fn is_wrong_extensions_path(error: &zbus::Error) -> bool {
+    matches!(
+        error,
+        zbus::Error::MethodError(name, _, _) if matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownObject"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+                | "org.freedesktop.DBus.Error.UnknownMethod"
+        )
+    )
+}
+
+/// Run `call` against each candidate extension-management path until one
+/// serves the interface; returns the path that answered with the result.
+fn on_extensions_path<T>(
+    mut call: impl FnMut(&'static str) -> zbus::Result<T>,
+) -> zbus::Result<(&'static str, T)> {
+    let mut last = None;
+    for path in EXTENSIONS_PATHS {
+        match call(path) {
+            Ok(value) => return Ok((path, value)),
+            Err(error) if is_wrong_extensions_path(&error) => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.expect("EXTENSIONS_PATHS is not empty"))
+}
+
+fn call_extensions_bool_method(
+    connection: &Connection,
+    owner: &str,
+    method: &str,
+) -> Result<bool, GnomeWindowError> {
+    let (_, reply) = on_extensions_path(|path| {
+        connection.call_method(
+            Some(owner),
+            path,
+            Some(EXTENSIONS_IFACE),
+            method,
+            &(EXTENSION_UUID,),
+        )
+    })?;
+    Ok(reply.body().deserialize::<bool>()?)
+}
+
 /// Ask GNOME Shell about the WayExpand extension. Errors mean GNOME Shell
 /// is not running or not answering.
 pub fn extension_status() -> Result<ExtensionStatus, GnomeWindowError> {
@@ -1334,20 +1385,20 @@ pub fn extension_status() -> Result<ExtensionStatus, GnomeWindowError> {
     // Address the Shell found here, not the name a replacement could
     // take over in between.
     let owner = shell_owner(&connection)?;
-    let info: std::collections::HashMap<String, OwnedValue> = connection
-        .call_method(
+    let (path, reply) = on_extensions_path(|path| {
+        connection.call_method(
             Some(owner.as_str()),
-            EXTENSIONS_PATH,
+            path,
             Some(EXTENSIONS_IFACE),
             "GetExtensionInfo",
             &(EXTENSION_UUID,),
-        )?
-        .body()
-        .deserialize()?;
+        )
+    })?;
+    let info: std::collections::HashMap<String, OwnedValue> = reply.body().deserialize()?;
     let user_extensions_enabled = connection
         .call_method(
             Some(owner.as_str()),
-            EXTENSIONS_PATH,
+            path,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &(EXTENSIONS_IFACE, "UserExtensionsEnabled"),
@@ -1369,16 +1420,7 @@ pub fn enable_extension() -> Result<bool, GnomeWindowError> {
     // Address the Shell found here, not the name a replacement could
     // take over in between.
     let owner = shell_owner(&connection)?;
-    Ok(connection
-        .call_method(
-            Some(owner.as_str()),
-            EXTENSIONS_PATH,
-            Some(EXTENSIONS_IFACE),
-            "EnableExtension",
-            &(EXTENSION_UUID,),
-        )?
-        .body()
-        .deserialize::<bool>()?)
+    call_extensions_bool_method(&connection, &owner, "EnableExtension")
 }
 
 /// Ask GNOME Shell to disable the extension. Setup uses this only to unwind
@@ -1388,16 +1430,7 @@ pub fn disable_extension() -> Result<bool, GnomeWindowError> {
     // Address the Shell found here, not the name a replacement could
     // take over in between.
     let owner = shell_owner(&connection)?;
-    Ok(connection
-        .call_method(
-            Some(owner.as_str()),
-            EXTENSIONS_PATH,
-            Some(EXTENSIONS_IFACE),
-            "DisableExtension",
-            &(EXTENSION_UUID,),
-        )?
-        .body()
-        .deserialize::<bool>()?)
+    call_extensions_bool_method(&connection, &owner, "DisableExtension")
 }
 
 #[cfg(test)]
@@ -2050,5 +2083,60 @@ mod tests {
         assert!(!script.contains("org.gnome.desktop.input-sources current"));
         assert!(script.contains("LatestOnlyDelivery"));
         assert!(queue.contains("class LatestOnlyDelivery"));
+    }
+
+    fn method_error(name: &str) -> zbus::Error {
+        zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from(name).unwrap(),
+            None,
+            zbus::message::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn extension_calls_fall_back_to_the_shell_object_path() {
+        // GNOME Shell 50 serves org.gnome.Shell.Extensions only at
+        // /org/gnome/Shell; GDBus answers the old path with UnknownMethod.
+        let mut tried = Vec::new();
+        let (path, value) = on_extensions_path(|path| {
+            tried.push(path);
+            if path == "/org/gnome/Shell" {
+                Ok(7)
+            } else {
+                Err(method_error("org.freedesktop.DBus.Error.UnknownMethod"))
+            }
+        })
+        .unwrap();
+        assert_eq!((path, value), ("/org/gnome/Shell", 7));
+        assert_eq!(tried, EXTENSIONS_PATHS);
+    }
+
+    #[test]
+    fn extension_calls_stop_at_the_first_answering_path_or_real_error() {
+        let mut calls = 0;
+        let (path, _) = on_extensions_path(|_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((path, calls), (EXTENSIONS_PATHS[0], 1));
+
+        let mut calls = 0;
+        let error = on_extensions_path::<()>(|_| {
+            calls += 1;
+            Err(method_error("org.freedesktop.DBus.Error.AccessDenied"))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(!is_wrong_extensions_path(&error));
+
+        let error = on_extensions_path::<()>(|_| {
+            Err(method_error("org.freedesktop.DBus.Error.UnknownObject"))
+        })
+        .unwrap_err();
+        assert!(is_wrong_extensions_path(&error));
     }
 }
