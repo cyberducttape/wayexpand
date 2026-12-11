@@ -180,6 +180,10 @@ struct Item {
     until: Instant,
     snippet_copy: CopyState,
     trigger_copy: CopyState,
+    /// Sessions of earlier copies replaced by a retry while unconfirmed:
+    /// cancelled, but kept until they are known to have stopped, so a
+    /// discard still waits for them and reports them.
+    retired: Vec<CopyTicket>,
 }
 
 impl Item {
@@ -196,6 +200,14 @@ impl Item {
         [&self.snippet_copy, &self.trigger_copy]
             .into_iter()
             .filter_map(|state| state.ticket().cloned())
+            .chain(self.retired.iter().cloned())
+    }
+
+    /// Settle both copy states and forget retired sessions that ended.
+    fn settle(&mut self) {
+        self.snippet_copy.settle();
+        self.trigger_copy.settle();
+        self.retired.retain(|ticket| !ticket.is_done());
     }
 
     /// Drop one text, returning its pending export's ticket, if any.
@@ -230,6 +242,16 @@ struct Store {
 }
 
 impl Store {
+    /// Copies of texts that are no longer held: cancelled now, while the
+    /// text is dropped (cancelling never blocks), and handed to the sweeper
+    /// only to wait for them to confirm stopping.
+    fn retire(&mut self, tickets: impl IntoIterator<Item = CopyTicket>) {
+        for ticket in tickets {
+            crate::clipboard::cancel_copy(&ticket);
+            self.to_withdraw.push(ticket);
+        }
+    }
+
     fn expire(&mut self, now: Instant) {
         let mut withdraw = Vec::new();
         self.items.retain(|item| {
@@ -239,28 +261,43 @@ impl Store {
             }
             keep
         });
-        self.to_withdraw.extend(withdraw);
+        self.retire(withdraw);
     }
 
     /// Wipe every text whose class `allowed` no longer permits to export.
     fn retain_allowed(&mut self, allowed: &dyn Fn(ClipboardContentClass) -> bool) {
+        let mut dropped = Vec::new();
         for item in &mut self.items {
             if item
                 .snippet
                 .as_ref()
                 .is_some_and(|text| !allowed(text.class))
             {
-                self.to_withdraw.extend(item.drop_part(Part::Snippet));
+                dropped.extend(item.drop_part(Part::Snippet));
             }
             if item
                 .trigger
                 .as_ref()
                 .is_some_and(|text| !allowed(text.class))
             {
-                self.to_withdraw.extend(item.drop_part(Part::Trigger));
+                dropped.extend(item.drop_part(Part::Trigger));
             }
         }
-        self.items.retain(|item| !item.is_empty());
+        self.retire(dropped);
+        self.remove_empty();
+    }
+
+    /// Remove items that hold no text; their retired sessions, still
+    /// unconfirmed, go to the sweeper.
+    fn remove_empty(&mut self) {
+        let mut retired = Vec::new();
+        self.items.retain_mut(|item| {
+            if item.is_empty() {
+                retired.append(&mut item.retired);
+            }
+            !item.is_empty()
+        });
+        self.retire(retired);
     }
 
     fn next_expiry(&self) -> Option<Instant> {
@@ -283,7 +320,8 @@ impl Store {
         let id = self.next_id;
         while self.items.len() >= MAX_ITEMS {
             if let Some(oldest) = self.items.pop_front() {
-                self.to_withdraw.extend(oldest.pending_tickets());
+                let tickets: Vec<_> = oldest.pending_tickets().collect();
+                self.retire(tickets);
             }
         }
         self.items.push_back(Item {
@@ -295,6 +333,7 @@ impl Store {
             until: now + window,
             snippet_copy: CopyState::Idle,
             trigger_copy: CopyState::Idle,
+            retired: Vec::new(),
         });
         Some(id)
     }
@@ -523,14 +562,16 @@ pub(crate) fn begin_copy(id: u64, part: Part, ticket: CopyTicket) -> CopyStart {
     if item.part(part).is_none() {
         return CopyStart::Gone;
     }
-    let state = item.copy_state_mut(part);
-    state.settle();
-    match state {
+    item.settle();
+    match item.copy_state_mut(part) {
         CopyState::Pending { op, .. } => return CopyStart::AlreadyPending(*op),
         // Retrying while an earlier session may still be running: stop
-        // that one first (cancelling never blocks), so two never race.
+        // that one first (cancelling never blocks), and keep its ticket
+        // until it is known to have stopped, so it is never lost track of.
         CopyState::Unconfirmed { ticket, .. } => {
-            let _ = crate::clipboard::withdraw_copy(ticket, Duration::ZERO);
+            let ticket = ticket.clone();
+            crate::clipboard::cancel_copy(&ticket);
+            item.retired.push(ticket);
         }
         CopyState::Idle | CopyState::Failed { .. } => {}
     }
@@ -563,7 +604,7 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
                 Part::Trigger => item.trigger = None,
             }
             *item.copy_state_mut(part) = CopyState::Idle;
-            store.items.retain(|item| !item.is_empty());
+            store.remove_empty();
         }
         Err(reason) => {
             let state = item.copy_state_mut(part);
@@ -603,8 +644,7 @@ pub(crate) fn status_json(now: Instant) -> serde_json::Value {
     let mut store = store();
     store.expire(now);
     for item in &mut store.items {
-        item.snippet_copy.settle();
-        item.trigger_copy.settle();
+        item.settle();
     }
     let items = store
         .items
@@ -879,6 +919,85 @@ mod tests {
                 reason: "not confirmed"
             }
         );
+    }
+
+    // WE-1211-18: a copy of a text that expires, is evicted or is no longer
+    // allowed is cancelled right then, not when the sweeper gets to it;
+    // the sweeper only waits for confirmation.
+    #[test]
+    fn dropping_a_text_cancels_its_copy_at_once() {
+        let now = Instant::now();
+        for drop_it in [
+            &(|store: &mut Store| store.expire(now + RECOVERY_WINDOW)) as &dyn Fn(&mut Store),
+            &|store: &mut Store| store.retain_allowed(&|_| false),
+            &|store: &mut Store| {
+                for _ in 0..MAX_ITEMS {
+                    store.record("character", text("newer"), None, now, RECOVERY_WINDOW);
+                }
+            },
+        ] {
+            let mut store = Store::default();
+            store
+                .record("character", text("secret"), None, now, RECOVERY_WINDOW)
+                .unwrap();
+            let running = ticket();
+            store.items[0].snippet_copy = CopyState::Pending {
+                op: 1,
+                ticket: Some(running.clone()),
+            };
+            drop_it(&mut store);
+            assert!(running.is_cancelled_for_test(), "cancelled with the text");
+            assert_eq!(
+                store.to_withdraw,
+                vec![running],
+                "confirmation is left to the sweeper"
+            );
+        }
+    }
+
+    // WE-1211-15: retrying an unconfirmed copy cancels the earlier session
+    // and keeps its ticket; a discard right after, with that session still
+    // stalled, withdraws and reports both.
+    #[test]
+    fn a_retry_keeps_the_unconfirmed_session_for_discard() {
+        let _guard = global_store_test_lock();
+        clear_for_test();
+        let now = Instant::now();
+        let id = record("character", text("secret"), None, now).unwrap();
+        let stalled = ticket();
+        let CopyStart::Started(first) = begin_copy(id, Part::Snippet, stalled.clone()) else {
+            panic!("a copy should start");
+        };
+        assert!(finish_copy(id, Part::Snippet, first, Err("not confirmed")));
+        let retry = ticket();
+        assert!(matches!(
+            begin_copy(id, Part::Snippet, retry.clone()),
+            CopyStart::Started(_)
+        ));
+        assert!(stalled.is_cancelled_for_test());
+        let (discarded, tickets) = discard(Some(id));
+        assert_eq!(discarded, 1);
+        assert_eq!(tickets.len(), 2, "the retired session is not lost");
+        assert!(tickets.contains(&stalled) && tickets.contains(&retry));
+        let summary = crate::clipboard::withdraw_all(&tickets, Duration::ZERO);
+        assert_eq!(summary.unconfirmed, 2);
+
+        // A retired session that ended is forgotten.
+        let id = record("character", text("again"), None, now).unwrap();
+        let ended = ticket();
+        let CopyStart::Started(op) = begin_copy(id, Part::Snippet, ended.clone()) else {
+            panic!("a copy should start");
+        };
+        assert!(finish_copy(id, Part::Snippet, op, Err("not confirmed")));
+        assert!(matches!(
+            begin_copy(id, Part::Snippet, CopyTicket::finished_for_test()),
+            CopyStart::Started(_)
+        ));
+        ended.finish_for_test();
+        let _ = status_json(now);
+        let (_, tickets) = discard(Some(id));
+        assert!(!tickets.contains(&ended), "{tickets:?}");
+        clear_for_test();
     }
 
     // The store is process-global; one test exercises it end to end so

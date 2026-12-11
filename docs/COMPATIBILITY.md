@@ -1167,7 +1167,10 @@ returns `pending` with that copy's `operation`. `recovery-copy` and
 client's item list came from (the GUI sends it); when it names another run,
 nothing changes and the reply is `{"result":"unavailable","error":"stale-instance"}`
 for a copy, or `discarded` 0 with `error` `stale-instance` for a discard.
-Without the word, the request applies to the current run as before. A malformed request returns
+Without the word, the request applies to the current run as before.
+`wayexpand recovery copy-*` and `discard` send it when given
+`--instance TOKEN`, and exit `1` with a stale-instance message when the
+daemon refuses it. A malformed request returns
 `{"error":"usage"}` and changes nothing. `recovery-status` is read-only;
 `recovery-copy` and `recovery-discard` are refused when
 `disable_control_socket_mutations` is true. `wayexpand recovery copy-*` exits

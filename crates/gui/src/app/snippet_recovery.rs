@@ -59,17 +59,27 @@ impl GuiApp {
         if value["error"] == "stale-instance" {
             self.status = Status::warning(self.strings.snippet_recovery_stale());
         } else if command.starts_with("recovery-discard") {
+            let discarded = value["discarded"].as_u64().unwrap_or(0);
             let unconfirmed = value["copies_unconfirmed"].as_u64().unwrap_or(0);
             let offered = value["copies_already_offered"].as_u64().unwrap_or(0);
-            self.status = if unconfirmed > 0 {
-                Status::warning(
+            // Both warnings can apply at once; neither hides the other.
+            let mut warnings = Vec::new();
+            if discarded == 0 {
+                warnings.push(self.strings.snippet_recovery_discard_none().to_owned());
+            }
+            if unconfirmed > 0 {
+                warnings.push(
                     self.strings
                         .snippet_recovery_discard_unconfirmed(unconfirmed),
-                )
-            } else if offered > 0 {
-                Status::warning(self.strings.snippet_recovery_discard_offered())
-            } else {
+                );
+            }
+            if offered > 0 {
+                warnings.push(self.strings.snippet_recovery_discard_offered().to_owned());
+            }
+            self.status = if warnings.is_empty() {
                 Status::success(self.strings.snippet_recovery_discarded())
+            } else {
+                Status::warning(warnings.join(" "))
             };
         } else if command.starts_with("recovery-copy") {
             self.status = match value["result"].as_str() {

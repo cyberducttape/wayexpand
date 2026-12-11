@@ -738,17 +738,20 @@ pub(super) fn copy_session(
     for mime_type in TEXT_TYPES {
         source.offer(mime_type.to_owned());
     }
-    // Decided atomically with a withdrawal: one that came in while the
-    // device was opening keeps the text off the clipboard, and one that
-    // comes after this point is told the text was offered.
-    if !abort.try_offer() {
+    // The selection request is set and written under the lock a
+    // withdrawal takes: one that came first keeps it from ever being sent,
+    // and one that comes later waits for it and is told the text was
+    // offered. Flushing never blocks.
+    if !abort.publish(|| {
+        device.set_selection(Some(&source));
+        let _ = connection.flush();
+    }) {
         source.destroy();
         device.destroy();
         manager.destroy();
         let _ = connection.flush();
         return Ok(());
     }
-    device.set_selection(Some(&source));
     if !sync_offer_events(
         &connection,
         &mut queue,
@@ -784,6 +787,7 @@ pub(super) fn copy_session(
         let _ = connection.flush();
         return Err("clipboard ownership was not retained");
     }
+    abort.mark_owned();
     let _ = result.try_send(super::CopyResult::Copied);
     loop {
         if abort.is_cancelled() {

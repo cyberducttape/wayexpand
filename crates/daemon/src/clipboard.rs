@@ -640,6 +640,14 @@ pub(crate) fn withdraw_copy(ticket: &CopyTicket, wait: Duration) -> Withdrawal {
     Withdrawal::Cancelled
 }
 
+/// Cancel a copy without waiting: it sets the ticket's flag and wakes its
+/// session. It may wait only for a selection request being written at that
+/// moment, which does not block. [`withdraw_copy`] also waits for the
+/// session to confirm.
+pub(crate) fn cancel_copy(ticket: &CopyTicket) {
+    ticket.0.cancellation.cancel();
+}
+
 /// What withdrawing several copies found; see [`withdraw_all`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WithdrawalSummary {
@@ -695,14 +703,30 @@ impl CopyRequest {
         let _ = self.result.try_send(result);
     }
 }
+/// How far a copy got towards the clipboard. Each stage is entered only
+/// while holding the copy's decision lock, which cancelling takes too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum OfferStage {
+    /// Nothing was sent to the compositor.
+    #[default]
+    NotOffered,
+    /// Publication was allowed and the selection request is being
+    /// submitted (or its submission failed part-way: it may have arrived).
+    Authorized,
+    /// The selection request was written to the compositor connection.
+    Submitted,
+    /// The compositor confirmed the selection is ours.
+    Owned,
+}
+
 #[derive(Clone)]
 pub(super) struct CopyCancellation {
     cancelled: Arc<AtomicBool>,
-    offered: Arc<AtomicBool>,
-    /// Serializes [`Self::cancel`] with [`Self::try_offer`], so exactly one
-    /// of them wins: a cancelled copy is never offered, and a cancellation
-    /// that comes after the offer knows it.
-    decision: Arc<Mutex<()>>,
+    /// Serializes [`Self::cancel`] with [`Self::publish`], the selection
+    /// request included: a cancelled copy never sends one, and a
+    /// cancellation that returns before a request was sent means none will
+    /// be.
+    stage: Arc<Mutex<OfferStage>>,
     waker: crate::waker::Waker,
 }
 
@@ -710,38 +734,53 @@ impl CopyCancellation {
     fn new() -> std::io::Result<Self> {
         Ok(Self {
             cancelled: Arc::new(AtomicBool::new(false)),
-            offered: Arc::new(AtomicBool::new(false)),
-            decision: Arc::new(Mutex::new(())),
+            stage: Arc::new(Mutex::new(OfferStage::NotOffered)),
             waker: crate::waker::Waker::new()?,
         })
     }
 
-    /// Decide, atomically with any cancellation, that the text may be
-    /// offered to other clients. `false` means it was cancelled first and
-    /// must never be published; `true` means any later cancellation will be
-    /// reported as coming after the offer.
-    pub(super) fn try_offer(&self) -> bool {
-        let _decision = self
-            .decision
+    fn stage_lock(&self) -> std::sync::MutexGuard<'_, OfferStage> {
+        self.stage
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Publish the text, atomically with any cancellation: `submit` sets
+    /// the selection and writes it to the compositor, all under the lock
+    /// [`Self::cancel`] takes. Returns `false`, without calling `submit`,
+    /// when the copy was cancelled first. `submit` must not block (a
+    /// Wayland flush does not), so a cancellation waits only that long.
+    pub(super) fn publish(&self, submit: impl FnOnce()) -> bool {
+        let mut stage = self.stage_lock();
         if self.cancelled.load(Ordering::Acquire) {
             return false;
         }
-        self.offered.store(true, Ordering::Release);
+        *stage = OfferStage::Authorized;
+        submit();
+        *stage = OfferStage::Submitted;
         true
     }
 
+    /// The compositor confirmed the selection.
+    pub(super) fn mark_owned(&self) {
+        let mut stage = self.stage_lock();
+        if *stage == OfferStage::Submitted {
+            *stage = OfferStage::Owned;
+        }
+    }
+
+    pub(crate) fn stage(&self) -> OfferStage {
+        *self.stage_lock()
+    }
+
+    /// Whether a selection request may have reached the compositor.
     fn was_offered(&self) -> bool {
-        self.offered.load(Ordering::Acquire)
+        self.stage() >= OfferStage::Authorized
     }
 
     fn cancel(&self) {
         {
-            let _decision = self
-                .decision
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _stage = self.stage_lock();
             self.cancelled.store(true, Ordering::Release);
         }
         self.waker.wake();
@@ -1446,42 +1485,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cancellation_and_offer_are_decided_once() {
-        // WE-1211-09: a session's "may I publish?" and a withdrawal are one
-        // decision. Cancelled first: the offer is refused. Offered first:
-        // the withdrawal sees it was offered.
+    fn cancellation_and_the_selection_request_are_serialized() {
+        // WE-1211-09, -14: publishing (deciding, setting the selection and
+        // writing it to the compositor) and cancelling exclude each other.
+        // Cancelled first: no request is ever sent.
         let ticket = CopyTicket::new().unwrap();
         ticket.0.cancellation.cancel();
-        assert!(!ticket.0.cancellation.try_offer());
-        assert!(!ticket.was_offered());
+        let mut sent = false;
+        assert!(!ticket.0.cancellation.publish(|| sent = true));
+        assert!(!sent && !ticket.was_offered());
+        assert_eq!(ticket.0.cancellation.stage(), OfferStage::NotOffered);
 
+        // Published first: a withdrawal waits for the request to be written
+        // and then knows it was. It never returns while one is in flight.
         let ticket = CopyTicket::new().unwrap();
-        assert!(ticket.0.cancellation.try_offer());
-        assert_eq!(
-            withdraw_copy(&ticket, Duration::ZERO),
-            Withdrawal::Unconfirmed
+        let cancellation = ticket.0.cancellation.clone();
+        let (entered, submitting) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            cancellation.publish(|| {
+                entered.send(()).unwrap();
+                // The selection request, stalled mid-submission.
+                held.recv().unwrap();
+            })
+        });
+        submitting.recv().unwrap();
+        let withdrawing = ticket.clone();
+        let withdrawal =
+            std::thread::spawn(move || withdraw_copy(&withdrawing, Duration::from_millis(50)));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !withdrawal.is_finished(),
+            "a withdrawal never completes while the selection is being submitted"
         );
-        assert!(ticket.was_offered(), "a later withdrawal knows");
+        release.send(()).unwrap();
+        assert!(worker.join().unwrap());
+        assert_eq!(withdrawal.join().unwrap(), Withdrawal::Unconfirmed);
+        assert!(ticket.was_offered());
+        assert_eq!(ticket.0.cancellation.stage(), OfferStage::Submitted);
+        ticket.0.cancellation.mark_owned();
+        assert_eq!(ticket.0.cancellation.stage(), OfferStage::Owned);
 
-        // Racing, the two always agree on who won.
+        // Racing, a request is sent exactly when publication won, and a
+        // withdrawal that returned first means no request was sent.
         for _ in 0..500 {
             let ticket = CopyTicket::new().unwrap();
             let cancellation = ticket.0.cancellation.clone();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&requests);
             let start = Arc::new(std::sync::Barrier::new(2));
             let worker_start = Arc::clone(&start);
             let worker = std::thread::spawn(move || {
                 worker_start.wait();
-                cancellation.try_offer()
+                cancellation.publish(|| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                })
             });
             start.wait();
             ticket.0.cancellation.cancel();
-            let offered_after_cancel = ticket.was_offered();
+            let sent_before_cancel_returned = requests.load(Ordering::SeqCst);
             let published = worker.join().unwrap();
-            if published {
-                assert!(ticket.was_offered());
-            } else {
-                assert!(!offered_after_cancel && !ticket.was_offered());
-            }
+            assert_eq!(requests.load(Ordering::SeqCst), usize::from(published));
+            assert_eq!(sent_before_cancel_returned, usize::from(published));
+            assert_eq!(ticket.was_offered(), published);
         }
     }
 

@@ -119,6 +119,7 @@ snippet_recovery_stale = "Layanan dimulai ulang sejak daftar ini ditampilkan, ja
 snippet_recovery_discarded = "Dibuang."
 snippet_recovery_discard_unconfirmed = "Dibuang, tetapi {count} permintaan salin tidak mengonfirmasi berhenti. Permintaan itu tidak akan lagi menawarkan teks; periksa papan klip Anda."
 snippet_recovery_discard_offered = "Dibuang. Teks sudah ditawarkan di papan klip, jadi pengelola papan klip mungkin menyimpan salinannya, dan WayExpand tidak dapat menghapusnya."
+snippet_recovery_discard_none = "Tidak ada yang dibuang: item itu sudah tidak disimpan."
 trace_progress = "Progres keluaran terkonfirmasi: {erased} unit dihapus, {inserted} unit disisipkan"
 cursor_placement = "Posisi kursor: karakter {position}"
 template_error = "Kesalahan templat: {error}"

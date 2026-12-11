@@ -4,6 +4,26 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A recovery copy now sets and sends its clipboard selection under the
+  same lock that withdrawing takes. A withdrawal that returns first means no
+  selection request was ever sent, so a discarded copy can no longer replace
+  the clipboard afterwards. Copies track three stages separately: allowed to
+  publish, request sent, and ownership confirmed.
+- Retrying an unconfirmed recovery copy keeps the earlier copy's
+  cancellation handle until that copy has stopped. A discard right after the
+  retry withdraws and reports both copies.
+- A text that expires, is evicted or is no longer allowed by policy has its
+  pending copy cancelled at that moment. The background sweeper now only
+  waits for the copy to confirm it stopped.
+- `wayexpand recovery copy-*` and `discard` accept `--instance TOKEN`, the
+  `instance` from `recovery status --json`. A request from before a daemon
+  restart is then refused with a specific message instead of acting on a
+  different item.
+- The GUI now shows both discard warnings when both apply (a copy that did
+  not confirm stopping, and text already offered on the clipboard). It no
+  longer reports a discard that removed nothing as a success.
+- Documented that a GNOME extension older than the switch protocol, still
+  loaded before a new login, gets no Shell-side activation deadline.
 - GNOME input-source activation fixes the deadline it gives GNOME Shell
   once, at the start, from the same deadline as WayExpand's own. Before,
   time spent connecting to the session bus was not deducted, so Shell could
