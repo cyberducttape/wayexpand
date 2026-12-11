@@ -1130,9 +1130,13 @@ snippets the daemon kept after refusing them or after output stopped
 part-way. Each reply is one JSON object and never contains the texts.
 `recovery-status` returns `items` (newest first; each has `id`, `reason`,
 `snippet`, `trigger`, `age_seconds`, `expires_in_seconds`, `snippet_copy` and
-`trigger_copy` (`idle`, `pending` or `failed`, or null for a text the item
-does not hold) and `copy_failure` (the latest failure reason, or null)),
-`window_seconds`, `max_items`, `persisted` (always `false`),
+`trigger_copy` (`idle`, `pending`, `unconfirmed` or `failed`, or null for a
+text the item does not hold; `unconfirmed` means the copy reported no success
+but its clipboard session has not been seen to stop, so a retry or discard
+stops that session first, and it reads `failed` once the session has ended)
+and `copy_failure` (the latest failure reason, or null)),
+`window_seconds`, `max_items`, `persisted` (always `false`), `instance` (a
+random token for this daemon run; item IDs start again at 1 after a restart),
 `timed_eviction` (always `true`: texts are wiped when they expire even if
 nothing reads the store) and `clipboard_export` (`available`, `state` and
 `reason`). `state` is `available`, `temporarily-unavailable` (the
@@ -1158,7 +1162,12 @@ already offered the text before they were stopped: withdrawing ends
 WayExpand's offer but cannot erase a copy a clipboard manager kept). A text that expires or that
 organization policy no longer allows is withdrawn the same way. Only one
 copy of a text runs at a time: `recovery-copy` while one is pending
-returns `pending` with that copy's `operation`. A malformed request returns
+returns `pending` with that copy's `operation`. `recovery-copy` and
+`recovery-discard` accept a final `instance=<token>` word naming the run the
+client's item list came from (the GUI sends it); when it names another run,
+nothing changes and the reply is `{"result":"unavailable","error":"stale-instance"}`
+for a copy, or `discarded` 0 with `error` `stale-instance` for a discard.
+Without the word, the request applies to the current run as before. A malformed request returns
 `{"error":"usage"}` and changes nothing. `recovery-status` is read-only;
 `recovery-copy` and `recovery-discard` are refused when
 `disable_control_socket_mutations` is true. `wayexpand recovery copy-*` exits

@@ -862,13 +862,23 @@ fn valid_context_key(terminal_id: &str, session_id: &str) -> bool {
 fn recovery_request(command: &str) -> Option<String> {
     use crate::recovery::Part;
     use crate::refusal_notice::ControlCopy;
-    let words: Vec<&str> = command.split_whitespace().collect();
+    let mut words: Vec<&str> = command.split_whitespace().collect();
     if !words
         .first()
         .is_some_and(|verb| verb.starts_with("recovery-"))
     {
         return None;
     }
+    // A client that shows items names the daemon run they came from, so an
+    // ID from before a restart cannot reach a different item.
+    let instance = match words.last().and_then(|word| word.strip_prefix("instance=")) {
+        Some(token) if words.len() > 1 && words[0] != "recovery-status" => {
+            words.pop();
+            Some(token)
+        }
+        _ => None,
+    };
+    let stale = !crate::recovery::instance_matches(instance);
     let id = |word: Option<&&str>| word.map(|word| word.parse::<u64>().ok());
     let response = match words.as_slice() {
         ["recovery-status"] => {
@@ -887,6 +897,12 @@ fn recovery_request(command: &str) -> Option<String> {
                 return Some("{\"error\":\"usage\"}\n".to_owned());
             };
             let id = (id != 0).then_some(id);
+            if stale {
+                return Some(format!(
+                    "{}\n",
+                    serde_json::json!({"result": "unavailable", "error": "stale-instance"})
+                ));
+            }
             match crate::refusal_notice::copy_for_control(id, part) {
                 ControlCopy::Copied(id) => {
                     serde_json::json!({"result": "copied", "id": id, "part": part.as_str()})
@@ -918,6 +934,18 @@ fn recovery_request(command: &str) -> Option<String> {
             // text, but cannot erase a copy a clipboard manager already
             // took: `copies_already_offered` counts copies that had
             // offered the text before they were stopped.
+            if stale {
+                return Some(format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "discarded": 0,
+                        "copies_withdrawn": 0,
+                        "copies_unconfirmed": 0,
+                        "copies_already_offered": 0,
+                        "error": "stale-instance",
+                    })
+                ));
+            }
             let (discarded, tickets) = crate::recovery::discard(id);
             let summary = crate::clipboard::withdraw_all(&tickets, crate::recovery::WITHDRAW_WAIT);
             serde_json::json!({
@@ -2888,5 +2916,46 @@ mod tests {
         assert_eq!(status["timed_eviction"], true);
         assert_eq!(status["clipboard_export"]["available"], true);
         assert!(status["items"].is_array());
+        assert_eq!(
+            status["instance"].as_str(),
+            Some(crate::recovery::instance())
+        );
+    }
+
+    // WE-1211-11: item IDs start again after a restart. A copy or discard
+    // that names another daemon run is refused and changes nothing; one
+    // that names this run, or none (older clients), proceeds.
+    #[test]
+    fn recovery_actions_from_another_daemon_run_are_refused() {
+        let _guard = crate::recovery::global_store_test_lock();
+        crate::recovery::clear_for_test();
+        let text = || {
+            Some(crate::recovery::ExportableText {
+                text: zeroize::Zeroizing::new("kept".into()),
+                class: wayexpand_core::ClipboardContentClass::public_text(),
+            })
+        };
+        let id = crate::recovery::record("character", text(), None, std::time::Instant::now())
+            .expect("kept");
+        let reply = |request: String| -> serde_json::Value {
+            serde_json::from_str(&recovery_request(&request).unwrap()).unwrap()
+        };
+        let stale = reply(format!("recovery-discard {id} instance=0123456789abcdef"));
+        assert_eq!(stale["error"], "stale-instance");
+        assert_eq!(stale["discarded"], 0);
+        let stale = reply(format!(
+            "recovery-copy snippet {id} instance=0123456789abcdef"
+        ));
+        assert_eq!(stale["result"], "unavailable");
+        assert_eq!(stale["error"], "stale-instance");
+        let stale = reply("recovery-discard instance=0123456789abcdef".to_owned());
+        assert_eq!(stale["discarded"], 0, "discard-all is fenced too");
+        let current = reply(format!(
+            "recovery-discard {id} instance={}",
+            crate::recovery::instance()
+        ));
+        assert_eq!(current["discarded"], 1);
+        assert_eq!(current["error"], serde_json::Value::Null);
+        crate::recovery::clear_for_test();
     }
 }

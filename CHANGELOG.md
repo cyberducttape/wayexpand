@@ -4,6 +4,31 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- GNOME input-source activation fixes the deadline it gives GNOME Shell
+  once, at the start, from the same deadline as WayExpand's own. Before,
+  time spent connecting to the session bus was not deducted, so Shell could
+  still switch the source after WayExpand had reported the activation as
+  unconfirmed. Activation requests, and extension enable and disable, now
+  go to the unique bus name of the Shell that WayExpand verified, not to
+  `org.gnome.Shell`, so a service that takes over the name in between never
+  receives them.
+- A recovery copy and its withdrawal now decide atomically which came first.
+  A withdrawn copy can no longer put the text on the clipboard after its
+  last check, and a withdrawal that comes after the offer reports it in
+  `copies_already_offered`.
+- A recovery copy whose result never arrived is now `unconfirmed`, not
+  `failed`. It keeps its cancellation handle until its clipboard session is
+  known to have stopped, so a discard, expiry or retry still withdraws a
+  session that might yet finish. A retry stops it before starting again.
+- `recovery-status` reports a per-run `instance` token. The GUI sends it
+  with copy and discard, and the daemon refuses (`stale-instance`) requests
+  that name another run. Item IDs restart at 1 after a daemon restart, so a
+  GUI left open could otherwise act on a different item with the same ID.
+- Expiry, eviction and policy changes now withdraw all pending recovery
+  copies at once, under one shared wait, as an explicit discard does.
+- The GUI now shows the result of a recovery discard, including copies that
+  did not confirm stopping and texts that had already been offered on the
+  clipboard.
 - Withdrawing a recovery copy (on discard, expiry or a policy change) no
   longer goes through the clipboard copy service. Before, a withdrawal could
   deadlock that service, and its 1-second limit did not bound waiting to

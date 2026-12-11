@@ -249,7 +249,7 @@ fn input_source_control_version(
     owner: &str,
 ) -> Result<u32, GnomeWindowError> {
     let reply = connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner),
         TRACKER_PATH,
         Some("org.freedesktop.DBus.Properties"),
         "Get",
@@ -295,7 +295,7 @@ pub fn active_keyboard_layout(
     let connection = plain_connection()?;
     let owner = shell_owner(&connection)?;
     let reply = connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner.as_str()),
         TRACKER_PATH,
         Some("org.freedesktop.DBus.Properties"),
         "Get",
@@ -315,7 +315,7 @@ pub fn active_keyboard_layout(
         None => return Err(GnomeWindowError::KeyboardLayoutUnavailable),
     }
     let reply = connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner.as_str()),
         TRACKER_PATH,
         Some(TRACKER_IFACE),
         "GetActiveKeyboardLayout",
@@ -340,7 +340,7 @@ pub fn extension_build_identity() -> Result<String, GnomeWindowError> {
 
 fn read_build_identity(connection: &Connection, owner: &str) -> Result<String, GnomeWindowError> {
     let reply = connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner),
         TRACKER_PATH,
         Some("org.freedesktop.DBus.Properties"),
         "Get",
@@ -409,7 +409,7 @@ fn read_active_input_source(
     owner: &str,
 ) -> Result<(String, String), GnomeWindowError> {
     let reply = connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner),
         TRACKER_PATH,
         Some(TRACKER_IFACE),
         "GetActiveInputSource",
@@ -467,6 +467,10 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
         deadline: Instant::now() + DBUS_INPUT_SOURCE_METHOD_TIMEOUT,
         poll: ACTIVATION_CONFIRM_POLL,
     };
+    // The deadline Shell enforces is fixed here, once, from the same
+    // deadline as ours: time spent connecting or waiting later never moves
+    // it.
+    let shell_deadline = shell_deadline_us(timing.deadline);
     let owner = timing.call(|remaining| shell_owner(&activation_connection(remaining)?))?;
     timing.call(|remaining| {
         input_source_control_version(&activation_connection(remaining)?, &owner)
@@ -492,7 +496,7 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
                 let reply = match expected {
                     Some(token) => connection
                         .call_method(
-                            Some(SHELL_NAME),
+                            Some(owner.as_str()),
                             TRACKER_PATH,
                             Some(TRACKER_IFACE),
                             "ActivateInputSourceIfUnchanged",
@@ -501,7 +505,7 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
                                 id,
                                 token.instance.as_str(),
                                 token.count,
-                                shell_deadline_us(remaining),
+                                shell_deadline,
                             ),
                         )
                         // The extension said it speaks the protocol; a
@@ -519,14 +523,14 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
                     // An extension speaking the switch protocol also takes a
                     // deadline when it cannot vouch for user switches.
                     None if switch_protocol => connection.call_method(
-                        Some(SHELL_NAME),
+                        Some(owner.as_str()),
                         TRACKER_PATH,
                         Some(TRACKER_IFACE),
                         "ActivateInputSourceBefore",
-                        &(kind, id, shell_deadline_us(remaining)),
+                        &(kind, id, shell_deadline),
                     ),
                     None => connection.call_method(
-                        Some(SHELL_NAME),
+                        Some(owner.as_str()),
                         TRACKER_PATH,
                         Some(TRACKER_IFACE),
                         "ActivateInputSource",
@@ -598,7 +602,7 @@ fn input_source_switch_protocol(
     owner: &str,
 ) -> Result<bool, GnomeWindowError> {
     let reply = match connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner),
         TRACKER_PATH,
         Some("org.freedesktop.DBus.Properties"),
         "Get",
@@ -627,7 +631,7 @@ fn read_user_switches(
 ) -> Result<Option<SwitchToken>, GnomeWindowError> {
     let reply = connection
         .call_method(
-            Some(SHELL_NAME),
+            Some(owner),
             TRACKER_PATH,
             Some(TRACKER_IFACE),
             "GetInputSourceUserSwitches",
@@ -654,6 +658,12 @@ fn activation_call_error(error: zbus::Error) -> GnomeWindowError {
             }
             USER_SWITCHED_ERROR => return user_switched_error(detail.as_deref()),
             ACTIVATION_EXPIRED_ERROR => return GnomeWindowError::InputSourceActivationExpired,
+            // Requests go to the unique name of the Shell we verified; when
+            // it is gone the bus says so and nothing else received them.
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner" => {
+                return GnomeWindowError::ShellRestarted
+            }
             _ => {}
         }
     }
@@ -679,13 +689,17 @@ const ACTIVATION_EXPIRED_ERROR: &str = "org.wayexpand.ShellWindowTracker1.Error.
 const SHELL_DEADLINE_MARGIN: Duration = Duration::from_millis(250);
 
 /// The absolute `CLOCK_MONOTONIC` time, in microseconds, by which Shell must
-/// have activated the source for a call with `remaining` time: GLib's
-/// `g_get_monotonic_time()` reads the same clock, so Shell compares it
-/// directly, however late its main loop handles the call.
-fn shell_deadline_us(remaining: Duration) -> i64 {
+/// have activated the source: [`SHELL_DEADLINE_MARGIN`] before `deadline`,
+/// WayExpand's own. `Instant` reads `CLOCK_MONOTONIC` on Linux, and GLib's
+/// `g_get_monotonic_time()` reads it too, so Shell compares the value
+/// directly, however late its main loop handles the call. Computed once per
+/// activation, never from a remaining budget captured earlier.
+fn shell_deadline_us(deadline: Instant) -> i64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     let now_us = now.tv_sec.saturating_mul(1_000_000) + now.tv_nsec / 1_000;
-    let budget = remaining.saturating_sub(SHELL_DEADLINE_MARGIN.min(remaining / 2));
+    let budget = deadline
+        .saturating_duration_since(Instant::now())
+        .saturating_sub(SHELL_DEADLINE_MARGIN);
     now_us.saturating_add(i64::try_from(budget.as_micros()).unwrap_or(i64::MAX))
 }
 
@@ -1126,10 +1140,12 @@ fn extension_state_from_info(
 /// is not running or not answering.
 pub fn extension_status() -> Result<ExtensionStatus, GnomeWindowError> {
     let connection = plain_connection()?;
-    shell_owner(&connection)?;
+    // Address the Shell found here, not the name a replacement could
+    // take over in between.
+    let owner = shell_owner(&connection)?;
     let info: std::collections::HashMap<String, OwnedValue> = connection
         .call_method(
-            Some(SHELL_NAME),
+            Some(owner.as_str()),
             EXTENSIONS_PATH,
             Some(EXTENSIONS_IFACE),
             "GetExtensionInfo",
@@ -1139,7 +1155,7 @@ pub fn extension_status() -> Result<ExtensionStatus, GnomeWindowError> {
         .deserialize()?;
     let user_extensions_enabled = connection
         .call_method(
-            Some(SHELL_NAME),
+            Some(owner.as_str()),
             EXTENSIONS_PATH,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
@@ -1159,10 +1175,12 @@ pub fn extension_status() -> Result<ExtensionStatus, GnomeWindowError> {
 /// after this login).
 pub fn enable_extension() -> Result<bool, GnomeWindowError> {
     let connection = plain_connection()?;
-    shell_owner(&connection)?;
+    // Address the Shell found here, not the name a replacement could
+    // take over in between.
+    let owner = shell_owner(&connection)?;
     Ok(connection
         .call_method(
-            Some(SHELL_NAME),
+            Some(owner.as_str()),
             EXTENSIONS_PATH,
             Some(EXTENSIONS_IFACE),
             "EnableExtension",
@@ -1176,10 +1194,12 @@ pub fn enable_extension() -> Result<bool, GnomeWindowError> {
 /// an activation it attempted when readiness verification subsequently fails.
 pub fn disable_extension() -> Result<bool, GnomeWindowError> {
     let connection = plain_connection()?;
-    shell_owner(&connection)?;
+    // Address the Shell found here, not the name a replacement could
+    // take over in between.
+    let owner = shell_owner(&connection)?;
     Ok(connection
         .call_method(
-            Some(SHELL_NAME),
+            Some(owner.as_str()),
             EXTENSIONS_PATH,
             Some(EXTENSIONS_IFACE),
             "DisableExtension",
@@ -1374,15 +1394,22 @@ mod tests {
         // g_get_monotonic_time()) and ends before WayExpand stops waiting.
         let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         let now_us = now.tv_sec * 1_000_000 + now.tv_nsec / 1_000;
-        let deadline = shell_deadline_us(Duration::from_secs(2));
+        let deadline = shell_deadline_us(Instant::now() + Duration::from_secs(2));
         let ahead = deadline - now_us;
         assert!(
             (1_700_000..=1_760_000).contains(&ahead),
             "2 s less the 250 ms margin, got {ahead} us"
         );
-        // A short budget keeps half for the reply.
-        let ahead = shell_deadline_us(Duration::from_millis(200)) - now_us;
-        assert!((100_000..=160_000).contains(&ahead), "{ahead} us");
+        // A deadline nearer than the margin is already past for Shell.
+        let ahead = shell_deadline_us(Instant::now() + Duration::from_millis(200)) - now_us;
+        assert!(ahead <= 10_000, "{ahead} us");
+        // However long the calls before the request take (a slow
+        // connection), the deadline Shell gets is the one fixed at the start.
+        let fixed = Instant::now() + Duration::from_secs(1);
+        let first = shell_deadline_us(fixed);
+        std::thread::sleep(Duration::from_millis(60));
+        let later = shell_deadline_us(fixed);
+        assert!((later - first).abs() <= 5_000, "{first} vs {later}");
         // The expired answer is its own error, not a failure or a success.
         assert!(matches!(
             activation_call_error(zbus::Error::MethodError(
