@@ -1158,8 +1158,13 @@ longer offered on the clipboard), and the reply has `discarded`,
 `copies_withdrawn`, `copies_unconfirmed` (withdrawals whose copy did not
 confirm stopping within 1 s in total; they are marked cancelled and will not
 offer the text after that) and `copies_already_offered` (copies that had
-already offered the text before they were stopped: withdrawing ends
-WayExpand's offer but cannot erase a copy a clipboard manager kept). A text that expires or that
+may have offered the text, including copies that had already ended:
+withdrawing ends WayExpand's offer but cannot erase a copy a clipboard
+manager kept) and `texts_offered_earlier` (discarded items whose text any
+copy may ever have offered, including copies whose tracking ended before the
+discard). Withdrawing never waits for a copy that is writing its selection
+at that moment: it is counted as possibly offered, and as unconfirmed if it
+does not stop within the wait. A text that expires or that
 organization policy no longer allows is withdrawn the same way. Only one
 copy of a text runs at a time: `recovery-copy` while one is pending
 returns `pending` with that copy's `operation`. `recovery-copy` and
@@ -1170,7 +1175,8 @@ for a copy, or `discarded` 0 with `error` `stale-instance` for a discard.
 Without the word, the request applies to the current run as before.
 `wayexpand recovery copy-*` and `discard` send it when given
 `--instance TOKEN`, and exit `1` with a stale-instance message when the
-daemon refuses it. A malformed request returns
+daemon refuses it. With `--id` but without `--instance` they still act on the current
+run, and print a warning on standard error. A malformed request returns
 `{"error":"usage"}` and changes nothing. `recovery-status` is read-only;
 `recovery-copy` and `recovery-discard` are refused when
 `disable_control_socket_mutations` is true. `wayexpand recovery copy-*` exits

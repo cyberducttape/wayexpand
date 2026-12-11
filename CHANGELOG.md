@@ -4,6 +4,22 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Withdrawing a recovery copy no longer waits for that copy, even while it
+  is writing its clipboard selection. Cancellation and the copy's progress
+  now share one atomic state, so a withdrawal returns within its time limit.
+  A copy caught mid-write is reported as possibly offered, and as
+  unconfirmed if it does not stop in time. The global recovery lock is never
+  held while waiting for a copy.
+- A selection write that fails part-way is recorded as uncertain, and such
+  a copy never reports success. A copy reports success only if it confirms
+  clipboard ownership before any withdrawal, so a withdrawn copy cannot
+  report "copied".
+- Discard replies add `texts_offered_earlier`. It counts discarded items
+  whose text was offered by a copy that has since ended, so that earlier
+  clipboard exposure is still reported. `copies_already_offered` now also
+  counts ended copies. The CLI and GUI warn in both cases.
+- `wayexpand recovery` warns on standard error when `--id` is given without
+  `--instance`.
 - A recovery copy now sets and sends its clipboard selection under the
   same lock that withdrawing takes. A withdrawal that returns first means no
   selection request was ever sent, so a discarded copy can no longer replace

@@ -24,6 +24,13 @@ pub(crate) fn recovery_command(mut args: Args) -> Result<()> {
         ("discard", None, true) => "recovery-discard".to_owned(),
         _ => usage_bail!("{USAGE}"),
     };
+    if options.id.is_some() && options.instance.is_none() {
+        // Still accepted, for existing scripts; a later major release may
+        // require it.
+        eprintln!(
+            "warning: --id without --instance acts on whichever item has that ID now; IDs start again at 1 when the daemon restarts. Pass the `instance` from `wayexpand recovery status --json`."
+        );
+    }
     // Fences the request to the daemon run the IDs came from: IDs start
     // again at 1 after a restart.
     let request = match &options.instance {
@@ -220,9 +227,11 @@ fn print_human(action: &str, value: &serde_json::Value) {
                     "{unconfirmed} clipboard copy(ies) could not be confirmed as stopped; check your clipboard."
                 );
             }
-            if let Some(offered) = value["copies_already_offered"].as_u64().filter(|n| *n > 0) {
+            let offered = value["copies_already_offered"].as_u64().unwrap_or(0);
+            let earlier = value["texts_offered_earlier"].as_u64().unwrap_or(0);
+            if offered > 0 || earlier > 0 {
                 println!(
-                    "{offered} of them had already offered the text on the clipboard: a clipboard manager may have kept a copy, which WayExpand cannot erase."
+                    "The text had already been offered on the clipboard (by a copy stopped now or one that ended earlier): a clipboard manager may have kept a copy, which WayExpand cannot erase."
                 );
             }
         }

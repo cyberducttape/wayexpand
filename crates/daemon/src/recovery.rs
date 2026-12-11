@@ -184,9 +184,22 @@ struct Item {
     /// cancelled, but kept until they are known to have stopped, so a
     /// discard still waits for them and reports them.
     retired: Vec<CopyTicket>,
+    /// Some copy of this item's texts may have offered it on the
+    /// clipboard, whether or not that copy is still running. Content-free,
+    /// and kept after the copy's ticket is gone, so a discard can still
+    /// warn that a clipboard manager may hold it.
+    offered_earlier: bool,
 }
 
 impl Item {
+    /// Record whether any copy still tracked has offered the text, before
+    /// its ticket is forgotten.
+    fn note_exposure(&mut self) {
+        if self.pending_tickets().any(|ticket| ticket.was_offered()) {
+            self.offered_earlier = true;
+        }
+    }
+
     fn part(&self, part: Part) -> Option<&ExportableText> {
         match part {
             Part::Snippet => self.snippet.as_ref(),
@@ -205,6 +218,7 @@ impl Item {
 
     /// Settle both copy states and forget retired sessions that ended.
     fn settle(&mut self) {
+        self.note_exposure();
         self.snippet_copy.settle();
         self.trigger_copy.settle();
         self.retired.retain(|ticket| !ticket.is_done());
@@ -212,6 +226,7 @@ impl Item {
 
     /// Drop one text, returning its pending export's ticket, if any.
     fn drop_part(&mut self, part: Part) -> Option<CopyTicket> {
+        self.note_exposure();
         match part {
             Part::Snippet => self.snippet = None,
             Part::Trigger => self.trigger = None,
@@ -334,6 +349,7 @@ impl Store {
             snippet_copy: CopyState::Idle,
             trigger_copy: CopyState::Idle,
             retired: Vec::new(),
+            offered_earlier: false,
         });
         Some(id)
     }
@@ -597,6 +613,7 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
     {
         return false;
     }
+    item.note_exposure();
     match outcome {
         Ok(()) => {
             match part {
@@ -625,18 +642,36 @@ pub(crate) fn finish_copy(id: u64, part: Part, op: u64, outcome: Result<(), &'st
 /// Wipe item `id`, or every item when `id` is `None`. Discarding means
 /// cancel and erase: returns how many items were removed and the tickets of
 /// their pending exports, which the caller must withdraw.
-pub(crate) fn discard(id: Option<u64>) -> (usize, Vec<CopyTicket>) {
+pub(crate) fn discard(id: Option<u64>) -> Discarded {
     let mut store = store();
     let before = store.items.len();
     let mut tickets = Vec::new();
-    store.items.retain(|item| {
+    let mut offered_earlier = 0;
+    store.items.retain_mut(|item| {
         let remove = id.is_none_or(|id| item.id == id);
         if remove {
+            item.note_exposure();
+            offered_earlier += usize::from(item.offered_earlier);
             tickets.extend(item.pending_tickets());
         }
         !remove
     });
-    (before - store.items.len(), tickets)
+    Discarded {
+        items: before - store.items.len(),
+        tickets,
+        offered_earlier,
+    }
+}
+
+/// What [`discard`] removed.
+#[derive(Debug)]
+pub(crate) struct Discarded {
+    pub(crate) items: usize,
+    /// Copies that may still be running; the caller must withdraw them.
+    pub(crate) tickets: Vec<CopyTicket>,
+    /// Discarded items whose text some copy may have offered on the
+    /// clipboard at any time, including copies that have since ended.
+    pub(crate) offered_earlier: usize,
 }
 
 /// What is held, without any text: IDs, reasons, which parts, and ages.
@@ -975,7 +1010,11 @@ mod tests {
             CopyStart::Started(_)
         ));
         assert!(stalled.is_cancelled_for_test());
-        let (discarded, tickets) = discard(Some(id));
+        let Discarded {
+            items: discarded,
+            tickets,
+            ..
+        } = discard(Some(id));
         assert_eq!(discarded, 1);
         assert_eq!(tickets.len(), 2, "the retired session is not lost");
         assert!(tickets.contains(&stalled) && tickets.contains(&retry));
@@ -995,8 +1034,40 @@ mod tests {
         ));
         ended.finish_for_test();
         let _ = status_json(now);
-        let (_, tickets) = discard(Some(id));
+        let tickets = discard(Some(id)).tickets;
         assert!(!tickets.contains(&ended), "{tickets:?}");
+        clear_for_test();
+    }
+
+    // WE-1211-21: a copy that offered the text and then ended is still
+    // reported by a later discard, though its ticket is gone.
+    #[test]
+    fn a_discard_reports_texts_offered_by_copies_that_ended() {
+        let _guard = global_store_test_lock();
+        clear_for_test();
+        let now = Instant::now();
+        let id = record("character", text("secret"), None, now).unwrap();
+        let exposed = ticket();
+        let CopyStart::Started(op) = begin_copy(id, Part::Snippet, exposed.clone()) else {
+            panic!("a copy should start");
+        };
+        exposed.offer_for_test();
+        assert!(finish_copy(id, Part::Snippet, op, Err("not confirmed")));
+        assert!(matches!(
+            begin_copy(id, Part::Snippet, CopyTicket::finished_for_test()),
+            CopyStart::Started(_)
+        ));
+        exposed.finish_for_test();
+        let _ = status_json(now);
+        let discarded = discard(Some(id));
+        assert!(
+            !discarded.tickets.contains(&exposed),
+            "its ticket was pruned"
+        );
+        assert_eq!(discarded.offered_earlier, 1, "but not its exposure");
+
+        let id = record("character", text("never offered"), None, now).unwrap();
+        assert_eq!(discard(Some(id)).offered_earlier, 0);
         clear_for_test();
     }
 
@@ -1123,8 +1194,8 @@ mod tests {
         );
         let kept = record("too-long", text("kept"), None, now).unwrap();
         record("too-long", text("other"), None, now).unwrap();
-        assert_eq!(discard(Some(kept)).0, 1);
-        assert_eq!(discard(None).0, 1);
+        assert_eq!(discard(Some(kept)).items, 1);
+        assert_eq!(discard(None).items, 1);
         assert_eq!(
             get(None, Part::Snippet, now).unwrap_err(),
             LookupError::NotFound

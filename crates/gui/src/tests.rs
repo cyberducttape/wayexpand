@@ -6578,6 +6578,15 @@ fn snippet_recovery_discards_report_their_outcome_and_name_the_service_run() {
         app.status.text(),
         app.strings.snippet_recovery_discard_none()
     );
+    // WE-1211-21: a copy that ended before the discard still warns.
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(serde_json::json!({"texts_offered_earlier": 1}))),
+    );
+    assert_eq!(
+        app.status.text(),
+        app.strings.snippet_recovery_discard_offered()
+    );
     app.finish_recovery(
         "recovery-discard 1 instance=run-a",
         Ok(discard(serde_json::json!({"copies_unconfirmed": 2}))),

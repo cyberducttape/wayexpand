@@ -61,7 +61,9 @@ impl GuiApp {
         } else if command.starts_with("recovery-discard") {
             let discarded = value["discarded"].as_u64().unwrap_or(0);
             let unconfirmed = value["copies_unconfirmed"].as_u64().unwrap_or(0);
-            let offered = value["copies_already_offered"].as_u64().unwrap_or(0);
+            // Copies stopped now, and copies that ended earlier.
+            let offered = value["copies_already_offered"].as_u64().unwrap_or(0)
+                + value["texts_offered_earlier"].as_u64().unwrap_or(0);
             // Both warnings can apply at once; neither hides the other.
             let mut warnings = Vec::new();
             if discarded == 0 {

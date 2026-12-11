@@ -738,13 +738,22 @@ pub(super) fn copy_session(
     for mime_type in TEXT_TYPES {
         source.offer(mime_type.to_owned());
     }
-    // The selection request is set and written under the lock a
-    // withdrawal takes: one that came first keeps it from ever being sent,
-    // and one that comes later waits for it and is told the text was
-    // offered. Flushing never blocks.
+    // Publication is decided against withdrawal atomically: one that came
+    // first keeps the request from ever being sent; one that comes while it
+    // is being written does not wait, and is told the text may have been
+    // offered. A write that fails part-way leaves the submission uncertain.
     if !abort.publish(|| {
         device.set_selection(Some(&source));
-        let _ = connection.flush();
+        match connection.flush() {
+            Ok(()) => true,
+            // Buffered whole; the next flush (the sync below) sends it.
+            Err(wayland_client::backend::WaylandError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                true
+            }
+            Err(_) => false,
+        }
     }) {
         source.destroy();
         device.destroy();
@@ -787,7 +796,20 @@ pub(super) fn copy_session(
         let _ = connection.flush();
         return Err("clipboard ownership was not retained");
     }
-    abort.mark_owned();
+    // Success is reported only if ownership is claimed before any
+    // withdrawal; a withdrawal after the claim knows the text was on the
+    // clipboard.
+    if !abort.claim_ownership() {
+        source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return if abort.is_cancelled() {
+            Ok(())
+        } else {
+            Err("the clipboard selection could not be submitted cleanly")
+        };
+    }
     let _ = result.try_send(super::CopyResult::Copied);
     loop {
         if abort.is_cancelled() {
