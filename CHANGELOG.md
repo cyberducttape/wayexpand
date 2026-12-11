@@ -10,6 +10,12 @@ All notable changes to WayExpand are documented here.
   program, so the lock could stay held briefly after the holder finished and
   a following setup was told another one was running. Found by the
   concurrent stress job.
+- Input method v2: a replacement now refuses when the input context changed
+  after the trigger was matched (focus moved, the field was deactivated, or
+  it became sensitive), even if the newly focused field also ends with the
+  same trigger. Previously, a focus change and the new field's report
+  arriving together while the input method settled its output or waited for
+  a lagging report could delete the trigger text in the wrong field.
 - Input method v2: an expansion is no longer refused because the field's
   report lags behind characters the input method has just committed. When
   the field answered a commit later than the 50 ms pacing wait, an answer
