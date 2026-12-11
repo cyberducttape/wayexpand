@@ -393,19 +393,39 @@ fn notifier(receiver: Receiver<Notice>) {
         // may now belong to another application, and forget the old
         // service's notices so their late actions match nothing.
         let owner = notification_service_owner(bus);
-        if owner.is_none() || owner != last_owner {
-            last_id = 0;
+        let target = notice_target(owner.as_deref(), last_owner.as_deref(), last_id);
+        if target.forget {
             shown_notices().clear();
         }
-        let sent = show(
-            bus,
-            last_id,
-            language,
-            notice.reason,
-            notice.recovery_id,
-            notice.snippet && exportable,
-            notice.trigger && exportable,
-        );
+        let send = |destination: &str, replaces: u32| {
+            show(
+                bus,
+                destination,
+                replaces,
+                language,
+                notice.reason,
+                notice.recovery_id,
+                notice.snippet && exportable,
+                notice.trigger && exportable,
+            )
+        };
+        // Sent to the unique name just verified, never to the well-known
+        // name: a service that restarts in between cannot receive the old
+        // instance's replacement ID. If that instance is gone, look up the
+        // new owner and submit a fresh notice to it.
+        let sent = match send(&target.destination, target.replaces) {
+            Err(error) => {
+                let now = notification_service_owner(bus);
+                match retry_target(owner.as_deref(), now.as_deref()) {
+                    Some(destination) => {
+                        shown_notices().clear();
+                        send(&destination, 0)
+                    }
+                    None => Err(error),
+                }
+            }
+            sent => sent,
+        };
         match sent {
             Ok((id, owner)) => {
                 last_id = id;
@@ -428,8 +448,10 @@ fn notifier(receiver: Receiver<Notice>) {
 
 /// Show (or replace `replaces`) the notice for `reason`; returns its ID and
 /// the unique bus name of the service that showed it.
+#[allow(clippy::too_many_arguments)]
 fn show(
     bus: &Connection,
+    destination: &str,
     replaces: u32,
     language: Language,
     reason: Reason,
@@ -454,7 +476,7 @@ fn show(
     hints.insert("desktop-entry", Value::from("wayexpand"));
     hints.insert("urgency", Value::U8(1));
     let reply = bus.call_method(
-        Some(DESTINATION),
+        Some(destination),
         PATH,
         Some(INTERFACE),
         "Notify",
@@ -477,6 +499,49 @@ fn show(
         .map(|name| name.to_string())
         .unwrap_or_default();
     Ok((reply.body().deserialize::<u32>()?, owner))
+}
+
+/// Where to send the next notice, and with which replacement ID.
+#[derive(Debug, PartialEq, Eq)]
+struct NoticeTarget {
+    destination: String,
+    replaces: u32,
+    /// The service instance changed: forget its predecessor's notices.
+    forget: bool,
+}
+
+/// A notice goes to the unique name that owns the service now. A notice
+/// replaces the previous one only when that same instance showed it. With
+/// no owner (a service started on demand by D-Bus activation), it goes to
+/// the well-known name as a fresh notice, which nothing can misdirect.
+fn notice_target(owner: Option<&str>, last_owner: Option<&str>, last_id: u32) -> NoticeTarget {
+    match owner {
+        Some(owner) if Some(owner) == last_owner => NoticeTarget {
+            destination: owner.to_owned(),
+            replaces: last_id,
+            forget: false,
+        },
+        Some(owner) => NoticeTarget {
+            destination: owner.to_owned(),
+            replaces: 0,
+            forget: true,
+        },
+        None => NoticeTarget {
+            destination: DESTINATION.to_owned(),
+            replaces: 0,
+            forget: true,
+        },
+    }
+}
+
+/// After a failed submission to `tried`, where to retry: only when the
+/// service changed hands meanwhile, and then as a fresh notice. The same
+/// owner failing again is a real failure, not a race.
+fn retry_target(tried: Option<&str>, now: Option<&str>) -> Option<String> {
+    if tried == now {
+        return None;
+    }
+    Some(now.unwrap_or(DESTINATION).to_owned())
 }
 
 /// The unique bus name currently owning the notification service, if any.
@@ -558,10 +623,8 @@ fn shown_notices() -> std::sync::MutexGuard<'static, ShownNotices> {
 /// again (it may have changed since the text was kept).
 fn start_copy(
     content: ExportableText,
-) -> (
-    crate::clipboard::CopyResultReceiver,
-    Option<crate::clipboard::CopyTicket>,
-) {
+    ticket: crate::clipboard::CopyTicket,
+) -> crate::clipboard::CopyResultReceiver {
     match wayexpand_core::load_organization_policy() {
         Ok(policy)
             if clipboard_action_allowed(
@@ -572,23 +635,16 @@ fn start_copy(
                 },
             ) =>
         {
-            let (receiver, ticket) = crate::clipboard::copy_text_withdrawable(content.text);
-            (receiver, Some(ticket))
+            crate::clipboard::copy_text(content.text, ticket)
         }
-        Ok(_) => (
-            immediate_copy_result(crate::clipboard::CopyResult::Rejected(
-                "organization policy does not permit clipboard export",
-            )),
-            None,
-        ),
+        Ok(_) => immediate_copy_result(crate::clipboard::CopyResult::Rejected(
+            "organization policy does not permit clipboard export",
+        )),
         Err(error) => {
             debug!(%error, "clipboard copy refused because organization policy is unavailable");
-            (
-                immediate_copy_result(crate::clipboard::CopyResult::Failed(
-                    "organization policy could not be checked",
-                )),
-                None,
-            )
+            immediate_copy_result(crate::clipboard::CopyResult::Failed(
+                "organization policy could not be checked",
+            ))
         }
     }
 }
@@ -621,7 +677,10 @@ pub(crate) fn copy_for_control(id: Option<u64>, part: Part) -> ControlCopy {
         Ok(found) => found,
         Err(error) => return ControlCopy::Unavailable(error),
     };
-    let op = match crate::recovery::begin_copy(id, part) {
+    let Ok(ticket) = crate::clipboard::CopyTicket::new() else {
+        return ControlCopy::Failed(id, "could not initialize clipboard cancellation");
+    };
+    let op = match crate::recovery::begin_copy(id, part, ticket.clone()) {
         crate::recovery::CopyStart::Started(op) => op,
         // One copy at a time: report the pending one instead of starting a
         // second, overlapping export.
@@ -631,7 +690,7 @@ pub(crate) fn copy_for_control(id: Option<u64>, part: Part) -> ControlCopy {
         }
     };
     let copy = CopyOperation { id, part, op };
-    let receiver = start_tracked_copy(content, copy);
+    let receiver = start_copy(content, ticket);
     match receiver.recv_timeout(CONTROL_COPY_WAIT) {
         Ok(result) => match record_copy_result(copy, result) {
             None => ControlCopy::Copied(id),
@@ -652,22 +711,6 @@ pub(crate) fn copy_for_control(id: Option<u64>, part: Part) -> ControlCopy {
             ControlCopy::Failed(id, reason)
         }
     }
-}
-
-/// Start the export for `copy` and record its ticket, so discarding the
-/// text withdraws it. If the text was dropped before the ticket could be
-/// recorded, withdraw the export at once.
-fn start_tracked_copy(
-    content: ExportableText,
-    copy: CopyOperation,
-) -> crate::clipboard::CopyResultReceiver {
-    let (receiver, ticket) = start_copy(content);
-    if let Some(ticket) = ticket {
-        if !crate::recovery::attach_ticket(copy.id, copy.part, copy.op, ticket) {
-            let _ = crate::clipboard::withdraw_copy(ticket, crate::recovery::WITHDRAW_WAIT);
-        }
-    }
-    receiver
 }
 
 /// Apply one copy outcome to the recovery store: a confirmed copy retires
@@ -743,7 +786,10 @@ fn notification_action_listener() {
             else {
                 continue;
             };
-            let op = match crate::recovery::begin_copy(recovery_id, part) {
+            let Ok(ticket) = crate::clipboard::CopyTicket::new() else {
+                continue;
+            };
+            let op = match crate::recovery::begin_copy(recovery_id, part, ticket.clone()) {
                 crate::recovery::CopyStart::Started(op) => op,
                 // One copy at a time: the pending one reports its outcome.
                 crate::recovery::CopyStart::AlreadyPending(_)
@@ -754,7 +800,7 @@ fn notification_action_listener() {
                 part,
                 op,
             };
-            if !report_copy_result_async(Some(id), start_tracked_copy(content, copy), Some(copy)) {
+            if !report_copy_result_async(Some(id), start_copy(content, ticket), Some(copy)) {
                 crate::recovery::finish_copy(
                     recovery_id,
                     part,
@@ -1047,9 +1093,11 @@ mod tests {
                 crate::clipboard::CopyResult::Failed("clipboard unavailable"),
             ),
         ] {
-            let crate::recovery::CopyStart::Started(op) =
-                crate::recovery::begin_copy(id, Part::Snippet)
-            else {
+            let crate::recovery::CopyStart::Started(op) = crate::recovery::begin_copy(
+                id,
+                Part::Snippet,
+                crate::clipboard::CopyTicket::new().unwrap(),
+            ) else {
                 panic!("a copy should start");
             };
             let (late, receiver) = mpsc::sync_channel(1);
@@ -1084,6 +1132,51 @@ mod tests {
         assert_eq!(status["items"][0]["copy_failure"], "clipboard unavailable");
         assert!(crate::recovery::get(Some(failed), Part::Snippet, Instant::now()).is_ok());
         crate::recovery::clear_for_test();
+    }
+
+    #[test]
+    fn notices_go_to_the_verified_owner_and_replace_only_its_own() {
+        // Same instance as last time: replace its notice, at its unique name.
+        assert_eq!(
+            notice_target(Some(":1.40"), Some(":1.40"), 42),
+            NoticeTarget {
+                destination: ":1.40".to_owned(),
+                replaces: 42,
+                forget: false
+            }
+        );
+        // Restarted (WE-1210-32, WE-1211-04): fresh notice to the new
+        // instance's unique name; the old ID is never sent anywhere.
+        assert_eq!(
+            notice_target(Some(":1.77"), Some(":1.40"), 42),
+            NoticeTarget {
+                destination: ":1.77".to_owned(),
+                replaces: 0,
+                forget: true
+            }
+        );
+        // Not running (activatable): fresh notice via the well-known name.
+        assert_eq!(
+            notice_target(None, Some(":1.40"), 42),
+            NoticeTarget {
+                destination: DESTINATION.to_owned(),
+                replaces: 0,
+                forget: true
+            }
+        );
+        // The verified owner went away before the Notify reached it: retry
+        // once, fresh, at the new owner (or the well-known name to activate
+        // one). The same owner failing is not retried.
+        assert_eq!(
+            retry_target(Some(":1.40"), Some(":1.77")),
+            Some(":1.77".to_owned())
+        );
+        assert_eq!(
+            retry_target(Some(":1.40"), None),
+            Some(DESTINATION.to_owned())
+        );
+        assert_eq!(retry_target(Some(":1.40"), Some(":1.40")), None);
+        assert_eq!(retry_target(None, None), None);
     }
 
     // WE-1210-23: a notification action copies only the item that exact
@@ -1187,6 +1280,7 @@ mod tests {
         let bus = session().expect("session bus");
         let first = show(
             &bus,
+            DESTINATION,
             0,
             Language::English,
             Reason::TooLong,
@@ -1203,6 +1297,7 @@ mod tests {
         let first = first.0;
         let replaced = show(
             &bus,
+            DESTINATION,
             first,
             Language::German,
             Reason::Character,
