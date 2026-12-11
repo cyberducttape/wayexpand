@@ -44,6 +44,19 @@ a session identity both sides validate. The lock file is protected against
 being replaced: a holder confirms that its descriptor is still the file at
 the path, and nothing ever unlinks it.
 
+Revision 7 (WE-1211-05, -06): two holes in revision 6. A file lock cannot
+be the matching authority: checking for a replaced file only at RENEW
+leaves a window in which a second engine locks the replacement while the
+first still matches. So the grantor lock is now an abstract Unix socket
+name. Only one process can bind it, nobody can replace or unbind it, and it
+is released only when its holder exits or closes it, which a grantor does
+only after it has stopped matching. Holding the name is therefore true at
+every instant, not just at each check. A reset nonce also did not stop a
+delayed reset from re-taking the generation after the same engine
+re-acquired the lock. Resets now carry a single-use challenge, issued by
+the daemon to the verified holder. Issuing a new challenge invalidates
+every earlier one, so a reset can never be replayed across acquisitions.
+
 ## Problem
 
 On GNOME, KDE and other IBus desktops, IBus is the safe default route. It
@@ -144,9 +157,10 @@ socket already enforces same-uid peers.
 Every request carries `daemon=D generation=G epoch=N`, and every reply
 echoes all three, so a reply can be matched to exactly one request. `D` is
 the daemon's `daemon_instance` and `G` the grantor generation (see "Message
-fencing"). A `reset` has no generation yet: it carries `nonce=R`, a fresh
-random value per reset attempt (kept for its retransmissions), and its
-reply echoes `R` and names the generation issued.
+fencing"). A `reset` has no generation yet: it carries `challenge=C`, the
+challenge the daemon issued to this engine for this acquisition of the
+grantor name (see "Grantor generations"), and its reply echoes `C` and names
+the generation issued.
 
 - `ownership offer <lease>` (IBus → daemon). The reply is
   `granted deadline_ns=T`, `refused never-held reason=<code>` (the daemon
@@ -162,15 +176,18 @@ reply echoes `R` and names the generation issued.
   no output transaction left from it. Revoking an epoch that has already
   ended answers `released idle=true` again once its worker is idle:
   revokes are idempotent.
-- `ownership reset nonce=R` (IBus → daemon), sent by an engine that has
-  just taken the grantor lock. If the sender is the verified current lock
-  holder, the daemon issues a new generation (or, for a retransmission of
-  the same nonce, repeats the one it issued), drops every lease of earlier
-  generations, stops matching for them, and replies
-  `released idle=true|false generation=G nonce=R` with the same meaning
-  as for `revoke`. A reset from a process that does not hold the lock gets
-  `superseded` and changes nothing. See "Restart quarantine" and "Message
-  fencing".
+- `ownership challenge` (IBus → daemon), sent by an engine that has just
+  taken the grantor name. If the sender is the verified current holder, the
+  daemon answers `challenge C` with a fresh random 128-bit value, and every
+  challenge it issued before is dead. Otherwise `superseded`.
+- `ownership reset challenge=C` (IBus → daemon). If `C` is the live
+  challenge, issued to this same process, and the sender still holds the
+  name, the daemon issues a new generation (or, for a retransmission with
+  the same `C`, repeats the one it issued for `C`), drops every lease of
+  earlier generations, stops matching for them, and replies
+  `released idle=true|false generation=G challenge=C` with the same
+  meaning as for `revoke`. Anything else gets `superseded` and changes
+  nothing. See "Restart quarantine" and "Message fencing".
 - `ownership status`, read-only, for diagnostics.
 
 The daemon never initiates. That keeps one direction of trust and one
@@ -309,9 +326,9 @@ daemon's lease from the old instance ends, both match. A new
 An IBus engine process therefore starts in **Quarantine** and leaves it
 only when one of these holds:
 
-1. **Reconciled:** while holding the grantor lock it sent
-   `ownership reset nonce=<R>` and got `released idle=true` echoing `R`,
-   with a new generation. The daemon has dropped every lease of earlier
+1. **Reconciled:** while holding the grantor name it obtained a challenge
+   `C`, sent `ownership reset challenge=<C>` and got `released idle=true`
+   echoing `C`, with a new generation. The daemon has dropped every lease of earlier
    generations and has no output transaction from them.
 2. **No daemon:** no evdev daemon process exists for this session (the
    control socket is absent or refuses connections, and no daemon pid from
@@ -396,88 +413,108 @@ therefore kept per session:
   also asks logind for the session of the peer's `SO_PEERCRED` pid and
   refuses a peer whose session differs from its own. With no validated
   session the handoff stays disabled and today's behaviour applies.
-- **One directory.** The grantor lock, the handoff socket and the daemon's
-  identity record (pid and start time, read by IBus to rule a daemon out)
+- **One directory.** The handoff socket and the daemon's identity record (pid and start time, read by IBus to rule a daemon out)
   all live in `$XDG_RUNTIME_DIR/wayexpand/sessions/<session-id>/`. Each
   level is opened with `openat(O_DIRECTORY | O_NOFOLLOW)` from the one
   above, created with mode `0700` if missing, and checked with `fstat` to
   be a directory owned by the user with no group or other access. The
   `session` field of every message is that same validated identity, and
   `daemon_instance` is only meaningful together with it.
-- **Lock file identity.** The engine opens the lock as
-  `openat(dir, "ibus-grantor.lock", O_RDWR | O_CREAT | O_NOFOLLOW |
-  O_CLOEXEC, 0600)` and takes `flock(LOCK_EX | LOCK_NB)`. It then compares
-  `fstat` of its descriptor with `fstatat(dir, "ibus-grantor.lock",
-  AT_SYMLINK_NOFOLLOW)`: same device and inode, or it closes the
-  descriptor and starts over. Otherwise a holder could lock a file that
-  was unlinked or replaced, and a second engine would lock the new file at
-  the same path: two "holders". Nothing ever unlinks or renames the lock
-  file; it goes away only with the runtime directory at logout. The
-  grantor repeats the comparison every RENEW, and if the path no longer
-  names its file it stops matching at once and acts as having lost the
-  lock (only a process of the same user can cause that).
+- **Grantor name.** The grantor lock is not a file. It is the abstract
+  Unix socket name `\0wayexpand/<uid>/<session-id>/ibus-grantor`, bound
+  with `socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC)` and listened on.
+  Revision 6 used `flock` on a file and checked every RENEW that the file
+  had not been replaced. Between two checks, another engine could lock a
+  replacement file while the first kept matching (WE-1211-06). An abstract
+  name has no inode. Only one socket can bind it, no other process can
+  unbind or replace it, and the kernel releases it when the holder's last
+  descriptor closes, whether the holder exits or closes it. So "holds the
+  name" is a kernel fact at every instant, and nothing needs re-checking.
+  Abstract names are per network namespace: an engine and a daemon in
+  different network namespaces cannot see each other's names, and the
+  handoff stays disabled there.
+- **Squatting.** Any local process can bind an abstract name, whatever its
+  uid. An engine that gets `EADDRINUSE` connects to the name and reads
+  `SO_PEERCRED`: a holder with another uid, or one whose logind session is
+  not this session, is reported and disables the handoff (fail closed). It
+  is never treated as "another engine of mine". A holder that is the same
+  user in the same session is a legitimate other engine, and this engine
+  stays passive.
 
 **One grantor per session.** Rejecting an old instance's messages at the
 daemon does not stop that old IBus process from matching keys by itself.
 So at most one IBus engine per session may be the *grantor*, and while the
 handoff is enabled only the grantor matches at all:
 
-- A starting IBus engine takes the session's grantor lock as above. The
-  lock lives as long as the open file description, so the kernel releases
-  it when the process exits, however it exits. The engine never forks
-  without exec while holding it: a child would share the description (the
-  setup-lock bug fixed in #343).
-- An engine that cannot take the lock is *passive*: it matches nothing,
-  sends no ownership message, and retries the lock every RENEW. Two IBus
-  engines can briefly coexist, for example while ibus-daemon restarts an
-  engine, but only one of them ever matches. A grantor that gives the lock
-  up (the handoff is disabled, or the lock file was replaced) stops
-  matching first; if it takes the lock again it starts over in Quarantine
-  with a new `reset`.
-- The grantor sends `reset` only while it holds the lock. So by the time a
-  new instance resets, the old one has exited or lost the lock and stopped
-  matching.
-- The daemon checks the lock itself, at the moment it processes the
-  `reset`, not when it was sent: it `fstatat`s the lock path in its
-  session directory, finds the `FLOCK` entry for that device and inode in
-  `/proc/locks`, requires its owner pid to be the peer's `SO_PEERCRED`
-  pid with the expected start time, and stats the path again to confirm
-  the inode did not change meanwhile. A peer it cannot verify is refused.
+- A starting IBus engine binds the session's grantor name as above. The
+  socket is created with `SOCK_CLOEXEC`, and the engine never forks
+  without exec while holding it: a child would share the socket and keep
+  the name alive (the setup-lock bug fixed in #343).
+- An engine that cannot bind the name is *passive*: it matches nothing,
+  sends no ownership message, and retries every RENEW. Two IBus engines
+  can briefly coexist, for example while ibus-daemon restarts an engine,
+  but only one of them ever matches.
+- The name is lost only when its holder closes it or exits. A grantor
+  closes it only after it has stopped matching and its in-flight commits
+  have finished (for example when the handoff is disabled). If it binds
+  the name again later, it starts over in Quarantine with a new challenge.
+  So a grantor cannot lose ownership without knowing, and no check
+  interval exists in which two engines could both believe they hold it.
+- The grantor asks for a challenge and sends `reset` only while it holds
+  the name. So by the time a new instance resets, the old one has exited
+  or closed the name, and so has stopped matching.
+- The daemon checks the name itself whenever it processes `challenge` or
+  `reset`, not when they were sent. It connects to the name, reads
+  `SO_PEERCRED`, and requires the holder to be the peer's pid with the
+  expected start time. A peer it cannot verify is refused. This
+  connection also gives the daemon a pidfd on the holder for exit
+  evidence.
 
-**Grantor generations.** The daemon keeps one counter, `G_cur`, starting
-at 0 when the daemon starts, and the process identity and nonce it last
-issued a generation to.
+**Grantor generations.** The daemon keeps one counter, `G_cur`, starting at
+0 when the daemon starts. It also keeps the single live challenge with the
+process it was issued to, and the challenge that the current generation was
+issued for.
 
-- A `reset` is accepted only from the verified current lock holder, as
-  above. If it comes from the same process with the same nonce as the
-  current generation, it is a retransmission: it is answered again and
-  changes nothing. Otherwise the daemon sets `G_cur = G_cur + 1`, binds it
-  to that process, drops every lease of earlier generations, closes their
-  epochs, and answers `released idle=…` with the new generation once the
-  usual output fencing allows. A different nonce from the holder means it
-  started a new reset, so the earlier generation, even one issued to the
-  same process, is retired.
-- A `reset` from a process that does not hold the lock now (including a
-  process that has exited) is answered `superseded` and changes nothing.
-  Because a `reset` is checked when it is processed, a delayed reset from
-  a retired instance cannot take the generation from the current holder.
-  A delayed reset from a process that holds the lock *again* may be
-  accepted, but that process ignores the reply (its nonce is not the one
-  it is waiting for), and its current reset retires that generation.
+- `challenge` from the verified current holder issues a fresh random
+  challenge to that process and kills every earlier one, whoever it was
+  issued to. Each acquisition of the name is followed by a new challenge,
+  so a challenge (and a reset carrying it) belongs to exactly one
+  acquisition.
+- `reset challenge=C` is accepted only when `C` is the live challenge,
+  issued to this same live process, and that process holds the name now.
+  The daemon then sets `G_cur = G_cur + 1`, binds it to that process and
+  `C`, and makes `C` the challenge of the current generation. It drops
+  every lease of earlier generations, closes their epochs, and answers
+  `released idle=…` with the new generation once the usual output fencing
+  allows. A retransmission of that reset (same process, same `C`) is
+  answered again and changes nothing.
+- Every other `challenge` or `reset` is answered `superseded` and changes
+  nothing: one from a process that does not hold the name now (including
+  one that has exited), and a reset with a dead challenge. In particular, a
+  reset delayed across a re-acquisition carries a challenge that died when
+  the re-acquisition asked for its own (WE-1211-05).
 - `offer`, `renew` and `revoke` are accepted only with `generation =
   G_cur`, and only on a connection whose peer is the live process that
   generation was issued to. Anything else is refused as `superseded`
   without changing state, so a retired instance cannot reclaim ownership,
   renew, or cancel the current lease.
 - A daemon restart starts again from generation 0 under a new
-  `daemon_instance`, and every message names both, so generations of
-  different daemon instances are never confused.
+  `daemon_instance`, with no live challenge. Every message names both, so
+  generations of different daemon instances are never confused.
 
-So the scenario above works: A's `reset` is accepted as soon as A holds
-the lock, whatever the start times, and a reset A sent while B held the
-lock, delayed until after B exited, is either refused (A does not hold the
-lock when it is processed) or harmless (A holds it and ignores the stale
-nonce's reply).
+Both scenarios now work:
+
+- *Older engine after a newer one exits (WE-1210-29).* A starts, then B. B
+  binds the name and gets generation 1. B exits. A binds the name, gets a
+  challenge and a generation, whatever the start times.
+- *Delayed reset across a re-acquisition (WE-1211-05).* A gets challenge
+  `C1` and sends `reset C1`, which is delayed. B binds the name and asks for
+  a challenge (`C2`), which kills `C1`, and gets generation 1. B exits. A
+  binds the name again, gets `C3` (killing `C2`) and generation 2 for
+  `reset C3`. The delayed `reset C1` arrives: `C1` is dead, so it is
+  `superseded` and generation 2 stands. If `C1` arrives before B's
+  challenge, it was legitimate when processed: A held the name and `C1` was
+  live. Everything after that supersedes it in order.
 
 **Epochs.** Per generation, the daemon records the highest epoch it has seen,
 whether that epoch was granted, and `closed_through`: every epoch at or
@@ -505,7 +542,7 @@ IBus treats `closed` like `stale`: it is not proof that the epoch was
 never held.
 
 **Replies.** Every reply echoes `daemon`, `generation` and `epoch` (and a
-`reset` reply its nonce). IBus drops a reply that does not match a request
+`reset` reply its challenge). IBus drops a reply that does not match a request
 it is still waiting for.
 
 ### Lost renewal acknowledgements
@@ -638,15 +675,17 @@ It must model, at minimum:
   past later messages, or delivered twice;
 - an output transaction in flight at every revoke, reset and expiry;
 - several IBus instances alive at once (an old one not yet exited when the
-  new one starts), with the old one still sending, the grantor lock
+  new one starts), with the old one still sending, the grantor name
   changing hands in either start-time order, equal start times, and pid
   reuse;
-- in particular: engine A sends a `reset`, which is delayed; engine B takes
-  the lock and is accepted; B exits; A takes the lock and resets again,
-  with A's first reset delivered before, between and after each of these
-  steps;
-- the lock file being replaced at its path while held, and two sessions
-  of the same user;
+- in particular: engine A gets a challenge and sends a `reset`, which is
+  delayed; engine B binds the name, gets a challenge and is accepted; B
+  exits; A binds the name again, gets a new challenge and resets. A's first
+  reset (and each challenge request) is delivered before, between and
+  after each of these steps;
+- a grantor stalled at every point between a key event and its commit
+  while another engine tries to take the name, a name squatted by another
+  uid or another session, and two sessions of the same user;
 - a `revoke` delivered before the `offer` it revokes, and the offer
   delivered afterwards, for every epoch.
 
@@ -663,15 +702,18 @@ It asserts in every scenario:
 - an old `reset` never invalidates the lease of a newer instance;
 - a revoked epoch is never granted afterwards, even when its offer arrives
   after the revoke;
-- at most one IBus instance matches at any instant (the grantor-lock
-  holder), and a passive instance never matches;
-- only the verified current lock holder is ever issued a generation, and
-  messages of any other generation never change state;
-- a live engine that is the only lock holder, and whose `reset` is
-  delivered, is issued a generation and leaves Quarantine, whatever its
+- at most one IBus instance matches at any instant (the grantor-name
+  holder), and a passive instance never matches, at every step, not only
+  at RENEW;
+- only the verified current name holder is ever issued a challenge or a
+  generation; a reset with a dead challenge never changes state, so a
+  generation is never invalidated by a reset sent before it was issued;
+  and messages of any other generation never change state;
+- a live engine that holds the name, and whose challenge request and
+  `reset` are delivered, is issued a generation and leaves Quarantine, whatever its
   start time relative to earlier engines (liveness);
-- an engine whose lock file is no longer the file at the lock path never
-  matches, and nothing from another session is ever accepted;
+- an engine stops matching before it gives up the name, and nothing from
+  another session or uid is ever accepted;
 - every release IBus acts on names the exact daemon instance, IBus
   instance and epoch it was waiting for;
 - IBus treats a daemon as exited only on pidfd evidence for that exact
@@ -701,10 +743,13 @@ all of them.
   - `kill -STOP` of the daemon in the middle of an output step, past the
     deadline: IBus does not resume until `kill -CONT` and the release;
   - a config reload during a lease;
-  - start engine A, then B; stop A's matching by letting B take the lock;
-    kill B; A must take the lock, be issued a generation and expand again;
-  - replace `ibus-grantor.lock` while it is held: the old holder stops
-    matching, and the daemon accepts only the holder of the new file;
+  - start engine A, then B; stop A's matching by letting B take the name;
+    kill B; A must take the name, be issued a generation and expand again;
+  - replay a captured `reset` after the engine re-acquired the name: it
+    is `superseded`, and the current generation's lease is untouched;
+  - bind the grantor name from another uid (and from the same user in
+    another session) before the engine starts: the handoff is reported
+    disabled and nothing changes ownership;
   - two private sessions of the same user with different session IDs:
     neither's lock, socket or messages affect the other.
 - Doctor and `why` report the ownership state and the last refusal reason.
