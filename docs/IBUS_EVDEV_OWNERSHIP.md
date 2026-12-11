@@ -9,6 +9,14 @@ a deadline check before an output step does not fence a stalled output
 worker. See "Restart, lost replies and output fencing"; the state machines,
 failure table and simulator gate are updated to match.
 
+Revision 3 (WE-1210-09): revision 2 still let lease expiry alone give
+ownership back to IBus in two places, after an IBus stall ("it acts on its
+own clock") and in quarantine rule 3 ("conservative expiry"). Either lets
+a stalled evdev output worker finish a write after IBus resumed. Both are
+removed, and the rule they broke is now stated once, as the
+"Ownership recovery invariant", which every transition into Owner must
+satisfy.
+
 ## Problem
 
 On GNOME, KDE and other IBus desktops, IBus is the safe default route. It
@@ -134,18 +142,17 @@ socket.
 | `MAX_AHEAD` | 2000 ms | The daemon refuses a deadline more than this far in the future. |
 
 The longest silence after a fault, when neither process matches, is
-TTL + RENEW ≈ 2 s (G3) when the daemon answers or has exited. A restarting
-IBus that cannot reconcile with the daemon waits `MAX_AHEAD` + `GUARD`
-≈ 2.15 s from its own start (see "Restart quarantine").
+TTL + RENEW ≈ 2 s (G3) when the daemon answers or has exited. When the
+daemon is alive but does not answer, there is no bound: IBus waits for its
+release or its exit (see "Ownership recovery invariant").
 
 ## State machines
 
 ### IBus engine (grantor), per focused input context
 
 ```
-   (start) ─► Quarantine ── reset answered idle=true, OR daemon gone,
-                  │          OR MAX_AHEAD + GUARD since start with no
-                  │          daemon process reachable
+   (start) ─► Quarantine ── reset answered idle=true, OR no daemon
+                  │          process exists / it has exited
                   ▼
             focus in evdev scope, both trackers exact & equal,
             no IBus work in flight
@@ -155,9 +162,14 @@ IBus that cannot reconcile with the daemon waits `MAX_AHEAD` + `GUARD`
      │ OR daemon gone                                 Yielded ──renew ok──► Yielded
      │                                                   │
      └──────────── Revoking ◄──── focus change, config ──┘
-                                  change, renew refused,
+                                  change, renew refused or
+                                  unanswered, own deadline
+                                  passed (e.g. after a stall),
                                   shutdown, IBus loses context
 ```
+
+No arrow into Owner is labelled with a deadline or a timer. Each one
+satisfies the "Ownership recovery invariant" below.
 
 - **Quarantine:** the state every IBus engine process starts in, including
   after a crash. It does not match. See "Restart quarantine".
@@ -252,16 +264,45 @@ only when one of these holds:
 2. **No daemon:** no evdev daemon process exists for this session (the
    control socket is absent or refuses connections, and no daemon pid from
    the session's runtime directory is alive).
-3. **Conservative expiry:** reconciliation failed for another reason (for
-   example the reply was lost), the daemon is not known to be alive and
-   responsive, and `MAX_AHEAD + GUARD` has passed since this process
-   started. No daemon accepts a deadline more than `MAX_AHEAD` ahead, so
-   any lease from before the crash has ended by then.
 
-If the daemon *is* alive (its pid, from `SO_PEERCRED` on the control
-socket, is running) but answers `idle=false` or not at all, IBus stays in
-Quarantine and re-sends `reset` every RENEW. Expiry alone is not trusted
-while a possibly stalled output worker exists (next section).
+There is no third, time-based exit. If reconciliation fails (the reply is
+lost, `idle=false`, or no answer) while a daemon process exists or its
+existence cannot be ruled out, IBus stays in Quarantine and re-sends
+`reset` every RENEW. Revision 2 also allowed leaving after
+`MAX_AHEAD + GUARD` when the daemon was "not known to be alive and
+responsive"; that included a daemon alive but stalled, so it is removed.
+
+To rule a daemon out, IBus needs positive evidence: `connect` fails with
+`ENOENT` or `ECONNREFUSED` *and* the pid recorded in the session runtime
+directory is not running (`pidfd_open` fails with `ESRCH`). A connection
+that the kernel accepted into the listen backlog already yields the
+listener's pid through `SO_PEERCRED`, even if the daemon never reads it,
+so a stalled daemon cannot pass for an absent one.
+
+### Ownership recovery invariant
+
+IBus may enter Owner (from Quarantine, Revoking or Offering) only when it
+holds proof that no evdev daemon process that could hold a lease from it,
+or from an earlier IBus instance, can still emit output. Exactly two
+proofs count:
+
+1. **Release:** the current daemon instance answered `released idle=true`
+   for the epoch in question (from Revoking or Offering) or for this IBus
+   instance's `reset` (from Quarantine). It sends that only after its
+   output worker has returned from every step of the epoch.
+2. **Exit:** the daemon process is gone: the pidfd taken from
+   `SO_PEERCRED` became readable, or there was never a daemon process (see
+   the quarantine rules).
+
+A lease deadline, a timer, IBus's own clock, a refused or lost message and
+a failed revoke are never proofs: a lease can have expired while a worker
+that passed its output checkpoint is still stopped before its write. The
+one exception is a refused **offer**: the daemon never held that epoch, so
+IBus may go straight back to Owner (it held ownership a moment ago and no
+earlier epoch is outstanding, or it would be in Revoking).
+
+The simulator checks this invariant directly: every transition into Owner
+must carry one of the two proofs.
 
 ### Lost renewal acknowledgements
 
@@ -360,11 +401,12 @@ counts as equal.
 | Offer lost, or the reply is lost | IBus goes to Revoking and re-sends `revoke` until `released idle=true` (or the daemon exits). The daemon either never held the lease, or held it and released it. Never both. |
 | Renewal reply lost | IBus uses the latest deadline it sent. The daemon may or may not have extended; either way IBus waits for the release. |
 | Daemon crashes while holding | No output after the crash. IBus sees the pidfd exit and resumes at once. |
-| IBus crashes while yielded | No renewals arrive; the daemon stops at `deadline − GUARD`. The restarted IBus starts in Quarantine, sends `reset`, and matches only after the release, the daemon's exit, or (daemon unreachable) `MAX_AHEAD + GUARD`. |
+| IBus crashes while yielded | No renewals arrive; the daemon stops at `deadline − GUARD`. The restarted IBus starts in Quarantine, sends `reset`, and matches only after the release or the daemon's exit. |
 | IBus restarts while the old lease is still held | `reset` from the new instance drops the old lease before anything else; IBus waits for `idle=true`. |
 | Output worker stalls mid-step past the deadline | IBus does not resume on the deadline while the daemon lives; it waits for `idle=true`, sent only after the worker returned. |
 | Daemon stalls past its deadline | Handled by timestamp filtering and per-check deadlines (above). |
-| IBus stalls while yielded | No renewals; the daemon stops at its deadline. When IBus resumes, it acts on its own clock: it is already past the deadline, so it resumes ownership. |
+| IBus stalls while yielded | No renewals; the daemon stops matching at its deadline. When IBus resumes past the deadline it goes to Revoking, not Owner, and sends `revoke`. It matches again only after `released idle=true` or the daemon's exit. The expired deadline does not count, because the daemon's output worker may have stalled too (IBus grants, the worker stalls after its checkpoint, IBus stalls, the lease expires, IBus resumes, the worker completes its write). |
+| IBus and the daemon both stall | Same as above: IBus waits in Revoking for the release, which the daemon sends only after its worker returned. |
 | Trackers disagree during a focus change | The daemon drops the lease as soon as *its* focus changes. IBus revokes when *its* focus changes. While they disagree, nobody matches. |
 | Configuration reloads in either process | The daemon drops the lease on reload. IBus revokes on a generation change and re-offers with the new fingerprint. |
 | Daemon restarts | The old process exited (pidfd), so its lease is over. The new `daemon_instance` starts in NoLease and rejects old epochs. IBus learns the new ID from status before it offers again. |
@@ -388,7 +430,8 @@ It must model, at minimum:
 - an output transaction in flight at every revoke, reset and expiry.
 
 It asserts G1 (no instant at which both match, and no daemon write after
-IBus resumed matching) in every scenario, and G3 (IBus back to Owner within
+IBus resumed matching) and the ownership recovery invariant (every entry
+into Owner carries a release or an exit) in every scenario, and G3 (IBus back to Owner within
 the stated bound) in every scenario where the daemon answers or has exited.
 The handoff is not enabled, even experimentally, until G1 holds in all of
 them.
