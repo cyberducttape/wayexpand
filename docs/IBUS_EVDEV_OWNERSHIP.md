@@ -3,6 +3,12 @@
 Status: **draft for review.** Nothing here is implemented. Audit finding
 WE-1209-01; it supersedes the deferred WX-010 readiness lease.
 
+Revision 2 (WE-1210 review): an IBus restart while evdev held a lease could
+give two owners, a lost renewal reply left IBus unsure of the deadline, and
+a deadline check before an output step does not fence a stalled output
+worker. See "Restart, lost replies and output fencing"; the state machines,
+failure table and simulator gate are updated to match.
+
 ## Problem
 
 On GNOME, KDE and other IBus desktops, IBus is the safe default route. It
@@ -51,7 +57,10 @@ Goals:
   evidence leaves *neither* process matching in the contested window, never
   both. A missed expansion is acceptable; a double or misdirected one is not.
 - **G3 – bounded silence.** After a fault, IBus regains ownership by itself
-  within a fixed, short bound, with no user action.
+  within a fixed, short bound, with no user action, provided the evdev
+  daemon is either responsive or gone. A daemon that is alive but does not
+  answer keeps both sides from matching until it answers or exits (G1 and
+  G2 win over G3; see "Output fencing").
 - **G4 – diagnosable.** Every refusal has a content-free reason in status,
   `wayexpand why` and doctor.
 
@@ -84,7 +93,7 @@ Non-goals:
 |---|---|
 | `v` | Protocol version, starting at 1. A mismatch means refused. |
 | `session` | `XDG_SESSION_ID` plus the uid. The uid is also checked through `SO_PEERCRED` on the control socket, as today. |
-| `ibus_instance` | Random 128-bit ID of this IBus engine process. |
+| `ibus_instance` | Random 128-bit ID of this IBus engine process, new at every start. |
 | `daemon_instance` | The daemon's existing `daemon_instance_id`, learned from status. |
 | `epoch` | `u64` counter, strictly increasing per `ibus_instance`. |
 | `focus` | Tracker kind, exact window instance ID and normalized app ID (see below). |
@@ -105,6 +114,10 @@ socket already enforces same-uid peers.
   `released epoch=N idle=true|false`. With `idle=true`, the daemon has
   stopped matching for this epoch and has no output transaction left from
   it.
+- `ownership reset ibus_instance=I` (IBus → daemon), sent by a starting
+  IBus engine. The daemon drops every lease from any other `ibus_instance`,
+  stops matching for it, and replies `released idle=true|false` with the
+  same meaning as for `revoke`. See "Restart quarantine".
 - `ownership status`, read-only, for diagnostics.
 
 The daemon never initiates. That keeps one direction of trust and one
@@ -121,37 +134,50 @@ socket.
 | `MAX_AHEAD` | 2000 ms | The daemon refuses a deadline more than this far in the future. |
 
 The longest silence after a fault, when neither process matches, is
-TTL + RENEW ≈ 2 s (G3).
+TTL + RENEW ≈ 2 s (G3) when the daemon answers or has exited. A restarting
+IBus that cannot reconcile with the daemon waits `MAX_AHEAD` + `GUARD`
+≈ 2.15 s from its own start (see "Restart quarantine").
 
 ## State machines
 
 ### IBus engine (grantor), per focused input context
 
 ```
+   (start) ─► Quarantine ── reset answered idle=true, OR daemon gone,
+                  │          OR MAX_AHEAD + GUARD since start with no
+                  │          daemon process reachable
+                  ▼
             focus in evdev scope, both trackers exact & equal,
             no IBus work in flight
    Owner ───────────────────────────────────────────► Offering
      ▲                                                   │ granted
      │ released idle=true                                ▼
-     │ OR now ≥ deadline                              Yielded ──renew ok──► Yielded
+     │ OR daemon gone                                 Yielded ──renew ok──► Yielded
      │                                                   │
      └──────────── Revoking ◄──── focus change, config ──┘
                                   change, renew refused,
                                   shutdown, IBus loses context
 ```
 
+- **Quarantine:** the state every IBus engine process starts in, including
+  after a crash. It does not match. See "Restart quarantine".
 - **Owner:** IBus matches as it does today.
 - **Offering:** IBus stops matching *before* sending the offer, and cancels
   pending async or command expansions (bumping the input generation). It
   also clears this context's matcher buffer and surrounding-text model, so
-  no trigger can span the handoff. If the offer is refused, it times out,
-  or the reply is unreadable, IBus waits until `deadline` (it cannot know
-  whether the daemon accepted) and then returns to Owner.
+  no trigger can span the handoff. If the offer is refused, IBus returns to
+  Owner. If it times out or the reply is unreadable, IBus cannot know
+  whether the daemon accepted, so it goes to Revoking for that epoch.
 - **Yielded:** IBus does not match. It renews while its own tracker still
   reports the leased focus.
 - **Revoking:** IBus still does not match. It returns to Owner on
-  `released idle=true` for this epoch, or once `now ≥ deadline`, whichever
-  comes first. A failed revoke is never treated as released early.
+  `released idle=true` for this epoch, or when the daemon process is gone.
+  A failed revoke is never treated as released early. The deadline alone
+  is *not* enough while the daemon process is alive (see "Output
+  fencing"); IBus re-sends `revoke` every RENEW until it is answered.
+- **Deadlines IBus relies on** are the latest deadline it ever *sent* for
+  the epoch, in an offer or a renewal, whether or not the reply arrived. A
+  renewal whose reply was lost may have been applied.
 
 When IBus re-enters Owner, it clears its buffer again, because keys typed
 during the yield must not complete a trigger.
@@ -161,7 +187,7 @@ during the yield must not complete a trigger.
 ```
    NoLease ──valid offer──► Held ──own focus change / config reload /
       ▲                      │      pause / output disconnect /
-      │                      │      now ≥ deadline − GUARD / revoke
+      │                      │      now ≥ deadline − GUARD / revoke / reset
       └──────────────────────┘ (clear buffer, cancel in-flight output)
 ```
 
@@ -177,9 +203,14 @@ during the yield must not complete a trigger.
   buffer, without waiting for a message.
 - **Output checkpoint:** before every erase or insert step, the existing
   `OutputCheckpoint` also requires a held lease with
-  `now < deadline − GUARD`. A step that would cross the deadline is
-  refused. If anything was already erased, the result is
+  `now < deadline − GUARD` and the lease's epoch. A step that would cross
+  the deadline is refused. If anything was already erased, the result is
   `UnknownPartialFailure`, which now offers manual recovery (PR #335).
+  This check alone does not fence a worker that stalls between the check
+  and the write; see "Output fencing".
+- **A lease belongs to one `ibus_instance`.** An offer, renewal or reset
+  from a different instance first drops the current lease, as if revoked,
+  before it is considered.
 
 ### Validation of an offer (daemon side)
 
@@ -202,6 +233,71 @@ one of these holds:
 
 Only after all checks pass does it clear its buffer, record the lease and
 reply `granted`.
+
+## Restart, lost replies and output fencing
+
+### Restart quarantine
+
+Revision 1 said that after an IBus crash "nobody matches until IBus
+restarts (it starts in Owner)". That is wrong: if IBus restarts before the
+daemon's lease from the old instance ends, both match. A new
+`ibus_instance` does not by itself end a lease the daemon already accepted.
+
+An IBus engine process therefore starts in **Quarantine** and leaves it
+only when one of these holds:
+
+1. **Reconciled:** it sent `ownership reset ibus_instance=<new>` and got
+   `released idle=true`. The daemon has dropped every lease from earlier
+   instances and has no output transaction from them.
+2. **No daemon:** no evdev daemon process exists for this session (the
+   control socket is absent or refuses connections, and no daemon pid from
+   the session's runtime directory is alive).
+3. **Conservative expiry:** reconciliation failed for another reason (for
+   example the reply was lost), the daemon is not known to be alive and
+   responsive, and `MAX_AHEAD + GUARD` has passed since this process
+   started. No daemon accepts a deadline more than `MAX_AHEAD` ahead, so
+   any lease from before the crash has ended by then.
+
+If the daemon *is* alive (its pid, from `SO_PEERCRED` on the control
+socket, is running) but answers `idle=false` or not at all, IBus stays in
+Quarantine and re-sends `reset` every RENEW. Expiry alone is not trusted
+while a possibly stalled output worker exists (next section).
+
+### Lost renewal acknowledgements
+
+The daemon applies a renewal when it receives it; the reply can still be
+lost. IBus therefore treats the latest deadline it *sent* for an epoch as
+the one in force, not the latest acknowledged. Leaving Revoking or
+Quarantine never depends on a deadline computed from acknowledged replies
+only. The daemon ignores a renewal for any epoch other than its held one,
+so a delayed renewal cannot revive an ended lease.
+
+### Output fencing
+
+A deadline check immediately before an output step does not guarantee the
+step finishes before the deadline: the worker can be stopped (`SIGSTOP`,
+swap, starvation) between the check and the `write` to uinput or libei, and
+complete the write after IBus resumed. uinput and libei have no epoch or
+token the kernel or compositor could check, so the write cannot be fenced
+at the sink.
+
+The fence is therefore on the IBus side:
+
+- While the daemon process is alive, IBus leaves Revoking or Quarantine
+  only on the daemon's `released idle=true` for the epoch (or for the
+  reset). The daemon sends that only after its serialized output worker
+  has returned from every step of the epoch, so any write that was in
+  progress has happened.
+- IBus watches the daemon process with a pidfd taken from the control
+  connection's `SO_PEERCRED` pid. When the process exits, no write from it
+  can follow, and IBus may resume at once.
+- A live daemon that never answers keeps both sides from matching. That
+  gives up G3 in exactly the case where G1 cannot otherwise be proven, and
+  it is reported (`handoff_waiting_for_release`), never silent.
+
+The daemon still stops on its own at `deadline − GUARD`, so a responsive
+daemon answers `idle=true` promptly, and in the normal case IBus resumes as
+soon as the release arrives.
 
 ## Stalled-daemon replay (the WX-010 case)
 
@@ -249,8 +345,10 @@ counts as equal.
 - **evdev → IBus:** `released idle=true` is sent only after the daemon's
   serialized output worker has no transaction for this epoch. If a
   transaction is running, the daemon answers `idle=false` and IBus keeps
-  waiting until `deadline`. Because the output checkpoint stops at
-  `deadline − GUARD`, nothing from that transaction can be emitted after
+  waiting, re-sending `revoke`, until `idle=true` or the daemon exits. The
+  output checkpoint stops new steps at `deadline − GUARD`; waiting for the
+  release also covers a step that was already past its checkpoint when the
+  worker stalled, so nothing from that transaction can be emitted after
   IBus resumes.
 - **Forms and quick insert** started from evdev bind to the lease epoch and
   are refused once it ends.
@@ -259,24 +357,41 @@ counts as equal.
 
 | Fault | Outcome |
 |---|---|
-| Offer lost, or the reply is lost | IBus waits until the deadline, then resumes. The daemon either never held the lease, or held it and stopped at `deadline − GUARD`. Never both. |
-| Daemon crashes while holding | No output after the crash; IBus resumes at the deadline. |
-| IBus crashes while yielded | No renewals arrive; the daemon stops at `deadline − GUARD`. Nobody matches until IBus restarts (it starts in Owner). |
+| Offer lost, or the reply is lost | IBus goes to Revoking and re-sends `revoke` until `released idle=true` (or the daemon exits). The daemon either never held the lease, or held it and released it. Never both. |
+| Renewal reply lost | IBus uses the latest deadline it sent. The daemon may or may not have extended; either way IBus waits for the release. |
+| Daemon crashes while holding | No output after the crash. IBus sees the pidfd exit and resumes at once. |
+| IBus crashes while yielded | No renewals arrive; the daemon stops at `deadline − GUARD`. The restarted IBus starts in Quarantine, sends `reset`, and matches only after the release, the daemon's exit, or (daemon unreachable) `MAX_AHEAD + GUARD`. |
+| IBus restarts while the old lease is still held | `reset` from the new instance drops the old lease before anything else; IBus waits for `idle=true`. |
+| Output worker stalls mid-step past the deadline | IBus does not resume on the deadline while the daemon lives; it waits for `idle=true`, sent only after the worker returned. |
 | Daemon stalls past its deadline | Handled by timestamp filtering and per-check deadlines (above). |
 | IBus stalls while yielded | No renewals; the daemon stops at its deadline. When IBus resumes, it acts on its own clock: it is already past the deadline, so it resumes ownership. |
 | Trackers disagree during a focus change | The daemon drops the lease as soon as *its* focus changes. IBus revokes when *its* focus changes. While they disagree, nobody matches. |
 | Configuration reloads in either process | The daemon drops the lease on reload. IBus revokes on a generation change and re-offers with the new fingerprint. |
-| Daemon restarts | The new `daemon_instance` rejects old epochs. IBus learns the new ID from status before it offers again. |
+| Daemon restarts | The old process exited (pidfd), so its lease is over. The new `daemon_instance` starts in NoLease and rejects old epochs. IBus learns the new ID from status before it offers again. |
 | Clock namespace or offset | The `MAX_AHEAD` and past-deadline checks refuse every offer, and the handoff stays off. |
 
 ## Invariant check before implementation
 
 Before writing production code, model both state machines and the channel
 (loss, delay, reordering, crash, stall) in a small exhaustive simulator as
-a unit test in `wayexpand-core`. The test asserts G1: no instant at which
-both are matching. It should also assert G3: IBus is back to Owner within
-TTL + RENEW of any fault. A TLA+ spec is optional; the simulator lives
-with the code and runs in CI.
+a unit test in `wayexpand-core`. A TLA+ spec is optional; the simulator
+lives with the code and runs in CI.
+
+It must model, at minimum:
+
+- IBus crash and restart at every point of every lease, including before
+  the old lease ends;
+- daemon crash and restart, and a daemon stalled for any length of time,
+  including between an output checkpoint and its write;
+- each message (offer, renew, revoke, reset and every reply) lost, delayed
+  past later messages, or delivered twice;
+- an output transaction in flight at every revoke, reset and expiry.
+
+It asserts G1 (no instant at which both match, and no daemon write after
+IBus resumed matching) in every scenario, and G3 (IBus back to Owner within
+the stated bound) in every scenario where the daemon answers or has exited.
+The handoff is not enabled, even experimentally, until G1 holds in all of
+them.
 
 ## Testing
 
@@ -291,8 +406,11 @@ with the code and runs in CI.
     snippet may expand at most once and only in the focused window;
   - `kill -STOP` of the daemon during a held lease, typing, then
     `kill -CONT` after the deadline: no expansion from evdev;
-  - `kill -9` of the IBus engine while yielded: evdev stops by its
-    deadline;
+  - `kill -9` of the IBus engine while yielded, then an immediate restart
+    before the lease ends: the new engine stays in Quarantine until the
+    reset is released, and nothing expands twice;
+  - `kill -STOP` of the daemon in the middle of an output step, past the
+    deadline: IBus does not resume until `kill -CONT` and the release;
   - a config reload during a lease.
 - Doctor and `why` report the ownership state and the last refusal reason.
 
@@ -309,9 +427,10 @@ Daemon status (additive):
   `output-disconnected`, `version`, `session`
 - `ownership_late_events_dropped_total`
 
-IBus telemetry: the per-context owner (`ibus`, `offering`, `evdev`,
-`revoking`), the last refusal, and `handoff_unavailable_reason` (for
-example `tracker-not-exact`).
+IBus telemetry: the per-context owner (`quarantine`, `ibus`, `offering`,
+`evdev`, `revoking`), the last refusal, `handoff_waiting_for_release`
+(the daemon is alive but has not released), and
+`handoff_unavailable_reason` (for example `tracker-not-exact`).
 
 None of these fields contain app IDs, window titles or text.
 
@@ -342,6 +461,12 @@ None of these fields contain app IDs, window titles or text.
    app, or only after it has observed that the context provides no
    surrounding text? The second shrinks the evdev window, but adds a
    decision point.
+5. **Waiting for a live but silent daemon.** Revision 2 keeps IBus from
+   matching while the evdev daemon is alive but has not released (G1 over
+   G3). Is an indefinite wait acceptable, or should a long bound (for
+   example 30 s) end it with the daemon forcibly stopped by the session
+   manager first? Resuming without either would reopen the stalled-writer
+   case.
 4. **The no-lease state.** Is it acceptable that the daemon in NoLease
    ignores *all* scoped apps? This is a behaviour change for users who run
    evdev terminal-only without IBus. They need a mode where the daemon is
