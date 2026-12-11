@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GNOME window tracker now finds GNOME Shell's extension-management
+  interface on GNOME Shell 50, which serves it only at `/org/gnome/Shell`.
+  Before, `doctor`, `setup` and the daemon queried only
+  `/org/gnome/Shell/Extensions`, so on GNOME 50 they could never confirm,
+  enable or roll back the WayExpand extension, and `app_filter` snippets
+  never matched. Both paths are now tried, in the same order as the
+  end-to-end scripts.
 - GNOME setup's activation context now also pins the loaded extension
   instance. Activation checks the Shell owner, the extension build and that
   instance, so an extension reloaded or replaced without GNOME Shell
