@@ -201,17 +201,20 @@ pub(crate) fn preflight_has_blocking_failure(report: &serde_json::Value) -> bool
 
 /// Finishing a GNOME setup paused for logout may skip the review dialog only
 /// when nothing new needs approval or attention: replacement consent was
-/// already saved before the logout, no administrator step is required, and
-/// the preflight shows no failure setup cannot fix itself. Otherwise the
-/// review opens and names the new problem.
+/// already saved before the logout, the plan recorded with the paused
+/// continuation (route, replacement mode and build) is the plan that would
+/// run now, no administrator step is required, and the preflight shows no
+/// failure setup cannot fix itself. Otherwise the review opens.
 pub(crate) fn finish_paused_setup_without_review(
     finishing_paused_setup: bool,
     compatibility_mode: wayexpand_core::CompatibilityMode,
+    paused_plan: Option<&str>,
     registration_needed: bool,
     blocking_failure: bool,
 ) -> bool {
     finishing_paused_setup
         && compatibility_mode != wayexpand_core::CompatibilityMode::Off
+        && paused_plan == Some(wayexpand_core::gnome_setup_plan(compatibility_mode).as_str())
         && !registration_needed
         && !blocking_failure
 }
@@ -1766,9 +1769,13 @@ impl GuiApp {
         self.setup_system_integration_required = registration_needed;
         self.setup_consent_acknowledged =
             self.config.settings.compatibility_mode != wayexpand_core::CompatibilityMode::Off;
+        let paused_plan = finishing_paused_setup
+            .then(|| wayexpand_core::gnome_ibus_setup_resume_plan(&self.path))
+            .flatten();
         if finish_paused_setup_without_review(
             finishing_paused_setup,
             self.config.settings.compatibility_mode,
+            paused_plan.as_deref(),
             registration_needed,
             blocking_failure,
         ) {
@@ -3931,10 +3938,13 @@ mod tests {
 
     #[test]
     fn finishing_a_paused_setup_skips_review_only_when_nothing_new_needs_approval() {
-        use wayexpand_core::CompatibilityMode::{Off, TrackedFocus};
+        use wayexpand_core::CompatibilityMode::{Off, TrackedFocus, UntrackedFocus};
+        let plan = wayexpand_core::gnome_setup_plan(TrackedFocus);
+        let paused = Some(plan.as_str());
         assert!(finish_paused_setup_without_review(
             true,
             TrackedFocus,
+            paused,
             false,
             false
         ));
@@ -3942,15 +3952,44 @@ mod tests {
         assert!(!finish_paused_setup_without_review(
             false,
             TrackedFocus,
+            paused,
             false,
             false
         ));
         // Replacement consent was never saved: ask for it.
-        assert!(!finish_paused_setup_without_review(true, Off, false, false));
+        assert!(!finish_paused_setup_without_review(
+            true, Off, paused, false, false
+        ));
+        // The mode changed since the pause, or no plan was recorded (an older
+        // build, or the config could not be read): review again.
+        assert!(!finish_paused_setup_without_review(
+            true,
+            UntrackedFocus,
+            paused,
+            false,
+            false
+        ));
+        assert!(!finish_paused_setup_without_review(
+            true,
+            TrackedFocus,
+            None,
+            false,
+            false
+        ));
+        // An upgrade while the setup was paused changes the plan's build.
+        let older = plan.replace(env!("CARGO_PKG_VERSION"), "0.0.1");
+        assert!(!finish_paused_setup_without_review(
+            true,
+            TrackedFocus,
+            Some(&older),
+            false,
+            false
+        ));
         // An administrator step is still needed: ask before the password prompt.
         assert!(!finish_paused_setup_without_review(
             true,
             TrackedFocus,
+            paused,
             true,
             false
         ));
@@ -3958,6 +3997,7 @@ mod tests {
         assert!(!finish_paused_setup_without_review(
             true,
             TrackedFocus,
+            paused,
             false,
             true
         ));

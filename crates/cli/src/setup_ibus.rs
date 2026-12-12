@@ -1964,7 +1964,12 @@ fn persist_gnome_setup_resume(
     if !session_restart_required {
         return Ok(());
     }
-    wayexpand_core::mark_gnome_ibus_setup_resume_detailed(config_path)
+    // Record the plan approved for this pause, so a continuation finishes
+    // without the review only while nothing about it has changed.
+    let plan = Config::load_versioned(config_path)
+        .ok()
+        .map(|loaded| wayexpand_core::gnome_setup_plan(loaded.config.settings.compatibility_mode));
+    wayexpand_core::mark_gnome_ibus_setup_resume_detailed(config_path, plan.as_deref())
 }
 
 /// Reopen WayExpand once after the logout so the user does not have to

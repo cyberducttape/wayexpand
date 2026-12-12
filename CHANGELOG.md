@@ -8,10 +8,14 @@ All notable changes to WayExpand are documented here.
   configuration whose setup paused, so a custom configuration is resumed
   instead of the default one. Finishing, cancelling or opening another
   configuration leaves its entry alone. Paths that would need escaping in a
-  desktop entry are refused (WX-1212-01).
-- Finishing a paused setup after login skips the review only when the setup
-  check also shows no problem setup cannot fix by itself; otherwise the
-  review opens and names it (WX-1212-03).
+  desktop entry are refused (WX-1212-01). The entry is put in place with a
+  no-replace link or an atomic exchange that is undone if the file it
+  displaced is not WayExpand's, so a file another program writes at the
+  same moment is never overwritten.
+- Finishing a paused setup after login skips the review only when the plan
+  recorded with the pause (IBus route, `compatibility_mode` and WayExpand
+  version) is unchanged and the setup check shows no problem setup cannot
+  fix by itself; otherwise the review opens and names it (WX-1212-03).
 - **Log out now** reports when `gnome-session-quit` fails and says how to
   log out from the system menu (WX-1212-04).
 - IBus checks carry a typed `remediation`; `install_package` is read from it

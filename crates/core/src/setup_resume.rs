@@ -141,29 +141,73 @@ fn is_current_transaction(contents: &str, now: u64) -> bool {
     else {
         return false;
     };
-    lines.next().is_none()
+    let plan_ok = match lines.next() {
+        None => true,
+        Some(line) => line.starts_with(PLAN_PREFIX) && lines.next().is_none(),
+    };
+    plan_ok
         && created <= now.saturating_add(300)
         && now.saturating_sub(created) <= MAX_RESUME_AGE_SECS
 }
 
-/// Persist only the fixed continuation action and its originating session and
-/// timestamp. No user choices or consent are stored.
-pub fn mark_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> {
-    mark_gnome_ibus_setup_resume_detailed(config_path)
+const PLAN_PREFIX: &str = "plan=";
+
+/// The setup plan a GNOME continuation was paused with: the IBus route, the
+/// replacement mode in force, and the WayExpand build. A continuation may
+/// finish without showing the review again only while the current plan is
+/// identical; a changed mode or an upgrade reopens the review.
+pub fn gnome_setup_plan(mode: crate::CompatibilityMode) -> String {
+    format!(
+        "ibus;compatibility-mode={};build={}",
+        mode.as_str(),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// The plan recorded with the pending continuation for `config_path`, if
+/// the continuation is current and recorded one.
+pub fn gnome_ibus_setup_resume_plan(config_path: &Path) -> Option<String> {
+    if !gnome_ibus_setup_resume_transaction_pending(config_path) {
+        return None;
+    }
+    fs::read_to_string(marker_path(config_path))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix(PLAN_PREFIX))
+        .map(str::to_owned)
+}
+
+/// Persist only the fixed continuation action, its originating session and
+/// timestamp, and the setup plan it paused with (see [`gnome_setup_plan`]).
+/// No user choices or consent are stored.
+pub fn mark_gnome_ibus_setup_resume(config_path: &Path, plan: Option<&str>) -> std::io::Result<()> {
+    mark_gnome_ibus_setup_resume_detailed(config_path, plan)
         .map_err(|error| std::io::Error::new(error.kind(), error))
 }
 
 /// As [`mark_gnome_ibus_setup_resume`], while distinguishing a pre-rename
 /// failure from a post-rename directory-sync failure. Callers that may roll
 /// back setup work must not treat the latter as though the marker were absent.
-pub fn mark_gnome_ibus_setup_resume_detailed(config_path: &Path) -> Result<(), SetupResumeError> {
-    mark_gnome_ibus_setup_resume_with_sync(config_path, |parent| fs::File::open(parent)?.sync_all())
+pub fn mark_gnome_ibus_setup_resume_detailed(
+    config_path: &Path,
+    plan: Option<&str>,
+) -> Result<(), SetupResumeError> {
+    mark_gnome_ibus_setup_resume_with_sync(config_path, plan, |parent| {
+        fs::File::open(parent)?.sync_all()
+    })
 }
 
 fn mark_gnome_ibus_setup_resume_with_sync(
     config_path: &Path,
+    plan: Option<&str>,
     sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), SetupResumeError> {
+    // A plan that could break the line format is left out: the continuation
+    // then always shows the review.
+    let plan_line = plan
+        .filter(|plan| !plan.chars().any(char::is_control))
+        .map(|plan| format!("{PLAN_PREFIX}{plan}\n"))
+        .unwrap_or_default();
     let path = marker_path(config_path);
     let parent = marker_parent(&path);
     // Use a unique temporary name so a process crash before rename cannot
@@ -172,7 +216,7 @@ fn mark_gnome_ibus_setup_resume_with_sync(
         create_resume_temporary(parent).map_err(SetupResumeError::NotCommitted)?;
     let prepared = write!(
         file,
-        "{MARKER_VERSION}\ndesktop=gnome\nsession=wayland\ncreated_at_unix={}\n",
+        "{MARKER_VERSION}\ndesktop=gnome\nsession=wayland\ncreated_at_unix={}\n{plan_line}",
         unix_now()
     )
     .and_then(|()| file.sync_all());
@@ -324,19 +368,26 @@ fn install_finish_setup_autostart_in(
     gui: &Path,
     config: &Path,
 ) -> std::io::Result<PathBuf> {
+    install_finish_setup_autostart_with(dir, gui, config, || {})
+}
+
+/// As [`install_finish_setup_autostart_in`], running `before_commit` after
+/// the new entry is written and just before it is put in place, so tests
+/// can change the destination at the worst moment.
+fn install_finish_setup_autostart_with(
+    dir: &Path,
+    gui: &Path,
+    config: &Path,
+    before_commit: impl FnOnce(),
+) -> std::io::Result<PathBuf> {
     let gui = entry_safe_path(gui, "WayExpand program")?;
     let config = entry_safe_path(config, "configuration")?;
     fs::create_dir_all(dir)?;
     let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
     match fs::read_to_string(&path) {
+        // A quick refusal; `commit_managed_entry` makes the binding check.
         Ok(existing) if !existing.contains(FINISH_SETUP_AUTOSTART_MARKER) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                format!(
-                    "{} exists and is not managed by WayExpand; leaving it untouched",
-                    path.display()
-                ),
-            ));
+            return Err(not_managed(&path));
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -360,15 +411,106 @@ fn install_finish_setup_autostart_in(
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(&temporary)?;
         file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temporary, &path)
+        file.sync_all()
     })();
     if let Err(error) = written {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
+    before_commit();
+    commit_managed_entry(&temporary, &path, &contents)?;
     fs::File::open(dir)?.sync_all()?;
     Ok(path)
+}
+
+fn not_managed(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "{} exists and is not managed by WayExpand; leaving it untouched",
+            path.display()
+        ),
+    )
+}
+
+/// Put the entry at `temporary` in place at `path` without ever replacing a
+/// file WayExpand does not manage, even one created or swapped in after the
+/// earlier check. A new entry is linked in, which fails if anything is
+/// there. An existing entry is exchanged atomically, and the file that was
+/// in place is inspected afterwards: if it is not WayExpand's own entry, it
+/// is exchanged back. `temporary` is gone on return unless putting back a
+/// displaced file failed, in which case the error names where it is.
+fn commit_managed_entry(temporary: &Path, path: &Path, contents: &str) -> std::io::Result<()> {
+    for _ in 0..3 {
+        match fs::hard_link(temporary, path) {
+            Ok(()) => return fs::remove_file(temporary),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                let _ = fs::remove_file(temporary);
+                return Err(error);
+            }
+        }
+        match exchange_paths(temporary, path) {
+            Ok(()) => {}
+            // The entry vanished after the link attempt: link again.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                let _ = fs::remove_file(temporary);
+                return Err(error);
+            }
+        }
+        let displaced_is_managed = fs::symlink_metadata(temporary)
+            .is_ok_and(|metadata| metadata.file_type().is_file())
+            && fs::read_to_string(temporary)
+                .is_ok_and(|entry| entry.contains(FINISH_SETUP_AUTOSTART_MARKER));
+        if displaced_is_managed {
+            return fs::remove_file(temporary);
+        }
+        if let Err(error) = exchange_paths(temporary, path) {
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "{} was replaced while WayExpand updated it, and putting it back failed ({error}); the original is at {}",
+                    path.display(),
+                    temporary.display()
+                ),
+            ));
+        }
+        // Remove the new entry only if it is what came back; otherwise yet
+        // another program wrote there, and its file is left alone.
+        if fs::read_to_string(temporary).is_ok_and(|entry| entry == contents) {
+            let _ = fs::remove_file(temporary);
+        }
+        return Err(not_managed(path));
+    }
+    let _ = fs::remove_file(temporary);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!("{} kept changing; leaving it untouched", path.display()),
+    ))
+}
+
+fn exchange_paths(left: &Path, right: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let left = std::ffi::CString::new(left.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let right = std::ffi::CString::new(right.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    let exchanged = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            left.as_ptr(),
+            libc::AT_FDCWD,
+            right.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if exchanged == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// The path a login entry should name for the installed GUI at `gui`:
@@ -556,6 +698,57 @@ mod tests {
     }
 
     #[test]
+    fn an_unmanaged_entry_written_just_before_the_commit_is_never_replaced() {
+        let gui = Path::new("/usr/bin/wayexpand-gui");
+        let config = Path::new("/home/u/.config/wayexpand/expansions.toml");
+        let foreign = "[Desktop Entry]\nExec=someone-else\n";
+        let leftovers = |dir: &Path| {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name != FINISH_SETUP_AUTOSTART_FILE)
+                .collect::<Vec<_>>()
+        };
+        // No entry at the check; another program creates one before the
+        // commit.
+        let dir = scratch_dir("autostart-race-new");
+        let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
+        let error = install_finish_setup_autostart_with(&dir, gui, config, || {
+            fs::write(&path, foreign).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        fs::remove_dir_all(dir).unwrap();
+        // WayExpand's own entry at the check; another program replaces it
+        // before the commit.
+        let dir = scratch_dir("autostart-race-replace");
+        let path = install_finish_setup_autostart_in(&dir, gui, config).unwrap();
+        let error = install_finish_setup_autostart_with(&dir, gui, config, || {
+            fs::write(&path, foreign).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        fs::remove_dir_all(dir).unwrap();
+        // WayExpand's own entry vanishes before the commit: the new one is
+        // linked in.
+        let dir = scratch_dir("autostart-race-vanish");
+        let path = install_finish_setup_autostart_in(&dir, gui, config).unwrap();
+        install_finish_setup_autostart_with(&dir, gui, config, || {
+            fs::remove_file(&path).unwrap();
+        })
+        .unwrap();
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains(FINISH_SETUP_AUTOSTART_MARKER));
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn finish_setup_autostart_refuses_unsafe_program_paths() {
         let dir = scratch_dir("finish-autostart-unsafe");
         let config = Path::new("/home/u/.config/wayexpand/expansions.toml");
@@ -579,6 +772,33 @@ mod tests {
         }
         assert!(!dir.join(FINISH_SETUP_AUTOSTART_FILE).exists());
         assert_eq!(desktop_exec_quote("/opt/100%/x"), "\"/opt/100%%/x\"");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_continuation_records_the_plan_it_paused_with() {
+        let dir = scratch_dir("resume-plan");
+        let config = dir.join("expansions.toml");
+        let plan = gnome_setup_plan(crate::CompatibilityMode::TrackedFocus);
+        assert!(plan.starts_with("ibus;compatibility-mode=tracked-focus;build="));
+        mark_gnome_ibus_setup_resume(&config, Some(&plan)).unwrap();
+        assert!(gnome_ibus_setup_resume_transaction_pending(&config));
+        assert_eq!(gnome_ibus_setup_resume_plan(&config), Some(plan));
+        // A marker without a plan, as older builds wrote, still resumes but
+        // reports no plan, so the review is shown.
+        mark_gnome_ibus_setup_resume(&config, None).unwrap();
+        assert!(gnome_ibus_setup_resume_transaction_pending(&config));
+        assert_eq!(gnome_ibus_setup_resume_plan(&config), None);
+        // A plan that would break the format is not written.
+        mark_gnome_ibus_setup_resume(&config, Some("a\ncreated_at_unix=0")).unwrap();
+        assert!(gnome_ibus_setup_resume_transaction_pending(&config));
+        assert_eq!(gnome_ibus_setup_resume_plan(&config), None);
+        // Anything after the plan line is not a valid transaction.
+        let now = unix_now();
+        assert!(!is_current_transaction(
+            &format!("{}plan=x\nextra\n", transaction(now)),
+            now
+        ));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -617,7 +837,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let config = dir.join("expansions.toml");
 
-        mark_gnome_ibus_setup_resume(&config).unwrap();
+        mark_gnome_ibus_setup_resume(&config, None).unwrap();
         assert!(gnome_ibus_setup_resume_marker_present(&config));
         assert!(gnome_ibus_setup_resume_pending_for_session(
             &config, true, true
@@ -649,7 +869,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let config = dir.join("expansions.toml");
 
-        let error = mark_gnome_ibus_setup_resume_with_sync(&config, |_| {
+        let error = mark_gnome_ibus_setup_resume_with_sync(&config, None, |_| {
             Err(std::io::Error::other("simulated directory sync failure"))
         })
         .unwrap_err();
