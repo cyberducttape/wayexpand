@@ -9,6 +9,11 @@ All notable changes to WayExpand are documented here.
   activation, so a layout switch made at any moment after the check is kept.
   When the extension cannot vouch for user switches, rollback activates
   nothing and leaves recovery to the user (WX-1211-49).
+- GNOME rollback re-reads the active input source as the last step before
+  it writes the restored source list, so switching back to WayExpand just
+  before the write stops the removal (WX-1212-02). GSettings has no
+  conditional write, so a switch in the moment between that read and the
+  write is still not caught.
 - Manual rollback instructions now follow the automatic order (switch away
   first, then remove WayExpand), name layouts as GNOME shows them (for
   example "German (no dead keys)") instead of `xkb:de+nodeadkeys`, and carry

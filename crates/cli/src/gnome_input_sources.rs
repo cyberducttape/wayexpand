@@ -278,6 +278,20 @@ impl Snapshot {
             if get_sources().context("could not reread GNOME sources during rollback")? != raw {
                 continue;
             }
+            // A switch back to the source being removed leaves the list
+            // unchanged, so check the live source again as the last step
+            // before the write. GSettings has no conditional write: a switch
+            // in the moment between this read and the write is not caught.
+            let active_now = read_active().context(
+                "could not read GNOME Shell's live input source before the rollback write",
+            )?;
+            if !plan.contains(&active_now) {
+                bail!(
+                    "the input source in use ({}) would be removed by rollback, so the source list was left alone; {}",
+                    display_name(&active_now),
+                    self.manual_recovery()
+                );
+            }
             if !write("sources", &variant::format_sources(&plan)) {
                 bail!(
                     "could not restore GNOME input-source list; {}",
@@ -777,6 +791,34 @@ mod tests {
         assert_eq!(sources, [source("xkb", "us"), source("xkb", "fr")]);
         assert_eq!(active, source("xkb", "us"));
         assert_eq!(writes, 1);
+    }
+
+    // A switch back to WayExpand that leaves the list unchanged, made just
+    // before the final write, stops the removal: nothing is written.
+    #[test]
+    fn rollback_does_not_remove_a_source_switched_to_just_before_the_write() {
+        let snap = snapshot(&[source("xkb", "us")], source("xkb", "us"), ALL_APPLIED);
+        let reads = std::cell::Cell::new(0);
+        let error = snap
+            .restore_with(
+                || Ok("[('xkb', 'us'), ('ibus', 'wayexpand')]".to_owned()),
+                |_, _| panic!("nothing may be written"),
+                || {
+                    reads.set(reads.get() + 1);
+                    // The initial read and the loop's read see the layout;
+                    // the user switches to WayExpand just before the write.
+                    Some(if reads.get() <= 2 {
+                        source("xkb", "us")
+                    } else {
+                        source("ibus", "wayexpand")
+                    })
+                },
+                |_, _| panic!("no activation is needed"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(reads.get(), 3, "{error}");
+        assert!(error.contains("would be removed by rollback"), "{error}");
     }
 
     // A rollback whose activation fails names the previous source and how
