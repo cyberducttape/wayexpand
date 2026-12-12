@@ -1557,14 +1557,22 @@ log "pass context-reload-refused"
 # turn as the activation, so a reload after WayExpand's last read is refused
 # too. A request naming an instance that is not loaded stands in for it, and
 # the active source must be left alone.
-"$E2E_BIN_DIR/wx-e2e-gnome-tracker" --active-source >"$E2E_WORK/fence-before.log" 2>&1 || true
+if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --active-source >"$E2E_WORK/fence-before.log" 2>&1 \
+    || ! grep -E '^active-source [a-z]+ .+' "$E2E_WORK/fence-before.log" >/dev/null; then
+    log "fail instance-fence could not observe the active source before the stale request: $(cat "$E2E_WORK/fence-before.log")"
+    exit 1
+fi
 if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --expect-instance-fence xkb us \
     >"$E2E_WORK/instance-fence.log" 2>&1 \
     || ! grep -F 'pass refused-by-shell-fence' "$E2E_WORK/instance-fence.log" >/dev/null; then
     log "fail instance-fence $(cat "$E2E_WORK/instance-fence.log")"
     exit 1
 fi
-"$E2E_BIN_DIR/wx-e2e-gnome-tracker" --active-source >"$E2E_WORK/fence-after.log" 2>&1 || true
+if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --active-source >"$E2E_WORK/fence-after.log" 2>&1 \
+    || ! grep -E '^active-source [a-z]+ .+' "$E2E_WORK/fence-after.log" >/dev/null; then
+    log "fail instance-fence could not observe the active source after the stale request: $(cat "$E2E_WORK/fence-after.log")"
+    exit 1
+fi
 if ! cmp -s "$E2E_WORK/fence-before.log" "$E2E_WORK/fence-after.log"; then
     log "fail instance-fence the refused request changed the active source: $(cat "$E2E_WORK/fence-before.log") -> $(cat "$E2E_WORK/fence-after.log")"
     exit 1

@@ -192,20 +192,50 @@ impl Snapshot {
         Ok(())
     }
 
+    /// How to finish a rollback by hand, in the same order as the automatic
+    /// rollback: switch away first, then remove WayExpand. Sources are named
+    /// as GNOME shows them, and the stable problem ID lets front ends offer
+    /// to open the keyboard settings.
+    fn manual_recovery(&self) -> String {
+        let remove = if self.changes.source_added.attempted()
+            && variant::wayexpand_index(&self.sources).is_none()
+        {
+            ", then remove WayExpand under Settings > Keyboard > Input Sources"
+        } else {
+            ""
+        };
+        format!(
+            "[{}] to finish by hand, first switch to {} with Super+Space or the keyboard menu in the top bar{remove}, and run `wayexpand doctor`",
+            wayexpand_core::GNOME_INPUT_SOURCE_MANUAL_RECOVERY_ID,
+            display_name(&self.active)
+        )
+    }
+
+    /// Undo what the journal says setup changed. `activate(target,
+    /// expected_current)` must activate `target` only while
+    /// `expected_current` is still active, through a freshly verified
+    /// GNOME Shell context. The source list is written as in registration:
+    /// re-read after the activation, the removal recalculated against the
+    /// latest list, written only if unchanged just before the write (best
+    /// effort, not compare-and-set), retried up to three times, and
+    /// otherwise left alone with instructions to finish by hand.
     pub(crate) fn restore_with(
         &self,
+        mut get_sources: impl FnMut() -> Result<String>,
         mut write: impl FnMut(&str, &str) -> bool,
         mut read_active: impl FnMut() -> Option<InputSource>,
-        mut activate: impl FnMut(&InputSource) -> bool,
+        mut activate: impl FnMut(&InputSource, &InputSource) -> Result<()>,
     ) -> Result<()> {
-        let current_sources_raw =
-            get("sources").context("could not inspect GNOME sources before rollback")?;
-        let current_sources = variant::parse_sources(&current_sources_raw)
-            .map_err(anyhow::Error::msg)
-            .context("GNOME sources changed to an invalid value before rollback")?;
+        let parse = |raw: &str| {
+            variant::parse_sources(raw)
+                .map_err(anyhow::Error::msg)
+                .context("GNOME sources changed to an invalid value before rollback")
+        };
+        let current_sources =
+            parse(&get_sources().context("could not inspect GNOME sources before rollback")?)?;
         let current_active = read_active()
             .context("could not read GNOME Shell's live input source before rollback")?;
-        let (restored_sources, target_active) = restore_plan(
+        let (_, target_active) = restore_plan(
             &self.sources,
             &self.active,
             self.changes,
@@ -214,31 +244,134 @@ impl Snapshot {
         )?;
 
         // Switch away before removing a source that may currently be active.
-        if current_active != target_active && !activate(&target_active) {
-            bail!(
-                "could not restore GNOME Shell's previous active input source ({}:{}); switch to it yourself with Super+Space or the keyboard menu in the top bar, and if WayExpand said its GNOME extension is outdated, log out and back in first; then run `wayexpand doctor`",
-                target_active.kind,
-                target_active.id
-            );
-        }
-        if current_sources != restored_sources {
-            let sources = variant::format_sources(&restored_sources);
-            if !write("sources", &sources) {
-                bail!("could not restore GNOME input-source list");
+        if current_active != target_active {
+            if let Err(error) = activate(&target_active, &current_active) {
+                bail!(
+                    "could not switch back to {}: {error:#}; if WayExpand said its GNOME extension is outdated, log out and back in first; {}",
+                    display_name(&target_active),
+                    self.manual_recovery()
+                );
             }
         }
 
-        let actual_sources = variant::parse_sources(
-            &get("sources").context("could not verify restored GNOME input sources")?,
-        )
-        .map_err(anyhow::Error::msg)?;
+        // The list may have changed during the activation: plan the removal
+        // against what is there now, never against the earlier read.
+        let mut restored = None;
+        for _ in 0..3 {
+            let raw = get_sources().context("could not reread GNOME sources during rollback")?;
+            let latest = parse(&raw)?;
+            let active = read_active()
+                .context("could not read GNOME Shell's live input source during rollback")?;
+            let (plan, _) =
+                restore_plan(&self.sources, &self.active, self.changes, &latest, &active)?;
+            if plan == latest {
+                restored = Some(plan);
+                break;
+            }
+            if !plan.contains(&active) {
+                bail!(
+                    "the input source in use ({}) would be removed by rollback, so the source list was left alone; {}",
+                    display_name(&active),
+                    self.manual_recovery()
+                );
+            }
+            if get_sources().context("could not reread GNOME sources during rollback")? != raw {
+                continue;
+            }
+            if !write("sources", &variant::format_sources(&plan)) {
+                bail!(
+                    "could not restore GNOME input-source list; {}",
+                    self.manual_recovery()
+                );
+            }
+            restored = Some(plan);
+            break;
+        }
+        let Some(restored) = restored else {
+            bail!(
+                "GNOME's input-source list kept changing during rollback, so it was left alone; {}",
+                self.manual_recovery()
+            );
+        };
+
+        let actual_sources =
+            parse(&get_sources().context("could not verify restored GNOME input sources")?)?;
         let actual_active =
             read_active().context("could not verify GNOME Shell's restored active input source")?;
-        if actual_sources != restored_sources || actual_active != target_active {
-            bail!("GNOME input-source configuration or live active source did not return to the expected state");
+        if actual_sources != restored || !actual_sources.contains(&actual_active) {
+            bail!(
+                "GNOME input-source configuration or live active source did not return to the expected state; {}",
+                self.manual_recovery()
+            );
         }
         Ok(())
     }
+}
+
+/// An input source as GNOME's keyboard menu names it: "WayExpand" for its
+/// own engine, the xkeyboard-config description for a layout (such as
+/// "German (no dead keys)"), and the plain identifier otherwise.
+pub(crate) fn display_name(source: &InputSource) -> String {
+    if source.kind == "ibus" && source.id == "wayexpand" {
+        return "WayExpand".to_owned();
+    }
+    if source.kind == "xkb" {
+        let description = [
+            "/usr/share/X11/xkb/rules/evdev.xml",
+            "/usr/share/X11/xkb/rules/base.xml",
+        ]
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+        .and_then(|rules| xkb_description(&rules, &source.id));
+        if let Some(description) = description {
+            return description;
+        }
+    }
+    format!("{} ({})", source.id, source.kind)
+}
+
+/// The description of an XKB layout ID (`de` or `de+nodeadkeys`) in an
+/// xkeyboard-config rules registry.
+fn xkb_description(rules: &str, id: &str) -> Option<String> {
+    let (layout, variant) = match id.split_once('+') {
+        Some((layout, variant)) => (layout, Some(variant)),
+        None => (id, None),
+    };
+    let item = |block: &str| -> Option<(String, String)> {
+        let config = block.split("</configItem>").next()?;
+        let field = |tag: &str| {
+            let start = config.find(&format!("<{tag}>"))? + tag.len() + 2;
+            let end = config[start..].find(&format!("</{tag}>"))? + start;
+            Some(config[start..end].trim().to_owned())
+        };
+        Some((field("name")?, field("description")?))
+    };
+    let unescape = |text: String| {
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+    };
+    for block in rules.split("<layout>").skip(1) {
+        let block = block.split("</layout>").next().unwrap_or(block);
+        let Some((name, description)) = item(block) else {
+            continue;
+        };
+        if name != layout {
+            continue;
+        }
+        let Some(variant) = variant else {
+            return Some(unescape(description));
+        };
+        return block
+            .split("<variant>")
+            .skip(1)
+            .filter_map(item)
+            .find(|(name, _)| name == variant)
+            .map(|(_, description)| unescape(description));
+    }
+    None
 }
 
 /// Build a rollback target without overriding a different source the user
@@ -289,9 +422,32 @@ pub(crate) fn active_source() -> Result<InputSource> {
     Ok(InputSource { kind, id })
 }
 
-pub(crate) fn activate_source(source: &InputSource) -> Result<()> {
-    let actual = wayexpand_backend_gnome_window::activate_input_source(&source.kind, &source.id)?;
-    if actual != (source.kind.clone(), source.id.clone()) {
+/// The raw `sources` value, for rollback.
+pub(crate) fn sources_raw() -> Result<String> {
+    get("sources")
+}
+
+/// Rollback's activation: through its own freshly verified GNOME Shell
+/// context (Shell owner, extension build and loaded instance, enforced by
+/// Shell in the request), and only while `expected_current` is still the
+/// active source. The user-switch counter is read before that check and
+/// Shell enforces it on the request, so a switch made at any moment after
+/// the check is left as chosen. When the extension cannot vouch for user
+/// switches, nothing is activated and the caller's manual recovery applies.
+pub(crate) fn rollback_activate(
+    target: &InputSource,
+    expected_current: &InputSource,
+) -> Result<()> {
+    let context = wayexpand_backend_gnome_window::ActivationContext::verify()
+        .context("WayExpand cannot verify GNOME Shell for rollback")?;
+    let actual = wayexpand_backend_gnome_window::activate_input_source_in_if_current(
+        &context,
+        &target.kind,
+        &target.id,
+        (&expected_current.kind, &expected_current.id),
+    )
+    .context("rollback left the current input source as it is")?;
+    if actual != (target.kind.clone(), target.id.clone()) {
         bail!("GNOME Shell activated a different input source");
     }
     Ok(())
@@ -563,5 +719,139 @@ mod tests {
         };
         assert!(!has(&sources, "xkb", "de"), "overwritten: the known limit");
         assert_eq!(journal, [Change::Uncertain, Change::Applied]);
+    }
+
+    fn snapshot(sources: &[InputSource], active: InputSource, changes: SetupChanges) -> Snapshot {
+        Snapshot {
+            sources: sources.to_vec(),
+            active,
+            changes,
+        }
+    }
+
+    /// A GNOME stand-in for restore_with: a source list and an active
+    /// source; `on_activate` runs inside the activation, as a user changing
+    /// layouts meanwhile would.
+    fn run_restore(
+        snapshot: &Snapshot,
+        sources: &str,
+        active: InputSource,
+        mut on_activate: impl FnMut(&mut String),
+    ) -> (Result<()>, String, InputSource, usize) {
+        let value = std::cell::RefCell::new(sources.to_owned());
+        let live = std::cell::RefCell::new(active);
+        let writes = std::cell::Cell::new(0);
+        let result = snapshot.restore_with(
+            || Ok(value.borrow().clone()),
+            |_, new| {
+                writes.set(writes.get() + 1);
+                *value.borrow_mut() = new.into();
+                true
+            },
+            || Some(live.borrow().clone()),
+            |target, expected| {
+                assert_eq!(&*live.borrow(), expected);
+                *live.borrow_mut() = target.clone();
+                on_activate(&mut value.borrow_mut());
+                Ok(())
+            },
+        );
+        let final_value = value.borrow().clone();
+        let final_active = live.borrow().clone();
+        (result, final_value, final_active, writes.get())
+    }
+
+    // WE-1211-44: a layout the user adds while rollback is activating the
+    // previous source survives; only WayExpand's source is removed.
+    #[test]
+    fn rollback_recalculates_against_a_list_changed_during_activation() {
+        let snap = snapshot(&[source("xkb", "us")], source("xkb", "us"), ALL_APPLIED);
+        let (result, value, active, writes) = run_restore(
+            &snap,
+            "[('xkb', 'us'), ('ibus', 'wayexpand')]",
+            source("ibus", "wayexpand"),
+            |value| *value = "[('xkb', 'us'), ('ibus', 'wayexpand'), ('xkb', 'fr')]".into(),
+        );
+        result.unwrap();
+        let sources = variant::parse_sources(&value).unwrap();
+        assert_eq!(sources, [source("xkb", "us"), source("xkb", "fr")]);
+        assert_eq!(active, source("xkb", "us"));
+        assert_eq!(writes, 1);
+    }
+
+    // A rollback whose activation fails names the previous source and how
+    // to finish by hand, and writes nothing.
+    #[test]
+    fn rollback_activation_failure_writes_nothing_and_explains() {
+        let snap = snapshot(&[source("xkb", "us")], source("xkb", "us"), ALL_APPLIED);
+        let value = std::cell::RefCell::new("[('xkb', 'us'), ('ibus', 'wayexpand')]".to_owned());
+        let error = snap
+            .restore_with(
+                || Ok(value.borrow().clone()),
+                |_, _| panic!("nothing may be written"),
+                || Some(source("ibus", "wayexpand")),
+                |_, _| bail!("the extension was reloaded"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&display_name(&source("xkb", "us"))),
+            "{error}"
+        );
+        assert!(!error.contains("xkb:us"), "{error}");
+        assert!(
+            error.contains(wayexpand_core::GNOME_INPUT_SOURCE_MANUAL_RECOVERY_ID),
+            "{error}"
+        );
+        // Same order as the automatic rollback: switch away, then remove.
+        let switch = error.find("first switch to").expect("switch step");
+        let remove = error.find("remove WayExpand").expect("remove step");
+        assert!(switch < remove, "{error}");
+    }
+
+    #[test]
+    fn layouts_are_named_as_gnome_shows_them() {
+        let rules = "<xkbConfigRegistry><layoutList>\
+            <layout><configItem><name>us</name><description>English (US)</description></configItem>\
+              <variantList><variant><configItem><name>intl</name><description>English (US, intl., with dead keys)</description></configItem></variant></variantList></layout>\
+            <layout><configItem><name>de</name><description>German</description></configItem>\
+              <variantList><variant><configItem><name>nodeadkeys</name><description>German (no dead keys)</description></configItem></variant></variantList></layout>\
+            <layout><configItem><name>ca</name><description>English &amp; French</description></configItem></layout>\
+            </layoutList></xkbConfigRegistry>";
+        assert_eq!(
+            xkb_description(rules, "us").as_deref(),
+            Some("English (US)")
+        );
+        assert_eq!(
+            xkb_description(rules, "de+nodeadkeys").as_deref(),
+            Some("German (no dead keys)")
+        );
+        assert_eq!(
+            xkb_description(rules, "ca").as_deref(),
+            Some("English & French")
+        );
+        assert_eq!(xkb_description(rules, "de+missing"), None);
+        assert_eq!(xkb_description(rules, "fr"), None);
+        assert_eq!(display_name(&source("ibus", "wayexpand")), "WayExpand");
+        assert_eq!(display_name(&source("ibus", "anthy")), "anthy (ibus)");
+    }
+
+    // With nothing journaled, rollback changes nothing at all.
+    #[test]
+    fn rollback_with_an_empty_journal_changes_nothing() {
+        let snap = snapshot(
+            &[source("xkb", "us")],
+            source("xkb", "us"),
+            SetupChanges::default(),
+        );
+        let (result, _, active, writes) = run_restore(
+            &snap,
+            "[('xkb', 'us'), ('ibus', 'wayexpand')]",
+            source("ibus", "wayexpand"),
+            |_| panic!("nothing may be activated"),
+        );
+        result.unwrap();
+        assert_eq!(active, source("ibus", "wayexpand"));
+        assert_eq!(writes, 0);
     }
 }

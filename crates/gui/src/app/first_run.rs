@@ -750,25 +750,6 @@ impl GuiApp {
         }
     }
 
-    /// Ask GNOME to log out. `gnome-session-quit` shows GNOME's own
-    /// confirmation, so unsaved work elsewhere is never closed silently.
-    fn log_out_to_finish_setup(&mut self) {
-        match std::process::Command::new("gnome-session-quit")
-            .arg("--logout")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-            Err(_) => self.status = Status::warning(self.strings.logout_to_finish_unavailable()),
-        }
-    }
-
     fn cancel_gnome_setup_resume(&mut self) {
         self.start_cli_task(
             vec!["setup".into(), "--cancel-resume".into()],
@@ -1198,7 +1179,7 @@ impl GuiApp {
                             )
                             .clicked()
                             {
-                                self.log_out_to_finish_setup();
+                                self.request_gnome_logout();
                             }
                             if ui.button(self.strings.logout_to_finish_later()).clicked() {
                                 self.resume_card_postponed = true;
@@ -1232,7 +1213,7 @@ impl GuiApp {
                                 self.finish_paused_setup();
                             }
                             if ui.button(self.strings.logout_to_finish_button()).clicked() {
-                                self.log_out_to_finish_setup();
+                                self.request_gnome_logout();
                             }
                             if ui.button(self.strings.logout_to_finish_later()).clicked() {
                                 self.resume_card_postponed = true;
