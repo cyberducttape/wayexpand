@@ -275,13 +275,13 @@ impl Snapshot {
                     self.manual_recovery()
                 );
             }
-            if get_sources().context("could not reread GNOME sources during rollback")? != raw {
-                continue;
-            }
             // A switch back to the source being removed leaves the list
-            // unchanged, so check the live source again as the last step
-            // before the write. GSettings has no conditional write: a switch
-            // in the moment between this read and the write is not caught.
+            // unchanged, so check the live source again. It is read before
+            // the final list comparison, so only that local comparison stands
+            // between the last list read and the write. GSettings has no
+            // conditional write: a change in that last moment (to the list,
+            // or a switch to the removed source) is not caught, and manual
+            // recovery stays the fallback.
             let active_now = read_active().context(
                 "could not read GNOME Shell's live input source before the rollback write",
             )?;
@@ -291,6 +291,9 @@ impl Snapshot {
                     display_name(&active_now),
                     self.manual_recovery()
                 );
+            }
+            if get_sources().context("could not reread GNOME sources during rollback")? != raw {
+                continue;
             }
             if !write("sources", &variant::format_sources(&plan)) {
                 bail!(
@@ -819,6 +822,41 @@ mod tests {
             .to_string();
         assert_eq!(reads.get(), 3, "{error}");
         assert!(error.contains("would be removed by rollback"), "{error}");
+    }
+
+    // A list change made while the live source is being read is still caught
+    // by the final list comparison, which runs after that read: nothing is
+    // written over it.
+    #[test]
+    fn rollback_rechecks_the_list_after_the_last_active_source_read() {
+        let snap = snapshot(&[source("xkb", "us")], source("xkb", "us"), ALL_APPLIED);
+        let list = std::cell::RefCell::new("[('xkb', 'us'), ('ibus', 'wayexpand')]".to_owned());
+        let reads = std::cell::Cell::new(0);
+        let writes = std::cell::RefCell::new(Vec::new());
+        let _ = snap.restore_with(
+            || Ok(list.borrow().clone()),
+            |_, value| {
+                writes.borrow_mut().push(value.to_owned());
+                true
+            },
+            || {
+                reads.set(reads.get() + 1);
+                // GNOME Settings adds a layout during the pre-write read.
+                if reads.get() == 3 {
+                    *list.borrow_mut() =
+                        "[('xkb', 'us'), ('ibus', 'wayexpand'), ('xkb', 'de')]".to_owned();
+                }
+                Some(source("xkb", "us"))
+            },
+            |_, _| panic!("no activation is needed"),
+        );
+        assert!(reads.get() >= 3);
+        for value in writes.borrow().iter() {
+            assert!(
+                value.contains("'de'"),
+                "a write dropped the user's new layout: {value}"
+            );
+        }
     }
 
     // A rollback whose activation fails names the previous source and how
