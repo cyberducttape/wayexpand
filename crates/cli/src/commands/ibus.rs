@@ -535,6 +535,7 @@ mod tests {
                     problem_id: None,
                     detail: "missing".into(),
                     fix: Some("run setup".into()),
+                    remediation: None,
                 },
                 chain::IbusCheck {
                     id: "gnome-source-registered",
@@ -543,6 +544,7 @@ mod tests {
                     problem_id: Some("WX-GNOME-IM-001"),
                     detail: "missing".into(),
                     fix: Some("wayexpand repair --gnome-input-source".into()),
+                    remediation: None,
                 },
             ],
             activity: None,

@@ -157,17 +157,63 @@ pub(crate) fn setup_paused_for_logout(output: &str) -> bool {
     wayexpand_core::setup_output_paused_for_logout(output)
 }
 
+/// Whether `gnome-session-quit` reported success; `None` is a waiter that
+/// stopped without reporting.
+pub(crate) fn logout_request_succeeded(result: Option<bool>) -> bool {
+    result == Some(true)
+}
+
+/// Preflight checks whose failure setup resolves itself (registering and
+/// selecting WayExpand, starting IBus and the engine, adding the GNOME
+/// source), or that only later typing can establish. Component and manifest
+/// failures are handled separately through the administrator step.
+const CHECKS_SETUP_RESOLVES: &[&str] = &[
+    "component",
+    "manifest",
+    "manifest-scope",
+    "registered",
+    "selected",
+    "engine",
+    "daemon",
+    "consent",
+    "gnome-source-registered",
+    "gnome-source-active",
+    "field-input",
+    "surrounding-text",
+    "target-insertion",
+];
+
+/// Whether the preflight reports a failure setup cannot fix by itself, such
+/// as missing IBus tools, no GNOME Shell session, an unsupported desktop, or
+/// a check this GUI does not know. A report without checks counts as one.
+pub(crate) fn preflight_has_blocking_failure(report: &serde_json::Value) -> bool {
+    let Some(checks) = report.get("checks").and_then(serde_json::Value::as_array) else {
+        return true;
+    };
+    checks.iter().any(|check| {
+        check.get("state").and_then(serde_json::Value::as_str) == Some("fail")
+            && !check
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| CHECKS_SETUP_RESOLVES.contains(&id))
+    })
+}
+
 /// Finishing a GNOME setup paused for logout may skip the review dialog only
-/// when nothing new needs approval: replacement consent was already saved
-/// before the logout and no administrator step is required.
+/// when nothing new needs approval or attention: replacement consent was
+/// already saved before the logout, no administrator step is required, and
+/// the preflight shows no failure setup cannot fix itself. Otherwise the
+/// review opens and names the new problem.
 pub(crate) fn finish_paused_setup_without_review(
     finishing_paused_setup: bool,
     compatibility_mode: wayexpand_core::CompatibilityMode,
     registration_needed: bool,
+    blocking_failure: bool,
 ) -> bool {
     finishing_paused_setup
         && compatibility_mode != wayexpand_core::CompatibilityMode::Off
         && !registration_needed
+        && !blocking_failure
 }
 
 /// A route that can continue through its consent-aware guided setup after the
@@ -1285,6 +1331,9 @@ impl GuiApp {
     /// Ask GNOME to log out. `gnome-session-quit` shows GNOME's own
     /// confirmation, so unsaved work elsewhere is never closed silently.
     pub(crate) fn request_gnome_logout(&mut self) {
+        if self.logout_request.is_some() {
+            return;
+        }
         match std::process::Command::new("gnome-session-quit")
             .arg("--logout")
             .stdin(std::process::Stdio::null())
@@ -1293,11 +1342,38 @@ impl GuiApp {
             .spawn()
         {
             Ok(mut child) => {
+                let (sender, receiver) = mpsc::sync_channel(1);
                 thread::spawn(move || {
-                    let _ = child.wait();
+                    let _ = sender.send(child.wait().is_ok_and(|status| status.success()));
                 });
+                self.logout_request = Some(receiver);
             }
             Err(_) => self.status = Status::warning(self.strings.gnome_logout_unavailable()),
+        }
+    }
+
+    /// Report a logout request that GNOME's session manager did not accept,
+    /// with how to log out by hand. A successful request has GNOME show its
+    /// own confirmation; cancelling it there is not an error and leaves the
+    /// session as it was, so it is not reported.
+    pub(crate) fn poll_logout_request(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = self.logout_request.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(accepted) => {
+                self.logout_request = None;
+                if !logout_request_succeeded(Some(accepted)) {
+                    self.status = Status::warning(self.strings.gnome_logout_unavailable());
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.logout_request = None;
+                self.status = Status::warning(self.strings.gnome_logout_unavailable());
+            }
         }
     }
 
@@ -1685,6 +1761,7 @@ impl GuiApp {
         };
         // The consent dialog must show findings from the preflight that
         // opened it, not a potentially older background diagnostics snapshot.
+        let blocking_failure = preflight_has_blocking_failure(&report);
         self.setup_ibus_preflight_report = Some(report);
         self.setup_system_integration_required = registration_needed;
         self.setup_consent_acknowledged =
@@ -1693,6 +1770,7 @@ impl GuiApp {
             finishing_paused_setup,
             self.config.settings.compatibility_mode,
             registration_needed,
+            blocking_failure,
         ) {
             // Everything this step needs was approved before the logout.
             self.start_setup_with_replacement_consent(false, false, Some("ibus"));
@@ -2016,7 +2094,10 @@ impl GuiApp {
                             };
                         if is_setup {
                             self.gnome_setup_resume_pending =
-                                crate::gnome_setup_resume_pending_for_current_session(&self.path);
+                                crate::gnome_setup_resume_pending_for_current_session(
+                                    &self.path,
+                                    self.compositor,
+                                );
                         }
                         let task_kind = self.cli_task_kind.take();
                         if !matches!(
@@ -2215,7 +2296,10 @@ impl GuiApp {
                             Status::warning(self.strings.setup_recovery_failed())
                         } else if is_setup {
                             self.gnome_setup_resume_pending =
-                                crate::gnome_setup_resume_pending_for_current_session(&self.path);
+                                crate::gnome_setup_resume_pending_for_current_session(
+                                    &self.path,
+                                    self.compositor,
+                                );
                             if self.gnome_setup_resume_pending {
                                 self.onboarding_visible = true;
                             }
@@ -2606,7 +2690,7 @@ impl GuiApp {
                 return;
             }
         }
-        let compositor = wayexpand_backend_selection::Compositor::detect();
+        let compositor = self.compositor;
         let (input_title, input_detail, tracking_title, tracking_detail) = match compositor {
             wayexpand_backend_selection::Compositor::Gnome => (
                 self.strings.setup_gnome_input(),
@@ -3847,30 +3931,69 @@ mod tests {
 
     #[test]
     fn finishing_a_paused_setup_skips_review_only_when_nothing_new_needs_approval() {
-        use wayexpand_core::CompatibilityMode;
+        use wayexpand_core::CompatibilityMode::{Off, TrackedFocus};
         assert!(finish_paused_setup_without_review(
             true,
-            CompatibilityMode::TrackedFocus,
+            TrackedFocus,
+            false,
             false
         ));
         // A fresh Turn on always shows the review.
         assert!(!finish_paused_setup_without_review(
             false,
-            CompatibilityMode::TrackedFocus,
+            TrackedFocus,
+            false,
             false
         ));
         // Replacement consent was never saved: ask for it.
-        assert!(!finish_paused_setup_without_review(
-            true,
-            CompatibilityMode::Off,
-            false
-        ));
+        assert!(!finish_paused_setup_without_review(true, Off, false, false));
         // An administrator step is still needed: ask before the password prompt.
         assert!(!finish_paused_setup_without_review(
             true,
-            CompatibilityMode::TrackedFocus,
+            TrackedFocus,
+            true,
+            false
+        ));
+        // Something setup cannot fix changed since the logout: show it.
+        assert!(!finish_paused_setup_without_review(
+            true,
+            TrackedFocus,
+            false,
             true
         ));
+    }
+
+    #[test]
+    fn only_failures_setup_cannot_fix_block_an_unreviewed_finish() {
+        let report = |checks: serde_json::Value| serde_json::json!({ "checks": checks });
+        // What a resumed GNOME setup typically sees before it finishes.
+        assert!(!preflight_has_blocking_failure(&report(
+            serde_json::json!([
+                {"id": "tools", "state": "pass"},
+                {"id": "gnome-session", "state": "pass"},
+                {"id": "gnome-source-registered", "state": "fail"},
+                {"id": "gnome-source-active", "state": "unknown"},
+                {"id": "selected", "state": "warn"},
+                {"id": "engine", "state": "warn"},
+                {"id": "registered", "state": "fail"},
+            ])
+        )));
+        for blocker in ["tools", "gnome-session", "desktop", "some-new-check"] {
+            assert!(
+                preflight_has_blocking_failure(&report(serde_json::json!([
+                    {"id": blocker, "state": "fail"},
+                ]))),
+                "{blocker}"
+            );
+        }
+        // Warnings and unknowns alone never block.
+        assert!(!preflight_has_blocking_failure(&report(
+            serde_json::json!([
+                {"id": "tools", "state": "warn"},
+                {"id": "desktop", "state": "unknown"},
+            ])
+        )));
+        assert!(preflight_has_blocking_failure(&serde_json::json!({})));
     }
 
     #[test]

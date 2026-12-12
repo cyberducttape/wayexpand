@@ -1033,6 +1033,7 @@ mod tests {
             problem_id: None,
             detail: String::new(),
             fix: None,
+            remediation: None,
         });
         let checks = checks
             .iter()
@@ -1051,6 +1052,7 @@ mod tests {
                 problem_id: None,
                 detail: format!("evidence for {id}"),
                 fix: None,
+                remediation: None,
             });
             let json = check.json();
             assert!(json["error_id"].as_str().is_some(), "{id}");
@@ -1069,6 +1071,7 @@ mod tests {
             problem_id: None,
             detail: "no safe-field input telemetry was observed".into(),
             fix: Some("focus a normal text field and type harmless text".into()),
+            remediation: None,
         });
         let json = check.json();
         assert_eq!(json["error_id"], "WX-GNOME-IM-003");

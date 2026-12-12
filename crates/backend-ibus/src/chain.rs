@@ -84,8 +84,20 @@ pub struct IbusCheck {
     /// Stable support identifier for a GNOME input-method failure.
     pub problem_id: Option<&'static str>,
     pub detail: String,
-    /// A command or action that fixes this link, when one is known.
+    /// A command or action that fixes this link, when one is known. For
+    /// people to read; programs use `remediation`.
     pub fix: Option<String>,
+    /// The fix as typed data that front ends can act on, when there is one.
+    /// Set where the check is made, never derived from `fix`.
+    pub remediation: Option<IbusRemediation>,
+}
+
+/// A fix a front end can carry out or offer as an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IbusRemediation {
+    /// Install the distribution package that provides the `ibus` command.
+    InstallPackage(IbusPackageInstall),
 }
 
 /// How the desktop routes input methods, which decides who starts IBus.
@@ -759,6 +771,7 @@ fn check(
             }),
         detail: detail.into(),
         fix,
+        remediation: None,
     }
 }
 
@@ -849,17 +862,29 @@ fn missing_ibus_package_fix_for(install: Option<IbusPackageInstall>) -> String {
     }
 }
 
-/// The package installation that fixes `check`, when it is the failed
-/// `tools` check for a missing `ibus` command on a recognized distribution.
-/// Front ends use this (or the `install_package` JSON field) rather than
-/// parsing the human-readable `fix`.
-pub fn ibus_package_install_for(check: &IbusCheck) -> Option<IbusPackageInstall> {
-    if check.id != "tools" || check.state != IbusCheckState::Fail {
-        return None;
+/// The failed `tools` check for a missing `ibus` command, carrying the
+/// package installation as a typed remediation when the distribution is
+/// recognized.
+fn missing_ibus_tools_check(install: Option<IbusPackageInstall>) -> IbusCheck {
+    IbusCheck {
+        remediation: install.map(IbusRemediation::InstallPackage),
+        ..check(
+            "tools",
+            "IBus and the WayExpand engine are installed",
+            IbusCheckState::Fail,
+            "the `ibus` command is not installed",
+            Some(missing_ibus_package_fix_for(install)),
+        )
     }
-    let install = system_ibus_package_install()?;
-    (check.fix.as_deref() == Some(missing_ibus_package_fix_for(Some(install)).as_str()))
-        .then_some(install)
+}
+
+/// The package installation that fixes `check`, read from its typed
+/// remediation. Front ends use this (or the `install_package` JSON field)
+/// rather than parsing the human-readable `fix`.
+pub fn ibus_package_install_for(check: &IbusCheck) -> Option<IbusPackageInstall> {
+    check
+        .remediation
+        .map(|IbusRemediation::InstallPackage(install)| install)
 }
 
 fn skipped(id: &'static str, title: &'static str, because: &str) -> IbusCheck {
@@ -899,13 +924,7 @@ pub fn diagnose() -> IbusChainReport {
             "`ibus` is on PATH and the `wayexpand-ibus` engine is installed",
             None,
         ),
-        (false, _) => check(
-            "tools",
-            "IBus and the WayExpand engine are installed",
-            IbusCheckState::Fail,
-            "the `ibus` command is not installed",
-            Some(missing_ibus_package_fix()),
-        ),
+        (false, _) => missing_ibus_tools_check(system_ibus_package_install()),
         (true, false) => check(
             "tools",
             "IBus and the WayExpand engine are installed",
@@ -2307,7 +2326,19 @@ mod tests {
             missing_ibus_package_fix_for(ibus_package_install("ID=ubuntu\n")),
             "Install IBus with: `sudo apt install ibus`."
         );
-        // Only the failed tools check carries a package install.
+        // The install comes from the typed remediation set with the check,
+        // whatever the fix text says.
+        let ubuntu = ibus_package_install("ID=ubuntu\n");
+        let mut missing = missing_ibus_tools_check(ubuntu);
+        assert_eq!(missing.state, IbusCheckState::Fail);
+        assert_eq!(ibus_package_install_for(&missing), ubuntu);
+        missing.fix = Some("Installieren Sie IBus.".into());
+        assert_eq!(ibus_package_install_for(&missing), ubuntu);
+        // An unrecognized distribution has text advice but no action.
+        let unknown = missing_ibus_tools_check(None);
+        assert!(unknown.fix.is_some());
+        assert_eq!(ibus_package_install_for(&unknown), None);
+        // A check with the same fix text but no remediation offers none.
         let other = check(
             "component",
             "component",
@@ -2316,8 +2347,6 @@ mod tests {
             Some(missing_ibus_package_fix()),
         );
         assert_eq!(ibus_package_install_for(&other), None);
-        let passing = check("tools", "tools", IbusCheckState::Pass, "ok", None);
-        assert_eq!(ibus_package_install_for(&passing), None);
     }
 
     #[test]

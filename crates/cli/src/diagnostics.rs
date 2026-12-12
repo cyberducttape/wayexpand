@@ -1005,6 +1005,7 @@ mod tests {
             problem_id: Some(problem_id),
             detail: "sanitized bridge diagnostic".into(),
             fix: Some("specific repair and retest".into()),
+            remediation: None,
         }
     }
 

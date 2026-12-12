@@ -890,11 +890,12 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Remove the one-time login entry that reopens WayExpand to finish GNOME
-/// setup. Leaving it behind is harmless (the GUI removes it on start), so a
-/// failure is reported but does not fail setup.
+/// Remove the one-time login entry that reopens WayExpand to finish this
+/// configuration's GNOME setup; an entry for another configuration's
+/// pending setup is kept. Leaving it behind is harmless (the GUI removes it
+/// on start), so a failure is reported but does not fail setup.
 fn remove_finish_setup_reopen() {
-    if let Err(error) = wayexpand_core::remove_finish_setup_autostart() {
+    if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&default_config_path()) {
         println!("Note: could not remove the one-time WayExpand login entry ({error}); WayExpand removes it the next time it opens.");
     }
 }

@@ -284,16 +284,26 @@ discard an abandoned or unsupported continuation, run
 
 While the continuation is pending, setup also writes a one-time login entry,
 `~/.config/autostart/wayexpand-finish-setup.desktop`, which runs
-`wayexpand-gui --finish-setup` in GNOME sessions only. WayExpand removes the
-entry when it starts, when setup finishes, and when the continuation is
-cancelled, so it never starts WayExpand at every login. Only the first pause
+`wayexpand-gui --finish-setup CONFIG` in GNOME sessions only, with the
+absolute path of the configuration whose setup paused, so a custom
+configuration is the one resumed. WayExpand removes the entry when it starts
+from it, and when that configuration's setup finishes or its continuation is
+cancelled, so it never starts WayExpand at every login. Finishing or
+cancelling another configuration's setup leaves the entry alone. Paths that
+would need escaping in a desktop entry (control characters, `"`, `` ` ``,
+`$` or `\`) are not written; setup then asks you to reopen WayExpand
+yourself. Only the first pause
 of a continuation adds it: if setup pauses again after a login, open WayExpand
 and choose **Finish setup**, and run `wayexpand doctor --gnome` to see why
 GNOME has not loaded the extension. The GUI's logout card has a
 **Continue setup automatically after login** checkbox that adds or removes the
 entry. Launched this way, the GUI continues setup without another click only
-when the replacement consent was already saved and no administrator step is
-needed; otherwise it asks.
+when the replacement consent was already saved, no administrator step is
+needed, and the setup check finds no problem that setup cannot fix by itself
+(such as IBus having been uninstalled meanwhile); otherwise it shows the
+review with the new problem. If GNOME does not start logging out when you
+choose **Log out now**, WayExpand says so; log out from the system menu
+instead.
 
 ### WX-PORTAL-001
 

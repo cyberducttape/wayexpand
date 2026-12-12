@@ -4,6 +4,20 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The one-time GNOME login entry now reopens WayExpand with the
+  configuration whose setup paused, so a custom configuration is resumed
+  instead of the default one. Finishing, cancelling or opening another
+  configuration leaves its entry alone. Paths that would need escaping in a
+  desktop entry are refused (WX-1212-01).
+- Finishing a paused setup after login skips the review only when the setup
+  check also shows no problem setup cannot fix by itself; otherwise the
+  review opens and names it (WX-1212-03).
+- **Log out now** reports when `gnome-session-quit` fails and says how to
+  log out from the system menu (WX-1212-04).
+- IBus checks carry a typed `remediation`; `install_package` is read from it
+  instead of comparing the human-readable fix text (WX-1212-05).
+- The GUI detects the compositor once at start, and its tests pin it, so they
+  give the same results under GNOME, KDE, Sway or headless CI (WX-1212-06).
 - `wayexpand ibus status --json` (and the IBus route in `doctor --json`)
   adds `install_package` to a failed `tools` check when the fix is
   installing `ibus`: the package manager, package and exact command. The

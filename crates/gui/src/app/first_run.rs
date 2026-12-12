@@ -697,13 +697,19 @@ impl GuiApp {
     }
 
     /// The login entry that reopens WayExpand after a GNOME setup logout is
-    /// one-shot: remove it when it launched us, and whenever no setup is
-    /// pending, so WayExpand never keeps starting at every login.
+    /// one-shot: remove it when it launched us, and when this configuration
+    /// has no pending setup, so WayExpand never keeps starting at every
+    /// login. An entry continuing another configuration's setup is kept.
     pub(crate) fn prepare_finish_setup_launch(&mut self, launched_by_login_entry: bool) {
-        if launched_by_login_entry || !self.gnome_setup_resume_pending {
-            if let Err(error) = wayexpand_core::remove_finish_setup_autostart() {
-                eprintln!("could not remove the one-time WayExpand login entry: {error}");
-            }
+        let removed = if launched_by_login_entry {
+            wayexpand_core::remove_finish_setup_autostart()
+        } else if !self.gnome_setup_resume_pending {
+            wayexpand_core::remove_finish_setup_autostart_for(&self.path)
+        } else {
+            Ok(false)
+        };
+        if let Err(error) = removed {
+            eprintln!("could not remove the one-time WayExpand login entry: {error}");
         }
         self.finish_setup_on_launch = launched_by_login_entry && self.gnome_setup_resume_pending;
     }
@@ -739,11 +745,12 @@ impl GuiApp {
             std::env::current_exe().and_then(|gui| {
                 wayexpand_core::install_finish_setup_autostart(
                     &wayexpand_core::stable_gui_executable(&gui),
+                    &self.path,
                 )
                 .map(drop)
             })
         } else {
-            wayexpand_core::remove_finish_setup_autostart().map(drop)
+            wayexpand_core::remove_finish_setup_autostart_for(&self.path).map(drop)
         };
         if result.is_err() {
             self.status = Status::warning(self.strings.logout_to_finish_auto_failed());
@@ -819,8 +826,7 @@ impl GuiApp {
         let terminal_only_daemon =
             daemon_running && super::next_step::terminal_route_is_scoped(&self.daemon_status);
         let gnome_ibus = uses_gnome_ibus_route_with_scope(
-            wayexpand_backend_selection::Compositor::detect()
-                == wayexpand_backend_selection::Compositor::Gnome
+            self.compositor == wayexpand_backend_selection::Compositor::Gnome
                 || self.ibus_route.as_ref().is_some_and(|report| {
                     report.desktop == wayexpand_backend_ibus::chain::IbusDesktop::Gnome
                 }),
@@ -842,8 +848,7 @@ impl GuiApp {
             runtime::status_field(&self.daemon_status, "source").as_deref(),
             terminal_only_daemon,
         );
-        let kde_ibus = wayexpand_backend_selection::Compositor::detect()
-            == wayexpand_backend_selection::Compositor::KdePlasma
+        let kde_ibus = self.compositor == wayexpand_backend_selection::Compositor::KdePlasma
             && terminal_only_daemon
             && (self.ibus_active
                 || self.ibus_route.as_ref().is_some_and(|report| {
@@ -1159,7 +1164,8 @@ impl GuiApp {
                                 .strong()
                                 .color(palette.accent),
                         );
-                        let mut reopen = wayexpand_core::finish_setup_autostart_installed();
+                        let mut reopen =
+                            wayexpand_core::finish_setup_autostart_installed_for(&self.path);
                         ui.label(if reopen {
                             self.strings.logout_to_finish_body_reopens()
                         } else {
@@ -2004,9 +2010,7 @@ impl GuiApp {
                 // of the first working action, especially in a short window.
                 theme::card(ui, palette, |ui| {
                     ui.set_width(ui.available_width());
-                    if wayexpand_backend_selection::Compositor::detect()
-                        == wayexpand_backend_selection::Compositor::Gnome
-                    {
+                    if self.compositor == wayexpand_backend_selection::Compositor::Gnome {
                         let version_hint = detected_gnome_version
                             .as_deref()
                             .map(|version| {

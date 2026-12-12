@@ -1970,13 +1970,13 @@ fn persist_gnome_setup_resume(
 /// Reopen WayExpand once after the logout so the user does not have to
 /// remember to come back. Setup is already paused safely without it. Only
 /// the first pause of a continuation reopens automatically.
-fn install_finish_setup_reopen(already_resuming: bool) {
+fn install_finish_setup_reopen(already_resuming: bool, config_path: &Path) {
     if already_resuming {
         println!("Setup paused again after a login. After you log back in, open WayExpand and choose Finish setup, or run `wayexpand doctor --gnome` to see why GNOME has not loaded the extension.");
         return;
     }
     match crate::setup_service::desktop_gui_executable() {
-        Some(gui) => match wayexpand_core::install_finish_setup_autostart(&gui) {
+        Some(gui) => match wayexpand_core::install_finish_setup_autostart(&gui, config_path) {
             Ok(_) => println!("WayExpand will reopen after you log back in to finish setup."),
             Err(error) => println!(
                 "After you log back in, open WayExpand to finish setup (could not add the one-time login entry: {error})."
@@ -3523,7 +3523,7 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
                 // complete, verified extension at the next login before the
                 // remaining IBus activation can proceed.
                 transaction.commit()?;
-                install_finish_setup_reopen(already_resuming);
+                install_finish_setup_reopen(already_resuming, &config_path);
                 bail!("WX-GNOME-SESSION-RESTART-001: restart the GNOME session to continue setup");
             }
             crate::gnome_extension::SetupOutcome::Unavailable => {
@@ -4122,6 +4122,7 @@ mod tests {
                 problem_id: Some("WX-KWIN-IBUS-002"),
                 detail: "test".into(),
                 fix: None,
+                remediation: None,
             }],
             activity: None,
         };
@@ -4140,6 +4141,7 @@ mod tests {
                 problem_id: None,
                 detail: "test".into(),
                 fix: None,
+                remediation: None,
             }],
             activity: None,
         };
@@ -4156,6 +4158,7 @@ mod tests {
                 problem_id: None,
                 detail: "test".into(),
                 fix: None,
+                remediation: None,
             }],
             activity: None,
         };
@@ -4276,6 +4279,7 @@ mod tests {
                     problem_id: None,
                     detail: "ready".into(),
                     fix: None,
+                    remediation: None,
                 })
                 .collect(),
             activity: Some(wayexpand_backend_ibus::telemetry::IbusStatusReading {
