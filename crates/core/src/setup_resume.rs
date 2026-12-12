@@ -582,19 +582,86 @@ pub fn remove_finish_setup_autostart_for(config: &Path) -> std::io::Result<bool>
 }
 
 fn remove_finish_setup_autostart_in(dir: &Path, config: Option<&Path>) -> std::io::Result<bool> {
+    remove_finish_setup_autostart_with(dir, config, || {})
+}
+
+/// As [`remove_finish_setup_autostart_in`], running `before_take` after the
+/// quick check and just before the entry is taken, so tests can swap the
+/// file at the worst moment.
+///
+/// The decision is made on the file actually removed: whatever is at the
+/// entry's path is first moved atomically to a private name, inspected
+/// there, and deleted only if it is the matching WayExpand entry. Anything
+/// else is moved back without replacing a file that appeared meanwhile.
+fn remove_finish_setup_autostart_with(
+    dir: &Path,
+    config: Option<&Path>,
+    before_take: impl FnOnce(),
+) -> std::io::Result<bool> {
     let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
+    let matches = |entry: &str| {
+        entry.contains(FINISH_SETUP_AUTOSTART_MARKER)
+            && config.is_none_or(|config| entry_belongs_to(entry, config))
+    };
+    // A quick check, so the usual case of no entry or another
+    // configuration's entry touches nothing.
     match fs::read_to_string(&path) {
-        Ok(existing)
-            if existing.contains(FINISH_SETUP_AUTOSTART_MARKER)
-                && config.is_none_or(|config| entry_belongs_to(&existing, config)) =>
-        {
-            fs::remove_file(&path)?;
-            fs::File::open(dir)?.sync_all()?;
-            Ok(true)
-        }
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+        Ok(existing) if matches(&existing) => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    before_take();
+    let sequence = TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let taken = dir.join(format!(
+        ".{FINISH_SETUP_AUTOSTART_FILE}.{}.{sequence}.removing",
+        std::process::id()
+    ));
+    match rename_no_replace(&path, &taken) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let is_ours = fs::symlink_metadata(&taken).is_ok_and(|metadata| metadata.file_type().is_file())
+        && fs::read_to_string(&taken).is_ok_and(|entry| matches(&entry));
+    if is_ours {
+        fs::remove_file(&taken)?;
+        fs::File::open(dir)?.sync_all()?;
+        return Ok(true);
+    }
+    match rename_no_replace(&taken, &path) {
+        Ok(()) => Ok(false),
+        Err(error) => Err(std::io::Error::new(
+            error.kind(),
+            format!(
+                "{} was replaced while WayExpand removed its entry, and putting it back failed ({error}); it is at {}",
+                path.display(),
+                taken.display()
+            ),
+        )),
+    }
+}
+
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    let renamed = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if renamed == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -745,6 +812,40 @@ mod tests {
             .unwrap()
             .contains(FINISH_SETUP_AUTOSTART_MARKER));
         assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removal_never_deletes_a_file_swapped_in_after_the_check() {
+        let gui = Path::new("/usr/bin/wayexpand-gui");
+        let config = Path::new("/home/u/.config/wayexpand/expansions.toml");
+        let foreign = "[Desktop Entry]\nExec=someone-else\n";
+        let only_entry = |dir: &Path| {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>()
+                == [FINISH_SETUP_AUTOSTART_FILE]
+        };
+        for scope in [None, Some(config)] {
+            let dir = scratch_dir("autostart-remove-race");
+            let path = install_finish_setup_autostart_in(&dir, gui, config).unwrap();
+            let removed = remove_finish_setup_autostart_with(&dir, scope, || {
+                fs::write(&path, foreign).unwrap();
+            })
+            .unwrap();
+            assert!(!removed);
+            assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+            assert!(only_entry(&dir));
+            fs::remove_dir_all(dir).unwrap();
+        }
+        // The entry vanishing after the check is not an error.
+        let dir = scratch_dir("autostart-remove-vanish");
+        let path = install_finish_setup_autostart_in(&dir, gui, config).unwrap();
+        assert!(!remove_finish_setup_autostart_with(&dir, None, || {
+            fs::remove_file(&path).unwrap();
+        })
+        .unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -11,7 +11,9 @@ All notable changes to WayExpand are documented here.
   desktop entry are refused (WX-1212-01). The entry is put in place with a
   no-replace link or an atomic exchange that is undone if the file it
   displaced is not WayExpand's, so a file another program writes at the
-  same moment is never overwritten.
+  same moment is never overwritten. Removal first moves whatever is there
+  to a private name and deletes it only if it is the matching WayExpand
+  entry; anything else is moved back.
 - Finishing a paused setup after login skips the review only when the plan
   recorded with the pause (IBus route, `compatibility_mode` and WayExpand
   version) is unchanged and the setup check shows no problem setup cannot

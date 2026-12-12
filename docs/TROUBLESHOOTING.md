@@ -293,7 +293,8 @@ cancelling another configuration's setup leaves the entry alone. Paths that
 would need escaping in a desktop entry (control characters, `"`, `` ` ``,
 `$` or `\`) are not written; setup then asks you to reopen WayExpand
 yourself. A file with that name that WayExpand did not write is never
-replaced, even if it appears while setup is writing the entry. Only the first pause
+replaced or removed, even if it appears while WayExpand is writing or
+removing the entry. Only the first pause
 of a continuation adds it: if setup pauses again after a login, open WayExpand
 and choose **Finish setup**, and run `wayexpand doctor --gnome` to see why
 GNOME has not loaded the extension. The GUI's logout card has a
