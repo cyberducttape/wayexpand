@@ -275,6 +275,23 @@ impl Snapshot {
                     self.manual_recovery()
                 );
             }
+            // A switch back to the source being removed leaves the list
+            // unchanged, so check the live source again. It is read before
+            // the final list comparison, so only that local comparison stands
+            // between the last list read and the write. GSettings has no
+            // conditional write: a change in that last moment (to the list,
+            // or a switch to the removed source) is not caught, and manual
+            // recovery stays the fallback.
+            let active_now = read_active().context(
+                "could not read GNOME Shell's live input source before the rollback write",
+            )?;
+            if !plan.contains(&active_now) {
+                bail!(
+                    "the input source in use ({}) would be removed by rollback, so the source list was left alone; {}",
+                    display_name(&active_now),
+                    self.manual_recovery()
+                );
+            }
             if get_sources().context("could not reread GNOME sources during rollback")? != raw {
                 continue;
             }
@@ -777,6 +794,69 @@ mod tests {
         assert_eq!(sources, [source("xkb", "us"), source("xkb", "fr")]);
         assert_eq!(active, source("xkb", "us"));
         assert_eq!(writes, 1);
+    }
+
+    // A switch back to WayExpand that leaves the list unchanged, made just
+    // before the final write, stops the removal: nothing is written.
+    #[test]
+    fn rollback_does_not_remove_a_source_switched_to_just_before_the_write() {
+        let snap = snapshot(&[source("xkb", "us")], source("xkb", "us"), ALL_APPLIED);
+        let reads = std::cell::Cell::new(0);
+        let error = snap
+            .restore_with(
+                || Ok("[('xkb', 'us'), ('ibus', 'wayexpand')]".to_owned()),
+                |_, _| panic!("nothing may be written"),
+                || {
+                    reads.set(reads.get() + 1);
+                    // The initial read and the loop's read see the layout;
+                    // the user switches to WayExpand just before the write.
+                    Some(if reads.get() <= 2 {
+                        source("xkb", "us")
+                    } else {
+                        source("ibus", "wayexpand")
+                    })
+                },
+                |_, _| panic!("no activation is needed"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert_eq!(reads.get(), 3, "{error}");
+        assert!(error.contains("would be removed by rollback"), "{error}");
+    }
+
+    // A list change made while the live source is being read is still caught
+    // by the final list comparison, which runs after that read: nothing is
+    // written over it.
+    #[test]
+    fn rollback_rechecks_the_list_after_the_last_active_source_read() {
+        let snap = snapshot(&[source("xkb", "us")], source("xkb", "us"), ALL_APPLIED);
+        let list = std::cell::RefCell::new("[('xkb', 'us'), ('ibus', 'wayexpand')]".to_owned());
+        let reads = std::cell::Cell::new(0);
+        let writes = std::cell::RefCell::new(Vec::new());
+        let _ = snap.restore_with(
+            || Ok(list.borrow().clone()),
+            |_, value| {
+                writes.borrow_mut().push(value.to_owned());
+                true
+            },
+            || {
+                reads.set(reads.get() + 1);
+                // GNOME Settings adds a layout during the pre-write read.
+                if reads.get() == 3 {
+                    *list.borrow_mut() =
+                        "[('xkb', 'us'), ('ibus', 'wayexpand'), ('xkb', 'de')]".to_owned();
+                }
+                Some(source("xkb", "us"))
+            },
+            |_, _| panic!("no activation is needed"),
+        );
+        assert!(reads.get() >= 3);
+        for value in writes.borrow().iter() {
+            assert!(
+                value.contains("'de'"),
+                "a write dropped the user's new layout: {value}"
+            );
+        }
     }
 
     // A rollback whose activation fails names the previous source and how
