@@ -153,12 +153,18 @@ fn is_current_transaction(contents: &str, now: u64) -> bool {
 const PLAN_PREFIX: &str = "plan=";
 
 /// The setup plan a GNOME continuation was paused with: the IBus route, the
-/// replacement mode in force, and the WayExpand build. A continuation may
-/// finish without showing the review again only while the current plan is
-/// identical; a changed mode or an upgrade reopens the review.
-pub fn gnome_setup_plan(mode: crate::CompatibilityMode) -> String {
+/// replacement mode in force, the extra evdev coverage requested
+/// (`--terminals`, `--evdev-apps`), and the WayExpand build. A continuation
+/// may finish without showing the review again only while the plan that
+/// would run now is identical; a changed mode, an upgrade, or a pause
+/// started with options the finishing run would not pass reopens the review.
+pub fn gnome_setup_plan(
+    mode: crate::CompatibilityMode,
+    terminals: bool,
+    evdev_apps: bool,
+) -> String {
     format!(
-        "ibus;compatibility-mode={};build={}",
+        "ibus;compatibility-mode={};terminals={terminals};evdev-apps={evdev_apps};build={}",
         mode.as_str(),
         env!("CARGO_PKG_VERSION")
     )
@@ -880,8 +886,14 @@ mod tests {
     fn a_continuation_records_the_plan_it_paused_with() {
         let dir = scratch_dir("resume-plan");
         let config = dir.join("expansions.toml");
-        let plan = gnome_setup_plan(crate::CompatibilityMode::TrackedFocus);
-        assert!(plan.starts_with("ibus;compatibility-mode=tracked-focus;build="));
+        let plan = gnome_setup_plan(crate::CompatibilityMode::TrackedFocus, false, false);
+        assert!(plan.starts_with(
+            "ibus;compatibility-mode=tracked-focus;terminals=false;evdev-apps=false;build="
+        ));
+        assert_ne!(
+            plan,
+            gnome_setup_plan(crate::CompatibilityMode::TrackedFocus, true, false)
+        );
         mark_gnome_ibus_setup_resume(&config, Some(&plan)).unwrap();
         assert!(gnome_ibus_setup_resume_transaction_pending(&config));
         assert_eq!(gnome_ibus_setup_resume_plan(&config), Some(plan));

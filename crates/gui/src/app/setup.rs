@@ -21,6 +21,9 @@ pub(crate) enum UpgradeGnomeExtension {
     Current,
     /// Shell still runs the previous build until the next login.
     LogoutRequired,
+    /// The installed copy is an old build, so a login alone would load it
+    /// again: setup must update it first.
+    UpdateRequired,
     /// The running build could not be read.
     Unknown,
 }
@@ -31,8 +34,12 @@ pub(crate) fn upgrade_gnome_extension_state(report: &serde_json::Value) -> Upgra
         .and_then(|runtime| runtime.get("state"))
         .and_then(serde_json::Value::as_str)
     {
-        Some("current" | "not_gnome") => UpgradeGnomeExtension::Current,
+        // No extension installed or loaded: the upgrade left nothing stale.
+        Some("current" | "not_gnome" | "not_installed" | "not_in_use") => {
+            UpgradeGnomeExtension::Current
+        }
         Some("logout_required") => UpgradeGnomeExtension::LogoutRequired,
+        Some("update_required") => UpgradeGnomeExtension::UpdateRequired,
         // A missing or unrecognized state is never reported as current.
         _ => UpgradeGnomeExtension::Unknown,
     }
@@ -214,7 +221,9 @@ pub(crate) fn finish_paused_setup_without_review(
 ) -> bool {
     finishing_paused_setup
         && compatibility_mode != wayexpand_core::CompatibilityMode::Off
-        && paused_plan == Some(wayexpand_core::gnome_setup_plan(compatibility_mode).as_str())
+        // The finishing run passes neither `--terminals` nor `--evdev-apps`.
+        && paused_plan
+            == Some(wayexpand_core::gnome_setup_plan(compatibility_mode, false, false).as_str())
         && !registration_needed
         && !blocking_failure
 }
@@ -1286,6 +1295,10 @@ impl GuiApp {
                     UpgradeGnomeExtension::LogoutRequired => {
                         self.upgrade_logout_prompt_open = true;
                         Status::warning(self.strings.upgrade_gnome_logout_required())
+                    }
+                    UpgradeGnomeExtension::UpdateRequired => {
+                        self.diagnostics_open = true;
+                        Status::warning(self.strings.upgrade_gnome_update_required())
                     }
                     UpgradeGnomeExtension::Unknown => {
                         self.diagnostics_open = true;
@@ -3106,27 +3119,37 @@ impl GuiApp {
 
     /// Run the IBus preflight again and reopen the review with its fresh
     /// results, after the user installed something it asked for.
+    /// Run the setup checks again from the review dialog. While another
+    /// task runs, the dialog keeps its current findings and says so; an
+    /// automatic recheck after a copied command stays armed for later.
     fn recheck_ibus_setup_preflight(&mut self) {
-        self.ibus_package_command_copied = false;
         if self.start_ibus_setup_preflight() {
+            self.ibus_package_command_copied = false;
             self.setup_consent_open = false;
+        } else {
+            self.status = Status::warning(self.strings.setup_check_busy());
         }
     }
 
-    /// Start the `ibus status --json` preflight; false if another task runs.
+    /// Start the `ibus status --json` preflight; false, changing nothing,
+    /// if another task runs. The previous findings are cleared only once the
+    /// new check has started, so the review never shows stale or missing
+    /// findings from a check that did not run.
     fn start_ibus_setup_preflight(&mut self) -> bool {
-        self.setup_ibus_preflight_report = None;
+        if self.setup_task.is_some() {
+            return false;
+        }
         self.start_cli_task(
             vec!["ibus".into(), "status".into(), "--json".into()],
             self.strings.setup_checking_ibus().into(),
             self.strings.setup_preflight_complete().into(),
         );
-        if self.setup_task.is_some() {
-            self.cli_task_kind = Some("setup-preflight".into());
-            true
-        } else {
-            false
+        if self.setup_task.is_none() {
+            return false;
         }
+        self.setup_ibus_preflight_report = None;
+        self.cli_task_kind = Some("setup-preflight".into());
+        true
     }
 
     pub(crate) fn render_installation_repair_dialog(
@@ -3518,6 +3541,17 @@ mod tests {
         assert_eq!(
             state(serde_json::json!({"gnome_extension_runtime": {"state": "unknown"}})),
             UpgradeGnomeExtension::Unknown
+        );
+        for quiet in ["not_installed", "not_in_use"] {
+            assert_eq!(
+                state(serde_json::json!({"gnome_extension_runtime": {"state": quiet}})),
+                UpgradeGnomeExtension::Current,
+                "{quiet}"
+            );
+        }
+        assert_eq!(
+            state(serde_json::json!({"gnome_extension_runtime": {"state": "update_required"}})),
+            UpgradeGnomeExtension::UpdateRequired
         );
         // Never call a report current when it does not say so.
         assert_eq!(state(serde_json::json!({})), UpgradeGnomeExtension::Unknown);
@@ -3939,7 +3973,7 @@ mod tests {
     #[test]
     fn finishing_a_paused_setup_skips_review_only_when_nothing_new_needs_approval() {
         use wayexpand_core::CompatibilityMode::{Off, TrackedFocus, UntrackedFocus};
-        let plan = wayexpand_core::gnome_setup_plan(TrackedFocus);
+        let plan = wayexpand_core::gnome_setup_plan(TrackedFocus, false, false);
         let paused = Some(plan.as_str());
         assert!(finish_paused_setup_without_review(
             true,
@@ -3985,6 +4019,16 @@ mod tests {
             false,
             false
         ));
+        // A pause started from the terminal with extra evdev coverage would
+        // finish without it: review instead.
+        let terminals = wayexpand_core::gnome_setup_plan(TrackedFocus, true, false);
+        assert!(!finish_paused_setup_without_review(
+            true,
+            TrackedFocus,
+            Some(&terminals),
+            false,
+            false
+        ));
         // An administrator step is still needed: ask before the password prompt.
         assert!(!finish_paused_setup_without_review(
             true,
@@ -4001,6 +4045,46 @@ mod tests {
             false,
             true
         ));
+    }
+
+    // While another task runs, Check again changes nothing about the review:
+    // its findings stay, the other task keeps its kind, and an automatic
+    // recheck after a copied command stays armed.
+    #[test]
+    fn a_recheck_that_cannot_start_keeps_the_review_findings() {
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-gui-busy-recheck-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        wayexpand_core::Config::parse("[[expansion]]\ntrigger = ';;a'\nreplacement = 'A'")
+            .unwrap()
+            .save_atomic(&path)
+            .unwrap();
+        let mut app = GuiApp::load(path.clone()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        app.setup_task = Some(SetupTask {
+            receiver,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            success_message: "done".into(),
+            running_message: "checking trial".into(),
+            permission_shown: std::cell::Cell::new(false),
+            is_setup: false,
+        });
+        app.cli_task_kind = Some("trial-status".into());
+        let findings = serde_json::json!({"checks": [{"id": "tools", "state": "fail"}]});
+        app.setup_ibus_preflight_report = Some(findings.clone());
+        app.setup_consent_open = true;
+        app.ibus_package_command_copied = true;
+
+        app.recheck_ibus_setup_preflight();
+
+        assert_eq!(app.setup_ibus_preflight_report, Some(findings));
+        assert_eq!(app.cli_task_kind.as_deref(), Some("trial-status"));
+        assert!(app.setup_consent_open);
+        assert!(app.ibus_package_command_copied);
     }
 
     #[test]

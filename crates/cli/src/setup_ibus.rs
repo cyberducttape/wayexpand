@@ -1960,15 +1960,20 @@ fn ensure_replacement_consent(
 fn persist_gnome_setup_resume(
     session_restart_required: bool,
     config_path: &Path,
+    options: IbusSetupOptions,
 ) -> std::result::Result<(), wayexpand_core::SetupResumeError> {
     if !session_restart_required {
         return Ok(());
     }
     // Record the plan approved for this pause, so a continuation finishes
     // without the review only while nothing about it has changed.
-    let plan = Config::load_versioned(config_path)
-        .ok()
-        .map(|loaded| wayexpand_core::gnome_setup_plan(loaded.config.settings.compatibility_mode));
+    let plan = Config::load_versioned(config_path).ok().map(|loaded| {
+        wayexpand_core::gnome_setup_plan(
+            loaded.config.settings.compatibility_mode,
+            options.terminals,
+            options.evdev_apps,
+        )
+    });
     wayexpand_core::mark_gnome_ibus_setup_resume_detailed(config_path, plan.as_deref())
 }
 
@@ -3502,6 +3507,7 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
                 let resume_marker_durability_uncertain = match persist_gnome_setup_resume(
                     true,
                     &config_path,
+                    options,
                 ) {
                     Ok(()) => false,
                     Err(error) if error.marker_is_visible() => {
@@ -3954,9 +3960,9 @@ mod tests {
         ));
         fs::create_dir(&directory).unwrap();
         let config = directory.join("expansions.toml");
-        persist_gnome_setup_resume(false, &config).unwrap();
+        persist_gnome_setup_resume(false, &config, IbusSetupOptions::default()).unwrap();
         assert!(!wayexpand_core::gnome_ibus_setup_resume_pending_for_session(&config, true, true));
-        persist_gnome_setup_resume(true, &config).unwrap();
+        persist_gnome_setup_resume(true, &config, IbusSetupOptions::default()).unwrap();
         assert!(wayexpand_core::gnome_ibus_setup_resume_pending_for_session(
             &config, true, true
         ));

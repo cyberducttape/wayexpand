@@ -247,6 +247,17 @@ fn assess_build_identity(
     }
 }
 
+/// The build identity of the extension copy GNOME Shell loads at login:
+/// `None` when no copy is installed, `Some(None)` when the copy's files or
+/// metadata do not form a valid build, and `Some(Some(identity))` otherwise.
+pub(crate) fn installed_build_identity() -> Option<Option<String>> {
+    let directory = installed_copy()?;
+    Some(
+        disk_build_identity(&directory)
+            .filter(|identity| disk_metadata_matches_build(&directory, identity)),
+    )
+}
+
 /// Where GNOME Shell will load the extension from: a user copy wins over a
 /// system copy.
 pub(crate) fn installed_copy() -> Option<PathBuf> {

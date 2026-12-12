@@ -301,8 +301,9 @@ GNOME has not loaded the extension. The GUI's logout card has a
 **Continue setup automatically after login** checkbox that adds or removes the
 entry. Launched this way, the GUI continues setup without another click only
 when the replacement consent was already saved, the setup plan recorded
-when setup paused (the IBus route, the `compatibility_mode` and the WayExpand
-version) is unchanged, no administrator step is needed, and the setup check finds no problem that setup cannot fix by itself
+when setup paused (the IBus route, the `compatibility_mode`, any
+`--terminals` or `--evdev-apps` coverage, and the WayExpand version) matches
+what it would run now, no administrator step is needed, and the setup check finds no problem that setup cannot fix by itself
 (such as IBus having been uninstalled meanwhile); otherwise it shows the
 review with the new problem. If GNOME does not start logging out when you
 choose **Log out now**, WayExpand says so; log out from the system menu

@@ -15,8 +15,8 @@ All notable changes to WayExpand are documented here.
   to a private name and deletes it only if it is the matching WayExpand
   entry; anything else is moved back.
 - Finishing a paused setup after login skips the review only when the plan
-  recorded with the pause (IBus route, `compatibility_mode` and WayExpand
-  version) is unchanged and the setup check shows no problem setup cannot
+  recorded with the pause (IBus route, `compatibility_mode`, `--terminals` /
+  `--evdev-apps` coverage and WayExpand version) matches what it would run and the setup check shows no problem setup cannot
   fix by itself; otherwise the review opens and names it (WX-1212-03).
 - **Log out now** reports when `gnome-session-quit` fails and says how to
   log out from the system menu (WX-1212-04).
@@ -24,6 +24,12 @@ All notable changes to WayExpand are documented here.
   instead of comparing the human-readable fix text (WX-1212-05).
 - The GUI detects the compositor once at start, and its tests pin it, so they
   give the same results under GNOME, KDE, Sway or headless CI (WX-1212-06).
+- `wayexpand upgrade --check` on GNOME reports `not_installed` or
+  `not_in_use` instead of `unknown` when no WayExpand extension is installed
+  or loaded, and `update_required` (run `wayexpand setup`) when the
+  installed per-user copy is an older build than the package bundles, which
+  a logout alone would load again. In the GUI, **Check again** while
+  another task runs keeps the review's findings instead of clearing them.
 - `wayexpand ibus status --json` (and the IBus route in `doctor --json`)
   adds `install_package` to a failed `tools` check when the fix is
   installing `ibus`: the package manager, package and exact command. The
