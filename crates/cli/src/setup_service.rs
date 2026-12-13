@@ -956,6 +956,17 @@ fn desktop_cli_executable() -> Result<PathBuf> {
     bail!("could not find the installed `wayexpand` CLI to create the session integration")
 }
 
+/// The installed `wayexpand-gui` beside this CLI, by its stable installer
+/// path when one exists (see `wayexpand_core::stable_gui_executable`).
+pub(crate) fn desktop_gui_executable() -> Option<PathBuf> {
+    let running = env::current_exe().ok()?;
+    let running = fs::canonicalize(&running).unwrap_or(running);
+    let sibling = running.parent()?.join("wayexpand-gui");
+    sibling
+        .is_file()
+        .then(|| wayexpand_core::stable_gui_executable(&sibling))
+}
+
 fn desktop_exec_quote(value: &str) -> String {
     format!(
         "\"{}\"",

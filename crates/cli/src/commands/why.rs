@@ -1997,6 +1997,7 @@ mod tests {
                     problem_id: None,
                     detail: "GNOME source is registered".into(),
                     fix: None,
+                    remediation: None,
                 },
                 wayexpand_backend_ibus::chain::IbusCheck {
                     id: "registered",
@@ -2005,6 +2006,7 @@ mod tests {
                     problem_id: None,
                     detail: "IBus registry lists WayExpand".into(),
                     fix: None,
+                    remediation: None,
                 },
                 wayexpand_backend_ibus::chain::IbusCheck {
                     id: "gnome-source-active",
@@ -2013,6 +2015,7 @@ mod tests {
                     problem_id: Some("WX-GNOME-IM-002"),
                     detail: "GNOME reports another source".into(),
                     fix: Some("select WayExpand".into()),
+                    remediation: None,
                 },
             ],
             activity: None,
@@ -2045,6 +2048,7 @@ mod tests {
             problem_id: (state != IbusCheckState::Pass).then_some("WX-IBUS-RELOAD-001"),
             detail: "test status".into(),
             fix: None,
+            remediation: None,
         };
         let mut report = IbusChainReport {
             desktop: IbusDesktop::KdeWayland,
@@ -2092,6 +2096,7 @@ mod tests {
                     problem_id: None,
                     detail: "IBus registry lists WayExpand".into(),
                     fix: None,
+                    remediation: None,
                 },
                 wayexpand_backend_ibus::chain::IbusCheck {
                     id: "desktop",
@@ -2100,6 +2105,7 @@ mod tests {
                     problem_id: Some("WX-KWIN-IBUS-002"),
                     detail: "helper crashed recently".into(),
                     fix: None,
+                    remediation: None,
                 },
                 wayexpand_backend_ibus::chain::IbusCheck {
                     id: "manifest-scope",
@@ -2108,6 +2114,7 @@ mod tests {
                     problem_id: Some("WX-IBUS-MULTIUSER-001"),
                     detail: "shared manifest points into a user home".into(),
                     fix: None,
+                    remediation: None,
                 },
             ],
             activity: None,

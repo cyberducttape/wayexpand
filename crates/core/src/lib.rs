@@ -3,6 +3,10 @@
 /// Version of the daemon's stable key/value control-socket status contract.
 /// Increment when a consumer must distinguish a newer required field set.
 pub const CONTROL_STATUS_SCHEMA: u32 = 45;
+/// Stable problem ID in GNOME rollback messages that ask the user to finish
+/// restoring input sources by hand; front ends offer to open the keyboard
+/// settings when they see it, without parsing the instructions.
+pub const GNOME_INPUT_SOURCE_MANUAL_RECOVERY_ID: &str = "WX-GNOME-INPUT-SOURCE-MANUAL-001";
 
 pub use limits::{CommandLimits, COMMAND_LIMITS, CONTROL_MAX_RESPONSE_BYTES};
 pub use wayexpand_process_supervisor::containment_mode as command_containment_mode;
@@ -123,10 +127,13 @@ pub use policy::{
 pub use profiles::{ProfileAssignments, ProfileAssignmentsError};
 pub use session_context::SessionContextReport;
 pub use setup_resume::{
-    clear_gnome_ibus_setup_resume, gnome_ibus_setup_resume_marker_present,
-    gnome_ibus_setup_resume_pending, gnome_ibus_setup_resume_pending_for_session,
-    gnome_ibus_setup_resume_transaction_pending, mark_gnome_ibus_setup_resume,
-    mark_gnome_ibus_setup_resume_detailed, SetupResumeError,
+    clear_gnome_ibus_setup_resume, finish_setup_autostart_installed_for,
+    gnome_ibus_setup_resume_marker_present, gnome_ibus_setup_resume_pending,
+    gnome_ibus_setup_resume_pending_for_session, gnome_ibus_setup_resume_plan,
+    gnome_ibus_setup_resume_transaction_pending, gnome_setup_plan, install_finish_setup_autostart,
+    mark_gnome_ibus_setup_resume, mark_gnome_ibus_setup_resume_detailed,
+    remove_finish_setup_autostart_for, setup_build_identity, setup_output_paused_for_logout,
+    stable_gui_executable, SetupResumeError, FINISH_SETUP_ARGUMENT, SETUP_PAUSED_FOR_LOGOUT_LINE,
 };
 pub use store::{ConfigSnapshot, ConfigStore, ConfigStoreStatus};
 pub use template::{
