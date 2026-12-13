@@ -2668,6 +2668,17 @@ impl GuiApp {
                         }
                     });
                 }
+                let keyboard_settings = self
+                    .setup_failure_report
+                    .as_deref()
+                    .is_some_and(super::setup::setup_failure_offers_keyboard_settings);
+                if keyboard_settings
+                    && ui
+                        .button(self.strings.dg_open_keyboard_settings())
+                        .clicked()
+                {
+                    self.open_gnome_keyboard_settings();
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .button(if self.setup_failure_report_copied {
@@ -2704,6 +2715,27 @@ impl GuiApp {
         self.setup_failure_report_open = open && !close_requested;
     }
 
+    /// Open GNOME Settings at Keyboard, where input sources are switched and
+    /// removed, so a manual rollback needs no typed commands.
+    fn open_gnome_keyboard_settings(&mut self) {
+        match std::process::Command::new("gnome-control-center")
+            .arg("keyboard")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(_) => {
+                self.status = Status::warning(self.strings.dg_keyboard_settings_unavailable())
+            }
+        }
+    }
+
     fn render_support_export(&mut self, ctx: &egui::Context, palette: &Palette) {
         if !self.support_export_open {
             return;
@@ -2728,9 +2760,7 @@ impl GuiApp {
                 ] {
                     ui.label(format!("✓ {item}"));
                 }
-                if wayexpand_backend_selection::Compositor::detect()
-                    == wayexpand_backend_selection::Compositor::Gnome
-                {
+                if self.compositor == wayexpand_backend_selection::Compositor::Gnome {
                     ui.label(format!(
                         "✓ {}",
                         self.strings.dg_gnome_shell_ibus_and_extension_readiness()

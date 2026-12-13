@@ -30,7 +30,10 @@ const BACKEND_NAME: &str = "gnome-window";
 const SHELL_NAME: &str = "org.gnome.Shell";
 const TRACKER_PATH: &str = "/org/wayexpand/ShellWindowTracker";
 const TRACKER_IFACE: &str = "org.wayexpand.ShellWindowTracker1";
-const EXTENSIONS_PATH: &str = "/org/gnome/Shell/Extensions";
+/// GNOME Shell has served `org.gnome.Shell.Extensions` at both object paths
+/// across supported releases (GNOME 50 serves it only at `/org/gnome/Shell`).
+/// Try them in this order, the same order as `scripts/gnome-extension-dbus.sh`.
+const EXTENSIONS_PATHS: [&str; 2] = ["/org/gnome/Shell/Extensions", "/org/gnome/Shell"];
 const EXTENSIONS_IFACE: &str = "org.gnome.Shell.Extensions";
 /// The extension protocol this tracker speaks.
 const PROTOCOL_VERSION: u32 = 2;
@@ -97,6 +100,18 @@ pub enum GnomeWindowError {
     InputSourceControlProtocolMismatch(u32),
     #[error("GNOME Shell did not activate the requested input source")]
     InputSourceActivationFailed,
+    /// The loaded extension predates the input-source switch protocol, so
+    /// Shell could not honour a deadline or leave a user's switch alone.
+    #[error("the loaded WayExpand GNOME Shell extension is too old to switch input sources safely (it cannot enforce a deadline); log out and back in to load the installed version, then try again")]
+    InputSourceSwitchProtocolOutdated,
+    /// The loaded extension speaks a newer switch protocol than this
+    /// WayExpand: logging in again does not help, updating WayExpand does.
+    #[error("the loaded WayExpand GNOME Shell extension speaks input-source switch protocol {0}, newer than this WayExpand ({INPUT_SOURCE_SWITCH_PROTOCOL}); update WayExpand so it matches the extension")]
+    InputSourceSwitchProtocolNewer(u32),
+    /// The extension was reloaded, re-enabled or replaced (without GNOME
+    /// Shell restarting) since it was verified.
+    #[error("the WayExpand GNOME Shell extension was reloaded or replaced since setup checked it; nothing was activated. Run setup again")]
+    ExtensionReloaded,
     /// GNOME has not registered the source yet, or its IBus connection or
     /// engine is not ready. Usually transient: trying again can succeed.
     #[error("GNOME Shell has not made the requested input source available yet ({0})")]
@@ -121,6 +136,11 @@ pub enum GnomeWindowError {
     /// source for every confirming read.
     #[error("GNOME Shell did not keep the requested input source active long enough to confirm it; try again")]
     InputSourceActivationUnconfirmed,
+    /// A conditional activation needs the extension to vouch for user
+    /// switches, and right now it cannot: activating could override a
+    /// switch the user just made, so nothing was activated.
+    #[error("the WayExpand GNOME Shell extension cannot confirm right now that the input source was not switched by hand; nothing was activated")]
+    UserSwitchesUnverifiable,
     #[error("GNOME Shell restarted; the window tracker reconnects")]
     ShellRestarted,
     #[error("window tracking setup was cancelled")]
@@ -249,7 +269,7 @@ fn input_source_control_version(
     owner: &str,
 ) -> Result<u32, GnomeWindowError> {
     let reply = connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner),
         TRACKER_PATH,
         Some("org.freedesktop.DBus.Properties"),
         "Get",
@@ -295,7 +315,7 @@ pub fn active_keyboard_layout(
     let connection = plain_connection()?;
     let owner = shell_owner(&connection)?;
     let reply = connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner.as_str()),
         TRACKER_PATH,
         Some("org.freedesktop.DBus.Properties"),
         "Get",
@@ -315,7 +335,7 @@ pub fn active_keyboard_layout(
         None => return Err(GnomeWindowError::KeyboardLayoutUnavailable),
     }
     let reply = connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner.as_str()),
         TRACKER_PATH,
         Some(TRACKER_IFACE),
         "GetActiveKeyboardLayout",
@@ -340,7 +360,7 @@ pub fn extension_build_identity() -> Result<String, GnomeWindowError> {
 
 fn read_build_identity(connection: &Connection, owner: &str) -> Result<String, GnomeWindowError> {
     let reply = connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner),
         TRACKER_PATH,
         Some("org.freedesktop.DBus.Properties"),
         "Get",
@@ -409,7 +429,7 @@ fn read_active_input_source(
     owner: &str,
 ) -> Result<(String, String), GnomeWindowError> {
     let reply = connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner),
         TRACKER_PATH,
         Some(TRACKER_IFACE),
         "GetActiveInputSource",
@@ -455,8 +475,70 @@ const USER_SWITCHED_ERROR: &str = "org.wayexpand.ShellWindowTracker1.Error.UserS
 /// If the previously active source comes back, it is requested again (a
 /// bounded number of times) only when the extension shows the user made no
 /// switch meanwhile, so the change was GNOME's reload. A switch by the user,
-/// or an extension that cannot tell, is never overridden.
+/// or an extension that cannot tell, is never overridden. An extension
+/// too old for the switch protocol is refused before anything is requested:
+/// it could only activate unconditionally, with no deadline in Shell.
 pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), GnomeWindowError> {
+    activate(None, kind, id, None)
+}
+
+/// For the GNOME e2e only: send one instance-fenced activation request
+/// naming `instance`, with none of WayExpand's own checks first, so the
+/// fence Shell itself enforces is what answers. Not for production use.
+#[doc(hidden)]
+pub fn request_activation_in_instance_for_test(
+    kind: &str,
+    id: &str,
+    instance: &str,
+) -> Result<(String, String), GnomeWindowError> {
+    let connection = plain_connection()?;
+    let owner = shell_owner(&connection)?;
+    let deadline = shell_deadline_us(Instant::now() + Duration::from_secs(5));
+    let reply = connection
+        .call_method(
+            Some(owner.as_str()),
+            TRACKER_PATH,
+            Some(TRACKER_IFACE),
+            "ActivateInputSourceInInstance",
+            &(kind, id, instance, deadline),
+        )
+        .map_err(activation_call_error)?;
+    reply.body().deserialize().map_err(GnomeWindowError::DBus)
+}
+
+/// As [`activate_input_source`], but only through the Shell and extension
+/// build that `context` verified: if GNOME Shell was replaced since, it
+/// fails with [`GnomeWindowError::ShellRestarted`] before requesting
+/// anything.
+pub fn activate_input_source_in(
+    context: &ActivationContext,
+    kind: &str,
+    id: &str,
+) -> Result<(String, String), GnomeWindowError> {
+    activate(Some(context), kind, id, None)
+}
+
+/// As [`activate_input_source_in`], but only while `expected_current` is the
+/// active source. The user-switch counter is read before that source is
+/// checked and every request carries it, so Shell itself refuses the
+/// activation if the user switched at any moment after the check, not only
+/// during confirmation. An extension that cannot vouch for user switches
+/// gets no activation ([`GnomeWindowError::UserSwitchesUnverifiable`]).
+pub fn activate_input_source_in_if_current(
+    context: &ActivationContext,
+    kind: &str,
+    id: &str,
+    expected_current: (&str, &str),
+) -> Result<(String, String), GnomeWindowError> {
+    activate(Some(context), kind, id, Some(expected_current))
+}
+
+fn activate(
+    context: Option<&ActivationContext>,
+    kind: &str,
+    id: &str,
+    expected_current: Option<(&str, &str)>,
+) -> Result<(String, String), GnomeWindowError> {
     if !matches!(kind, "ibus" | "xkb") || id.is_empty() || id.len() > 256 {
         return Err(GnomeWindowError::InputSourceActivationFailed);
     }
@@ -467,17 +549,52 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
         deadline: Instant::now() + DBUS_INPUT_SOURCE_METHOD_TIMEOUT,
         poll: ACTIVATION_CONFIRM_POLL,
     };
+    // The deadline Shell enforces is fixed here, once, from the same
+    // deadline as ours: time spent connecting or waiting later never moves
+    // it.
+    let shell_deadline = shell_deadline_us(timing.deadline);
     let owner = timing.call(|remaining| shell_owner(&activation_connection(remaining)?))?;
+    if context.is_some_and(|context| context.owner != owner) {
+        return Err(GnomeWindowError::ShellRestarted);
+    }
     timing.call(|remaining| {
         input_source_control_version(&activation_connection(remaining)?, &owner)
     })?;
-    // Use the user-switch count only with an extension that says it speaks
-    // the switch protocol; never guess from which methods happen to exist.
-    let switch_protocol = timing.call(|remaining| {
+    // Trust the switch protocol only when the extension says it speaks it;
+    // never guess from which methods happen to exist. An extension without
+    // it offers only an unconditional activation that Shell could perform
+    // after WayExpand stopped waiting, so it is refused.
+    timing.call(|remaining| {
         input_source_switch_protocol(&activation_connection(remaining)?, &owner)
     })?;
+    // Through a verified context, the same extension build and loaded
+    // instance must still be in place: GNOME Shell keeps its bus name when
+    // only the extension is reloaded or replaced.
+    if let Some(context) = context {
+        let build = timing
+            .call(|remaining| read_build_identity(&activation_connection(remaining)?, &owner))?;
+        let instance = timing.call(|remaining| {
+            read_extension_instance(&activation_connection(remaining)?, &owner)
+        })?;
+        if build != context.build_identity || instance != context.extension_instance {
+            return Err(GnomeWindowError::ExtensionReloaded);
+        }
+    }
+    // For a conditional activation, take the user-switch token first and
+    // only then confirm the expected source: the token then predates the
+    // check, and Shell refuses every request made with it once the user has
+    // switched since.
+    let mut fenced_token = match expected_current {
+        Some(_) => Some(
+            timing
+                .call(|remaining| read_user_switches(&activation_connection(remaining)?, &owner))?
+                .ok_or(GnomeWindowError::UserSwitchesUnverifiable)?,
+        ),
+        None => None,
+    };
     let previous = timing
         .call(|remaining| read_active_input_source(&activation_connection(remaining)?, &owner))?;
+    check_expected_current(&previous, expected_current)?;
     let requested = (kind.to_owned(), id.to_owned());
     confirm_activation(
         &requested,
@@ -485,6 +602,17 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
         ActivationCalls {
             request: |remaining, expected: Option<&SwitchToken>| {
                 let connection = activation_connection(remaining)?;
+                // Through a verified context, every request names the
+                // verified extension instance and Shell enforces it in the
+                // same main-loop turn as each attempt: the token's instance
+                // must be that one, and without a token the instance-fenced
+                // method carries it. Nothing here relies on a read made
+                // before the request.
+                if let (Some(context), Some(token)) = (context, expected) {
+                    if token.instance != context.extension_instance {
+                        return Err(GnomeWindowError::ExtensionReloaded);
+                    }
+                }
                 // With a switch token, Shell itself checks that the counter
                 // instance and count are unchanged in the same main-loop
                 // turn as the activation, so a switch made after our own
@@ -492,7 +620,7 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
                 let reply = match expected {
                     Some(token) => connection
                         .call_method(
-                            Some(SHELL_NAME),
+                            Some(owner.as_str()),
                             TRACKER_PATH,
                             Some(TRACKER_IFACE),
                             "ActivateInputSourceIfUnchanged",
@@ -501,7 +629,7 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
                                 id,
                                 token.instance.as_str(),
                                 token.count,
-                                shell_deadline_us(remaining),
+                                shell_deadline,
                             ),
                         )
                         // The extension said it speaks the protocol; a
@@ -516,21 +644,40 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
                                 error
                             }
                         }),
-                    // An extension speaking the switch protocol also takes a
-                    // deadline when it cannot vouch for user switches.
-                    None if switch_protocol => connection.call_method(
-                        Some(SHELL_NAME),
+                    // Without a token, a verified context still fences the
+                    // instance in Shell.
+                    None if context.is_some() => connection
+                        .call_method(
+                            Some(owner.as_str()),
+                            TRACKER_PATH,
+                            Some(TRACKER_IFACE),
+                            "ActivateInputSourceInInstance",
+                            &(
+                                kind,
+                                id,
+                                context
+                                    .map(|context| context.extension_instance.as_str())
+                                    .unwrap_or_default(),
+                                shell_deadline,
+                            ),
+                        )
+                        .map_err(|error| {
+                            if is_missing_object(&error) {
+                                zbus::Error::Failure(
+                                    "the extension lacks ActivateInputSourceInInstance".into(),
+                                )
+                            } else {
+                                error
+                            }
+                        }),
+                    // Without a context there is no verified instance; the
+                    // extension still takes a deadline.
+                    None => connection.call_method(
+                        Some(owner.as_str()),
                         TRACKER_PATH,
                         Some(TRACKER_IFACE),
                         "ActivateInputSourceBefore",
-                        &(kind, id, shell_deadline_us(remaining)),
-                    ),
-                    None => connection.call_method(
-                        Some(SHELL_NAME),
-                        TRACKER_PATH,
-                        Some(TRACKER_IFACE),
-                        "ActivateInputSource",
-                        &(kind, id),
+                        &(kind, id, shell_deadline),
                     ),
                 }
                 .map_err(activation_call_error)?;
@@ -542,16 +689,78 @@ pub fn activate_input_source(kind: &str, id: &str) -> Result<(String, String), G
             observe: |remaining| {
                 read_active_input_source(&activation_connection(remaining)?, &owner)
             },
-            user_switches: |remaining| {
-                if switch_protocol {
-                    read_user_switches(&activation_connection(remaining)?, &owner)
-                } else {
-                    Ok(None)
-                }
+            // The first read is the token taken before the expected-source
+            // check, when there is one; later reads are fresh.
+            user_switches: |remaining| match fenced_token.take() {
+                Some(token) => Ok(Some(token)),
+                None => read_user_switches(&activation_connection(remaining)?, &owner),
             },
         },
         timing,
     )
+}
+
+/// A conditional activation goes ahead only while the expected source is
+/// still the active one; another source is the user's choice and is kept.
+fn check_expected_current(
+    active: &(String, String),
+    expected_current: Option<(&str, &str)>,
+) -> Result<(), GnomeWindowError> {
+    match expected_current {
+        Some((kind, id)) if (active.0.as_str(), active.1.as_str()) != (kind, id) => {
+            Err(GnomeWindowError::InputSourceChangedDuringActivation(
+                active.0.clone(),
+                active.1.clone(),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The GNOME Shell instance and extension build that were checked able to
+/// switch input sources safely. Setup takes one before changing GNOME's
+/// configuration, revalidates it immediately before each change, and
+/// activates only through it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivationContext {
+    owner: String,
+    build_identity: String,
+    /// The loaded extension instance (its switch-counter instance).
+    extension_instance: String,
+}
+
+impl ActivationContext {
+    /// Check, without changing anything, that the loaded extension can
+    /// switch input sources safely: input-source control, the switch
+    /// protocol, and a build identity.
+    pub fn verify() -> Result<Self, GnomeWindowError> {
+        let connection = plain_connection()?;
+        let owner = shell_owner(&connection)?;
+        input_source_control_version(&connection, &owner)?;
+        input_source_switch_protocol(&connection, &owner)?;
+        let build_identity = read_build_identity(&connection, &owner)?;
+        let extension_instance = read_extension_instance(&connection, &owner)?;
+        Ok(Self {
+            owner,
+            build_identity,
+            extension_instance,
+        })
+    }
+
+    /// Whether the same Shell and extension build are still in place and
+    /// still able to switch sources: run immediately before a change.
+    pub fn revalidate(&self) -> Result<(), GnomeWindowError> {
+        let current = Self::verify()?;
+        if current.owner != self.owner {
+            return Err(GnomeWindowError::ShellRestarted);
+        }
+        if current.build_identity != self.build_identity
+            || current.extension_instance != self.extension_instance
+        {
+            return Err(GnomeWindowError::ExtensionReloaded);
+        }
+        Ok(())
+    }
 }
 
 /// A connection for one activation call. zbus fixes a connection's method
@@ -587,36 +796,48 @@ struct SwitchToken {
 }
 
 /// The input-source switch protocol this WayExpand speaks.
-const INPUT_SOURCE_SWITCH_PROTOCOL: u32 = 1;
+const INPUT_SOURCE_SWITCH_PROTOCOL: u32 = 2;
 
-/// Whether the extension speaks [`INPUT_SOURCE_SWITCH_PROTOCOL`]. An
-/// extension without the property predates it; one with another version is
-/// not used for it either. Either way activation makes one unconditional
-/// request and no retry.
+/// Check that the extension speaks [`INPUT_SOURCE_SWITCH_PROTOCOL`]. An
+/// extension without the property, or with an older version, is an older
+/// build still loaded (log in again); a newer version needs a newer
+/// WayExpand. Either way activation is refused.
 fn input_source_switch_protocol(
     connection: &Connection,
     owner: &str,
-) -> Result<bool, GnomeWindowError> {
+) -> Result<(), GnomeWindowError> {
     let reply = match connection.call_method(
-        Some(SHELL_NAME),
+        Some(owner),
         TRACKER_PATH,
         Some("org.freedesktop.DBus.Properties"),
         "Get",
         &(TRACKER_IFACE, "InputSourceSwitchProtocol"),
     ) {
         Ok(reply) => reply,
-        Err(error) if is_missing_object(&error) => return Ok(false),
-        Err(error) => return Err(GnomeWindowError::DBus(error)),
+        Err(error) if is_missing_object(&error) => {
+            return Err(GnomeWindowError::InputSourceSwitchProtocolOutdated)
+        }
+        Err(error) => return Err(activation_call_error(error)),
     };
     if reply.header().sender().map(|name| name.as_str()) != Some(owner) {
         return Err(GnomeWindowError::ShellRestarted);
     }
-    Ok(reply
+    let version = reply
         .body()
         .deserialize::<OwnedValue>()
         .ok()
-        .and_then(|value| u32::try_from(value).ok())
-        == Some(INPUT_SOURCE_SWITCH_PROTOCOL))
+        .and_then(|value| u32::try_from(value).ok());
+    switch_protocol_verdict(version)
+}
+
+fn switch_protocol_verdict(version: Option<u32>) -> Result<(), GnomeWindowError> {
+    match version {
+        Some(INPUT_SOURCE_SWITCH_PROTOCOL) => Ok(()),
+        Some(newer) if newer > INPUT_SOURCE_SWITCH_PROTOCOL => {
+            Err(GnomeWindowError::InputSourceSwitchProtocolNewer(newer))
+        }
+        _ => Err(GnomeWindowError::InputSourceSwitchProtocolOutdated),
+    }
 }
 
 /// The user-switch token, or `None` when the extension cannot vouch for
@@ -627,7 +848,7 @@ fn read_user_switches(
 ) -> Result<Option<SwitchToken>, GnomeWindowError> {
     let reply = connection
         .call_method(
-            Some(SHELL_NAME),
+            Some(owner),
             TRACKER_PATH,
             Some(TRACKER_IFACE),
             "GetInputSourceUserSwitches",
@@ -644,6 +865,32 @@ fn read_user_switches(
     Ok(available.then_some(SwitchToken { instance, count }))
 }
 
+/// The extension's counter instance: new whenever the extension is
+/// enabled again, so it identifies this loaded instance of it. Reported
+/// whether or not the extension can vouch for user switches.
+fn read_extension_instance(
+    connection: &Connection,
+    owner: &str,
+) -> Result<String, GnomeWindowError> {
+    let reply = connection
+        .call_method(
+            Some(owner),
+            TRACKER_PATH,
+            Some(TRACKER_IFACE),
+            "GetInputSourceUserSwitches",
+            &(),
+        )
+        .map_err(activation_call_error)?;
+    if reply.header().sender().map(|name| name.as_str()) != Some(owner) {
+        return Err(GnomeWindowError::ShellRestarted);
+    }
+    let (_, instance, _) = reply
+        .body()
+        .deserialize::<(bool, String, u32)>()
+        .map_err(GnomeWindowError::DBus)?;
+    Ok(instance)
+}
+
 /// The extension names a source it cannot activate yet (not registered, or
 /// IBus not ready) with its own D-Bus error; keep that apart from failures.
 fn activation_call_error(error: zbus::Error) -> GnomeWindowError {
@@ -654,6 +901,13 @@ fn activation_call_error(error: zbus::Error) -> GnomeWindowError {
             }
             USER_SWITCHED_ERROR => return user_switched_error(detail.as_deref()),
             ACTIVATION_EXPIRED_ERROR => return GnomeWindowError::InputSourceActivationExpired,
+            INSTANCE_CHANGED_ERROR => return GnomeWindowError::ExtensionReloaded,
+            // Requests go to the unique name of the Shell we verified; when
+            // it is gone the bus says so and nothing else received them.
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner" => {
+                return GnomeWindowError::ShellRestarted
+            }
             _ => {}
         }
     }
@@ -669,6 +923,10 @@ fn user_switched_error(detail: Option<&str>) -> GnomeWindowError {
     GnomeWindowError::InputSourceChangedDuringActivation(kind.to_owned(), id.to_owned())
 }
 
+/// The extension's answer to a conditional request that reached an
+/// extension instance other than the one named: it activated nothing.
+const INSTANCE_CHANGED_ERROR: &str = "org.wayexpand.ShellWindowTracker1.Error.InstanceChanged";
+
 /// The extension's answer to a request it handled after its deadline: it
 /// activated nothing.
 const ACTIVATION_EXPIRED_ERROR: &str = "org.wayexpand.ShellWindowTracker1.Error.Expired";
@@ -679,13 +937,17 @@ const ACTIVATION_EXPIRED_ERROR: &str = "org.wayexpand.ShellWindowTracker1.Error.
 const SHELL_DEADLINE_MARGIN: Duration = Duration::from_millis(250);
 
 /// The absolute `CLOCK_MONOTONIC` time, in microseconds, by which Shell must
-/// have activated the source for a call with `remaining` time: GLib's
-/// `g_get_monotonic_time()` reads the same clock, so Shell compares it
-/// directly, however late its main loop handles the call.
-fn shell_deadline_us(remaining: Duration) -> i64 {
+/// have activated the source: [`SHELL_DEADLINE_MARGIN`] before `deadline`,
+/// WayExpand's own. `Instant` reads `CLOCK_MONOTONIC` on Linux, and GLib's
+/// `g_get_monotonic_time()` reads it too, so Shell compares the value
+/// directly, however late its main loop handles the call. Computed once per
+/// activation, never from a remaining budget captured earlier.
+fn shell_deadline_us(deadline: Instant) -> i64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     let now_us = now.tv_sec.saturating_mul(1_000_000) + now.tv_nsec / 1_000;
-    let budget = remaining.saturating_sub(SHELL_DEADLINE_MARGIN.min(remaining / 2));
+    let budget = deadline
+        .saturating_duration_since(Instant::now())
+        .saturating_sub(SHELL_DEADLINE_MARGIN);
     now_us.saturating_add(i64::try_from(budget.as_micros()).unwrap_or(i64::MAX))
 }
 
@@ -1122,25 +1384,75 @@ fn extension_state_from_info(
     }
 }
 
+/// Whether a reply means the extension-management interface is not served at
+/// this object path, so the next candidate path should be tried. GDBus reports
+/// a missing object as `UnknownMethod`.
+fn is_wrong_extensions_path(error: &zbus::Error) -> bool {
+    matches!(
+        error,
+        zbus::Error::MethodError(name, _, _) if matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownObject"
+                | "org.freedesktop.DBus.Error.UnknownInterface"
+                | "org.freedesktop.DBus.Error.UnknownMethod"
+        )
+    )
+}
+
+/// Run `call` against each candidate extension-management path until one
+/// serves the interface; returns the path that answered with the result.
+fn on_extensions_path<T>(
+    mut call: impl FnMut(&'static str) -> zbus::Result<T>,
+) -> zbus::Result<(&'static str, T)> {
+    let mut last = None;
+    for path in EXTENSIONS_PATHS {
+        match call(path) {
+            Ok(value) => return Ok((path, value)),
+            Err(error) if is_wrong_extensions_path(&error) => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.expect("EXTENSIONS_PATHS is not empty"))
+}
+
+fn call_extensions_bool_method(
+    connection: &Connection,
+    owner: &str,
+    method: &str,
+) -> Result<bool, GnomeWindowError> {
+    let (_, reply) = on_extensions_path(|path| {
+        connection.call_method(
+            Some(owner),
+            path,
+            Some(EXTENSIONS_IFACE),
+            method,
+            &(EXTENSION_UUID,),
+        )
+    })?;
+    Ok(reply.body().deserialize::<bool>()?)
+}
+
 /// Ask GNOME Shell about the WayExpand extension. Errors mean GNOME Shell
 /// is not running or not answering.
 pub fn extension_status() -> Result<ExtensionStatus, GnomeWindowError> {
     let connection = plain_connection()?;
-    shell_owner(&connection)?;
-    let info: std::collections::HashMap<String, OwnedValue> = connection
-        .call_method(
-            Some(SHELL_NAME),
-            EXTENSIONS_PATH,
+    // Address the Shell found here, not the name a replacement could
+    // take over in between.
+    let owner = shell_owner(&connection)?;
+    let (path, reply) = on_extensions_path(|path| {
+        connection.call_method(
+            Some(owner.as_str()),
+            path,
             Some(EXTENSIONS_IFACE),
             "GetExtensionInfo",
             &(EXTENSION_UUID,),
-        )?
-        .body()
-        .deserialize()?;
+        )
+    })?;
+    let info: std::collections::HashMap<String, OwnedValue> = reply.body().deserialize()?;
     let user_extensions_enabled = connection
         .call_method(
-            Some(SHELL_NAME),
-            EXTENSIONS_PATH,
+            Some(owner.as_str()),
+            path,
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &(EXTENSIONS_IFACE, "UserExtensionsEnabled"),
@@ -1159,34 +1471,20 @@ pub fn extension_status() -> Result<ExtensionStatus, GnomeWindowError> {
 /// after this login).
 pub fn enable_extension() -> Result<bool, GnomeWindowError> {
     let connection = plain_connection()?;
-    shell_owner(&connection)?;
-    Ok(connection
-        .call_method(
-            Some(SHELL_NAME),
-            EXTENSIONS_PATH,
-            Some(EXTENSIONS_IFACE),
-            "EnableExtension",
-            &(EXTENSION_UUID,),
-        )?
-        .body()
-        .deserialize::<bool>()?)
+    // Address the Shell found here, not the name a replacement could
+    // take over in between.
+    let owner = shell_owner(&connection)?;
+    call_extensions_bool_method(&connection, &owner, "EnableExtension")
 }
 
 /// Ask GNOME Shell to disable the extension. Setup uses this only to unwind
 /// an activation it attempted when readiness verification subsequently fails.
 pub fn disable_extension() -> Result<bool, GnomeWindowError> {
     let connection = plain_connection()?;
-    shell_owner(&connection)?;
-    Ok(connection
-        .call_method(
-            Some(SHELL_NAME),
-            EXTENSIONS_PATH,
-            Some(EXTENSIONS_IFACE),
-            "DisableExtension",
-            &(EXTENSION_UUID,),
-        )?
-        .body()
-        .deserialize::<bool>()?)
+    // Address the Shell found here, not the name a replacement could
+    // take over in between.
+    let owner = shell_owner(&connection)?;
+    call_extensions_bool_method(&connection, &owner, "DisableExtension")
 }
 
 #[cfg(test)]
@@ -1354,6 +1652,19 @@ mod tests {
     }
 
     #[test]
+    fn a_conditional_activation_keeps_a_source_the_user_switched_to() {
+        let active = ("xkb".to_owned(), "de".to_owned());
+        assert!(check_expected_current(&active, None).is_ok());
+        assert!(check_expected_current(&active, Some(("xkb", "de"))).is_ok());
+        match check_expected_current(&active, Some(("ibus", "wayexpand"))) {
+            Err(GnomeWindowError::InputSourceChangedDuringActivation(kind, id)) => {
+                assert_eq!((kind.as_str(), id.as_str()), ("xkb", "de"));
+            }
+            other => panic!("expected the user's source to be kept, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_user_switching_back_to_the_previous_source_is_not_overridden() {
         // The previous source came back and the user-switch count moved:
         // the user switched back on purpose (WE-1210-14).
@@ -1369,20 +1680,49 @@ mod tests {
     }
 
     #[test]
+    fn switch_protocol_mismatches_get_distinct_remedies() {
+        // WE-1211-32: an old extension needs a new login; a newer one needs
+        // a newer WayExpand. Neither may fall back to unfenced activation.
+        assert!(switch_protocol_verdict(Some(INPUT_SOURCE_SWITCH_PROTOCOL)).is_ok());
+        for old in [None, Some(0)] {
+            assert!(matches!(
+                switch_protocol_verdict(old),
+                Err(GnomeWindowError::InputSourceSwitchProtocolOutdated)
+            ));
+        }
+        match switch_protocol_verdict(Some(INPUT_SOURCE_SWITCH_PROTOCOL + 1)) {
+            Err(error @ GnomeWindowError::InputSourceSwitchProtocolNewer(_)) => {
+                assert!(error.to_string().contains("update WayExpand"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(GnomeWindowError::InputSourceSwitchProtocolOutdated
+            .to_string()
+            .contains("log out and back in"));
+    }
+
+    #[test]
     fn shell_gets_a_deadline_before_our_own_on_the_same_clock() {
         // WE-1211-07: the deadline Shell enforces is on CLOCK_MONOTONIC (as
         // g_get_monotonic_time()) and ends before WayExpand stops waiting.
         let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         let now_us = now.tv_sec * 1_000_000 + now.tv_nsec / 1_000;
-        let deadline = shell_deadline_us(Duration::from_secs(2));
+        let deadline = shell_deadline_us(Instant::now() + Duration::from_secs(2));
         let ahead = deadline - now_us;
         assert!(
             (1_700_000..=1_760_000).contains(&ahead),
             "2 s less the 250 ms margin, got {ahead} us"
         );
-        // A short budget keeps half for the reply.
-        let ahead = shell_deadline_us(Duration::from_millis(200)) - now_us;
-        assert!((100_000..=160_000).contains(&ahead), "{ahead} us");
+        // A deadline nearer than the margin is already past for Shell.
+        let ahead = shell_deadline_us(Instant::now() + Duration::from_millis(200)) - now_us;
+        assert!(ahead <= 10_000, "{ahead} us");
+        // However long the calls before the request take (a slow
+        // connection), the deadline Shell gets is the one fixed at the start.
+        let fixed = Instant::now() + Duration::from_secs(1);
+        let first = shell_deadline_us(fixed);
+        std::thread::sleep(Duration::from_millis(60));
+        let later = shell_deadline_us(fixed);
+        assert!((later - first).abs() <= 5_000, "{first} vs {later}");
         // The expired answer is its own error, not a failure or a success.
         assert!(matches!(
             activation_call_error(zbus::Error::MethodError(
@@ -1810,5 +2150,60 @@ mod tests {
         assert!(!script.contains("org.gnome.desktop.input-sources current"));
         assert!(script.contains("LatestOnlyDelivery"));
         assert!(queue.contains("class LatestOnlyDelivery"));
+    }
+
+    fn method_error(name: &str) -> zbus::Error {
+        zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from(name).unwrap(),
+            None,
+            zbus::message::Message::method_call("/", "Ping")
+                .unwrap()
+                .build(&())
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn extension_calls_fall_back_to_the_shell_object_path() {
+        // GNOME Shell 50 serves org.gnome.Shell.Extensions only at
+        // /org/gnome/Shell; GDBus answers the old path with UnknownMethod.
+        let mut tried = Vec::new();
+        let (path, value) = on_extensions_path(|path| {
+            tried.push(path);
+            if path == "/org/gnome/Shell" {
+                Ok(7)
+            } else {
+                Err(method_error("org.freedesktop.DBus.Error.UnknownMethod"))
+            }
+        })
+        .unwrap();
+        assert_eq!((path, value), ("/org/gnome/Shell", 7));
+        assert_eq!(tried, EXTENSIONS_PATHS);
+    }
+
+    #[test]
+    fn extension_calls_stop_at_the_first_answering_path_or_real_error() {
+        let mut calls = 0;
+        let (path, _) = on_extensions_path(|_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((path, calls), (EXTENSIONS_PATHS[0], 1));
+
+        let mut calls = 0;
+        let error = on_extensions_path::<()>(|_| {
+            calls += 1;
+            Err(method_error("org.freedesktop.DBus.Error.AccessDenied"))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(!is_wrong_extensions_path(&error));
+
+        let error = on_extensions_path::<()>(|_| {
+            Err(method_error("org.freedesktop.DBus.Error.UnknownObject"))
+        })
+        .unwrap_err();
+        assert!(is_wrong_extensions_path(&error));
     }
 }
