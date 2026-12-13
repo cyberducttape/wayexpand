@@ -1593,8 +1593,10 @@ fn main() -> Result<()> {
     if finish_setup {
         // One-shot: remove the login entry before anything can fail, so even
         // a library that opens the recovery screen is not reopened at every
-        // login.
-        if let Err(error) = wayexpand_core::remove_finish_setup_autostart() {
+        // login. Only the entry for this configuration: a delayed launch
+        // must not remove a newer continuation of another configuration.
+        // This is the only removal on this path.
+        if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&path) {
             eprintln!("could not remove the one-time WayExpand login entry: {error}");
         }
     }

@@ -292,9 +292,16 @@ cancelled, so it never starts WayExpand at every login. Finishing or
 cancelling another configuration's setup leaves the entry alone. Paths that
 would need escaping in a desktop entry (control characters, `"`, `` ` ``,
 `$` or `\`) are not written; setup then asks you to reopen WayExpand
-yourself. A file with that name that WayExpand did not write is never
-replaced or removed, even if it appears while WayExpand is writing or
-removing the entry. Only the first pause
+yourself. WayExpand writes the entry only with operations that fail when a
+file is already there, and deletes only an entry it has moved to a private
+name and checked, so a file with that name that it did not write is not
+replaced or deleted. If another program writes there while WayExpand is
+putting a file back, the newer file stays and the error says where the
+older one was kept. On a home filesystem without hard links the entry is
+created directly; without no-replace renames it is checked and deleted in
+place, which cannot rule out a swap in between. If the entry cannot be
+written at all, setup says so: after logging back in, open WayExpand and
+choose **Finish setup**. Only the first pause
 of a continuation adds it: if setup pauses again after a login, open WayExpand
 and choose **Finish setup**, and run `wayexpand doctor --gnome` to see why
 GNOME has not loaded the extension. The GUI's logout card has a
@@ -302,7 +309,7 @@ GNOME has not loaded the extension. The GUI's logout card has a
 entry. Launched this way, the GUI continues setup without another click only
 when the replacement consent was already saved, the setup plan recorded
 when setup paused (the IBus route, the `compatibility_mode`, any
-`--terminals` or `--evdev-apps` coverage, and the WayExpand version) matches
+`--terminals` or `--evdev-apps` coverage, and the exact WayExpand build) matches
 what it would run now, no administrator step is needed, and the setup check finds no problem that setup cannot fix by itself
 (such as IBus having been uninstalled meanwhile); otherwise it shows the
 review with the new problem. If GNOME does not start logging out when you

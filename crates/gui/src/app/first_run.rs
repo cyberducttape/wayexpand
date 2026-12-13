@@ -697,19 +697,15 @@ impl GuiApp {
     }
 
     /// The login entry that reopens WayExpand after a GNOME setup logout is
-    /// one-shot: remove it when it launched us, and when this configuration
-    /// has no pending setup, so WayExpand never keeps starting at every
-    /// login. An entry continuing another configuration's setup is kept.
+    /// one-shot. A launch from it already removed it in `main`; any other
+    /// launch removes this configuration's entry when it has no pending
+    /// setup, so WayExpand never keeps starting at every login. An entry
+    /// continuing another configuration's setup is kept.
     pub(crate) fn prepare_finish_setup_launch(&mut self, launched_by_login_entry: bool) {
-        let removed = if launched_by_login_entry {
-            wayexpand_core::remove_finish_setup_autostart()
-        } else if !self.gnome_setup_resume_pending {
-            wayexpand_core::remove_finish_setup_autostart_for(&self.path)
-        } else {
-            Ok(false)
-        };
-        if let Err(error) = removed {
-            eprintln!("could not remove the one-time WayExpand login entry: {error}");
+        if !launched_by_login_entry && !self.gnome_setup_resume_pending {
+            if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&self.path) {
+                eprintln!("could not remove the one-time WayExpand login entry: {error}");
+            }
         }
         self.finish_setup_on_launch = launched_by_login_entry && self.gnome_setup_resume_pending;
     }

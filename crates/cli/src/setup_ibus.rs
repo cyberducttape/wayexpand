@@ -1966,14 +1966,22 @@ fn persist_gnome_setup_resume(
         return Ok(());
     }
     // Record the plan approved for this pause, so a continuation finishes
-    // without the review only while nothing about it has changed.
-    let plan = Config::load_versioned(config_path).ok().map(|loaded| {
-        wayexpand_core::gnome_setup_plan(
-            loaded.config.settings.compatibility_mode,
-            options.terminals,
-            options.evdev_apps,
-        )
-    });
+    // without the review only while nothing about it has changed. A build
+    // without a known commit records none, so the review is always shown.
+    let build = wayexpand_core::setup_build_identity(
+        env!("WAYEXPAND_BUILD_VERSION"),
+        env!("WAYEXPAND_COMMIT"),
+    );
+    let plan = build
+        .zip(Config::load_versioned(config_path).ok())
+        .map(|(build, loaded)| {
+            wayexpand_core::gnome_setup_plan(
+                loaded.config.settings.compatibility_mode,
+                options.terminals,
+                options.evdev_apps,
+                &build,
+            )
+        });
     wayexpand_core::mark_gnome_ibus_setup_resume_detailed(config_path, plan.as_deref())
 }
 

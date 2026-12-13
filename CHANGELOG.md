@@ -8,16 +8,21 @@ All notable changes to WayExpand are documented here.
   configuration whose setup paused, so a custom configuration is resumed
   instead of the default one. Finishing, cancelling or opening another
   configuration leaves its entry alone. Paths that would need escaping in a
-  desktop entry are refused (WX-1212-01). The entry is put in place with a
-  no-replace link or an atomic exchange that is undone if the file it
-  displaced is not WayExpand's, so a file another program writes at the
-  same moment is never overwritten. Removal first moves whatever is there
-  to a private name and deletes it only if it is the matching WayExpand
-  entry; anything else is moved back.
+  desktop entry are refused (WX-1212-01). The entry is published only with operations
+  that fail when a file exists (a hard link, or an exclusive create where
+  the filesystem has no hard links), and removal moves whatever is there to
+  a private name and deletes it only if it is the matching WayExpand
+  entry, putting anything else back without replacing a newer file. A
+  launch from the entry removes only its own configuration's entry, once.
 - Finishing a paused setup after login skips the review only when the plan
   recorded with the pause (IBus route, `compatibility_mode`, `--terminals` /
-  `--evdev-apps` coverage and WayExpand version) matches what it would run and the setup check shows no problem setup cannot
-  fix by itself; otherwise the review opens and names it (WX-1212-03).
+  `--evdev-apps` coverage and exact build: version and commit, versioned
+  format) matches what it would run and the setup check shows no problem setup cannot
+  fix by itself; otherwise the review opens and names it (WX-1212-03). The
+  check fails closed: a report that is not a GNOME report, is empty or
+  malformed, has an unknown state, or lacks passing `tools` and
+  `gnome-session` checks always shows the review. A build without a known
+  commit never skips it.
 - **Log out now** reports when `gnome-session-quit` fails and says how to
   log out from the system menu (WX-1212-04).
 - IBus checks carry a typed `remediation`; `install_package` is read from it

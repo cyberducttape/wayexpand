@@ -190,20 +190,42 @@ const CHECKS_SETUP_RESOLVES: &[&str] = &[
     "target-insertion",
 ];
 
-/// Whether the preflight reports a failure setup cannot fix by itself, such
-/// as missing IBus tools, no GNOME Shell session, an unsupported desktop, or
-/// a check this GUI does not know. A report without checks counts as one.
+/// Checks an unattended GNOME finish needs to see passing: the IBus tools
+/// are installed and a live GNOME Shell session answers.
+const CHECKS_REQUIRED_TO_PASS: &[&str] = &["tools", "gnome-session"];
+
+const CHECK_STATES: &[&str] = &["pass", "warn", "fail", "skip", "unknown"];
+
+/// Whether the preflight blocks an unattended finish. It fails closed: the
+/// report must be a GNOME report whose checks are all well formed (a string
+/// id and a known state), the checks in `CHECKS_REQUIRED_TO_PASS` must be
+/// present and passing, and no check outside `CHECKS_SETUP_RESOLVES` may
+/// fail. A missing, empty or malformed report always blocks.
 pub(crate) fn preflight_has_blocking_failure(report: &serde_json::Value) -> bool {
+    if report.get("desktop").and_then(serde_json::Value::as_str) != Some("gnome") {
+        return true;
+    }
     let Some(checks) = report.get("checks").and_then(serde_json::Value::as_array) else {
         return true;
     };
-    checks.iter().any(|check| {
-        check.get("state").and_then(serde_json::Value::as_str) == Some("fail")
-            && !check
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|id| CHECKS_SETUP_RESOLVES.contains(&id))
-    })
+    let mut parsed = Vec::with_capacity(checks.len());
+    for check in checks {
+        let id = check.get("id").and_then(serde_json::Value::as_str);
+        let state = check.get("state").and_then(serde_json::Value::as_str);
+        match (id, state) {
+            (Some(id), Some(state)) if CHECK_STATES.contains(&state) => parsed.push((id, state)),
+            _ => return true,
+        }
+    }
+    let required_pass = CHECKS_REQUIRED_TO_PASS.iter().all(|required| {
+        parsed
+            .iter()
+            .any(|(id, state)| id == required && *state == "pass")
+    });
+    !required_pass
+        || parsed
+            .iter()
+            .any(|(id, state)| *state == "fail" && !CHECKS_SETUP_RESOLVES.contains(id))
 }
 
 /// Finishing a GNOME setup paused for logout may skip the review dialog only
@@ -216,16 +238,26 @@ pub(crate) fn finish_paused_setup_without_review(
     finishing_paused_setup: bool,
     compatibility_mode: wayexpand_core::CompatibilityMode,
     paused_plan: Option<&str>,
+    build: Option<&str>,
     registration_needed: bool,
     blocking_failure: bool,
 ) -> bool {
+    // The finishing run passes neither `--terminals` nor `--evdev-apps`. A
+    // build without an exact identity never matches a recorded plan.
+    let current_plan = build
+        .map(|build| wayexpand_core::gnome_setup_plan(compatibility_mode, false, false, build));
     finishing_paused_setup
         && compatibility_mode != wayexpand_core::CompatibilityMode::Off
-        // The finishing run passes neither `--terminals` nor `--evdev-apps`.
-        && paused_plan
-            == Some(wayexpand_core::gnome_setup_plan(compatibility_mode, false, false).as_str())
+        && paused_plan.is_some()
+        && paused_plan == current_plan.as_deref()
         && !registration_needed
         && !blocking_failure
+}
+
+/// This GUI's exact build, for comparing setup plans: the CLI it runs comes
+/// from the same build and records the same identity.
+pub(crate) fn current_setup_build() -> Option<String> {
+    wayexpand_core::setup_build_identity(env!("WAYEXPAND_BUILD_VERSION"), env!("WAYEXPAND_COMMIT"))
 }
 
 /// A route that can continue through its consent-aware guided setup after the
@@ -1789,6 +1821,7 @@ impl GuiApp {
             finishing_paused_setup,
             self.config.settings.compatibility_mode,
             paused_plan.as_deref(),
+            current_setup_build().as_deref(),
             registration_needed,
             blocking_failure,
         ) {
@@ -3973,75 +4006,86 @@ mod tests {
     #[test]
     fn finishing_a_paused_setup_skips_review_only_when_nothing_new_needs_approval() {
         use wayexpand_core::CompatibilityMode::{Off, TrackedFocus, UntrackedFocus};
-        let plan = wayexpand_core::gnome_setup_plan(TrackedFocus, false, false);
+        let build = "1.3.7-dev+abc@abc";
+        let plan = wayexpand_core::gnome_setup_plan(TrackedFocus, false, false, build);
         let paused = Some(plan.as_str());
-        assert!(finish_paused_setup_without_review(
+        let finish = |finishing, mode, paused, build, registration, blocking| {
+            finish_paused_setup_without_review(
+                finishing,
+                mode,
+                paused,
+                build,
+                registration,
+                blocking,
+            )
+        };
+        assert!(finish(
             true,
             TrackedFocus,
             paused,
+            Some(build),
             false,
             false
         ));
         // A fresh Turn on always shows the review.
-        assert!(!finish_paused_setup_without_review(
+        assert!(!finish(
             false,
             TrackedFocus,
             paused,
+            Some(build),
             false,
             false
         ));
         // Replacement consent was never saved: ask for it.
-        assert!(!finish_paused_setup_without_review(
-            true, Off, paused, false, false
-        ));
+        assert!(!finish(true, Off, paused, Some(build), false, false));
         // The mode changed since the pause, or no plan was recorded (an older
         // build, or the config could not be read): review again.
-        assert!(!finish_paused_setup_without_review(
+        assert!(!finish(
             true,
             UntrackedFocus,
             paused,
+            Some(build),
             false,
             false
         ));
-        assert!(!finish_paused_setup_without_review(
+        assert!(!finish(true, TrackedFocus, None, Some(build), false, false));
+        // Another build, even with the same version, changes the plan.
+        assert!(!finish(
             true,
             TrackedFocus,
-            None,
+            paused,
+            Some("1.3.7-dev+def@def"),
             false,
             false
         ));
-        // An upgrade while the setup was paused changes the plan's build.
-        let older = plan.replace(env!("CARGO_PKG_VERSION"), "0.0.1");
-        assert!(!finish_paused_setup_without_review(
-            true,
-            TrackedFocus,
-            Some(&older),
-            false,
-            false
-        ));
+        // A build without an exact identity never skips the review.
+        assert!(!finish(true, TrackedFocus, paused, None, false, false));
         // A pause started from the terminal with extra evdev coverage would
         // finish without it: review instead.
-        let terminals = wayexpand_core::gnome_setup_plan(TrackedFocus, true, false);
-        assert!(!finish_paused_setup_without_review(
+        let terminals = wayexpand_core::gnome_setup_plan(TrackedFocus, true, false, build);
+        assert!(!finish(
             true,
             TrackedFocus,
             Some(&terminals),
+            Some(build),
             false,
             false
         ));
         // An administrator step is still needed: ask before the password prompt.
-        assert!(!finish_paused_setup_without_review(
+        assert!(!finish(
             true,
             TrackedFocus,
             paused,
+            Some(build),
             true,
             false
         ));
         // Something setup cannot fix changed since the logout: show it.
-        assert!(!finish_paused_setup_without_review(
+        assert!(!finish(
             true,
             TrackedFocus,
             paused,
+            Some(build),
             false,
             true
         ));
@@ -4089,12 +4133,22 @@ mod tests {
 
     #[test]
     fn only_failures_setup_cannot_fix_block_an_unreviewed_finish() {
-        let report = |checks: serde_json::Value| serde_json::json!({ "checks": checks });
+        let report =
+            |checks: serde_json::Value| serde_json::json!({ "desktop": "gnome", "checks": checks });
+        let with = |extra: serde_json::Value| {
+            let mut checks = vec![
+                serde_json::json!({"id": "tools", "state": "pass"}),
+                serde_json::json!({"id": "gnome-session", "state": "pass"}),
+            ];
+            checks.push(extra);
+            report(serde_json::Value::Array(checks))
+        };
         // What a resumed GNOME setup typically sees before it finishes.
         assert!(!preflight_has_blocking_failure(&report(
             serde_json::json!([
                 {"id": "tools", "state": "pass"},
                 {"id": "gnome-session", "state": "pass"},
+                {"id": "desktop", "state": "skip"},
                 {"id": "gnome-source-registered", "state": "fail"},
                 {"id": "gnome-source-active", "state": "unknown"},
                 {"id": "selected", "state": "warn"},
@@ -4102,22 +4156,55 @@ mod tests {
                 {"id": "registered", "state": "fail"},
             ])
         )));
-        for blocker in ["tools", "gnome-session", "desktop", "some-new-check"] {
+        // A failure setup cannot fix, including one this GUI does not know.
+        for blocker in ["desktop", "some-new-check"] {
             assert!(
-                preflight_has_blocking_failure(&report(serde_json::json!([
-                    {"id": blocker, "state": "fail"},
-                ]))),
+                preflight_has_blocking_failure(&with(
+                    serde_json::json!({"id": blocker, "state": "fail"})
+                )),
                 "{blocker}"
             );
         }
-        // Warnings and unknowns alone never block.
-        assert!(!preflight_has_blocking_failure(&report(
-            serde_json::json!([
-                {"id": "tools", "state": "warn"},
-                {"id": "desktop", "state": "unknown"},
-            ])
+        // Warnings and unknowns on other checks alone never block.
+        assert!(!preflight_has_blocking_failure(&with(
+            serde_json::json!({"id": "desktop", "state": "unknown"})
         )));
+        // The required checks must be present and passing.
+        for (id, state) in [
+            ("tools", "warn"),
+            ("tools", "unknown"),
+            ("gnome-session", "fail"),
+        ] {
+            let checks = serde_json::json!([
+                {"id": "tools", "state": if id == "tools" { state } else { "pass" }},
+                {"id": "gnome-session", "state": if id == "gnome-session" { state } else { "pass" }},
+            ]);
+            assert!(
+                preflight_has_blocking_failure(&report(checks)),
+                "{id} {state}"
+            );
+        }
+        assert!(preflight_has_blocking_failure(&report(serde_json::json!([
+            {"id": "tools", "state": "pass"},
+        ]))));
+        // Missing, empty or malformed reports block.
         assert!(preflight_has_blocking_failure(&serde_json::json!({})));
+        assert!(preflight_has_blocking_failure(&report(serde_json::json!(
+            []
+        ))));
+        assert!(preflight_has_blocking_failure(&with(
+            serde_json::json!({"id": "engine", "state": "maybe"})
+        )));
+        assert!(preflight_has_blocking_failure(&with(
+            serde_json::json!({"state": "pass"})
+        )));
+        assert!(preflight_has_blocking_failure(&with(
+            serde_json::json!({"id": "engine"})
+        )));
+        // A report from another desktop never finishes a GNOME setup unattended.
+        let mut kde = with(serde_json::json!({"id": "engine", "state": "pass"}));
+        kde["desktop"] = "kde-wayland".into();
+        assert!(preflight_has_blocking_failure(&kde));
     }
 
     #[test]

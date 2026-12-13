@@ -152,21 +152,42 @@ fn is_current_transaction(contents: &str, now: u64) -> bool {
 
 const PLAN_PREFIX: &str = "plan=";
 
+/// Version of the plan format below; bump it whenever what a plan covers
+/// changes, so a marker written under an older meaning never matches.
+const PLAN_FORMAT: &str = "plan-v1";
+
+/// The exact build a setup plan belongs to, from the binary's
+/// `WAYEXPAND_BUILD_VERSION` (`1.3.7`, or `1.3.7-dev+<sha>[.<digest>]` for a
+/// development or dirty build) and `WAYEXPAND_COMMIT`. `None` when the
+/// commit is unknown: two such builds cannot be told apart, so their plans
+/// must never be treated as the same.
+pub fn setup_build_identity(build_version: &str, commit: &str) -> Option<String> {
+    let usable = |value: &str| {
+        !value.is_empty()
+            && value != "unknown"
+            && !value
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == ';')
+    };
+    (usable(build_version) && usable(commit)).then(|| format!("{build_version}@{commit}"))
+}
+
 /// The setup plan a GNOME continuation was paused with: the IBus route, the
 /// replacement mode in force, the extra evdev coverage requested
-/// (`--terminals`, `--evdev-apps`), and the WayExpand build. A continuation
-/// may finish without showing the review again only while the plan that
-/// would run now is identical; a changed mode, an upgrade, or a pause
+/// (`--terminals`, `--evdev-apps`), and the exact build from
+/// [`setup_build_identity`]. A continuation may finish without showing the
+/// review again only while the plan that would run now is identical; a
+/// changed mode, any other build (even with the same version), or a pause
 /// started with options the finishing run would not pass reopens the review.
 pub fn gnome_setup_plan(
     mode: crate::CompatibilityMode,
     terminals: bool,
     evdev_apps: bool,
+    build: &str,
 ) -> String {
     format!(
-        "ibus;compatibility-mode={};terminals={terminals};evdev-apps={evdev_apps};build={}",
+        "{PLAN_FORMAT};ibus;compatibility-mode={};terminals={terminals};evdev-apps={evdev_apps};build={build}",
         mode.as_str(),
-        env!("CARGO_PKG_VERSION")
     )
 }
 
@@ -374,16 +395,18 @@ fn install_finish_setup_autostart_in(
     gui: &Path,
     config: &Path,
 ) -> std::io::Result<PathBuf> {
-    install_finish_setup_autostart_with(dir, gui, config, || {})
+    install_finish_setup_autostart_with(dir, gui, config, SYSTEM_ENTRY_FS, || {})
 }
 
-/// As [`install_finish_setup_autostart_in`], running `before_commit` after
-/// the new entry is written and just before it is put in place, so tests
-/// can change the destination at the worst moment.
+/// As [`install_finish_setup_autostart_in`], with the filesystem operations
+/// `ops` and running `before_commit` after the new entry is written and just
+/// before it is put in place, so tests can change the destination at the
+/// worst moment or simulate a filesystem without hard links.
 fn install_finish_setup_autostart_with(
     dir: &Path,
     gui: &Path,
     config: &Path,
+    ops: EntryFs,
     before_commit: impl FnOnce(),
 ) -> std::io::Result<PathBuf> {
     let gui = entry_safe_path(gui, "WayExpand program")?;
@@ -424,7 +447,7 @@ fn install_finish_setup_autostart_with(
         return Err(error);
     }
     before_commit();
-    commit_managed_entry(&temporary, &path, &contents)?;
+    commit_managed_entry(dir, &temporary, &path, &contents, ops)?;
     fs::File::open(dir)?.sync_all()?;
     Ok(path)
 }
@@ -439,84 +462,101 @@ fn not_managed(path: &Path) -> std::io::Error {
     )
 }
 
-/// Put the entry at `temporary` in place at `path` without ever replacing a
-/// file WayExpand does not manage, even one created or swapped in after the
-/// earlier check. A new entry is linked in, which fails if anything is
-/// there. An existing entry is exchanged atomically, and the file that was
-/// in place is inspected afterwards: if it is not WayExpand's own entry, it
-/// is exchanged back. `temporary` is gone on return unless putting back a
-/// displaced file failed, in which case the error names where it is.
-fn commit_managed_entry(temporary: &Path, path: &Path, contents: &str) -> std::io::Result<()> {
-    for _ in 0..3 {
-        match fs::hard_link(temporary, path) {
-            Ok(()) => return fs::remove_file(temporary),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                let _ = fs::remove_file(temporary);
-                return Err(error);
-            }
-        }
-        match exchange_paths(temporary, path) {
-            Ok(()) => {}
-            // The entry vanished after the link attempt: link again.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                let _ = fs::remove_file(temporary);
-                return Err(error);
-            }
-        }
-        let displaced_is_managed = fs::symlink_metadata(temporary)
-            .is_ok_and(|metadata| metadata.file_type().is_file())
-            && fs::read_to_string(temporary)
-                .is_ok_and(|entry| entry.contains(FINISH_SETUP_AUTOSTART_MARKER));
-        if displaced_is_managed {
-            return fs::remove_file(temporary);
-        }
-        if let Err(error) = exchange_paths(temporary, path) {
-            return Err(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "{} was replaced while WayExpand updated it, and putting it back failed ({error}); the original is at {}",
-                    path.display(),
-                    temporary.display()
-                ),
-            ));
-        }
-        // Remove the new entry only if it is what came back; otherwise yet
-        // another program wrote there, and its file is left alone.
-        if fs::read_to_string(temporary).is_ok_and(|entry| entry == contents) {
-            let _ = fs::remove_file(temporary);
-        }
-        return Err(not_managed(path));
-    }
-    let _ = fs::remove_file(temporary);
-    Err(std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        format!("{} kept changing; leaving it untouched", path.display()),
-    ))
+/// The filesystem operations the login entry relies on, replaceable in
+/// tests to simulate filesystems that lack them.
+#[derive(Clone, Copy)]
+struct EntryFs {
+    /// Create `to` as a hard link to `from`; fails if `to` exists.
+    link: fn(&Path, &Path) -> std::io::Result<()>,
+    /// Rename `from` to `to`; fails if `to` exists.
+    rename_no_replace: fn(&Path, &Path) -> std::io::Result<()>,
 }
 
-fn exchange_paths(left: &Path, right: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let left = std::ffi::CString::new(left.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let right = std::ffi::CString::new(right.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: both are NUL-terminated paths that outlive the call.
-    let exchanged = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            left.as_ptr(),
-            libc::AT_FDCWD,
-            right.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if exchanged == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+const SYSTEM_ENTRY_FS: EntryFs = EntryFs {
+    link: hard_link,
+    rename_no_replace,
+};
+
+fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)
+}
+
+/// Whether `error` says the filesystem does not offer the operation (some
+/// network and FUSE home directories lack hard links or `renameat2` flags),
+/// rather than that it failed.
+fn unsupported(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EPERM | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS | libc::EXDEV)
+    )
+}
+
+/// Put the entry at `temporary` in place at `path` without ever replacing
+/// or deleting a file WayExpand does not manage, even one created or
+/// swapped in at any moment. The entry is published only with operations
+/// that fail when anything is at `path`: a hard link, or, where the
+/// filesystem has no hard links, an exclusive create. When something is
+/// there, it is removed only through [`remove_finish_setup_autostart_with`],
+/// which deletes nothing but a WayExpand entry it has moved to a private
+/// name. `temporary` is gone on return.
+fn commit_managed_entry(
+    dir: &Path,
+    temporary: &Path,
+    path: &Path,
+    contents: &str,
+    ops: EntryFs,
+) -> std::io::Result<()> {
+    let result = (|| {
+        for _ in 0..3 {
+            let published = match (ops.link)(temporary, path) {
+                Err(error) if unsupported(&error) => create_entry_in_place(path, contents),
+                other => other,
+            };
+            match published {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            match remove_finish_setup_autostart_with(dir, None, ops, || {}, || {})? {
+                // WayExpand's previous entry was removed: publish again.
+                true => continue,
+                // Not ours: leave it. Gone meanwhile: publish again.
+                false if fs::symlink_metadata(path).is_ok() => return Err(not_managed(path)),
+                false => continue,
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("{} kept changing; leaving it untouched", path.display()),
+        ))
+    })();
+    let _ = fs::remove_file(temporary);
+    result
+}
+
+/// Write `contents` to a new file at `path`, failing if anything is there,
+/// for filesystems without hard links. A failed write removes the file only
+/// if it is still the one created here.
+fn create_entry_in_place(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    let written = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        let created = file.metadata();
+        let current = fs::symlink_metadata(path);
+        if let (Ok(created), Ok(current)) = (created, current) {
+            if created.dev() == current.dev() && created.ino() == current.ino() {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
+    written
 }
 
 /// The path a login entry should name for the installed GUI at `gui`:
@@ -553,6 +593,10 @@ fn entry_config(entry: &str) -> Option<PathBuf> {
 fn entry_belongs_to(entry: &str, config: &Path) -> bool {
     match (entry_config(entry), std::path::absolute(config)) {
         (Some(entry_config), Ok(config)) => entry_config == config,
+        // A WayExpand entry from before entries named their configuration
+        // belongs to whichever configuration finds it, so it is not left
+        // behind for good.
+        (None, _) => entry.contains(FINISH_SETUP_AUTOSTART_MARKER),
         _ => false,
     }
 }
@@ -566,17 +610,6 @@ pub fn finish_setup_autostart_installed_for(config: &Path) -> bool {
     })
 }
 
-/// Remove WayExpand's login entry whichever configuration it continues: the
-/// GUI the entry just started calls this, so the entry runs only once.
-/// Returns whether an entry was removed; an unrelated file with the same
-/// name is left alone.
-pub fn remove_finish_setup_autostart() -> std::io::Result<bool> {
-    match user_autostart_dir() {
-        Some(dir) => remove_finish_setup_autostart_in(&dir, None),
-        None => Ok(false),
-    }
-}
-
 /// Remove WayExpand's login entry only if it continues `config`'s setup:
 /// finishing, cancelling or opening another configuration leaves a pending
 /// continuation of a different configuration alone.
@@ -588,21 +621,27 @@ pub fn remove_finish_setup_autostart_for(config: &Path) -> std::io::Result<bool>
 }
 
 fn remove_finish_setup_autostart_in(dir: &Path, config: Option<&Path>) -> std::io::Result<bool> {
-    remove_finish_setup_autostart_with(dir, config, || {})
+    remove_finish_setup_autostart_with(dir, config, SYSTEM_ENTRY_FS, || {}, || {})
 }
 
-/// As [`remove_finish_setup_autostart_in`], running `before_take` after the
-/// quick check and just before the entry is taken, so tests can swap the
-/// file at the worst moment.
+/// As [`remove_finish_setup_autostart_in`], with the filesystem operations
+/// `ops`, running `before_take` just before the entry is taken and
+/// `after_take` just after, so tests can swap files at the worst moments.
 ///
 /// The decision is made on the file actually removed: whatever is at the
 /// entry's path is first moved atomically to a private name, inspected
 /// there, and deleted only if it is the matching WayExpand entry. Anything
-/// else is moved back without replacing a file that appeared meanwhile.
+/// else is moved back without replacing a file that appeared meanwhile; if
+/// one did, it is left in place and the moved file keeps its private name,
+/// which the error reports. On a filesystem without no-replace renames the
+/// entry is checked and deleted in place, which cannot rule out a swap in
+/// between.
 fn remove_finish_setup_autostart_with(
     dir: &Path,
     config: Option<&Path>,
+    ops: EntryFs,
     before_take: impl FnOnce(),
+    after_take: impl FnOnce(),
 ) -> std::io::Result<bool> {
     let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
     let matches = |entry: &str| {
@@ -623,11 +662,24 @@ fn remove_finish_setup_autostart_with(
         ".{FINISH_SETUP_AUTOSTART_FILE}.{}.{sequence}.removing",
         std::process::id()
     ));
-    match rename_no_replace(&path, &taken) {
+    match (ops.rename_no_replace)(&path, &taken) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if unsupported(&error) => {
+            return match fs::read_to_string(&path) {
+                Ok(existing) if matches(&existing) => {
+                    fs::remove_file(&path)?;
+                    fs::File::open(dir)?.sync_all()?;
+                    Ok(true)
+                }
+                Ok(_) => Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
         Err(error) => return Err(error),
     }
+    after_take();
     let is_ours = fs::symlink_metadata(&taken).is_ok_and(|metadata| metadata.file_type().is_file())
         && fs::read_to_string(&taken).is_ok_and(|entry| matches(&entry));
     if is_ours {
@@ -635,7 +687,7 @@ fn remove_finish_setup_autostart_with(
         fs::File::open(dir)?.sync_all()?;
         return Ok(true);
     }
-    match rename_no_replace(&taken, &path) {
+    match (ops.rename_no_replace)(&taken, &path) {
         Ok(()) => Ok(false),
         Err(error) => Err(std::io::Error::new(
             error.kind(),
@@ -786,7 +838,7 @@ mod tests {
         // commit.
         let dir = scratch_dir("autostart-race-new");
         let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
-        let error = install_finish_setup_autostart_with(&dir, gui, config, || {
+        let error = install_finish_setup_autostart_with(&dir, gui, config, SYSTEM_ENTRY_FS, || {
             fs::write(&path, foreign).unwrap();
         })
         .unwrap_err();
@@ -798,7 +850,7 @@ mod tests {
         // before the commit.
         let dir = scratch_dir("autostart-race-replace");
         let path = install_finish_setup_autostart_in(&dir, gui, config).unwrap();
-        let error = install_finish_setup_autostart_with(&dir, gui, config, || {
+        let error = install_finish_setup_autostart_with(&dir, gui, config, SYSTEM_ENTRY_FS, || {
             fs::write(&path, foreign).unwrap();
         })
         .unwrap_err();
@@ -810,7 +862,7 @@ mod tests {
         // linked in.
         let dir = scratch_dir("autostart-race-vanish");
         let path = install_finish_setup_autostart_in(&dir, gui, config).unwrap();
-        install_finish_setup_autostart_with(&dir, gui, config, || {
+        install_finish_setup_autostart_with(&dir, gui, config, SYSTEM_ENTRY_FS, || {
             fs::remove_file(&path).unwrap();
         })
         .unwrap();
@@ -836,9 +888,13 @@ mod tests {
         for scope in [None, Some(config)] {
             let dir = scratch_dir("autostart-remove-race");
             let path = install_finish_setup_autostart_in(&dir, gui, config).unwrap();
-            let removed = remove_finish_setup_autostart_with(&dir, scope, || {
-                fs::write(&path, foreign).unwrap();
-            })
+            let removed = remove_finish_setup_autostart_with(
+                &dir,
+                scope,
+                SYSTEM_ENTRY_FS,
+                || fs::write(&path, foreign).unwrap(),
+                || {},
+            )
             .unwrap();
             assert!(!removed);
             assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
@@ -848,11 +904,94 @@ mod tests {
         // The entry vanishing after the check is not an error.
         let dir = scratch_dir("autostart-remove-vanish");
         let path = install_finish_setup_autostart_in(&dir, gui, config).unwrap();
-        assert!(!remove_finish_setup_autostart_with(&dir, None, || {
-            fs::remove_file(&path).unwrap();
-        })
+        assert!(!remove_finish_setup_autostart_with(
+            &dir,
+            None,
+            SYSTEM_ENTRY_FS,
+            || fs::remove_file(&path).unwrap(),
+            || {},
+        )
         .unwrap());
         fs::remove_dir_all(dir).unwrap();
+
+        // A second program writes a file while the first foreign file is
+        // being put back: neither is replaced or deleted. The newer one stays
+        // in place, the older keeps its private name, and the error names it.
+        let dir = scratch_dir("autostart-remove-second-swap");
+        let path = install_finish_setup_autostart_in(&dir, gui, config).unwrap();
+        let second = "[Desktop Entry]\nExec=a-third-program\n";
+        let error = remove_finish_setup_autostart_with(
+            &dir,
+            None,
+            SYSTEM_ENTRY_FS,
+            || fs::write(&path, foreign).unwrap(),
+            || fs::write(&path, second).unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(fs::read_to_string(&path).unwrap(), second);
+        let kept: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|kept| kept != &path)
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fs::read_to_string(&kept[0]).unwrap(), foreign);
+        assert!(error.contains(&kept[0].display().to_string()), "{error}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Home directories on some network and FUSE filesystems lack hard links
+    // or no-replace renames: the entry is still written and removed, and a
+    // file WayExpand did not write is still left alone.
+    #[test]
+    fn the_login_entry_works_without_hard_links_or_no_replace_renames() {
+        fn refuse(_: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        }
+        let no_links = EntryFs {
+            link: refuse,
+            rename_no_replace,
+        };
+        let neither = EntryFs {
+            link: refuse,
+            rename_no_replace: refuse,
+        };
+        let gui = Path::new("/usr/bin/wayexpand-gui");
+        let config = Path::new("/home/u/.config/wayexpand/expansions.toml");
+        let other = Path::new("/home/u/other.toml");
+        for ops in [no_links, neither] {
+            let dir = scratch_dir("autostart-limited-fs");
+            let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
+            // Fresh install.
+            install_finish_setup_autostart_with(&dir, gui, config, ops, || {}).unwrap();
+            let entry = fs::read_to_string(&path).unwrap();
+            assert!(entry_belongs_to(&entry, config), "{entry}");
+            // Replacing WayExpand's own entry.
+            install_finish_setup_autostart_with(&dir, gui, other, ops, || {}).unwrap();
+            assert!(entry_belongs_to(&fs::read_to_string(&path).unwrap(), other));
+            // Removal.
+            assert!(
+                remove_finish_setup_autostart_with(&dir, Some(other), ops, || {}, || {}).unwrap()
+            );
+            assert!(!path.exists());
+            // A foreign file appearing before the commit is not replaced.
+            let foreign = "[Desktop Entry]\nExec=someone-else\n";
+            let error = install_finish_setup_autostart_with(&dir, gui, config, ops, || {
+                fs::write(&path, foreign).unwrap();
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+            assert!(!remove_finish_setup_autostart_with(&dir, None, ops, || {}, || {}).unwrap());
+            assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+            let names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, [FINISH_SETUP_AUTOSTART_FILE], "{names:?}");
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -886,14 +1025,26 @@ mod tests {
     fn a_continuation_records_the_plan_it_paused_with() {
         let dir = scratch_dir("resume-plan");
         let config = dir.join("expansions.toml");
-        let plan = gnome_setup_plan(crate::CompatibilityMode::TrackedFocus, false, false);
-        assert!(plan.starts_with(
-            "ibus;compatibility-mode=tracked-focus;terminals=false;evdev-apps=false;build="
-        ));
+        let build = setup_build_identity("1.3.7-dev+abc", "abc").unwrap();
+        let plan = gnome_setup_plan(crate::CompatibilityMode::TrackedFocus, false, false, &build);
+        assert_eq!(
+            plan,
+            "plan-v1;ibus;compatibility-mode=tracked-focus;terminals=false;evdev-apps=false;build=1.3.7-dev+abc@abc"
+        );
         assert_ne!(
             plan,
-            gnome_setup_plan(crate::CompatibilityMode::TrackedFocus, true, false)
+            gnome_setup_plan(crate::CompatibilityMode::TrackedFocus, true, false, &build)
         );
+        // Two builds with the same version but different commits differ.
+        let other = setup_build_identity("1.3.7-dev+def", "def").unwrap();
+        assert_ne!(
+            plan,
+            gnome_setup_plan(crate::CompatibilityMode::TrackedFocus, false, false, &other)
+        );
+        // A build whose commit is unknown has no identity.
+        assert_eq!(setup_build_identity("1.3.7", "unknown"), None);
+        assert_eq!(setup_build_identity("1.3.7", ""), None);
+        assert_eq!(setup_build_identity("1.3.7;x", "abc"), None);
         mark_gnome_ibus_setup_resume(&config, Some(&plan)).unwrap();
         assert!(gnome_ibus_setup_resume_transaction_pending(&config));
         assert_eq!(gnome_ibus_setup_resume_plan(&config), Some(plan));
