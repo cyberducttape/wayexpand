@@ -15,17 +15,39 @@ All notable changes to WayExpand are documented here.
   The marker was shared by every configuration in a directory, so pausing
   setup for `work.toml` showed as pending for `personal.toml`, and
   cancelling one cleared the other. Each configuration now has its own
-  marker, named after and recording a SHA-256 of the configuration file's
-  resolved path. Markers from earlier versions are not resumed.
+  marker, stored next to the configuration file with every symbolic link
+  resolved, and named after and recording a SHA-256 of that resolved path,
+  so a link in another directory, a chain of links or a relative path
+  reaches the same continuation (WX-1213-17). Markers from earlier
+  versions are not resumed.
+- The one-time login entry records the same configuration identity, so
+  cancelling or finishing setup through any path to a configuration
+  removes its entry (WX-1213-18). Only one setup reopens WayExpand at
+  login: setup for another configuration no longer replaces the entry of
+  a setup that is still pending, and says which configuration holds it;
+  an entry left by a finished or cancelled setup is replaced (WX-1213-19).
 - On a filesystem without no-replace renames, the one-time login entry is
   not added, and an existing one is left in place with instructions,
   instead of being checked and deleted in a way that could remove a file
-  swapped in meanwhile (WX-1213-09). The GUI shows when it could not remove
-  the entry.
-- The unattended-finish preflight check also rejects repeated check ids and
-  report schemas other than the current one (WX-1213-14).
+  swapped in meanwhile (WX-1213-09). When WayExpand cannot remove the
+  entry, the GUI shows a notice that stays until closed, also on the
+  library recovery screen and when the background runtime fails to start
+  (WX-1213-21).
+- The GUI validates a setup preflight report as a whole (current schema,
+  well-formed checks, no repeated check ids) before reading anything from
+  it; a malformed report opens diagnostics instead of the setup review
+  (WX-1213-14, WX-1213-20).
 - README and packaging docs: package availability refreshed for the 1.3.7
-  release (WX-1213-15).
+  release (WX-1213-15). The release-status manifest records each PPA
+  series' source snapshot date and latest build result, and a series can
+  be called current only while its builds succeed (WX-1213-22).
+- Library intake runs git with automatic gc and maintenance off. git ran
+  them detached after a fetch, beyond the process-group kill and resource
+  limits, and a repack could delete a pack while intake measured it,
+  failing the add with a bare "No such file or directory" (WX-1213-23;
+  about 1 in 50 parallel test runs before, none in 300 after).
+- Espanso import is pinned by golden fixtures covering YAML that parsers
+  disagree on, so a YAML library upgrade cannot change imports unnoticed.
 - The one-time GNOME login entry now reopens WayExpand with the
   configuration whose setup paused, so a custom configuration is resumed
   instead of the default one. Finishing, cancelling or opening another

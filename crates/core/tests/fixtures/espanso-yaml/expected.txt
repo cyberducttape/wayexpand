@@ -1,0 +1,96 @@
+=== 00-example.yml Permissive
+trigger=":hello" aliases=[] replacement="Hello from an imported snippet!" description="Imported greeting" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":today" aliases=[] replacement="Today is {{date}}." description="Imported date" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+report fully_migrated=2 with_warnings=0 unsupported=0
+=== 00-example.yml Strict
+trigger=":hello" aliases=[] replacement="Hello from an imported snippet!" description="Imported greeting" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":today" aliases=[] replacement="Today is {{date}}." description="Imported date" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+report fully_migrated=2 with_warnings=0 unsupported=0
+=== 01-scalars.yml Permissive
+trigger=":num" aliases=[] replacement="123" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":qnum" aliases=[] replacement="123" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":bool" aliases=[] replacement="true" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":qbool" aliases=[] replacement="true" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":yes" aliases=[] replacement="yes" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":octal" aliases=[] replacement="0755" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":hex" aliases=[] replacement="0x1F" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":float" aliases=[] replacement="1.50" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":exp" aliases=[] replacement="1e3" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":date" aliases=[] replacement="2026-12-13" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":colon" aliases=[] replacement="a: b" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger="42" aliases=[] replacement="numeric trigger" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":inf" aliases=[] replacement=".inf" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+report fully_migrated=13 with_warnings=0 unsupported=1
+unsupported EspansoUnsupportedMatch { trigger: ":null", reason: "match has no static `replace` value" }
+=== 01-scalars.yml Strict
+trigger=":num" aliases=[] replacement="123" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":qnum" aliases=[] replacement="123" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":bool" aliases=[] replacement="true" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":qbool" aliases=[] replacement="true" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":yes" aliases=[] replacement="yes" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":octal" aliases=[] replacement="0755" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":hex" aliases=[] replacement="0x1F" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":float" aliases=[] replacement="1.50" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":exp" aliases=[] replacement="1e3" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":date" aliases=[] replacement="2026-12-13" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":colon" aliases=[] replacement="a: b" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger="42" aliases=[] replacement="numeric trigger" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":inf" aliases=[] replacement=".inf" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+report fully_migrated=13 with_warnings=0 unsupported=1
+unsupported EspansoUnsupportedMatch { trigger: ":null", reason: "match has no static `replace` value" }
+=== 02-multiline.yml Permissive
+trigger=":lit" aliases=[] replacement="line one\n  indented\nline three\n" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":fold" aliases=[] replacement="folded text here\nnew para\n" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":strip" aliases=[] replacement="no trailing newline" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":keep" aliases=[] replacement="keep trailing\n\n" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":uni" aliases=[] replacement="café ✓ 日本 é 😀" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":single" aliases=[] replacement="it's quoted" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":escape" aliases=[] replacement="tab\there\nnewline" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+report fully_migrated=7 with_warnings=0 unsupported=0
+=== 02-multiline.yml Strict
+trigger=":lit" aliases=[] replacement="line one\n  indented\nline three\n" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":fold" aliases=[] replacement="folded text here\nnew para\n" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":strip" aliases=[] replacement="no trailing newline" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":keep" aliases=[] replacement="keep trailing\n\n" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":uni" aliases=[] replacement="café ✓ 日本 é 😀" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":single" aliases=[] replacement="it's quoted" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":escape" aliases=[] replacement="tab\there\nnewline" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+report fully_migrated=7 with_warnings=0 unsupported=0
+=== 03-structure.yml Permissive
+trigger=":a1" aliases=[":a2"] replacement="multi {{local_date:%Y-%m-%d}}" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":word" aliases=[] replacement="w" description="" tags=["imported"] match_mode=Immediate propagate_case=true enabled=true app_filter=[]
+trigger=":form" aliases=[] replacement="Hi {{field:name}}" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":vars" aliases=[] replacement="5" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":tagged" aliases=[] replacement="12" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":anchor" aliases=[] replacement="anchored" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":alias" aliases=[] replacement="anchored" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":filter" aliases=[] replacement="f" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+report fully_migrated=6 with_warnings=2 unsupported=1
+warning EspansoImportWarning { trigger: ":word", details: ["option `word` is not mapped; review its semantics"] }
+warning EspansoImportWarning { trigger: ":filter", details: ["option `filter_class` is not mapped; review its semantics"] }
+unsupported EspansoUnsupportedMatch { trigger: ":img", reason: "match has no static `replace` value" }
+=== 03-structure.yml Strict
+trigger=":a1" aliases=[":a2"] replacement="multi {{local_date:%Y-%m-%d}}" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":form" aliases=[] replacement="Hi {{field:name}}" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":vars" aliases=[] replacement="5" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":tagged" aliases=[] replacement="12" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":anchor" aliases=[] replacement="anchored" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":alias" aliases=[] replacement="anchored" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+report fully_migrated=6 with_warnings=0 unsupported=3
+unsupported EspansoUnsupportedMatch { trigger: ":word", reason: "strict mode discarded the match because option `word` is not mapped; review its semantics" }
+unsupported EspansoUnsupportedMatch { trigger: ":img", reason: "match has no static `replace` value" }
+unsupported EspansoUnsupportedMatch { trigger: ":filter", reason: "strict mode discarded the match because option `filter_class` is not mapped; review its semantics" }
+=== 04-keys.yml Permissive
+error: YAML parse error
+=== 04-keys.yml Strict
+error: YAML parse error
+=== 05-bad.yml Permissive
+error: YAML parse error
+=== 05-bad.yml Strict
+error: YAML parse error
+=== 06-weird.yml Permissive
+trigger=":doc" aliases=[] replacement="directive" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+report fully_migrated=1 with_warnings=0 unsupported=0
+=== 06-weird.yml Strict
+trigger=":doc" aliases=[] replacement="directive" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+report fully_migrated=1 with_warnings=0 unsupported=0

@@ -3,6 +3,38 @@
 use crate::*;
 
 impl GuiApp {
+    /// Lasting notices above the status line: each stays, whatever the
+    /// status line shows later, until the user closes it.
+    pub(crate) fn render_notices(&mut self, root: &mut egui::Ui, palette: &Palette) {
+        if self.notices.is_empty() {
+            return;
+        }
+        let warning = Status::warning(String::new());
+        let (text_color, _) = warning.colors(palette);
+        let mut closed = None;
+        egui::Panel::bottom("notices")
+            .show_separator_line(true)
+            .frame(
+                egui::Frame::new()
+                    .fill(warning.background(palette))
+                    .inner_margin(egui::Margin::symmetric(18, 8))
+                    .stroke(egui::Stroke::NONE),
+            )
+            .show(root, |ui| {
+                for (index, notice) in self.notices.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.button(self.strings.close()).clicked() {
+                            closed = Some(index);
+                        }
+                        ui.add(egui::Label::new(RichText::new(notice).color(text_color)).wrap());
+                    });
+                }
+            });
+        if let Some(index) = closed {
+            self.notices.remove(index);
+        }
+    }
+
     /// The always-visible status line: the outcome of the last action on
     /// the left, and which configuration file this window is editing on the
     /// right, so a second instance opened on a different file is never

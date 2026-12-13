@@ -584,6 +584,10 @@ struct GuiApp {
     diagnostics_sender: Option<SyncSender<runtime::Request>>,
     runtime_sender: Option<SyncSender<runtime::Request>>,
     runtime_receiver: Option<mpsc::Receiver<runtime::Completion>>,
+    /// Problems that need the user to act by hand, such as a login entry
+    /// WayExpand could not remove. Unlike `status`, later messages do not
+    /// replace them: they stay until dismissed.
+    notices: Vec<String>,
     /// Items the service keeps for `wayexpand recovery`, without text.
     recovery_items: Vec<serde_json::Value>,
     /// The service run the shown items came from; sent back with copy and
@@ -1204,6 +1208,7 @@ impl GuiApp {
             diagnostics_sender: None,
             runtime_sender: None,
             runtime_receiver: None,
+            notices: Vec::new(),
             recovery_items: Vec::new(),
             recovery_instance: None,
             recovery_export_unavailable: None,
@@ -1452,6 +1457,7 @@ impl eframe::App for GuiApp {
         // edge, and the editor's action bar sits above the status line but
         // only across the editor itself.
         self.render_status_bar(root, &palette);
+        self.render_notices(root, &palette);
         self.render_snippet_list(root, &palette);
         self.render_editor_actions(root, &palette);
         // First run already has a dedicated, guided matcher/desktop test.
@@ -1522,10 +1528,11 @@ pub(crate) fn app_icon() -> egui::IconData {
 /// Resolve the optional CONFIG argument. An unrecognized option is an error
 /// rather than a path: treating `--version` as a config file would create it
 /// in the working directory on the first save.
-fn run_recovery(path: PathBuf, error: String) -> Result<()> {
+fn run_recovery(path: PathBuf, error: String, notice: Option<String>) -> Result<()> {
     let prefs = load_gui_prefs();
     let strings = Strings::new(prefs.language);
-    let recovery = recovery::RecoveryApp::new(path, error, strings);
+    let notice = notice.map(|error| strings.login_entry_not_removed(&error));
+    let recovery = recovery::RecoveryApp::new(path, error, notice, strings);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([760.0, 560.0])
@@ -1606,7 +1613,7 @@ fn main() -> Result<()> {
     // stopping the GUI before its window appears.
     let mut app = match GuiApp::load(path.clone()) {
         Ok(app) => app,
-        Err(error) => return run_recovery(path, error.to_string()),
+        Err(error) => return run_recovery(path, error.to_string(), login_entry_error),
     };
     if let Err(error) = app.start_runtime() {
         eprintln!("WayExpand background runtime could not start: {error:#}");
@@ -1615,12 +1622,13 @@ fn main() -> Result<()> {
     }
     app.ensure_onboarding_test_snippet();
     app.check_unverified_route_trial();
-    app.prepare_finish_setup_launch(finish_setup);
+    // Left in place, the entry reopens WayExpand at every login: say so,
+    // and how to remove it, until the user dismisses it.
     if let Some(error) = login_entry_error {
-        // Left in place, the entry reopens WayExpand at every login: say so
-        // and how to remove it.
-        app.status = Status::warning(app.strings.login_entry_not_removed(&error));
+        let notice = app.strings.login_entry_not_removed(&error);
+        app.notices.push(notice);
     }
+    app.prepare_finish_setup_launch(finish_setup);
     if app.runtime_unavailable {
         app.status = Status::error(app.strings.background_runtime_unavailable(
             app.clipboard_fallback_allowed(),

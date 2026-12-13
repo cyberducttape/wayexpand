@@ -307,7 +307,10 @@ created directly. On one without no-replace renames no entry is added,
 because it could not be removed safely; an entry already there is left in
 place, and WayExpand says so and how to delete it by hand. If the entry
 cannot be written, setup says so: after logging back in, open WayExpand and
-choose **Finish setup**. Only the first pause
+choose **Finish setup**. Only one setup reopens WayExpand at login: while
+one configuration's setup is pending, setup for another configuration does
+not take over the entry and says which configuration holds it; finish or
+cancel that setup first, or open WayExpand by hand after logging in. Only the first pause
 of a continuation adds it: if setup pauses again after a login, open WayExpand
 and choose **Finish setup**, and run `wayexpand doctor --gnome` to see why
 GNOME has not loaded the extension. The GUI's logout card has a

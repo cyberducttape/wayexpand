@@ -56,48 +56,61 @@ impl Error for SetupResumeError {
     }
 }
 
-/// The configuration a continuation belongs to: the file a path names, with
-/// symbolic links resolved, so two links to one file are one configuration
-/// and two files in one directory are two. A file that does not exist yet
-/// is named through its resolved directory.
-fn config_identity(config_path: &Path) -> PathBuf {
-    if let Ok(resolved) = fs::canonicalize(config_path) {
-        return resolved;
+/// The configuration a continuation belongs to: the file a path names,
+/// with every symbolic link resolved (chains included), so any path to one
+/// file is one configuration and two files are two, wherever the paths
+/// live. A file that does not exist yet is named through its resolved
+/// directory. Computed once per operation and shared by the resume marker
+/// and the login entry.
+struct ConfigIdentity {
+    /// The resolved path.
+    path: PathBuf,
+    /// SHA-256 of the resolved path, as lowercase hex.
+    digest: String,
+}
+
+impl ConfigIdentity {
+    fn of(config_path: &Path) -> Self {
+        let path = fs::canonicalize(config_path).unwrap_or_else(|_| {
+            let absolute =
+                std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+            match (absolute.parent(), absolute.file_name()) {
+                (Some(parent), Some(name)) => fs::canonicalize(parent)
+                    .map(|parent| parent.join(name))
+                    .unwrap_or(absolute),
+                _ => absolute,
+            }
+        });
+        use sha2::{Digest, Sha256};
+        use std::os::unix::ffi::OsStrExt;
+        let digest = Sha256::digest(path.as_os_str().as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Self { path, digest }
     }
-    let absolute = std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf());
-    match (absolute.parent(), absolute.file_name()) {
-        (Some(parent), Some(name)) => fs::canonicalize(parent)
-            .map(|parent| parent.join(name))
-            .unwrap_or(absolute),
-        _ => absolute,
+
+    /// The configuration's own marker, next to the resolved configuration
+    /// file and named after its identity, so every path to one
+    /// configuration finds the same marker and no two configurations share
+    /// one.
+    fn marker_path(&self) -> PathBuf {
+        directory_of(&self.path).join(format!("{GNOME_IBUS_RESUME_MARKER}-{}", &self.digest[..16]))
     }
 }
 
-/// SHA-256 of the configuration identity, as lowercase hex.
-fn config_digest(config_path: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::ffi::OsStrExt;
-    let digest = Sha256::digest(config_identity(config_path).as_os_str().as_bytes());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// The configuration's own marker, next to the configuration and named
-/// after its identity, so no two configurations share one.
 fn marker_path(config_path: &Path) -> PathBuf {
-    marker_directory(config_path).join(format!(
-        "{GNOME_IBUS_RESUME_MARKER}-{}",
-        &config_digest(config_path)[..16]
-    ))
+    ConfigIdentity::of(config_path).marker_path()
 }
 
-/// The v2 marker every configuration in a directory shared.
+/// The v2 marker every configuration in a directory shared, next to the path
+/// as given (where v2 wrote it).
 fn legacy_marker_path(config_path: &Path) -> PathBuf {
-    marker_directory(config_path).join(GNOME_IBUS_RESUME_MARKER)
+    directory_of(config_path).join(GNOME_IBUS_RESUME_MARKER)
 }
 
-fn marker_directory(config_path: &Path) -> PathBuf {
-    config_path
-        .parent()
+fn directory_of(path: &Path) -> PathBuf {
+    path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf()
@@ -137,7 +150,11 @@ pub fn gnome_ibus_setup_resume_pending_for_session(
 /// desktop. This is for diagnostics and explicit cancellation guidance only;
 /// callers must use the session-aware predicate before resuming it.
 pub fn gnome_ibus_setup_resume_transaction_pending(config_path: &Path) -> bool {
-    let path = marker_path(config_path);
+    transaction_pending(&ConfigIdentity::of(config_path))
+}
+
+fn transaction_pending(identity: &ConfigIdentity) -> bool {
+    let path = identity.marker_path();
     let Ok(metadata) = fs::symlink_metadata(&path) else {
         return false;
     };
@@ -147,9 +164,8 @@ pub fn gnome_ibus_setup_resume_transaction_pending(config_path: &Path) -> bool {
     {
         return false;
     }
-    fs::read_to_string(path).is_ok_and(|contents| {
-        is_current_transaction(&contents, &config_digest(config_path), unix_now())
-    })
+    fs::read_to_string(path)
+        .is_ok_and(|contents| is_current_transaction(&contents, &identity.digest, unix_now()))
 }
 
 /// A private user-owned marker is present, including an expired or
@@ -246,10 +262,11 @@ pub fn gnome_setup_plan(
 /// The plan recorded with the pending continuation for `config_path`, if
 /// the continuation is current and recorded one.
 pub fn gnome_ibus_setup_resume_plan(config_path: &Path) -> Option<String> {
-    if !gnome_ibus_setup_resume_transaction_pending(config_path) {
+    let identity = ConfigIdentity::of(config_path);
+    if !transaction_pending(&identity) {
         return None;
     }
-    fs::read_to_string(marker_path(config_path))
+    fs::read_to_string(identity.marker_path())
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix(PLAN_PREFIX))
@@ -287,7 +304,8 @@ fn mark_gnome_ibus_setup_resume_with_sync(
         .filter(|plan| !plan.chars().any(char::is_control))
         .map(|plan| format!("{PLAN_PREFIX}{plan}\n"))
         .unwrap_or_default();
-    let path = marker_path(config_path);
+    let identity = ConfigIdentity::of(config_path);
+    let path = identity.marker_path();
     let parent = marker_parent(&path);
     // Use a unique temporary name so a process crash before rename cannot
     // strand a fixed `.tmp` file that blocks every later setup continuation.
@@ -297,7 +315,7 @@ fn mark_gnome_ibus_setup_resume_with_sync(
         file,
         "{MARKER_VERSION}\ndesktop=gnome\nsession=wayland\ncreated_at_unix={}\n{CONFIG_PREFIX}{}\n{plan_line}",
         unix_now(),
-        config_digest(config_path)
+        identity.digest
     )
     .and_then(|()| file.sync_all());
     drop(file);
@@ -345,21 +363,24 @@ pub fn clear_gnome_ibus_setup_resume(config_path: &Path) -> std::io::Result<()> 
     // A v2 marker shared by the directory is never resumed; remove it with
     // this configuration's so it does not linger. It binds no configuration,
     // so removing it cancels nothing another configuration could resume.
-    let legacy = legacy_marker_path(config_path);
-    if fs::symlink_metadata(&legacy).is_ok_and(|metadata| {
-        metadata.file_type().is_file() && metadata.uid() == unsafe { libc::geteuid() }
-    }) {
-        let _ = fs::remove_file(&legacy);
+    let identity = ConfigIdentity::of(config_path);
+    for legacy in [
+        legacy_marker_path(config_path),
+        legacy_marker_path(&identity.path),
+    ] {
+        if fs::symlink_metadata(&legacy).is_ok_and(|metadata| {
+            metadata.file_type().is_file() && metadata.uid() == unsafe { libc::geteuid() }
+        }) {
+            let _ = fs::remove_file(&legacy);
+        }
     }
-    let path = marker_path(config_path);
+    let path = identity.marker_path();
     match fs::symlink_metadata(&path) {
         Ok(metadata)
             if metadata.file_type().is_file() && metadata.uid() == unsafe { libc::geteuid() } =>
         {
-            fs::remove_file(path)?;
-            let path = marker_path(config_path);
-            let parent = marker_parent(&path);
-            fs::File::open(parent)?.sync_all()?;
+            fs::remove_file(&path)?;
+            fs::File::open(marker_parent(&path))?.sync_all()?;
             Ok(())
         }
         Ok(_) => Err(std::io::Error::new(
@@ -436,6 +457,9 @@ fn entry_safe_path(path: &Path, what: &str) -> std::io::Result<String> {
 }
 
 const FINISH_SETUP_CONFIG_KEY: &str = "X-WayExpand-Config=";
+/// The configuration's identity digest (see `ConfigIdentity`), which decides
+/// whose entry it is; the path above is what the GUI opens.
+const FINISH_SETUP_DIGEST_KEY: &str = "X-WayExpand-Config-SHA256=";
 
 /// Install the login entry that reopens `gui` once with
 /// [`FINISH_SETUP_ARGUMENT`] and the configuration `config` whose setup
@@ -449,7 +473,7 @@ pub fn install_finish_setup_autostart(gui: &Path, config: &Path) -> std::io::Res
             "could not resolve the user's absolute XDG config directory",
         )
     })?;
-    install_finish_setup_autostart_in(&dir, gui, &std::path::absolute(config)?)
+    install_finish_setup_autostart_in(&dir, gui, config)
 }
 
 fn install_finish_setup_autostart_in(
@@ -471,21 +495,28 @@ fn install_finish_setup_autostart_with(
     ops: EntryFs,
     before_commit: impl FnOnce(),
 ) -> std::io::Result<PathBuf> {
+    let identity = ConfigIdentity::of(config);
     let gui = entry_safe_path(gui, "WayExpand program")?;
-    let config = entry_safe_path(config, "configuration")?;
+    // The resolved path: the marker lives next to it, and it names the same
+    // configuration however the user reached it.
+    let config = entry_safe_path(&identity.path, "configuration")?;
     fs::create_dir_all(dir)?;
     let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
     match fs::read_to_string(&path) {
-        // A quick refusal; `commit_managed_entry` makes the binding check.
+        // Quick refusals; `commit_managed_entry` makes the binding check.
         Ok(existing) if !existing.contains(FINISH_SETUP_AUTOSTART_MARKER) => {
             return Err(not_managed(&path));
+        }
+        Ok(existing) if !entry_replaceable_by(&existing, &identity) => {
+            return Err(held_by_other_setup(&existing));
         }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
     let contents = format!(
-        "[Desktop Entry]\nType=Application\nName=Finish WayExpand setup\nComment=Reopens WayExpand once to finish setting up typing\n{FINISH_SETUP_AUTOSTART_MARKER}\n{FINISH_SETUP_CONFIG_KEY}{config}\nExec={} {FINISH_SETUP_ARGUMENT} {}\nIcon=wayexpand\nTerminal=false\nNoDisplay=true\nOnlyShowIn=GNOME;\nX-GNOME-Autostart-enabled=true\n",
+        "[Desktop Entry]\nType=Application\nName=Finish WayExpand setup\nComment=Reopens WayExpand once to finish setting up typing\n{FINISH_SETUP_AUTOSTART_MARKER}\n{FINISH_SETUP_CONFIG_KEY}{config}\n{FINISH_SETUP_DIGEST_KEY}{}\nExec={} {FINISH_SETUP_ARGUMENT} {}\nIcon=wayexpand\nTerminal=false\nNoDisplay=true\nOnlyShowIn=GNOME;\nX-GNOME-Autostart-enabled=true\n",
+        identity.digest,
         desktop_exec_quote(&gui),
         desktop_exec_quote(&config)
     );
@@ -534,7 +565,7 @@ fn install_finish_setup_autostart_with(
         }
     }
     before_commit();
-    commit_managed_entry(dir, &temporary, &path, &contents, ops)?;
+    commit_managed_entry(dir, &temporary, &path, &contents, &identity, ops)?;
     fs::File::open(dir)?.sync_all()?;
     Ok(path)
 }
@@ -591,6 +622,7 @@ fn commit_managed_entry(
     temporary: &Path,
     path: &Path,
     contents: &str,
+    identity: &ConfigIdentity,
     ops: EntryFs,
 ) -> std::io::Result<()> {
     let result = (|| {
@@ -604,12 +636,22 @@ fn commit_managed_entry(
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
-            match remove_finish_setup_autostart_with(dir, None, ops, || {}, || {})? {
+            let replaceable = |entry: &str| entry_replaceable_by(entry, identity);
+            match remove_entry_matching(dir, &replaceable, ops, || {}, || {})? {
                 // WayExpand's previous entry was removed: publish again.
                 true => continue,
-                // Not ours: leave it. Gone meanwhile: publish again.
-                false if fs::symlink_metadata(path).is_ok() => return Err(not_managed(path)),
-                false => continue,
+                // Not ours, or another setup's that is still pending: leave
+                // it. Gone meanwhile: publish again.
+                false => match fs::read_to_string(path) {
+                    Ok(entry) if entry.contains(FINISH_SETUP_AUTOSTART_MARKER) => {
+                        return Err(held_by_other_setup(&entry));
+                    }
+                    Ok(_) => return Err(not_managed(path)),
+                    Err(_) if fs::symlink_metadata(path).is_ok() => {
+                        return Err(not_managed(path));
+                    }
+                    Err(_) => continue,
+                },
             }
         }
         Err(std::io::Error::new(
@@ -677,15 +719,53 @@ fn entry_config(entry: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn entry_belongs_to(entry: &str, config: &Path) -> bool {
-    match (entry_config(entry), std::path::absolute(config)) {
-        (Some(entry_config), Ok(config)) => entry_config == config,
+/// Whether a WayExpand-managed `entry` continues the configuration
+/// `identity`. Entries record the configuration's identity digest; one from
+/// before that is matched by resolving the path it names now.
+fn entry_belongs_to_identity(entry: &str, identity: &ConfigIdentity) -> bool {
+    if !entry.contains(FINISH_SETUP_AUTOSTART_MARKER) {
+        return false;
+    }
+    if let Some(digest) = entry
+        .lines()
+        .find_map(|line| line.strip_prefix(FINISH_SETUP_DIGEST_KEY))
+    {
+        return digest == identity.digest;
+    }
+    match entry_config(entry) {
+        Some(entry_config) => ConfigIdentity::of(&entry_config).digest == identity.digest,
         // A WayExpand entry from before entries named their configuration
         // belongs to whichever configuration finds it, so it is not left
         // behind for good.
-        (None, _) => entry.contains(FINISH_SETUP_AUTOSTART_MARKER),
-        _ => false,
+        None => true,
     }
+}
+
+fn entry_belongs_to(entry: &str, config: &Path) -> bool {
+    entry_belongs_to_identity(entry, &ConfigIdentity::of(config))
+}
+
+/// Whether setup for `identity` may replace the managed `entry`. Only one
+/// setup reopens at login at a time, since setups change the shared GNOME
+/// session: another configuration's entry is replaced only once its
+/// continuation is no longer pending (finished, cancelled or expired).
+fn entry_replaceable_by(entry: &str, identity: &ConfigIdentity) -> bool {
+    entry.contains(FINISH_SETUP_AUTOSTART_MARKER)
+        && (entry_belongs_to_identity(entry, identity)
+            || entry_config(entry)
+                .is_none_or(|other| !transaction_pending(&ConfigIdentity::of(&other))))
+}
+
+fn held_by_other_setup(entry: &str) -> std::io::Error {
+    let other = entry_config(entry)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "another configuration".into());
+    std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "setup for {other} is already set to reopen WayExpand at the next login, and only one setup reopens at a time; finish or cancel that one first"
+        ),
+    )
 }
 
 /// Whether WayExpand's login entry is in place for `config`'s setup, so the
@@ -720,9 +800,8 @@ fn remove_finish_setup_autostart_in(dir: &Path, config: Option<&Path>) -> std::i
 /// there, and deleted only if it is the matching WayExpand entry. Anything
 /// else is moved back without replacing a file that appeared meanwhile; if
 /// one did, it is left in place and the moved file keeps its private name,
-/// which the error reports. On a filesystem without no-replace renames the
-/// entry is checked and deleted in place, which cannot rule out a swap in
-/// between.
+/// which the error reports. On a filesystem without no-replace renames
+/// nothing is removed and the error says how to remove the entry by hand.
 fn remove_finish_setup_autostart_with(
     dir: &Path,
     config: Option<&Path>,
@@ -730,11 +809,26 @@ fn remove_finish_setup_autostart_with(
     before_take: impl FnOnce(),
     after_take: impl FnOnce(),
 ) -> std::io::Result<bool> {
-    let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
+    let identity = config.map(ConfigIdentity::of);
     let matches = |entry: &str| {
         entry.contains(FINISH_SETUP_AUTOSTART_MARKER)
-            && config.is_none_or(|config| entry_belongs_to(entry, config))
+            && identity
+                .as_ref()
+                .is_none_or(|identity| entry_belongs_to_identity(entry, identity))
     };
+    remove_entry_matching(dir, &matches, ops, before_take, after_take)
+}
+
+/// As [`remove_finish_setup_autostart_with`], removing the managed entry only
+/// when `matches` accepts it.
+fn remove_entry_matching(
+    dir: &Path,
+    matches: &dyn Fn(&str) -> bool,
+    ops: EntryFs,
+    before_take: impl FnOnce(),
+    after_take: impl FnOnce(),
+) -> std::io::Result<bool> {
+    let path = dir.join(FINISH_SETUP_AUTOSTART_FILE);
     // A quick check, so the usual case of no entry or another
     // configuration's entry touches nothing.
     match fs::read_to_string(&path) {
@@ -1115,7 +1209,9 @@ mod tests {
         ] {
             assert!(install_finish_setup_autostart_in(&dir, Path::new(gui), config).is_err());
         }
-        for config in ["relative.toml", "/home/u/$HOME.toml", "/home/u/a\nb.toml"] {
+        // A relative configuration path is resolved first, so only unsafe
+        // characters are refused.
+        for config in ["/home/u/$HOME.toml", "/home/u/a\nb.toml"] {
             assert!(install_finish_setup_autostart_in(
                 &dir,
                 Path::new("/usr/bin/wayexpand-gui"),
@@ -1218,6 +1314,109 @@ mod tests {
     // Two configurations in one directory each have their own continuation:
     // pausing one is not pending for the other, and the other can neither
     // overwrite nor cancel it. Two links to one file are one configuration.
+    // Every path to one configuration file reaches one continuation and one
+    // login entry: a symbolic link in another directory, a chain of links,
+    // a path with `..`, a relative path.
+    #[test]
+    fn every_path_to_a_configuration_shares_its_continuation_and_entry() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch_dir("resume-aliases");
+        let real_dir = dir.join("config/wayexpand");
+        let elsewhere = dir.join("configs");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(elsewhere.join("sub")).unwrap();
+        let work = real_dir.join("work.toml");
+        fs::write(&work, "").unwrap();
+        let linked = elsewhere.join("work.toml");
+        symlink(&work, &linked).unwrap();
+        let chained = elsewhere.join("chained.toml");
+        symlink(&linked, &chained).unwrap();
+        let dotted = elsewhere.join("sub/../work.toml");
+        let cwd = std::env::current_dir().unwrap();
+        let relative = PathBuf::from("../".repeat(cwd.components().count() - 1))
+            .join(work.strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+        let aliases = [&linked, &chained, &dotted, &relative];
+
+        // One marker, next to the real file, whichever path pauses setup.
+        for alias in aliases {
+            assert_eq!(
+                marker_path(alias),
+                marker_path(&work),
+                "{}",
+                alias.display()
+            );
+        }
+        assert_eq!(
+            marker_path(&linked).parent(),
+            Some(fs::canonicalize(&real_dir).unwrap().as_path())
+        );
+        mark_gnome_ibus_setup_resume(&linked, Some("plan")).unwrap();
+        for path in [&work, &chained, &dotted, &relative] {
+            assert!(
+                gnome_ibus_setup_resume_transaction_pending(path),
+                "{}",
+                path.display()
+            );
+            assert_eq!(gnome_ibus_setup_resume_plan(path).as_deref(), Some("plan"));
+        }
+        assert!(fs::read_dir(&elsewhere).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("setup-resume")));
+        // Cancelling through another path cancels it.
+        clear_gnome_ibus_setup_resume(&chained).unwrap();
+        assert!(!gnome_ibus_setup_resume_marker_present(&work));
+
+        // The login entry: added through a link, recognized and removed
+        // through any path, and it opens the real file.
+        let autostart = dir.join("autostart");
+        let gui = Path::new("/usr/bin/wayexpand-gui");
+        let entry_path = install_finish_setup_autostart_in(&autostart, gui, &linked).unwrap();
+        let entry = fs::read_to_string(&entry_path).unwrap();
+        assert_eq!(entry_config(&entry), Some(fs::canonicalize(&work).unwrap()));
+        for path in [&work, &chained, &dotted, &relative] {
+            assert!(entry_belongs_to(&entry, path), "{}", path.display());
+        }
+        assert!(remove_finish_setup_autostart_in(&autostart, Some(&relative)).unwrap());
+        assert!(!entry_path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // Setups change the shared GNOME session, so only one reopens at login:
+    // a pending setup's entry is not replaced by another configuration's,
+    // while an entry whose setup is no longer pending is.
+    #[test]
+    fn only_one_pending_setup_holds_the_login_entry() {
+        let dir = scratch_dir("autostart-one-setup");
+        let work = dir.join("work.toml");
+        let personal = dir.join("personal.toml");
+        fs::write(&work, "").unwrap();
+        fs::write(&personal, "").unwrap();
+        let autostart = dir.join("autostart");
+        let gui = Path::new("/usr/bin/wayexpand-gui");
+
+        mark_gnome_ibus_setup_resume(&work, None).unwrap();
+        let path = install_finish_setup_autostart_in(&autostart, gui, &work).unwrap();
+        mark_gnome_ibus_setup_resume(&personal, None).unwrap();
+        let error = install_finish_setup_autostart_in(&autostart, gui, &personal).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("work.toml"), "{error}");
+        assert!(entry_belongs_to(&fs::read_to_string(&path).unwrap(), &work));
+        // The same configuration may refresh its own entry.
+        install_finish_setup_autostart_in(&autostart, gui, &work).unwrap();
+        assert!(entry_belongs_to(&fs::read_to_string(&path).unwrap(), &work));
+
+        // Once work's setup is cancelled, its leftover entry gives way.
+        clear_gnome_ibus_setup_resume(&work).unwrap();
+        install_finish_setup_autostart_in(&autostart, gui, &personal).unwrap();
+        let entry = fs::read_to_string(&path).unwrap();
+        assert!(entry_belongs_to(&entry, &personal));
+        assert!(!entry_belongs_to(&entry, &work));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn continuations_are_bound_to_one_configuration() {
         let dir = scratch_dir("resume-per-config");

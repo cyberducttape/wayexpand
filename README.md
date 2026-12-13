@@ -64,7 +64,7 @@ local, offline, no account, no telemetry.
 | Anything else, or to build it yourself | [a source build](#build-from-source), about five minutes |
 
 <!-- generated-install-status:start -->
-**Package availability (audited 2026-12-13):** GitHub experimental-preview release 1.3.7 has prebuilt binaries with checksums (`.tar.gz`, `.deb`, `.rpm`). PPA experimental daily builds for Ubuntu 26.04 (Resolute) (amd64), Ubuntu 26.10 (Stonking) (amd64). PPA packages for Ubuntu 24.04 (Noble) (0.2.0, stale), Ubuntu 22.04 (Jammy) (0.2.0, stale) lag behind; prefer the GitHub release there. Fedora Copr: not published yet. Package availability is separate from desktop certification.
+**Package availability (audited 2026-12-13):** GitHub experimental-preview release 1.3.7 has prebuilt binaries with checksums (`.tar.gz`, `.deb`, `.rpm`). PPA packages for Ubuntu 26.04 (Resolute) (1.3.7 built from 2026-12-08, newer builds failing), Ubuntu 26.10 (Stonking) (1.3.7 built from 2026-12-08, newer builds failing), Ubuntu 24.04 (Noble) (0.2.0 built from 2026-09-16), Ubuntu 22.04 (Jammy) (0.2.0 built from 2026-09-16) lag behind; prefer the GitHub release there. Fedora Copr: not published yet. Package availability is separate from desktop certification.
 <!-- generated-install-status:end -->
 
 This guide follows the current source checkout; published packages may not yet
