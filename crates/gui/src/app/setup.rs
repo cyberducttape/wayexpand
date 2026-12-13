@@ -196,13 +196,20 @@ const CHECKS_REQUIRED_TO_PASS: &[&str] = &["tools", "gnome-session"];
 
 const CHECK_STATES: &[&str] = &["pass", "warn", "fail", "skip", "unknown"];
 
+/// The `ibus status --json` schema this check understands.
+const PREFLIGHT_SCHEMA: u64 = 4;
+
 /// Whether the preflight blocks an unattended finish. It fails closed: the
-/// report must be a GNOME report whose checks are all well formed (a string
-/// id and a known state), the checks in `CHECKS_REQUIRED_TO_PASS` must be
-/// present and passing, and no check outside `CHECKS_SETUP_RESOLVES` may
-/// fail. A missing, empty or malformed report always blocks.
+/// report must use the known schema, be a GNOME report, and have checks that
+/// are all well formed (a string id and a known state) with no id repeated,
+/// since contradictory duplicates could be read differently by different
+/// consumers. The checks in `CHECKS_REQUIRED_TO_PASS` must be present and
+/// passing, and no check outside `CHECKS_SETUP_RESOLVES` may fail. A
+/// missing, empty or malformed report always blocks.
 pub(crate) fn preflight_has_blocking_failure(report: &serde_json::Value) -> bool {
-    if report.get("desktop").and_then(serde_json::Value::as_str) != Some("gnome") {
+    if report.get("schema").and_then(serde_json::Value::as_u64) != Some(PREFLIGHT_SCHEMA)
+        || report.get("desktop").and_then(serde_json::Value::as_str) != Some("gnome")
+    {
         return true;
     }
     let Some(checks) = report.get("checks").and_then(serde_json::Value::as_array) else {
@@ -213,7 +220,11 @@ pub(crate) fn preflight_has_blocking_failure(report: &serde_json::Value) -> bool
         let id = check.get("id").and_then(serde_json::Value::as_str);
         let state = check.get("state").and_then(serde_json::Value::as_str);
         match (id, state) {
-            (Some(id), Some(state)) if CHECK_STATES.contains(&state) => parsed.push((id, state)),
+            (Some(id), Some(state))
+                if CHECK_STATES.contains(&state) && !parsed.iter().any(|(seen, _)| *seen == id) =>
+            {
+                parsed.push((id, state))
+            }
             _ => return true,
         }
     }
@@ -4133,8 +4144,7 @@ mod tests {
 
     #[test]
     fn only_failures_setup_cannot_fix_block_an_unreviewed_finish() {
-        let report =
-            |checks: serde_json::Value| serde_json::json!({ "desktop": "gnome", "checks": checks });
+        let report = |checks: serde_json::Value| serde_json::json!({ "schema": 4, "desktop": "gnome", "checks": checks });
         let with = |extra: serde_json::Value| {
             let mut checks = vec![
                 serde_json::json!({"id": "tools", "state": "pass"}),
@@ -4201,6 +4211,23 @@ mod tests {
         assert!(preflight_has_blocking_failure(&with(
             serde_json::json!({"id": "engine"})
         )));
+        // A repeated id, even with agreeing states, is malformed.
+        assert!(preflight_has_blocking_failure(&with(
+            serde_json::json!({"id": "tools", "state": "pass"})
+        )));
+        assert!(preflight_has_blocking_failure(&with(
+            serde_json::json!({"id": "tools", "state": "fail"})
+        )));
+        // A schema this GUI does not know, or none, is not trusted.
+        for schema in [
+            serde_json::json!(5),
+            serde_json::json!(null),
+            serde_json::json!("4"),
+        ] {
+            let mut report = with(serde_json::json!({"id": "engine", "state": "pass"}));
+            report["schema"] = schema.clone();
+            assert!(preflight_has_blocking_failure(&report), "{schema}");
+        }
         // A report from another desktop never finishes a GNOME setup unattended.
         let mut kde = with(serde_json::json!({"id": "engine", "state": "pass"}));
         kde["desktop"] = "kde-wayland".into();

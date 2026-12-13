@@ -4,6 +4,28 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fix the Ubuntu PPA build (WX-1213-08). Since 8 December the publisher's
+  `git fetch` and `git push` ran in the project checkout instead of the
+  vendored publication tree, so every sync pushed GitHub main to
+  `launchpad-vendored` and Launchpad stopped at `debian/rules clean` with
+  "missing or invalid build revision". The PPA kept serving the 8 December
+  1.3.7 snapshot. The workflow test now publishes to a local repository and
+  checks the branch carries `vendor/` and the revision stamp.
+- GNOME setup continuations are bound to one configuration (WX-1213-07).
+  The marker was shared by every configuration in a directory, so pausing
+  setup for `work.toml` showed as pending for `personal.toml`, and
+  cancelling one cleared the other. Each configuration now has its own
+  marker, named after and recording a SHA-256 of the configuration file's
+  resolved path. Markers from earlier versions are not resumed.
+- On a filesystem without no-replace renames, the one-time login entry is
+  not added, and an existing one is left in place with instructions,
+  instead of being checked and deleted in a way that could remove a file
+  swapped in meanwhile (WX-1213-09). The GUI shows when it could not remove
+  the entry.
+- The unattended-finish preflight check also rejects repeated check ids and
+  report schemas other than the current one (WX-1213-14).
+- README and packaging docs: package availability refreshed for the 1.3.7
+  release (WX-1213-15).
 - The one-time GNOME login entry now reopens WayExpand with the
   configuration whose setup paused, so a custom configuration is resumed
   instead of the default one. Finishing, cancelling or opening another

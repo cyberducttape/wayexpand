@@ -278,9 +278,14 @@ result in the affected application.
 If setup installed the Shell extension and asked for a logout/login, its
 continuation is valid only in a GNOME Wayland session and expires after 14
 days. On another desktop, ordinary `wayexpand setup` uses that desktop's
-normal backend recommendation and leaves the continuation untouched. To
-discard an abandoned or unsupported continuation, run
-`wayexpand setup --cancel-resume`.
+normal backend recommendation and leaves the continuation untouched. Each
+configuration has its own continuation, recorded next to it and bound to
+the configuration file (with symbolic links resolved), so pausing,
+finishing or cancelling setup for one configuration does not affect
+another in the same directory. To discard an abandoned or unsupported
+continuation, run `wayexpand setup --cancel-resume`. A continuation saved
+by an earlier version, which all configurations in a directory shared, is
+not resumed; run setup again.
 
 While the continuation is pending, setup also writes a one-time login entry,
 `~/.config/autostart/wayexpand-finish-setup.desktop`, which runs
@@ -298,9 +303,10 @@ name and checked, so a file with that name that it did not write is not
 replaced or deleted. If another program writes there while WayExpand is
 putting a file back, the newer file stays and the error says where the
 older one was kept. On a home filesystem without hard links the entry is
-created directly; without no-replace renames it is checked and deleted in
-place, which cannot rule out a swap in between. If the entry cannot be
-written at all, setup says so: after logging back in, open WayExpand and
+created directly. On one without no-replace renames no entry is added,
+because it could not be removed safely; an entry already there is left in
+place, and WayExpand says so and how to delete it by hand. If the entry
+cannot be written, setup says so: after logging back in, open WayExpand and
 choose **Finish setup**. Only the first pause
 of a continuation adds it: if setup pauses again after a login, open WayExpand
 and choose **Finish setup**, and run `wayexpand doctor --gnome` to see why

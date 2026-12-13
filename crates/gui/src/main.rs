@@ -1590,6 +1590,7 @@ fn main() -> Result<()> {
     }
     let finish_setup = env::args().nth(1).as_deref() == Some(wayexpand_core::FINISH_SETUP_ARGUMENT);
     let path = config_path_argument(env::args().nth(if finish_setup { 2 } else { 1 }))?;
+    let mut login_entry_error = None;
     if finish_setup {
         // One-shot: remove the login entry before anything can fail, so even
         // a library that opens the recovery screen is not reopened at every
@@ -1598,6 +1599,7 @@ fn main() -> Result<()> {
         // This is the only removal on this path.
         if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&path) {
             eprintln!("could not remove the one-time WayExpand login entry: {error}");
+            login_entry_error = Some(error.to_string());
         }
     }
     // A library that fails to load opens a recovery screen instead of
@@ -1614,6 +1616,11 @@ fn main() -> Result<()> {
     app.ensure_onboarding_test_snippet();
     app.check_unverified_route_trial();
     app.prepare_finish_setup_launch(finish_setup);
+    if let Some(error) = login_entry_error {
+        // Left in place, the entry reopens WayExpand at every login: say so
+        // and how to remove it.
+        app.status = Status::warning(app.strings.login_entry_not_removed(&error));
+    }
     if app.runtime_unavailable {
         app.status = Status::error(app.strings.background_runtime_unavailable(
             app.clipboard_fallback_allowed(),
