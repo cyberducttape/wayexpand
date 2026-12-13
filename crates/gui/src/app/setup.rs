@@ -13,6 +13,31 @@ use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
 const MAX_SETUP_OUTPUT_BYTES: usize = 128 * 1024;
 const SETUP_OUTPUT_READS_PER_DRAIN: usize = 64;
 
+/// What the upgrade check says about the GNOME Shell extension build that
+/// Shell is running, from `gnome_extension_runtime.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpgradeGnomeExtension {
+    /// Running the installed build, or not a GNOME session.
+    Current,
+    /// Shell still runs the previous build until the next login.
+    LogoutRequired,
+    /// The running build could not be read.
+    Unknown,
+}
+
+pub(crate) fn upgrade_gnome_extension_state(report: &serde_json::Value) -> UpgradeGnomeExtension {
+    match report
+        .get("gnome_extension_runtime")
+        .and_then(|runtime| runtime.get("state"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("current" | "not_gnome") => UpgradeGnomeExtension::Current,
+        Some("logout_required") => UpgradeGnomeExtension::LogoutRequired,
+        // A missing or unrecognized state is never reported as current.
+        _ => UpgradeGnomeExtension::Unknown,
+    }
+}
+
 fn copyable_ibus_package_command(fix: &str) -> Option<&'static str> {
     let command = fix
         .strip_prefix("Install IBus with: `")?
@@ -455,6 +480,11 @@ pub(crate) fn setup_failure_offers_recovery(report: &str) -> bool {
                 | "Recovery action: Available; safely check and finish any recorded rollback."
         )
     })
+}
+
+/// GNOME rollback left input sources for the user to finish restoring.
+pub(crate) fn setup_failure_offers_keyboard_settings(report: &str) -> bool {
+    report.contains(wayexpand_core::GNOME_INPUT_SOURCE_MANUAL_RECOVERY_ID)
 }
 
 pub(crate) fn setup_failure_offers_quarantine(report: &str) -> bool {
@@ -1152,11 +1182,75 @@ impl GuiApp {
             }
             Some("none") => {
                 self.refresh_diagnostics(false);
-                Status::success(self.strings.upgrade_build_current())
+                match upgrade_gnome_extension_state(&report) {
+                    UpgradeGnomeExtension::Current => {
+                        Status::success(self.strings.upgrade_build_current())
+                    }
+                    UpgradeGnomeExtension::LogoutRequired => {
+                        self.upgrade_logout_prompt_open = true;
+                        Status::warning(self.strings.upgrade_gnome_logout_required())
+                    }
+                    UpgradeGnomeExtension::Unknown => {
+                        self.diagnostics_open = true;
+                        Status::warning(self.strings.upgrade_gnome_extension_unknown())
+                    }
+                }
             }
             _ => {
                 self.diagnostics_open = true;
                 Status::warning(self.strings.upgrade_check_unreadable())
+            }
+        }
+    }
+
+    /// After an upgrade, GNOME Shell keeps running the previous extension
+    /// build until the next login. Offer the logout, or let the user
+    /// postpone it; expansion keeps working meanwhile.
+    pub(crate) fn render_upgrade_logout_prompt(&mut self, ctx: &egui::Context) {
+        if !self.upgrade_logout_prompt_open {
+            return;
+        }
+        egui::Modal::new(egui::Id::new("upgrade_gnome_logout")).show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.heading(self.strings.upgrade_gnome_logout_title());
+            ui.add_space(6.0);
+            ui.label(self.strings.upgrade_gnome_logout_body());
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let palette = Palette::for_pack(self.colorpack, self.dark_mode);
+                if theme::primary_button(ui, &palette, self.strings.upgrade_gnome_logout_now())
+                    .clicked()
+                {
+                    self.upgrade_logout_prompt_open = false;
+                    self.request_gnome_logout();
+                }
+                if ui
+                    .button(self.strings.upgrade_gnome_logout_later())
+                    .clicked()
+                {
+                    self.upgrade_logout_prompt_open = false;
+                }
+            });
+        });
+    }
+
+    /// Ask GNOME to log out. `gnome-session-quit` shows GNOME's own
+    /// confirmation, so unsaved work elsewhere is never closed silently.
+    fn request_gnome_logout(&mut self) {
+        match std::process::Command::new("gnome-session-quit")
+            .arg("--logout")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(_) => {
+                self.status = Status::warning(self.strings.upgrade_gnome_logout_unavailable())
             }
         }
     }
@@ -3199,6 +3293,46 @@ mod tests {
             super::current_guided_setup_backend(Some(true), &status, None, false),
             None
         );
+    }
+
+    #[test]
+    fn upgrade_check_distinguishes_a_pending_gnome_logout() {
+        let state = |value: serde_json::Value| upgrade_gnome_extension_state(&value);
+        assert_eq!(
+            state(serde_json::json!({"gnome_extension_runtime": {"state": "current"}})),
+            UpgradeGnomeExtension::Current
+        );
+        assert_eq!(
+            state(serde_json::json!({"gnome_extension_runtime": {"state": "not_gnome"}})),
+            UpgradeGnomeExtension::Current
+        );
+        assert_eq!(
+            state(
+                serde_json::json!({"gnome_extension_runtime": {"state": "logout_required", "live": "a", "bundled": "b"}})
+            ),
+            UpgradeGnomeExtension::LogoutRequired
+        );
+        assert_eq!(
+            state(serde_json::json!({"gnome_extension_runtime": {"state": "unknown"}})),
+            UpgradeGnomeExtension::Unknown
+        );
+        // Never call a report current when it does not say so.
+        assert_eq!(state(serde_json::json!({})), UpgradeGnomeExtension::Unknown);
+        assert_eq!(
+            state(serde_json::json!({"gnome_extension_runtime": {"state": "newer-state"}})),
+            UpgradeGnomeExtension::Unknown
+        );
+    }
+
+    #[test]
+    fn manual_gnome_rollback_offers_keyboard_settings() {
+        assert!(setup_failure_offers_keyboard_settings(&format!(
+            "Error: could not switch back to English (US): reloaded; [{}] to finish by hand, first switch to English (US)",
+            wayexpand_core::GNOME_INPUT_SOURCE_MANUAL_RECOVERY_ID
+        )));
+        assert!(!setup_failure_offers_keyboard_settings(
+            "Error: setup failed"
+        ));
     }
 
     #[test]

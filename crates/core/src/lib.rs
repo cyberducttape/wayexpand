@@ -3,6 +3,10 @@
 /// Version of the daemon's stable key/value control-socket status contract.
 /// Increment when a consumer must distinguish a newer required field set.
 pub const CONTROL_STATUS_SCHEMA: u32 = 45;
+/// Stable problem ID in GNOME rollback messages that ask the user to finish
+/// restoring input sources by hand; front ends offer to open the keyboard
+/// settings when they see it, without parsing the instructions.
+pub const GNOME_INPUT_SOURCE_MANUAL_RECOVERY_ID: &str = "WX-GNOME-INPUT-SOURCE-MANUAL-001";
 
 pub use limits::{CommandLimits, COMMAND_LIMITS, CONTROL_MAX_RESPONSE_BYTES};
 pub use wayexpand_process_supervisor::containment_mode as command_containment_mode;
