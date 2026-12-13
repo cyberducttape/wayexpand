@@ -168,11 +168,27 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
     // login. Expansion keeps working meanwhile; setup and repair refuse to
     // switch GNOME input sources through the old build.
     let gnome_bundled = wayexpand_backend_gnome_window::bundled_extension_build_identity();
-    let gnome_live = (wayexpand_backend_ibus::chain::IbusDesktop::detect()
-        == wayexpand_backend_ibus::chain::IbusDesktop::Gnome)
+    let gnome_session = wayexpand_backend_ibus::chain::IbusDesktop::detect()
+        == wayexpand_backend_ibus::chain::IbusDesktop::Gnome;
+    let gnome_installed = gnome_session
+        .then(crate::gnome_extension::installed_build_identity)
+        .flatten();
+    // Only ask Shell for its loaded build when a copy is installed: without
+    // one there is nothing an upgrade could leave stale.
+    let gnome_live = gnome_installed
+        .is_some()
         .then(wayexpand_backend_gnome_window::extension_build_identity);
     let gnome_extension_state = gnome_extension_upgrade_state(
-        gnome_live.as_ref().map(|live| live.as_deref().ok()),
+        gnome_session.then(|| GnomeExtensionReading {
+            installed: gnome_installed.as_ref().map(Option::as_deref),
+            live: match &gnome_live {
+                Some(Ok(identity)) => LiveBuild::Running(identity),
+                Some(Err(
+                    wayexpand_backend_gnome_window::GnomeWindowError::BuildIdentityUnavailable,
+                )) => LiveBuild::NotLoaded,
+                _ => LiveBuild::Unreadable,
+            },
+        }),
         &gnome_bundled,
     );
     let stale_ibus_processes = crate::setup_ibus::stale_engine_processes();
@@ -214,6 +230,7 @@ pub(crate) fn upgrade_command(args: Args) -> Result<()> {
         "ibus_shared_engine_outdated":shared_ibus_engine_outdated,
         "gnome_extension_runtime":{
             "state":gnome_extension_state,
+            "installed":gnome_installed.as_ref().and_then(Option::as_deref),
             "live":gnome_live.as_ref().and_then(|live| live.as_ref().ok()),
             "bundled":gnome_bundled,
         },
@@ -541,22 +558,58 @@ fn upgrade_check_runtime_action(
     }
 }
 
-/// Whether GNOME Shell runs the extension build this installation bundles:
-/// `not_gnome` (no GNOME session; `live` is `None`), `current`,
-/// `logout_required` (Shell still has another build loaded), or `unknown`
-/// (its build could not be read; `live` is `Some(None)`).
-fn gnome_extension_upgrade_state(live: Option<Option<&str>>, bundled: &str) -> &'static str {
-    match live {
-        None => "not_gnome",
-        Some(Some(live)) if live == bundled => "current",
-        Some(Some(_)) => "logout_required",
-        Some(None) => "unknown",
+/// What GNOME Shell reported about the extension build it has loaded.
+#[derive(Debug, Clone, Copy)]
+enum LiveBuild<'a> {
+    Running(&'a str),
+    /// Shell runs, but exposes no WayExpand extension: it is disabled or
+    /// was not loaded this session.
+    NotLoaded,
+    /// The loaded build could not be read.
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GnomeExtensionReading<'a> {
+    /// The copy Shell loads at login, as from
+    /// [`crate::gnome_extension::installed_build_identity`].
+    installed: Option<Option<&'a str>>,
+    live: LiveBuild<'a>,
+}
+
+/// Whether the upgrade is finished for the GNOME Shell extension:
+/// `not_gnome` (no GNOME session); `not_installed` (no copy, so nothing to
+/// update); `update_required` (the installed copy is not the bundled build,
+/// so a login alone would load the old one again: run `wayexpand setup`);
+/// `logout_required` (the bundled build is installed but Shell still has
+/// another loaded); `not_in_use` (installed and current, but Shell has not
+/// loaded it, so the upgrade leaves nothing stale); `current`; or
+/// `unknown` (Shell's loaded build could not be read).
+fn gnome_extension_upgrade_state(
+    reading: Option<GnomeExtensionReading>,
+    bundled: &str,
+) -> &'static str {
+    let Some(reading) = reading else {
+        return "not_gnome";
+    };
+    match reading.installed {
+        None => "not_installed",
+        Some(installed) if installed != Some(bundled) => "update_required",
+        Some(_) => match reading.live {
+            LiveBuild::Running(live) if live == bundled => "current",
+            LiveBuild::Running(_) => "logout_required",
+            LiveBuild::NotLoaded => "not_in_use",
+            LiveBuild::Unreadable => "unknown",
+        },
     }
 }
 
 fn gnome_extension_upgrade_text(state: &str) -> Option<&'static str> {
     match state {
         "current" => Some("running the installed build"),
+        "update_required" => Some(
+            "the installed copy is not this release's build, so logging out alone would load the old one again; run `wayexpand setup` to update it",
+        ),
         "logout_required" => Some(
             "GNOME Shell still runs the previous build. Log out of GNOME and back in to load the installed one; expansion keeps working until then, but setup and repair will not switch GNOME input sources through the old build",
         ),
@@ -753,7 +806,7 @@ mod tests {
         active_managed_daemon_service, gnome_extension_upgrade_state, gnome_extension_upgrade_text,
         match_executable_paths, upgrade_check_runtime_action, upgrade_check_runtime_action_text,
         upgrade_health_failure, upgrade_mutation_cli_identity_is_valid,
-        upgrade_status_invoker_action,
+        upgrade_status_invoker_action, GnomeExtensionReading, LiveBuild,
     };
 
     // WE-1211-46: an upgrade that changed the GNOME extension (any change
@@ -761,23 +814,67 @@ mod tests {
     // the logout it needs, and says expansion keeps working until then.
     #[test]
     fn upgrade_check_reports_a_gnome_extension_awaiting_login() {
+        let state = |installed, live| {
+            gnome_extension_upgrade_state(
+                Some(GnomeExtensionReading { installed, live }),
+                "sha256:new",
+            )
+        };
+        let new = Some(Some("sha256:new"));
         assert_eq!(
             gnome_extension_upgrade_state(None, "sha256:new"),
             "not_gnome"
         );
-        assert_eq!(
-            gnome_extension_upgrade_state(Some(Some("sha256:new")), "sha256:new"),
-            "current"
-        );
-        let stale = gnome_extension_upgrade_state(Some(Some("sha256:old")), "sha256:new");
+        assert_eq!(state(new, LiveBuild::Running("sha256:new")), "current");
+        let stale = state(new, LiveBuild::Running("sha256:old"));
         assert_eq!(stale, "logout_required");
         let text = gnome_extension_upgrade_text(stale).unwrap();
         assert!(text.contains("Log out") && text.contains("expansion keeps working"));
-        assert_eq!(
-            gnome_extension_upgrade_state(Some(None), "sha256:new"),
-            "unknown"
-        );
+        assert_eq!(state(new, LiveBuild::Unreadable), "unknown");
         assert!(gnome_extension_upgrade_text("not_gnome").is_none());
+    }
+
+    // A GNOME user who never installed or enabled the extension is not told
+    // about a problem on every check.
+    #[test]
+    fn upgrade_check_is_quiet_without_an_extension_in_use() {
+        let state = |installed, live| {
+            gnome_extension_upgrade_state(
+                Some(GnomeExtensionReading { installed, live }),
+                "sha256:new",
+            )
+        };
+        assert_eq!(state(None, LiveBuild::NotLoaded), "not_installed");
+        assert_eq!(state(None, LiveBuild::Unreadable), "not_installed");
+        assert_eq!(
+            state(Some(Some("sha256:new")), LiveBuild::NotLoaded),
+            "not_in_use"
+        );
+        assert!(gnome_extension_upgrade_text("not_installed").is_none());
+        assert!(gnome_extension_upgrade_text("not_in_use").is_none());
+    }
+
+    // A package upgrade does not refresh the per-user copy setup installed:
+    // logging out would load the old copy again, so setup must update it.
+    #[test]
+    fn upgrade_check_asks_for_setup_when_the_installed_copy_is_old() {
+        let state = |installed, live| {
+            gnome_extension_upgrade_state(
+                Some(GnomeExtensionReading { installed, live }),
+                "sha256:new",
+            )
+        };
+        for live in [
+            LiveBuild::Running("sha256:old"),
+            LiveBuild::Running("sha256:new"),
+            LiveBuild::NotLoaded,
+            LiveBuild::Unreadable,
+        ] {
+            assert_eq!(state(Some(Some("sha256:old")), live), "update_required");
+            assert_eq!(state(Some(None), live), "update_required");
+        }
+        let text = gnome_extension_upgrade_text("update_required").unwrap();
+        assert!(text.contains("wayexpand setup"), "{text}");
     }
 
     #[test]

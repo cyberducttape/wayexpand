@@ -282,6 +282,40 @@ normal backend recommendation and leaves the continuation untouched. To
 discard an abandoned or unsupported continuation, run
 `wayexpand setup --cancel-resume`.
 
+While the continuation is pending, setup also writes a one-time login entry,
+`~/.config/autostart/wayexpand-finish-setup.desktop`, which runs
+`wayexpand-gui --finish-setup CONFIG` in GNOME sessions only, with the
+absolute path of the configuration whose setup paused, so a custom
+configuration is the one resumed. WayExpand removes the entry when it starts
+from it, and when that configuration's setup finishes or its continuation is
+cancelled, so it never starts WayExpand at every login. Finishing or
+cancelling another configuration's setup leaves the entry alone. Paths that
+would need escaping in a desktop entry (control characters, `"`, `` ` ``,
+`$` or `\`) are not written; setup then asks you to reopen WayExpand
+yourself. WayExpand writes the entry only with operations that fail when a
+file is already there, and deletes only an entry it has moved to a private
+name and checked, so a file with that name that it did not write is not
+replaced or deleted. If another program writes there while WayExpand is
+putting a file back, the newer file stays and the error says where the
+older one was kept. On a home filesystem without hard links the entry is
+created directly; without no-replace renames it is checked and deleted in
+place, which cannot rule out a swap in between. If the entry cannot be
+written at all, setup says so: after logging back in, open WayExpand and
+choose **Finish setup**. Only the first pause
+of a continuation adds it: if setup pauses again after a login, open WayExpand
+and choose **Finish setup**, and run `wayexpand doctor --gnome` to see why
+GNOME has not loaded the extension. The GUI's logout card has a
+**Continue setup automatically after login** checkbox that adds or removes the
+entry. Launched this way, the GUI continues setup without another click only
+when the replacement consent was already saved, the setup plan recorded
+when setup paused (the IBus route, the `compatibility_mode`, any
+`--terminals` or `--evdev-apps` coverage, and the exact WayExpand build) matches
+what it would run now, no administrator step is needed, and the setup check finds no problem that setup cannot fix by itself
+(such as IBus having been uninstalled meanwhile); otherwise it shows the
+review with the new problem. If GNOME does not start logging out when you
+choose **Log out now**, WayExpand says so; log out from the system menu
+instead.
+
 ### WX-PORTAL-001
 
 **Portal authorization required.**

@@ -2760,9 +2760,7 @@ impl GuiApp {
                 ] {
                     ui.label(format!("✓ {item}"));
                 }
-                if wayexpand_backend_selection::Compositor::detect()
-                    == wayexpand_backend_selection::Compositor::Gnome
-                {
+                if self.compositor == wayexpand_backend_selection::Compositor::Gnome {
                     ui.label(format!(
                         "✓ {}",
                         self.strings.dg_gnome_shell_ibus_and_extension_readiness()

@@ -4,6 +4,58 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The one-time GNOME login entry now reopens WayExpand with the
+  configuration whose setup paused, so a custom configuration is resumed
+  instead of the default one. Finishing, cancelling or opening another
+  configuration leaves its entry alone. Paths that would need escaping in a
+  desktop entry are refused (WX-1212-01). The entry is published only with operations
+  that fail when a file exists (a hard link, or an exclusive create where
+  the filesystem has no hard links), and removal moves whatever is there to
+  a private name and deletes it only if it is the matching WayExpand
+  entry, putting anything else back without replacing a newer file. A
+  launch from the entry removes only its own configuration's entry, once.
+- Finishing a paused setup after login skips the review only when the plan
+  recorded with the pause (IBus route, `compatibility_mode`, `--terminals` /
+  `--evdev-apps` coverage and exact build: version and commit, versioned
+  format) matches what it would run and the setup check shows no problem setup cannot
+  fix by itself; otherwise the review opens and names it (WX-1212-03). The
+  check fails closed: a report that is not a GNOME report, is empty or
+  malformed, has an unknown state, or lacks passing `tools` and
+  `gnome-session` checks always shows the review. A build without a known
+  commit never skips it.
+- **Log out now** reports when `gnome-session-quit` fails and says how to
+  log out from the system menu (WX-1212-04).
+- IBus checks carry a typed `remediation`; `install_package` is read from it
+  instead of comparing the human-readable fix text (WX-1212-05).
+- The GUI detects the compositor once at start, and its tests pin it, so they
+  give the same results under GNOME, KDE, Sway or headless CI (WX-1212-06).
+- `wayexpand upgrade --check` on GNOME reports `not_installed` or
+  `not_in_use` instead of `unknown` when no WayExpand extension is installed
+  or loaded, and `update_required` (run `wayexpand setup`) when the
+  installed per-user copy is an older build than the package bundles, which
+  a logout alone would load again. In the GUI, **Check again** while
+  another task runs keeps the review's findings instead of clearing them.
+- `wayexpand ibus status --json` (and the IBus route in `doctor --json`)
+  adds `install_package` to a failed `tools` check when the fix is
+  installing `ibus`: the package manager, package and exact command. The
+  GUI reads it instead of parsing the human-readable `fix`, offers
+  **Check again** next to the copy button, and re-runs the setup checks by
+  itself when you return to the window after copying the command.
+- First-time GNOME setup no longer stalls at the required logout. When setup
+  pauses so GNOME can load the WayExpand extension, the GUI shows a
+  **Log out now** card instead of a setup failure report, and a one-time login
+  entry reopens WayExpand after the next login to finish. The card's
+  **Continue setup automatically after login** checkbox controls the entry,
+  and **Remind me later** hides the card for now. The entry runs only in GNOME
+  sessions, is added only for the first pause of a continuation, and is
+  removed as soon as WayExpand opens (even on the recovery screen), setup
+  finishes, or the continuation is cancelled. Only setup's exact pause line
+  shows the logout card; a failure that merely suggests logging out still
+  shows its report. Finishing skips the review dialog only
+  when replacement consent was already saved before the logout and no
+  administrator step is needed. The resume card, logout message and
+  replacement-consent checkbox use plainer wording in English, German and
+  Indonesian.
 - GNOME rollback now reads the extension's user-switch counter before it
   checks the active source, and Shell enforces that counter on the
   activation, so a layout switch made at any moment after the check is kept.

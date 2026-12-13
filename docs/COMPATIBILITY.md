@@ -340,7 +340,12 @@ verified rather than merely free of hard failures.
   `engine`, GNOME session/source checks, `field-input`, `surrounding-text`,
   and `target-insertion`),
   `title`, `state` (`pass`, `warn`, `fail`, `unknown`, or `skip`), `detail`,
-  `problem_id` (stable diagnostic ID or null), and `fix` (string or null).
+  `problem_id` (stable diagnostic ID or null), `fix` (string or null), and
+  `install_package` (object or null; additive). `install_package` is set only
+  on a failed `tools` check whose fix is installing the missing `ibus`
+  command on a recognized distribution: `manager` (`apt`, `dnf`, `pacman`, or
+  `zypper`), `package` (`ibus`), and `command` (the exact command line).
+  Consumers should act on this object rather than parse `fix`.
   Component registration failures use `WX-IBUS-001`, an unselected engine
   uses `WX-IBUS-002`, replacement refusal uses `WX-POLICY-001`, conflicting
   Plasma Wayland toolkit overrides use `WX-IBUS-TOOLKIT-001`, an unavailable KWin IBus

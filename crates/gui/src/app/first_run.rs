@@ -696,6 +696,63 @@ impl GuiApp {
         }
     }
 
+    /// The login entry that reopens WayExpand after a GNOME setup logout is
+    /// one-shot. A launch from it already removed it in `main`; any other
+    /// launch removes this configuration's entry when it has no pending
+    /// setup, so WayExpand never keeps starting at every login. An entry
+    /// continuing another configuration's setup is kept.
+    pub(crate) fn prepare_finish_setup_launch(&mut self, launched_by_login_entry: bool) {
+        if !launched_by_login_entry && !self.gnome_setup_resume_pending {
+            if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&self.path) {
+                eprintln!("could not remove the one-time WayExpand login entry: {error}");
+            }
+        }
+        self.finish_setup_on_launch = launched_by_login_entry && self.gnome_setup_resume_pending;
+    }
+
+    /// Continue the paused setup the user already started, once, as soon as
+    /// no other task is running. Guided setup still stops and asks for any
+    /// consent or administrator approval it has not been given.
+    pub(crate) fn continue_finish_setup_launch(&mut self) {
+        if !self.finish_setup_on_launch || self.setup_task.is_some() {
+            return;
+        }
+        self.finish_setup_on_launch = false;
+        if self.gnome_setup_resume_pending {
+            self.finish_paused_setup();
+        }
+    }
+
+    /// Continue a setup paused for logout. Everything approved before the
+    /// logout is reused; guided setup asks only for what is still missing.
+    pub(crate) fn finish_paused_setup(&mut self) {
+        self.logout_to_finish_setup = false;
+        self.finish_paused_setup_requested = true;
+        self.start_guided_setup();
+        if self.setup_task.is_none() {
+            self.finish_paused_setup_requested = false;
+        }
+    }
+
+    /// The user's explicit choice on the logout card: reopen WayExpand once
+    /// after the next login to finish, or not.
+    fn set_finish_setup_reopen(&mut self, reopen: bool) {
+        let result = if reopen {
+            std::env::current_exe().and_then(|gui| {
+                wayexpand_core::install_finish_setup_autostart(
+                    &wayexpand_core::stable_gui_executable(&gui),
+                    &self.path,
+                )
+                .map(drop)
+            })
+        } else {
+            wayexpand_core::remove_finish_setup_autostart_for(&self.path).map(drop)
+        };
+        if result.is_err() {
+            self.status = Status::warning(self.strings.logout_to_finish_auto_failed());
+        }
+    }
+
     fn cancel_gnome_setup_resume(&mut self) {
         self.start_cli_task(
             vec!["setup".into(), "--cancel-resume".into()],
@@ -765,8 +822,7 @@ impl GuiApp {
         let terminal_only_daemon =
             daemon_running && super::next_step::terminal_route_is_scoped(&self.daemon_status);
         let gnome_ibus = uses_gnome_ibus_route_with_scope(
-            wayexpand_backend_selection::Compositor::detect()
-                == wayexpand_backend_selection::Compositor::Gnome
+            self.compositor == wayexpand_backend_selection::Compositor::Gnome
                 || self.ibus_route.as_ref().is_some_and(|report| {
                     report.desktop == wayexpand_backend_ibus::chain::IbusDesktop::Gnome
                 }),
@@ -788,8 +844,7 @@ impl GuiApp {
             runtime::status_field(&self.daemon_status, "source").as_deref(),
             terminal_only_daemon,
         );
-        let kde_ibus = wayexpand_backend_selection::Compositor::detect()
-            == wayexpand_backend_selection::Compositor::KdePlasma
+        let kde_ibus = self.compositor == wayexpand_backend_selection::Compositor::KdePlasma
             && terminal_only_daemon
             && (self.ibus_active
                 || self.ibus_route.as_ref().is_some_and(|report| {
@@ -1095,20 +1150,41 @@ impl GuiApp {
                     );
                 });
                 ui.add_space(if compact_first_run { 8.0 } else { 14.0 });
-                if self.gnome_setup_resume_pending {
+                let resume_card_visible =
+                    self.gnome_setup_resume_pending && !self.resume_card_postponed;
+                if resume_card_visible && self.logout_to_finish_setup {
                     theme::card(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.colored_label(palette.warning, self.strings.gnome_resume_title());
-                        ui.label(self.strings.gnome_resume_body());
+                        ui.label(
+                            RichText::new(self.strings.logout_to_finish_title())
+                                .strong()
+                                .color(palette.accent),
+                        );
+                        let mut reopen =
+                            wayexpand_core::finish_setup_autostart_installed_for(&self.path);
+                        ui.label(if reopen {
+                            self.strings.logout_to_finish_body_reopens()
+                        } else {
+                            self.strings.logout_to_finish_body_manual()
+                        });
+                        if ui
+                            .checkbox(&mut reopen, self.strings.logout_to_finish_auto_checkbox())
+                            .changed()
+                        {
+                            self.set_finish_setup_reopen(reopen);
+                        }
                         ui.horizontal_wrapped(|ui| {
                             if theme::primary_button(
                                 ui,
                                 palette,
-                                self.strings.gnome_resume_button(),
+                                self.strings.logout_to_finish_button(),
                             )
                             .clicked()
                             {
-                                self.start_guided_setup();
+                                self.request_gnome_logout();
+                            }
+                            if ui.button(self.strings.logout_to_finish_later()).clicked() {
+                                self.resume_card_postponed = true;
                             }
                             if ui
                                 .button(self.strings.gnome_resume_cancel_button())
@@ -1119,7 +1195,41 @@ impl GuiApp {
                         });
                     });
                     ui.add_space(10.0);
-                } else if gnome_resume_marker_present {
+                } else if resume_card_visible {
+                    theme::card(ui, palette, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(self.strings.gnome_resume_title())
+                                .strong()
+                                .color(palette.accent),
+                        );
+                        ui.label(self.strings.gnome_resume_body());
+                        ui.horizontal_wrapped(|ui| {
+                            if theme::primary_button(
+                                ui,
+                                palette,
+                                self.strings.gnome_resume_button(),
+                            )
+                            .clicked()
+                            {
+                                self.finish_paused_setup();
+                            }
+                            if ui.button(self.strings.logout_to_finish_button()).clicked() {
+                                self.request_gnome_logout();
+                            }
+                            if ui.button(self.strings.logout_to_finish_later()).clicked() {
+                                self.resume_card_postponed = true;
+                            }
+                            if ui
+                                .button(self.strings.gnome_resume_cancel_button())
+                                .clicked()
+                            {
+                                self.cancel_gnome_setup_resume();
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                } else if gnome_resume_marker_present && !self.gnome_setup_resume_pending {
                     theme::card(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
                         ui.colored_label(palette.warning, self.strings.gnome_resume_stale_title());
@@ -1896,9 +2006,7 @@ impl GuiApp {
                 // of the first working action, especially in a short window.
                 theme::card(ui, palette, |ui| {
                     ui.set_width(ui.available_width());
-                    if wayexpand_backend_selection::Compositor::detect()
-                        == wayexpand_backend_selection::Compositor::Gnome
-                    {
+                    if self.compositor == wayexpand_backend_selection::Compositor::Gnome {
                         let version_hint = detected_gnome_version
                             .as_deref()
                             .map(|version| {

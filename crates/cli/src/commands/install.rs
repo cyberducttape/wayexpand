@@ -2194,6 +2194,7 @@ mod tests {
                     problem_id: Some("WX-KWIN-IBUS-001"),
                     detail: "KWin has no Virtual Keyboard configured".into(),
                     fix: Some("Select IBus Wayland in KWin settings".into()),
+                    remediation: None,
                 },
                 wayexpand_backend_ibus::chain::IbusCheck {
                     id: "manifest-scope",
@@ -2202,6 +2203,7 @@ mod tests {
                     problem_id: Some("WX-IBUS-MULTIUSER-001"),
                     detail: "shared manifest points into a user home".into(),
                     fix: Some("install the shared engine".into()),
+                    remediation: None,
                 },
             ],
             activity: None,
