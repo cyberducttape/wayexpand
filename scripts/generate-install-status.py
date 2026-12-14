@@ -47,6 +47,11 @@ def validate_status():
                 raise SystemExit(f"invalid PPA latest_build for {series}: {build!r}")
             if state == "current" and build != "succeeded":
                 raise SystemExit(f"PPA series {series} cannot be current while its latest build is {build}")
+            # The commit compiled into the published package, as
+            # scripts/check-ppa-revision.py reports it.
+            commit = entry.get("source_commit")
+            if commit is not None and not re.fullmatch(r"[0-9a-f]{12}", commit):
+                raise SystemExit(f"PPA source_commit for {series} must be 12 hex digits")
     for field in (
         "fedora_copr_published",
         "arch_aur_submitted",
@@ -89,7 +94,8 @@ def render_readme():
     )
     def stale_text(series, entry):
         failing = ", newer builds failing" if entry["latest_build"] == "failing" else ""
-        return f"{series} ({entry['version']} built from {entry['snapshot']}{failing})"
+        commit = f" commit {entry['source_commit']}" if entry.get("source_commit") else ""
+        return f"{series} ({entry['version']} built from {entry['snapshot']}{commit} source{failing})"
 
     stale = ", ".join(
         stale_text(series, entry)
@@ -164,28 +170,130 @@ def render_packaging():
     return "\n".join(lines)
 
 
-def replace(path, generated):
-    text = path.read_text()
-    before, start, rest = text.partition(START)
+def ppa_current_series():
+    return [
+        series
+        for series, entry in STATUS["ppa"]["series"].items()
+        if entry["status"] == "current"
+    ]
+
+
+def ppa_behind_text():
+    """Why the PPA is not recommended now, from its newest series."""
+    newest = [
+        entry
+        for entry in STATUS["ppa"]["series"].values()
+        if entry["status"] == "stale" and entry["latest_build"] == "failing"
+    ]
+    if newest:
+        snapshot = max(entry["snapshot"] for entry in newest)
+        return f"built from the {snapshot} source; newer builds are failing"
+    return "not up to date"
+
+
+def render_status_row():
+    release = STATUS["latest_github_release"]
+    if STATUS["ppa"]["series"] and ppa_current_series():
+        ppa = "Ubuntu 26.04+ amd64 daily PPA"
+    else:
+        ppa = f"Ubuntu daily PPA behind ({ppa_behind_text()})"
+    copr = "Fedora Copr repository" if STATUS["fedora_copr_published"] else "no Fedora Copr repository yet"
+    certification = (
+        "physically certified" if STATUS["physical_desktop_certification"] else "certification pending"
+    )
+    assets = (
+        f"Prebuilt `.tar.gz`, `.deb` and `.rpm` with checksums on GitHub release {release['version']}"
+        if release["published"] and release["binary_assets_published"]
+        else f"GitHub release {release['version']} has no prebuilt packages"
+    )
+    return f"| Distribution packages | {assets}; {ppa}; {copr}; {certification} |"
+
+
+def render_install_table():
+    latest = "[latest GitHub release](https://github.com/cyberducttape/wayexpand/releases/latest)"
+    rows = [
+        "| Your system | Install with |",
+        "| --- | --- |",
+        f"| Debian, Ubuntu (amd64) | the `.deb` from the {latest} |",
+        f"| Fedora and other RPM distributions (x86_64) | the `.rpm` from the {latest} |",
+        "| Any distribution, x86_64 or aarch64 | the [release archive](#release-archive) (`.tar.gz`), installed for your user |",
+    ]
+    current = ppa_current_series()
+    if current:
+        rows.append(
+            f"| {', '.join(current)} (amd64), daily builds | the [WayExpand PPA](#ubuntu-ppa) |"
+        )
+    else:
+        rows.append(
+            f"| Ubuntu, daily builds | not recommended right now: the [WayExpand PPA](#ubuntu-ppa) is behind ({ppa_behind_text()}); use the `.deb` above |"
+        )
+    rows.append(
+        "| Anything else, or to build it yourself | [a source build](#build-from-source), about five minutes |"
+    )
+    return "\n".join(rows)
+
+
+def render_ppa_section():
+    ppa = STATUS["ppa"]
+    current = ppa_current_series()
+    served = ", ".join(current) if current else "Ubuntu 26.04 (Resolute) and newer"
+    text = (
+        f"The PPA publishes {ppa['status']} for {served} on "
+        f"{', '.join(ppa['architectures'])}. Ubuntu 24.04 cannot be served yet because "
+        "its archive has no Rust 1.92; build from source there."
+    )
+    if not current:
+        text = (
+            f"**The PPA is behind right now:** its packages were {ppa_behind_text()}, so they "
+            "lack recent fixes. Use the `.deb` from the latest GitHub release until this notice "
+            "is gone.\n\n" + text
+        )
+    return text
+
+
+SECTIONS = {
+    "README.md": [
+        ("generated-install-status", lambda: render_readme()),
+        ("generated-install-table", render_install_table),
+        ("generated-ppa-section", render_ppa_section),
+    ],
+    "docs/PACKAGING.md": [("generated-install-status", lambda: render_packaging())],
+}
+
+
+def replace(path, generated, name="generated-install-status", text=None):
+    start_marker = f"<!-- {name}:start -->"
+    end_marker = f"<!-- {name}:end -->"
+    text = path.read_text() if text is None else text
+    before, start, rest = text.partition(start_marker)
     if not start:
-        raise SystemExit(f"missing generated-section marker in {path}")
-    _, end, after = rest.partition(END)
+        raise SystemExit(f"missing {name} marker in {path}")
+    _, end, after = rest.partition(end_marker)
     if not end:
-        raise SystemExit(f"missing generated-section end marker in {path}")
-    updated = before + START + "\n" + generated + "\n" + END + after
-    return updated
+        raise SystemExit(f"missing {name} end marker in {path}")
+    return before + start_marker + "\n" + generated + "\n" + end_marker + after
+
+
+def replace_status_row(text):
+    lines = text.split("\n")
+    rows = [index for index, line in enumerate(lines) if line.startswith("| Distribution packages |")]
+    if len(rows) != 1:
+        raise SystemExit("README.md must have exactly one Distribution packages status row")
+    lines[rows[0]] = render_status_row()
+    return "\n".join(lines)
 
 
 def main():
     validate_status()
     write = "--write" in __import__("sys").argv
     stale = []
-    for relative, renderer in [
-        ("README.md", render_readme),
-        ("docs/PACKAGING.md", render_packaging),
-    ]:
+    for relative, sections in SECTIONS.items():
         path = ROOT / relative
-        updated = replace(path, renderer())
+        updated = path.read_text()
+        for name, renderer in sections:
+            updated = replace(path, renderer(), name, updated)
+        if relative == "README.md":
+            updated = replace_status_row(updated)
         if updated != path.read_text():
             if write:
                 path.write_text(updated)

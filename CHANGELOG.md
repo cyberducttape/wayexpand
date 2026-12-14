@@ -4,6 +4,41 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- An unattended GNOME setup finish requires a complete preflight report
+  (WX-1213-24). The checks a GNOME report contains, and what an unattended
+  finish needs of each, are one table in `backend-ibus`
+  (`GNOME_SETUP_CHECKS`) shared by the CLI and the GUI: a missing check, an
+  unknown extra one, or a safety prerequisite (`tools`, `gnome-session`)
+  that is not an explicit pass opens the review. The GNOME end-to-end test
+  checks a live report lists exactly those checks.
+- The one-time login entry is published with a single no-replace rename of
+  the complete, synced file (WX-1213-25). The fallback that created it in
+  place, visible half-written and deleted by path on a failed write, is
+  gone; hard links are no longer used.
+- Each setup pause is a transaction with a random id, recorded in its
+  marker and login entry and passed as `--finish-setup CONFIG
+  --transaction=ID` (WX-1213-26). A delayed launch from a cancelled pause's
+  entry neither removes nor continues a newer pause of the same
+  configuration.
+- Setup continuation markers are read once (WX-1213-27): opened without
+  following links, checked as a private user-owned regular file through the
+  open file, size-bounded and parsed into one snapshot that supplies the
+  pending state, transaction and plan.
+- Setup continuations moved to `~/.local/state/wayexpand/setup-resume/`
+  (marker v4), so a read-only configuration directory works, and a
+  configuration keeps its identity when its file, a dangling link to it or
+  its directories come into existence or disappear (WX-1213-28). v3 markers
+  beside the configuration (unreleased) are not resumed.
+- The GUI explains why it cannot reopen after login (another
+  configuration's setup holds the entry, a filesystem that cannot hold it
+  safely, a permissions problem) in a notice that stays until closed,
+  instead of one generic warning (WX-1213-29).
+- README install guidance is generated from the release-status manifest
+  (WX-1213-35): the status row, the install table and the PPA section no
+  longer recommend the PPA while its packages are behind.
+  `scripts/check-ppa-revision.py` reports the commit compiled into each
+  published PPA package and how far it is behind `main`; today both series
+  serve `a97d37aede5d` (8 December), 191 commits behind.
 - Fix the Ubuntu PPA build (WX-1213-08). Since 8 December the publisher's
   `git fetch` and `git push` ran in the project checkout instead of the
   vendored publication tree, so every sync pushed GitHub main to

@@ -51,20 +51,22 @@ local, offline, no account, no telemetry.
 | Linux architectures | x86_64 and aarch64 build paths |
 | Desktop integration | Wayland backends available; compositor support varies |
 | Production certification | No compositor has accepted physical-session certification; see the [certification matrix](docs/CERTIFICATION_MATRIX.md) |
-| Distribution packages | Prebuilt `.tar.gz`, `.deb` and `.rpm` with checksums on every GitHub release since 1.3.6; Ubuntu 26.04+ amd64 daily PPA; no Fedora Copr repository yet; certification pending |
+| Distribution packages | Prebuilt `.tar.gz`, `.deb` and `.rpm` with checksums on GitHub release 1.3.7; Ubuntu daily PPA behind (built from the 2026-12-08 source; newer builds are failing); no Fedora Copr repository yet; certification pending |
 
 ## Install
 
+<!-- generated-install-table:start -->
 | Your system | Install with |
 | --- | --- |
 | Debian, Ubuntu (amd64) | the `.deb` from the [latest GitHub release](https://github.com/cyberducttape/wayexpand/releases/latest) |
 | Fedora and other RPM distributions (x86_64) | the `.rpm` from the [latest GitHub release](https://github.com/cyberducttape/wayexpand/releases/latest) |
 | Any distribution, x86_64 or aarch64 | the [release archive](#release-archive) (`.tar.gz`), installed for your user |
-| Ubuntu 26.04 or newer (amd64), daily builds | the [WayExpand PPA](#ubuntu-ppa) |
+| Ubuntu, daily builds | not recommended right now: the [WayExpand PPA](#ubuntu-ppa) is behind (built from the 2026-12-08 source; newer builds are failing); use the `.deb` above |
 | Anything else, or to build it yourself | [a source build](#build-from-source), about five minutes |
+<!-- generated-install-table:end -->
 
 <!-- generated-install-status:start -->
-**Package availability (audited 2026-12-13):** GitHub experimental-preview release 1.3.7 has prebuilt binaries with checksums (`.tar.gz`, `.deb`, `.rpm`). PPA packages for Ubuntu 26.04 (Resolute) (1.3.7 built from 2026-12-08, newer builds failing), Ubuntu 26.10 (Stonking) (1.3.7 built from 2026-12-08, newer builds failing), Ubuntu 24.04 (Noble) (0.2.0 built from 2026-09-16), Ubuntu 22.04 (Jammy) (0.2.0 built from 2026-09-16) lag behind; prefer the GitHub release there. Fedora Copr: not published yet. Package availability is separate from desktop certification.
+**Package availability (audited 2026-12-13):** GitHub experimental-preview release 1.3.7 has prebuilt binaries with checksums (`.tar.gz`, `.deb`, `.rpm`). PPA packages for Ubuntu 26.04 (Resolute) (1.3.7 built from 2026-12-08 commit a97d37aede5d source, newer builds failing), Ubuntu 26.10 (Stonking) (1.3.7 built from 2026-12-08 commit a97d37aede5d source, newer builds failing), Ubuntu 24.04 (Noble) (0.2.0 built from 2026-09-16 source), Ubuntu 22.04 (Jammy) (0.2.0 built from 2026-09-16 source) lag behind; prefer the GitHub release there. Fedora Copr: not published yet. Package availability is separate from desktop certification.
 <!-- generated-install-status:end -->
 
 This guide follows the current source checkout; published packages may not yet
@@ -119,9 +121,11 @@ sudo apt update
 sudo apt install wayexpand
 ```
 
-The PPA publishes experimental daily builds for Ubuntu 26.04 (Resolute) and
-newer on amd64. Ubuntu 24.04 cannot be served yet because its archive has no
-Rust 1.92; build from source there.
+<!-- generated-ppa-section:start -->
+**The PPA is behind right now:** its packages were built from the 2026-12-08 source; newer builds are failing, so they lack recent fixes. Use the `.deb` from the latest GitHub release until this notice is gone.
+
+The PPA publishes experimental daily builds for Ubuntu 26.04 (Resolute) and newer on amd64. Ubuntu 24.04 cannot be served yet because its archive has no Rust 1.92; build from source there.
+<!-- generated-ppa-section:end -->
 
 ### Build from source
 

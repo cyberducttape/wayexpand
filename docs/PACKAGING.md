@@ -344,6 +344,23 @@ listed but not judged. To check by hand:
 python3 scripts/check-launchpad-builds.py
 ```
 
+A successful build is still not proof users get current code: the PPA keeps
+serving the last package that built. `scripts/check-ppa-revision.py`
+downloads the newest published amd64 package of each series, reads the
+build commit compiled into `usr/bin/wayexpand` (without running it), and
+reports how many commits it is behind `main` through `gh`; it exits 1 unless
+every series is built from the current tip (`--max-behind N` relaxes that).
+Record what it reports (`snapshot`, `source_commit`, `latest_build`,
+`status`) in `packaging/release-status.json` and run
+`python3 scripts/generate-install-status.py --write`: the README's status
+row, install table, availability note and PPA section are all generated
+from that manifest, and a series can be `current` only while its builds
+succeed.
+
+```bash
+python3 -I scripts/check-ppa-revision.py
+```
+
 **Note:** See [RELEASING.md](RELEASING.md) for the authoritative release version workflow
 (it is the single source of truth for version numbers across all distributions).
 

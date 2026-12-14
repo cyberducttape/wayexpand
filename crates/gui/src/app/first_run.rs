@@ -701,7 +701,15 @@ impl GuiApp {
     /// launch removes this configuration's entry when it has no pending
     /// setup, so WayExpand never keeps starting at every login. An entry
     /// continuing another configuration's setup is kept.
-    pub(crate) fn prepare_finish_setup_launch(&mut self, launched_by_login_entry: bool) {
+    ///
+    /// A launch continues setup by itself only for the transaction its entry
+    /// was made for: after a cancel and a new pause, a delayed launch from
+    /// the old entry just opens WayExpand.
+    pub(crate) fn prepare_finish_setup_launch(
+        &mut self,
+        launched_by_login_entry: bool,
+        transaction: Option<&str>,
+    ) {
         if !launched_by_login_entry && !self.gnome_setup_resume_pending {
             if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&self.path) {
                 eprintln!("could not remove the one-time WayExpand login entry: {error}");
@@ -709,7 +717,12 @@ impl GuiApp {
                 self.notices.push(notice);
             }
         }
-        self.finish_setup_on_launch = launched_by_login_entry && self.gnome_setup_resume_pending;
+        self.finish_setup_on_launch = launched_by_login_entry
+            && self.gnome_setup_resume_pending
+            && transaction.is_some_and(|transaction| {
+                wayexpand_core::gnome_ibus_setup_resume_transaction(&self.path)
+                    .is_some_and(|pending| pending.id == transaction)
+            });
     }
 
     /// Continue the paused setup the user already started, once, as soon as
@@ -750,8 +763,13 @@ impl GuiApp {
         } else {
             wayexpand_core::remove_finish_setup_autostart_for(&self.path).map(drop)
         };
-        if result.is_err() {
+        if let Err(error) = result {
+            // Say why and what to do: another setup holding the entry, a
+            // filesystem that cannot hold it safely and a permissions problem
+            // need different steps. It stays until closed.
+            let notice = login_entry_problem(&self.strings, &error);
             self.status = Status::warning(self.strings.logout_to_finish_auto_failed());
+            self.notices.push(notice);
         }
     }
 
@@ -2679,5 +2697,30 @@ impl GuiApp {
             }
         }
         ui.add_space(6.0);
+    }
+}
+
+/// A login-entry failure in words a user can act on.
+pub(crate) fn login_entry_problem(
+    strings: &crate::lang::Strings,
+    error: &std::io::Error,
+) -> String {
+    if let Some(held) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<wayexpand_core::LoginEntryHeldByOtherSetup>())
+    {
+        let other = held
+            .config
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        return strings.login_entry_held_by_other_setup(&other);
+    }
+    match error.kind() {
+        std::io::ErrorKind::Unsupported => strings.login_entry_unsupported_filesystem().into(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            strings.login_entry_permission_denied(error.to_string())
+        }
+        _ => strings.login_entry_failed(error.to_string()),
     }
 }

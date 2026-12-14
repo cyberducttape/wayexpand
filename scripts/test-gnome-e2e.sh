@@ -1211,6 +1211,33 @@ then
     cat "$E2E_WORK/ibus-after-input-context.json"
     exit 1
 fi
+# The GUI decides whether a paused setup may finish unattended from the
+# check table in backend-ibus (GNOME_SETUP_CHECKS); a GNOME report must list
+# exactly those checks, or every finish falls back to the review. The table
+# is read from the source tree, which certification installs do not carry.
+gnome_setup_checks_source="$project_dir/crates/backend-ibus/src/chain.rs"
+if [ -f "$gnome_setup_checks_source" ]; then
+    if ! python3 - "$E2E_WORK/ibus-after-input-context.json" "$gnome_setup_checks_source" <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    report = json.load(source)
+with open(sys.argv[2], encoding="utf-8") as source:
+    text = source.read()
+table = text.split("pub const GNOME_SETUP_CHECKS", 1)[1].split("];", 1)[0]
+expected = re.findall(r'\("([a-z-]+)", GnomeSetupCheckRule::', table)
+actual = [check["id"] for check in report["checks"]]
+assert report["desktop"] == "gnome", report["desktop"]
+assert sorted(actual) == sorted(expected), {"report": actual, "table": expected}
+print(f"pass gnome-setup-check-table {len(expected)} checks match")
+PY
+    then
+        log "fail gnome-setup-check-table the GNOME report and GNOME_SETUP_CHECKS differ"
+        exit 1
+    fi
+fi
 
 start_sink() {
     WAYLAND_DISPLAY="$display" "$E2E_BIN_DIR/wx-e2e-sink" "$1" "$E2E_WORK/$1.json" \

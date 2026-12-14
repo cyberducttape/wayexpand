@@ -79,7 +79,7 @@ fn fingerprint_key_path() -> io::Result<PathBuf> {
         .join("config-fingerprint.key"))
 }
 
-fn passwd_database_home() -> Option<PathBuf> {
+pub(crate) fn passwd_database_home() -> Option<PathBuf> {
     let uid = unsafe { libc::getuid() };
     use std::os::unix::ffi::OsStrExt;
     let mut buffer = vec![0 as libc::c_char; 16 * 1024];
