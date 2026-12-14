@@ -2,6 +2,7 @@
 """Render public package availability statements from packaging/release-status.json."""
 
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,6 +34,19 @@ def validate_status():
             raise SystemExit(f"PPA version/status mismatch for {series}")
         if state != "unavailable" and not version:
             raise SystemExit(f"PPA version is missing for {series}")
+        # A version number alone hides a daily build that stopped updating:
+        # record when the published build's source was taken and whether
+        # newer builds succeed. Only a series whose latest build succeeded
+        # may be called current.
+        if state != "unavailable":
+            snapshot = entry.get("snapshot")
+            if not isinstance(snapshot, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", snapshot):
+                raise SystemExit(f"PPA snapshot date (YYYY-MM-DD) is missing for {series}")
+            build = entry.get("latest_build")
+            if build not in {"succeeded", "failing", "not-built"}:
+                raise SystemExit(f"invalid PPA latest_build for {series}: {build!r}")
+            if state == "current" and build != "succeeded":
+                raise SystemExit(f"PPA series {series} cannot be current while its latest build is {build}")
     for field in (
         "fedora_copr_published",
         "arch_aur_submitted",
@@ -73,8 +87,12 @@ def render_readme():
         for series, entry in ppa["series"].items()
         if entry["status"] == "current"
     )
+    def stale_text(series, entry):
+        failing = ", newer builds failing" if entry["latest_build"] == "failing" else ""
+        return f"{series} ({entry['version']} built from {entry['snapshot']}{failing})"
+
     stale = ", ".join(
-        f"{series} ({entry['version']}, stale)"
+        stale_text(series, entry)
         for series, entry in ppa["series"].items()
         if entry["status"] == "stale"
     )
@@ -119,12 +137,14 @@ def render_packaging():
         f"GitHub {release['channel']} release {release['version']} binary assets published: {release['binary_assets_published']}. "
         f"Launchpad PPA: {ppa['status']} for {ppa['architectures']}.",
         "",
-        "| Distribution | PPA package status |",
-        "|---|---|",
+        "| Distribution | PPA package status | Source snapshot | Latest build |",
+        "|---|---|---|---|",
     ]
     for series, entry in ppa["series"].items():
         version = entry["version"] or "not published"
-        lines.append(f"| {series} | {version} — {entry['status']} |")
+        snapshot = entry.get("snapshot") or "—"
+        build = entry.get("latest_build") or "—"
+        lines.append(f"| {series} | {version} — {entry['status']} | {snapshot} | {build} |")
     lines.extend([
         "",
         f"Fedora Copr published: {STATUS['fedora_copr_published']}; "

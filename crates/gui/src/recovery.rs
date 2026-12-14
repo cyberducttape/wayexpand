@@ -30,18 +30,26 @@ struct Backup {
 pub(crate) struct RecoveryApp {
     path: PathBuf,
     error: String,
+    /// A problem to fix by hand found before the library failed to load.
+    notice: Option<String>,
     backups: Vec<Backup>,
     strings: Strings,
     status: Option<String>,
 }
 
 impl RecoveryApp {
-    pub(crate) fn new(path: PathBuf, error: String, strings: Strings) -> Self {
+    pub(crate) fn new(
+        path: PathBuf,
+        error: String,
+        notice: Option<String>,
+        strings: Strings,
+    ) -> Self {
         let path = resolve_recovery_path(&path);
         let backups = find_backups(&path);
         Self {
             path,
             error,
+            notice,
             backups,
             strings,
             status: None,
@@ -102,6 +110,10 @@ impl eframe::App for RecoveryApp {
                         .monospace()
                         .color(ui.visuals().warn_fg_color),
                 );
+                if let Some(notice) = &self.notice {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(notice).color(ui.visuals().warn_fg_color));
+                }
                 ui.add_space(12.0);
 
                 ui.label(RichText::new(self.strings.recovery_fix_heading()).strong());

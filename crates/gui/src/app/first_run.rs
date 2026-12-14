@@ -705,6 +705,8 @@ impl GuiApp {
         if !launched_by_login_entry && !self.gnome_setup_resume_pending {
             if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&self.path) {
                 eprintln!("could not remove the one-time WayExpand login entry: {error}");
+                let notice = self.strings.login_entry_not_removed(error.to_string());
+                self.notices.push(notice);
             }
         }
         self.finish_setup_on_launch = launched_by_login_entry && self.gnome_setup_resume_pending;

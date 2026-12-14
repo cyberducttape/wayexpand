@@ -667,6 +667,7 @@ logout_to_finish_auto_checkbox = "Einrichtung nach der Anmeldung automatisch for
 logout_to_finish_later = "Später erinnern"
 logout_to_finish_auto_failed = "WayExpand konnte die automatische Fortsetzung nicht ändern. Öffnen Sie nach der erneuten Anmeldung WayExpand und wählen Sie „Einrichtung abschließen“."
 gnome_logout_unavailable = "GNOME hat die Abmeldung nicht gestartet. Melden Sie sich über das Systemmenü oben rechts auf dem Bildschirm ab."
+login_entry_not_removed = "WayExpand konnte seinen einmaligen Anmeldeeintrag nicht entfernen und öffnet sich deshalb womöglich bei der nächsten Anmeldung erneut: {error}"
 setup_finishing_after_logout = "Einrichtung wird abgeschlossen…"
 test_in_real_application = "Textersetzung testen"
 review_setup_and_consent = "Textersetzung erlauben…"
