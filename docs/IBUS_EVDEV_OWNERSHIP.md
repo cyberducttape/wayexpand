@@ -57,6 +57,22 @@ re-acquired the lock. Resets now carry a single-use challenge, issued by
 the daemon to the verified holder. Issuing a new challenge invalidates
 every earlier one, so a reset can never be replayed across acquisitions.
 
+Revision 8 (WX-1213-30 to -34): five gaps before implementation.
+Session identity through logind fails for `systemd --user` services, which
+is how the packaged daemon (and, on GNOME, IBus) runs, so the session rules
+now resolve those through the user's single graphical session, and a
+prototype on the real launch paths gates everything else ("Session
+identity"). Checking the grantor name by connecting to it needs a defined
+connection lifecycle, or verification connections could fill its backlog
+("Grantor socket lifecycle"). Renewal across an ownership gap is now
+specified: an expired lease is never renewed, and input from an inactive
+interval never becomes eligible ("Lease intervals"). Quarantine that lasts
+gets distinct user-visible reasons and an explicit recovery operation that
+proves the old daemon exited ("Recovery"). The text now consistently fences
+by daemon instance, grantor generation and epoch, gives each offer outcome
+one reply ("Offer replies"), and drops a duplicated heading. The draft stays
+a draft until a standalone simulator exists ("Prerequisites").
+
 ## Problem
 
 On GNOME, KDE and other IBus desktops, IBus is the safe default route. It
@@ -141,7 +157,7 @@ Non-goals:
 |---|---|
 | `v` | Protocol version, starting at 1. A mismatch means refused. |
 | `session` | The validated login-session identity plus the uid (see "Session scope"). The uid is also checked through `SO_PEERCRED` on the control socket, as today. |
-| `ibus_instance` | The IBus engine's process identity `(pid, start_time)`, checked by the daemon against `SO_PEERCRED`. Used for liveness (pidfd) and to bind a generation to one process, never to order instances. |
+| `ibus_instance` | Not sent. The daemon derives the IBus engine's process identity `(pid, start_time)` from `SO_PEERCRED` on the connection and binds the generation to it (see "Message fencing"). It is used for liveness (pidfd) and binding, never to order instances, and never appears in a reply as an authority. |
 | `generation` | The grantor generation the daemon issued to this engine process in reply to its `reset`; see "Message fencing". |
 | `daemon_instance` | The daemon's existing `daemon_instance_id`, learned from status. |
 | `epoch` | `u64` counter, strictly increasing per `generation`. |
@@ -162,15 +178,17 @@ challenge the daemon issued to this engine for this acquisition of the
 grantor name (see "Grantor generations"), and its reply echoes `C` and names
 the generation issued.
 
-- `ownership offer <lease>` (IBus → daemon). The reply is
-  `granted deadline_ns=T`, `refused never-held reason=<code>` (the daemon
-  has not held and will never hold this epoch) or `stale` (the epoch is
-  not newer than one the daemon already saw in this generation: it may
-  have been held). A repeated offer for an epoch that is still held gets
-  `granted` again with the deadline in force: offers are idempotent.
+- `ownership offer <lease>` (IBus → daemon). The reply is one of
+  `granted deadline_ns=T`, `refused never-held reason=<code>`, `stale`,
+  `closed` or `superseded`; "Offer replies" defines when each is sent and
+  what IBus may conclude. A repeated offer gets the same reply as the first
+  (with the deadline now in force for `granted`): offers are idempotent.
 - `ownership renew deadline_ns=T` (IBus → daemon). The reply is
   `renewed` or `refused reason=<code>`. Same lease, later deadline. Sent
-  every TTL/3 while IBus still sees the same focus.
+  every TTL/3 while IBus still sees the same focus, and never once IBus's
+  own clock has passed the latest deadline it sent minus GUARD: then it
+  revokes instead. See "Lease intervals" for what a late renewal can and
+  cannot do.
 - `ownership revoke` (IBus → daemon). The reply is `released idle=true|false`.
   With `idle=true`, the daemon has stopped matching for this epoch and has
   no output transaction left from it. Revoking an epoch that has already
@@ -239,11 +257,11 @@ satisfies the "Ownership recovery invariant" below.
 - **Offering:** IBus stops matching *before* sending the offer, and cancels
   pending async or command expansions (bumping the input generation). It
   also clears this context's matcher buffer and surrounding-text model, so
-  no trigger can span the handoff. Only `refused never-held` for this exact
-  `daemon`, `ibus` and `epoch` returns IBus to Owner. Any other outcome
-  (timeout, unreadable reply, `stale`, a reply naming another epoch or
-  instance) leaves open whether the daemon holds the epoch, so IBus goes to
-  Revoking for it.
+  no trigger can span the handoff. Only `refused never-held` naming this
+  exact `daemon`, `generation` and `epoch` returns IBus to Owner. Any other
+  outcome (timeout, unreadable reply, `stale`, `closed`, `superseded`, a
+  reply naming another daemon instance, generation or epoch) leaves open
+  whether the daemon holds the epoch, so IBus goes to Revoking for it.
 - **Yielded:** IBus does not match. It renews while its own tracker still
   reports the leased focus.
 - **Revoking:** IBus still does not match. It returns to Owner on
@@ -367,15 +385,24 @@ proofs count:
 A lease deadline, a timer, IBus's own clock, a refused or lost message and
 a failed revoke are never proofs: a lease can have expired while a worker
 that passed its output checkpoint is still stopped before its write. The
-one exception is an offer refused with `never-held` for this exact daemon,
-IBus instance and epoch: the daemon never held that epoch, so IBus may go
-straight back to Owner (it held ownership a moment ago and no earlier
-epoch is outstanding, or it would be in Revoking). A plain refusal, `stale`
-or a refusal of a duplicate offer does not count.
+one exception is an offer refused with `never-held` naming this exact
+daemon instance, generation and epoch: the daemon never held that epoch
+and has closed it, so IBus may go straight back to Owner (it held
+ownership a moment ago and no earlier epoch is outstanding, or it would be
+in Revoking). `stale`, `closed`, `superseded` and any refusal without
+`never-held` do not count. A duplicate offer of a `never-held` epoch is
+answered `never-held` again ("Offer replies"), so a retransmission cannot
+turn the exception into a different answer.
 
 A release counts only if it names the daemon instance IBus is talking to,
-IBus's own instance, and the epoch it is waiting for (or, for `reset`, its
-own instance). A release for any other triple is ignored.
+IBus's own generation, and the epoch it is waiting for (or, for `reset`,
+the challenge it sent and the generation the reply issues). A release
+naming anything else is ignored. The IBus process identity is never part
+of this check: the daemon bound the generation to that identity when it
+accepted the reset, so the generation already names it.
+
+The simulator checks this invariant directly: every transition into Owner
+must carry one of the two proofs, or that exception.
 
 ### Message fencing
 
@@ -405,14 +432,12 @@ sessions of the same user (a second seat, a nested or remote session)
 share it. Everything the handoff relies on to mean "this session" is
 therefore kept per session:
 
-- **Session identity.** Each side asks logind which session its own
-  process belongs to (`sd_pid_get_session`, or `GetSessionByPID` on
-  `org.freedesktop.login1`); `XDG_SESSION_ID` is only a cross-check, and a
-  disagreement disables the handoff. The ID must match
+- **Session identity.** See "Session identity" below. The ID must match
   `[A-Za-z0-9_-]{1,64}`, so it cannot name another directory. The daemon
-  also asks logind for the session of the peer's `SO_PEERCRED` pid and
-  refuses a peer whose session differs from its own. With no validated
-  session the handoff stays disabled and today's behaviour applies.
+  resolves the session of the peer's `SO_PEERCRED` pid by the same
+  procedure and refuses a peer whose session differs from its own. With no
+  validated session the handoff stays disabled and today's behaviour
+  applies.
 - **One directory.** The handoff socket and the daemon's identity record (pid and start time, read by IBus to rule a daemon out)
   all live in `$XDG_RUNTIME_DIR/wayexpand/sessions/<session-id>/`. Each
   level is opened with `openat(O_DIRECTORY | O_NOFOLLOW)` from the one
@@ -440,6 +465,84 @@ therefore kept per session:
   is never treated as "another engine of mine". A holder that is the same
   user in the same session is a legitimate other engine, and this engine
   stays passive.
+
+#### Session identity
+
+Revision 7 asked logind for the session of each process
+(`sd_pid_get_session`). That fails for processes that are not in a session
+scope, and the packaged daemon runs as a `systemd --user` service
+(`wayexpand.service`, under `user@UID.service`), as does ibus-daemon on
+GNOME (`org.freedesktop.IBus.session.GNOME.service`). The handoff would
+then stay disabled on ordinary installations. `XDG_SESSION_ID` alone is not
+an answer: it is inherited and easily wrong, and a user service does not
+have one.
+
+Each side resolves the session of a process (its own, or a peer's
+`SO_PEERCRED` pid) like this, and both must arrive at the same ID:
+
+1. If logind places the process in a session scope (`sd_pid_get_session`
+   succeeds), that session.
+2. Otherwise, if the process belongs to this user's service manager
+   (`sd_pid_get_user_unit` succeeds and `sd_pid_get_owner_uid` is the
+   user), the user's graphical session, but only when that is unambiguous:
+   the user has exactly one session that is graphical (`Type` `wayland` or
+   `x11`), local, and `active` or `online` (`sd_uid_get_sessions` and
+   `sd_session_get_type`/`_state`), and it is the session logind reports
+   as the user's display session (`sd_uid_get_display`). A user service
+   serves every session of its user, so with two graphical sessions there
+   is no single answer and the handoff stays disabled.
+3. Otherwise none: the handoff stays disabled.
+
+`XDG_SESSION_ID`, where set, is only a cross-check: a value that disagrees
+with the resolved ID disables the handoff.
+
+**Prototype first.** Before any of the ownership state machine is written,
+a prototype must resolve the session identity, by the procedure above, from
+the real launch paths and record the result here:
+
+| Launch path | Expected rule | Observed |
+|---|---|---|
+| Packaged daemon, `systemctl --user start wayexpand` | 2 | to measure |
+| Daemon started from a terminal in the session | 1 | to measure |
+| IBus engine under GNOME's ibus systemd unit | 2 | to measure |
+| IBus engine under KWin's input method (Plasma) | 1 or 2 | to measure |
+| IBus engine from `ibus-daemon` started by hand / `ibus start` | 1 | to measure |
+| Second graphical session of the same user (second seat, remote) | disabled | to measure |
+| Nested session (`gnome-shell --nested`, private test sessions) | 1 or disabled | to measure |
+
+The state machines are written only after the prototype shows both sides
+agree on every path where the handoff is meant to work, so a
+session-identity mismatch is never mistaken for a protocol bug.
+
+#### Grantor socket lifecycle
+
+The grantor name is verified by connecting to it: the daemon (at each
+`challenge` and `reset`) and every passive engine (every RENEW) connect,
+read `SO_PEERCRED` and close. Those connections need a defined lifecycle,
+or they pile up in the listen backlog until no verification can connect.
+
+- **The connection carries nothing.** The verifier needs only `connect` to
+  succeed and the listener's credentials, which `SO_PEERCRED` on the
+  connecting socket returns from the moment `connect` succeeds, whether or
+  not the grantor has accepted it. Nothing is ever sent on it in either
+  direction.
+- **The grantor drains at once.** The listening socket is non-blocking and
+  served by its own thread (never the matcher's), which accepts and closes
+  every connection immediately, reading nothing. A busy or stalled matcher
+  therefore cannot fill the backlog. The backlog is 16.
+- **The verifier bounds its wait.** It connects non-blocking with a 250 ms
+  timeout and closes its socket right after reading the credentials, on
+  every path.
+- **A full backlog fails closed.** If `connect` fails with `EAGAIN` (backlog
+  full) or times out, the name is *unverifiable*: the daemon answers the
+  `challenge` or `reset` with `superseded reason=grantor-unverifiable`
+  (nothing changes; the engine retries at RENEW), and a passive engine
+  stays passive. A same-user process that floods the name can thus deny the
+  handoff, which it could anyway, but can never make an unverified holder
+  pass. Repeated `grantor-unverifiable` results are reported.
+- **Rate.** The daemon verifies at most once per `challenge` or `reset` it
+  processes, a passive engine at most once per RENEW, so legitimate
+  verification traffic stays far below the backlog.
 
 **One grantor per session.** Rejecting an old instance's messages at the
 daemon does not stop that old IBus process from matching keys by itself.
@@ -545,10 +648,23 @@ never held.
 `reset` reply its challenge). IBus drops a reply that does not match a request
 it is still waiting for.
 
-### Lost renewal acknowledgements
+### Offer replies
 
-The simulator checks this invariant directly: every transition into Owner
-must carry one of the two proofs.
+The daemon answers every offer with exactly one of these, chosen in this
+order, and repeats the same answer for a duplicate of the same offer:
+
+| Reply | When | What IBus may conclude |
+|---|---|---|
+| `superseded` | The offer's generation is not `G_cur`, or the peer is not the process `G_cur` was issued to. | Nothing: Revoking (the epoch may belong to a lease IBus cannot see). |
+| `closed` | The epoch is at or below `closed_through`. | Nothing: Revoking. |
+| `granted deadline_ns=T` | The epoch is the highest seen, it was granted, and the lease is still held. | The daemon holds it until T − GUARD: Yielded. |
+| `stale` | The epoch is the highest seen and was granted but has ended, or the epoch is lower than the highest seen. | Nothing: Revoking. |
+| `refused never-held reason=<code>` | The epoch is above everything seen, validation (below) rejected it before it was recorded, or it is the highest seen and that is how it was answered the first time. The daemon records the epoch as seen and closes it. | The epoch was never held and never will be: Owner. |
+
+The daemon keeps the verdict of the highest epoch seen (granted or
+never-held), so a duplicate of that offer gets the same row, never a
+different one. That is what makes `never-held` safe to repeat and keeps the
+"duplicate gets the same answer" assertion true.
 
 ### Lost renewal acknowledgements
 
@@ -558,6 +674,44 @@ the one in force, not the latest acknowledged. Leaving Revoking or
 Quarantine never depends on a deadline computed from acknowledged replies
 only. The daemon ignores a renewal for any epoch other than its held one,
 so a delayed renewal cannot revive an ended lease.
+
+### Lease intervals
+
+A held epoch covers one unbroken interval of time, from the moment the
+daemon granted it to the moment it stopped matching for it. Renewal may
+lengthen that interval while it is unbroken; nothing can bridge a gap:
+
+1. **An expired lease cannot be renewed.** The daemon applies a renewal
+   only if, when it *processes* it, the epoch is held and
+   `now < deadline − GUARD`. Otherwise it answers `refused expired`, and
+   the epoch is already over.
+2. **Ending is final.** When the daemon stops matching for an epoch, for
+   whatever reason (deadline − GUARD reached, revoke, reset, its own focus
+   or configuration change, pause, output disconnect), it sets
+   `closed_through` to that epoch at the same moment. No later renewal,
+   duplicate offer or retransmission can make it held again, so a renewal
+   that arrives after the guard boundary cannot reactivate matching.
+3. **Every lease transition clears pending matcher state.** Entering Held
+   and leaving it both clear the matcher buffer, cancel pending async
+   expansions and forms bound to the previous epoch, and reset the event
+   floor (below). IBus does the same on entering Offering and on returning
+   to Owner.
+4. **Queued input from an inactive interval stays ineligible.** The daemon
+   keeps an *event floor*: the `CLOCK_MONOTONIC` time at which the current
+   held interval began. A key event reaches the matcher only if its kernel
+   timestamp is at or after the floor and before `deadline − GUARD`, the
+   deadline in force when the event is *checked*. Events stamped while no
+   epoch was held, or during an earlier epoch, are dropped however late
+   they are read, and a renewal never moves the floor back.
+
+IBus applies the mirror rule: it does not send a renewal after its own
+clock passed the latest deadline it sent minus GUARD, and it treats any
+reply to such a renewal (were one sent by a stalled IBus) as non-proof.
+
+These are simulator invariants: no renewal is ever applied to an ended
+epoch, no epoch is held in two separate intervals, the matcher state is
+empty at every transition, and no event stamped outside the held interval
+of the epoch being matched ever reaches the matcher.
 
 ### Output fencing
 
@@ -585,6 +739,44 @@ The fence is therefore on the IBus side:
 The daemon still stops on its own at `deadline − GUARD`, so a responsive
 daemon answers `idle=true` promptly, and in the normal case IBus resumes as
 soon as the release arrives.
+
+### Recovery
+
+Waiting without a bound is the safe choice, but to a user it looks like
+WayExpand stopped for no reason. So every state in which neither side
+matches has a distinct, content-free reason, shown in status, `wayexpand
+why`, doctor and the GUI, and a lasting wait offers an explicit recovery.
+
+| Reason | Meaning | What the user can do |
+|---|---|---|
+| `waiting-for-release` | The daemon is alive and answers, but its output worker has not returned (`idle=false`). Usually seconds. | Wait; after 10 s, recover. |
+| `backend-unresponsive` | The daemon is alive (pidfd not readable) but has not answered `revoke`/`reset` for 5 s. | Recover. |
+| `permission-failure` | The grantor name or the control socket is held by another uid or another session, or a peer failed verification. | Doctor names the offending process; no recovery restores matching while it persists. |
+| `session-unresolved` | The session identity could not be resolved, or the two sides disagree. | Handoff disabled; IBus alone (today's behaviour). |
+| `focus-tracking-unavailable` | The tracker cannot name windows exactly across processes. | Handoff unavailable on this desktop; IBus alone. |
+| `grantor-unverifiable` | Verifying the grantor name failed (backlog full or timed out). | Retries by itself; reported if it persists. |
+
+**Recovery operation.** `wayexpand ownership recover`, and a GUI button
+shown for `waiting-for-release` after 10 s and for `backend-unresponsive`,
+restore matching by producing the only proof that does not need the
+daemon's cooperation, its exit:
+
+1. Take a pidfd for the daemon identity IBus recorded (pid and start time
+   from `SO_PEERCRED`), and verify the start time, so a reused pid is never
+   signalled.
+2. Stop it: `systemctl --user stop wayexpand.service` when it is that
+   unit's main process, otherwise `pidfd_send_signal(SIGTERM)`, then
+   `SIGKILL` after 3 s.
+3. Wait until the pidfd becomes readable. Only that, observed by IBus
+   through its own pidfd, lets IBus leave Revoking or Quarantine. The
+   command reports success only when IBus reports Owner.
+4. Start the daemon again if it was a unit, which then starts in NoLease
+   under a new `daemon_instance`.
+
+Nothing in the recovery resumes matching on a timer, and a daemon that
+cannot be stopped (another uid, `permission-failure`) is reported, not
+worked around. This also answers open question 5: there is no automatic
+bound; the bound is the user's recovery, offered when the wait is long.
 
 ## Stalled-daemon replay (the WX-010 case)
 
@@ -658,6 +850,22 @@ counts as equal.
 | Daemon restarts | The old process exited (pidfd), so its lease is over. The new `daemon_instance` starts in NoLease and rejects old epochs. IBus learns the new ID from status before it offers again. |
 | Clock namespace or offset | The `MAX_AHEAD` and past-deadline checks refuse every offer, and the handoff stays off. |
 
+## Prerequisites
+
+In this order, each before the next:
+
+1. **Session identity prototype** ("Session identity"), with its table
+   filled in from the real launch paths.
+2. **A standalone ownership simulator** (below), in its own module with no
+   dependency on the daemon or the IBus backend, passing every assertion.
+   Implementing the protocol directly across the existing daemon and IBus
+   backends would make failures hard to attribute; the simulator's state
+   machines become the reference the production code is tested against.
+3. Only then the production state machines, in shadow mode (see
+   "Rollout").
+
+This document stays a draft until step 2 exists.
+
 ## Invariant check before implementation
 
 Before writing production code, model both state machines and the channel
@@ -697,8 +905,20 @@ It asserts in every scenario:
   release or an exit, or a `never-held` refusal of the epoch just offered;
 - a retired IBus instance never causes a grant, a renewal or a dropped
   lease after a newer instance's `reset` was accepted;
-- a duplicate offer gets the same answer as the first, and a refused
-  duplicate never sends IBus to Owner;
+- a duplicate offer gets the same answer as the first, including a
+  repeated `never-held`, and no reply other than `never-held` for the exact
+  daemon instance, generation and epoch ever sends IBus to Owner from
+  Offering;
+- the "Lease intervals" rules: no renewal is applied to an ended epoch, no
+  epoch is held in two separate intervals, matcher state is empty at every
+  lease transition, and no key event stamped outside the current held
+  interval reaches the matcher;
+- verification connections to the grantor name are bounded: under any
+  interleaving of verifiers, a full backlog yields `grantor-unverifiable`
+  and never a successful verification of a non-holder;
+- the recovery operation resumes IBus only on the exit of the exact daemon
+  process, never on a timer, and never signals a process whose start time
+  differs (pid reuse);
 - an old `reset` never invalidates the lease of a newer instance;
 - a revoked epoch is never granted afterwards, even when its offer arrives
   after the revoke;
@@ -714,8 +934,9 @@ It asserts in every scenario:
   start time relative to earlier engines (liveness);
 - an engine stops matching before it gives up the name, and nothing from
   another session or uid is ever accepted;
-- every release IBus acts on names the exact daemon instance, IBus
-  instance and epoch it was waiting for;
+- every release IBus acts on names the exact daemon instance, generation
+  and epoch it was waiting for (for a reset, its challenge and the issued
+  generation);
 - IBus treats a daemon as exited only on pidfd evidence for that exact
   process (pid reuse is modelled);
 
@@ -764,14 +985,16 @@ Daemon status (additive):
 - `ownership_refusals_total`
 - `ownership_last_refusal`: `focus-mismatch`, `focus-inexact`,
   `config-mismatch`, `expired`, `replayed-epoch`, `busy`, `paused`,
-  `output-disconnected`, `version`, `session`, `superseded-instance`,
-  `retired-instance`
+  `output-disconnected`, `version`, `session`, `superseded`, `closed`,
+  `grantor-unverifiable`
 - `ownership_late_events_dropped_total`
 
 IBus telemetry: the per-context owner (`quarantine`, `ibus`, `offering`,
-`evdev`, `revoking`), the last refusal, `handoff_waiting_for_release`
-(the daemon is alive but has not released), and
-`handoff_unavailable_reason` (for example `tracker-not-exact`).
+`evdev`, `revoking`), the last refusal, and `handoff_blocked_reason`, one
+of the reasons in "Recovery" (`waiting-for-release`,
+`backend-unresponsive`, `permission-failure`, `session-unresolved`,
+`focus-tracking-unavailable`, `grantor-unverifiable`) with how long it has
+lasted.
 
 None of these fields contain app IDs, window titles or text.
 
@@ -802,14 +1025,14 @@ None of these fields contain app IDs, window titles or text.
    app, or only after it has observed that the context provides no
    surrounding text? The second shrinks the evdev window, but adds a
    decision point.
-5. **Waiting for a live but silent daemon.** Revision 2 keeps IBus from
-   matching while the evdev daemon is alive but has not released (G1 over
-   G3). Is an indefinite wait acceptable, or should a long bound (for
-   example 30 s) end it with the daemon forcibly stopped by the session
-   manager first? Resuming without either would reopen the stalled-writer
-   case.
 4. **The no-lease state.** Is it acceptable that the daemon in NoLease
    ignores *all* scoped apps? This is a behaviour change for users who run
    evdev terminal-only without IBus. They need a mode where the daemon is
    the sole route and the protocol is not used, detected by `source=evdev`
    with no IBus engine configured.
+5. **Waiting for a live but silent daemon.** *(Answered in revision 8 by "Recovery": no automatic bound; an explicit recovery that proves the daemon exited.)* Revision 2 keeps IBus from
+   matching while the evdev daemon is alive but has not released (G1 over
+   G3). Is an indefinite wait acceptable, or should a long bound (for
+   example 30 s) end it with the daemon forcibly stopped by the session
+   manager first? Resuming without either would reopen the stalled-writer
+   case.
