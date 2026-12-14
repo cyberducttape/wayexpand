@@ -1,0 +1,25 @@
+matches:
+  - trigger: ":lit"
+    replace: |
+      line one
+        indented
+      line three
+  - trigger: ":fold"
+    replace: >
+      folded
+      text here
+
+      new para
+  - trigger: ":strip"
+    replace: |-
+      no trailing newline
+  - trigger: ":keep"
+    replace: |+
+      keep trailing
+
+  - trigger: ":uni"
+    replace: "café ✓ 日本 é \U0001F600"
+  - trigger: ":single"
+    replace: 'it''s quoted'
+  - trigger: ":escape"
+    replace: "tab\there\nnewline"

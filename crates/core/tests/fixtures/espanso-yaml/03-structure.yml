@@ -1,0 +1,32 @@
+global_vars:
+  - name: today
+    type: date
+    params:
+      format: "%Y-%m-%d"
+matches:
+  - triggers: [":a1", ":a2"]
+    replace: "multi {{today}}"
+  - trigger: ":word"
+    replace: "w"
+    word: true
+    propagate_case: true
+  - trigger: ":img"
+    image_path: "/tmp/x.png"
+  - trigger: ":form"
+    form: "Hi [[name]]"
+  - trigger: ":vars"
+    replace: "{{x}}"
+    vars:
+      - name: x
+        type: echo
+        params:
+          echo: !!str 5
+  - trigger: ":tagged"
+    replace: !!str 12
+  - trigger: ":anchor"
+    replace: &a anchored
+  - trigger: ":alias"
+    replace: *a
+  - trigger: ":filter"
+    replace: "f"
+    filter_class: "firefox"

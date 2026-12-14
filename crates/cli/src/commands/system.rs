@@ -896,7 +896,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
 /// on start), so a failure is reported but does not fail setup.
 fn remove_finish_setup_reopen() {
     if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&default_config_path()) {
-        println!("Note: could not remove the one-time WayExpand login entry ({error}); WayExpand removes it the next time it opens.");
+        println!("Note: could not remove the one-time WayExpand login entry: {error}");
     }
 }
 

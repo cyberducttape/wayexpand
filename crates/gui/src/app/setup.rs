@@ -94,22 +94,73 @@ fn allowed_ibus_package_command(command: &str) -> Option<&'static str> {
     .find(|candidate| *candidate == command)
 }
 
-fn ibus_registration_needed(report: &serde_json::Value) -> Option<bool> {
-    let checks = report.get("checks")?.as_array()?;
-    let state = |id: &str| {
-        checks
+/// A structurally valid `ibus status --json` report: the known schema, and
+/// checks that are all well formed (a string id and a known state) with no
+/// id repeated, since contradictory duplicates could be read differently by
+/// different consumers. Everything setup decides from a preflight reads this,
+/// never the raw JSON, so a malformed report is caught before any of it is
+/// interpreted.
+pub(crate) struct PreflightReport<'a> {
+    desktop: Option<&'a str>,
+    checks: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> PreflightReport<'a> {
+    pub(crate) fn parse(report: &'a serde_json::Value) -> Option<Self> {
+        if report.get("schema").and_then(serde_json::Value::as_u64) != Some(PREFLIGHT_SCHEMA) {
+            return None;
+        }
+        let mut checks = Vec::new();
+        for check in report.get("checks")?.as_array()? {
+            let id = check.get("id")?.as_str()?;
+            let state = check.get("state")?.as_str()?;
+            if !CHECK_STATES.contains(&state) || checks.iter().any(|(seen, _)| *seen == id) {
+                return None;
+            }
+            checks.push((id, state));
+        }
+        Some(Self {
+            desktop: report.get("desktop").and_then(serde_json::Value::as_str),
+            checks,
+        })
+    }
+
+    fn state(&self, id: &str) -> Option<&'a str> {
+        self.checks
             .iter()
-            .find(|check| check.get("id").and_then(serde_json::Value::as_str) == Some(id))
-            .and_then(|check| check.get("state"))
-            .and_then(serde_json::Value::as_str)
-    };
-    let component_valid = state("component") == Some("pass");
-    let manifest_valid = state("manifest") == Some("pass");
-    // A system component that invokes one user's home-directory binary is
-    // registered, but is not a valid shared installation. Keep the explicit
-    // administrator-integration step available for this unsafe legacy state.
-    let manifest_scope_valid = state("manifest-scope") == Some("pass");
-    Some(!(component_valid && manifest_valid && manifest_scope_valid))
+            .find(|(check, _)| *check == id)
+            .map(|(_, state)| *state)
+    }
+
+    /// Whether the administrator registration step is needed.
+    pub(crate) fn registration_needed(&self) -> bool {
+        // A system component that invokes one user's home-directory binary
+        // is registered, but is not a valid shared installation. Keep the
+        // explicit administrator-integration step available for this unsafe
+        // legacy state.
+        !["component", "manifest", "manifest-scope"]
+            .iter()
+            .all(|id| self.state(id) == Some("pass"))
+    }
+
+    /// Whether the preflight blocks an unattended finish. It must be a GNOME
+    /// report, the checks in `CHECKS_REQUIRED_TO_PASS` must be present and
+    /// passing, and no check outside `CHECKS_SETUP_RESOLVES` may fail.
+    pub(crate) fn blocks_unattended_finish(&self) -> bool {
+        self.desktop != Some("gnome")
+            || !CHECKS_REQUIRED_TO_PASS
+                .iter()
+                .all(|required| self.state(required) == Some("pass"))
+            || self
+                .checks
+                .iter()
+                .any(|(id, state)| *state == "fail" && !CHECKS_SETUP_RESOLVES.contains(id))
+    }
+}
+
+#[cfg(test)]
+fn ibus_registration_needed(report: &serde_json::Value) -> Option<bool> {
+    PreflightReport::parse(report).map(|report| report.registration_needed())
 }
 
 fn configure_cli_task_command(command: &mut std::process::Command, config_path: &std::path::Path) {
@@ -196,36 +247,14 @@ const CHECKS_REQUIRED_TO_PASS: &[&str] = &["tools", "gnome-session"];
 
 const CHECK_STATES: &[&str] = &["pass", "warn", "fail", "skip", "unknown"];
 
-/// Whether the preflight blocks an unattended finish. It fails closed: the
-/// report must be a GNOME report whose checks are all well formed (a string
-/// id and a known state), the checks in `CHECKS_REQUIRED_TO_PASS` must be
-/// present and passing, and no check outside `CHECKS_SETUP_RESOLVES` may
-/// fail. A missing, empty or malformed report always blocks.
+/// The `ibus status --json` schema this check understands.
+const PREFLIGHT_SCHEMA: u64 = 4;
+
+/// Whether the preflight blocks an unattended finish. It fails closed: a
+/// missing, empty or malformed report always blocks (see [`PreflightReport`]).
+#[cfg(test)]
 pub(crate) fn preflight_has_blocking_failure(report: &serde_json::Value) -> bool {
-    if report.get("desktop").and_then(serde_json::Value::as_str) != Some("gnome") {
-        return true;
-    }
-    let Some(checks) = report.get("checks").and_then(serde_json::Value::as_array) else {
-        return true;
-    };
-    let mut parsed = Vec::with_capacity(checks.len());
-    for check in checks {
-        let id = check.get("id").and_then(serde_json::Value::as_str);
-        let state = check.get("state").and_then(serde_json::Value::as_str);
-        match (id, state) {
-            (Some(id), Some(state)) if CHECK_STATES.contains(&state) => parsed.push((id, state)),
-            _ => return true,
-        }
-    }
-    let required_pass = CHECKS_REQUIRED_TO_PASS.iter().all(|required| {
-        parsed
-            .iter()
-            .any(|(id, state)| id == required && *state == "pass")
-    });
-    !required_pass
-        || parsed
-            .iter()
-            .any(|(id, state)| *state == "fail" && !CHECKS_SETUP_RESOLVES.contains(id))
+    PreflightReport::parse(report).is_none_or(|report| report.blocks_unattended_finish())
 }
 
 /// Finishing a GNOME setup paused for logout may skip the review dialog only
@@ -1803,13 +1832,21 @@ impl GuiApp {
             self.diagnostics_open = true;
             return Status::error(self.strings.setup_checks_unreadable());
         };
-        let Some(registration_needed) = ibus_registration_needed(&report) else {
+        // Validate the whole structure before reading any of it: a malformed
+        // report goes to diagnostics, never to the review as if valid.
+        let Some((registration_needed, blocking_failure)) =
+            PreflightReport::parse(&report).map(|parsed| {
+                (
+                    parsed.registration_needed(),
+                    parsed.blocks_unattended_finish(),
+                )
+            })
+        else {
             self.diagnostics_open = true;
             return Status::error(self.strings.setup_checks_incomplete());
         };
         // The consent dialog must show findings from the preflight that
         // opened it, not a potentially older background diagnostics snapshot.
-        let blocking_failure = preflight_has_blocking_failure(&report);
         self.setup_ibus_preflight_report = Some(report);
         self.setup_system_integration_required = registration_needed;
         self.setup_consent_acknowledged =
@@ -3639,6 +3676,7 @@ mod tests {
     #[test]
     fn system_registration_consent_requires_a_multiuser_safe_component() {
         let registered = serde_json::json!({
+            "schema": 4,
             "checks": [
                 {"id": "component", "state": "pass"},
                 {"id": "manifest", "state": "pass"},
@@ -3648,6 +3686,7 @@ mod tests {
         assert_eq!(ibus_registration_needed(&registered), Some(false));
 
         let missing = serde_json::json!({
+            "schema": 4,
             "checks": [
                 {"id": "component", "state": "fail"},
                 {"id": "manifest", "state": "skip"}
@@ -3656,6 +3695,7 @@ mod tests {
         assert_eq!(ibus_registration_needed(&missing), Some(true));
 
         let legacy_shared_manifest = serde_json::json!({
+            "schema": 4,
             "checks": [
                 {"id": "component", "state": "pass"},
                 {"id": "manifest", "state": "pass"},
@@ -3668,6 +3708,7 @@ mod tests {
         );
 
         let older_report_without_scope_evidence = serde_json::json!({
+            "schema": 4,
             "checks": [
                 {"id": "component", "state": "pass"},
                 {"id": "manifest", "state": "pass"}
@@ -3682,6 +3723,21 @@ mod tests {
             ibus_registration_needed(&serde_json::json!({"schema": 2})),
             None
         );
+        // Structure is validated before registration is read: an older
+        // schema, a repeated id or a malformed check is not interpreted.
+        let mut older = registered.clone();
+        older["schema"] = serde_json::json!(3);
+        assert_eq!(ibus_registration_needed(&older), None);
+        for bad in [
+            serde_json::json!({"id": "component", "state": "fail"}),
+            serde_json::json!({"id": "other", "state": "maybe"}),
+            serde_json::json!({"id": 7, "state": "pass"}),
+            serde_json::json!({"state": "pass"}),
+        ] {
+            let mut report = registered.clone();
+            report["checks"].as_array_mut().unwrap().push(bad.clone());
+            assert_eq!(ibus_registration_needed(&report), None, "{bad}");
+        }
     }
 
     struct ContinuousOutput {
@@ -4133,8 +4189,7 @@ mod tests {
 
     #[test]
     fn only_failures_setup_cannot_fix_block_an_unreviewed_finish() {
-        let report =
-            |checks: serde_json::Value| serde_json::json!({ "desktop": "gnome", "checks": checks });
+        let report = |checks: serde_json::Value| serde_json::json!({ "schema": 4, "desktop": "gnome", "checks": checks });
         let with = |extra: serde_json::Value| {
             let mut checks = vec![
                 serde_json::json!({"id": "tools", "state": "pass"}),
@@ -4201,6 +4256,23 @@ mod tests {
         assert!(preflight_has_blocking_failure(&with(
             serde_json::json!({"id": "engine"})
         )));
+        // A repeated id, even with agreeing states, is malformed.
+        assert!(preflight_has_blocking_failure(&with(
+            serde_json::json!({"id": "tools", "state": "pass"})
+        )));
+        assert!(preflight_has_blocking_failure(&with(
+            serde_json::json!({"id": "tools", "state": "fail"})
+        )));
+        // A schema this GUI does not know, or none, is not trusted.
+        for schema in [
+            serde_json::json!(5),
+            serde_json::json!(null),
+            serde_json::json!("4"),
+        ] {
+            let mut report = with(serde_json::json!({"id": "engine", "state": "pass"}));
+            report["schema"] = schema.clone();
+            assert!(preflight_has_blocking_failure(&report), "{schema}");
+        }
         // A report from another desktop never finishes a GNOME setup unattended.
         let mut kde = with(serde_json::json!({"id": "engine", "state": "pass"}));
         kde["desktop"] = "kde-wayland".into();

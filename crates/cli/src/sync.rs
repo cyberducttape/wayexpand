@@ -243,6 +243,14 @@ fn run_git(
         command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            // No automatic gc or maintenance: git runs them detached after
+            // a fetch, beyond the process-group kill and the resource limits,
+            // and their repacks delete packs while intake measures them.
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "gc.auto")
+            .env("GIT_CONFIG_VALUE_0", "0")
+            .env("GIT_CONFIG_KEY_1", "maintenance.auto")
+            .env("GIT_CONFIG_VALUE_1", "false")
             .env_remove("GIT_SSH")
             .env_remove("GIT_SSH_COMMAND")
             .env_remove("GIT_ASKPASS")
