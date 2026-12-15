@@ -141,7 +141,7 @@ def render_packaging():
     lines = [
         f"**Publication status from the shared manifest (audited {STATUS['audited_on']}):** "
         f"GitHub {release['channel']} release {release['version']} binary assets published: {release['binary_assets_published']}. "
-        f"Launchpad PPA: {ppa['status']} for {ppa['architectures']}.",
+        f"Launchpad PPA: {ppa['status']} for {human_join(ppa['architectures'])}.",
         "",
         "| Distribution | PPA package status | Source snapshot | Latest build |",
         "|---|---|---|---|",
@@ -209,6 +209,14 @@ def render_status_row():
     return f"| Distribution packages | {assets}; {ppa}; {copr}; {certification} |"
 
 
+def human_join(items):
+    """Join names as prose: "A", "A and B", "A, B and C"."""
+    items = list(items)
+    if len(items) <= 2:
+        return " and ".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
 def render_install_table():
     latest = "[latest GitHub release](https://github.com/cyberducttape/wayexpand/releases/latest)"
     rows = [
@@ -221,7 +229,7 @@ def render_install_table():
     current = ppa_current_series()
     if current:
         rows.append(
-            f"| {', '.join(current)} (amd64), daily builds | the [WayExpand PPA](#ubuntu-ppa) |"
+            f"| {human_join(current)} (amd64), daily builds | the [WayExpand PPA](#ubuntu-ppa) |"
         )
     else:
         rows.append(
@@ -236,10 +244,10 @@ def render_install_table():
 def render_ppa_section():
     ppa = STATUS["ppa"]
     current = ppa_current_series()
-    served = ", ".join(current) if current else "Ubuntu 26.04 (Resolute) and newer"
+    served = human_join(current) if current else "Ubuntu 26.04 (Resolute) and newer"
     text = (
         f"The PPA publishes {ppa['status']} for {served} on "
-        f"{', '.join(ppa['architectures'])}. Ubuntu 24.04 cannot be served yet because "
+        f"{human_join(ppa['architectures'])}. Ubuntu 24.04 cannot be served yet because "
         "its archive has no Rust 1.92; build from source there."
     )
     if not current:

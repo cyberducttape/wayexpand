@@ -14,12 +14,12 @@ packagers and source-build users need a compatible toolchain.
 ## Quick Reference
 
 <!-- generated-install-status:start -->
-**Publication status from the shared manifest (audited 2026-12-13):** GitHub experimental-preview release 1.3.7 binary assets published: True. Launchpad PPA: experimental daily builds for ['amd64'].
+**Publication status from the shared manifest (audited 2026-12-14):** GitHub experimental-preview release 1.3.7 binary assets published: True. Launchpad PPA: experimental daily builds for amd64.
 
 | Distribution | PPA package status | Source snapshot | Latest build |
 |---|---|---|---|
-| Ubuntu 26.04 (Resolute) | 1.3.7 — stale | 2026-12-08 | failing |
-| Ubuntu 26.10 (Stonking) | 1.3.7 — stale | 2026-12-08 | failing |
+| Ubuntu 26.04 (Resolute) | 1.3.7 — current | 2026-12-14 | succeeded |
+| Ubuntu 26.10 (Stonking) | 1.3.7 — current | 2026-12-14 | succeeded |
 | Ubuntu 24.04 (Noble) | 0.2.0 — stale | 2026-09-16 | not-built |
 | Ubuntu 22.04 (Jammy) | 0.2.0 — stale | 2026-09-16 | not-built |
 
