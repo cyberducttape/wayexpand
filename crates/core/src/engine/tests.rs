@@ -3754,8 +3754,6 @@ fn process_descendants_cleaned_up_on_successful_exit() {
     // successfully. The descendant waits before writing its marker so the
     // test observes continued execution, rather than shell redirection
     // creating the file before the descendant is killed.
-    use std::fs::File;
-    use std::io::Write;
     use std::path::PathBuf;
     use std::thread;
     use std::time::Duration;
@@ -3782,11 +3780,7 @@ fn process_descendants_cleaned_up_on_successful_exit() {
     let _ = std::fs::remove_file(&script_path);
     let _ = std::fs::remove_file(&output_file);
 
-    let mut script_file = File::create(&script_path).unwrap();
-    script_file.write_all(script_content.as_bytes()).unwrap();
-    drop(script_file);
-
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_test_executable(&script_path, &script_content, 0o755);
 
     let cmd = format!(
         "[[expansion]]\ntrigger = \":spawn\"\nreplacement = \"x\"\ncommand = {{ program = \"{}\", timeout_ms = 5000 }}\n",
@@ -3824,8 +3818,6 @@ fn process_descendants_cleaned_up_on_successful_exit() {
 #[cfg(unix)]
 #[test]
 fn hotkey_descendants_are_cleaned_up_on_successful_exit() {
-    use std::fs::File;
-    use std::io::Write;
     use std::path::PathBuf;
     use std::thread;
     use std::time::Duration;
@@ -3845,10 +3837,7 @@ fn hotkey_descendants_are_cleaned_up_on_successful_exit() {
         "#!/bin/bash\n(sleep 1; printf survived > {}) &\nexit 0\n",
         output_file.display()
     );
-    let mut script_file = File::create(&script_path).unwrap();
-    script_file.write_all(script_content.as_bytes()).unwrap();
-    drop(script_file);
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_test_executable(&script_path, &script_content, 0o755);
 
     let action = HotkeyResult {
         chord: KeyChord::parse("Ctrl+Alt+H").unwrap(),
@@ -3881,9 +3870,6 @@ fn hotkey_descendants_are_cleaned_up_on_successful_exit() {
 #[cfg(unix)]
 #[test]
 fn detached_stdout_holder_returns_incomplete_output_without_blocking() {
-    use std::fs::File;
-    use std::io::Write;
-
     let script_path = format!(
         "/tmp/wayexpand-detached-stdout-test-{}.sh",
         std::process::id()
@@ -3899,10 +3885,7 @@ fn detached_stdout_holder_returns_incomplete_output_without_blocking() {
         "#!/bin/sh\n(setsid sh -c 'sleep 1; printf escaped > \"{}\"' >&1 2>/dev/null </dev/null &)\nprintf 'ready\\n'\n",
         escaped_marker
     );
-    let mut script_file = File::create(&script_path).unwrap();
-    script_file.write_all(script_content.as_bytes()).unwrap();
-    drop(script_file);
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_test_executable(std::path::Path::new(&script_path), &script_content, 0o755);
 
     let command = CommandConfig {
         action: None,
@@ -6471,6 +6454,36 @@ fn usage_stats_round_trip_through_a_private_file() {
     let _ = std::fs::remove_dir_all(directory);
 }
 
+/// Write an executable script without the test process ever holding a
+/// writable descriptor on it. Exec fails with ETXTBSY ("Text file busy")
+/// while any process has the file open for writing, and a child that
+/// another test thread forks inherits every open descriptor until its own
+/// exec closes them (close-on-exec acts only at exec). With a descriptor
+/// held here, a concurrent spawn anywhere in the test binary could keep the
+/// script busy at the moment it is run. A short-lived shell writes it
+/// instead; it exits before the script is run, and no other child of this
+/// process ever had the file open.
+fn write_test_executable(path: &std::path::Path, contents: &str, mode: u32) {
+    use std::io::Write as _;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("umask 077 && cat >\"$1\" && chmod \"$2\" \"$1\"")
+        .arg("write-test-executable")
+        .arg(path)
+        .arg(format!("{mode:o}"))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the script writer");
+    writer
+        .stdin
+        .take()
+        .expect("script writer stdin")
+        .write_all(contents.as_bytes())
+        .expect("write the script");
+    let status = writer.wait().expect("wait for the script writer");
+    assert!(status.success(), "script writer failed: {status}");
+}
+
 static FORM_HELPER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Point the engine at a fake form helper script for the life of the guard.
@@ -6481,7 +6494,6 @@ struct FakeFormHelper {
 
 impl FakeFormHelper {
     fn new(name: &str, script: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let guard = FORM_HELPER_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -6489,8 +6501,7 @@ impl FakeFormHelper {
             "wayexpand-form-helper-{name}-{}",
             std::process::id()
         ));
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_test_executable(&path, &format!("#!/bin/sh\n{script}\n"), 0o700);
         std::env::set_var("WAYEXPAND_FORM_HELPER", &path);
         Self {
             _guard: guard,
@@ -6555,12 +6566,11 @@ impl FakeFormActionEnvironment {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let helper = directory.join("form-helper");
-        std::fs::write(
+        write_test_executable(
             &helper,
             "#!/bin/sh\nprintf '%s' '{\"choice:environment\":\"staging\",\"field:namespace\":\"default\"}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let previous_helper = std::env::var_os("WAYEXPAND_FORM_HELPER");
         let previous_socket = std::env::var_os("WAYEXPAND_ACTION_BROKER_SOCKET");
         std::env::set_var("WAYEXPAND_FORM_HELPER", &helper);
