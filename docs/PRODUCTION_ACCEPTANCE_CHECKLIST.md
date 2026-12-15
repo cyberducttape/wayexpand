@@ -197,3 +197,103 @@ session evidence; unit tests alone do not satisfy them.
 The currently open items are intentional production gates. In particular,
 evdev must not be treated as approved merely because its unit starts, and
 desktop-independent soak results do not substitute for compositor evidence.
+
+## Release regression checklist
+
+The release regression matrix from the WX-1213 audit (2026-12-13), with the
+evidence each item has today. Items marked "(#364)" or "(#365)" are covered
+once that pull request merges. Headless scenario names refer to
+`scripts/e2e-lib.sh` (run by the KWin, Sway and X11 jobs) and
+`scripts/test-gnome-e2e.sh` (the GNOME IBus acceptance jobs).
+
+### GNOME setup
+
+- [ ] Fresh installation without IBus dependencies. Automated: the preflight
+      `tools` check and `ibus_package_install_for` tests in
+      `crates/backend-ibus/src/chain.rs`. Missing: a run on a freshly
+      created account with IBus absent, which is a manual test.
+- [ ] Logout and automatic continuation. Automated: the login entry and
+      marker tests in `crates/core/src/setup_resume.rs`, and the GNOME jobs'
+      `extension-after-login` and `gnome-ibus-source-after-login`
+      checkpoints (Shell re-login, not the GUI continuation). Missing: a
+      real logout and login on a fresh account, which is a manual test.
+- [x] Cancel and restart setup for the same configuration:
+      `a_delayed_launch_never_touches_a_newer_pause_of_the_same_configuration`
+      (#364); each pause has its own transaction ID.
+- [x] Concurrent setup for two configurations:
+      `only_one_pending_setup_holds_the_login_entry` and
+      `continuations_are_bound_to_one_configuration`.
+- [x] Dangling and chained configuration symlinks:
+      `every_path_to_a_configuration_shares_its_continuation_and_entry`, and
+      `a_configuration_keeps_its_continuation_as_files_come_and_go` (#364).
+- [x] Upgrade between setup pause and resume:
+      `a_continuation_records_the_plan_it_paused_with` binds the plan to the
+      build that paused; a different build gets the review. Not exercised
+      with a real package upgrade.
+- [x] Missing or unknown mandatory preflight checks:
+      `only_complete_reports_without_unfixable_problems_skip_the_review` in
+      `crates/gui/src/app/setup.rs`, and the GNOME jobs compare a live report
+      with `GNOME_SETUP_CHECKS` (#364).
+
+### Expansion reliability
+
+- [ ] Rapid typing during non-atomic replacement. Required in physical
+      certification (`fast-typing`,
+      `second-trigger-during-nonatomic-replacement`,
+      `modifier-during-nonatomic-replacement` in
+      `scripts/test-certification-matrix.sh`). No headless scenario;
+      automatic replacement stays off by default on non-atomic routes.
+- [ ] Focus changes between two windows of the same application. Headless
+      `app_filter_follows_focus` and `focus_transition_stress` use different
+      applications; same-application isolation is certified only for the
+      Quick Picker (`picker-same-app-title-focus-isolation`). Gap.
+- [x] German, US and French keyboard-layout switching: headless
+      `layout_multi_layout_switch`, `layout_de_*`, `layout_fr_azerty`,
+      `layout_us_intl_*`, `layout_change_during_unicode_expansion`; GNOME
+      `gnome-layout-de` and `gnome-layout-fr`.
+- [x] Unicode, combining characters and multiline snippets: headless
+      `unicode_exact_or_refused` (combining marks, emoji sequences),
+      `multiline_replacement`, `terminal_paste_multiline`; GNOME
+      `gnome-gtk-unicode` and `gnome-gtk-gtk4-unicode`.
+- [x] Password-field transitions: headless `input_method_password_field`
+      and `input_method_pin_field`; GNOME `gnome-gtk-password` and
+      `gnome-gtk-gtk4-password`.
+- [ ] Terminal and browser ownership transitions. Automated for IBus alone:
+      `terminal_paste_*`, `browser_expansion_does_not_paste_stale_clipboard`,
+      GNOME `gnome-terminal-safe-passthrough` and
+      `gnome-browser-safe-passthrough`. The IBus/evdev handoff is not
+      implemented (both together stay disabled); its design is
+      [IBUS_EVDEV_OWNERSHIP](IBUS_EVDEV_OWNERSHIP.md), checked by the
+      exhaustive model in `crates/core/src/ownership_model.rs` (#365).
+- [ ] Daemon stall, restart and delayed input replay. Automated: headless
+      `daemon_restart` and `lifecycle_soak`; output-stall and quarantine
+      unit tests in `crates/daemon/src/output_health.rs` and
+      `pending_output.rs`; stalls and late key events for the future
+      handoff in the ownership model (#365). Missing: a headless scenario
+      that stops the daemon (`SIGSTOP`) while input queues.
+
+### Packaging and recovery
+
+- [ ] Install the actual released DEB and RPM packages. Automated for
+      packages built from each change: CI's `Package Install Smoke` jobs.
+      Missing: installing the published release artifacts themselves.
+- [ ] Verify the PPA package build revision. Tool:
+      `scripts/check-ppa-revision.py` (#364) reads the commit built into the
+      served packages. On 2026-12-13 both series served `a97d37aede5d`,
+      191 commits behind main; this item closes after a fresh build is
+      verified current.
+- [x] Filesystems without hard-link support: the login entry no longer uses
+      hard links, and filesystems without `RENAME_NOREPLACE` fail closed;
+      `the_login_entry_on_filesystems_without_no_replace_renames` (#364).
+- [x] Interrupted autostart file publication: the entry is written in full
+      to a temporary file and published by one no-replace rename (#364);
+      `an_unmanaged_entry_written_just_before_the_commit_is_never_replaced`,
+      `removal_never_deletes_a_file_swapped_in_after_the_check`.
+- [ ] Recover from an unavailable runtime. Diagnosed:
+      `missing_extension_and_unavailable_runtime_are_reported_independently`
+      and `daemon_schema_gate_marks_stale_and_missing_runtime_contracts_unavailable`;
+      the GUI reports `background_runtime_unavailable`. Missing: an
+      end-to-end test that recovery restores expansion.
+- [x] x11rb 0.14.0 backend regression tests: `crates/backend-x11` builds
+      against x11rb 0.14.0, and CI's `x11-e2e` job runs the shared scenarios
+      against it on every change.
