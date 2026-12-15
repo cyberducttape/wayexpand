@@ -717,35 +717,50 @@ impl GuiApp {
                 self.notices.push(notice);
             }
         }
-        self.finish_setup_on_launch = launched_by_login_entry
-            && self.gnome_setup_resume_pending
-            && transaction.is_some_and(|transaction| {
-                wayexpand_core::gnome_ibus_setup_resume_transaction(&self.path)
-                    .is_some_and(|pending| pending.id == transaction)
-            });
+        self.finish_setup_transaction = transaction
+            .filter(|_| launched_by_login_entry && self.gnome_setup_resume_pending)
+            .filter(|transaction| paused_setup_transaction_is(&self.path, transaction))
+            .map(str::to_owned);
     }
 
     /// Continue the paused setup the user already started, once, as soon as
     /// no other task is running. Guided setup still stops and asks for any
     /// consent or administrator approval it has not been given.
     pub(crate) fn continue_finish_setup_launch(&mut self) {
-        if !self.finish_setup_on_launch || self.setup_task.is_some() {
+        if self.finish_setup_transaction.is_none() || self.setup_task.is_some() {
             return;
         }
-        self.finish_setup_on_launch = false;
-        if self.gnome_setup_resume_pending {
-            self.finish_paused_setup();
+        let Some(transaction) = self.finish_setup_transaction.take() else {
+            return;
+        };
+        // Checked again here, not only at launch: a cancel and a new pause
+        // in between must not let this launch continue the newer setup.
+        if self.gnome_setup_resume_pending && paused_setup_transaction_is(&self.path, &transaction)
+        {
+            self.finish_paused_setup_transaction(transaction);
         }
     }
 
     /// Continue a setup paused for logout. Everything approved before the
     /// logout is reused; guided setup asks only for what is still missing.
     pub(crate) fn finish_paused_setup(&mut self) {
+        // The user chose to finish the setup that is paused now; bind the
+        // run to that transaction so a change before it starts is noticed.
+        match pending_paused_setup_transaction(&self.path) {
+            Some(pending) => self.finish_paused_setup_transaction(pending),
+            None => {
+                self.logout_to_finish_setup = false;
+                self.start_guided_setup();
+            }
+        }
+    }
+
+    fn finish_paused_setup_transaction(&mut self, transaction: String) {
         self.logout_to_finish_setup = false;
-        self.finish_paused_setup_requested = true;
+        self.finish_paused_setup_transaction = Some(transaction);
         self.start_guided_setup();
         if self.setup_task.is_none() {
-            self.finish_paused_setup_requested = false;
+            self.finish_paused_setup_transaction = None;
         }
     }
 
@@ -2701,6 +2716,29 @@ impl GuiApp {
 }
 
 /// A login-entry failure in words a user can act on.
+/// The pending paused-setup transaction for `config`, if any. Tests stand
+/// in for it so they never write markers under the real account's state
+/// directory.
+pub(crate) fn pending_paused_setup_transaction(config: &std::path::Path) -> Option<String> {
+    #[cfg(test)]
+    if let Some(pending) = PENDING_TRANSACTION_FOR_TEST.with(|cell| cell.borrow().clone()) {
+        return pending;
+    }
+    wayexpand_core::gnome_ibus_setup_resume_transaction(config).map(|pending| pending.id)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(pending)` replaces the marker lookup in this test thread.
+    pub(crate) static PENDING_TRANSACTION_FOR_TEST: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether `transaction` is still the pending paused setup for `config`.
+pub(crate) fn paused_setup_transaction_is(config: &std::path::Path, transaction: &str) -> bool {
+    pending_paused_setup_transaction(config).is_some_and(|pending| pending == transaction)
+}
+
 pub(crate) fn login_entry_problem(
     strings: &crate::lang::Strings,
     error: &std::io::Error,

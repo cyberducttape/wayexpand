@@ -691,11 +691,16 @@ struct GuiApp {
     /// the same result under any desktop.
     pub(crate) compositor: wayexpand_backend_selection::Compositor,
     /// Opened by the one-time login entry after setup paused for a GNOME
-    /// logout: continue that setup once, as soon as no other task runs.
-    finish_setup_on_launch: bool,
-    /// Finishing a paused setup: skip the review dialog when nothing new
-    /// needs approval (see `finish_paused_setup_without_review`).
-    finish_paused_setup_requested: bool,
+    /// logout: the transaction to continue once, as soon as no other task
+    /// runs. The ID itself is kept, not a yes/no, so it can be checked again
+    /// when setup actually starts.
+    finish_setup_transaction: Option<String>,
+    /// Finishing this paused-setup transaction: skip the review dialog when
+    /// nothing new needs approval (see `finish_paused_setup_without_review`).
+    finish_paused_setup_transaction: Option<String>,
+    /// Passed to the next setup command as `--transaction=ID`, so the CLI
+    /// checks under its setup lock that this transaction is still pending.
+    setup_resume_transaction: Option<String>,
     /// Setup paused in this run because GNOME needs a fresh login; the first
     /// run guide shows the logout card instead of "Finish setup".
     logout_to_finish_setup: bool,
@@ -1285,8 +1290,9 @@ impl GuiApp {
             setup_unverified_rollback_available: false,
             gnome_setup_resume_pending,
             compositor,
-            finish_setup_on_launch: false,
-            finish_paused_setup_requested: false,
+            finish_setup_transaction: None,
+            finish_paused_setup_transaction: None,
+            setup_resume_transaction: None,
             logout_to_finish_setup: false,
             resume_card_postponed: false,
             ibus_package_command_copied: false,

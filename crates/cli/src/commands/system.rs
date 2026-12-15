@@ -235,6 +235,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut json = false;
     let mut details = false;
     let mut cancel_resume = false;
+    let mut resume_transaction: Option<String> = None;
     let mut persist_session_integration = false;
     let mut remove_session_integration = false;
     let mut sync_session = false;
@@ -305,9 +306,16 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             value if value.starts_with("--mode=") => {
                 requested_mode = Some(value.trim_start_matches("--mode=").to_owned());
             }
+            value if value.starts_with(wayexpand_core::FINISH_SETUP_TRANSACTION_OPTION) => {
+                let id = &value[wayexpand_core::FINISH_SETUP_TRANSACTION_OPTION.len()..];
+                if id.is_empty() {
+                    usage_bail!("--transaction requires the ID of the paused setup it continues");
+                }
+                resume_transaction = Some(id.to_owned());
+            }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --quarantine-journal | --recover | --verify-unverified | --accept-unverified [--verified-daemon-instance ID --verified-config-fingerprint HASH] | --rollback-unverified | --trial-status]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--transaction=ID] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --quarantine-journal | --recover | --verify-unverified | --accept-unverified [--verified-daemon-instance ID --verified-config-fingerprint HASH] | --rollback-unverified | --trial-status]"
                 )
             }
         }
@@ -495,6 +503,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             || accept_non_atomic_replacement
             || install_system_integration
             || details
+            || resume_transaction.is_some()
         {
             usage_bail!("`wayexpand setup --cancel-resume` cannot be combined with other options");
         }
@@ -809,6 +818,17 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // IBus and app-scoped evdev do work before starting a route service, so
     // recovery inside start_route_service() is too late for those paths.
     let setup_lock = crate::setup_transaction::acquire_recovered_setup_lock()?;
+    // A front end finishing a paused setup names the transaction it was
+    // started for. Check it under the setup lock, which cancelling and every
+    // new pause also take, so a cancel followed by a new pause can never
+    // slip between this check and the changes below.
+    if let Some(transaction) = resume_transaction.as_deref() {
+        let pending = wayexpand_core::gnome_ibus_setup_resume_transaction(&default_config_path());
+        if pending.is_none_or(|pending| pending.id != transaction) {
+            eprintln!("SETUP RESULT: ACTION REQUIRED");
+            bail!("WX-SETUP-RESUME-002: the paused setup this was started for was cancelled or replaced by a newer one; nothing was changed");
+        }
+    }
     if backend == "evdev" {
         if accept_raw_capture {
             crate::setup::record_evdev_consent()?;

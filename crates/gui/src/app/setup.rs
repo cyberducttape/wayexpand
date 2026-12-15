@@ -1072,6 +1072,12 @@ impl GuiApp {
         if system_integration_consent {
             arguments.push("--install-system-integration".into());
         }
+        if let Some(transaction) = self.setup_resume_transaction.take() {
+            arguments.push(format!(
+                "{}{transaction}",
+                wayexpand_core::FINISH_SETUP_TRANSACTION_OPTION
+            ));
+        }
         self.start_cli_task(
             arguments,
             self.strings.status_setup_running().to_owned(),
@@ -1806,10 +1812,17 @@ impl GuiApp {
         }
     }
 
-    fn setup_preflight_result(&mut self, output: &str) -> Status {
+    pub(crate) fn setup_preflight_result(&mut self, output: &str) -> Status {
         // Consumed by this preflight however it ends, so it can never carry
         // over to a later, ordinary Turn on.
-        let finishing_paused_setup = std::mem::take(&mut self.finish_paused_setup_requested);
+        // Checked again now that the preflight is back: the transaction this
+        // run was started for must still be the pending one, or the review
+        // is shown instead of continuing on its own.
+        let finishing_transaction = std::mem::take(&mut self.finish_paused_setup_transaction)
+            .filter(|transaction| {
+                super::first_run::paused_setup_transaction_is(&self.path, transaction)
+            });
+        let finishing_paused_setup = finishing_transaction.is_some();
         let Ok(report) = serde_json::from_str::<serde_json::Value>(output) else {
             self.diagnostics_open = true;
             return Status::error(self.strings.setup_checks_unreadable());
@@ -1844,7 +1857,9 @@ impl GuiApp {
             registration_needed,
             blocking_failure,
         ) {
-            // Everything this step needs was approved before the logout.
+            // Everything this step needs was approved before the logout. The
+            // CLI checks the transaction once more under its setup lock.
+            self.setup_resume_transaction = finishing_transaction;
             self.start_setup_with_replacement_consent(false, false, Some("ibus"));
             return Status::info(self.strings.setup_finishing_after_logout());
         }
@@ -2415,7 +2430,7 @@ impl GuiApp {
                             self.picker_shortcut_error = Some(reason.clone());
                             Status::warning(reason)
                         } else if task_kind.as_deref() == Some("setup-preflight") {
-                            self.finish_paused_setup_requested = false;
+                            self.finish_paused_setup_transaction = None;
                             self.diagnostics_open = true;
                             Status::error(self.strings.setup_could_not_check_stages(&detail))
                         } else if task_kind.as_deref() == Some("upgrade-check") {
@@ -2491,7 +2506,7 @@ impl GuiApp {
                     self.diagnostics_open = true;
                     self.status = Status::error(self.strings.status_setup_failed(&summary));
                 } else if task_kind.as_deref() == Some("setup-preflight") {
-                    self.finish_paused_setup_requested = false;
+                    self.finish_paused_setup_transaction = None;
                     self.diagnostics_open = true;
                     self.status = Status::error(self.strings.setup_preflight_stopped());
                 } else if task_kind.as_deref() == Some("upgrade-check") {

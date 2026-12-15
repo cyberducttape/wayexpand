@@ -6735,3 +6735,53 @@ fn snippet_recovery_completions_update_the_list_and_status() {
     assert!(app.recovery_export_unavailable.is_none());
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn a_login_launch_never_continues_a_pause_that_replaced_its_own() {
+    use crate::app::first_run::PENDING_TRANSACTION_FOR_TEST;
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-finish-transaction-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.gnome_setup_resume_pending = true;
+    let pending = |id: &str| {
+        PENDING_TRANSACTION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(Some(id.to_owned())));
+    };
+
+    // The entry was made for transaction A, and A is pending at launch.
+    pending("a");
+    app.prepare_finish_setup_launch(true, Some("a"));
+    assert_eq!(app.finish_setup_transaction.as_deref(), Some("a"));
+
+    // Before the launch gets to run setup, the user cancels and pauses a
+    // new setup of the same configuration: B is pending now.
+    pending("b");
+    app.continue_finish_setup_launch();
+    assert!(app.setup_task.is_none(), "the old launch started setup");
+    assert!(app.finish_paused_setup_transaction.is_none());
+    assert!(app.finish_setup_transaction.is_none());
+
+    // A launch for a transaction that was never pending does not arm at all.
+    app.prepare_finish_setup_launch(true, Some("a"));
+    assert!(app.finish_setup_transaction.is_none());
+
+    // The preflight result checks once more: a run started for A that comes
+    // back after B replaced it shows the review instead of continuing.
+    app.finish_paused_setup_transaction = Some("a".into());
+    let report = serde_json::json!({
+        "schema": 4,
+        "desktop": "gnome",
+        "checks": [],
+    });
+    let _ = app.setup_preflight_result(&report.to_string());
+    assert!(
+        app.setup_task.is_none(),
+        "a replaced transaction finished unattended"
+    );
+    assert!(app.setup_resume_transaction.is_none());
+
+    PENDING_TRANSACTION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+    let _ = fs::remove_file(&path);
+}
