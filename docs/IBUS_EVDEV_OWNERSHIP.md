@@ -57,6 +57,17 @@ re-acquired the lock. Resets now carry a single-use challenge, issued by
 the daemon to the verified holder. Issuing a new challenge invalidates
 every earlier one, so a reset can never be replayed across acquisitions.
 
+Revision 9: the simulator now exists (`crates/core/src/ownership_model.rs`)
+and found three things in revision 8's offer replies. A `never-held`
+refusal closes its epoch, so checking `closed` first answered a duplicate
+`closed`, not `never-held`: the remembered `never-held` verdict is now
+checked first. The daemon remembers only the highest epoch's verdict, so
+the "same answer" promise holds while that epoch is the highest seen (an
+older duplicate gets `closed`, which IBus does not act on). And `stale` is
+unreachable, because every ended epoch is closed first; it stays as a
+defensive reply. Either side's challenge check alone prevents WE-1211-05;
+both are kept.
+
 Revision 8 (WX-1213-30 to -34): five gaps before implementation.
 Session identity through logind fails for `systemd --user` services, which
 is how the packaged daemon (and, on GNOME, IBus) runs, so the session rules
@@ -391,8 +402,9 @@ and has closed it, so IBus may go straight back to Owner (it held
 ownership a moment ago and no earlier epoch is outstanding, or it would be
 in Revoking). `stale`, `closed`, `superseded` and any refusal without
 `never-held` do not count. A duplicate offer of a `never-held` epoch is
-answered `never-held` again ("Offer replies"), so a retransmission cannot
-turn the exception into a different answer.
+answered `never-held` again while it is the highest epoch seen, and
+`closed` once a later one was ("Offer replies"), so a retransmission can
+never turn the exception into a grant.
 
 A release counts only if it names the daemon instance IBus is talking to,
 IBus's own generation, and the epoch it is waiting for (or, for `reset`,
@@ -651,20 +663,23 @@ it is still waiting for.
 ### Offer replies
 
 The daemon answers every offer with exactly one of these, chosen in this
-order, and repeats the same answer for a duplicate of the same offer:
+order (the first row that applies):
 
 | Reply | When | What IBus may conclude |
 |---|---|---|
 | `superseded` | The offer's generation is not `G_cur`, or the peer is not the process `G_cur` was issued to. | Nothing: Revoking (the epoch may belong to a lease IBus cannot see). |
+| `refused never-held reason=<code>` (repeat) | The epoch is the highest seen and was first answered `never-held`. Checked before `closed`, because that refusal closed it. | As below: Owner. |
 | `closed` | The epoch is at or below `closed_through`. | Nothing: Revoking. |
 | `granted deadline_ns=T` | The epoch is the highest seen, it was granted, and the lease is still held. | The daemon holds it until T − GUARD: Yielded. |
-| `stale` | The epoch is the highest seen and was granted but has ended, or the epoch is lower than the highest seen. | Nothing: Revoking. |
-| `refused never-held reason=<code>` | The epoch is above everything seen, validation (below) rejected it before it was recorded, or it is the highest seen and that is how it was answered the first time. The daemon records the epoch as seen and closes it. | The epoch was never held and never will be: Owner. |
+| `stale` | The epoch is the highest seen and was granted but has ended, or the epoch is lower than the highest seen and not closed. Unreachable in the model, since ending an epoch closes it; kept as a defensive reply. | Nothing: Revoking. |
+| `refused never-held reason=<code>` | The epoch is above everything seen and validation (below) rejected it. The daemon records the epoch as seen, remembers the verdict, and closes it. | The epoch was never held and never will be: Owner. |
 
 The daemon keeps the verdict of the highest epoch seen (granted or
-never-held), so a duplicate of that offer gets the same row, never a
-different one. That is what makes `never-held` safe to repeat and keeps the
-"duplicate gets the same answer" assertion true.
+never-held), so while that epoch is the highest seen a duplicate gets the
+same answer. Once a later epoch is seen, an older duplicate gets `closed`,
+which IBus, no longer waiting on that epoch, ignores. Nothing is ever
+granted after `never-held`, `stale` or `closed` for the same epoch; the
+simulator checks both properties.
 
 ### Lost renewal acknowledgements
 
@@ -856,7 +871,7 @@ In this order, each before the next:
 
 1. **Session identity prototype** ("Session identity"), with its table
    filled in from the real launch paths.
-2. **A standalone ownership simulator** (below), in its own module with no
+2. **A standalone ownership simulator** (below, done), in its own module with no
    dependency on the daemon or the IBus backend, passing every assertion.
    Implementing the protocol directly across the existing daemon and IBus
    backends would make failures hard to attribute; the simulator's state
@@ -864,7 +879,14 @@ In this order, each before the next:
 3. Only then the production state machines, in shadow mode (see
    "Rollout").
 
-This document stays a draft until step 2 exists.
+Step 2 exists: `crates/core/src/ownership_model.rs` (PR #365) runs in CI.
+It explores six focused scenarios exhaustively (1.7 to 3.8 million states
+each in release builds: a lossy channel, daemon restarts, both sides
+restarting, late key events, competing engines, engine crashes with pid
+reuse) and catches six re-introduced bugs from earlier revisions. It does
+not model session identity, uid or session squatting, or the grantor
+socket's backlog; those are covered by step 1 and the "Grantor socket
+lifecycle" rules. This document stays a draft until step 1 is done.
 
 ## Invariant check before implementation
 
