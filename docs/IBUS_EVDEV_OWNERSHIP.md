@@ -512,15 +512,26 @@ with the resolved ID disables the handoff.
 a prototype must resolve the session identity, by the procedure above, from
 the real launch paths and record the result here:
 
-| Launch path | Expected rule | Observed |
+| Launch path | Expected rule | Observed (Fedora 44, GNOME 50, systemd 259) |
 |---|---|---|
-| Packaged daemon, `systemctl --user start wayexpand` | 2 | to measure |
-| Daemon started from a terminal in the session | 1 | to measure |
-| IBus engine under GNOME's ibus systemd unit | 2 | to measure |
+| Packaged daemon, `systemctl --user start wayexpand` | 2 | 2, session 2 (measured with a transient `systemd-run --user` service in `app.slice`, the same placement) |
+| Daemon started from a terminal in the session | 1 | **2**, session 2: the terminal's children live in a `ptyxis-spawn-*.scope` under `user@1000.service`, not in the session scope, and `XDG_SESSION_ID` is unset |
+| IBus engine under GNOME's ibus systemd unit | 2 | 2, session 2 (`org.freedesktop.IBus.session.GNOME.service`, both `ibus-daemon` and `wayexpand-ibus`) |
 | IBus engine under KWin's input method (Plasma) | 1 or 2 | to measure |
-| IBus engine from `ibus-daemon` started by hand / `ibus start` | 1 | to measure |
+| IBus engine from `ibus-daemon` started by hand / `ibus start` | 1 | 2 expected, as for any terminal child on GNOME; to confirm |
 | Second graphical session of the same user (second seat, remote) | disabled | to measure |
 | Nested session (`gnome-shell --nested`, private test sessions) | 1 or disabled | to measure |
+
+First results (2026-12-14): on GNOME, rule 1 never applied, not even to a
+process started from a terminal; every process resolved through rule 2 to
+the one graphical session. The user also has a second logind session of
+class `manager` (systemd's user-manager session, type `unspecified`); the
+`wayland`/`x11` type filter in rule 2 correctly ignores it, and
+`sd_uid_get_display` names the graphical session. Both sides therefore
+agree on every GNOME path measured so far, and rule 2's "exactly one
+graphical session" condition, not rule 1, decides whether the handoff is
+available. The remaining rows need a Plasma session, a second session of
+the same user, and a nested session.
 
 The state machines are written only after the prototype shows both sides
 agree on every path where the handoff is meant to work, so a
