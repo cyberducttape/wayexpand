@@ -265,6 +265,14 @@ pub(crate) fn finish_paused_setup_without_review(
         && !blocking_failure
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `Some(tasks)`: `start_cli_task` records each command here instead of
+    /// running the CLI, so tests never change the real system.
+    pub(crate) static CLI_TASKS_FOR_TEST: std::cell::RefCell<Option<Vec<Vec<String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// This GUI's exact build, for comparing setup plans: the CLI it runs comes
 /// from the same build and records the same identity.
 pub(crate) fn current_setup_build() -> Option<String> {
@@ -1476,6 +1484,17 @@ impl GuiApp {
         if self.setup_task.is_some() {
             return;
         }
+        // Tests record the command instead of running a real CLI.
+        #[cfg(test)]
+        if CLI_TASKS_FOR_TEST.with(|recorded| {
+            let mut recorded = recorded.borrow_mut();
+            recorded
+                .as_mut()
+                .map(|tasks| tasks.push(arguments.clone()))
+                .is_some()
+        }) {
+            return;
+        }
         let is_trial_status = arguments
             .iter()
             .map(String::as_str)
@@ -1818,11 +1837,13 @@ impl GuiApp {
         // Checked again now that the preflight is back: the transaction this
         // run was started for must still be the pending one, or the review
         // is shown instead of continuing on its own.
-        let finishing_transaction = std::mem::take(&mut self.finish_paused_setup_transaction)
-            .filter(|transaction| {
-                super::first_run::paused_setup_transaction_is(&self.path, transaction)
+        // The transaction and the plan it paused with come from one read.
+        let finishing =
+            std::mem::take(&mut self.finish_paused_setup_transaction).and_then(|transaction| {
+                super::first_run::pending_paused_setup(&self.path)
+                    .filter(|pending| pending.id == transaction)
             });
-        let finishing_paused_setup = finishing_transaction.is_some();
+        let finishing_paused_setup = finishing.is_some();
         let Ok(report) = serde_json::from_str::<serde_json::Value>(output) else {
             self.diagnostics_open = true;
             return Status::error(self.strings.setup_checks_unreadable());
@@ -1846,9 +1867,9 @@ impl GuiApp {
         self.setup_system_integration_required = registration_needed;
         self.setup_consent_acknowledged =
             self.config.settings.compatibility_mode != wayexpand_core::CompatibilityMode::Off;
-        let paused_plan = finishing_paused_setup
-            .then(|| wayexpand_core::gnome_ibus_setup_resume_plan(&self.path))
-            .flatten();
+        let (finishing_transaction, paused_plan) = finishing
+            .map(|pending| (Some(pending.id), pending.plan))
+            .unwrap_or_default();
         if finish_paused_setup_without_review(
             finishing_paused_setup,
             self.config.settings.compatibility_mode,

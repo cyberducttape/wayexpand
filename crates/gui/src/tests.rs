@@ -6739,6 +6739,8 @@ fn snippet_recovery_completions_update_the_list_and_status() {
 #[test]
 fn a_login_launch_never_continues_a_pause_that_replaced_its_own() {
     use crate::app::first_run::PENDING_TRANSACTION_FOR_TEST;
+    use crate::app::setup::{current_setup_build, CLI_TASKS_FOR_TEST};
+    use wayexpand_backend_ibus::chain::{GnomeSetupCheckRule, GNOME_SETUP_CHECKS};
     let path = std::env::temp_dir().join(format!(
         "wayexpand-gui-finish-transaction-{}.toml",
         std::process::id()
@@ -6746,9 +6748,43 @@ fn a_login_launch_never_continues_a_pause_that_replaced_its_own() {
     let _ = fs::remove_file(&path);
     let mut app = GuiApp::load(path.clone()).unwrap();
     app.gnome_setup_resume_pending = true;
+    app.config.settings.compatibility_mode = wayexpand_core::CompatibilityMode::TrackedFocus;
+    // A setup paused with the plan this build would run now, so nothing but
+    // the transaction stands between the preflight and an unattended finish.
+    let plan = current_setup_build().map(|build| {
+        wayexpand_core::gnome_setup_plan(
+            wayexpand_core::CompatibilityMode::TrackedFocus,
+            false,
+            false,
+            &build,
+        )
+    });
     let pending = |id: &str| {
-        PENDING_TRANSACTION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(Some(id.to_owned())));
+        let transaction = wayexpand_core::SetupResumeTransaction {
+            id: id.to_owned(),
+            plan: plan.clone(),
+        };
+        PENDING_TRANSACTION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(Some(transaction)));
     };
+    // A complete GNOME report in which every check passes (desktop is
+    // skipped on GNOME): on its own, it allows an unattended finish.
+    let checks: Vec<_> = GNOME_SETUP_CHECKS
+        .iter()
+        .map(|(id, rule)| {
+            let state = match rule {
+                GnomeSetupCheckRule::MustSkip => "skip",
+                _ => "pass",
+            };
+            serde_json::json!({"id": id, "state": state})
+        })
+        .collect();
+    let report = serde_json::json!({"schema": 4, "desktop": "gnome", "checks": checks}).to_string();
+    let take_tasks = || {
+        CLI_TASKS_FOR_TEST
+            .with(|cell| cell.borrow_mut().replace(Vec::new()))
+            .unwrap_or_default()
+    };
+    take_tasks();
 
     // The entry was made for transaction A, and A is pending at launch.
     pending("a");
@@ -6759,29 +6795,47 @@ fn a_login_launch_never_continues_a_pause_that_replaced_its_own() {
     // new setup of the same configuration: B is pending now.
     pending("b");
     app.continue_finish_setup_launch();
-    assert!(app.setup_task.is_none(), "the old launch started setup");
+    assert!(take_tasks().is_empty(), "the old launch started a command");
     assert!(app.finish_paused_setup_transaction.is_none());
     assert!(app.finish_setup_transaction.is_none());
 
-    // A launch for a transaction that was never pending does not arm at all.
+    // A launch for a transaction that is not pending does not arm at all.
     app.prepare_finish_setup_launch(true, Some("a"));
     assert!(app.finish_setup_transaction.is_none());
 
-    // The preflight result checks once more: a run started for A that comes
-    // back after B replaced it shows the review instead of continuing.
+    // The preflight result decides with the same complete report both ways.
+    if plan.is_some() {
+        // A is still current: setup runs unattended and the CLI is told
+        // which transaction to check under its lock.
+        pending("a");
+        app.finish_paused_setup_transaction = Some("a".into());
+        let _ = app.setup_preflight_result(&report);
+        let tasks = take_tasks();
+        assert_eq!(tasks.len(), 1, "{tasks:?}");
+        assert_eq!(tasks[0].first().map(String::as_str), Some("setup"));
+        assert!(
+            tasks[0]
+                .iter()
+                .any(|argument| argument == "--transaction=a"),
+            "{tasks:?}"
+        );
+        app.setup_consent_open = false;
+    } else {
+        eprintln!("this build has no exact identity, so a paused plan never matches; checking only the refusal");
+    }
+    // B replaced A between starting and the preflight's return: nothing
+    // runs, and the review opens instead.
+    pending("b");
     app.finish_paused_setup_transaction = Some("a".into());
-    let report = serde_json::json!({
-        "schema": 4,
-        "desktop": "gnome",
-        "checks": [],
-    });
-    let _ = app.setup_preflight_result(&report.to_string());
+    let _ = app.setup_preflight_result(&report);
     assert!(
-        app.setup_task.is_none(),
+        take_tasks().is_empty(),
         "a replaced transaction finished unattended"
     );
+    assert!(app.setup_consent_open, "the review did not open");
     assert!(app.setup_resume_transaction.is_none());
 
+    CLI_TASKS_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
     PENDING_TRANSACTION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
     let _ = fs::remove_file(&path);
 }

@@ -2716,22 +2716,30 @@ impl GuiApp {
 }
 
 /// A login-entry failure in words a user can act on.
-/// The pending paused-setup transaction for `config`, if any. Tests stand
-/// in for it so they never write markers under the real account's state
-/// directory.
-pub(crate) fn pending_paused_setup_transaction(config: &std::path::Path) -> Option<String> {
+/// The pending paused setup for `config` (its transaction and plan, from
+/// one read of the marker), if any. Tests stand in for it so they never
+/// write markers under the real account's state directory.
+pub(crate) fn pending_paused_setup(
+    config: &std::path::Path,
+) -> Option<wayexpand_core::SetupResumeTransaction> {
     #[cfg(test)]
     if let Some(pending) = PENDING_TRANSACTION_FOR_TEST.with(|cell| cell.borrow().clone()) {
         return pending;
     }
-    wayexpand_core::gnome_ibus_setup_resume_transaction(config).map(|pending| pending.id)
+    wayexpand_core::gnome_ibus_setup_resume_transaction(config)
+}
+
+/// The pending paused setup's transaction ID for `config`, if any.
+pub(crate) fn pending_paused_setup_transaction(config: &std::path::Path) -> Option<String> {
+    pending_paused_setup(config).map(|pending| pending.id)
 }
 
 #[cfg(test)]
 thread_local! {
     /// `Some(pending)` replaces the marker lookup in this test thread.
-    pub(crate) static PENDING_TRANSACTION_FOR_TEST: std::cell::RefCell<Option<Option<String>>> =
-        const { std::cell::RefCell::new(None) };
+    pub(crate) static PENDING_TRANSACTION_FOR_TEST: std::cell::RefCell<
+        Option<Option<wayexpand_core::SetupResumeTransaction>>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 /// Whether `transaction` is still the pending paused setup for `config`.
