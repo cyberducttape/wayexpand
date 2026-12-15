@@ -277,11 +277,11 @@ once that pull request merges. Headless scenario names refer to
 - [ ] Install the actual released DEB and RPM packages. Automated for
       packages built from each change: CI's `Package Install Smoke` jobs.
       Missing: installing the published release artifacts themselves.
-- [ ] Verify the PPA package build revision. Tool:
+- [x] Verify the PPA package build revision:
       `scripts/check-ppa-revision.py` (#364) reads the commit built into the
-      served packages. On 2026-12-13 both series served `a97d37aede5d`,
-      191 commits behind main; this item closes after a fresh build is
-      verified current.
+      served packages. On 2026-12-14 both series served `a3db9911f260`,
+      0 commits behind main. Run it before each release; the nightly
+      Launchpad check does not run it yet.
 - [x] Filesystems without hard-link support: the login entry no longer uses
       hard links, and filesystems without `RENAME_NOREPLACE` fail closed;
       `the_login_entry_on_filesystems_without_no_replace_renames` (#364).
