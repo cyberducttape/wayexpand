@@ -1215,7 +1215,7 @@ fi
 # check table in backend-ibus (GNOME_SETUP_CHECKS); a GNOME report must list
 # exactly those checks, or every finish falls back to the review. The table
 # is read from the source tree, which certification installs do not carry.
-gnome_setup_checks_source="$project_dir/crates/backend-ibus/src/chain.rs"
+gnome_setup_checks_source="$E2E_PROJECT_DIR/crates/backend-ibus/src/chain.rs"
 if [ -f "$gnome_setup_checks_source" ]; then
     if ! python3 - "$E2E_WORK/ibus-after-input-context.json" "$gnome_setup_checks_source" <<'PY'
 import json
