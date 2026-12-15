@@ -1227,7 +1227,7 @@ with open(sys.argv[1], encoding="utf-8") as source:
 with open(sys.argv[2], encoding="utf-8") as source:
     text = source.read()
 table = text.split("pub const GNOME_SETUP_CHECKS", 1)[1].split("];", 1)[0]
-expected = re.findall(r'\("([a-z-]+)", GnomeSetupCheckRule::', table)
+expected = re.findall(r'\(\s*"([a-z-]+)",\s*GnomeSetupCheckRule::', table)
 actual = [check["id"] for check in report["checks"]]
 assert report["desktop"] == "gnome", report["desktop"]
 assert sorted(actual) == sorted(expected), {"report": actual, "table": expected}
