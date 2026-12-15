@@ -96,42 +96,88 @@ impl ConfigIdentity {
     }
 }
 
+/// The kernel's own limit on symbolic links followed for one lookup.
+const MAX_SYMLINK_HOPS: usize = 40;
+
 /// `path` with symbolic links resolved, as [`fs::canonicalize`] gives it
-/// once everything exists.
+/// once everything exists, and the same before: a configuration's identity
+/// must not change when its file, its directory or a link's missing target
+/// appears later.
+///
+/// Resolution walks the path one component at a time, as the kernel does.
+/// Every symbolic link is followed wherever it sits, dangling or not,
+/// relative to the directory holding it or absolute; `..` applies to the
+/// resolved prefix; components that do not exist yet are kept as written.
+/// More than [`MAX_SYMLINK_HOPS`] links (a loop) gives up resolving and keeps
+/// the lexically normalised absolute path, which stays the same for as long
+/// as the loop does.
 fn resolve_config_path(path: &Path) -> PathBuf {
-    let mut current = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    // The kernel's own limit on links followed for one lookup.
-    for _ in 0..40 {
-        if let Ok(resolved) = fs::canonicalize(&current) {
-            return resolved;
-        }
-        // A dangling link: follow it by hand to where the file will be.
-        match fs::read_link(&current) {
-            Ok(target) => current = directory_of(&current).join(target),
-            Err(_) => break,
-        }
-    }
-    // Missing: the deepest ancestor that exists, resolved, then the rest.
-    let mut missing = Vec::new();
-    let mut ancestor = current.as_path();
-    let base = loop {
-        match fs::canonicalize(ancestor) {
-            Ok(resolved) => break resolved,
-            Err(_) => match (ancestor.parent(), ancestor.file_name()) {
-                (Some(parent), Some(name)) => {
-                    missing.push(name.to_os_string());
-                    ancestor = parent;
-                }
-                // `..` or the root: give up resolving and keep it lexical.
-                _ => break ancestor.to_path_buf(),
-            },
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut pending: VecDeque<OsString> = VecDeque::new();
+    let push_components = |pending: &mut VecDeque<OsString>, path: &Path, front: bool| {
+        let parts: Vec<OsString> = path
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::ParentDir => Some(OsString::from("..")),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect();
+        if front {
+            for part in parts.into_iter().rev() {
+                pending.push_front(part);
+            }
+        } else {
+            pending.extend(parts);
         }
     };
-    let mut resolved = base;
-    for name in missing.into_iter().rev() {
-        resolved.push(name);
+    push_components(&mut pending, &absolute, false);
+
+    let mut resolved = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(name) = pending.pop_front() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&name);
+        let is_link = fs::symlink_metadata(&candidate)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if !is_link {
+            // An existing file or directory, or one that does not exist yet.
+            resolved = candidate;
+            continue;
+        }
+        hops += 1;
+        let target = match fs::read_link(&candidate) {
+            Ok(target) if hops <= MAX_SYMLINK_HOPS => target,
+            _ => return lexically_normal(&absolute),
+        };
+        if target.is_absolute() {
+            resolved = PathBuf::from("/");
+        }
+        push_components(&mut pending, &target, true);
     }
     resolved
+}
+
+/// `path` with `.` and `..` removed without consulting the filesystem.
+fn lexically_normal(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(name) => normal.push(name),
+            std::path::Component::ParentDir => {
+                normal.pop();
+            }
+            _ => {}
+        }
+    }
+    normal
 }
 
 /// `~/.local/state/wayexpand/setup-resume`, from the account's home in the
@@ -1606,6 +1652,96 @@ mod tests {
         assert!(!gnome_ibus_setup_resume_marker_present(&config));
         fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).unwrap();
         clear_gnome_ibus_setup_resume(&chain).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // WX-1214-03: a link anywhere in the path, not only the last component,
+    // may dangle; the identity must not change when its target appears.
+    #[test]
+    fn dangling_directory_links_keep_the_identity_when_their_target_appears() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch_dir("resume-identity-parent-links");
+        let canonical = |path: &Path| fs::canonicalize(path).unwrap();
+
+        // ~/config-link -> ~/missing-directory, config in the link.
+        let absolute_link = dir.join("config-link");
+        symlink(dir.join("missing-directory"), &absolute_link).unwrap();
+        let config = absolute_link.join("expansions.toml");
+        // A relative link through `..`, and a chain of two directory links.
+        fs::create_dir(dir.join("links")).unwrap();
+        let relative_link = dir.join("links/relative");
+        symlink("../later/./work", &relative_link).unwrap();
+        let relative_config = relative_link.join("nested/expansions.toml");
+        let chained_link = dir.join("chained");
+        symlink("links/relative", &chained_link).unwrap();
+        let chained_config = chained_link.join("nested/expansions.toml");
+
+        let before = [
+            resolve_config_path(&config),
+            resolve_config_path(&relative_config),
+            resolve_config_path(&chained_config),
+        ];
+        assert_eq!(before[0], dir.join("missing-directory/expansions.toml"));
+        assert_eq!(before[1], dir.join("later/work/nested/expansions.toml"));
+        assert_eq!(before[1], before[2]);
+        mark_gnome_ibus_setup_resume(&config, None).unwrap();
+        let id = gnome_ibus_setup_resume_transaction(&config).unwrap().id;
+
+        // Everything appears: the same paths as canonicalize, so the same
+        // identity and the same continuation.
+        fs::create_dir(dir.join("missing-directory")).unwrap();
+        fs::write(&config, "").unwrap();
+        fs::create_dir_all(dir.join("later/work/nested")).unwrap();
+        fs::write(&relative_config, "").unwrap();
+        assert_eq!(resolve_config_path(&config), canonical(&config));
+        assert_eq!(resolve_config_path(&config), before[0]);
+        assert_eq!(
+            resolve_config_path(&relative_config),
+            canonical(&relative_config)
+        );
+        assert_eq!(resolve_config_path(&relative_config), before[1]);
+        assert_eq!(resolve_config_path(&chained_config), before[2]);
+        assert_eq!(
+            gnome_ibus_setup_resume_transaction(&config).map(|pending| pending.id),
+            Some(id)
+        );
+
+        // `..` after a link applies to the link's target, as in the kernel.
+        let through_parent = chained_link.join("nested/../nested/expansions.toml");
+        assert_eq!(
+            resolve_config_path(&through_parent),
+            canonical(&through_parent)
+        );
+
+        clear_gnome_ibus_setup_resume(&config).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn symlink_loops_resolve_to_a_stable_path_without_hanging() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch_dir("resume-identity-loops");
+        symlink("b", dir.join("a")).unwrap();
+        symlink("a", dir.join("b")).unwrap();
+        symlink("self", dir.join("self")).unwrap();
+        for config in [
+            dir.join("a/expansions.toml"),
+            dir.join("self"),
+            dir.join("b/../a/x.toml"),
+        ] {
+            let first = resolve_config_path(&config);
+            assert_eq!(resolve_config_path(&config), first, "{}", config.display());
+            assert_eq!(first, lexically_normal(&config));
+        }
+        // More links than the kernel follows is a loop too.
+        let mut previous = dir.join("end");
+        for hop in 0..=MAX_SYMLINK_HOPS {
+            let link = dir.join(format!("hop{hop}"));
+            symlink(&previous, &link).unwrap();
+            previous = link;
+        }
+        let deep = previous.join("x.toml");
+        assert_eq!(resolve_config_path(&deep), lexically_normal(&deep));
         fs::remove_dir_all(dir).unwrap();
     }
 
