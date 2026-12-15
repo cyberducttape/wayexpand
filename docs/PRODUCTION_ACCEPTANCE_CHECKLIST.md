@@ -243,10 +243,18 @@ once that pull request merges. Headless scenario names refer to
       `modifier-during-nonatomic-replacement` in
       `scripts/test-certification-matrix.sh`). No headless scenario;
       automatic replacement stays off by default on non-atomic routes.
-- [ ] Focus changes between two windows of the same application. Headless
-      `app_filter_follows_focus` and `focus_transition_stress` use different
-      applications; same-application isolation is certified only for the
-      Quick Picker (`picker-same-app-title-focus-isolation`). Gap.
+- [x] Focus changes between two windows of the same application: the
+      focus stamp tracks the window instance, not the application, so a
+      switch between two windows with the same app ID and title is a change
+      (`focus_witness_ignores_titles_and_detects_window_changes` in
+      `crates/core/src/backend.rs`). Without an instance ID the check never
+      confirms the target (`focus_witness_never_confirms_app_only_identity_or_a_stopped_tracker`),
+      and a non-atomic replacement is then refused with `focus-unconfirmed`
+      unless the user chose the untracked-focus compatibility mode
+      (`crates/daemon/src/assurance.rs`). Headless scenarios use two
+      different applications; same-application windows are certified in
+      real sessions only for the Quick Picker
+      (`picker-same-app-title-focus-isolation`).
 - [x] German, US and French keyboard-layout switching: headless
       `layout_multi_layout_switch`, `layout_de_*`, `layout_fr_azerty`,
       `layout_us_intl_*`, `layout_change_during_unicode_expansion`; GNOME
