@@ -237,12 +237,21 @@ once that pull request merges. Headless scenario names refer to
 
 ### Expansion reliability
 
-- [ ] Rapid typing during non-atomic replacement. Required in physical
-      certification (`fast-typing`,
-      `second-trigger-during-nonatomic-replacement`,
-      `modifier-during-nonatomic-replacement` in
-      `scripts/test-certification-matrix.sh`). No headless scenario;
-      automatic replacement stays off by default on non-atomic routes.
+- [ ] Rapid typing during non-atomic replacement. Requires a physical
+      keyboard: physical certification runs `fast-typing`,
+      `second-trigger-during-nonatomic-replacement` (`;wxl;wxa` in one burst
+      must give the long text followed by `alpha`) and
+      `modifier-during-nonatomic-replacement`
+      (`scripts/live-certification-driver.sh`). Headless sessions cannot:
+      their capture is simulated over stdin, so input never arrives the way
+      a keyboard's does during a replacement, and
+      `scripts/kwin-certification-driver.sh` reports these cells unverified
+      for that reason. Unit level: a later stdin line interrupts the live
+      output checkpoint
+      (`a_later_stdin_generation_interrupts_the_live_output_checkpoint`),
+      and observed physical input cancels output and drops queued work
+      (`observed_physical_input_cancels_output_and_drops_queued_work`).
+      Automatic replacement stays off by default on non-atomic routes.
 - [x] Focus changes between two windows of the same application: the
       focus stamp tracks the window instance, not the application, so a
       switch between two windows with the same app ID and title is a change
@@ -273,12 +282,18 @@ once that pull request merges. Headless scenario names refer to
       implemented (both together stay disabled); its design is
       [IBUS_EVDEV_OWNERSHIP](IBUS_EVDEV_OWNERSHIP.md), checked by the
       exhaustive model in `crates/core/src/ownership_model.rs` (#365).
-- [ ] Daemon stall, restart and delayed input replay. Automated: headless
-      `daemon_restart` and `lifecycle_soak`; output-stall and quarantine
-      unit tests in `crates/daemon/src/output_health.rs` and
+- [x] Daemon stall, restart and delayed input replay: headless
+      `daemon_restart` and `lifecycle_soak`; evdev rejects input queued
+      before a quiet period and interrupts on buffered key activity before
+      translating a backlog (`quiet_period_rejects_already_queued_input`,
+      `buffered_key_activity_interrupts_before_raw_backlog_translation` in
+      `crates/backend-evdev/src/tests.rs`); output-stall health and
+      quarantine tests in `crates/daemon/src/output_health.rs` and
       `pending_output.rs`; stalls and late key events for the future
-      handoff in the ownership model (#365). Missing: a headless scenario
-      that stops the daemon (`SIGSTOP`) while input queues.
+      IBus/evdev handoff in the ownership model (#365). A headless `SIGSTOP`
+      scenario would not add evidence: stdin-simulated capture has no event
+      timestamps, so it cannot tell stale input from new. Physical
+      certification also runs `daemon-restart-during-typing`.
 
 ### Packaging and recovery
 
