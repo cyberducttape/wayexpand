@@ -1278,9 +1278,9 @@ mod tests {
     use super::*;
 
     /// The smallest model: one engine, one daemon, no faults. Scenarios add
-    /// faults to it; each is explored exhaustively. Faults multiply the
-    /// state count, so they are combined in focused scenarios rather than
-    /// all at once, and debug builds use smaller bounds than release.
+    /// faults to it; each is explored exhaustively within its bounds.
+    /// Faults multiply the state count, so they are combined in focused
+    /// scenarios rather than all at once.
     const BASE: Bounds = Bounds {
         engine_slots: 1,
         incarnations: 1,
@@ -1296,117 +1296,136 @@ mod tests {
         allow_name_release: false,
     };
 
-    fn sized(release: Bounds, debug: Bounds) -> Bounds {
-        if cfg!(debug_assertions) {
-            debug
-        } else {
-            release
-        }
+    /// `Quick` runs with every `cargo test`, in debug and release and in the
+    /// concurrent stress lane, so it stays within a few seconds. `Exhaustive`
+    /// is the full search (1.7 to 3.8 million states, about 1 GB, about a
+    /// minute in release); its tests are ignored by default and run with
+    /// `scripts/test-ownership-model.sh` when ownership code changes.
+    #[derive(Clone, Copy)]
+    enum Size {
+        Quick,
+        Exhaustive,
     }
 
     /// Lost, duplicated, delayed and reordered messages; daemon stalls;
     /// renewals across two epochs.
-    fn lossy_channel() -> Bounds {
-        let debug = Bounds {
+    fn lossy_channel(size: Size) -> Bounds {
+        let quick = Bounds {
             max_channel: 2,
             max_duplicates: 1,
-            allow_daemon_stall: true,
+            max_time: 2,
             ..BASE
         };
-        sized(
-            Bounds {
+        match size {
+            Size::Quick => quick,
+            Size::Exhaustive => Bounds {
+                allow_daemon_stall: true,
                 max_time: 4,
                 max_epochs: 2,
-                ..debug
+                ..quick
             },
-            debug,
-        )
+        }
     }
 
     /// A daemon that stalls, crashes and restarts while keys queue up.
-    fn daemon_restart() -> Bounds {
-        let debug = Bounds {
+    fn daemon_restart(size: Size) -> Bounds {
+        let quick = Bounds {
             daemon_instances: 2,
             allow_daemon_stall: true,
+            max_time: 2,
             ..BASE
         };
-        sized(
-            Bounds {
+        match size {
+            Size::Quick => quick,
+            Size::Exhaustive => Bounds {
                 max_keys: 2,
-                ..debug
+                max_time: 3,
+                ..quick
             },
-            debug,
-        )
+        }
     }
 
     /// Both sides crash and restart; the engine's pid is reused.
-    fn both_restart() -> Bounds {
-        let debug = Bounds {
+    fn both_restart(size: Size) -> Bounds {
+        let quick = Bounds {
             daemon_instances: 2,
             allow_engine_crash: true,
             incarnations: 2,
+            max_time: 2,
+            max_keys: 0,
             ..BASE
         };
-        sized(
-            Bounds {
+        match size {
+            Size::Quick => quick,
+            Size::Exhaustive => Bounds {
                 allow_daemon_stall: true,
-                ..debug
+                max_time: 3,
+                max_keys: 1,
+                ..quick
             },
-            debug,
-        )
+        }
     }
 
     /// Key events read late by a stalled daemon, across two epochs.
-    fn late_key_events() -> Bounds {
-        let debug = Bounds {
+    fn late_key_events(size: Size) -> Bounds {
+        let quick = Bounds {
             max_keys: 2,
             allow_daemon_stall: true,
             ..BASE
         };
-        sized(
-            Bounds {
+        match size {
+            Size::Quick => quick,
+            Size::Exhaustive => Bounds {
                 max_time: 5,
                 max_epochs: 2,
-                ..debug
+                ..quick
             },
-            debug,
-        )
+        }
     }
 
     /// Two engine processes taking and giving up the grantor name, with
     /// requests delayed across re-acquisition.
-    fn competing_engines() -> Bounds {
-        let debug = Bounds {
+    fn competing_engines(size: Size) -> Bounds {
+        let quick = Bounds {
             engine_slots: 2,
             allow_name_release: true,
             max_challenges: 2,
+            max_time: 2,
+            // Ownership states, not key matching, are this scenario's point;
+            // check_state covers them without keys.
+            max_keys: 0,
             ..BASE
         };
-        sized(
-            Bounds {
+        match size {
+            Size::Quick => quick,
+            Size::Exhaustive => Bounds {
                 allow_daemon_stall: true,
-                ..debug
+                max_time: 3,
+                max_keys: 1,
+                ..quick
             },
-            debug,
-        )
+        }
     }
 
     /// Two engine slots whose processes crash and restart with reused pids.
-    fn competing_crashes() -> Bounds {
-        let debug = Bounds {
+    fn competing_crashes(size: Size) -> Bounds {
+        let quick = Bounds {
             engine_slots: 2,
             allow_engine_crash: true,
             incarnations: 2,
-            max_challenges: 2,
+            max_time: 2,
+            max_keys: 0,
             ..BASE
         };
-        sized(
-            debug,
-            Bounds {
-                max_challenges: 1,
-                ..debug
+        match size {
+            Size::Quick => quick,
+            Size::Exhaustive => Bounds {
+                max_challenges: 2,
+                max_time: 3,
+                max_keys: 1,
+                ..quick
             },
-        )
+        }
     }
 
     fn assert_safe(bounds: Bounds) {
@@ -1422,43 +1441,87 @@ mod tests {
 
     #[test]
     fn the_design_survives_a_lossy_channel() {
-        assert_safe(lossy_channel());
+        assert_safe(lossy_channel(Size::Quick));
     }
 
     #[test]
     fn the_design_survives_daemon_restarts() {
-        assert_safe(daemon_restart());
+        assert_safe(daemon_restart(Size::Quick));
     }
 
     #[test]
     fn the_design_survives_both_sides_restarting() {
-        assert_safe(both_restart());
+        assert_safe(both_restart(Size::Quick));
     }
 
     #[test]
     fn the_design_never_matches_late_key_events() {
-        assert_safe(late_key_events());
+        assert_safe(late_key_events(Size::Quick));
     }
 
     #[test]
     fn the_design_survives_competing_engines() {
-        assert_safe(competing_engines());
+        assert_safe(competing_engines(Size::Quick));
     }
 
     #[test]
     fn the_design_survives_engine_crashes_with_pid_reuse() {
-        assert_safe(competing_crashes());
+        assert_safe(competing_crashes(Size::Quick));
+    }
+
+    #[test]
+    #[ignore = "exhaustive: run with scripts/test-ownership-model.sh"]
+    fn exhaustive_lossy_channel() {
+        assert_safe(lossy_channel(Size::Exhaustive));
+    }
+
+    #[test]
+    #[ignore = "exhaustive: run with scripts/test-ownership-model.sh"]
+    fn exhaustive_daemon_restarts() {
+        assert_safe(daemon_restart(Size::Exhaustive));
+    }
+
+    #[test]
+    #[ignore = "exhaustive: run with scripts/test-ownership-model.sh"]
+    fn exhaustive_both_sides_restarting() {
+        assert_safe(both_restart(Size::Exhaustive));
+    }
+
+    #[test]
+    #[ignore = "exhaustive: run with scripts/test-ownership-model.sh"]
+    fn exhaustive_late_key_events() {
+        assert_safe(late_key_events(Size::Exhaustive));
+    }
+
+    #[test]
+    #[ignore = "exhaustive: run with scripts/test-ownership-model.sh"]
+    fn exhaustive_competing_engines() {
+        assert_safe(competing_engines(Size::Exhaustive));
+    }
+
+    #[test]
+    #[ignore = "exhaustive: run with scripts/test-ownership-model.sh"]
+    fn exhaustive_engine_crashes_with_pid_reuse() {
+        assert_safe(competing_crashes(Size::Exhaustive));
     }
 
     /// Each re-introduced bug is found, so a passing run is not vacuous.
     #[test]
     fn every_known_bug_is_caught() {
         for (variant, bounds) in [
-            (Variant::OwnerOnDeadline, lossy_channel()),
-            (Variant::RevokeDoesNotClose, lossy_channel()),
-            (Variant::NotHeldIsProof, lossy_channel()),
-            (Variant::NoEventFloor, late_key_events()),
-            (Variant::ReleaseIgnoresWorker, late_key_events()),
+            // The smallest bounds that reach each violation, so this stays
+            // quick enough for every test run.
+            (
+                Variant::OwnerOnDeadline,
+                Bounds {
+                    max_time: 3,
+                    ..lossy_channel(Size::Quick)
+                },
+            ),
+            (Variant::RevokeDoesNotClose, lossy_channel(Size::Quick)),
+            (Variant::NotHeldIsProof, lossy_channel(Size::Quick)),
+            (Variant::NoEventFloor, late_key_events(Size::Quick)),
+            (Variant::ReleaseIgnoresWorker, late_key_events(Size::Quick)),
             // Needs a stale reply in flight while the other engine talks.
             // Breadth-first search reaches the violation long before the
             // full space would be explored.
@@ -1466,7 +1529,7 @@ mod tests {
                 Variant::ResetIgnoresChallenge,
                 Bounds {
                     max_channel: 2,
-                    ..competing_engines()
+                    ..competing_engines(Size::Quick)
                 },
             ),
         ] {
