@@ -787,7 +787,7 @@ fn local_composition_notifications_are_balanced_and_idempotent() {
 }
 
 #[test]
-fn multikey_sequence_keeps_the_engine_guarded_until_composed_text_commits() {
+fn a_followed_sequence_is_invisible_to_the_matcher_until_it_commits() {
     let mut state = StateData::new();
     if state.local_compose.is_none() {
         panic!("the test locale must provide an XKB Compose table");
@@ -806,7 +806,7 @@ fn multikey_sequence_keeps_the_engine_guarded_until_composed_text_commits() {
             apply_compose_update(&mut state, update),
             ComposeUpdate::Pending
         ));
-        assert!(state.composition_active);
+        assert!(state.events.is_empty());
     }
 
     let update = state
@@ -818,14 +818,7 @@ fn multikey_sequence_keeps_the_engine_guarded_until_composed_text_commits() {
         apply_compose_update(&mut state, update),
         ComposeUpdate::Composed(text) if text == "©"
     ));
-    assert!(!state.composition_active);
-    assert_eq!(
-        state.events,
-        VecDeque::from([
-            InputEvent::CompositionChanged { active: true },
-            InputEvent::CompositionChanged { active: false },
-        ])
-    );
+    assert!(state.events.is_empty());
 }
 
 #[test]
@@ -848,10 +841,8 @@ fn lifecycle_reset_clears_unfinished_compose_state() {
             ComposeUpdate::Pending
         ));
     }
-    assert!(state.composition_active);
 
     reset_local_composition(&mut state);
-    assert!(!state.composition_active);
     assert!(!state
         .local_compose
         .as_ref()
@@ -864,13 +855,7 @@ fn lifecycle_reset_clears_unfinished_compose_state() {
             .feed(xkeysym::key::c, Some("c")),
         ComposeUpdate::Inactive
     ));
-    assert_eq!(
-        state.events,
-        VecDeque::from([
-            InputEvent::CompositionChanged { active: true },
-            InputEvent::CompositionChanged { active: false },
-        ])
-    );
+    assert!(state.events.is_empty());
 }
 
 #[test]
@@ -2286,6 +2271,198 @@ fn shift_inside_a_trigger_does_not_end_it() {
     assert_eq!(
         injector.events,
         vec![(42, KeyEventState::Pressed), (42, KeyEventState::Released)]
+    );
+}
+
+/// A field on `layout` with a trigger `;rêve`, and everything the user types
+/// in it handled as the daemon does.
+struct ComposingField {
+    state: StateData,
+    output: RecordingGrabOutput,
+    injector: RecordingInjector,
+    engine: wayexpand_core::ExpansionEngine,
+    matched: Vec<String>,
+}
+
+impl ComposingField {
+    fn new(layout: &str, variant: &str) -> Self {
+        let mut state = normal_grab_state();
+        state.keyboard_state = Some(keymap_state(layout, variant).expect("layout is installed"));
+        state.surrounding_text = surrounding("");
+        assert!(state.local_compose.is_some(), "no XKB Compose table");
+        let config = wayexpand_core::Config::parse(
+            "[[expansion]]\ntrigger = \";rêve\"\nreplacement = \"dream\"\n",
+        )
+        .unwrap();
+        Self {
+            state,
+            output: RecordingGrabOutput::default(),
+            injector: recording_injector(),
+            engine: wayexpand_core::ExpansionEngine::new(config).unwrap(),
+            matched: Vec::new(),
+        }
+    }
+
+    fn key(&mut self, key: u32, key_state: wl_keyboard::KeyState) {
+        protocol::handle_grab_key(&mut self.state, &self.output, key, key_state);
+        for event in deliver_queued(&mut self.state, &mut self.injector) {
+            for result in self.engine.process(event) {
+                self.matched.push(result.matched_text.to_string());
+            }
+        }
+    }
+
+    /// Tap the key that types `keysym` at the current modifier level.
+    fn tap(&mut self, keysym: &str) {
+        let key = evdev_key_for_keysym(self.state.keyboard_state.as_ref().unwrap(), keysym)
+            .unwrap_or_else(|| panic!("no key for {keysym}"));
+        self.key(key, wl_keyboard::KeyState::Pressed);
+        self.key(key, wl_keyboard::KeyState::Released);
+    }
+
+    fn tap_all(&mut self, keysyms: &[&str]) {
+        for keysym in keysyms {
+            self.tap(keysym);
+        }
+    }
+
+    fn text(&self) -> String {
+        self.state
+            .surrounding_text
+            .as_ref()
+            .unwrap()
+            .text
+            .to_string()
+    }
+}
+
+#[test]
+fn a_trigger_containing_a_composed_character_matches_once() {
+    let mut field = ComposingField::new("us", "intl");
+    field.tap_all(&["semicolon", "r"]);
+    field.key(42, wl_keyboard::KeyState::Pressed);
+    // Shift+6, releasing Shift only after the dead key.
+    field.tap("dead_circumflex");
+    field.key(42, wl_keyboard::KeyState::Released);
+    assert_eq!(field.text(), ";r", "nothing is shown while composing");
+    field.tap_all(&["e", "v", "e"]);
+
+    assert_eq!(field.text(), ";rêve", "the composed letter is typed once");
+    assert_eq!(field.matched, [";rêve"]);
+    // Both Shift transitions reached the client, so it is not left held.
+    assert_eq!(
+        field.injector.events,
+        [(42, KeyEventState::Pressed), (42, KeyEventState::Released)]
+    );
+}
+
+#[test]
+fn releasing_alt_gr_does_not_cancel_the_dead_key_it_selected() {
+    let mut field = ComposingField::new("us", "altgr-intl");
+    field.tap_all(&["semicolon", "r"]);
+    field.key(100, wl_keyboard::KeyState::Pressed);
+    field.tap("dead_circumflex");
+    field.key(100, wl_keyboard::KeyState::Released);
+    field.tap_all(&["e", "v", "e"]);
+
+    assert_eq!(field.text(), ";rêve");
+    assert_eq!(field.matched, [";rêve"]);
+}
+
+#[test]
+fn cancelled_composition_never_completes_a_trigger() {
+    // No composition of circumflex and v exists: both are dropped, as
+    // without WayExpand, and the rest is not the trigger.
+    let mut field = ComposingField::new("de", "");
+    field.key(42, wl_keyboard::KeyState::Pressed);
+    field.tap("semicolon");
+    field.key(42, wl_keyboard::KeyState::Released);
+    field.tap_all(&["r", "dead_circumflex", "v", "e", "v", "e"]);
+    assert!(field.matched.is_empty());
+    let after_cancel = field.text();
+    assert!(!after_cancel.contains('ê'), "{after_cancel}");
+
+    // A shortcut abandons the dead key; the next letter is plain.
+    let mut field = ComposingField::new("us", "intl");
+    field.tap_all(&["semicolon", "r"]);
+    field.key(42, wl_keyboard::KeyState::Pressed);
+    field.tap("dead_circumflex");
+    field.key(42, wl_keyboard::KeyState::Released);
+    field.key(29, wl_keyboard::KeyState::Pressed);
+    field.key(29, wl_keyboard::KeyState::Released);
+    field.tap_all(&["e", "v", "e"]);
+    assert_eq!(field.text(), ";reve");
+    assert!(field.matched.is_empty());
+}
+
+#[test]
+fn backspace_during_composition_keeps_the_matcher_equal_to_the_field() {
+    let mut field = ComposingField::new("de", "");
+    field.key(42, wl_keyboard::KeyState::Pressed);
+    field.tap("semicolon");
+    field.key(42, wl_keyboard::KeyState::Released);
+    field.tap_all(&["r", "dead_circumflex", "BackSpace"]);
+    // The dead key is dropped and Backspace deletes the letter before it.
+    assert_eq!(field.text(), ";");
+    field.tap_all(&["dead_circumflex", "e", "v", "e"]);
+    assert_eq!(field.text(), ";êve");
+    assert!(field.matched.is_empty(), "the deleted r is not remembered");
+
+    field.tap_all(&["BackSpace"; 3]);
+    field.tap_all(&["r", "dead_circumflex", "e", "v", "e"]);
+    assert_eq!(field.text(), ";rêve");
+    assert_eq!(field.matched, [";rêve"]);
+}
+
+#[test]
+fn a_focus_change_during_composition_ends_the_trigger() {
+    let mut field = ComposingField::new("de", "");
+    field.key(42, wl_keyboard::KeyState::Pressed);
+    field.tap("semicolon");
+    field.key(42, wl_keyboard::KeyState::Released);
+    field.tap_all(&["r", "dead_circumflex"]);
+
+    field.state.deactivate();
+    field.state.activate();
+    field.state.sensitive_content = false;
+    field
+        .state
+        .queue_event(InputEvent::FocusChanged { sensitive: false });
+    field.state.keyboard_state = keymap_state("de", "");
+    field.state.surrounding_text = surrounding("");
+    field.tap_all(&["e", "v", "e"]);
+
+    assert_eq!(
+        field.text(),
+        "eve",
+        "the dead key belonged to the old field"
+    );
+    assert!(field.matched.is_empty());
+}
+
+#[test]
+fn composed_text_that_may_overtake_typed_keys_ends_the_trigger() {
+    let mut state = normal_grab_state();
+    state.keyboard_state = keymap_state("de", "");
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let keymap = keymap_state("de", "").unwrap();
+    let key = |name| evdev_key_for_keysym(&keymap, name).unwrap();
+    // Enter waits for pass-through, so "r" is queued behind it.
+    tap(&mut state, &output, 28);
+    tap(&mut state, &output, key("r"));
+    assert!(!state.pending_key_pass_through.is_empty());
+    tap(&mut state, &output, key("dead_circumflex"));
+    tap(&mut state, &output, key("e"));
+
+    let events = deliver_queued(&mut state, &mut recording_injector());
+    assert!(
+        events.ends_with(&[
+            InputEvent::CompositionChanged { active: true },
+            InputEvent::CompositionChanged { active: false },
+            InputEvent::Text("ê".into()),
+        ]),
+        "{events:?}"
     );
 }
 

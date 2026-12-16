@@ -806,6 +806,8 @@ fn reset_local_composition(state: &mut StateData) {
     finish_local_composition(state);
 }
 
+/// A dead or Compose key that WayExpand cannot follow went to the client. What
+/// it composes is unknown, so matching stays suspended until the next text.
 fn begin_local_composition(state: &mut StateData) {
     if !state.composition_active {
         state.composition_active = true;
@@ -815,11 +817,35 @@ fn begin_local_composition(state: &mut StateData) {
 
 fn apply_compose_update(state: &mut StateData, update: ComposeUpdate) -> ComposeUpdate {
     match update {
-        ComposeUpdate::Pending => begin_local_composition(state),
+        // The sequence is followed here until it commits or is cancelled, and
+        // the client has seen none of it, so the trigger typed so far stays
+        // valid: only the resulting text reaches the matcher.
+        ComposeUpdate::Pending => {}
         ComposeUpdate::Composed(_) | ComposeUpdate::Cancelled(_) => finish_local_composition(state),
         ComposeUpdate::Inactive => {}
     }
     update
+}
+
+/// Commit text composed from several keys and show it to the matcher.
+fn commit_composed_text(state: &mut StateData, output: &impl protocol::GrabOutput, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    // Composed text has no key of its own to queue behind typed keys still
+    // waiting for pass-through, so it can reach the client before them. The
+    // field's order is then unknown: end the trigger typed so far.
+    if state.pending_key_pass_through.iter().any(|pending| {
+        matches!(
+            pending.matcher,
+            PassThroughMatcher::Text(_) | PassThroughMatcher::Delimiter(_)
+        )
+    }) {
+        begin_local_composition(state);
+        finish_local_composition(state);
+    }
+    output.commit(state, &text);
+    state.queue_event(InputEvent::Text(text));
 }
 
 fn forward_commit(state: &mut StateData, connection: &Connection, text: &str) {

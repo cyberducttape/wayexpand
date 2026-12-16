@@ -348,8 +348,10 @@ release sends a virtual keyboard's keys past the input-method grab, so the
 other modes report capture failures there that hardware keys do not have.
 With `--layout de`, `--layout fr` or `--layout us,de:,` (before any scenario
 names), niri and the typist use those XKB layouts and the run checks capture
-of moved and AltGr characters, dead-key text, and a layout switch made while
-the daemon runs.
+of moved and AltGr characters, dead keys inside and outside triggers, and a
+layout switch made while the daemon runs. `--layout us:altgr-intl` covers a
+dead key that needs AltGr. `test-sway-e2e.sh` and `test-labwc-e2e.sh` take the
+same option with `E2E_INPUT_SOURCE=input-method`.
 
 ## Xvfb X11 test
 
