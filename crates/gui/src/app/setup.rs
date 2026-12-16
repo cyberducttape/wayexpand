@@ -144,17 +144,23 @@ impl<'a> PreflightReport<'a> {
     }
 
     /// Whether the preflight blocks an unattended finish. It must be a GNOME
-    /// report, the checks in `CHECKS_REQUIRED_TO_PASS` must be present and
-    /// passing, and no check outside `CHECKS_SETUP_RESOLVES` may fail.
+    /// report listing exactly the checks in the shared `GNOME_SETUP_CHECKS`
+    /// table, each in a state its rule allows: a missing check, an unknown
+    /// one, or a safety prerequisite that is not an explicit pass sends the
+    /// user to the review.
     pub(crate) fn blocks_unattended_finish(&self) -> bool {
+        use wayexpand_backend_ibus::chain::{GnomeSetupCheckRule as Rule, GNOME_SETUP_CHECKS};
+        let allowed = |rule: Rule, state: &str| match rule {
+            Rule::MustPass => state == "pass",
+            Rule::MustSkip => state == "skip",
+            Rule::MustNotFail => state != "fail",
+            Rule::SetupResolves => true,
+        };
         self.desktop != Some("gnome")
-            || !CHECKS_REQUIRED_TO_PASS
+            || self.checks.len() != GNOME_SETUP_CHECKS.len()
+            || !GNOME_SETUP_CHECKS
                 .iter()
-                .all(|required| self.state(required) == Some("pass"))
-            || self
-                .checks
-                .iter()
-                .any(|(id, state)| *state == "fail" && !CHECKS_SETUP_RESOLVES.contains(id))
+                .all(|(id, rule)| self.state(id).is_some_and(|state| allowed(*rule, state)))
     }
 }
 
@@ -221,30 +227,6 @@ pub(crate) fn logout_request_succeeded(result: Option<bool>) -> bool {
     result == Some(true)
 }
 
-/// Preflight checks whose failure setup resolves itself (registering and
-/// selecting WayExpand, starting IBus and the engine, adding the GNOME
-/// source), or that only later typing can establish. Component and manifest
-/// failures are handled separately through the administrator step.
-const CHECKS_SETUP_RESOLVES: &[&str] = &[
-    "component",
-    "manifest",
-    "manifest-scope",
-    "registered",
-    "selected",
-    "engine",
-    "daemon",
-    "consent",
-    "gnome-source-registered",
-    "gnome-source-active",
-    "field-input",
-    "surrounding-text",
-    "target-insertion",
-];
-
-/// Checks an unattended GNOME finish needs to see passing: the IBus tools
-/// are installed and a live GNOME Shell session answers.
-const CHECKS_REQUIRED_TO_PASS: &[&str] = &["tools", "gnome-session"];
-
 const CHECK_STATES: &[&str] = &["pass", "warn", "fail", "skip", "unknown"];
 
 /// The `ibus status --json` schema this check understands.
@@ -281,6 +263,14 @@ pub(crate) fn finish_paused_setup_without_review(
         && paused_plan == current_plan.as_deref()
         && !registration_needed
         && !blocking_failure
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(tasks)`: `start_cli_task` records each command here instead of
+    /// running the CLI, so tests never change the real system.
+    pub(crate) static CLI_TASKS_FOR_TEST: std::cell::RefCell<Option<Vec<Vec<String>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// This GUI's exact build, for comparing setup plans: the CLI it runs comes
@@ -1090,6 +1080,12 @@ impl GuiApp {
         if system_integration_consent {
             arguments.push("--install-system-integration".into());
         }
+        if let Some(transaction) = self.setup_resume_transaction.take() {
+            arguments.push(format!(
+                "{}{transaction}",
+                wayexpand_core::FINISH_SETUP_TRANSACTION_OPTION
+            ));
+        }
         self.start_cli_task(
             arguments,
             self.strings.status_setup_running().to_owned(),
@@ -1488,6 +1484,17 @@ impl GuiApp {
         if self.setup_task.is_some() {
             return;
         }
+        // Tests record the command instead of running a real CLI.
+        #[cfg(test)]
+        if CLI_TASKS_FOR_TEST.with(|recorded| {
+            let mut recorded = recorded.borrow_mut();
+            recorded
+                .as_mut()
+                .map(|tasks| tasks.push(arguments.clone()))
+                .is_some()
+        }) {
+            return;
+        }
         let is_trial_status = arguments
             .iter()
             .map(String::as_str)
@@ -1824,10 +1831,19 @@ impl GuiApp {
         }
     }
 
-    fn setup_preflight_result(&mut self, output: &str) -> Status {
+    pub(crate) fn setup_preflight_result(&mut self, output: &str) -> Status {
         // Consumed by this preflight however it ends, so it can never carry
         // over to a later, ordinary Turn on.
-        let finishing_paused_setup = std::mem::take(&mut self.finish_paused_setup_requested);
+        // Checked again now that the preflight is back: the transaction this
+        // run was started for must still be the pending one, or the review
+        // is shown instead of continuing on its own.
+        // The transaction and the plan it paused with come from one read.
+        let finishing =
+            std::mem::take(&mut self.finish_paused_setup_transaction).and_then(|transaction| {
+                super::first_run::pending_paused_setup(&self.path)
+                    .filter(|pending| pending.id == transaction)
+            });
+        let finishing_paused_setup = finishing.is_some();
         let Ok(report) = serde_json::from_str::<serde_json::Value>(output) else {
             self.diagnostics_open = true;
             return Status::error(self.strings.setup_checks_unreadable());
@@ -1851,9 +1867,9 @@ impl GuiApp {
         self.setup_system_integration_required = registration_needed;
         self.setup_consent_acknowledged =
             self.config.settings.compatibility_mode != wayexpand_core::CompatibilityMode::Off;
-        let paused_plan = finishing_paused_setup
-            .then(|| wayexpand_core::gnome_ibus_setup_resume_plan(&self.path))
-            .flatten();
+        let (finishing_transaction, paused_plan) = finishing
+            .map(|pending| (Some(pending.id), pending.plan))
+            .unwrap_or_default();
         if finish_paused_setup_without_review(
             finishing_paused_setup,
             self.config.settings.compatibility_mode,
@@ -1862,7 +1878,9 @@ impl GuiApp {
             registration_needed,
             blocking_failure,
         ) {
-            // Everything this step needs was approved before the logout.
+            // Everything this step needs was approved before the logout. The
+            // CLI checks the transaction once more under its setup lock.
+            self.setup_resume_transaction = finishing_transaction;
             self.start_setup_with_replacement_consent(false, false, Some("ibus"));
             return Status::info(self.strings.setup_finishing_after_logout());
         }
@@ -2433,7 +2451,7 @@ impl GuiApp {
                             self.picker_shortcut_error = Some(reason.clone());
                             Status::warning(reason)
                         } else if task_kind.as_deref() == Some("setup-preflight") {
-                            self.finish_paused_setup_requested = false;
+                            self.finish_paused_setup_transaction = None;
                             self.diagnostics_open = true;
                             Status::error(self.strings.setup_could_not_check_stages(&detail))
                         } else if task_kind.as_deref() == Some("upgrade-check") {
@@ -2509,7 +2527,7 @@ impl GuiApp {
                     self.diagnostics_open = true;
                     self.status = Status::error(self.strings.status_setup_failed(&summary));
                 } else if task_kind.as_deref() == Some("setup-preflight") {
-                    self.finish_paused_setup_requested = false;
+                    self.finish_paused_setup_transaction = None;
                     self.diagnostics_open = true;
                     self.status = Status::error(self.strings.setup_preflight_stopped());
                 } else if task_kind.as_deref() == Some("upgrade-check") {
@@ -4188,93 +4206,105 @@ mod tests {
     }
 
     #[test]
-    fn only_failures_setup_cannot_fix_block_an_unreviewed_finish() {
-        let report = |checks: serde_json::Value| serde_json::json!({ "schema": 4, "desktop": "gnome", "checks": checks });
-        let with = |extra: serde_json::Value| {
-            let mut checks = vec![
-                serde_json::json!({"id": "tools", "state": "pass"}),
-                serde_json::json!({"id": "gnome-session", "state": "pass"}),
-            ];
-            checks.push(extra);
-            report(serde_json::Value::Array(checks))
+    fn only_complete_reports_without_unfixable_problems_skip_the_review() {
+        use wayexpand_backend_ibus::chain::{GnomeSetupCheckRule, GNOME_SETUP_CHECKS};
+        // A complete GNOME report: each check in the shared table, in the
+        // state a resumed setup typically sees before it finishes.
+        let typical = |id: &str| match id {
+            "tools" | "gnome-session" | "component" | "manifest" | "manifest-scope" => "pass",
+            "desktop" => "skip",
+            "gnome-source-registered" | "registered" => "fail",
+            "selected" | "engine" => "warn",
+            _ => "unknown",
         };
-        // What a resumed GNOME setup typically sees before it finishes.
-        assert!(!preflight_has_blocking_failure(&report(
-            serde_json::json!([
+        let complete = |state_of: &dyn Fn(&str) -> &'static str| {
+            let checks: Vec<_> = GNOME_SETUP_CHECKS
+                .iter()
+                .map(|(id, _)| serde_json::json!({"id": id, "state": state_of(id)}))
+                .collect();
+            serde_json::json!({ "schema": 4, "desktop": "gnome", "checks": checks })
+        };
+        assert!(!preflight_has_blocking_failure(&complete(&typical)));
+
+        // Every rule, for every state.
+        for (id, rule) in GNOME_SETUP_CHECKS {
+            for state in CHECK_STATES {
+                let report = complete(&|check| if check == *id { state } else { typical(check) });
+                let allowed = match rule {
+                    GnomeSetupCheckRule::MustPass => *state == "pass",
+                    GnomeSetupCheckRule::MustSkip => *state == "skip",
+                    GnomeSetupCheckRule::MustNotFail => *state != "fail",
+                    GnomeSetupCheckRule::SetupResolves => true,
+                };
+                assert_eq!(
+                    preflight_has_blocking_failure(&report),
+                    !allowed,
+                    "{id} {state}"
+                );
+            }
+        }
+        // Safety prerequisites need an explicit pass: unknown or skip is not one.
+        for id in ["tools", "gnome-session"] {
+            for state in ["unknown", "skip", "warn"] {
+                let report = complete(&|check| if check == id { state } else { typical(check) });
+                assert!(preflight_has_blocking_failure(&report), "{id} {state}");
+            }
+        }
+
+        // Structurally valid but incomplete reports block: any one check
+        // missing, only the prerequisites, or an extra check not in the table.
+        for (missing, _) in GNOME_SETUP_CHECKS {
+            let mut report = complete(&typical);
+            report["checks"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|check| check["id"] != *missing);
+            assert!(preflight_has_blocking_failure(&report), "without {missing}");
+        }
+        assert!(preflight_has_blocking_failure(&serde_json::json!({
+            "schema": 4, "desktop": "gnome", "checks": [
                 {"id": "tools", "state": "pass"},
                 {"id": "gnome-session", "state": "pass"},
-                {"id": "desktop", "state": "skip"},
-                {"id": "gnome-source-registered", "state": "fail"},
-                {"id": "gnome-source-active", "state": "unknown"},
-                {"id": "selected", "state": "warn"},
-                {"id": "engine", "state": "warn"},
-                {"id": "registered", "state": "fail"},
-            ])
-        )));
-        // A failure setup cannot fix, including one this GUI does not know.
-        for blocker in ["desktop", "some-new-check"] {
-            assert!(
-                preflight_has_blocking_failure(&with(
-                    serde_json::json!({"id": blocker, "state": "fail"})
-                )),
-                "{blocker}"
-            );
+            ]
+        })));
+        for state in CHECK_STATES {
+            let mut report = complete(&typical);
+            report["checks"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"id": "some-new-check", "state": state}));
+            assert!(preflight_has_blocking_failure(&report), "extra {state}");
         }
-        // Warnings and unknowns on other checks alone never block.
-        assert!(!preflight_has_blocking_failure(&with(
-            serde_json::json!({"id": "desktop", "state": "unknown"})
-        )));
-        // The required checks must be present and passing.
-        for (id, state) in [
-            ("tools", "warn"),
-            ("tools", "unknown"),
-            ("gnome-session", "fail"),
-        ] {
-            let checks = serde_json::json!([
-                {"id": "tools", "state": if id == "tools" { state } else { "pass" }},
-                {"id": "gnome-session", "state": if id == "gnome-session" { state } else { "pass" }},
-            ]);
-            assert!(
-                preflight_has_blocking_failure(&report(checks)),
-                "{id} {state}"
-            );
-        }
-        assert!(preflight_has_blocking_failure(&report(serde_json::json!([
-            {"id": "tools", "state": "pass"},
-        ]))));
+
         // Missing, empty or malformed reports block.
         assert!(preflight_has_blocking_failure(&serde_json::json!({})));
-        assert!(preflight_has_blocking_failure(&report(serde_json::json!(
-            []
-        ))));
-        assert!(preflight_has_blocking_failure(&with(
-            serde_json::json!({"id": "engine", "state": "maybe"})
-        )));
-        assert!(preflight_has_blocking_failure(&with(
-            serde_json::json!({"state": "pass"})
-        )));
-        assert!(preflight_has_blocking_failure(&with(
-            serde_json::json!({"id": "engine"})
-        )));
-        // A repeated id, even with agreeing states, is malformed.
-        assert!(preflight_has_blocking_failure(&with(
-            serde_json::json!({"id": "tools", "state": "pass"})
-        )));
-        assert!(preflight_has_blocking_failure(&with(
-            serde_json::json!({"id": "tools", "state": "fail"})
-        )));
+        let mut empty = complete(&typical);
+        empty["checks"] = serde_json::json!([]);
+        assert!(preflight_has_blocking_failure(&empty));
+        for bad in [
+            serde_json::json!({"id": "engine", "state": "maybe"}),
+            serde_json::json!({"state": "pass"}),
+            serde_json::json!({"id": "engine"}),
+            // A repeated id, even with agreeing states, is malformed.
+            serde_json::json!({"id": "tools", "state": "pass"}),
+            serde_json::json!({"id": "tools", "state": "fail"}),
+        ] {
+            let mut report = complete(&typical);
+            report["checks"].as_array_mut().unwrap().push(bad.clone());
+            assert!(preflight_has_blocking_failure(&report), "{bad}");
+        }
         // A schema this GUI does not know, or none, is not trusted.
         for schema in [
             serde_json::json!(5),
             serde_json::json!(null),
             serde_json::json!("4"),
         ] {
-            let mut report = with(serde_json::json!({"id": "engine", "state": "pass"}));
+            let mut report = complete(&typical);
             report["schema"] = schema.clone();
             assert!(preflight_has_blocking_failure(&report), "{schema}");
         }
         // A report from another desktop never finishes a GNOME setup unattended.
-        let mut kde = with(serde_json::json!({"id": "engine", "state": "pass"}));
+        let mut kde = complete(&typical);
         kde["desktop"] = "kde-wayland".into();
         assert!(preflight_has_blocking_failure(&kde));
     }

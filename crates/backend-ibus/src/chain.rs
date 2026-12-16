@@ -36,6 +36,51 @@ const IBUS_COREDUMP_SAMPLE_LIMIT: usize = 20;
 pub const KWIN_IBUS_INPUT_METHOD: &str =
     "/usr/share/applications/org.freedesktop.IBus.Panel.Wayland.Gtk3.desktop";
 
+/// What an unattended GNOME setup finish requires of one preflight check.
+/// Shared by the CLI that produces `ibus status --json` and the GUI that
+/// decides from it whether a setup paused for logout may finish without
+/// another review, so the two cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GnomeSetupCheckRule {
+    /// A safety-relevant prerequisite setup cannot provide: it must pass.
+    MustPass,
+    /// Must report `skip`: on GNOME the dedicated GNOME checks cover it, so
+    /// any other state means this is not a GNOME-route report.
+    MustSkip,
+    /// Engine evidence that is absent before setup runs; it must not fail.
+    MustNotFail,
+    /// Setup itself fixes this link (registration, selection, starting
+    /// IBus and the engine, the GNOME source) or only later typing can
+    /// establish it; any state is acceptable before the finish.
+    SetupResolves,
+}
+
+/// Every check a GNOME preflight report contains, with its rule. A report
+/// missing one of these, or carrying an id not listed here, is incomplete
+/// and always sends the user to the review.
+pub const GNOME_SETUP_CHECKS: &[(&str, GnomeSetupCheckRule)] = &[
+    ("tools", GnomeSetupCheckRule::MustPass),
+    ("daemon", GnomeSetupCheckRule::SetupResolves),
+    ("desktop", GnomeSetupCheckRule::MustSkip),
+    ("gnome-session", GnomeSetupCheckRule::MustPass),
+    (
+        "gnome-source-registered",
+        GnomeSetupCheckRule::SetupResolves,
+    ),
+    ("gnome-source-active", GnomeSetupCheckRule::SetupResolves),
+    ("component", GnomeSetupCheckRule::SetupResolves),
+    ("manifest-scope", GnomeSetupCheckRule::SetupResolves),
+    ("manifest", GnomeSetupCheckRule::SetupResolves),
+    ("registered", GnomeSetupCheckRule::SetupResolves),
+    ("selected", GnomeSetupCheckRule::SetupResolves),
+    ("consent", GnomeSetupCheckRule::SetupResolves),
+    ("engine", GnomeSetupCheckRule::SetupResolves),
+    ("field-input", GnomeSetupCheckRule::SetupResolves),
+    ("surrounding-text", GnomeSetupCheckRule::SetupResolves),
+    ("config-generation", GnomeSetupCheckRule::MustNotFail),
+    ("target-insertion", GnomeSetupCheckRule::SetupResolves),
+];
+
 /// Outcome of one check.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

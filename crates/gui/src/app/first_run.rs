@@ -701,7 +701,15 @@ impl GuiApp {
     /// launch removes this configuration's entry when it has no pending
     /// setup, so WayExpand never keeps starting at every login. An entry
     /// continuing another configuration's setup is kept.
-    pub(crate) fn prepare_finish_setup_launch(&mut self, launched_by_login_entry: bool) {
+    ///
+    /// A launch continues setup by itself only for the transaction its entry
+    /// was made for: after a cancel and a new pause, a delayed launch from
+    /// the old entry just opens WayExpand.
+    pub(crate) fn prepare_finish_setup_launch(
+        &mut self,
+        launched_by_login_entry: bool,
+        transaction: Option<&str>,
+    ) {
         if !launched_by_login_entry && !self.gnome_setup_resume_pending {
             if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&self.path) {
                 eprintln!("could not remove the one-time WayExpand login entry: {error}");
@@ -709,30 +717,50 @@ impl GuiApp {
                 self.notices.push(notice);
             }
         }
-        self.finish_setup_on_launch = launched_by_login_entry && self.gnome_setup_resume_pending;
+        self.finish_setup_transaction = transaction
+            .filter(|_| launched_by_login_entry && self.gnome_setup_resume_pending)
+            .filter(|transaction| paused_setup_transaction_is(&self.path, transaction))
+            .map(str::to_owned);
     }
 
     /// Continue the paused setup the user already started, once, as soon as
     /// no other task is running. Guided setup still stops and asks for any
     /// consent or administrator approval it has not been given.
     pub(crate) fn continue_finish_setup_launch(&mut self) {
-        if !self.finish_setup_on_launch || self.setup_task.is_some() {
+        if self.finish_setup_transaction.is_none() || self.setup_task.is_some() {
             return;
         }
-        self.finish_setup_on_launch = false;
-        if self.gnome_setup_resume_pending {
-            self.finish_paused_setup();
+        let Some(transaction) = self.finish_setup_transaction.take() else {
+            return;
+        };
+        // Checked again here, not only at launch: a cancel and a new pause
+        // in between must not let this launch continue the newer setup.
+        if self.gnome_setup_resume_pending && paused_setup_transaction_is(&self.path, &transaction)
+        {
+            self.finish_paused_setup_transaction(transaction);
         }
     }
 
     /// Continue a setup paused for logout. Everything approved before the
     /// logout is reused; guided setup asks only for what is still missing.
     pub(crate) fn finish_paused_setup(&mut self) {
+        // The user chose to finish the setup that is paused now; bind the
+        // run to that transaction so a change before it starts is noticed.
+        match pending_paused_setup_transaction(&self.path) {
+            Some(pending) => self.finish_paused_setup_transaction(pending),
+            None => {
+                self.logout_to_finish_setup = false;
+                self.start_guided_setup();
+            }
+        }
+    }
+
+    fn finish_paused_setup_transaction(&mut self, transaction: String) {
         self.logout_to_finish_setup = false;
-        self.finish_paused_setup_requested = true;
+        self.finish_paused_setup_transaction = Some(transaction);
         self.start_guided_setup();
         if self.setup_task.is_none() {
-            self.finish_paused_setup_requested = false;
+            self.finish_paused_setup_transaction = None;
         }
     }
 
@@ -750,8 +778,13 @@ impl GuiApp {
         } else {
             wayexpand_core::remove_finish_setup_autostart_for(&self.path).map(drop)
         };
-        if result.is_err() {
+        if let Err(error) = result {
+            // Say why and what to do: another setup holding the entry, a
+            // filesystem that cannot hold it safely and a permissions problem
+            // need different steps. It stays until closed.
+            let notice = login_entry_problem(&self.strings, &error);
             self.status = Status::warning(self.strings.logout_to_finish_auto_failed());
+            self.notices.push(notice);
         }
     }
 
@@ -2679,5 +2712,61 @@ impl GuiApp {
             }
         }
         ui.add_space(6.0);
+    }
+}
+
+/// A login-entry failure in words a user can act on.
+/// The pending paused setup for `config` (its transaction and plan, from
+/// one read of the marker), if any. Tests stand in for it so they never
+/// write markers under the real account's state directory.
+pub(crate) fn pending_paused_setup(
+    config: &std::path::Path,
+) -> Option<wayexpand_core::SetupResumeTransaction> {
+    #[cfg(test)]
+    if let Some(pending) = PENDING_TRANSACTION_FOR_TEST.with(|cell| cell.borrow().clone()) {
+        return pending;
+    }
+    wayexpand_core::gnome_ibus_setup_resume_transaction(config)
+}
+
+/// The pending paused setup's transaction ID for `config`, if any.
+pub(crate) fn pending_paused_setup_transaction(config: &std::path::Path) -> Option<String> {
+    pending_paused_setup(config).map(|pending| pending.id)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(pending)` replaces the marker lookup in this test thread.
+    pub(crate) static PENDING_TRANSACTION_FOR_TEST: std::cell::RefCell<
+        Option<Option<wayexpand_core::SetupResumeTransaction>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether `transaction` is still the pending paused setup for `config`.
+pub(crate) fn paused_setup_transaction_is(config: &std::path::Path, transaction: &str) -> bool {
+    pending_paused_setup_transaction(config).is_some_and(|pending| pending == transaction)
+}
+
+pub(crate) fn login_entry_problem(
+    strings: &crate::lang::Strings,
+    error: &std::io::Error,
+) -> String {
+    if let Some(held) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<wayexpand_core::LoginEntryHeldByOtherSetup>())
+    {
+        let other = held
+            .config
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        return strings.login_entry_held_by_other_setup(&other);
+    }
+    match error.kind() {
+        std::io::ErrorKind::Unsupported => strings.login_entry_unsupported_filesystem().into(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            strings.login_entry_permission_denied(error.to_string())
+        }
+        _ => strings.login_entry_failed(error.to_string()),
     }
 }
