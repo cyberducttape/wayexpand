@@ -221,6 +221,70 @@ fn existing_setup_backend_with(
     backend_allowed(policy, backend).then_some(backend)
 }
 
+/// The first step of applying setup, under the setup lock: when a front end
+/// names the paused-setup transaction it continues, stop before any change
+/// (recovery included) unless that transaction is still the pending one;
+/// then recover an interrupted earlier setup.
+fn admit_setup_apply(
+    resume_transaction: Option<&str>,
+    pending_transaction: impl FnOnce() -> Option<String>,
+    recover: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Some(transaction) = resume_transaction {
+        if pending_transaction().as_deref() != Some(transaction) {
+            eprintln!("SETUP RESULT: ACTION REQUIRED");
+            bail!("WX-SETUP-RESUME-002: the paused setup this was started for was cancelled or replaced by a newer one; nothing was changed");
+        }
+    }
+    recover()
+}
+
+#[cfg(test)]
+mod admit_setup_apply_tests {
+    use super::admit_setup_apply;
+    use std::cell::Cell;
+
+    // WX-1214-07/-08: the GUI checked transaction A, then a cancel and a new
+    // pause (B) happened before the CLI took the setup lock.
+    #[test]
+    fn a_transaction_replaced_before_the_lock_changes_nothing() {
+        let recovered = Cell::new(false);
+        let result = admit_setup_apply(
+            Some("a"),
+            || Some("b".into()),
+            || {
+                recovered.set(true);
+                Ok(())
+            },
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.starts_with("WX-SETUP-RESUME-002"), "{error}");
+        assert!(!recovered.get(), "recovery ran for a stale transaction");
+
+        // Cancelled outright: no pending transaction at all.
+        assert!(admit_setup_apply(Some("a"), || None, || panic!("recovered")).is_err());
+    }
+
+    #[test]
+    fn a_current_transaction_or_a_plain_setup_recovers_and_proceeds() {
+        for (named, pending) in [(Some("a"), Some("a")), (None, Some("b")), (None, None)] {
+            let recovered = Cell::new(false);
+            admit_setup_apply(
+                named,
+                || pending.map(str::to_owned),
+                || {
+                    recovered.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(recovered.get(), "{named:?} {pending:?}");
+        }
+        // A recovery failure still stops setup.
+        assert!(admit_setup_apply(None, || None, || anyhow::bail!("journal")).is_err());
+    }
+}
+
 pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut requested_backend: Option<String> = None;
     let mut requested_mode: Option<String> = None;
@@ -235,6 +299,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     let mut json = false;
     let mut details = false;
     let mut cancel_resume = false;
+    let mut resume_transaction: Option<String> = None;
     let mut persist_session_integration = false;
     let mut remove_session_integration = false;
     let mut sync_session = false;
@@ -305,9 +370,16 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             value if value.starts_with("--mode=") => {
                 requested_mode = Some(value.trim_start_matches("--mode=").to_owned());
             }
+            value if value.starts_with(wayexpand_core::FINISH_SETUP_TRANSACTION_OPTION) => {
+                let id = &value[wayexpand_core::FINISH_SETUP_TRANSACTION_OPTION.len()..];
+                if id.is_empty() {
+                    usage_bail!("--transaction requires the ID of the paused setup it continues");
+                }
+                resume_transaction = Some(id.to_owned());
+            }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --quarantine-journal | --recover | --verify-unverified | --accept-unverified [--verified-daemon-instance ID --verified-config-fingerprint HASH] | --rollback-unverified | --trial-status]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--transaction=ID] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --quarantine-journal | --recover | --verify-unverified | --accept-unverified [--verified-daemon-instance ID --verified-config-fingerprint HASH] | --rollback-unverified | --trial-status]"
                 )
             }
         }
@@ -495,6 +567,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             || accept_non_atomic_replacement
             || install_system_integration
             || details
+            || resume_transaction.is_some()
         {
             usage_bail!("`wayexpand setup --cancel-resume` cannot be combined with other options");
         }
@@ -808,7 +881,21 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     // Recover before *any* setup path mutates configuration. In particular,
     // IBus and app-scoped evdev do work before starting a route service, so
     // recovery inside start_route_service() is too late for those paths.
-    let setup_lock = crate::setup_transaction::acquire_recovered_setup_lock()?;
+    let setup_lock = crate::setup_transaction::acquire_setup_lock()?;
+    // A front end finishing a paused setup names the transaction it was
+    // started for. Check it under the setup lock, which cancelling and every
+    // new pause also take, so a cancel followed by a new pause can never
+    // slip between this check and the changes below. It comes before
+    // recovery: a stale command must change nothing, and recovery replays
+    // the setup journal, which the continuation marker does not depend on.
+    admit_setup_apply(
+        resume_transaction.as_deref(),
+        || {
+            wayexpand_core::gnome_ibus_setup_resume_transaction(&default_config_path())
+                .map(|pending| pending.id)
+        },
+        || crate::setup_transaction::recover_interrupted(&setup_lock).map(drop),
+    )?;
     if backend == "evdev" {
         if accept_raw_capture {
             crate::setup::record_evdev_consent()?;
