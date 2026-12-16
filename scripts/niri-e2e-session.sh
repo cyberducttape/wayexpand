@@ -19,7 +19,14 @@ set -u
 # shellcheck source=scripts/e2e-lib.sh
 . "$(dirname -- "$0")/e2e-lib.sh"
 
-export WX_E2E_TYPIST=wlroots
+# With WX_E2E_PARENT_DISPLAY (headless mode) the user types into the private
+# compositor that hosts niri, which niri receives as hardware input: niri
+# 26.04 does not pass virtual keyboards through the input-method grab.
+if [ -n "${WX_E2E_PARENT_DISPLAY:-}" ]; then
+    export WX_E2E_TYPIST=parent
+else
+    export WX_E2E_TYPIST=wlroots
+fi
 e2e_output_backend=wlroots
 e2e_compatibility_mode=tracked-focus
 # This private harness deliberately exercises explicitly enabled paced

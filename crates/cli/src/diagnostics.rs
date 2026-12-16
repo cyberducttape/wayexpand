@@ -661,16 +661,22 @@ fn ipc_window_tracker_environment_finding(
     };
     // Unknown (no systemd user manager answer) is not evidence of a problem.
     let environment = manager_environment?;
-    let desktop_names = |name: &str| {
+    // Whole components, as the service's own detection matches them.
+    let desktop_names = |names: &[&str]| {
         environment.lines().any(|line| {
             line.strip_prefix("XDG_CURRENT_DESKTOP=")
-                .is_some_and(|value| value.to_ascii_lowercase().contains(name))
+                .is_some_and(|value| {
+                    value
+                        .to_ascii_lowercase()
+                        .split([':', ';'])
+                        .any(|name| names.contains(&name.trim()))
+                })
         })
     };
     match compositor {
-        Compositor::Labwc if desktop_names("labwc") => return None,
+        Compositor::Labwc if desktop_names(&["labwc"]) => return None,
         // Present but naming another desktop is still a problem here.
-        Compositor::Wayfire if desktop_names("wayfire") => return None,
+        Compositor::Wayfire if desktop_names(&["wayfire", "lxde-pi-wayfire"]) => return None,
         Compositor::Wayfire => {}
         _ => {}
     }
@@ -1067,6 +1073,19 @@ mod tests {
             Some("XDG_CURRENT_DESKTOP=Wayfire:wlroots\n"),
         )
         .is_none());
+        assert!(ipc_window_tracker_environment_finding(
+            Compositor::Wayfire,
+            Some("XDG_CURRENT_DESKTOP=LXDE-pi-wayfire\n"),
+        )
+        .is_none());
+        assert!(
+            ipc_window_tracker_environment_finding(
+                Compositor::Wayfire,
+                Some("XDG_CURRENT_DESKTOP=not-wayfire\n"),
+            )
+            .is_some(),
+            "the service would not recognize this name either"
+        );
         assert!(ipc_window_tracker_environment_finding(Compositor::KdePlasma, Some("")).is_none());
     }
 

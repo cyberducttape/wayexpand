@@ -200,7 +200,8 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
                 && !libei_portal_candidate()
             {
                 bail!(
-                    "Maximum compatibility needs a direct EIS socket, a desktop provider candidate, the wlroots virtual keyboard (Sway, Hyprland) or an X11 session; a candidate is not proof that the portal is installed, available, or authorized"
+                    "Maximum compatibility needs a direct EIS socket, a desktop provider candidate, the wlroots virtual keyboard (Sway, Hyprland) or an X11 session; a candidate is not proof that the portal is installed, available, or authorized{}",
+                    uinput_alternative(capabilities, policy)
                 )
             }
             let output = wayexpand_backend_selection::default_evdev_output(capabilities);
@@ -265,6 +266,24 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
         other => bail!(
             "unknown compatibility mode {other:?}; choose recommended, maximum, or experimental"
         ),
+    }
+}
+
+/// What to add when maximum compatibility finds no output of its own but the
+/// separate uinput route could type here. It is only named, never selected:
+/// kernel-level output needs its own explicit choice.
+pub(crate) fn uinput_alternative(
+    capabilities: &wayexpand_backend_selection::Capabilities,
+    policy: &OrganizationPolicy,
+) -> &'static str {
+    if capabilities.has_uinput
+        && capabilities.uinput_seat_supported
+        && capabilities.compositor != wayexpand_backend_selection::Compositor::Mir
+        && wayexpand_backend_selection::evdev_setup_allowed_with_output(policy, "uinput")
+    {
+        ". This session can write /dev/uinput, so the experimental uinput route may work instead; choose it explicitly with `wayexpand setup --backend evdev-uinput --apply`"
+    } else {
+        ""
     }
 }
 

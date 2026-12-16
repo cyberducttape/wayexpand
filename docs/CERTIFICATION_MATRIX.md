@@ -592,13 +592,18 @@ go to the overview. The check just before non-atomic output reads a fresh
 event-stream snapshot containing both window and overview state. It refuses
 an incomplete or ambiguous snapshot.
 
-A separate nested run with Fedora 44's niri 26.04 package on 2026-12-16
-failed the input-method capture scenario: the input method activated and
-acquired a keyboard grab, but keys from the test virtual keyboard reached
-the client directly. That version and environment must be treated as
-**unverified for input-method capture** pending a reproduction with a
-physical keyboard. The earlier passing source build does not establish a
-supported version range.
+A nested run with Fedora 44's released niri 26.04 on 2026-12-16 first failed
+every capture scenario: the input method held its keyboard grab, but the
+test virtual keyboard's keys reached the client directly. The cause is the
+test keyboard, not capture. niri 26.04 pins a smithay from before its
+virtual-keyboard rework (2026-10-07, smithay commit 7454d68a), which writes
+a virtual keyboard's keys straight to the focused client, past any grab; the
+source build that passed pins a later smithay. With keys typed into a
+headless Sway hosting niri (`E2E_HEADLESS=1`), so that niri receives them as
+hardware input, released niri 26.04 passed all 16 input-method scenarios and
+all 20 output scenarios the same day. Keys from other *virtual* keyboards
+(on-screen keyboards, remote-desktop tools) still cannot trigger expansions
+on niri 26.04. A physical keyboard has not been tested.
 
 **Route limitations:**
 - `app_filter` requires `NIRI_SOCKET` in the WayExpand service environment

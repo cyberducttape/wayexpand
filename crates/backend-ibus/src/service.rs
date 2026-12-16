@@ -219,13 +219,20 @@ fn connect_session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if set("LABWC_PID") || desktop.contains("labwc") || desktop.contains("wayfire") {
+    // Whole components, as in the shared compositor detection: a name that
+    // merely contains a desktop's must not select its tracker.
+    let desktop_is = |names: &[&str]| {
+        desktop
+            .split([':', ';'])
+            .any(|name| names.contains(&name.trim()))
+    };
+    if set("LABWC_PID") || desktop_is(&["labwc", "wayfire", "lxde-pi-wayfire"]) {
         return ToplevelWindowTracker::probe()
             .and_then(|()| ToplevelWindowTracker::new())
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
             .map_err(|error| error.to_string());
     }
-    if desktop.contains("cosmic") {
+    if desktop_is(&["cosmic"]) {
         return CosmicWindowTracker::probe()
             .and_then(|()| CosmicWindowTracker::new())
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)

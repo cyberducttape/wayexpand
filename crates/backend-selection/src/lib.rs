@@ -837,10 +837,8 @@ impl BackendSelection {
     pub fn explanation(&self) -> String {
         let capabilities = &self.capabilities;
         let tracking = if capabilities.has_window_tracker {
-            match capabilities.compositor {
-                Compositor::KdePlasma => "kwin (best-effort)",
-                _ => "not shipped",
-            }
+            WindowTrackerKind::for_compositor(capabilities.compositor)
+                .map_or("none", WindowTrackerKind::label)
         } else {
             "none"
         };
@@ -1370,6 +1368,30 @@ mod tests {
             detect_in(&[("SWAYSOCK", "/run/user/1000/sway-ipc.sock")]),
             Compositor::Sway
         );
+    }
+
+    #[test]
+    fn the_explanation_names_the_tracker_each_desktop_uses() {
+        for (compositor, available, expected) in [
+            (Compositor::KdePlasma, true, "KWin scripting bridge"),
+            (Compositor::Gnome, true, "GNOME Shell extension"),
+            (Compositor::Niri, true, "niri IPC"),
+            (Compositor::Wayfire, true, "wlr foreign toplevel"),
+            (Compositor::Sway, false, "none"),
+        ] {
+            let capabilities = Capabilities {
+                compositor,
+                has_window_tracker: available,
+                ..Capabilities::default()
+            };
+            let explanation = select_backend(&capabilities, None, None)
+                .unwrap()
+                .explanation();
+            assert!(
+                explanation.contains(&format!("  window tracking: {expected}\n")),
+                "{compositor:?}: {explanation}"
+            );
+        }
     }
 
     #[test]

@@ -330,6 +330,7 @@ rather than installed. CI does not run this harness.
 ```sh
 scripts/test-niri-e2e.sh [--keep] [SCENARIO...]
 E2E_INPUT_SOURCE=input-method scripts/test-niri-e2e.sh [--keep]
+E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-niri-e2e.sh [--keep]
 ```
 
 The same harness for niri: a private niri nested in your session, the
@@ -339,6 +340,12 @@ keyboard), focus from the production niri IPC tracker, and windows focused
 with `niri msg action focus-window`. `NIRI=` names a niri built from source
 (`cargo build --release --no-default-features` is enough); `niri msg` is
 run from the same binary. CI does not run this harness.
+
+`E2E_HEADLESS=1` hosts niri in a private headless Sway (which must be
+installed), so no GPU or Wayland session is needed, and types into that Sway
+instead of into niri. Use it for input-method capture on niri 26.04: that
+release sends a virtual keyboard's keys past the input-method grab, so the
+other modes report capture failures there that hardware keys do not have.
 
 ## Xvfb X11 test
 

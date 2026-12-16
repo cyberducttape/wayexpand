@@ -379,7 +379,7 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
             }
             _ => {
                 usage_bail!(
-        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev] [--apply] [--terminals | --evdev-apps] [--yes] [--transaction=ID] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --quarantine-journal | --recover | --verify-unverified | --accept-unverified [--verified-daemon-instance ID --verified-config-fingerprint HASH] | --rollback-unverified | --trial-status]"
+        "usage: wayexpand setup [--mode recommended|maximum|experimental | --backend ibus|input-method|evdev|evdev-uinput] [--apply] [--terminals | --evdev-apps] [--yes] [--transaction=ID] [--accept-non-atomic-replacement] [--accept-raw-capture] [--install-system-integration] [--persist-session-environment | --remove-session-integration | --session-integration-status | --clear-experimental-settings | --clear-static-layout | --quarantine-session-settings | --quarantine-journal | --recover | --verify-unverified | --accept-unverified [--verified-daemon-instance ID --verified-config-fingerprint HASH] | --rollback-unverified | --trial-status]"
                 )
             }
         }

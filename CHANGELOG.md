@@ -4,6 +4,23 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- niri: the last focus check before non-atomic output reads the window and
+  overview state from one event-stream snapshot and refuses an incomplete or
+  ambiguous one; separate requests could straddle a focus change.
+- Wayfire is recognized by whole desktop-name components everywhere (shared
+  detection, the IBus service, `doctor`), so a name that only contains
+  "wayfire" no longer selects its tracker.
+- The uinput route honours the configured layout fallback it is given on
+  every desktop without a live layout provider.
+- The backend explanation names the focused-window tracker in use instead of
+  "not shipped" outside KDE (WE-1216-09).
+- When maximum-compatibility setup finds no output, it names the explicit
+  `evdev-uinput` route if this session and policy allow it (WE-1216-04). It
+  never selects uinput itself.
+- The niri and labwc end-to-end harnesses run headless (`E2E_HEADLESS=1`).
+  niri's types into the compositor hosting it: niri 26.04 does not pass
+  virtual keyboards through the input-method grab (WE-1216-02).
+
 - An unattended GNOME setup finish requires a complete preflight report
   (WX-1213-24). The checks a GNOME report contains, and what an unattended
   finish needs of each, are one table in `backend-ibus`

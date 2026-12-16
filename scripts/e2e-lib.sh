@@ -1525,6 +1525,14 @@ EOF
     return "$result"
 }
 
+# Virtual keyboards that can stay plugged in across several typist commands.
+typist_has_sessions() {
+    case "${WX_E2E_TYPIST:-}" in
+        wlroots | parent) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 scenario_input_method_backspace() {
     write_config <<'EOF'
 [[expansion]]
@@ -1533,7 +1541,7 @@ replacement = "signature"
 EOF
     start_input_method_case start_sink || return 2
     wait_until 50 sink_text_input_active e2e-a || return 2
-    if [ "${WX_E2E_TYPIST:-}" = wlroots ]; then
+    if typist_has_sessions; then
         start_typist_session || return 2
         typist_session_command 'keys sik' || return 2
     else
@@ -1575,7 +1583,7 @@ replacement = "signature"
 EOF
     start_input_method_case start_sink || return 2
     wait_until 50 sink_text_input_active e2e-a || return 2
-    if [ "${WX_E2E_TYPIST:-}" = wlroots ]; then
+    if typist_has_sessions; then
         start_typist_session || return 2
         typist_session_command 'keys sikk' || return 2
     else
@@ -1607,7 +1615,7 @@ EOF
         typist_session_command 'keys sig' || return 2
         stop_typist_session || return 2
     else
-        user_types e2e-a "sig" "g" || return 2
+        user_types e2e-a "sig" "sig" || return 2
     fi
     wait_until 50 sink_text_is e2e-a "signature"
     result=$?
