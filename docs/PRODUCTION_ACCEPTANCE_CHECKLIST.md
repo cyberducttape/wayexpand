@@ -197,3 +197,60 @@ session evidence; unit tests alone do not satisfy them.
 The currently open items are intentional production gates. In particular,
 evdev must not be treated as approved merely because its unit starts, and
 desktop-independent soak results do not substitute for compositor evidence.
+
+## Release regression checklist
+
+The release regression matrix from the WX-1213 audit (2026-12-13). Each item
+is classified by the strongest evidence that exercises the failure it names,
+not by whether related code has tests:
+
+- **End-to-end:** a headless or real session runs the whole scenario through
+  production binaries.
+- **Integration:** production components run together (for example a real
+  IBus daemon, a real package install, real Launchpad data), but not the full
+  user scenario.
+- **Unit:** the deciding logic is tested in isolation.
+- **Manual only:** a procedure exists, but nothing automated runs it.
+- **Untested.**
+
+Items marked (#364), (#365) or (#367) depend on that pull request.
+Headless scenario names refer to `scripts/e2e-lib.sh` (the KWin, Sway and
+X11 jobs) and `scripts/test-gnome-e2e.sh` (the GNOME IBus acceptance jobs).
+Headless capture is simulated over stdin, so no headless test exercises
+input from a physical keyboard.
+
+### GNOME setup
+
+| Scenario | Coverage | Evidence | Missing |
+|---|---|---|---|
+| Fresh installation without IBus dependencies | Unit | Preflight `tools` check; `ibus_package_install_for` tests in `crates/backend-ibus/src/chain.rs` | A run on a fresh account with IBus absent (manual) |
+| Logout and automatic continuation | Unit | Login entry and marker tests in `crates/core/src/setup_resume.rs`; the GNOME jobs re-login GNOME Shell (`extension-after-login`), not the GUI continuation | A real logout and login on a fresh account (manual) |
+| Cancel and restart setup for the same configuration | Unit | `a_delayed_launch_never_touches_a_newer_pause_of_the_same_configuration`, `a_login_launch_never_continues_a_pause_that_replaced_its_own`; the CLI re-checks the transaction under its setup lock (#364) | An end-to-end cancel and re-pause |
+| Concurrent setup for two configurations | Unit | `only_one_pending_setup_holds_the_login_entry`, `continuations_are_bound_to_one_configuration` | End-to-end |
+| Dangling and chained configuration symlinks | Unit | `a_configuration_keeps_its_continuation_as_files_come_and_go`, `dangling_directory_links_keep_the_identity_when_their_target_appears`, `symlink_loops_resolve_to_a_stable_path_without_hanging` (#364) | End-to-end |
+| Upgrade between setup pause and resume | Unit | `a_continuation_records_the_plan_it_paused_with`: a plan from another build gets the review | A real package upgrade between pause and resume |
+| Missing or unknown mandatory preflight checks | Integration | `only_complete_reports_without_unfixable_problems_skip_the_review` (unit); the GNOME jobs compare a live report from a real GNOME session with `GNOME_SETUP_CHECKS` (#364) | |
+
+### Expansion reliability
+
+| Scenario | Coverage | Evidence | Missing |
+|---|---|---|---|
+| Rapid typing during non-atomic replacement | Unit | `a_later_stdin_generation_interrupts_the_live_output_checkpoint`, `observed_physical_input_cancels_output_and_drops_queued_work`; automatic replacement is off by default on non-atomic routes | Physical certification (`fast-typing`, `second-trigger-during-nonatomic-replacement`, `modifier-during-nonatomic-replacement`); headless cells report unverified by design |
+| Focus changes between two windows of the same application | Unit | `focus_witness_ignores_titles_and_detects_window_changes` (same app and title, different windows), `focus_witness_never_confirms_app_only_identity_or_a_stopped_tracker`; refusal with `focus-unconfirmed` in `crates/daemon/src/assurance.rs` | End-to-end automatic expansion across two windows of one application; real-session certification covers only the Quick Picker (`picker-same-app-title-focus-isolation`) |
+| German, US and French keyboard-layout switching | End-to-end | Headless `layout_multi_layout_switch`, `layout_de_*`, `layout_fr_azerty`, `layout_us_intl_*`, `layout_change_during_unicode_expansion`; GNOME `gnome-layout-de`, `gnome-layout-fr` | Physical keyboards |
+| Unicode, combining characters and multiline snippets | End-to-end | Headless `unicode_exact_or_refused`, `multiline_replacement`, `terminal_paste_multiline`; GNOME `gnome-gtk-unicode`, `gnome-gtk-gtk4-unicode` | |
+| Password-field transitions | End-to-end | Headless `input_method_password_field`, `input_method_pin_field`; GNOME `gnome-gtk-password`, `gnome-gtk-gtk4-password` | |
+| Terminal and browser ownership transitions | End-to-end (IBus alone) | `terminal_paste_*`, `browser_expansion_does_not_paste_stale_clipboard`, GNOME `gnome-terminal-safe-passthrough`, `gnome-browser-safe-passthrough` | The IBus/evdev handoff is not implemented (both together stay disabled); its design (`docs/IBUS_EVDEV_OWNERSHIP.md`, draft #339) is checked by the model in `crates/core/src/ownership_model.rs` (#365) |
+| Daemon stall, restart and delayed input replay | End-to-end (restart); unit (stall, replay) | Headless `daemon_restart`, `lifecycle_soak`; `quiet_period_rejects_already_queued_input`, `buffered_key_activity_interrupts_before_raw_backlog_translation`; output-stall and quarantine tests in `crates/daemon/src/output_health.rs` and `pending_output.rs`; the ownership model (#365) | A stalled daemon receiving real timestamped evdev input; physical certification `daemon-restart-during-typing` |
+
+### Packaging and recovery
+
+| Scenario | Coverage | Evidence | Missing |
+|---|---|---|---|
+| Install the actual released DEB and RPM packages | Integration (built packages) | CI's `Package Install Smoke` installs the packages built from each change | Installing the published release artifacts |
+| Verify the PPA package build revision | Manual only | `scripts/check-ppa-revision.py` reads the commit built into the served packages (#364); on 2026-12-14 both series served `a3db9911f260` | Running it automatically, nightly and before release (needs a workflow change) |
+| Filesystems without hard-link support | Unit | No hard links are used; filesystems without `RENAME_NOREPLACE` fail closed: `the_login_entry_on_filesystems_without_no_replace_renames` (#364) | A real filesystem without either |
+| Interrupted autostart file publication | Unit | Written in full to a temporary file, published by one no-replace rename (#364); `an_unmanaged_entry_written_just_before_the_commit_is_never_replaced`, `removal_never_deletes_a_file_swapped_in_after_the_check` | A crash injected mid-publication |
+| Recover from an unavailable runtime | Unit | `missing_extension_and_unavailable_runtime_are_reported_independently`, `daemon_schema_gate_marks_stale_and_missing_runtime_contracts_unavailable`; the GUI reports `background_runtime_unavailable` | An end-to-end test that recovery restores expansion |
+| x11rb 0.14.0 backend regression tests | End-to-end | `crates/backend-x11` builds against x11rb 0.14.0; CI's `x11-e2e` runs the shared scenarios against it on every change | A real X server session |
+| Core concurrency tests | Integration | The concurrent stress lane runs each package's tests three times with eight threads; the `Text file busy` failure is fixed in #367 | |
