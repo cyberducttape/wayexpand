@@ -691,11 +691,16 @@ struct GuiApp {
     /// the same result under any desktop.
     pub(crate) compositor: wayexpand_backend_selection::Compositor,
     /// Opened by the one-time login entry after setup paused for a GNOME
-    /// logout: continue that setup once, as soon as no other task runs.
-    finish_setup_on_launch: bool,
-    /// Finishing a paused setup: skip the review dialog when nothing new
-    /// needs approval (see `finish_paused_setup_without_review`).
-    finish_paused_setup_requested: bool,
+    /// logout: the transaction to continue once, as soon as no other task
+    /// runs. The ID itself is kept, not a yes/no, so it can be checked again
+    /// when setup actually starts.
+    finish_setup_transaction: Option<String>,
+    /// Finishing this paused-setup transaction: skip the review dialog when
+    /// nothing new needs approval (see `finish_paused_setup_without_review`).
+    finish_paused_setup_transaction: Option<String>,
+    /// Passed to the next setup command as `--transaction=ID`, so the CLI
+    /// checks under its setup lock that this transaction is still pending.
+    setup_resume_transaction: Option<String>,
     /// Setup paused in this run because GNOME needs a fresh login; the first
     /// run guide shows the logout card instead of "Finish setup".
     logout_to_finish_setup: bool,
@@ -1285,8 +1290,9 @@ impl GuiApp {
             setup_unverified_rollback_available: false,
             gnome_setup_resume_pending,
             compositor,
-            finish_setup_on_launch: false,
-            finish_paused_setup_requested: false,
+            finish_setup_transaction: None,
+            finish_paused_setup_transaction: None,
+            setup_resume_transaction: None,
             logout_to_finish_setup: false,
             resume_card_postponed: false,
             ibus_package_command_copied: false,
@@ -1568,7 +1574,7 @@ fn config_path_argument(argument: Option<String>) -> Result<PathBuf> {
 fn main() -> Result<()> {
     if matches!(env::args().nth(1).as_deref(), Some("--help" | "-h")) {
         println!(
-            "Usage: wayexpand-gui [CONFIG]\n       wayexpand-gui --finish-setup [CONFIG]\n       wayexpand-gui --picker [--copy-only] [CONFIG]\n       wayexpand-gui --form SPEC\n\nNative Wayland settings editor for WayExpand.\n\n--picker     Quick-insert window for searching saved snippets.\n--copy-only  Copy the selected snippet for manual paste; do not request insertion.\n--form       Snippet form window; started by the daemon for snippets with fields.\n--finish-setup  Continue a GNOME setup paused for logout; started once by a login entry."
+            "Usage: wayexpand-gui [CONFIG]\n       wayexpand-gui --finish-setup CONFIG [--transaction=ID]\n       wayexpand-gui --picker [--copy-only] [CONFIG]\n       wayexpand-gui --form SPEC\n\nNative Wayland settings editor for WayExpand.\n\n--picker     Quick-insert window for searching saved snippets.\n--copy-only  Copy the selected snippet for manual paste; do not request insertion.\n--form       Snippet form window; started by the daemon for snippets with fields.\n--finish-setup  Continue a GNOME setup paused for logout; started once by a login entry."
         );
         return Ok(());
     }
@@ -1597,14 +1603,33 @@ fn main() -> Result<()> {
     }
     let finish_setup = env::args().nth(1).as_deref() == Some(wayexpand_core::FINISH_SETUP_ARGUMENT);
     let path = config_path_argument(env::args().nth(if finish_setup { 2 } else { 1 }))?;
+    // `--finish-setup CONFIG --transaction=ID`: the paused setup the login
+    // entry was made for. Entries from before transactions carry none.
+    let finish_transaction = if finish_setup {
+        match env::args().nth(3) {
+            None => None,
+            Some(argument) => {
+                match argument.strip_prefix(wayexpand_core::FINISH_SETUP_TRANSACTION_OPTION) {
+                    Some(id) if env::args().nth(4).is_none() => Some(id.to_owned()),
+                    _ => anyhow::bail!("unexpected argument {argument}; see wayexpand-gui --help"),
+                }
+            }
+        }
+    } else {
+        None
+    };
     let mut login_entry_error = None;
     if finish_setup {
         // One-shot: remove the login entry before anything can fail, so even
         // a library that opens the recovery screen is not reopened at every
-        // login. Only the entry for this configuration: a delayed launch
-        // must not remove a newer continuation of another configuration.
-        // This is the only removal on this path.
-        if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&path) {
+        // login. Only the entry that launched this GUI, for this
+        // configuration and transaction: a delayed launch must not remove a
+        // newer continuation of another configuration, or a newer pause of
+        // this one. This is the only removal on this path.
+        if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for_transaction(
+            &path,
+            finish_transaction.as_deref(),
+        ) {
             eprintln!("could not remove the one-time WayExpand login entry: {error}");
             login_entry_error = Some(error.to_string());
         }
@@ -1628,7 +1653,7 @@ fn main() -> Result<()> {
         let notice = app.strings.login_entry_not_removed(&error);
         app.notices.push(notice);
     }
-    app.prepare_finish_setup_launch(finish_setup);
+    app.prepare_finish_setup_launch(finish_setup, finish_transaction.as_deref());
     if app.runtime_unavailable {
         app.status = Status::error(app.strings.background_runtime_unavailable(
             app.clipboard_fallback_allowed(),

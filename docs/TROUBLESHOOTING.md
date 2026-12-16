@@ -279,17 +279,22 @@ If setup installed the Shell extension and asked for a logout/login, its
 continuation is valid only in a GNOME Wayland session and expires after 14
 days. On another desktop, ordinary `wayexpand setup` uses that desktop's
 normal backend recommendation and leaves the continuation untouched. Each
-configuration has its own continuation, recorded next to it and bound to
-the configuration file (with symbolic links resolved), so pausing,
-finishing or cancelling setup for one configuration does not affect
-another in the same directory. To discard an abandoned or unsupported
-continuation, run `wayexpand setup --cancel-resume`. A continuation saved
-by an earlier version, which all configurations in a directory shared, is
-not resumed; run setup again.
+configuration has its own continuation, kept privately in
+`~/.local/state/wayexpand/setup-resume/` (never beside the configuration,
+so a read-only configuration directory works) and bound to the
+configuration file with every symbolic link resolved, also one that does
+not exist yet. Pausing, finishing or cancelling setup for one configuration
+does not affect another, and every path to one configuration reaches the
+same continuation. Each pause is a separate transaction with a random id:
+a login entry left from a cancelled pause neither removes nor continues a
+newer pause of the same configuration. To discard an abandoned or
+unsupported continuation, run `wayexpand setup --cancel-resume`. A
+continuation saved by an earlier version, beside the configuration, is not
+resumed; run setup again.
 
 While the continuation is pending, setup also writes a one-time login entry,
 `~/.config/autostart/wayexpand-finish-setup.desktop`, which runs
-`wayexpand-gui --finish-setup CONFIG` in GNOME sessions only, with the
+`wayexpand-gui --finish-setup CONFIG --transaction=ID` in GNOME sessions only, with the
 absolute path of the configuration whose setup paused, so a custom
 configuration is the one resumed. WayExpand removes the entry when it starts
 from it, and when that configuration's setup finishes or its continuation is

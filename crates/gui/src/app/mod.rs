@@ -18,7 +18,7 @@ pub(crate) mod route_fit;
 mod runtime_events;
 mod saving;
 mod settings;
-mod setup;
+pub(crate) mod setup;
 mod snippet_recovery;
 mod snippets;
 mod status_bar;
