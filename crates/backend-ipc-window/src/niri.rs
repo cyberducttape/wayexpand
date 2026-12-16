@@ -127,15 +127,36 @@ struct Window {
     is_focused: bool,
 }
 
-fn parse_window(value: &Value, include_titles: bool) -> Option<(u64, Window)> {
-    let id = value.get("id")?.as_u64()?;
-    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
-    Some((
+fn malformed(what: &str) -> IpcWindowError {
+    IpcWindowError::Protocol(format!("{what} is missing or malformed"))
+}
+
+/// Parse one window strictly. Focus decided from a partly understood window
+/// list could authorize the wrong window, so a record without a usable ID or
+/// focus flag is an error, never "not focused". Values are left out of
+/// errors: they may be private.
+fn parse_window(value: &Value, include_titles: bool) -> Result<(u64, Window), IpcWindowError> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| malformed("window ID"))?;
+    let is_focused = value
+        .get("is_focused")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| malformed("window focus flag"))?;
+    // niri sends null for a window that has not set one.
+    let text = |key: &str| match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(malformed(key)),
+    };
+    let title = text("title")?;
+    Ok((
         id,
         Window {
-            app_id: text("app_id"),
-            title: include_titles.then(|| text("title")).flatten(),
-            is_focused: value.get("is_focused").and_then(Value::as_bool) == Some(true),
+            app_id: text("app_id")?,
+            title: title.filter(|_| include_titles),
+            is_focused,
         },
     ))
 }
@@ -199,32 +220,27 @@ impl State {
                     .get("windows")
                     .and_then(Value::as_array)
                     .ok_or_else(|| IpcWindowError::Protocol("WindowsChanged has no list".into()))?;
-                self.windows = windows
-                    .iter()
-                    .filter_map(|window| parse_window(window, include_titles))
-                    .collect();
-                self.focused = self
-                    .windows
-                    .iter()
-                    .find_map(|(id, window)| window.is_focused.then_some(*id));
-                if self
-                    .windows
-                    .values()
-                    .filter(|window| window.is_focused)
-                    .count()
-                    > 1
-                {
-                    self.focused = None;
+                let mut parsed = HashMap::with_capacity(windows.len());
+                for window in windows {
+                    let (id, window) = parse_window(window, include_titles)?;
+                    if parsed.insert(id, window).is_some() {
+                        return Err(IpcWindowError::Protocol("duplicate window ID".into()));
+                    }
                 }
+                self.windows = parsed;
+                let mut focused = self
+                    .windows
+                    .iter()
+                    .filter_map(|(id, window)| window.is_focused.then_some(*id));
+                self.focused = match (focused.next(), focused.next()) {
+                    (Some(id), None) => Some(id),
+                    _ => None,
+                };
                 self.windows_received = true;
             }
             "WindowOpenedOrChanged" => {
-                let (id, window) = body
-                    .get("window")
-                    .and_then(|window| parse_window(window, include_titles))
-                    .ok_or_else(|| {
-                        IpcWindowError::Protocol("WindowOpenedOrChanged has no window".into())
-                    })?;
+                let window = body.get("window").ok_or_else(|| malformed("window"))?;
+                let (id, window) = parse_window(window, include_titles)?;
                 if window.is_focused {
                     self.focused = Some(id);
                 } else if self.focused == Some(id) {
@@ -233,15 +249,22 @@ impl State {
                 self.windows.insert(id, window);
             }
             "WindowClosed" => {
-                if let Some(id) = body.get("id").and_then(Value::as_u64) {
-                    self.windows.remove(&id);
-                    if self.focused == Some(id) {
-                        self.focused = None;
-                    }
+                let id = body
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| malformed("closed window ID"))?;
+                self.windows.remove(&id);
+                if self.focused == Some(id) {
+                    self.focused = None;
                 }
             }
             "WindowFocusChanged" => {
-                self.focused = body.get("id").and_then(Value::as_u64);
+                // null: no window has focus.
+                self.focused = match body.get("id") {
+                    Some(Value::Null) => None,
+                    Some(id) => Some(id.as_u64().ok_or_else(|| malformed("focused window ID"))?),
+                    None => return Err(malformed("focused window ID")),
+                };
             }
             "OverviewOpenedOrClosed" => {
                 self.overview_open =
@@ -535,6 +558,67 @@ mod tests {
         assert!(state
             .apply(&json!({"OverviewOpenedOrClosed": {}}), false)
             .is_err());
+    }
+
+    #[test]
+    fn malformed_windows_never_authorize_another_one() {
+        let without = |key: &str| {
+            let mut record = window(2, "firefox", "secret", false);
+            record.as_object_mut().unwrap().remove(key);
+            record
+        };
+        let with = |key: &str, value: Value| {
+            let mut record = window(2, "firefox", "secret", false);
+            record[key] = value;
+            record
+        };
+        for bad in [
+            without("id"),
+            with("id", json!("2")),
+            without("is_focused"),
+            with("is_focused", json!(null)),
+            with("is_focused", json!("true")),
+            with("app_id", json!(7)),
+            with("title", json!([])),
+            json!(null),
+            // The same ID as the focused window.
+            window(1, "firefox", "secret", false),
+        ] {
+            let dir = TempDir::new();
+            let events = initial(vec![window(1, "foot", "", true), bad.clone()]);
+            let socket = fake_niri(&dir, events, vec![]);
+            let error = NiriWindowTracker::query_focused_window_at(&socket, false)
+                .expect_err(&bad.to_string())
+                .to_string();
+            assert!(!error.contains("secret") && !error.contains("firefox"));
+        }
+        // niri reports null for a window without an app ID or title.
+        let mut state = State::default();
+        let unnamed = json!({"id": 3, "app_id": null, "title": null, "is_focused": true});
+        state
+            .apply(&json!({"WindowsChanged": {"windows": [unnamed]}}), false)
+            .unwrap();
+        assert_eq!(state.focused().context.and_then(|c| c.app_id), None);
+    }
+
+    #[test]
+    fn a_malformed_later_event_loses_the_tracker_instead_of_keeping_focus() {
+        for bad in [
+            json!({"WindowFocusChanged": {}}),
+            json!({"WindowFocusChanged": {"id": "2"}}),
+            json!({"WindowClosed": {}}),
+            json!({"WindowOpenedOrChanged": {"window": {"id": 1, "app_id": "foot"}}}),
+        ] {
+            let dir = TempDir::new();
+            let events = initial(vec![window(1, "foot", "", true)]);
+            let socket = fake_niri(&dir, events, vec![bad.clone()]);
+            let mut tracker = NiriWindowTracker::connect(&socket, None, false).unwrap();
+            assert_eq!(app(next(&mut tracker)).as_deref(), Some("foot"));
+            let error = tracker
+                .next_window_timeout(Duration::from_secs(2))
+                .expect_err(&bad.to_string());
+            assert!(error.retryable);
+        }
     }
 
     #[test]
