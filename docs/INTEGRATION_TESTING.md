@@ -353,11 +353,12 @@ EWMH tracker and the layout from the production X11 layout source.
 decodes keys as a core-protocol client does. Capture is simulated on stdin;
 the clipboard scenarios are not run. CI runs this as `x11-e2e`.
 
-## Nested labwc test
+## Nested or headless labwc test
 
 ```sh
 LABWC=/path/to/labwc scripts/test-labwc-e2e.sh [--keep] [SCENARIO...]
 E2E_INPUT_SOURCE=input-method scripts/test-labwc-e2e.sh [--keep]
+E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-labwc-e2e.sh [--keep]
 ```
 
 The same harness for labwc, with focus from the production
@@ -365,7 +366,21 @@ The same harness for labwc, with focus from the production
 protocol's `activate` request (`wx-e2e-wlr-activate`), since labwc has no
 focus command. `layer-shell-focus-identity` is not run: labwc keeps the
 window under a layer surface activated. A nested labwc does not export its
-environment to systemd or D-Bus. CI does not run this harness.
+environment to systemd or D-Bus. `E2E_HEADLESS=1` uses wlroots' headless
+backend with pixman, so a GPU and parent Wayland session are unnecessary.
+CI does not run this harness.
+
+For isolated runtime images without Rust, first build the CLI, daemon and
+helpers from the source being tested:
+
+```sh
+cargo build --locked -p wayexpand -p wayexpand-daemon -p wayexpand-e2e
+```
+
+The Sway, Hyprland, COSMIC, niri, labwc and Wayfire harnesses accept
+`E2E_SKIP_BUILD=1` to use that build in `CARGO_TARGET_DIR` (default:
+`target`). Rebuild after source changes; skipping compilation does not
+verify that existing binaries match the checkout.
 
 ## Nested Wayfire test
 

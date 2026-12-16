@@ -446,7 +446,10 @@ impl Compositor {
             // Wayfire sets "wayfire" when nothing else has; its session file
             // says "Wayfire:wlroots", and older Raspberry Pi OS releases use
             // "LXDE-pi-wayfire".
-            if desktop_names.iter().any(|name| name.contains("wayfire")) {
+            if desktop_names
+                .iter()
+                .any(|name| matches!(*name, "wayfire" | "lxde-pi-wayfire"))
+            {
                 return Self::Wayfire;
             }
             if desktop_names
@@ -1371,11 +1374,26 @@ mod tests {
 
     #[test]
     fn desktop_detection_matches_components_not_substrings() {
-        for desktop in ["foo-gnome", "NotKDE", "X-Hyprland"] {
+        for desktop in [
+            "foo-gnome",
+            "NotKDE",
+            "X-Hyprland",
+            "not-wayfire",
+            "wayfire-test",
+        ] {
             assert_eq!(
                 detect_in(&[("XDG_CURRENT_DESKTOP", desktop), ("WAYLAND_DISPLAY", "wayland-0")]),
                 Compositor::Unknown,
                 "a desktop name embedded in another identifier must not select a provider: {desktop}"
+            );
+        }
+        for desktop in ["Wayfire:wlroots", "LXDE-pi-wayfire"] {
+            assert_eq!(
+                detect_in(&[
+                    ("XDG_CURRENT_DESKTOP", desktop),
+                    ("WAYLAND_DISPLAY", "wayland-0")
+                ]),
+                Compositor::Wayfire,
             );
         }
         for (desktop, expected) in [

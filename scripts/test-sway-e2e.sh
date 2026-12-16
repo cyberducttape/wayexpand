@@ -22,6 +22,8 @@
 # output path on this Sway version, not compositor certification.
 #
 # --keep leaves the work directory (logs, sink states) for inspection.
+# E2E_SKIP_BUILD=1 uses binaries already built in CARGO_TARGET_DIR.
+# This permits runtime tests in an isolated compositor image without Rust.
 set -euo pipefail
 
 keep=false
@@ -45,8 +47,10 @@ case "$target_dir" in
     *) target_dir="$project_dir/$target_dir" ;;
 esac
 export CARGO_TARGET_DIR="$target_dir"
-cargo build --quiet --locked -p wayexpand -p wayexpand-daemon -p wayexpand-e2e \
-    --manifest-path "$project_dir/Cargo.toml"
+if [ "${E2E_SKIP_BUILD:-0}" != 1 ]; then
+    cargo build --quiet --locked -p wayexpand -p wayexpand-daemon -p wayexpand-e2e \
+        --manifest-path "$project_dir/Cargo.toml"
+fi
 bin="$target_dir/debug"
 work=$(mktemp -d "$target_dir/sway-e2e.XXXXXX")
 chmod 700 "$work"
