@@ -37,6 +37,7 @@ pub mod limits;
 mod matcher;
 mod migration;
 mod output_text;
+pub mod ownership;
 #[cfg(test)]
 mod ownership_model;
 mod pack;
