@@ -27,6 +27,7 @@ use std::{
     thread,
     time::Duration,
 };
+use wayexpand_core::DesktopName;
 use wayexpand_process_supervisor::{configure_process_group, ChildSupervisor};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -167,14 +168,12 @@ impl IbusDesktop {
     }
 
     pub fn detect() -> Self {
-        let desktop = env::var("XDG_CURRENT_DESKTOP")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let desktop = DesktopName::current();
         let wayland = env::var_os("WAYLAND_DISPLAY").is_some()
             || env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland");
-        if desktop.split(':').any(|part| part == "gnome") {
+        if desktop == Some(DesktopName::Gnome) {
             Self::Gnome
-        } else if wayland && desktop.split(':').any(|part| part == "kde") {
+        } else if wayland && desktop == Some(DesktopName::KdePlasma) {
             Self::KdeWayland
         } else if wayland {
             Self::OtherWayland
@@ -1832,10 +1831,7 @@ fn gnome_session_check_from(
     shell_owner: Option<bool>,
     x11_display: bool,
 ) -> IbusCheck {
-    let is_gnome = desktop
-        .to_ascii_lowercase()
-        .split(':')
-        .any(|part| part == "gnome");
+    let is_gnome = DesktopName::parse(desktop) == Some(DesktopName::Gnome);
     if is_gnome
         && session_type.eq_ignore_ascii_case("wayland")
         && wayland_display

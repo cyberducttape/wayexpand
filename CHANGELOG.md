@@ -11,6 +11,10 @@ All notable changes to WayExpand are documented here.
   `XDG_CURRENT_DESKTOP` for backend selection, the IBus service, setup,
   `doctor` and the GUI (WE-1216-14). It compares whole components, so a name
   that only contains "wayfire" no longer selects Wayfire's tracker.
+- The IBus service resolves its window tracker exactly as the daemon does, so
+  a nested session with inherited compositor variables no longer follows its
+  parent's windows (WE-1216-17). IBus checks use the shared desktop-name
+  parser (WE-1216-16).
 - Window-tracker discovery names the Sway, Hyprland, niri, COSMIC, labwc and
   Wayfire trackers; it used to say only KDE and GNOME had one.
 - The uinput route honours the configured layout fallback it is given on
