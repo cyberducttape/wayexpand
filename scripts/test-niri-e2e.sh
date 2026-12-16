@@ -4,6 +4,7 @@
 #   scripts/test-niri-e2e.sh [--keep] [SCENARIO...]
 #   E2E_INPUT_SOURCE=input-method scripts/test-niri-e2e.sh [--keep]
 #   E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-niri-e2e.sh [--keep]
+#       [--layout de|fr|us,de:,] [SCENARIO...]
 #
 # niri needs a DRM device or a parent compositor, so this harness runs a
 # private niri *nested* in the current Wayland session (it opens one window
@@ -25,6 +26,10 @@
 # so input-method capture can only be tested there with E2E_HEADLESS=1, which
 # types into the hosting Sway: niri receives those keys as hardware input.
 #
+# --layout LAYOUTS[:VARIANTS] starts niri with these XKB layouts and runs the
+# layout capture scenarios by default; it needs E2E_HEADLESS=1 and
+# E2E_INPUT_SOURCE=input-method.
+#
 # --keep leaves the work directory (logs, sink states) for inspection.
 # E2E_SKIP_BUILD=1 uses binaries already built in CARGO_TARGET_DIR.
 # This permits runtime tests in an isolated compositor image without Rust.
@@ -34,6 +39,21 @@ keep=false
 if [ "${1:-}" = --keep ]; then
     keep=true
     shift
+fi
+layout=
+if [ "${1:-}" = --layout ]; then
+    layout=${2:?missing value for --layout}
+    shift 2
+    case "$layout" in
+        *[!a-z0-9,:_-]*)
+            printf '%s\n' 'error: --layout takes XKB names such as de or us,de:,' >&2
+            exit 2
+            ;;
+    esac
+    if [ "${E2E_HEADLESS:-0}" != 1 ] || [ "${E2E_INPUT_SOURCE:-}" != input-method ]; then
+        printf '%s\n' 'error: --layout needs E2E_HEADLESS=1 and E2E_INPUT_SOURCE=input-method' >&2
+        exit 2
+    fi
 fi
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 
@@ -185,6 +205,13 @@ animations {
 }
 EOF
 
+if [ -n "$layout" ]; then
+    layout_variants=
+    case "$layout" in *:*) layout_variants=${layout#*:} ;; esac
+    printf 'input {\n    keyboard {\n        xkb {\n            layout "%s"\n            variant "%s"\n        }\n    }\n}\n' \
+        "${layout%%:*}" "$layout_variants" >>"$work/home/.config/niri/config.kdl"
+fi
+
 session_env=(
     PATH="$niri_bin_dir:$PATH"
     HOME="$work/home"
@@ -272,6 +299,7 @@ env -i "${session_env[@]}" "${typist_env[@]}" \
     E2E_CONFIG="$runtime/expansions.toml" \
     E2E_RESULTS="$results" \
     E2E_SCENARIOS="$*" \
+    E2E_LAYOUT="$layout" \
     E2E_INPUT_SOURCE="${E2E_INPUT_SOURCE:-stdin}" \
     E2E_NIRI_STARTUP_SECONDS="$startup_seconds" \
     E2E_SOAK_SECONDS="${E2E_SOAK_SECONDS:-90}" \
@@ -305,7 +333,7 @@ case "${E2E_INPUT_SOURCE:-stdin}" in
     input-method) capture_label='input-method-v2 capture' ;;
     *) capture_label='capture simulated' ;;
 esac
-printf '\n%s passed, %s failed, %s unverified (niri %s, %s, %s, focus tracked over IPC)\n' \
+printf '\n%s passed, %s failed, %s unverified (niri %s, %s, %s%s, focus tracked over IPC)\n' \
     "$pass" "$fail" "$unverified" \
-    "$("$niri" --version 2>/dev/null | awk 'NR == 1 {print $2}')" "$session_mode" "$capture_label"
+    "$("$niri" --version 2>/dev/null | awk 'NR == 1 {print $2}')" "$session_mode" "$capture_label" "${layout:+, layout $layout}"
 [ "$fail" -eq 0 ] && [ "$unverified" -eq 0 ]

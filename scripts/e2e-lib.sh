@@ -1653,6 +1653,80 @@ EOF
     return "$result"
 }
 
+# layout_capture_text LAYOUT: text whose keys move, or need AltGr, there.
+layout_capture_text() {
+    case "$1" in
+        de) printf '%s' 'zy {ä@ß}' ;;
+        fr) printf '%s' 'aqwz 12 é@' ;;
+        *) return 1 ;;
+    esac
+}
+
+# Input-method capture decodes the compositor's active layout: ordinary text
+# arrives unchanged, and a trigger with moved and AltGr characters matches.
+scenario_input_method_layout_capture() {
+    layout=${E2E_LAYOUT:-}
+    require_layout "$layout" || return 2
+    layout_text=$(layout_capture_text "$layout") || {
+        printf 'no capture text for layout %s' "${layout:-us}"
+        return 2
+    }
+    printf '[[expansion]]\ntrigger = %s\nreplacement = "expanded"\n' \
+        "$(toml_string ";$layout_text")" | write_config
+    start_input_method_case start_sink || return 2
+    user_types e2e-a "$layout_text " "$layout_text " || return 2
+    wait_until 50 sink_text_is e2e-a "$layout_text " || {
+        printf 'layout=%s text was not captured exactly: ' "$layout"
+        describe e2e-a
+        return 1
+    }
+    expand_in e2e-a "$layout_text " ";$layout_text" || return 2
+    wait_until 50 sink_text_is e2e-a "$layout_text expanded"
+    result=$?
+    printf 'layout=%s ' "$layout"
+    describe e2e-a
+    return "$result"
+}
+
+# A dead key composes through the input method exactly, and a trigger typed
+# after the composition expands. A trigger that itself needs a dead key does
+# not: composing resets the trigger buffer (docs/COMPATIBILITY.md).
+scenario_input_method_layout_dead_key() {
+    layout=${E2E_LAYOUT:-}
+    require_layout "$layout" || return 2
+    printf '[[expansion]]\ntrigger = ";ok"\nreplacement = "expanded"\n' | write_config
+    start_input_method_case start_sink || return 2
+    expand_in e2e-a "" "rêve ;ok" || return 2
+    wait_until 50 sink_text_is e2e-a "rêve expanded"
+    result=$?
+    printf 'layout=%s ' "$layout"
+    describe e2e-a
+    return "$result"
+}
+
+# Capture follows a layout switch made while the daemon is running.
+scenario_input_method_layout_switch() {
+    require_layout us,de:, || return 2
+    printf '[[expansion]]\ntrigger = ";zy"\nreplacement = "done"\n' | write_config
+    start_input_method_case start_sink || return 2
+    expand_in e2e-a "" ";zy" || return 2
+    wait_until 50 sink_text_is e2e-a "done" || {
+        printf 'before the switch: '
+        describe e2e-a
+        return 1
+    }
+    switch_layout || {
+        printf 'could not switch to the second layout'
+        return 2
+    }
+    expand_in e2e-a "done" " ;zy" || return 2
+    wait_until 50 sink_text_is e2e-a "done done"
+    result=$?
+    printf 'us then de: '
+    describe e2e-a
+    return "$result"
+}
+
 scenario_unicode_insertion() {
     # Only claim Unicode insertion when the negotiated production route
     # promises it (direct UTF-8 text or full Unicode). Other routes are

@@ -39,46 +39,93 @@ const PLUG_IN_DELAY: Duration = Duration::from_millis(250);
 /// XKB keycodes are evdev codes plus this offset.
 const XKB_OFFSET: u32 = 8;
 const LEFT_SHIFT: u32 = 42;
+const ALT_GR: u32 = 100;
+
+/// A key and the modifiers that select one of its levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    code: u32,
+    shift: bool,
+    alt_gr: bool,
+}
 
 struct State;
 
 pub struct ParentKeyboard {
     queue: EventQueue<State>,
     keyboard: ZwpVirtualKeyboardV1,
-    /// Character to evdev key code and whether it needs Shift.
-    keys: HashMap<char, (u32, bool)>,
+    /// The keys that type each character, in order: one, or a dead key
+    /// and its base letter.
+    keys: HashMap<char, Vec<Key>>,
 }
 
-fn us_keymap() -> Result<xkb::Keymap> {
+/// The keymap of one XKB `LAYOUT[:VARIANT]`.
+fn layout_keymap(layout: &str) -> Result<xkb::Keymap> {
+    let (layout, variant) = layout.split_once(':').unwrap_or((layout, ""));
+    if layout.is_empty() || layout.contains(',') {
+        bail!("WX_E2E_PARENT_LAYOUT must name one layout, the one that is active");
+    }
     let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
     xkb::Keymap::new_from_names(
         &context,
         "",
         "pc105",
-        "us",
-        "",
+        layout,
+        variant,
         None,
         xkb::KEYMAP_COMPILE_NO_FLAGS,
     )
-    .context("compiling the US keymap")
+    .with_context(|| format!("compiling the {layout} keymap"))
 }
 
-/// The unshifted or shifted key for each ASCII character of `keymap`.
-fn ascii_keys(keymap: &xkb::Keymap) -> HashMap<char, (u32, bool)> {
+/// Dead keys and the letters they compose, per the standard Compose table.
+const DEAD_KEYS: &[(u32, &str, &str)] = &[
+    (
+        xkb::keysyms::KEY_dead_circumflex,
+        "aeiouAEIOU",
+        "âêîôûÂÊÎÔÛ",
+    ),
+    (xkb::keysyms::KEY_dead_acute, "aeiouAEIOU", "áéíóúÁÉÍÓÚ"),
+    (xkb::keysyms::KEY_dead_grave, "aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
+    (xkb::keysyms::KEY_dead_diaeresis, "aeiouAEIOU", "äëïöüÄËÏÖÜ"),
+    (xkb::keysyms::KEY_dead_tilde, "anoANO", "ãñõÃÑÕ"),
+];
+
+/// How to type every character `keymap` reaches through Shift, AltGr or a
+/// dead key. A direct key wins over a dead-key sequence.
+fn character_keys(keymap: &xkb::Keymap) -> HashMap<char, Vec<Key>> {
     let mut keys = HashMap::new();
-    for shifted in [false, true] {
-        for code in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
-            let level = u32::from(shifted);
-            for sym in keymap.key_get_syms_by_level(code.into(), 0, level) {
-                let Some(character) = char::from_u32(xkb::keysym_to_utf32(*sym)) else {
-                    continue;
-                };
-                // The keypad repeats digits and operators; the main block
-                // has the lower codes and comes first.
-                if (' '..='~').contains(&character) && code >= XKB_OFFSET {
-                    keys.entry(character)
-                        .or_insert((code - XKB_OFFSET, shifted));
+    let mut dead = HashMap::new();
+    for level in 0..4 {
+        for xkb_code in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
+            // The keypad repeats digits and operators; the main block has
+            // the lower codes and comes first.
+            let Some(code) = xkb_code.checked_sub(XKB_OFFSET) else {
+                continue;
+            };
+            let key = Key {
+                code,
+                shift: level % 2 == 1,
+                alt_gr: level >= 2,
+            };
+            for sym in keymap.key_get_syms_by_level(xkb_code.into(), 0, level) {
+                dead.entry(sym.raw()).or_insert(key);
+                if let Some(character) =
+                    char::from_u32(xkb::keysym_to_utf32(*sym)).filter(|c| !c.is_control())
+                {
+                    keys.entry(character).or_insert_with(|| vec![key]);
                 }
+            }
+        }
+    }
+    for (sym, bases, composed) in DEAD_KEYS {
+        let Some(dead_key) = dead.get(sym) else {
+            continue;
+        };
+        for (base, composed) in bases.chars().zip(composed.chars()) {
+            if let Some([base_key]) = keys.get(&base).map(Vec::as_slice) {
+                let sequence = vec![*dead_key, *base_key];
+                keys.entry(composed).or_insert(sequence);
             }
         }
     }
@@ -102,7 +149,8 @@ impl ParentKeyboard {
             .context("the host compositor has no virtual-keyboard protocol")?;
         let keyboard = manager.create_virtual_keyboard(&seat, &handle, ());
 
-        let keymap = us_keymap()?;
+        let layout = std::env::var("WX_E2E_PARENT_LAYOUT").unwrap_or_else(|_| "us".into());
+        let keymap = layout_keymap(&layout)?;
         let mut text = keymap
             .get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
             .into_bytes();
@@ -119,7 +167,7 @@ impl ParentKeyboard {
         );
         queue.roundtrip(&mut State)?;
         std::thread::sleep(PLUG_IN_DELAY);
-        let keys = ascii_keys(&keymap);
+        let keys = character_keys(&keymap);
         Ok(Self {
             queue,
             keyboard,
@@ -141,22 +189,15 @@ impl ParentKeyboard {
         self.sync()
     }
 
-    fn press(&mut self, code: u32, modifiers: Modifiers) -> Result<(), InjectorError> {
+    /// Press and release `code` while holding the `held` modifier keys. A
+    /// nested compositor tracks modifiers from those keys; `mask` keeps the
+    /// host's view consistent.
+    fn press(&mut self, code: u32, held: &[u32], mask: u32) -> Result<(), InjectorError> {
         use wl_keyboard::KeyState::{Pressed, Released};
-        // A nested compositor tracks modifiers from the keys themselves.
-        let held: Vec<u32> = [
-            (modifiers.shift, LEFT_SHIFT),
-            (modifiers.ctrl, 29),
-            (modifiers.alt, 56),
-            (modifiers.super_key, 125),
-        ]
-        .into_iter()
-        .filter_map(|(held, code)| held.then_some(code))
-        .collect();
-        for modifier in &held {
+        for modifier in held {
             self.event(*modifier, Pressed)?;
         }
-        self.keyboard.modifiers(modifier_mask(modifiers), 0, 0, 0);
+        self.keyboard.modifiers(mask, 0, 0, 0);
         self.event(code, Pressed)?;
         self.event(code, Released)?;
         for modifier in held.iter().rev() {
@@ -165,14 +206,6 @@ impl ParentKeyboard {
         self.keyboard.modifiers(0, 0, 0, 0);
         self.sync()
     }
-}
-
-/// XKB's real modifier bits, whose order every keymap shares.
-fn modifier_mask(modifiers: Modifiers) -> u32 {
-    u32::from(modifiers.shift)
-        | u32::from(modifiers.ctrl) << 2
-        | u32::from(modifiers.alt) << 3
-        | u32::from(modifiers.super_key) << 6
 }
 
 fn refused(message: String) -> InjectorError {
@@ -194,23 +227,27 @@ impl TextInjector for ParentKeyboard {
 
     fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
         for character in text.chars() {
-            let (code, shift) = *self
+            let sequence = self
                 .keys
                 .get(&character)
-                .ok_or_else(|| refused(format!("no US key types {character:?}")))?;
-            self.press(
-                code,
-                Modifiers {
-                    shift,
-                    ..Modifiers::default()
-                },
-            )?;
+                .cloned()
+                .ok_or_else(|| refused(format!("no key of this layout types {character:?}")))?;
+            for key in sequence {
+                // XKB's real modifier bits: Shift, and Mod5 for AltGr.
+                let (held, mask): (&[u32], u32) = match (key.shift, key.alt_gr) {
+                    (false, false) => (&[], 0),
+                    (true, false) => (&[LEFT_SHIFT], 1),
+                    (false, true) => (&[ALT_GR], 1 << 7),
+                    (true, true) => (&[LEFT_SHIFT, ALT_GR], 1 | 1 << 7),
+                };
+                self.press(key.code, held, mask)?;
+            }
         }
         Ok(())
     }
 
     fn inject_key(&mut self, keycode: u32) -> Result<(), InjectorError> {
-        self.press(keycode, Modifiers::default())
+        self.press(keycode, &[], 0)
     }
 
     fn inject_key_with_modifiers(
@@ -218,7 +255,20 @@ impl TextInjector for ParentKeyboard {
         keycode: u32,
         modifiers: Modifiers,
     ) -> Result<(), InjectorError> {
-        self.press(keycode, modifiers)
+        let mut held = Vec::new();
+        let mut mask = 0;
+        for (wanted, code, bit) in [
+            (modifiers.shift, LEFT_SHIFT, 0),
+            (modifiers.ctrl, 29, 2),
+            (modifiers.alt, 56, 3),
+            (modifiers.super_key, 125, 6),
+        ] {
+            if wanted {
+                held.push(code);
+                mask |= 1 << bit;
+            }
+        }
+        self.press(keycode, &held, mask)
     }
 
     fn inject_key_event(
@@ -273,15 +323,39 @@ ignore_events!(
 mod tests {
     use super::*;
 
+    fn keys(layout: &str) -> HashMap<char, Vec<Key>> {
+        character_keys(&layout_keymap(layout).unwrap())
+    }
+
+    fn key(code: u32, shift: bool, alt_gr: bool) -> Key {
+        Key {
+            code,
+            shift,
+            alt_gr,
+        }
+    }
+
     #[test]
-    fn every_printable_ascii_character_has_a_main_block_key() {
-        let keys = ascii_keys(&us_keymap().unwrap());
+    fn every_printable_ascii_character_has_a_us_main_block_key() {
+        let keys = keys("us");
         for character in ' '..='~' {
             assert!(keys.contains_key(&character), "{character:?}");
         }
-        assert_eq!(keys[&'s'], (31, false));
-        assert_eq!(keys[&';'], (39, false));
-        assert_eq!(keys[&':'], (39, true));
-        assert_eq!(keys[&'1'], (2, false));
+        assert_eq!(keys[&'s'], [key(31, false, false)]);
+        assert_eq!(keys[&':'], [key(39, true, false)]);
+        assert_eq!(keys[&'1'], [key(2, false, false)]);
+    }
+
+    #[test]
+    fn other_layouts_move_keys_and_use_alt_gr_and_dead_keys() {
+        let german = keys("de");
+        assert_eq!(german[&'z'], [key(21, false, false)]);
+        assert_eq!(german[&'@'], [key(16, false, true)]);
+        assert_eq!(german[&'ä'], [key(40, false, false)]);
+        assert_eq!(german[&'ê'], [key(41, false, false), key(18, false, false)]);
+        let french = keys("fr");
+        assert_eq!(french[&'a'], [key(16, false, false)]);
+        assert_eq!(french[&'1'], [key(2, true, false)]);
+        assert!(layout_keymap("us,de").is_err());
     }
 }

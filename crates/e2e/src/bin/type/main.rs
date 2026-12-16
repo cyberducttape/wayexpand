@@ -13,7 +13,8 @@
 //!   one named key that injector can send;
 //! - `xtest` (for X11) sends XTEST key events on `DISPLAY`, through the same
 //!   injector the daemon's `--backend=xtest` uses;
-//! - `parent` types US keys into the private compositor hosting a nested one
+//! - `parent` types the keys of `WX_E2E_PARENT_LAYOUT` (XKB
+//!   `LAYOUT[:VARIANT]`, default `us`), with AltGr and dead keys, into the private compositor hosting a nested one
 //!   (`WX_E2E_PARENT_DISPLAY`), so they arrive as its hardware input does.
 //!
 //! The `chord` operation sends a modifier shortcut through that same output
@@ -26,7 +27,6 @@
 
 use std::io::BufRead;
 
-#[path = "../parent_keyboard.rs"]
 mod parent_keyboard;
 
 use anyhow::{bail, Context, Result};

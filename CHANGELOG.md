@@ -7,9 +7,12 @@ All notable changes to WayExpand are documented here.
 - niri: the last focus check before non-atomic output reads the window and
   overview state from one event-stream snapshot and refuses an incomplete or
   ambiguous one; separate requests could straddle a focus change.
-- Wayfire is recognized by whole desktop-name components everywhere (shared
-  detection, the IBus service, `doctor`), so a name that only contains
-  "wayfire" no longer selects its tracker.
+- One parser in `wayexpand-core` (`DesktopName`) recognizes desktops from
+  `XDG_CURRENT_DESKTOP` for backend selection, the IBus service, setup,
+  `doctor` and the GUI (WE-1216-14). It compares whole components, so a name
+  that only contains "wayfire" no longer selects Wayfire's tracker.
+- Window-tracker discovery names the Sway, Hyprland, niri, COSMIC, labwc and
+  Wayfire trackers; it used to say only KDE and GNOME had one.
 - The uinput route honours the configured layout fallback it is given on
   every desktop without a live layout provider.
 - The backend explanation names the focused-window tracker in use instead of
@@ -19,7 +22,9 @@ All notable changes to WayExpand are documented here.
   never selects uinput itself.
 - The niri and labwc end-to-end harnesses run headless (`E2E_HEADLESS=1`).
   niri's types into the compositor hosting it: niri 26.04 does not pass
-  virtual keyboards through the input-method grab (WE-1216-02).
+  virtual keyboards through the input-method grab (WE-1216-02). That typist
+  supports other XKB layouts, AltGr and dead keys, and `--layout` runs
+  German, French and layout-switch capture scenarios (WE-1216-13).
 
 - An unattended GNOME setup finish requires a complete preflight report
   (WX-1213-24). The checks a GNOME report contains, and what an unattended

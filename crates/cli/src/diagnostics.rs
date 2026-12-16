@@ -661,22 +661,19 @@ fn ipc_window_tracker_environment_finding(
     };
     // Unknown (no systemd user manager answer) is not evidence of a problem.
     let environment = manager_environment?;
-    // Whole components, as the service's own detection matches them.
-    let desktop_names = |names: &[&str]| {
-        environment.lines().any(|line| {
-            line.strip_prefix("XDG_CURRENT_DESKTOP=")
-                .is_some_and(|value| {
-                    value
-                        .to_ascii_lowercase()
-                        .split([':', ';'])
-                        .any(|name| names.contains(&name.trim()))
-                })
-        })
-    };
+    // The same parser the service uses to recognize its desktop.
+    let exported_desktop = environment
+        .lines()
+        .find_map(|line| line.strip_prefix("XDG_CURRENT_DESKTOP="))
+        .and_then(wayexpand_core::DesktopName::parse);
     match compositor {
-        Compositor::Labwc if desktop_names(&["labwc"]) => return None,
+        Compositor::Labwc if exported_desktop == Some(wayexpand_core::DesktopName::Labwc) => {
+            return None
+        }
         // Present but naming another desktop is still a problem here.
-        Compositor::Wayfire if desktop_names(&["wayfire", "lxde-pi-wayfire"]) => return None,
+        Compositor::Wayfire if exported_desktop == Some(wayexpand_core::DesktopName::Wayfire) => {
+            return None
+        }
         Compositor::Wayfire => {}
         _ => {}
     }

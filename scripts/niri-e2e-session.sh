@@ -48,6 +48,48 @@ activate() {
     wait_until 30 sink_focused "$1"
 }
 
+# compositor_layouts_are LAYOUTS: niri reports exactly these (comma separated)
+# layouts, in order. It names them as xkeyboard-config describes them.
+compositor_layouts_are() {
+    expected_names=
+    old_ifs=$IFS
+    IFS=,
+    for layout_name in $1; do
+        case "$layout_name" in
+            us) described='English (US)' ;;
+            de) described=German ;;
+            fr) described=French ;;
+            *) IFS=$old_ifs; return 1 ;;
+        esac
+        expected_names="$expected_names$described;"
+    done
+    IFS=$old_ifs
+    [ "$(niri msg --json keyboard-layouts | jq -r '[.names[] + ";"] | add')" = "$expected_names" ]
+}
+
+# Switch to the second layout, for niri and for the typist.
+switch_layout() {
+    niri msg action switch-layout next >>"$case_dir/niri-msg.log" 2>&1 || return 1
+    wait_until 30 second_layout_is_active || return 1
+    typist_layout 2
+}
+
+second_layout_is_active() {
+    [ "$(niri msg --json keyboard-layouts | jq .current_idx)" = 1 ]
+}
+
+# typist_layout N: the host keyboard has the keys of the Nth layout.
+typist_layout() {
+    layout_variants=
+    case "${E2E_LAYOUT:-us}" in
+        *:*) layout_variants=${E2E_LAYOUT#*:} ;;
+    esac
+    layout_names=${E2E_LAYOUT:-us}
+    layout_names=${layout_names%%:*}
+    WX_E2E_PARENT_LAYOUT="$(printf '%s' "$layout_names" | cut -d, -f"$1"):$(printf '%s' "$layout_variants" | cut -d, -f"$1")"
+    export WX_E2E_PARENT_LAYOUT
+}
+
 route_ready() {
     if [ "$e2e_input_source" = input-method ]; then
         case "$1" in
@@ -94,6 +136,15 @@ if ! wait_until "$((startup_seconds * 10))" niri msg version \
 fi
 trap end_case EXIT
 trap 'exit 1' INT TERM
+
+typist_layout 1
+if [ -n "${E2E_LAYOUT:-}" ]; then
+    case "$E2E_LAYOUT" in
+        *,*) run_scenarios input-method-layout-switch ;;
+        *) run_scenarios 'input-method-layout-capture input-method-layout-dead-key' ;;
+    esac
+    exit 0
+fi
 
 if [ "$e2e_input_source" = input-method ]; then
     run_backend_conformance_suite input-method app-filter-follows-focus layer-shell-focus-identity \

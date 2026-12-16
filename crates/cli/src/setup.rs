@@ -294,11 +294,10 @@ pub(crate) fn libei_portal_candidate() -> bool {
     // This is a discovery hint only. It allows an explicit setup flow to
     // proceed to the authorization step; it must never be treated as EIS
     // availability, connection, or injection readiness.
-    std::env::var("XDG_CURRENT_DESKTOP")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .split(':')
-        .any(|desktop| desktop.contains("kde") || desktop.contains("gnome"))
+    matches!(
+        wayexpand_core::DesktopName::current(),
+        Some(wayexpand_core::DesktopName::KdePlasma | wayexpand_core::DesktopName::Gnome)
+    )
 }
 
 pub(crate) fn prompt_mode_choice(

@@ -146,14 +146,11 @@ pub(crate) fn compositor_info() -> String {
         ("Sway", Some("sway"), vec!["--version"])
     } else if env::var_os("WAYFIRE_SOCKET").is_some() {
         ("Wayfire", Some("wayfire"), vec!["--version"])
-    } else if env::var("XDG_CURRENT_DESKTOP")
-        .is_ok_and(|value| value.to_ascii_lowercase().contains("kde"))
+    } else if wayexpand_core::DesktopName::current() == Some(wayexpand_core::DesktopName::KdePlasma)
         || env::var_os("KDE_FULL_SESSION").is_some()
     {
         ("KWin", Some("kwin_wayland"), vec!["--version"])
-    } else if env::var("XDG_CURRENT_DESKTOP")
-        .is_ok_and(|value| value.to_ascii_lowercase().contains("gnome"))
-    {
+    } else if wayexpand_core::DesktopName::current() == Some(wayexpand_core::DesktopName::Gnome) {
         ("GNOME Shell", Some("gnome-shell"), vec!["--version"])
     } else if wayland_session() {
         ("Wayland compositor", None, Vec::new())

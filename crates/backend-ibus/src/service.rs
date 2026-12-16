@@ -21,8 +21,8 @@ use wayexpand_backend_kwin_window::KwinWindowTracker;
 use wayexpand_backend_toplevel_window::ToplevelWindowTracker;
 use wayexpand_backend_x11::X11WindowTracker;
 use wayexpand_core::{
-    default_config_path, Config, ConfigError, ConfigSnapshot, ConfigStore, FleetConfig,
-    OrganizationPolicy, ValidatedConfig, WindowContext, WindowTracker,
+    default_config_path, Config, ConfigError, ConfigSnapshot, ConfigStore, DesktopName,
+    FleetConfig, OrganizationPolicy, ValidatedConfig, WindowContext, WindowTracker,
 };
 use zbus::{
     blocking::{connection::Builder, Connection},
@@ -216,23 +216,14 @@ fn connect_session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
             .map_err(|error| error.to_string());
     }
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    // Whole components, as in the shared compositor detection: a name that
-    // merely contains a desktop's must not select its tracker.
-    let desktop_is = |names: &[&str]| {
-        desktop
-            .split([':', ';'])
-            .any(|name| names.contains(&name.trim()))
-    };
-    if set("LABWC_PID") || desktop_is(&["labwc", "wayfire", "lxde-pi-wayfire"]) {
+    let desktop = DesktopName::current();
+    if set("LABWC_PID") || matches!(desktop, Some(DesktopName::Labwc | DesktopName::Wayfire)) {
         return ToplevelWindowTracker::probe()
             .and_then(|()| ToplevelWindowTracker::new())
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
             .map_err(|error| error.to_string());
     }
-    if desktop_is(&["cosmic"]) {
+    if desktop == Some(DesktopName::Cosmic) {
         return CosmicWindowTracker::probe()
             .and_then(|()| CosmicWindowTracker::new())
             .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)

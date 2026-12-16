@@ -18,7 +18,7 @@ path = "src/bin/eis_relay.rs"
 
 [[bin]]
 name = "wx-e2e-type"
-path = "src/bin/type.rs"
+path = "src/bin/type/main.rs"
 
 [[bin]]
 name = "wx-e2e-ibus"

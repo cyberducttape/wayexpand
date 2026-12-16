@@ -23,6 +23,7 @@ mod config;
 mod config_identity;
 mod daemon_client;
 mod daemon_status;
+mod desktop_name;
 mod engine;
 mod executables;
 mod expansion_diagnosis;
@@ -54,6 +55,8 @@ pub use autokey_import::{
     import_autokey, AutoKeyImport, AutoKeyImportError, AutoKeyImportMode, AutoKeyImportReport,
     AutoKeyImportWarning,
 };
+pub use desktop_name::DesktopName;
+
 pub use backend::{
     configured_libei_socket, direct_libei_socket_discovered, discover_backends,
     keystroke_max_chars, set_keystroke_max_chars, window_update_channel, BackendKind, BackendState,

@@ -346,6 +346,10 @@ installed), so no GPU or Wayland session is needed, and types into that Sway
 instead of into niri. Use it for input-method capture on niri 26.04: that
 release sends a virtual keyboard's keys past the input-method grab, so the
 other modes report capture failures there that hardware keys do not have.
+With `--layout de`, `--layout fr` or `--layout us,de:,` (before any scenario
+names), niri and the typist use those XKB layouts and the run checks capture
+of moved and AltGr characters, dead-key text, and a layout switch made while
+the daemon runs.
 
 ## Xvfb X11 test
 

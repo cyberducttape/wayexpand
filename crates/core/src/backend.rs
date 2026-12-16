@@ -1491,11 +1491,9 @@ fn discover_window_tracker(wayland: bool) -> (BackendState, String) {
 }
 
 fn discover_window_tracker_for_desktop(desktop: &str) -> (BackendState, String) {
-    let gnome = desktop
-        .to_lowercase()
-        .split(':')
-        .any(|part| part == "gnome");
-    if gnome {
+    use crate::DesktopName;
+    let name = DesktopName::parse(desktop);
+    if name == Some(DesktopName::Gnome) {
         (
             BackendState::Implemented,
             "GNOME detected; uses the WayExpand GNOME Shell extension (runtime-gated on GNOME Shell 46, 48, 50, and 51), because \
@@ -1504,7 +1502,7 @@ fn discover_window_tracker_for_desktop(desktop: &str) -> (BackendState, String) 
              enables it"
                 .into(),
         )
-    } else if desktop.to_lowercase().contains("kde") {
+    } else if name == Some(DesktopName::KdePlasma) {
         (
             BackendState::Implemented,
             "KDE Plasma detected; uses KWin's scripting D-Bus interface (org.kde.kwin.Scripting), \
@@ -1512,13 +1510,28 @@ fn discover_window_tracker_for_desktop(desktop: &str) -> (BackendState, String) 
              Wayland protocol"
                 .into(),
         )
+    } else if let Some(detail) = match name {
+        Some(DesktopName::Sway) => Some("Sway detected; uses its IPC socket (SWAYSOCK)"),
+        Some(DesktopName::Hyprland) => {
+            Some("Hyprland detected; uses its event socket (HYPRLAND_INSTANCE_SIGNATURE)")
+        }
+        Some(DesktopName::Niri) => Some("niri detected; uses its IPC event stream (NIRI_SOCKET)"),
+        Some(DesktopName::Cosmic) => Some(
+            "COSMIC detected; uses its toplevel protocols, which do not prove keyboard focus, \
+             so app_filter snippets stay off",
+        ),
+        Some(DesktopName::Labwc | DesktopName::Wayfire) => {
+            Some("labwc or Wayfire detected; uses wlr-foreign-toplevel-management")
+        }
+        _ => None,
+    } {
+        (BackendState::Implemented, detail.into())
     } else {
         (
             BackendState::NotImplemented,
             format!(
-                "app_filter-scoped expansions need a compositor-specific window tracker; \
-                 KDE Plasma (KWin) and GNOME (WayExpand Shell extension) are implemented \
-                 (detected desktop: {})",
+                "app_filter-scoped expansions need a compositor-specific window tracker, \
+                 and WayExpand has none for this desktop (detected desktop: {})",
                 if desktop.is_empty() {
                     "unknown"
                 } else {
@@ -1686,6 +1699,27 @@ mod tests {
 
     #[test]
     fn gnome_window_tracking_diagnostic_only_names_runtime_gated_shell_majors() {
+        for desktop in [
+            "sway",
+            "Hyprland",
+            "niri",
+            "COSMIC",
+            "labwc:wlroots",
+            "Wayfire",
+        ] {
+            assert_eq!(
+                discover_window_tracker_for_desktop(desktop).0,
+                BackendState::Implemented,
+                "{desktop}"
+            );
+        }
+        for desktop in ["", "river", "not-wayfire"] {
+            assert_eq!(
+                discover_window_tracker_for_desktop(desktop).0,
+                BackendState::NotImplemented,
+                "{desktop}"
+            );
+        }
         let (state, detail) = discover_window_tracker_for_desktop("GNOME");
         assert_eq!(state, BackendState::Implemented);
         assert!(detail.contains("GNOME Shell 46, 48, 50, and 51"));
