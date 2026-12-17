@@ -16,6 +16,7 @@ members = [
     "crates/backend-cosmic-window",
     "crates/backend-toplevel-window",
     "crates/backend-x11",
+    "crates/session",
     "crates/backend-selection",
     "crates/backend-ibus",
     "crates/action-broker",

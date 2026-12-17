@@ -35,6 +35,7 @@ CONCURRENCY_ROOTS = (
     "crates/backend-libei",
     "crates/backend-wlroots",
     "crates/backend-selection",
+    "crates/session",
     "crates/backend-gnome-window",
     "crates/cli",
     "crates/gui",
@@ -88,7 +89,7 @@ def classify(paths: Iterable[str], full: bool = False) -> dict[str, bool]:
         for path in changed
     )
 
-    shared_desktop = ("crates/core", "crates/daemon", "crates/backend-selection")
+    shared_desktop = ("crates/core", "crates/daemon", "crates/backend-selection", "crates/session")
     # Scenarios and harness helpers shared by every compositor suite.
     shared_e2e = {"scripts/e2e-lib.sh"}
     kwin = any(

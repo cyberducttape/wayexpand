@@ -14,16 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tracing::{info, warn};
-use wayexpand_backend_cosmic_window::CosmicWindowTracker;
-use wayexpand_backend_gnome_window::GnomeWindowTracker;
-use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker};
-use wayexpand_backend_kwin_window::KwinWindowTracker;
-use wayexpand_backend_toplevel_window::ToplevelWindowTracker;
-use wayexpand_backend_x11::X11WindowTracker;
 use wayexpand_core::{
-    default_config_path, Config, ConfigError, ConfigSnapshot, ConfigStore, DesktopName,
-    FleetConfig, OrganizationPolicy, ValidatedConfig, WindowContext, WindowTracker,
+    default_config_path, Config, ConfigError, ConfigSnapshot, ConfigStore, FleetConfig,
+    OrganizationPolicy, ValidatedConfig, WindowContext, WindowTracker,
 };
+use wayexpand_session::WindowTrackerKind;
 use zbus::{
     blocking::{connection::Builder, Connection},
     interface,
@@ -179,64 +174,35 @@ fn evdev_fallback_status_is_healthy(
             .is_some_and(|value| value.parse::<usize>().is_ok_and(|count| count > 0))
 }
 
-/// Select a compositor bridge by probing its real endpoint. Sway, Hyprland
-/// and niri are recognized by the IPC socket they hand their own clients,
-/// COSMIC by its desktop name and toplevel protocols; otherwise the KWin probe (side-effect free) decides between KWin and the
-/// GNOME Shell extension. `new()` is called only after a probe succeeds.
+/// Connect the focused-window bridge of this session's compositor, resolved
+/// exactly as the daemon resolves it. Conflicting compositor endpoints (a
+/// nested session that inherited its parent's) select no bridge.
 fn connect_session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
-    // An X11 session's window manager reports focus through EWMH; its
-    // desktop name (GNOME, KDE...) does not mean that desktop's Wayland
-    // bridge is there.
-    if wayexpand_backend_x11::is_x11_session() {
-        return X11WindowTracker::probe()
-            .and_then(|()| X11WindowTracker::new())
-            .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
-            .map_err(|error| error.to_string());
+    if let Some(kind) = WindowTrackerKind::for_session() {
+        return kind.connect();
     }
-    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    if set("HYPRLAND_INSTANCE_SIGNATURE") {
-        return HyprlandWindowTracker::probe()
-            .and_then(|()| HyprlandWindowTracker::new())
-            .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
-            .map_err(|error| error.to_string());
+    if !names_no_compositor(|name| std::env::var_os(name)) {
+        return Err("this session's compositor is ambiguous or has no window tracker".into());
     }
-    if set("NIRI_SOCKET") {
-        return NiriWindowTracker::probe()
-            .and_then(|()| NiriWindowTracker::new())
-            .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
-            .map_err(|error| error.to_string());
-    }
-    // miracle-wm also sets SWAYSOCK; its IPC is not a verified focus source.
-    if set("MIRACLESOCK") {
-        return Err("no window tracker is available for Mir".into());
-    }
-    if set("SWAYSOCK") {
-        return SwayWindowTracker::probe()
-            .and_then(|()| SwayWindowTracker::new())
-            .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
-            .map_err(|error| error.to_string());
-    }
-    let desktop = DesktopName::current();
-    if set("LABWC_PID") || matches!(desktop, Some(DesktopName::Labwc | DesktopName::Wayfire)) {
-        return ToplevelWindowTracker::probe()
-            .and_then(|()| ToplevelWindowTracker::new())
-            .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
-            .map_err(|error| error.to_string());
-    }
-    if desktop == Some(DesktopName::Cosmic) {
-        return CosmicWindowTracker::probe()
-            .and_then(|()| CosmicWindowTracker::new())
-            .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
-            .map_err(|error| error.to_string());
-    }
-    if KwinWindowTracker::probe().is_ok() {
-        return KwinWindowTracker::new()
-            .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
-            .map_err(|error| error.to_string());
-    }
-    GnomeWindowTracker::new()
-        .map(|tracker| Box::new(tracker) as Box<dyn WindowTracker>)
-        .map_err(|error| error.to_string())
+    // ibus-daemon can start this service before the session exports its
+    // desktop name. KWin and GNOME Shell are then found on the session bus.
+    WindowTrackerKind::Kwin
+        .connect()
+        .or_else(|_| WindowTrackerKind::GnomeShell.connect())
+}
+
+/// Whether the environment says nothing about which compositor this is.
+fn names_no_compositor(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    [
+        "XDG_CURRENT_DESKTOP",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "NIRI_SOCKET",
+        "MIRACLESOCK",
+        "SWAYSOCK",
+        "LABWC_PID",
+    ]
+    .iter()
+    .all(|name| var(name).is_none_or(|value| value.is_empty()))
 }
 
 /// IBus factory state. Each CreateEngine call gets its own adapter and object
@@ -1494,6 +1460,22 @@ fn ibus_text_value(text: &str) -> zbus::zvariant::Structure<'static> {
 mod tests {
     use super::*;
     use wayexpand_core::ExpansionEngine;
+
+    #[test]
+    fn session_bus_trackers_are_tried_only_when_nothing_names_a_compositor() {
+        assert!(names_no_compositor(|_| None));
+        assert!(names_no_compositor(|_| Some("".into())));
+        for set in [
+            "XDG_CURRENT_DESKTOP",
+            "NIRI_SOCKET",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+        ] {
+            assert!(
+                !names_no_compositor(|name| (name == set).then(|| "x".into())),
+                "{set}"
+            );
+        }
+    }
 
     #[test]
     fn evdev_handoff_requires_live_matching_output_and_raw_scope() {
