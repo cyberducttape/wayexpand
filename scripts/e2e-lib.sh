@@ -436,6 +436,10 @@ user_types() {
     expected=$2
     text=$3
     if [ "$e2e_input_source" = input-method ]; then
+        # A ready daemon does not imply the field has entered text-input-v3.
+        # Compositors may focus the surface before activating its input
+        # method; typing during that gap bypasses capture.
+        wait_until 50 sink_text_input_active "$sink" || return 1
         "$bin/wx-e2e-type" keys "$text" >>"$case_dir/type.log" 2>&1
     else
         "$bin/wx-e2e-type" text "$text" >>"$case_dir/type.log" 2>&1 &&
@@ -616,7 +620,7 @@ scenario_expansion_replaces_trigger() {
 trigger = ";s"
 replacement = "Thanks"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";s" || return 2
     wait_until 30 sink_text_is e2e-a "Thanks"
     result=$?
@@ -634,7 +638,7 @@ replacement = "alpha"
 trigger = ";b"
 replacement = "bravo"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";a" || return 2
     wait_until 30 sink_text_is e2e-a "alpha" || {
         describe e2e-a
@@ -654,7 +658,7 @@ scenario_long_replacement() {
 trigger = ";long"
 replacement = "$replacement"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";long" || return 2
     wait_until 50 sink_text_is e2e-a "$replacement" || {
         describe e2e-a
@@ -677,7 +681,7 @@ replacement = ";b"
 trigger = ";b"
 replacement = "incorrect-recursive-expansion"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";a" || return 2
     wait_until 30 sink_text_is e2e-a ";b" || {
         describe e2e-a
@@ -705,7 +709,7 @@ scenario_batched_stdin_lines_are_not_quarantined() {
 trigger = ";s"
 replacement = "Thanks"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     user_types e2e-a "x;s" "x;s" || return 2
     printf '%s\n%s\n' "x" ";s" >&3
     wait_until 50 sink_text_is e2e-a "xThanks"
@@ -1214,7 +1218,7 @@ scenario_output_latency() {
 trigger = ";s"
 replacement = "$small_replacement"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     latency_expected=''
     sample=0
     while [ "$sample" -lt 20 ]; do
@@ -1274,7 +1278,7 @@ trigger = ";long"
 replacement = "$replacement"
 EOF
     e2e_keystroke_max_chars=$saved_keystroke_max_chars
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";long" || return 2
     wait_until 100 sink_text_is e2e-a "$replacement" || {
         printf 'configured paced replacement did not reach the sink; '
@@ -1302,7 +1306,7 @@ trigger = ";long"
 replacement = "$replacement"
 EOF
     e2e_keystroke_max_chars=$saved_keystroke_max_chars
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     status=$(daemon_status) || return 2
     case "$status" in
         *"inject_insertion_mode=libei keysym fallback"*) ;;
@@ -1353,7 +1357,7 @@ trigger = ";next"
 replacement = "SECOND-EXPANSION-MUST-NOT-RUN"
 EOF
     e2e_keystroke_max_chars=$saved_keystroke_max_chars
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     status=$(daemon_status) || return 2
     case "$status" in
         *"inject_insertion_mode=libei keysym fallback"*) ;;
@@ -1416,7 +1420,7 @@ trigger = ";s"
 replacement = "no"
 EOF
     result=2
-    if start_sink e2e-a && start_daemon && expand_in e2e-a "" ";s"; then
+    if start_input_method_case start_sink && expand_in e2e-a "" ";s"; then
         if wait_until 30 refusal_is_reported; then
             status=$(daemon_status)
             case "$status" in
@@ -1448,15 +1452,26 @@ refusal_is_reported() {
     esac
 }
 
-# Start the field and the daemon for an input-method case. Hyprland
-# activates an input method only when a field (re)enables text input, so
-# there the daemon starts first, as it does at login.
+# Start the field and daemon in the order required by this compositor.
+# Some compositors activate an input method only when a field (re)enables
+# text input, so shared scenarios must also start the daemon first there.
 start_input_method_case() {
-    if [ "${e2e_input_method_starts_first:-0}" = 1 ]; then
-        start_daemon && "$1" e2e-a
+    if [ "$e2e_input_source" = input-method ] &&
+        [ "${e2e_input_method_starts_first:-0}" = 1 ]; then
+        start_daemon && "$1" e2e-a || return
     else
-        "$1" e2e-a && start_daemon
+        "$1" e2e-a && start_daemon || return
     fi
+    if [ "$e2e_input_source" = input-method ]; then
+        # A tracker can connect before the sink maps. Wait until its first
+        # focused-window update reaches the matcher, or it may reset a trigger
+        # halfway through typing.
+        wait_until 50 window_context_ready
+    fi
+}
+
+window_context_ready() {
+    daemon_status | grep -Fxq 'window_context_available=true'
 }
 
 scenario_input_method_expansion() {
@@ -1510,6 +1525,14 @@ EOF
     return "$result"
 }
 
+# Virtual keyboards that can stay plugged in across several typist commands.
+typist_has_sessions() {
+    case "${WX_E2E_TYPIST:-}" in
+        wlroots | parent) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 scenario_input_method_backspace() {
     write_config <<'EOF'
 [[expansion]]
@@ -1518,7 +1541,7 @@ replacement = "signature"
 EOF
     start_input_method_case start_sink || return 2
     wait_until 50 sink_text_input_active e2e-a || return 2
-    if [ "${WX_E2E_TYPIST:-}" = wlroots ]; then
+    if typist_has_sessions; then
         start_typist_session || return 2
         typist_session_command 'keys sik' || return 2
     else
@@ -1560,7 +1583,7 @@ replacement = "signature"
 EOF
     start_input_method_case start_sink || return 2
     wait_until 50 sink_text_input_active e2e-a || return 2
-    if [ "${WX_E2E_TYPIST:-}" = wlroots ]; then
+    if typist_has_sessions; then
         start_typist_session || return 2
         typist_session_command 'keys sikk' || return 2
     else
@@ -1592,7 +1615,7 @@ EOF
         typist_session_command 'keys sig' || return 2
         stop_typist_session || return 2
     else
-        user_types e2e-a "sig" "g" || return 2
+        user_types e2e-a "sig" "sig" || return 2
     fi
     wait_until 50 sink_text_is e2e-a "signature"
     result=$?
@@ -1630,6 +1653,80 @@ EOF
     return "$result"
 }
 
+# layout_capture_text LAYOUT: text whose keys move, or need AltGr, there.
+layout_capture_text() {
+    case "$1" in
+        de) printf '%s' 'zy {ä@ß}' ;;
+        fr) printf '%s' 'aqwz 12 é@' ;;
+        *) return 1 ;;
+    esac
+}
+
+# Input-method capture decodes the compositor's active layout: ordinary text
+# arrives unchanged, and a trigger with moved and AltGr characters matches.
+scenario_input_method_layout_capture() {
+    layout=${E2E_LAYOUT:-}
+    require_layout "$layout" || return 2
+    layout_text=$(layout_capture_text "$layout") || {
+        printf 'no capture text for layout %s' "${layout:-us}"
+        return 2
+    }
+    printf '[[expansion]]\ntrigger = %s\nreplacement = "expanded"\n' \
+        "$(toml_string ";$layout_text")" | write_config
+    start_input_method_case start_sink || return 2
+    user_types e2e-a "$layout_text " "$layout_text " || return 2
+    wait_until 50 sink_text_is e2e-a "$layout_text " || {
+        printf 'layout=%s text was not captured exactly: ' "$layout"
+        describe e2e-a
+        return 1
+    }
+    expand_in e2e-a "$layout_text " ";$layout_text" || return 2
+    wait_until 50 sink_text_is e2e-a "$layout_text expanded"
+    result=$?
+    printf 'layout=%s ' "$layout"
+    describe e2e-a
+    return "$result"
+}
+
+# A dead key composes through the input method exactly, and a trigger typed
+# after the composition expands. A trigger that itself needs a dead key does
+# not: composing resets the trigger buffer (docs/COMPATIBILITY.md).
+scenario_input_method_layout_dead_key() {
+    layout=${E2E_LAYOUT:-}
+    require_layout "$layout" || return 2
+    printf '[[expansion]]\ntrigger = ";ok"\nreplacement = "expanded"\n' | write_config
+    start_input_method_case start_sink || return 2
+    expand_in e2e-a "" "rêve ;ok" || return 2
+    wait_until 50 sink_text_is e2e-a "rêve expanded"
+    result=$?
+    printf 'layout=%s ' "$layout"
+    describe e2e-a
+    return "$result"
+}
+
+# Capture follows a layout switch made while the daemon is running.
+scenario_input_method_layout_switch() {
+    require_layout us,de:, || return 2
+    printf '[[expansion]]\ntrigger = ";zy"\nreplacement = "done"\n' | write_config
+    start_input_method_case start_sink || return 2
+    expand_in e2e-a "" ";zy" || return 2
+    wait_until 50 sink_text_is e2e-a "done" || {
+        printf 'before the switch: '
+        describe e2e-a
+        return 1
+    }
+    switch_layout || {
+        printf 'could not switch to the second layout'
+        return 2
+    }
+    expand_in e2e-a "done" " ;zy" || return 2
+    wait_until 50 sink_text_is e2e-a "done done"
+    result=$?
+    printf 'us then de: '
+    describe e2e-a
+    return "$result"
+}
+
 scenario_unicode_insertion() {
     # Only claim Unicode insertion when the negotiated production route
     # promises it (direct UTF-8 text or full Unicode). Other routes are
@@ -1639,7 +1736,7 @@ scenario_unicode_insertion() {
 trigger = ";unicode"
 replacement = "café 東京"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     status=$(daemon_status)
     mode=$(printf '%s\n' "$status" | sed -n 's/^inject_insertion_mode=//p')
     case "$mode:$status" in
@@ -1707,7 +1804,7 @@ replacement = "Terima kasih, sampai jumpa"
 trigger = ";ub"
 replacement = "日本{{cursor}}語"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     uc_text=
     uc_summary=
     # Order matters: after-combining types right after the combining mark
@@ -1764,7 +1861,7 @@ EOF
 scenario_layout_change_during_unicode_expansion() {
     require_layout us,de:, || return 2
     printf '[[expansion]]\ntrigger = ";gz"\nreplacement = "Grüße"\n' | write_config
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     lc_text=
     lc_summary=
     for lc_round in 1 2 3 4; do
@@ -1814,7 +1911,7 @@ replacement = "漢字日本語中文韓国"
 trigger = ";more"
 replacement = "東京都庁舎"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";nine" || return 2
     wait_until 100 sink_text_is e2e-a "漢字日本語中文韓国" || {
         describe e2e-a
@@ -1834,7 +1931,7 @@ trigger = "btw"
 replacement = "OK"
 match_mode = "word-boundary"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" "so btw " || return 2
     if wait_until 30 sink_text_is e2e-a "so OK "; then
         result=0
@@ -1853,7 +1950,7 @@ scenario_cursor_placement() {
 trigger = ";t"
 replacement = "a{{cursor}}b"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";t" || return 2
     wait_until 30 sink_text_is e2e-a "ab" &&
         wait_until 10 sink_cursor_is e2e-a 1
@@ -1868,7 +1965,7 @@ scenario_cursor_placeholder_fails_closed() {
 trigger = ";t"
 replacement = "a{{cursor}}b"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     status=$(daemon_status) || return 2
     if [ "$(status_field "$status" inject_cursor_reposition)" = true ]; then
         expand_in e2e-a "" ";t" || return 2
@@ -1905,7 +2002,7 @@ scenario_multiline_replacement() {
 trigger = ";m"
 replacement = "x\ny"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";m" || return 2
     expected=$(printf 'x\ny')
     wait_until 50 sink_text_is e2e-a "$expected"
@@ -1924,7 +2021,7 @@ scenario_unreachable_character_is_refused() {
 trigger = ";cafe"
 replacement = "café"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";cafe" || return 2
     sleep 1.5
     sink_text_is e2e-a ";cafe" || {
@@ -2022,7 +2119,7 @@ layout_case() {
     case_trigger=${3:-";lt"}
     printf '[[expansion]]\ntrigger = %s\nreplacement = %s\n' \
         "$(toml_string "$case_trigger")" "$(toml_string "$2")" | write_config
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" "$case_trigger" || {
         printf 'the typist could not type the trigger on %s; ' "$1"
         describe e2e-a
@@ -2051,7 +2148,7 @@ layout_refusal_case() {
     case_trigger=${3:-";lt"}
     printf '[[expansion]]\ntrigger = %s\nreplacement = %s\n' \
         "$(toml_string "$case_trigger")" "$(toml_string "$2")" | write_config
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" "$case_trigger" || {
         printf 'the typist could not type the trigger on %s; ' "$1"
         describe e2e-a
@@ -2133,7 +2230,7 @@ scenario_layout_ru_latin_is_refused() {
 scenario_layout_multi_layout_switch() {
     require_layout us,de:, || return 2
     printf '[[expansion]]\ntrigger = ";zq"\nreplacement = "zany quiz"\n' | write_config
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";zq" || return 2
     expect_layout_output e2e-a ";zq" "zany quiz"
     first=$?
@@ -2419,7 +2516,7 @@ trigger = ";o"
 replacement = "A"
 app_filter = ["e2e-b"]
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     activate e2e-a || return 2
     expand_in e2e-a "" ";o" || return 2
     sleep 1.5
@@ -2444,11 +2541,14 @@ trigger = ";o"
 replacement = "A"
 app_filter = ["e2e-a"]
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     activate e2e-a || return 2
     wait_until 30 focused_app_unavailable || {
         printf 'COSMIC tracker did not report connected with withheld app identity; '
         describe e2e-a
+        "$app_bin/wayexpand" debug --focused-app-id --json 2>/dev/null \
+            >"$case_dir/focus-debug.json" || true
+        daemon_status >"$case_dir/focus-status.txt" || true
         return 1
     }
     expand_in e2e-a "" ";u" || return 2
@@ -2477,7 +2577,7 @@ trigger = ";o"
 replacement = "A"
 app_filter = ["e2e-a"]
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     activate e2e-a || return 2
     wait_until 30 focused_app_is e2e-a || return 2
 
@@ -2547,7 +2647,7 @@ scenario_command_expansion_completes() {
     # same slow command does replace its trigger. Without this, "nothing
     # was typed" could pass merely because commands never type anything.
     slow_command_config
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     activate e2e-a || return 2
     sleep 0.5
     expand_in e2e-a "" ";slow" || return 2
@@ -2579,7 +2679,7 @@ scenario_focus_change_during_expansion() {
 scenario_target_closes_during_expansion() {
     # A closes while its expansion's command runs, so focus falls to B.
     slow_command_config
-    start_sink e2e-b && start_sink e2e-a && start_daemon || return 2
+    start_sink e2e-b && start_input_method_case start_sink || return 2
     activate e2e-a || return 2
     sleep 0.5
     expand_in e2e-a "" ";slow" || return 2
@@ -2602,7 +2702,7 @@ scenario_config_reload() {
 trigger = ";r"
 replacement = "a"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";r" || return 2
     wait_until 30 sink_text_is e2e-a "a" || {
         describe e2e-a
@@ -2628,7 +2728,7 @@ scenario_daemon_restart() {
 trigger = ";s"
 replacement = "Thanks"
 EOF
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     expand_in e2e-a "" ";s" || return 2
     wait_until 30 sink_text_is e2e-a "Thanks" || {
         describe e2e-a
@@ -2865,7 +2965,7 @@ scenario_clipboard_variable() {
         return 2
     }
     clipboard_config
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     activate e2e-a || return 2
     printf 'hello' | wl-copy --type='text/plain;charset=utf-8' \
         2>>"$case_dir/clipboard.log" || {
@@ -2898,7 +2998,7 @@ scenario_clipboard_empty_fails_closed() {
         return 2
     }
     clipboard_config
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     wl-copy --clear 2>>"$case_dir/clipboard.log" || true
     activate e2e-a || return 2
     expand_in e2e-a "" ";q" || return 2
@@ -2961,7 +3061,7 @@ scenario_form_returns_to_origin() {
     # rendered form must replace the trigger there.
     write_form_helper
     form_config
-    start_sink e2e-a && start_daemon || return 2
+    start_input_method_case start_sink || return 2
     wait_until 50 sink_text_input_active e2e-a || return 2
     expand_in e2e-a "" "frm" || return 2
     wait_until 100 sink_text_is e2e-a "Hello Ada"
@@ -2981,7 +3081,7 @@ scenario_form_focus_moved_fails_closed() {
     write_form_helper
     printf wait >"$case_dir/form-release"
     form_config
-    start_sink e2e-b && start_sink e2e-a && start_daemon || return 2
+    start_sink e2e-b && start_input_method_case start_sink || return 2
     activate e2e-a || return 2
     wait_until 50 sink_text_input_active e2e-a || return 2
     expand_in e2e-a "" "frm" || return 2

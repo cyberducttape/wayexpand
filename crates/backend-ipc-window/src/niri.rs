@@ -4,8 +4,8 @@
 //! (`{"Ok": ...}` or `{"Err": "..."}`). After an `"EventStream"` request
 //! the socket carries one event per line, starting with a replay of the
 //! full state: the window list, the overview state and, always last, the
-//! configuration status (`ConfigLoaded`), which therefore marks the end of
-//! the initial snapshot.
+//! configuration status (`ConfigLoaded`), which marks the end of the focus
+//! snapshot (newer versions may replay unrelated state after it).
 //!
 //! niri reports no focused window while a layer-shell surface (a launcher,
 //! a lock screen) has keyboard focus, so those fail closed without extra
@@ -182,6 +182,8 @@ struct State {
     windows: HashMap<u64, Window>,
     focused: Option<u64>,
     overview_open: bool,
+    windows_received: bool,
+    overview_received: bool,
     /// The initial state replay has ended (`ConfigLoaded` arrived).
     synced: bool,
 }
@@ -205,6 +207,16 @@ impl State {
                     .windows
                     .iter()
                     .find_map(|(id, window)| window.is_focused.then_some(*id));
+                if self
+                    .windows
+                    .values()
+                    .filter(|window| window.is_focused)
+                    .count()
+                    > 1
+                {
+                    self.focused = None;
+                }
+                self.windows_received = true;
             }
             "WindowOpenedOrChanged" => {
                 let (id, window) = body
@@ -232,9 +244,20 @@ impl State {
                 self.focused = body.get("id").and_then(Value::as_u64);
             }
             "OverviewOpenedOrClosed" => {
-                self.overview_open = body.get("is_open").and_then(Value::as_bool) == Some(true);
+                self.overview_open =
+                    body.get("is_open")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| {
+                            IpcWindowError::Protocol("overview has no boolean state".into())
+                        })?;
+                self.overview_received = true;
             }
-            "ConfigLoaded" => self.synced = true,
+            "ConfigLoaded" => {
+                if !self.windows_received || !self.overview_received {
+                    return Err(IpcWindowError::Protocol("incomplete focus snapshot".into()));
+                }
+                self.synced = true;
+            }
             _ => {}
         }
         Ok(())
@@ -279,28 +302,23 @@ impl NiriWindowTracker {
     pub fn query_focused_window(
         include_titles: bool,
     ) -> Result<Option<WindowContext>, IpcWindowError> {
-        let deadline = Instant::now() + VERIFY_TIMEOUT;
-        let mut stream = connect_until(&socket_path()?, deadline)?;
-        let mut buffer = Vec::new();
-        let overview = exchange(
-            &mut stream,
-            &mut buffer,
-            "OverviewState",
-            "OverviewState",
-            deadline,
+        Self::query_focused_window_at(&socket_path()?, include_titles)
+    }
+
+    fn query_focused_window_at(
+        socket: &Path,
+        include_titles: bool,
+    ) -> Result<Option<WindowContext>, IpcWindowError> {
+        // Separate OverviewState and FocusedWindow requests are processed
+        // independently. A launcher or overview can take focus between the
+        // replies. The stream replays both pieces of state together instead.
+        let tracker = Self::connect_until(
+            socket,
+            None,
+            include_titles,
+            Instant::now() + VERIFY_TIMEOUT,
         )?;
-        if overview.get("is_open").and_then(Value::as_bool) != Some(false) {
-            return Ok(None);
-        }
-        let window = exchange(
-            &mut stream,
-            &mut buffer,
-            "FocusedWindow",
-            "FocusedWindow",
-            deadline,
-        )?;
-        Ok(parse_window(&window, include_titles)
-            .and_then(|(id, window)| describe(id, &window).context))
+        Ok(tracker.current.context)
     }
 
     pub fn new() -> Result<Self, IpcWindowError> {
@@ -329,8 +347,21 @@ impl NiriWindowTracker {
         cancelled: Option<&AtomicBool>,
         include_titles: bool,
     ) -> Result<Self, IpcWindowError> {
+        Self::connect_until(
+            socket,
+            cancelled,
+            include_titles,
+            Instant::now() + crate::REQUEST_TIMEOUT,
+        )
+    }
+
+    fn connect_until(
+        socket: &Path,
+        cancelled: Option<&AtomicBool>,
+        include_titles: bool,
+        deadline: Instant,
+    ) -> Result<Self, IpcWindowError> {
         check_cancelled(cancelled)?;
-        let deadline = Instant::now() + crate::REQUEST_TIMEOUT;
         let mut events = connect_until(socket, deadline)?;
         let mut buffer = Vec::new();
         exchange(&mut events, &mut buffer, "EventStream", "Handled", deadline)
@@ -467,6 +498,43 @@ mod tests {
         update
             .expect("an update")
             .and_then(|context| context.app_id)
+    }
+
+    #[test]
+    fn fresh_verification_uses_one_focus_snapshot() {
+        for (overview, focused, expected) in [
+            (false, true, Some("foot")),
+            (true, true, None),
+            (false, false, None),
+        ] {
+            let dir = TempDir::new();
+            let mut events = initial(vec![window(1, "foot", "private", focused)]);
+            events[2] = json!({"OverviewOpenedOrClosed": {"is_open": overview}});
+            let socket = fake_niri(&dir, events, vec![]);
+            let context = NiriWindowTracker::query_focused_window_at(&socket, false).unwrap();
+            assert_eq!(context.as_ref().and_then(|c| c.app_id.as_deref()), expected);
+            assert!(context.as_ref().is_none_or(|c| c.title.is_none()));
+        }
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_snapshots_never_authorize_a_window() {
+        let mut state = State::default();
+        state
+            .apply(
+                &json!({"WindowsChanged": {"windows": [
+                    window(1, "foot", "", true), window(2, "firefox", "", true)
+                ]}}),
+                false,
+            )
+            .unwrap();
+        assert_eq!(state.focused(), Focused::nothing());
+        assert!(state
+            .apply(&json!({"ConfigLoaded": {"failed": false}}), false)
+            .is_err());
+        assert!(state
+            .apply(&json!({"OverviewOpenedOrClosed": {}}), false)
+            .is_err());
     }
 
     #[test]

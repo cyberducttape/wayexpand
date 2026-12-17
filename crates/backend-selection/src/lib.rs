@@ -420,55 +420,20 @@ impl Compositor {
         }
         if let Some(desktop) = var("XDG_CURRENT_DESKTOP").and_then(|value| value.into_string().ok())
         {
-            let desktop_lower = desktop.to_lowercase();
-            let desktop_names = desktop_lower
-                .split([':', ';'])
-                .map(str::trim)
-                .collect::<Vec<_>>();
-            if desktop_names
-                .iter()
-                .any(|name| matches!(*name, "kde" | "plasma"))
-            {
-                return Self::KdePlasma;
-            }
-            if desktop_names.contains(&"gnome") {
-                return Self::Gnome;
-            }
-            if desktop_names.contains(&"cosmic") {
-                return Self::Cosmic;
-            }
-            if desktop_names.contains(&"niri") {
-                return Self::Niri;
-            }
-            if desktop_names.contains(&"labwc") {
-                return Self::Labwc;
-            }
-            // Wayfire sets "wayfire" when nothing else has; its session file
-            // says "Wayfire:wlroots", and older Raspberry Pi OS releases use
-            // "LXDE-pi-wayfire".
-            if desktop_names.iter().any(|name| name.contains("wayfire")) {
-                return Self::Wayfire;
-            }
-            if desktop_names
-                .iter()
-                .any(|name| name == &"hyprland" || name == &"hypr")
-            {
-                return Self::Hyprland;
-            }
-            if desktop_names.contains(&"river") {
-                return Self::River;
-            }
-            if desktop_names.contains(&"sway") {
-                return Self::Sway;
-            }
-            // miracle-wm's session says "mir:miracle-wm" (its desktop file
-            // "miracle-wm;mir"). Whole names only: "mir" is part of other
-            // words.
-            if desktop_names
-                .iter()
-                .any(|name| matches!(*name, "mir" | "miracle-wm"))
-            {
-                return Self::Mir;
+            use wayexpand_core::DesktopName;
+            if let Some(desktop) = DesktopName::parse(&desktop) {
+                return match desktop {
+                    DesktopName::KdePlasma => Self::KdePlasma,
+                    DesktopName::Gnome => Self::Gnome,
+                    DesktopName::Cosmic => Self::Cosmic,
+                    DesktopName::Niri => Self::Niri,
+                    DesktopName::Labwc => Self::Labwc,
+                    DesktopName::Wayfire => Self::Wayfire,
+                    DesktopName::Hyprland => Self::Hyprland,
+                    DesktopName::River => Self::River,
+                    DesktopName::Sway => Self::Sway,
+                    DesktopName::Mir => Self::Mir,
+                };
             }
         }
 
@@ -834,10 +799,8 @@ impl BackendSelection {
     pub fn explanation(&self) -> String {
         let capabilities = &self.capabilities;
         let tracking = if capabilities.has_window_tracker {
-            match capabilities.compositor {
-                Compositor::KdePlasma => "kwin (best-effort)",
-                _ => "not shipped",
-            }
+            WindowTrackerKind::for_compositor(capabilities.compositor)
+                .map_or("none", WindowTrackerKind::label)
         } else {
             "none"
         };
@@ -1370,12 +1333,51 @@ mod tests {
     }
 
     #[test]
+    fn the_explanation_names_the_tracker_each_desktop_uses() {
+        for (compositor, available, expected) in [
+            (Compositor::KdePlasma, true, "KWin scripting bridge"),
+            (Compositor::Gnome, true, "GNOME Shell extension"),
+            (Compositor::Niri, true, "niri IPC"),
+            (Compositor::Wayfire, true, "wlr foreign toplevel"),
+            (Compositor::Sway, false, "none"),
+        ] {
+            let capabilities = Capabilities {
+                compositor,
+                has_window_tracker: available,
+                ..Capabilities::default()
+            };
+            let explanation = select_backend(&capabilities, None, None)
+                .unwrap()
+                .explanation();
+            assert!(
+                explanation.contains(&format!("  window tracking: {expected}\n")),
+                "{compositor:?}: {explanation}"
+            );
+        }
+    }
+
+    #[test]
     fn desktop_detection_matches_components_not_substrings() {
-        for desktop in ["foo-gnome", "NotKDE", "X-Hyprland"] {
+        for desktop in [
+            "foo-gnome",
+            "NotKDE",
+            "X-Hyprland",
+            "not-wayfire",
+            "wayfire-test",
+        ] {
             assert_eq!(
                 detect_in(&[("XDG_CURRENT_DESKTOP", desktop), ("WAYLAND_DISPLAY", "wayland-0")]),
                 Compositor::Unknown,
                 "a desktop name embedded in another identifier must not select a provider: {desktop}"
+            );
+        }
+        for desktop in ["Wayfire:wlroots", "LXDE-pi-wayfire"] {
+            assert_eq!(
+                detect_in(&[
+                    ("XDG_CURRENT_DESKTOP", desktop),
+                    ("WAYLAND_DISPLAY", "wayland-0")
+                ]),
+                Compositor::Wayfire,
             );
         }
         for (desktop, expected) in [

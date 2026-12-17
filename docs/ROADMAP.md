@@ -92,7 +92,8 @@ safe to recommend for everyday desktop use.
 
 - [x] Focused-window tracking over niri's IPC event stream (layer-surface
       focus and the overview fail closed). Nested niri E2E
-      (`scripts/test-niri-e2e.sh`) is developer-run only.
+      (`scripts/test-niri-e2e.sh`) is developer-run only;
+      `E2E_HEADLESS=1` needs no GPU or Wayland session, so it could run in CI.
 - [x] input-method-v2 with key pass-through on its own virtual keyboard,
       recommended by setup.
 - [ ] Keyboard layout source for raw evdev capture. niri's IPC reports only
