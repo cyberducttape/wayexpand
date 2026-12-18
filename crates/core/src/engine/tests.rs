@@ -8267,3 +8267,18 @@ fn regex_triggers_are_not_includable_or_literal() {
     // The pattern's own text is not a literal trigger.
     assert!(type_text(&mut engine, ":x\\d ").is_empty());
 }
+
+#[test]
+fn regex_matches_shared_by_two_triggers_fail_closed() {
+    let mut engine = regex_engine(
+        r#"
+        [[expansion]]
+        trigger = ':add\d+\+3='
+        match_mode = "regex"
+        replacement = "rival"
+    "#,
+    );
+    assert!(type_text(&mut engine, ":add1+3=").is_empty());
+    assert!(engine.regex_captures.is_empty());
+    assert_eq!(type_text(&mut engine, " :add1+4=")[0].insert, "1 plus 4");
+}

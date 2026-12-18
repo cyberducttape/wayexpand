@@ -72,38 +72,44 @@ impl RegexTriggers {
         Some(Self { set, entries })
     }
 
-    /// The first trigger, in configuration order, that matches a non-empty
-    /// suffix of `text` and that `allowed(config_index, start)` accepts.
+    /// The one trigger that matches a non-empty suffix of `text` and that
+    /// `allowed(config_index, start)` accepts. Two or more such triggers are
+    /// ambiguous and match nothing: configuration order is no tiebreak,
+    /// since layered and merged libraries do not preserve it.
     pub(crate) fn find(
         &self,
         text: &str,
         mut allowed: impl FnMut(usize, usize) -> bool,
     ) -> Option<RegexMatch> {
+        let mut found = None;
         for slot in self.set.matches(text).iter() {
-            let (config_index, regex) = &self.entries[slot];
-            let Some(captures) = regex.captures(text) else {
+            let (_, regex) = &self.entries[slot];
+            let Some(whole) = regex.find(text) else {
                 continue;
             };
-            let whole = captures.get(0).expect("group 0 is the match");
-            if whole.is_empty() || !allowed(*config_index, whole.start()) {
+            if whole.is_empty() || !allowed(self.entries[slot].0, whole.start()) {
                 continue;
             }
-            let values = regex
-                .capture_names()
-                .enumerate()
-                .filter_map(|(group, name)| {
-                    let name = name?;
-                    let value = captures.get(group).map_or("", |value| value.as_str());
-                    Some((name.to_owned(), value.to_owned()))
-                })
-                .collect();
-            return Some(RegexMatch {
-                config_index: *config_index,
-                start: whole.start(),
-                captures: values,
-            });
+            if found.replace(slot).is_some() {
+                return None;
+            }
         }
-        None
+        let (config_index, regex) = &self.entries[found?];
+        let captures = regex.captures(text)?;
+        let captures_values = regex
+            .capture_names()
+            .enumerate()
+            .filter_map(|(group, name)| {
+                let name = name?;
+                let value = captures.get(group).map_or("", |value| value.as_str());
+                Some((name.to_owned(), value.to_owned()))
+            })
+            .collect();
+        Some(RegexMatch {
+            config_index: *config_index,
+            start: captures.get(0)?.start(),
+            captures: captures_values,
+        })
     }
 }
 
@@ -133,13 +139,15 @@ mod tests {
     }
 
     #[test]
-    fn the_first_configured_and_allowed_trigger_wins() {
+    fn ambiguous_matches_match_nothing() {
         let set = triggers(&[r":a(?P<x>\w)", r":(?P<y>\w+)"]);
-        assert_eq!(set.find(":ab", |_, _| true).unwrap().config_index, 0);
+        assert!(set.find(":ab", |_, _| true).is_none());
+        // A trigger that may not fire here (app filter) is no rival.
         assert_eq!(
             set.find(":ab", |index, _| index != 0).unwrap().config_index,
             1
         );
+        assert_eq!(set.find(":cd", |_, _| true).unwrap().config_index, 1);
         assert!(set.find(":ab", |_, _| false).is_none());
     }
 

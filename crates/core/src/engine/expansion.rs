@@ -489,8 +489,8 @@ impl ExpansionEngine {
         }
     }
 
-    /// The first regex trigger, in configuration order, that matches a
-    /// suffix of the buffer and may fire here. Its named groups are left in
+    /// The one regex trigger that matches a suffix of the buffer and may
+    /// fire here; none if several do. Its named groups are left in
     /// `regex_captures` for the replacement to read.
     fn regex_match(&mut self) -> Option<(usize, usize)> {
         let triggers = std::sync::Arc::clone(self.validated.regex_triggers.as_ref()?);

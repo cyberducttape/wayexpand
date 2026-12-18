@@ -293,8 +293,9 @@ Typing `:issue42.` replaces those nine characters with the link. The rules:
   Patterns that can match empty text, are longer than 512 bytes, or compile
   to more than 256 KiB are refused, and a library may enable at most 64.
 - Regex triggers take no aliases, `propagate_case`, commands or forms.
-  `app_filter` applies as usual. If several regex triggers match, the first
-  in the file wins.
+  `app_filter` applies as usual. If more than one regex trigger that may
+  fire in the focused application matches, none fires: file order is not
+  kept when layers and packs merge, so it cannot break the tie.
 - A template that names a group the pattern lacks, or uses `{{capture:...}}`
   in a snippet without a regex trigger, fails validation.
 

@@ -8,7 +8,8 @@ All notable changes to WayExpand are documented here.
   expression matched against the end of what was typed, and its named
   groups fill `{{capture:NAME}}` in the replacement (SE-005). Matching is
   linear-time and runs only when no literal trigger completes; a match that
-  may begin in evicted text fails closed. Patterns are bounded (64 per
+  may begin in evicted text, or that several regex triggers share, fails
+  closed. Patterns are bounded (64 per
   library, 512 bytes, 256 KiB compiled), and regex snippets stay static: no
   aliases, case propagation, commands or forms. The GUI editor, the TUI and
   `wayexpand set-mode` know the new mode.
