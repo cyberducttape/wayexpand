@@ -54,6 +54,21 @@ pub(crate) fn socket_server_pid(socket: &Path) -> Option<u32> {
         .flatten()
 }
 
+/// The parent of `pid`, from field 4 of `/proc/<pid>/stat`.
+pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name (field 2) is parenthesized and may hold spaces.
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    after_name.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Whether `owner` (of a compositor's bus name or IPC socket) is the process
+/// serving the display, or its child: KWin's display socket is created by
+/// `kwin_wayland_wrapper`, which runs `kwin_wayland` as its child.
+pub(crate) fn served_by(display: u32, owner: u32, parent: impl Fn(u32) -> Option<u32>) -> bool {
+    owner == display || parent(owner) == Some(display)
+}
+
 /// The PID of the process serving this session's Wayland display.
 pub fn wayland_display_server_pid() -> Option<u32> {
     socket_server_pid(&display_socket_path(|name| std::env::var_os(name))?)
@@ -103,6 +118,14 @@ mod tests {
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| (*value).into())
         }
+    }
+
+    #[test]
+    fn parents_are_read_from_proc() {
+        let me = std::process::id();
+        assert_eq!(parent_pid(me), Some(std::os::unix::process::parent_id()));
+        assert!(served_by(1, 2, |pid| (pid == 2).then_some(1)));
+        assert!(!served_by(1, 3, |_| Some(2)));
     }
 
     #[test]
