@@ -860,7 +860,7 @@ fn lifecycle_reset_clears_unfinished_compose_state() {
 
 #[test]
 fn pending_pass_through_preserves_modifiers() {
-    let mut pending = VecDeque::from([PendingKeyPassThrough {
+    let mut pending = keys([PendingKeyPassThrough {
         keycode: 105,
         modifiers: Modifiers {
             alt: true,
@@ -894,7 +894,7 @@ fn pending_pass_through_preserves_modifiers() {
 
 #[test]
 fn failed_pass_through_keeps_held_press_until_injector_recovers() {
-    let mut pending = VecDeque::from([
+    let mut pending = keys([
         PendingKeyPassThrough {
             keycode: 29,
             modifiers: Modifiers::default(),
@@ -930,7 +930,7 @@ fn failed_pass_through_keeps_held_press_until_injector_recovers() {
 
 #[test]
 fn missing_pass_through_does_not_consume_held_key_events() {
-    let mut pending = VecDeque::from([PendingKeyPassThrough {
+    let mut pending = keys([PendingKeyPassThrough {
         keycode: 105,
         modifiers: Modifiers {
             ctrl: true,
@@ -1266,7 +1266,7 @@ fn reconnect_starts_without_stale_virtual_keys() {
 
 #[test]
 fn missing_pass_through_injector_is_reported_not_silent() {
-    let mut pending = VecDeque::from([PendingKeyPassThrough {
+    let mut pending = keys([PendingKeyPassThrough {
         keycode: 1,
         modifiers: Modifiers::default(),
         state: KeyEventState::Pressed,
@@ -1282,7 +1282,7 @@ fn missing_pass_through_injector_is_reported_not_silent() {
 
 #[test]
 fn pass_through_injector_failure_is_reported_not_silent() {
-    let mut pending = VecDeque::from([PendingKeyPassThrough {
+    let mut pending = keys([PendingKeyPassThrough {
         keycode: 1,
         modifiers: Modifiers::default(),
         state: KeyEventState::Pressed,
@@ -1871,12 +1871,12 @@ fn pass_through_queue_is_bounded_and_overflow_is_reported() {
     for i in 0..MAX_PENDING_KEY_PASS_THROUGH {
         state
             .pending_key_pass_through
-            .push_back(PendingKeyPassThrough {
+            .push_back(PendingPassThrough::Key(PendingKeyPassThrough {
                 keycode: (i % 256) as u32,
                 modifiers: Modifiers::default(),
                 state: KeyEventState::Pressed,
                 ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
-            });
+            }));
     }
 
     assert_eq!(
@@ -1886,12 +1886,12 @@ fn pass_through_queue_is_bounded_and_overflow_is_reported() {
 
     state
         .pending_key_pass_through
-        .push_back(PendingKeyPassThrough {
+        .push_back(PendingPassThrough::Key(PendingKeyPassThrough {
             keycode: 1,
             modifiers: Modifiers::default(),
             state: KeyEventState::Pressed,
             ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
-        });
+        }));
 
     assert_eq!(
         state.pending_key_pass_through.len(),
@@ -1907,12 +1907,12 @@ fn dropped_key_up_at_queue_capacity_remains_tracked_for_teardown() {
     for index in 0..MAX_PENDING_KEY_PASS_THROUGH {
         state
             .pending_key_pass_through
-            .push_back(PendingKeyPassThrough {
+            .push_back(PendingPassThrough::Key(PendingKeyPassThrough {
                 keycode: index as u32,
                 modifiers: Modifiers::default(),
                 state: KeyEventState::Pressed,
                 ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
-            });
+            }));
     }
 
     state.queue_virtual_key_event(999, Modifiers::default(), KeyEventState::Released);
@@ -2004,7 +2004,7 @@ fn shift_modifies_key_action() {
 
 #[test]
 fn multiple_queued_keys_are_passed_through_in_order() {
-    let mut pending = VecDeque::from([
+    let mut pending = keys([
         PendingKeyPassThrough {
             keycode: 105,
             modifiers: Modifiers {
@@ -2077,7 +2077,7 @@ fn multiple_queued_keys_are_passed_through_in_order() {
 
 #[test]
 fn injector_error_stops_pass_through_and_preserves_remaining_keys() {
-    let mut pending = VecDeque::from([
+    let mut pending = keys([
         PendingKeyPassThrough {
             keycode: 105,
             modifiers: Modifiers::default(),
@@ -2106,8 +2106,8 @@ fn injector_error_stops_pass_through_and_preserves_remaining_keys() {
         2,
         "failed and not-yet-sent keys should be preserved on error"
     );
-    assert_eq!(pending.front().unwrap().keycode, 105);
-    assert_eq!(pending.get(1).unwrap().keycode, 106);
+    assert_eq!(pending.front().unwrap().key().unwrap().keycode, 105);
+    assert_eq!(pending.get(1).unwrap().key().unwrap().keycode, 106);
 }
 
 #[test]
@@ -2115,12 +2115,12 @@ fn focus_change_clears_pending_keys() {
     let mut state_data = StateData::new();
     state_data
         .pending_key_pass_through
-        .push_back(PendingKeyPassThrough {
+        .push_back(PendingPassThrough::Key(PendingKeyPassThrough {
             keycode: 203,
             modifiers: Modifiers::default(),
             state: KeyEventState::Pressed,
             ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
-        });
+        }));
 
     assert_eq!(state_data.pending_key_pass_through.len(), 1);
 
@@ -2194,6 +2194,10 @@ fn grab_state() -> StateData {
     state
 }
 
+fn keys<const N: usize>(keys: [PendingKeyPassThrough; N]) -> VecDeque<PendingPassThrough> {
+    keys.into_iter().map(PendingPassThrough::Key).collect()
+}
+
 fn normal_grab_state() -> StateData {
     let mut state = grab_state();
     state.sensitive_content = false;
@@ -2208,13 +2212,22 @@ fn tap(state: &mut StateData, output: &RecordingGrabOutput, key: u32) {
 /// Deliver queued events the way `InputMethodSource::deliver_event` does,
 /// returning what the matcher receives (chords omitted).
 fn deliver_queued(state: &mut StateData, injector: &mut RecordingInjector) -> Vec<InputEvent> {
+    deliver_queued_to(state, injector, &RecordingGrabOutput::default())
+}
+
+/// [`deliver_queued`], committing queued composed text through `output`.
+fn deliver_queued_to(
+    state: &mut StateData,
+    injector: &mut RecordingInjector,
+    output: &RecordingGrabOutput,
+) -> Vec<InputEvent> {
     let mut delivered = Vec::new();
     while let Some(event) = state.events.pop_front() {
         let event = if matches!(event, InputEvent::Reset) {
-            let key =
-                pass_through_pending_key(&mut state.pending_key_pass_through, Some(&mut *injector))
-                    .unwrap();
-            after_pass_through(&mut state.surrounding_text, key)
+            deliver_pending_pass_through(state, Some(&mut *injector), |state, text| {
+                protocol::GrabOutput::commit(output, state, text);
+            })
+            .unwrap()
         } else {
             Some(event)
         };
@@ -2286,13 +2299,17 @@ struct ComposingField {
 
 impl ComposingField {
     fn new(layout: &str, variant: &str) -> Self {
+        Self::with_trigger(layout, variant, ";rêve")
+    }
+
+    fn with_trigger(layout: &str, variant: &str, trigger: &str) -> Self {
         let mut state = normal_grab_state();
         state.keyboard_state = Some(keymap_state(layout, variant).expect("layout is installed"));
         state.surrounding_text = surrounding("");
         assert!(state.local_compose.is_some(), "no XKB Compose table");
-        let config = wayexpand_core::Config::parse(
-            "[[expansion]]\ntrigger = \";rêve\"\nreplacement = \"dream\"\n",
-        )
+        let config = wayexpand_core::Config::parse(&format!(
+            "[[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"dream\"\n"
+        ))
         .unwrap();
         Self {
             state,
@@ -2305,7 +2322,7 @@ impl ComposingField {
 
     fn key(&mut self, key: u32, key_state: wl_keyboard::KeyState) {
         protocol::handle_grab_key(&mut self.state, &self.output, key, key_state);
-        for event in deliver_queued(&mut self.state, &mut self.injector) {
+        for event in deliver_queued_to(&mut self.state, &mut self.injector, &self.output) {
             for result in self.engine.process(event) {
                 self.matched.push(result.matched_text.to_string());
             }
@@ -2318,6 +2335,21 @@ impl ComposingField {
             .unwrap_or_else(|| panic!("no key for {keysym}"));
         self.key(key, wl_keyboard::KeyState::Pressed);
         self.key(key, wl_keyboard::KeyState::Released);
+    }
+
+    /// Tap each keysym, holding Shift for those on the shifted level.
+    /// Shift does not end a trigger.
+    fn type_keysyms(&mut self, keysyms: &[&str]) {
+        for keysym in keysyms {
+            let state = self.state.keyboard_state.as_ref().unwrap();
+            if evdev_key_for_keysym(state, keysym).is_some() {
+                self.tap(keysym);
+                continue;
+            }
+            self.key(42, wl_keyboard::KeyState::Pressed);
+            self.tap(keysym);
+            self.key(42, wl_keyboard::KeyState::Released);
+        }
     }
 
     fn tap_all(&mut self, keysyms: &[&str]) {
@@ -2396,6 +2428,21 @@ fn cancelled_composition_never_completes_a_trigger() {
 }
 
 #[test]
+fn a_cancelled_sequences_fallback_never_completes_a_trigger() {
+    // No composition of circumflex and v exists. Whatever the cancelled
+    // sequence leaves in the field, ";r" typed before it is not a prefix
+    // of a trigger any more.
+    for (layout, variant) in [("de", ""), ("us", "intl")] {
+        let mut field = ComposingField::with_trigger(layout, variant, ";rv");
+        field.type_keysyms(&["semicolon", "r", "dead_circumflex", "v"]);
+        assert!(field.matched.is_empty(), "{layout}: {}", field.text());
+        // A later, complete trigger still matches.
+        field.type_keysyms(&["space", "semicolon", "r", "v"]);
+        assert_eq!(field.matched, [";rv"], "{layout}");
+    }
+}
+
+#[test]
 fn backspace_during_composition_keeps_the_matcher_equal_to_the_field() {
     let mut field = ComposingField::new("de", "");
     field.key(42, wl_keyboard::KeyState::Pressed);
@@ -2441,28 +2488,62 @@ fn a_focus_change_during_composition_ends_the_trigger() {
 }
 
 #[test]
-fn composed_text_that_may_overtake_typed_keys_ends_the_trigger() {
+fn composed_text_waits_behind_keys_still_being_passed_through() {
     let mut state = normal_grab_state();
     state.keyboard_state = keymap_state("de", "");
     state.surrounding_text = surrounding("");
     let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
     let keymap = keymap_state("de", "").unwrap();
     let key = |name| evdev_key_for_keysym(&keymap, name).unwrap();
     // Enter waits for pass-through, so "r" is queued behind it.
     tap(&mut state, &output, 28);
     tap(&mut state, &output, key("r"));
-    assert!(!state.pending_key_pass_through.is_empty());
     tap(&mut state, &output, key("dead_circumflex"));
     tap(&mut state, &output, key("e"));
+    assert!(
+        output.commits.borrow().is_empty(),
+        "committed now, ê would reach the client before Enter and r"
+    );
+    // Typed after it, so it waits too.
+    tap(&mut state, &output, key("v"));
 
-    let events = deliver_queued(&mut state, &mut recording_injector());
+    let events = deliver_queued_to(&mut state, &mut injector, &output);
+    assert_eq!(output.commits.borrow().as_slice(), ["ê"]);
+    let pressed: Vec<u32> = injector
+        .events
+        .iter()
+        .filter(|(_, key_state)| *key_state == KeyEventState::Pressed)
+        .map(|(keycode, _)| *keycode)
+        .collect();
+    assert_eq!(pressed, [28, key("r"), key("v")]);
     assert!(
         events.ends_with(&[
-            InputEvent::CompositionChanged { active: true },
-            InputEvent::CompositionChanged { active: false },
+            InputEvent::Delimiter('\n'),
+            InputEvent::TextChar('r'),
             InputEvent::Text("ê".into()),
+            InputEvent::TextChar('v'),
         ]),
         "{events:?}"
+    );
+    assert_eq!(state.surrounding_text.unwrap().text.as_str(), "rêv");
+}
+
+#[test]
+fn composed_text_still_queued_is_dropped_on_focus_change() {
+    let mut state = normal_grab_state();
+    state.keyboard_state = keymap_state("de", "");
+    let output = RecordingGrabOutput::default();
+    let keymap = keymap_state("de", "").unwrap();
+    let key = |name| evdev_key_for_keysym(&keymap, name).unwrap();
+    tap(&mut state, &output, 28);
+    tap(&mut state, &output, key("dead_circumflex"));
+    tap(&mut state, &output, key("e"));
+    state.queue_event(InputEvent::FocusChanged { sensitive: false });
+    deliver_queued_to(&mut state, &mut recording_injector(), &output);
+    assert!(
+        output.commits.borrow().is_empty(),
+        "it belongs to the old field"
     );
 }
 
@@ -2825,12 +2906,10 @@ fn next_matcher_event(
     loop {
         if let Some(event) = state.events.pop_front() {
             let event = if matches!(event, InputEvent::Reset) {
-                let key = pass_through_pending_key(
-                    &mut state.pending_key_pass_through,
-                    Some(&mut *injector),
-                )
-                .unwrap();
-                after_pass_through(&mut state.surrounding_text, key)
+                deliver_pending_pass_through(state, Some(&mut *injector), |state, text| {
+                    protocol::GrabOutput::commit(output, state, text);
+                })
+                .unwrap()
             } else {
                 Some(event)
             };

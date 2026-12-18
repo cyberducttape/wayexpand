@@ -32,8 +32,11 @@ All notable changes to WayExpand are documented here.
   labwc run the same scenarios with `--layout` (WE-1216-20).
 - A trigger may contain a character typed with a dead key or Compose sequence,
   such as `;rêve`, on the input-method route; composing used to discard the
-  trigger typed so far (WE-1216-15). Cancelled sequences and focus changes
-  still never complete one.
+  trigger typed so far (WE-1216-15). A cancelled sequence's leftover text
+  ends the trigger instead of completing it, and a focus change discards the
+  sequence (WE-1217-03). Composed text typed right behind a key still being
+  passed through now reaches the application after that key, not before it
+  (WE-1217-04).
 - A dead key typed with AltGr or Shift (`~` on many layouts) composes when the
   modifier is released before the next letter; releasing AltGr used to cancel
   it, and Shift could stay held in the application.

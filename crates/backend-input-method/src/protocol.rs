@@ -723,7 +723,7 @@ pub(super) fn handle_grab_key(
             return;
         }
         Some(ComposeUpdate::Cancelled(fallback)) => {
-            commit_composed_text(state, output, fallback);
+            commit_cancelled_composition(state, output, fallback);
             if matches!(
                 action,
                 Some(KeyAction::Character(_) | KeyAction::Text(_) | KeyAction::Commit(_))
