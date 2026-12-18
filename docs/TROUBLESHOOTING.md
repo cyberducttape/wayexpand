@@ -688,7 +688,8 @@ ls "$XDG_RUNTIME_DIR"/wayexpand-window-tracker-*.js 2>/dev/null || echo "None fo
 **Why:** WayExpand reads the focused window from the compositor's IPC socket,
 found through `SWAYSOCK` (Sway), `HYPRLAND_INSTANCE_SIGNATURE` (Hyprland) or
 `NIRI_SOCKET` (niri). On labwc and Wayfire it reads a Wayland protocol, but
-recognizes the desktop by `LABWC_PID` or `XDG_CURRENT_DESKTOP`. A systemd
+recognizes the desktop by `LABWC_PID` (only if that labwc serves the
+display named by `WAYLAND_DISPLAY`) or `XDG_CURRENT_DESKTOP`. A systemd
 user service only sees those variables if the session exported them
 (`WX-WINDOW-ENV-001`). Check with `wayexpand doctor`, or:
 
