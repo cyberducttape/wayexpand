@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Compositor detection checks the Sway, Hyprland, niri and miracle-wm IPC
+  sockets, and a GNOME or KDE desktop name, against the process serving this
+  session's Wayland display (WX-1218-02). An endpoint or label shown to
+  belong to another compositor, as when a nested session inherits its
+  parent's, no longer selects that compositor's window tracker or layout
+  source. When either side cannot be identified, the earlier checks decide as
+  before. KWin counts when its display socket comes from its wrapper process.
 - `scripts/test-wayfire-e2e.sh` and `scripts/test-cosmic-e2e.sh` accept
   `E2E_HEADLESS=1`, so they run without a GPU or a desktop session (COSMIC
   nests in a private headless Weston). COSMIC's simulated-capture run now
