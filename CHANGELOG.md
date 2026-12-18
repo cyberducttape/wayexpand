@@ -13,6 +13,11 @@ All notable changes to WayExpand are documented here.
   GNOME acceptance test checks it in a VTE terminal through both of GTK's
   input paths. `wayexpand ibus status` no longer suggests the refused
   `--terminals` route.
+- `scripts/test-wayfire-e2e.sh` and `scripts/test-cosmic-e2e.sh` accept
+  `E2E_HEADLESS=1`, so they run without a GPU or a desktop session (COSMIC
+  nests in a private headless Weston). COSMIC's simulated-capture run now
+  checks that keystroke output is refused while the focused surface cannot be
+  identified, instead of waiting for a route that is blocked by design.
 - Wayfire: `wayexpand setup` offers to turn on the two settings WayExpand
   needs under `[workarounds]` in the `wayfire.ini` Wayfire loaded
   (`enable_input_method_v2` and `keep_last_toplevel_activated = false`)
