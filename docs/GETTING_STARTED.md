@@ -428,9 +428,11 @@ and PIN fields are refused.
 
 ### Wayfire — experimental
 
-Wayfire turns input-method-v2 off by default. Turn it on, and have
-launchers take focus away from the window underneath, in `wayfire.ini`,
-then restart Wayfire:
+Wayfire turns input-method-v2 off by default. Run `wayexpand setup` in a
+terminal: it shows the two settings below and, if you agree, adds them to
+the `wayfire.ini` Wayfire loaded (after backing it up to `wayfire.ini.bak`).
+Then restart Wayfire and run `wayexpand setup` again. To make the change
+yourself, put this in `wayfire.ini` and restart Wayfire:
 
 ```ini
 [workarounds]

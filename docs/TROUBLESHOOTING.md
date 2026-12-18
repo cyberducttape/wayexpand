@@ -738,8 +738,10 @@ river has no window tracking; app filters fail closed (never match) there.
 #### WX-WAYFIRE-IM-001
 
 Wayfire turns input-method-v2 off by default, so the recommended route is
-unavailable. Add this to `wayfire.ini` and restart Wayfire (the protocol is
-set up only at startup), then run `wayexpand setup --check`:
+unavailable. Run `wayexpand setup` in a terminal and accept its offer to
+add the setting (it backs up `wayfire.ini` first, and refuses a symlinked
+file), or add it yourself. Restart Wayfire (the protocol is set up only at
+startup), then run `wayexpand setup` again:
 
 ```ini
 [workarounds]
@@ -752,7 +754,8 @@ With `keep_last_toplevel_activated` on, Wayfire's default, a launcher or
 other layer-shell surface with keyboard focus leaves the window under it
 activated. WayExpand cannot tell that you are typing in the launcher, so
 snippets filtered to that window can expand there. Turn it off in
-`wayfire.ini`; Wayfire applies the change without a restart:
+`wayfire.ini` (`wayexpand setup` offers to); Wayfire applies the change
+without a restart:
 
 ```ini
 [workarounds]

@@ -653,6 +653,13 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     }
     let capabilities = probe_capabilities();
     let policy = load_policy()?;
+    if crate::wayfire_config::offer_repair(
+        &capabilities,
+        std::io::stdin().is_terminal() && !apply_requested && !assume_yes,
+    )? {
+        eprintln!("SETUP RESULT: ACTION REQUIRED");
+        bail!("WX-WAYFIRE-IM-001: restart Wayfire so it turns on input-method-v2, then run `wayexpand setup` again");
+    }
     // A packaged IBus component can be installed but absent from the running
     // registry until setup refreshes IBus. Treat that as an available setup
     // route so the one-command first-run flow can register/activate it.

@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Wayfire: `wayexpand setup` offers to turn on the two settings WayExpand
+  needs under `[workarounds]` in the `wayfire.ini` Wayfire loaded
+  (`enable_input_method_v2` and `keep_last_toplevel_activated = false`)
+  (WX-1216-07). It changes the file only after you agree, at an interactive
+  terminal, backs it up to `wayfire.ini.bak` first, keeps its mode and every
+  other line, and refuses a symbolic link. A non-interactive setup only
+  prints the lines.
 - niri: the last focus check before non-atomic output reads the window and
   overview state from one event-stream snapshot and refuses an incomplete or
   ambiguous one; separate requests could straddle a focus change.
