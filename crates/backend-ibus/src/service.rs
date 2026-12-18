@@ -589,6 +589,17 @@ impl EngineObject {
                         )
                         .await
                 }
+                IbusAction::UpdatePreedit(text) => {
+                    connection
+                        .emit_signal(
+                            None::<&str>,
+                            self.path.as_str(),
+                            "org.freedesktop.IBus.Engine",
+                            "UpdatePreeditText",
+                            &preedit_signal_body(text.as_str()),
+                        )
+                        .await
+                }
             };
             result.map_err(zbus::fdo::Error::ZBus)?;
         }
@@ -613,6 +624,22 @@ impl EngineObject {
     }
 }
 
+/// `IBUS_ENGINE_PREEDIT_COMMIT`: a client that resets or loses focus
+/// commits the preedit instead of discarding it.
+const IBUS_ENGINE_PREEDIT_COMMIT: u32 = 1;
+
+/// `UpdatePreeditText(v text, u cursor_pos, b visible, u mode)`. The cursor
+/// sits after the held text; empty text hides the preedit.
+fn preedit_signal_body(text: &str) -> (Value<'static>, u32, bool, u32) {
+    let cursor = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+    (
+        Value::from(ibus_text_value(text)),
+        cursor,
+        !text.is_empty(),
+        IBUS_ENGINE_PREEDIT_COMMIT,
+    )
+}
+
 /// Emit replacement actions as IBus engine signals from a plain thread (the
 /// completion pump). D-Bus handlers use [`EngineObject::emit_actions`].
 fn emit_actions(
@@ -635,6 +662,13 @@ fn emit_actions(
                 "org.freedesktop.IBus.Engine",
                 "CommitText",
                 &(Value::from(ibus_text_value(text.as_str())),),
+            ),
+            IbusAction::UpdatePreedit(text) => connection.emit_signal(
+                None::<&str>,
+                path.as_str(),
+                "org.freedesktop.IBus.Engine",
+                "UpdatePreeditText",
+                &preedit_signal_body(text.as_str()),
             ),
         };
         result.map_err(zbus::fdo::Error::ZBus)?;

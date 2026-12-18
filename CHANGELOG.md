@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- IBus can expand in terminals (experimental, opt-in): with
+  `ibus_terminal_preedit = true`, a field that reports the terminal input
+  purpose (Ptyxis, GNOME Terminal and other VTE terminals) holds a possible
+  trigger as preedit and commits the replacement instead of deleting text the
+  terminal never reports. Command and cursor-placing snippets are refused
+  there; line breaks also need `terminal_paste_allow_multiline_typing`. The
+  GNOME acceptance test checks it in a VTE terminal through both of GTK's
+  input paths. `wayexpand ibus status` no longer suggests the refused
+  `--terminals` route.
 - Compositor detection asks which process serves the session's Wayland
   display (the socket's kernel peer credentials) before trusting another
   compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc

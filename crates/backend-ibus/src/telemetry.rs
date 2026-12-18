@@ -780,7 +780,7 @@ impl IbusFieldVerdict {
             }
             Self::Sensitive => "password, PIN, or private field: expansion is intentionally off",
             Self::NoSurroundingText => {
-                "this app did not provide IBus with the text before the cursor, so replacement was refused; telemetry does not identify the app. Use `wayexpand-gui --picker --copy-only` to copy a snippet and paste it manually. Some terminal emulators need the terminal-only route (`wayexpand setup --backend ibus --terminals`), but that is not a browser workaround—do not add a browser to `terminal_apps`."
+                "this app did not provide IBus with the text before the cursor, so replacement was refused; telemetry does not identify the app. Use `wayexpand-gui --picker --copy-only` to copy a snippet and paste it manually. In a terminal that reports itself to IBus as one (VTE terminals such as Ptyxis and GNOME Terminal), you can opt in to `ibus_terminal_preedit = true`, which holds a possible trigger as preedit instead of deleting it; that is not a browser workaround."
             }
             Self::Mismatch => {
                 "the app's reported text did not end with the trigger (cursor moved, selection, or autocorrect), so the replacement was refused"
@@ -900,8 +900,8 @@ mod tests {
         let explanation = IbusFieldVerdict::NoSurroundingText.explanation();
         assert!(explanation.contains("telemetry does not identify the app"));
         assert!(explanation.contains("not a browser workaround"));
-        assert!(explanation.contains("wayexpand setup --backend ibus --terminals"));
-        assert!(!explanation.contains("--mode terminals"));
+        assert!(explanation.contains("ibus_terminal_preedit = true"));
+        assert!(!explanation.contains("--terminals"));
 
         let field = Some(telemetry.focus_in(field));
         telemetry.content_type(field, true);

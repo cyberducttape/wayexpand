@@ -221,6 +221,7 @@ fn setting_fields_from_non_defaults(settings: &crate::Settings) -> BTreeSet<Stri
         raw_capture_fallback_enabled,
         terminal_paste,
         refusal_notifications,
+        ibus_terminal_preedit,
     );
     fields
 }
@@ -326,6 +327,7 @@ fn resolve_setting_candidates(
     resolve_field!(terminal_paste_allow_clipboard_loss, non_pack_sources);
     resolve_field!(terminal_paste_allow_multiline_typing, non_pack_sources);
     resolve_field!(refusal_notifications, all_sources);
+    resolve_field!(ibus_terminal_preedit, non_pack_sources);
 
     for field in [
         "max_buffer_chars",
@@ -347,6 +349,7 @@ fn resolve_setting_candidates(
         "terminal_paste_allow_clipboard_loss",
         "terminal_paste_allow_multiline_typing",
         "refusal_notifications",
+        "ibus_terminal_preedit",
     ] {
         sources
             .entry(field.to_owned())

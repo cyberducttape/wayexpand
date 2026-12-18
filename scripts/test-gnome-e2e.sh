@@ -130,6 +130,8 @@ cp "$project_dir/scripts/gnome-e2e-focus-controller/metadata.json" \
 cat >"$work/config/wayexpand/expansions.toml" <<'EOF'
 [settings]
 compatibility_mode = "tracked-focus"
+# Applies only to fields that report the terminal purpose (the VTE cases).
+ibus_terminal_preedit = true
 
 [[expansion]]
 trigger = ";e2e"
@@ -465,7 +467,7 @@ run_vte_probe() {
         return 0
     fi
     if ! ibus list-engine --name-only 2>/dev/null | grep -Fx wxprobe-commit >/dev/null; then
-        log "probe gnome-vte skipped: IBus did not load the stand-in probe engine"
+        log "fail gnome-vte-terminal-preedit IBus did not load the stand-in probe engine"
         return 0
     fi
     saved_sources=$(gsettings get org.gnome.desktop.input-sources sources)
@@ -495,32 +497,8 @@ run_vte_probe() {
         for probe_run in $(seq "$probe_rounds" | sed 's/^/ibus:/; p; s/^ibus:/wayland:/'); do
             probe_im=${probe_run%%:*}
             probe_case="vte-$probe_im-$probe_engine-${probe_run#*:}"
-            app_id="org.wayexpand.GnomeVteProbe.$probe_im$probe_engine"
-            marker="$E2E_WORK/vte-focused-$probe_case"
-            ready_marker="$E2E_WORK/vte-ready-$probe_case"
-            rm -f "$marker" "$ready_marker" "$E2E_WORK/vte-child-ready-$probe_case" \
-                "$XDG_RUNTIME_DIR/wxprobe-contexts.log"
-            set --
-            if [ "$probe_im" = ibus ]; then
-                set -- IBUS_ADDRESS="$(ibus address)"
-            fi
-            timeout 40s env -u DISPLAY -u XAUTHORITY -u IBUS_ADDRESS "$@" \
-                GTK_IM_MODULE="$probe_im" \
-                GDK_BACKEND=wayland \
-                GTK_E2E_FOCUS_MARKER="$marker" \
-                GTK_E2E_READY_MARKER="$ready_marker" \
-                GTK_E2E_APP_ID="$app_id" \
-                python3 "$E2E_PROJECT_DIR/scripts/certification-clients/vte_ibus_probe.py" \
-                --output "$E2E_WORK/vte-bytes-$probe_case" \
-                --child-ready "$E2E_WORK/vte-child-ready-$probe_case" \
-                >"$E2E_WORK/vte-probe-$probe_case.log" 2>&1 &
-            terminal_pid=$!
-            if ! type_gnome_remote_input "$probe_case" ';e2e' "$app_id" "$marker" "$ready_marker"; then
-                log "probe gnome-$probe_case error: no test input was sent: $(tail -n 3 "$E2E_WORK/mutter-input-$probe_case.err" | tr '\n' ' ')"
-                kill "$terminal_pid" 2>/dev/null || true
-            fi
-            wait "$terminal_pid" 2>/dev/null || true
-            terminal_pid=
+            rm -f "$XDG_RUNTIME_DIR/wxprobe-contexts.log"
+            run_vte_case "$probe_case" "$probe_im" "org.wayexpand.GnomeVteProbe.$probe_im$probe_engine"
             log "probe gnome-$probe_case $(grep -E '^probe-(result|error)' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
             log "probe gnome-$probe_case-context $(grep -F trigger "$XDG_RUNTIME_DIR/wxprobe-contexts.log" 2>/dev/null | tail -n 1)"
             if ! grep -q '^probe-result' "$E2E_WORK/vte-probe-$probe_case.log"; then
@@ -529,8 +507,65 @@ run_vte_probe() {
         done
     done
     gsettings set org.gnome.desktop.input-sources sources "$saved_sources"
-    "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --activate-source ibus wayexpand \
-        >"$E2E_WORK/vte-probe-restore.log" 2>&1 || true
+    if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --activate-source ibus wayexpand \
+        >"$E2E_WORK/vte-probe-restore.log" 2>&1; then
+        log "fail gnome-vte-terminal-preedit GNOME could not reactivate WayExpand: $(tr '\n' ' ' <"$E2E_WORK/vte-probe-restore.log")"
+        return 0
+    fi
+    tries=100
+    until ibus engine 2>/dev/null | grep -Fx wayexpand >/dev/null; do
+        tries=$((tries - 1))
+        if [ "$tries" -le 0 ]; then
+            log "fail gnome-vte-terminal-preedit IBus did not switch back to WayExpand"
+            return 0
+        fi
+        sleep 0.1
+    done
+    # WayExpand's own engine with ibus_terminal_preedit: the trigger is held
+    # as preedit and replaced, so the terminal receives only the replacement.
+    for probe_run in $(seq "$probe_rounds" | sed 's/^/ibus:/; p; s/^ibus:/wayland:/'); do
+        probe_im=${probe_run%%:*}
+        probe_case="vte-wayexpand-$probe_im-${probe_run#*:}"
+        run_vte_case "$probe_case" "$probe_im" "org.wayexpand.GnomeVteTerminal.$probe_im"
+        if [ "$(cat "$E2E_WORK/vte-bytes-$probe_case" 2>/dev/null)" = expanded ]; then
+            log "pass gnome-$probe_case the terminal received only the replacement"
+        else
+            log "fail gnome-$probe_case $(grep -E '^probe-(result|error)' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
+            tail -n 5 "$E2E_WORK/vte-probe-$probe_case.log" | sed 's/^/  /'
+        fi
+    done
+}
+
+# Open the VTE fixture with GTK's IBus module or its Wayland module (GNOME's
+# input method), type the fixed trigger, and wait for the recorded bytes.
+run_vte_case() {
+    vte_case=$1
+    vte_im=$2
+    app_id=$3
+    marker="$E2E_WORK/vte-focused-$vte_case"
+    ready_marker="$E2E_WORK/vte-ready-$vte_case"
+    rm -f "$marker" "$ready_marker" "$E2E_WORK/vte-child-ready-$vte_case"
+    set --
+    if [ "$vte_im" = ibus ]; then
+        set -- IBUS_ADDRESS="$(ibus address)"
+    fi
+    timeout 40s env -u DISPLAY -u XAUTHORITY -u IBUS_ADDRESS "$@" \
+        GTK_IM_MODULE="$vte_im" \
+        GDK_BACKEND=wayland \
+        GTK_E2E_FOCUS_MARKER="$marker" \
+        GTK_E2E_READY_MARKER="$ready_marker" \
+        GTK_E2E_APP_ID="$app_id" \
+        python3 "$E2E_PROJECT_DIR/scripts/certification-clients/vte_ibus_probe.py" \
+        --output "$E2E_WORK/vte-bytes-$vte_case" \
+        --child-ready "$E2E_WORK/vte-child-ready-$vte_case" \
+        >"$E2E_WORK/vte-probe-$vte_case.log" 2>&1 &
+    terminal_pid=$!
+    if ! type_gnome_remote_input "$vte_case" ';e2e' "$app_id" "$marker" "$ready_marker"; then
+        log "probe gnome-$vte_case error: no test input was sent: $(tail -n 3 "$E2E_WORK/mutter-input-$vte_case.err" | tr '\n' ' ')"
+        kill "$terminal_pid" 2>/dev/null || true
+    fi
+    wait "$terminal_pid" 2>/dev/null || true
+    terminal_pid=
 }
 
 tries=600

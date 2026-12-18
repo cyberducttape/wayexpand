@@ -70,6 +70,23 @@ impl Drop for MatchScratch {
 }
 
 impl ExpansionEngine {
+    /// Length, in characters, of the longest end of the typed buffer that is
+    /// the start of (or all of) a configured trigger: the text a host that
+    /// cannot delete must still hold back. Zero when nothing typed could
+    /// become a trigger. Matching may still apply rules this ignores (case
+    /// normalization, word boundaries), so a host must check that a match's
+    /// typed part lies within what it held before replacing it.
+    pub fn held_trigger_prefix_chars(&self) -> usize {
+        let longest = self.matcher.max_trigger_chars().min(self.buffer.len());
+        (1..=longest)
+            .rev()
+            .find(|&length| {
+                self.matcher
+                    .is_trigger_prefix(self.buffer.iter().skip(self.buffer.len() - length).copied())
+            })
+            .unwrap_or(0)
+    }
+
     /// Apply the state transition for an ordinary key event without taking
     /// ownership of the chord. Key events never produce text matches; the
     /// daemon can perform hotkey lookup separately using the same borrowed

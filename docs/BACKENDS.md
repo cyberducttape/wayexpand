@@ -68,6 +68,41 @@ daemon's assurance gate when they connect: they erase only with the user's
 a refusal leaves the text untouched. See "Insertion guarantees" in
 [SECURITY.md](../SECURITY.md#insertion-guarantees).
 
+### IBus in terminals (experimental)
+
+Terminals such as Ptyxis and GNOME Terminal (VTE) give IBus no text before
+the cursor, so the IBus engine normally refuses to replace there. With
+
+```toml
+[settings]
+ibus_terminal_preedit = true
+```
+
+the engine expands in fields that report the terminal input purpose. A
+possible trigger is held as preedit, drawn at the cursor but not yet sent to
+the terminal, and then committed either as the replacement or unchanged. The
+trigger never reaches the terminal, so nothing has to be deleted. Any key the
+engine cannot account for (Enter, Tab, arrows, shortcuts) first releases the
+held text unchanged, and BackSpace edits the held text. A reset or focus
+change leaves the held text to the client, which commits it.
+
+Limits:
+
+- Held characters are drawn even at a password prompt that does not echo
+  (for example `sudo`), at most the length of your longest trigger.
+- Command snippets and snippets that place the cursor are refused in
+  terminals. Replacements containing line breaks or tabs are refused unless
+  `terminal_paste_allow_multiline_typing = true`, because Enter can run a
+  shell line.
+- Only fields that report the terminal purpose are affected; other fields
+  keep the surrounding-text check.
+
+The GNOME acceptance test (`scripts/test-gnome-e2e.sh`, VTE cases) checks it
+through GTK's IBus module and through GNOME's own input method. An engine
+that instead deleted the trigger with forwarded BackSpace keys lost the keys
+through GTK's IBus module and had them reordered with the commit through
+GNOME's input method, which is why this mode holds text instead.
+
 ## libei and the RemoteDesktop portal
 
 This is the preferred cross-desktop direction. The portal creates a user-
