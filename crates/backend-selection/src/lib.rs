@@ -11,7 +11,7 @@ use wayexpand_backend_evdev::{keyboard_access, KeyboardAccess};
 use wayexpand_backend_input_method::InputMethodSource;
 use wayexpand_backend_wlroots::WlrootsInjector;
 
-pub use wayexpand_session::{Compositor, WindowTrackerKind};
+pub use wayexpand_session::{Compositor, SessionResolution, WindowTrackerKind};
 
 mod routes;
 
