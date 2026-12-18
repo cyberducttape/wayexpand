@@ -301,12 +301,24 @@ Hyprland activates an input method only when a field enables text input,
 so its input-method cases start the daemon before the window, as at login.
 CI does not run this harness (no GPU, no parent compositor).
 
-## Nested COSMIC test
+## Nested or headless COSMIC test
 
 ```sh
 scripts/test-cosmic-e2e.sh [--keep] [SCENARIO...]
 E2E_INPUT_SOURCE=input-method scripts/test-cosmic-e2e.sh [--keep]
+E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-cosmic-e2e.sh [--keep]
 ```
+
+cosmic-comp has no headless backend. `E2E_HEADLESS=1` starts a private
+Weston on its headless backend and pixman renderer, and nests cosmic-comp in
+that with Mesa's software EGL, so the run needs `weston` (or `WESTON=`) but
+no GPU or desktop session.
+
+Keystroke output is blocked on COSMIC, because no protocol tells WayExpand
+which surface owns keyboard focus. Simulated capture (the default) therefore
+runs one scenario, `keystroke-route-blocked-without-focus-identity`. It
+checks that a typed trigger is refused and left untouched. The expansion
+scenarios run with `E2E_INPUT_SOURCE=input-method`.
 
 Like Hyprland, cosmic-comp runs here *nested* in your Wayland session (one
 window appears) with a private runtime directory and home. The scenarios are
@@ -393,12 +405,16 @@ The Sway, Hyprland, COSMIC, niri, labwc and Wayfire harnesses accept
 `target`). Rebuild after source changes; skipping compilation does not
 verify that existing binaries match the checkout.
 
-## Nested Wayfire test
+## Nested or headless Wayfire test
 
 ```sh
 WAYFIRE=/path/to/wayfire scripts/test-wayfire-e2e.sh [--keep] [SCENARIO...]
 E2E_INPUT_SOURCE=input-method scripts/test-wayfire-e2e.sh [--keep]
+E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-wayfire-e2e.sh [--keep]
 ```
+
+`E2E_HEADLESS=1` uses wlroots' headless backend and pixman renderer, as the
+labwc harness does, so no GPU or parent compositor is needed.
 
 The labwc harness for Wayfire, with a private `wayfire.ini` that loads only
 the `foreign-toplevel` plugin, turns input-method-v2 on and turns

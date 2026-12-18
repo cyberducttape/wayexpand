@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `scripts/test-wayfire-e2e.sh` and `scripts/test-cosmic-e2e.sh` accept
+  `E2E_HEADLESS=1`, so they run without a GPU or a desktop session (COSMIC
+  nests in a private headless Weston). COSMIC's simulated-capture run now
+  checks that keystroke output is refused while the focused surface cannot be
+  identified, instead of waiting for a route that is blocked by design.
 - niri: the last focus check before non-atomic output reads the window and
   overview state from one event-stream snapshot and refuses an incomplete or
   ambiguous one; separate requests could straddle a focus change.
