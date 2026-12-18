@@ -187,6 +187,11 @@ const DEFAULT_QUIET_PERIOD: Duration = Duration::from_millis(8);
 // but a 30-second window is too surprising for a compatibility fallback.
 const DEVICE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_PENDING_EVENTS: usize = 4096;
+/// A key pressed longer ago than this when it is read never reaches the
+/// matcher or the hotkeys. The application handled it long ago; matching it
+/// now would act on a field that has moved on. Only devices stamping with
+/// `CLOCK_BOOTTIME` are judged, so a wall-clock change cannot trigger it.
+const STALE_KEY_AFTER: Duration = Duration::from_secs(1);
 /// Bound the raw-event translation work performed during one input turn. The
 /// kernel ring buffer and device adapter retain any remaining events for the
 /// next turn; no event batch is silently truncated.
@@ -314,6 +319,9 @@ pub struct EvdevSource {
     layout_available: bool,
     raw_key_events_total: u64,
     layout_unavailable_key_events_total: u64,
+    stale_key_events_total: u64,
+    /// `CLOCK_BOOTTIME` now, in nanoseconds; replaced in tests.
+    boottime_now: fn() -> Option<u64>,
     pending: VecDeque<InputEvent>,
     /// Reused storage for one device's raw batch. The cursor lets a large
     /// batch be translated over multiple scheduling slices without copying
@@ -368,6 +376,7 @@ impl EvdevSource {
         EvdevInputDiagnostics {
             raw_key_events_total: self.raw_key_events_total,
             layout_unavailable_key_events_total: self.layout_unavailable_key_events_total,
+            stale_key_events_total: self.stale_key_events_total,
         }
     }
 
@@ -421,6 +430,8 @@ impl EvdevSource {
             layout_available: false,
             raw_key_events_total: 0,
             layout_unavailable_key_events_total: 0,
+            stale_key_events_total: 0,
+            boottime_now,
             pending: VecDeque::new(),
             raw_events: Vec::new(),
             raw_event_cursor: 0,
@@ -743,6 +754,31 @@ impl EvdevSource {
 pub struct EvdevInputDiagnostics {
     pub raw_key_events_total: u64,
     pub layout_unavailable_key_events_total: u64,
+    /// Keys read more than [`STALE_KEY_AFTER`] after they were pressed, and
+    /// therefore not matched.
+    pub stale_key_events_total: u64,
+}
+
+fn boottime_now() -> Option<u64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid timespec for the call to fill.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(now.tv_sec).ok()?;
+    let nanos = u64::try_from(now.tv_nsec).ok()?;
+    seconds.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+/// Whether a key stamped `stamp` is stale at `now`, both on
+/// `CLOCK_BOOTTIME`. A stamp ahead of the clock means the device ignored
+/// the clock request (wall-clock stamps are decades ahead), so its age is
+/// unknown and it is not judged.
+fn stamp_is_stale(stamp: u64, now: u64) -> bool {
+    stamp <= now && now - stamp > STALE_KEY_AFTER.as_nanos() as u64
 }
 
 impl InputSource for EvdevSource {

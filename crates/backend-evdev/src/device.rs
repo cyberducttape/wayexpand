@@ -16,11 +16,37 @@ pub(super) trait KeyboardDeviceAccess: Send {
     fn name(&self) -> Option<&str>;
     fn as_fd(&self) -> BorrowedFd<'_>;
     fn fetch_events(&mut self, events: &mut Vec<evdev::InputEvent>) -> std::io::Result<()>;
+    /// Whether this device stamps its events with `CLOCK_BOOTTIME`.
+    fn boottime_timestamps(&self) -> bool {
+        false
+    }
 }
 
 pub struct KeyboardDevice {
     path: PathBuf,
     device: Device,
+    boottime: bool,
+}
+
+/// Ask the kernel to stamp this descriptor's events with `CLOCK_BOOTTIME`
+/// (`EVIOCSCLOCKID`) instead of the wall clock, which can jump. Unlike
+/// `CLOCK_MONOTONIC` it keeps counting through suspend, so keys queued before
+/// a suspend are old after resume. The setting belongs to this open
+/// descriptor only. Returns whether the kernel agreed.
+fn use_boottime_clock(device: &Device) -> bool {
+    use std::os::fd::AsRawFd;
+    // _IOW('E', 0xa0, int)
+    const EVIOCSCLOCKID: libc::c_ulong = 0x4004_45a0;
+    let clock: libc::c_int = libc::CLOCK_BOOTTIME;
+    // SAFETY: the descriptor is open for the lifetime of `device`, and the
+    // kernel reads one int from the pointer, which outlives the call.
+    unsafe {
+        libc::ioctl(
+            device.as_raw_fd(),
+            EVIOCSCLOCKID as _,
+            &clock as *const libc::c_int,
+        ) == 0
+    }
 }
 
 impl KeyboardDevice {
@@ -44,6 +70,10 @@ impl KeyboardDevice {
 }
 
 impl KeyboardDeviceAccess for KeyboardDevice {
+    fn boottime_timestamps(&self) -> bool {
+        self.boottime
+    }
+
     fn path(&self) -> &Path {
         KeyboardDevice::path(self)
     }
@@ -347,7 +377,20 @@ fn discover() -> Discovery {
             continue;
         }
         match device_seat(&path, selected_seat) {
-            SeatMembership::Selected => keyboards.push(KeyboardDevice { path, device }),
+            SeatMembership::Selected => {
+                let boottime = use_boottime_clock(&device);
+                if !boottime {
+                    tracing::debug!(
+                        path = %path.display(),
+                        "keyboard does not accept boot-time event timestamps"
+                    );
+                }
+                keyboards.push(KeyboardDevice {
+                    path,
+                    device,
+                    boottime,
+                });
+            }
             SeatMembership::Other => {}
             SeatMembership::Unknown => detection_incomplete = true,
         }

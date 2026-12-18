@@ -1,6 +1,6 @@
 {
-  "schema_version": 28,
-  "daemon_control_schema": 45,
+  "schema_version": 29,
+  "daemon_control_schema": 46,
   "fields": {
     "response": "string",
     "source": "string",
@@ -156,6 +156,7 @@
     "input_events_total": "integer",
     "evdev_raw_key_events_total": "integer",
     "evdev_layout_unavailable_key_events_total": "integer",
+    "evdev_stale_key_events_total": "integer",
     "matcher_evaluations_total": "integer",
     "matches_found_total": "integer",
     "expansion_attempts_total": "integer",
