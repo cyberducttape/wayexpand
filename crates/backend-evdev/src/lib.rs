@@ -190,7 +190,7 @@ const MAX_PENDING_EVENTS: usize = 4096;
 /// A key pressed longer ago than this when it is read never reaches the
 /// matcher or the hotkeys. The application handled it long ago; matching it
 /// now would act on a field that has moved on. Only devices stamping with
-/// `CLOCK_MONOTONIC` are judged, so a wall-clock change cannot trigger it.
+/// `CLOCK_BOOTTIME` are judged, so a wall-clock change cannot trigger it.
 const STALE_KEY_AFTER: Duration = Duration::from_secs(1);
 /// Bound the raw-event translation work performed during one input turn. The
 /// kernel ring buffer and device adapter retain any remaining events for the
@@ -320,8 +320,8 @@ pub struct EvdevSource {
     raw_key_events_total: u64,
     layout_unavailable_key_events_total: u64,
     stale_key_events_total: u64,
-    /// `CLOCK_MONOTONIC` now, in nanoseconds; replaced in tests.
-    monotonic_now: fn() -> Option<u64>,
+    /// `CLOCK_BOOTTIME` now, in nanoseconds; replaced in tests.
+    boottime_now: fn() -> Option<u64>,
     pending: VecDeque<InputEvent>,
     /// Reused storage for one device's raw batch. The cursor lets a large
     /// batch be translated over multiple scheduling slices without copying
@@ -431,7 +431,7 @@ impl EvdevSource {
             raw_key_events_total: 0,
             layout_unavailable_key_events_total: 0,
             stale_key_events_total: 0,
-            monotonic_now,
+            boottime_now,
             pending: VecDeque::new(),
             raw_events: Vec::new(),
             raw_event_cursor: 0,
@@ -759,13 +759,13 @@ pub struct EvdevInputDiagnostics {
     pub stale_key_events_total: u64,
 }
 
-fn monotonic_now() -> Option<u64> {
+fn boottime_now() -> Option<u64> {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `now` is a valid timespec for the call to fill.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
         return None;
     }
     let seconds = u64::try_from(now.tv_sec).ok()?;
@@ -774,7 +774,7 @@ fn monotonic_now() -> Option<u64> {
 }
 
 /// Whether a key stamped `stamp` is stale at `now`, both on
-/// `CLOCK_MONOTONIC`. A stamp ahead of the clock means the device ignored
+/// `CLOCK_BOOTTIME`. A stamp ahead of the clock means the device ignored
 /// the clock request (wall-clock stamps are decades ahead), so its age is
 /// unknown and it is not judged.
 fn stamp_is_stale(stamp: u64, now: u64) -> bool {

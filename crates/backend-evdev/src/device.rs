@@ -16,8 +16,8 @@ pub(super) trait KeyboardDeviceAccess: Send {
     fn name(&self) -> Option<&str>;
     fn as_fd(&self) -> BorrowedFd<'_>;
     fn fetch_events(&mut self, events: &mut Vec<evdev::InputEvent>) -> std::io::Result<()>;
-    /// Whether this device stamps its events with `CLOCK_MONOTONIC`.
-    fn monotonic_timestamps(&self) -> bool {
+    /// Whether this device stamps its events with `CLOCK_BOOTTIME`.
+    fn boottime_timestamps(&self) -> bool {
         false
     }
 }
@@ -25,17 +25,19 @@ pub(super) trait KeyboardDeviceAccess: Send {
 pub struct KeyboardDevice {
     path: PathBuf,
     device: Device,
-    monotonic: bool,
+    boottime: bool,
 }
 
-/// Ask the kernel to stamp this descriptor's events with `CLOCK_MONOTONIC`
-/// (`EVIOCSCLOCKID`) instead of the wall clock, which can jump. The setting
-/// belongs to this open descriptor only. Returns whether the kernel agreed.
-fn use_monotonic_clock(device: &Device) -> bool {
+/// Ask the kernel to stamp this descriptor's events with `CLOCK_BOOTTIME`
+/// (`EVIOCSCLOCKID`) instead of the wall clock, which can jump. Unlike
+/// `CLOCK_MONOTONIC` it keeps counting through suspend, so keys queued before
+/// a suspend are old after resume. The setting belongs to this open
+/// descriptor only. Returns whether the kernel agreed.
+fn use_boottime_clock(device: &Device) -> bool {
     use std::os::fd::AsRawFd;
     // _IOW('E', 0xa0, int)
     const EVIOCSCLOCKID: libc::c_ulong = 0x4004_45a0;
-    let clock: libc::c_int = libc::CLOCK_MONOTONIC;
+    let clock: libc::c_int = libc::CLOCK_BOOTTIME;
     // SAFETY: the descriptor is open for the lifetime of `device`, and the
     // kernel reads one int from the pointer, which outlives the call.
     unsafe {
@@ -68,8 +70,8 @@ impl KeyboardDevice {
 }
 
 impl KeyboardDeviceAccess for KeyboardDevice {
-    fn monotonic_timestamps(&self) -> bool {
-        self.monotonic
+    fn boottime_timestamps(&self) -> bool {
+        self.boottime
     }
 
     fn path(&self) -> &Path {
@@ -376,17 +378,17 @@ fn discover() -> Discovery {
         }
         match device_seat(&path, selected_seat) {
             SeatMembership::Selected => {
-                let monotonic = use_monotonic_clock(&device);
-                if !monotonic {
+                let boottime = use_boottime_clock(&device);
+                if !boottime {
                     tracing::debug!(
                         path = %path.display(),
-                        "keyboard does not accept monotonic event timestamps"
+                        "keyboard does not accept boot-time event timestamps"
                     );
                 }
                 keyboards.push(KeyboardDevice {
                     path,
                     device,
-                    monotonic,
+                    boottime,
                 });
             }
             SeatMembership::Other => {}

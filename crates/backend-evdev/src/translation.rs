@@ -28,6 +28,9 @@ impl EvdevSource {
         let device_specific = self.layout_provider.has_device_specific_snapshots();
         if value == 2 {
             if stale {
+                // The application still received the repeat, so the text
+                // the matcher has seen is no longer what was typed.
+                self.queue_event(InputEvent::Reset);
                 return;
             }
             let layout_available = if device_specific {
@@ -128,11 +131,11 @@ impl EvdevSource {
         if !self
             .devices
             .get(device_index)
-            .is_some_and(|device| device.monotonic_timestamps())
+            .is_some_and(|device| device.boottime_timestamps())
         {
             return false;
         }
-        let Some(now) = (self.monotonic_now)() else {
+        let Some(now) = (self.boottime_now)() else {
             return false;
         };
         // The kernel's timeval, read back from evdev's epoch-based view.

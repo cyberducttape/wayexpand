@@ -88,7 +88,7 @@ impl CaptureSource {
                 raw_key_events_total: 0,
                 layout_unavailable_key_events_total: 0,
                 stale_key_events_total: 0,
-                monotonic_now: || None,
+                boottime_now: || None,
                 pending: VecDeque::with_capacity(4),
                 raw_events: Vec::with_capacity(4),
                 raw_event_cursor: 0,
