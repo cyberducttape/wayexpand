@@ -1676,6 +1676,9 @@ run_terminal_xim_case safe-passthrough ';e2e'
 # commit cases above cover broader CJK and emoji output.
 run_qt_xim_case unicode-passthrough 'Grüße' 'Grüße' false
 run_terminal_xim_case unicode-passthrough 'Grüße'
+# The VTE terminal checks switch IBus sources, so they too must run before the
+# password checks below leave GNOME with IBus disabled.
+run_vte_probe
 
 # Password-purpose IBus contexts intentionally tell GNOME to disable IBus for
 # sensitive fields. Run these checks after every scenario that requires the
@@ -1765,7 +1768,6 @@ if ! cmp -s "$E2E_WORK/fence-before.log" "$E2E_WORK/fence-after.log"; then
     exit 1
 fi
 log "pass instance-fence"
-run_vte_probe
 
 if ! gnome_shell_extensions_call DisableExtension "$E2E_UUID" >/dev/null; then
     log "fail extension-disabled could not disable the extension through GNOME Shell D-Bus"
