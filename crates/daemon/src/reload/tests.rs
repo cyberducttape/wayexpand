@@ -8,6 +8,11 @@ use std::{
 };
 use wayexpand_core::InputEvent;
 
+/// How long a test waits for the file watcher to report a save. Loaded CI
+/// runners have taken over 3 s. A save the watcher truly missed is caught
+/// only by the 60 s integrity check, so it still fails within this bound.
+const WATCHER_DEADLINE: Duration = Duration::from_secs(10);
+
 fn temporary_config() -> PathBuf {
     static NEXT_TEMP_CONFIG: AtomicU64 = AtomicU64::new(0);
     let nonce = SystemTime::now()
@@ -583,7 +588,7 @@ fn an_enforced_command_policy_survives_reloads() {
     config.reload_now();
     config.finish_pending_reload();
     assert!(config.engine.commands_disabled());
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + WATCHER_DEADLINE;
     while !config.engine.async_commands_enabled() {
         assert!(
             Instant::now() < deadline,
@@ -730,7 +735,7 @@ fn in_place_same_size_edit_is_detected() {
     let mut config =
         ReloadableConfig::load_with_policy(&path, OrganizationPolicy::default()).unwrap();
     write_config(&path, &config_text("new"));
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + WATCHER_DEADLINE;
     let result = loop {
         config.reload_if_changed();
         let result = config
@@ -761,7 +766,7 @@ fn atomic_replacement_is_detected_by_watching_the_parent_directory() {
     write_config(&replacement, &config_text("new"));
     fs::rename(&replacement, &path).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + WATCHER_DEADLINE;
     loop {
         config.reload_if_changed();
         let result = config
@@ -795,7 +800,7 @@ fn rapid_atomic_saves_promote_the_latest_valid_configuration() {
         config.reload_if_changed();
     }
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + WATCHER_DEADLINE;
     loop {
         config.reload_if_changed();
         config.finish_pending_reload();
@@ -823,7 +828,7 @@ fn invalid_configuration_followed_by_atomic_valid_save_recovers_without_restart(
     write_config(&temporary, "[[expansion]]\ntrigger = ");
     fs::rename(&temporary, &path).unwrap();
 
-    let rejected_deadline = Instant::now() + Duration::from_secs(3);
+    let rejected_deadline = Instant::now() + WATCHER_DEADLINE;
     while config.status_state() != "reload-rejected" {
         config.reload_if_changed();
         config.finish_pending_reload();
@@ -836,7 +841,7 @@ fn invalid_configuration_followed_by_atomic_valid_save_recovers_without_restart(
 
     write_config(&temporary, &config_text("recovered"));
     fs::rename(&temporary, &path).unwrap();
-    let recovered_deadline = Instant::now() + Duration::from_secs(3);
+    let recovered_deadline = Instant::now() + WATCHER_DEADLINE;
     loop {
         config.reload_if_changed();
         config.finish_pending_reload();
