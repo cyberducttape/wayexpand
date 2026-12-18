@@ -7,6 +7,9 @@ All notable changes to WayExpand are documented here.
 - libei: when an output request times out, the abandoned session worker
   now stops at its next key instead of finishing the expansion, which could
   otherwise land in the middle of a replacement session's output.
+- GNOME: the daemon's keyboard-layout poller reuses one D-Bus connection
+  instead of opening and authenticating a new one twice a second. That
+  churn cost about 1.3% CPU while idle, plus work in GNOME Shell.
 - The daemon no longer rebuilds its full status up to every 2 ms while
   non-atomic output is pending; after the first pending turn it refreshes
   at the ordinary once-a-second cadence.
