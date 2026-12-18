@@ -30,6 +30,10 @@ All notable changes to WayExpand are documented here.
   The new status counter `evdev_stale_key_events_total` (status schema 46)
   and `wayexpand debug` report them. Keyboards that refuse the clock are not
   judged.
+- Date variables take an IANA time zone: `{{datetime@America/Denver}}`,
+  `{{time+1d@Asia/Tokyo}}`, `{{date@Europe/Berlin:%H:%M}}` (SE-009). Zones
+  come from the system tz database (`tzdata`, now a recommended package and a
+  build dependency for the tests); an unknown zone is a validation error.
 - Compositor detection asks which process serves the session's Wayland
   display (the socket's kernel peer credentials) before trusting another
   compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc

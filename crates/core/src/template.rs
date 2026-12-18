@@ -1136,6 +1136,8 @@ pub enum TemplateError {
     UnknownCapture { name: String },
     #[error("date format {format:?} is not supported (see docs/TEMPLATES.md)")]
     InvalidDateFormat { format: String },
+    #[error("time zone {zone:?} is not in the system's time zone database (use an IANA name such as Europe/Berlin)")]
+    UnknownTimeZone { zone: String },
     #[error(
         "{{{{random:{spec}}}}} is malformed (random:hex:16, random:alnum:24, or random:A|B|C)"
     )]
@@ -1158,6 +1160,7 @@ impl TemplateError {
             Self::InvalidDateFormat { .. } => "unsupported date format",
             Self::InvalidCapture => "invalid capture variable",
             Self::UnknownCapture { .. } => "capture variable names no regex group",
+            Self::UnknownTimeZone { .. } => "unknown time zone",
             Self::InvalidRandom { .. } => "malformed random variable",
             Self::Unclosed { .. } => "unclosed template variable",
             Self::EmptyVariable { .. } => "empty template variable",
@@ -1524,6 +1527,14 @@ enum Variable {
         offset: i64,
         format: String,
     },
+    /// `date@ZONE`, `datetime+1d@ZONE:FORMAT`: a UTC clock base shown in an
+    /// IANA time zone from the system's tz database.
+    ZonedClock {
+        base: String,
+        offset: i64,
+        zone: jiff::tz::TimeZone,
+        format: Option<String>,
+    },
     Username,
     Hostname,
     UnixTimestamp,
@@ -1664,6 +1675,21 @@ fn parse_variable(name: &str) -> Result<Variable, TemplateError> {
         other if other.starts_with("random:") => {
             Variable::Random(other["random:".len()..].to_owned())
         }
+        other if zoned_clock_spec(other).is_some() => {
+            let (base, offset, zone, format) = zoned_clock_spec(other).expect("checked");
+            if !matches!(base, "date" | "time" | "datetime") {
+                // `local_` already names a zone: the system's.
+                return Err(TemplateError::UnknownVariable {
+                    name: other.to_owned(),
+                });
+            }
+            Variable::ZonedClock {
+                base: base.to_owned(),
+                offset,
+                zone: time_zone(zone)?,
+                format: format.map(str::to_owned),
+            }
+        }
         other if formatted_clock_spec(other).is_some() => {
             let (base, offset, format) = formatted_clock_spec(other).expect("checked");
             Variable::FormattedClock {
@@ -1747,6 +1773,27 @@ fn evaluate<'a>(
                 i64::try_from(timestamp).map_err(|_| overflow())?,
                 utc_offset,
             )?)
+        }
+        Variable::ZonedClock {
+            base,
+            offset,
+            zone,
+            format,
+        } => {
+            let timestamp = context
+                .unix_timestamp
+                .checked_add_signed(*offset)
+                .ok_or_else(overflow)?;
+            let signed = i64::try_from(timestamp).map_err(|_| overflow())?;
+            let instant = jiff::Timestamp::from_second(signed).map_err(|_| overflow())?;
+            let utc_offset = i64::from(zone.to_offset(instant).seconds());
+            RenderValue::owned(match format {
+                Some(format) => {
+                    crate::template_dynamic::format_date(format, signed, Some(utc_offset))?
+                }
+                None => format_clock_with_offset(base, timestamp, Some(utc_offset))
+                    .ok_or_else(overflow)?,
+            })
         }
         Variable::Username => RenderValue::Borrowed(context.username.as_str()),
         Variable::Hostname => RenderValue::Borrowed(context.hostname.as_str()),
@@ -2066,6 +2113,35 @@ fn formatted_clock_spec(name: &str) -> Option<(&str, i64, &str)> {
         "date" | "time" | "datetime" | "local_date" | "local_time" | "local_datetime"
     )
     .then_some((base, offset, format))
+}
+
+/// A zoned clock variable, `date@ZONE`, `date+1d@ZONE` or `date@ZONE:FORMAT`:
+/// its base name, offset in seconds, zone name, and format. The zone comes
+/// after the offset because zone names contain `-` and `+` (`Etc/GMT-5`).
+fn zoned_clock_spec(name: &str) -> Option<(&str, i64, &str, Option<&str>)> {
+    let (spec, format) = match name.split_once(':') {
+        Some((spec, format)) => (spec, Some(format)),
+        None => (name, None),
+    };
+    let (clock, zone) = spec.split_once('@')?;
+    let clock = clock.trim();
+    let (base, offset) = parse_offset_variable(clock).unwrap_or((clock, 0));
+    is_clock_base(base).then_some((base, offset, zone.trim(), format))
+}
+
+/// An IANA time zone from the system's tz database (`/usr/share/zoneinfo`),
+/// read when the template is validated, so a misspelled or missing zone is
+/// an error before the snippet is ever typed.
+fn time_zone(name: &str) -> Result<jiff::tz::TimeZone, TemplateError> {
+    let unknown = || TemplateError::UnknownTimeZone {
+        zone: name.to_owned(),
+    };
+    // `Etc/Unknown` is jiff's placeholder, not a zone; POSIX TZ strings and
+    // fixed offsets are not IANA names either.
+    if name.is_empty() || name.eq_ignore_ascii_case("Etc/Unknown") {
+        return Err(unknown());
+    }
+    jiff::tz::db().get(name).map_err(|_| unknown())
 }
 
 /// Parses a variable name of the form `<base><sign><magnitude><unit>` (e.g.
@@ -2697,6 +2773,96 @@ mod tests {
         assert_eq!(
             render_template("{{datetime}}", &context).unwrap(),
             "2024-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn zoned_clocks_use_the_zone_offset_at_that_instant() {
+        // 2024-07-01T12:00:00Z: summer time in New York and Berlin.
+        let summer = TemplateContext {
+            unix_timestamp: 1_719_835_200,
+            ..TemplateContext::default()
+        };
+        let render =
+            |template: &str, context: &TemplateContext| render_template(template, context).unwrap();
+        assert_eq!(
+            render("{{datetime@America/New_York}}", &summer),
+            "2024-07-01T08:00:00-04:00"
+        );
+        assert_eq!(render("{{time@Europe/Berlin}}", &summer), "14:00:00");
+        assert_eq!(
+            render("{{datetime@UTC}}", &summer),
+            "2024-07-01T12:00:00+00:00"
+        );
+        // A zone with a half-hour offset, and a date that differs from UTC's.
+        assert_eq!(
+            render("{{datetime@Asia/Kolkata}}", &summer),
+            "2024-07-01T17:30:00+05:30"
+        );
+        assert_eq!(
+            render(
+                "{{date@Pacific/Kiritimati}}",
+                &TemplateContext {
+                    unix_timestamp: 1_719_835_200 + 11 * 3_600,
+                    ..TemplateContext::default()
+                }
+            ),
+            "2024-07-02"
+        );
+        // An offset across a DST change takes the offset of the target day.
+        let winter = TemplateContext {
+            unix_timestamp: 1_704_110_400, // 2024-01-01T12:00:00Z
+            ..TemplateContext::default()
+        };
+        assert_eq!(render("{{time@America/New_York}}", &winter), "07:00:00");
+        assert_eq!(
+            render("{{time+182d@America/New_York}}", &winter),
+            "08:00:00"
+        );
+        // Zone names with `-` keep working, and so do formats.
+        assert_eq!(
+            render("{{time@America/Port-au-Prince}}", &winter),
+            "07:00:00"
+        );
+        assert_eq!(render("{{date@Europe/Berlin:%H:%M}}", &summer), "14:00");
+        assert_eq!(
+            render("{{date+1d@Asia/Tokyo:%Y-%m-%d}}", &summer),
+            "2024-07-02"
+        );
+    }
+
+    #[test]
+    fn unknown_or_misplaced_zones_are_errors() {
+        let context = TemplateContext::default();
+        for template in [
+            "{{date@Mars/Olympus_Mons}}",
+            "{{date@}}",
+            "{{date@Etc/Unknown}}",
+            "{{date@../../etc/passwd}}",
+        ] {
+            let error = render_template(template, &context).unwrap_err();
+            assert!(
+                matches!(error, TemplateError::UnknownTimeZone { .. }),
+                "{template}: {error:?}"
+            );
+            assert_eq!(error.safe_summary(), "unknown time zone");
+        }
+        // `local_` already means the system zone.
+        assert!(matches!(
+            render_template("{{local_date@UTC}}", &context),
+            Err(TemplateError::UnknownVariable { .. })
+        ));
+        // `@` inside a format is not a zone.
+        assert_eq!(
+            render_template(
+                "{{date:%Y@x}}",
+                &TemplateContext {
+                    unix_timestamp: 0,
+                    ..TemplateContext::default()
+                }
+            )
+            .unwrap(),
+            "1970@x"
         );
     }
 
