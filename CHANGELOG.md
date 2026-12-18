@@ -10,6 +10,15 @@ All notable changes to WayExpand are documented here.
   and a stale press ends the trigger being typed. The new status counter
   `evdev_stale_key_events_total` (status schema 46) and `wayexpand debug`
   report them. Keyboards that refuse the monotonic clock are not judged.
+- Compositor detection asks which process serves the session's Wayland
+  display (the socket's kernel peer credentials) before trusting another
+  compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc
+  owns this display, so a nested session no longer follows its parent labwc
+  (WE-1217-02). With no desktop metadata, KWin or GNOME Shell is chosen only
+  if it serves this display; the IBus service used to take whichever of the
+  two answered first (WE-1217-01). `Compositor::resolve` reports why a
+  session is unresolved: missing metadata, conflicting endpoints, or an
+  endpoint it could not confirm.
 - niri: the last focus check before non-atomic output reads the window and
   overview state from one event-stream snapshot and refuses an incomplete or
   ambiguous one; separate requests could straddle a focus change.
@@ -34,7 +43,18 @@ All notable changes to WayExpand are documented here.
   niri's types into the compositor hosting it: niri 26.04 does not pass
   virtual keyboards through the input-method grab (WE-1216-02). That typist
   supports other XKB layouts, AltGr and dead keys, and `--layout` runs
-  German, French and layout-switch capture scenarios (WE-1216-13).
+  German, French and layout-switch capture scenarios (WE-1216-13). Sway and
+  labwc run the same scenarios with `--layout` (WE-1216-20).
+- A trigger may contain a character typed with a dead key or Compose sequence,
+  such as `;rêve`, on the input-method route; composing used to discard the
+  trigger typed so far (WE-1216-15). A cancelled sequence's leftover text
+  ends the trigger instead of completing it, and a focus change discards the
+  sequence (WE-1217-03). Composed text typed right behind a key still being
+  passed through now reaches the application after that key, not before it
+  (WE-1217-04).
+- A dead key typed with AltGr or Shift (`~` on many layouts) composes when the
+  modifier is released before the next letter; releasing AltGr used to cancel
+  it, and Shift could stay held in the application.
 
 - An unattended GNOME setup finish requires a complete preflight report
   (WX-1213-24). The checks a GNOME report contains, and what an unattended

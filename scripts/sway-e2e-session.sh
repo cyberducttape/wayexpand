@@ -74,6 +74,11 @@ fi
 trap end_case EXIT
 trap 'exit 1' INT TERM
 
+if [ -n "${E2E_LAYOUT:-}" ]; then
+    run_client_keymap_layout_scenarios
+    exit 0
+fi
+
 if [ "$e2e_input_source" = input-method ]; then
     run_backend_conformance_suite input-method app-filter-follows-focus layer-shell-focus-identity \
         focus-transition-stress
