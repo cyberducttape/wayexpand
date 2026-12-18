@@ -1678,6 +1678,8 @@ fn run_live(seconds: u64, json: bool) -> Result<()> {
         initial_daemon.as_ref(),
         "evdev_layout_unavailable_key_events_total",
     );
+    let mut last_evdev_stale =
+        status_counter(initial_daemon.as_ref(), "evdev_stale_key_events_total");
     emit(
         json,
         started,
@@ -1764,6 +1766,19 @@ fn run_live(seconds: u64, json: bool) -> Result<()> {
             );
         }
         last_evdev_layout_unavailable = layout_unavailable;
+        let stale = status_counter(daemon.as_ref(), "evdev_stale_key_events_total");
+        if stale > last_evdev_stale {
+            emit(
+                json,
+                started,
+                "evdev_capture",
+                &format!(
+                    "{} key event(s) were read more than a second after they were pressed and not matched",
+                    stale - last_evdev_stale
+                ),
+            );
+        }
+        last_evdev_stale = stale;
         if keys < last_keys {
             emit(
                 json,

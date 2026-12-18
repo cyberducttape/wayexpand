@@ -963,6 +963,12 @@ fn collect_preview_dependencies(
             continue;
         }
         let clock = name.split(':').next().unwrap_or(name);
+        if clock.contains('@') {
+            // A zoned clock: its day and hour follow another zone's
+            // changes, so refresh it as often as a clock with seconds.
+            dependencies.second = true;
+            continue;
+        }
         let base = clock
             .find(['+', '-'])
             .map_or(clock, |offset| &clock[..offset]);

@@ -14,6 +14,7 @@ others must be enabled explicitly and can be disabled by organization policy.
 | `{{date}}`, `{{time}}`, `{{datetime}}` | Current UTC date (`YYYY-MM-DD`), time (`HH:MM:SS`), or both (ISO 8601, ending in `Z`) |
 | `{{local_date}}`, `{{local_time}}`, `{{local_datetime}}` | The same in the system time zone; `local_datetime` ends with the UTC offset, for example `2026-10-11T09:30:00-06:00` |
 | `{{date+3d}}`, `{{time-90m}}`, `{{local_datetime+1w}}` | Any of the above with an offset in `m`, `h`, `d`, or `w` |
+| `{{datetime@America/Denver}}`, `{{time+1d@Asia/Tokyo}}` | `date`, `time` or `datetime` in a named time zone (below) |
 | `{{unix_timestamp}}` | Seconds since 1970-01-01 UTC |
 | `{{username}}`, `{{hostname}}` | The login name and the machine's host name |
 | `{{newline}}`, `{{tab}}` | A line break or a tab |
@@ -21,6 +22,7 @@ others must be enabled explicitly and can be disabled by organization policy.
 | `{{date:FORMAT}}`, `{{local_date+1d:FORMAT}}` | Any clock variable, with or without an offset, in your own format (below) |
 | `{{uuid}}` | A new random UUID (version 4) each time |
 | `{{uuid:NAME}}` | One random UUID per name, repeated wherever the name appears in the same expansion |
+| `{{capture:NAME}}` | The text a named group of the snippet's regex trigger matched (see `match_mode = "regex"` in [OPERATIONS.md](OPERATIONS.md)); empty for a group that took no part |
 | `{{random:KIND:LENGTH}}` | LENGTH random characters (1–256) of a KIND: `hex`, `digits`, `lower` (a–z, 0–9), `alpha`, `alnum`, or `password` |
 | `{{random:A\|B\|C}}` | One of 2–32 options, picked at random |
 
@@ -43,6 +45,32 @@ replacement = "Due {{local_date+1w:%a %b %-d}}"      # Due Fri Oct 16
 trigger = ":ts"
 replacement = "{{local_datetime:%F %H:%M %:z}}"     # 2026-10-09 08:05 -06:00
 ```
+
+### Time zones
+
+Add `@` and an IANA time zone name to `date`, `time` or `datetime`, after
+any offset and before any format. Daylight saving time is applied for the
+moment shown, so `{{time+182d@America/New_York}}` uses the offset of that
+day:
+
+```toml
+[[expansion]]
+trigger = ":utc"
+replacement = "{{datetime@UTC:%F %H:%M:%S}} UTC"    # 2026-10-09 14:05:00 UTC
+
+[[expansion]]
+trigger = ":denver"
+replacement = "{{datetime@America/Denver:%F %H:%M %:z}}"  # 2026-10-09 08:05 -06:00
+
+[[expansion]]
+trigger = ":tokyo-tomorrow"
+replacement = "{{date+1d@Asia/Tokyo}}"
+```
+
+Zones come from the system's time zone database (`/usr/share/zoneinfo`,
+the `tzdata` package), so they follow its updates. A misspelled or missing
+zone is a validation error before the snippet is ever typed. `local_` names
+already mean the system zone and take no `@`.
 
 | Code | Meaning | Code | Meaning |
 | --- | --- | --- | --- |

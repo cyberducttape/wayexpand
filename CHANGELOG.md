@@ -12,6 +12,36 @@ All notable changes to WayExpand are documented here.
   Triggers stay unique across groups, so enabling one can never invalidate
   the library, and content packs cannot switch groups off. The GUI editor
   has a Group field.
+- Regex triggers: with `match_mode = "regex"`, the trigger is a regular
+  expression matched against the end of what was typed, and its named
+  groups fill `{{capture:NAME}}` in the replacement (SE-005). Matching is
+  linear-time and runs only when no literal trigger completes; a match that
+  may begin in evicted text, or that several regex triggers share, fails
+  closed. Patterns are bounded (64 per
+  library, 512 bytes, 256 KiB compiled), and regex snippets stay static: no
+  aliases, case propagation, commands or forms. The GUI editor, the TUI and
+  `wayexpand set-mode` know the new mode.
+- Wayfire: `wayexpand setup` offers to turn on the two settings WayExpand
+  needs under `[workarounds]` in the `wayfire.ini` Wayfire loaded
+  (`enable_input_method_v2` and `keep_last_toplevel_activated = false`)
+  (WX-1216-07). It changes the file only after you agree, at an interactive
+  terminal, backs it up to `wayfire.ini.bak` first, changes only the values
+  and lines it needs (line endings, comments and spacing are kept), does not
+  overwrite a file edited meanwhile, and leaves a symbolic link alone with
+  instructions. Nothing is offered when you choose a route that does not use
+  the input method, and a non-interactive setup only prints the lines.
+- evdev capture asks the kernel for `CLOCK_BOOTTIME` key timestamps, which
+  keep counting through suspend, and does not match a key read more than a
+  second after it was pressed, as after the daemon was stalled or the system
+  resumed. Such a key still updates modifier state, and a stale press or
+  autorepeat ends the trigger being typed, since the application received it.
+  The new status counter `evdev_stale_key_events_total` (status schema 46)
+  and `wayexpand debug` report them. Keyboards that refuse the clock are not
+  judged.
+- Date variables take an IANA time zone: `{{datetime@America/Denver}}`,
+  `{{time+1d@Asia/Tokyo}}`, `{{date@Europe/Berlin:%H:%M}}` (SE-009). Zones
+  come from the system tz database (`tzdata`, now a recommended package and a
+  build dependency for the tests); an unknown zone is a validation error.
 - Compositor detection asks which process serves the session's Wayland
   display (the socket's kernel peer credentials) before trusting another
   compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc
@@ -32,6 +62,8 @@ All notable changes to WayExpand are documented here.
   a nested session with inherited compositor variables no longer follows its
   parent's windows (WE-1216-17). IBus checks use the shared desktop-name
   parser (WE-1216-16).
+- niri focus checks reject a window list with a malformed or duplicate record,
+  and malformed focus events, instead of skipping them (WX-1216-01).
 - Window-tracker discovery names the Sway, Hyprland, niri, COSMIC, labwc and
   Wayfire trackers; it used to say only KDE and GNOME had one.
 - The uinput route honours the configured layout fallback it is given on

@@ -865,6 +865,12 @@ impl GuiApp {
                                     MatchMode::WordBoundary,
                                     strings.word_boundary(),
                                 );
+                                ui.radio_value(
+                                    &mut draft.match_mode,
+                                    MatchMode::Regex,
+                                    strings.regex_mode(),
+                                )
+                                .on_hover_text(strings.regex_mode_tooltip());
                                 ui.separator();
                                 ui.checkbox(&mut draft.propagate_case, strings.propagate_case())
                                     .on_hover_text(strings.propagate_case_tooltip());

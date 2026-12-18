@@ -164,7 +164,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     command("stats", Snippets, "Your usage: expansions, keystrokes saved, unused snippets", &["stats [--json] [--days N] [--clear] [config]"]),
     command("group", Snippets, "Switch groups of snippets on and off", &["group list [--json] [config]", "group enable|disable|toggle <name> [config]"]).advanced(),
     command("set-enabled", Snippets, "Turn a snippet on or off", &["set-enabled <trigger> <on|off> [config]"]).advanced(),
-    command("set-mode", Snippets, "Expand immediately or only at a word boundary", &["set-mode <trigger> <immediate|word-boundary> [config]"]).advanced(),
+    command("set-mode", Snippets, "Expand immediately, at a word boundary, or on a regex match", &["set-mode <trigger> <immediate|word-boundary|regex> [config]"]).advanced(),
     command("test", Snippets, "Show what typed text would expand to", &["test <text> [--json] [config]"]).advanced(),
     command("preview", Snippets, "Preview a snippet's replacement", &["preview <trigger> [--preview-app APP] [--json] [config]"]).advanced(),
     command("test-hotkey", Snippets, "Resolve a hotkey without running it", &["test-hotkey <chord> [--json] [config]"]).advanced(),

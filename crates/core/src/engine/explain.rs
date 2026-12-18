@@ -246,6 +246,13 @@ impl ExpansionEngine {
                 "word boundary: fires when a space or punctuation follows, and the character \
                  before the trigger must not be a letter or digit",
             ),
+            // Regex triggers are not in the literal trie, so the lookup
+            // above never selects one.
+            MatchMode::Regex => explanation.push(
+                "match mode",
+                CheckStatus::Info,
+                "regex: fires as soon as the pattern matches the end of what was typed",
+            ),
         }
 
         self.explain_app_filter(&mut explanation, index);

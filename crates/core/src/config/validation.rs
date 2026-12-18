@@ -126,6 +126,8 @@ impl Config {
             snippets: metadata.snippets,
             undo_chord: metadata.undo_chord,
             hotkeys: metadata.hotkeys,
+            regex_triggers: crate::regex_trigger::RegexTriggers::new(metadata.regex_triggers)
+                .map(Arc::new),
         })
     }
 
@@ -313,6 +315,7 @@ impl Config {
         let mut validated_form_fields = Vec::with_capacity(self.expansion.len());
         let mut template_variables = Vec::with_capacity(self.expansion.len());
         let mut compiled_templates = Vec::with_capacity(self.expansion.len());
+        let mut regex_triggers = Vec::new();
         for (index, expansion) in self.expansion.iter().enumerate() {
             if expansion.delivery == crate::ExpansionDelivery::GenerateOnly
                 && expansion.command.is_some()
@@ -344,7 +347,10 @@ impl Config {
                 });
             }
             let mut trigger_length = expansion.trigger.chars().count();
-            if trigger_length > MAX_TRIGGER_CHARS {
+            if expansion.is_regex() {
+                // The pattern has its own byte limit, checked when compiled.
+                trigger_length = 0;
+            } else if trigger_length > MAX_TRIGGER_CHARS {
                 return Err(ConfigError::TriggerTooLong {
                     index,
                     length: trigger_length,
@@ -516,6 +522,50 @@ impl Config {
                     .map_err(|source| ConfigError::InvalidTemplate { index, source })?;
                 (!fields.is_empty()).then(|| Arc::new(fields))
             };
+            let captures = crate::capture_variables(&expansion.replacement);
+            if expansion.is_regex() {
+                let invalid = |reason| ConfigError::InvalidRegexTrigger { index, reason };
+                // A regex trigger types its replacement the moment it
+                // matches, from text only it saw: keep it to static text.
+                if !expansion.aliases.is_empty() {
+                    return Err(invalid("regex triggers take no aliases"));
+                }
+                if expansion.propagate_case {
+                    return Err(invalid("regex triggers do not support propagate_case"));
+                }
+                if expansion.command.is_some() {
+                    return Err(invalid("regex triggers cannot run commands"));
+                }
+                if parsed_form_fields.is_some() {
+                    return Err(invalid("regex triggers cannot open forms"));
+                }
+                let regex = crate::regex_trigger::compile(&expansion.trigger).map_err(invalid)?;
+                let names: Vec<&str> = crate::regex_trigger::capture_names(&regex).collect();
+                if let Some(name) = captures.iter().find(|name| !names.contains(name)) {
+                    return Err(ConfigError::InvalidTemplate {
+                        index,
+                        source: TemplateError::UnknownCapture {
+                            name: (*name).to_owned(),
+                        },
+                    });
+                }
+                if expansion.is_keyboard_matchable() {
+                    if regex_triggers.len() >= crate::limits::MAX_REGEX_TRIGGERS {
+                        return Err(ConfigError::TooManyRegexTriggers {
+                            count: regex_triggers.len() + 1,
+                            maximum: crate::limits::MAX_REGEX_TRIGGERS,
+                        });
+                    }
+                    regex_triggers.push((index, regex));
+                }
+            } else if let Some(name) = captures.first() {
+                return Err(ConfigError::InvalidTemplate {
+                    index,
+                    source: TemplateError::UnknownCapture {
+                        name: (*name).to_owned(),
+                    },
+                });
+            }
             validated_form_fields.push(parsed_form_fields);
             if expansion.is_keyboard_matchable() {
                 total_trigger_chars = total_trigger_chars.saturating_add(trigger_length);
@@ -543,7 +593,7 @@ impl Config {
             .expansion
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.is_keyboard_matchable())
+            .filter(|(_, entry)| entry.is_keyboard_matchable() && !entry.is_regex())
             .flat_map(|(index, entry)| {
                 entry
                     .effective_triggers()
@@ -584,6 +634,7 @@ impl Config {
         // enabled snippet, so switching a group on can never make the
         // library invalid. Only the matcher leaves switched-off groups out.
         enabled.retain(|(index, _)| self.group_enabled(&self.expansion[*index].group));
+        regex_triggers.retain(|(index, _)| self.group_enabled(&self.expansion[*index].group));
 
         // Validate organization policies
         if self.organization.max_replacement_size > 0
@@ -640,6 +691,7 @@ impl Config {
             template_dependencies,
             undo_chord,
             hotkeys: parsed_hotkeys,
+            regex_triggers,
         })
     }
 

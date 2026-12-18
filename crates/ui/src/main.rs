@@ -270,14 +270,24 @@ impl App {
         };
         let previous = self.config.clone();
         let mode = &mut self.config.expansion[index].match_mode;
-        *mode = match *mode {
-            wayexpand_core::MatchMode::Immediate => wayexpand_core::MatchMode::WordBoundary,
-            wayexpand_core::MatchMode::WordBoundary => wayexpand_core::MatchMode::Immediate,
+        let (next, label) = match *mode {
+            wayexpand_core::MatchMode::Immediate => {
+                (wayexpand_core::MatchMode::WordBoundary, "Word-boundary")
+            }
+            wayexpand_core::MatchMode::WordBoundary => {
+                (wayexpand_core::MatchMode::Immediate, "Immediate")
+            }
+            wayexpand_core::MatchMode::Regex => {
+                // Its trigger is a pattern; as literal text it would
+                // expand on the pattern's own characters.
+                self.say(
+                    Tone::Warning,
+                    "Regex triggers keep their mode; edit the file to change it".into(),
+                );
+                return;
+            }
         };
-        let label = match self.config.expansion[index].match_mode {
-            wayexpand_core::MatchMode::Immediate => "Immediate",
-            wayexpand_core::MatchMode::WordBoundary => "Word-boundary",
-        };
+        *mode = next;
         match self.save_current() {
             Ok(()) => {
                 self.say(

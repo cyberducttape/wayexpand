@@ -180,8 +180,9 @@ atomically. Snippets keep their own enabled state.
 .B set-enabled TRIGGER on|off [CONFIG]
 Enable or disable an expansion and save the configuration atomically.
 .TP
-.B set-mode TRIGGER immediate|word-boundary [CONFIG]
+.B set-mode TRIGGER immediate|word-boundary|regex [CONFIG]
 Set an expansion's matching mode and save the configuration atomically.
+With regex, the trigger is read as a regular expression.
 .TP
 .B reload|pause|resume|stop [--json]
 Control a running daemon.
