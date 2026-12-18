@@ -12,7 +12,8 @@ Build-Depends:
     libwayland-dev,
     libxkbcommon-dev,
     git <!nocheck>,
-    libx11-data <!nocheck>
+    libx11-data <!nocheck>,
+    tzdata <!nocheck>
 
 Package: wayexpand
 Architecture: any
@@ -23,7 +24,8 @@ Depends:
     libxkbcommon0
 Recommends:
     ibus,
-    pkexec
+    pkexec,
+    tzdata
 Description: Wayland-native text expander for Linux
  WayExpand is a privacy-first text expander designed for Wayland desktop
  environments. Type a short trigger like ;;hello and it automatically

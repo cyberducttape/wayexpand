@@ -221,6 +221,7 @@ fn setting_fields_from_non_defaults(settings: &crate::Settings) -> BTreeSet<Stri
         raw_capture_fallback_enabled,
         terminal_paste,
         refusal_notifications,
+        disabled_groups,
     );
     fields
 }
@@ -326,6 +327,9 @@ fn resolve_setting_candidates(
     resolve_field!(terminal_paste_allow_clipboard_loss, non_pack_sources);
     resolve_field!(terminal_paste_allow_multiline_typing, non_pack_sources);
     resolve_field!(refusal_notifications, all_sources);
+    // Which groups are on is the user's choice; a pack cannot switch off
+    // another layer's snippets.
+    resolve_field!(disabled_groups, non_pack_sources);
 
     for field in [
         "max_buffer_chars",
@@ -347,6 +351,7 @@ fn resolve_setting_candidates(
         "terminal_paste_allow_clipboard_loss",
         "terminal_paste_allow_multiline_typing",
         "refusal_notifications",
+        "disabled_groups",
     ] {
         sources
             .entry(field.to_owned())
@@ -2004,6 +2009,29 @@ replacement = "third"
             resolve_setting_candidates(&[candidate], &OrganizationPolicy::default());
         assert!(settings.raw_capture_apps.is_empty());
         assert!(!settings.raw_capture_fallback_enabled);
+    }
+
+    #[test]
+    fn content_packs_cannot_switch_groups_off_but_users_can() {
+        let candidate = |layer: &str| SettingCandidate {
+            settings: crate::Settings {
+                disabled_groups: vec!["work".into()],
+                ..crate::Settings::default()
+            },
+            provenance: Provenance {
+                file: "settings.toml".into(),
+                layer: layer.into(),
+            },
+            fields: BTreeSet::from(["disabled_groups".into()]),
+        };
+        let (settings, _) = resolve_setting_candidates(
+            &[candidate("pack:approved")],
+            &OrganizationPolicy::default(),
+        );
+        assert!(settings.disabled_groups.is_empty());
+        let (settings, _) =
+            resolve_setting_candidates(&[candidate("user")], &OrganizationPolicy::default());
+        assert_eq!(settings.disabled_groups, ["work"]);
     }
 
     #[test]

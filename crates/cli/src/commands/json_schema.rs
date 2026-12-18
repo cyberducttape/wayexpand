@@ -63,7 +63,7 @@ fn object(description: &str, properties: Vec<(&str, Value)>, required: &[&str]) 
     value
 }
 
-pub(crate) const MATCH_MODES: &[&str] = &["immediate", "word-boundary"];
+pub(crate) const MATCH_MODES: &[&str] = &["immediate", "word-boundary", "regex"];
 pub(crate) const DELIVERIES: &[&str] = &["insert", "generate_only"];
 pub(crate) const FONT_SCALES: &[&str] = &["small", "normal", "large", "extra-large", "huge"];
 pub(crate) const CLIPBOARD_MODES: &[&str] = &["prefetch", "fresh", "disabled"];
@@ -180,6 +180,10 @@ fn expansion() -> Value {
                 json!({ "type": "string", "maxLength": limits::MAX_CATEGORY_CHARS, "description": "Group shown in the library." }),
             ),
             (
+                "group",
+                json!({ "type": "string", "maxLength": limits::MAX_GROUP_CHARS, "description": "Snippet group; list it in `disabled_groups` to switch the whole group off." }),
+            ),
+            (
                 "app_filter",
                 strings(
                     "Apps where the snippet may expand: exact app IDs, or `app_id_exact:`, `app_id_glob:`, `title_contains:`. Empty means everywhere; with no known window a filtered snippet never expands.",
@@ -189,7 +193,7 @@ fn expansion() -> Value {
             (
                 "match_mode",
                 one_of(
-                    "`immediate` expands on the last trigger character; `word-boundary` waits for a boundary and refuses inside words.",
+                    "`immediate` expands on the last trigger character; `word-boundary` waits for a boundary and refuses inside words; `regex` treats the trigger as a pattern whose named groups the replacement reads with `{{capture:NAME}}`.",
                     MATCH_MODES,
                     "immediate",
                 ),
@@ -236,6 +240,10 @@ fn settings() -> Value {
             (
                 "undo_chord",
                 string("Chord that reverts the last expansion right after it, for example `Ctrl+Z`; `off` disables it."),
+            ),
+            (
+                "disabled_groups",
+                strings("Snippet groups that are switched off.", Some(limits::MAX_DISABLED_GROUPS)),
             ),
             ("font_scale", one_of("Text size in the GUI.", FONT_SCALES, "normal")),
             (

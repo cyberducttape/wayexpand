@@ -149,6 +149,11 @@
           "description": "Disabled snippets never expand.",
           "type": "boolean"
         },
+        "group": {
+          "description": "Snippet group; list it in `disabled_groups` to switch the whole group off.",
+          "maxLength": 64,
+          "type": "string"
+        },
         "id": {
           "description": "Stable identity, independent of the trigger. Assigned automatically when missing.",
           "format": "uuid",
@@ -156,10 +161,11 @@
         },
         "match_mode": {
           "default": "immediate",
-          "description": "`immediate` expands on the last trigger character; `word-boundary` waits for a boundary and refuses inside words.",
+          "description": "`immediate` expands on the last trigger character; `word-boundary` waits for a boundary and refuses inside words; `regex` treats the trigger as a pattern whose named groups the replacement reads with `{{capture:NAME}}`.",
           "enum": [
             "immediate",
-            "word-boundary"
+            "word-boundary",
+            "regex"
           ]
         },
         "output_file": {
@@ -427,6 +433,14 @@
             "tracked-focus",
             "untracked-focus"
           ]
+        },
+        "disabled_groups": {
+          "description": "Snippet groups that are switched off.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 256,
+          "type": "array"
         },
         "fcitx5_direct_commit": {
           "default": false,

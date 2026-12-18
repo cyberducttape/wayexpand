@@ -2664,15 +2664,16 @@ pub(crate) fn set_enabled_command(mut args: Args) -> Result<()> {
 
 pub(crate) fn set_mode_command(mut args: Args) -> Result<()> {
     let trigger = args.next().ok_or_else(|| {
-        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]")
+        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary|regex> [config]")
     })?;
     let value = args.next().ok_or_else(|| {
-        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]")
+        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary|regex> [config]")
     })?;
     let mode = match value.as_str() {
         "immediate" => MatchMode::Immediate,
         "word-boundary" => MatchMode::WordBoundary,
-        _ => usage_bail!("match mode must be immediate or word-boundary, not {value:?}"),
+        "regex" => MatchMode::Regex,
+        _ => usage_bail!("match mode must be immediate, word-boundary or regex, not {value:?}"),
     };
     let path = args
         .next()
@@ -2680,7 +2681,7 @@ pub(crate) fn set_mode_command(mut args: Args) -> Result<()> {
         .transpose()?
         .unwrap_or_else(default_config_path);
     if args.next().is_some() {
-        usage_bail!("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]");
+        usage_bail!("usage: wayexpand set-mode <trigger> <immediate|word-boundary|regex> [config]");
     }
     let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
     let Some(mut expansion) = loaded
@@ -3369,4 +3370,120 @@ mod pack_install_tests {
         assert!(install_local_pack_at(&source, &inspection, false, false, None, &root).is_err());
         std::fs::remove_dir_all(base).unwrap();
     }
+}
+
+/// `wayexpand group list [--json] [config]` and
+/// `wayexpand group enable|disable|toggle NAME [config]`.
+pub(crate) fn group_command(mut args: Args) -> Result<()> {
+    const USAGE: &str =
+        "usage: wayexpand group list [--json] [config] | group enable|disable|toggle <name> [config]";
+    let action = args.next().ok_or_else(|| usage_error(USAGE))?;
+    let mut rest: Vec<String> = args.collect();
+    if action == "list" {
+        let json = take_json_flag(&mut rest);
+        if rest.len() > 1 {
+            usage_bail!("{USAGE}");
+        }
+        let path = rest
+            .pop()
+            .map(crate::args::config_path_arg)
+            .transpose()?
+            .unwrap_or_else(default_config_path);
+        let config = Config::load_read_only(&path)
+            .map_err(|error| config_load_error(&path, error))?
+            .config;
+        let mut groups: Vec<(String, usize, bool)> = config
+            .groups()
+            .into_iter()
+            .map(|(name, count)| {
+                let enabled = config.group_enabled(&name);
+                (name, count, enabled)
+            })
+            .collect();
+        // A switched-off group with no snippets left still matters: it
+        // would switch off snippets added to it later.
+        for name in &config.settings.disabled_groups {
+            if !groups.iter().any(|(group, _, _)| group == name) {
+                groups.push((name.clone(), 0, false));
+            }
+        }
+        if json {
+            let groups: Vec<_> = groups
+                .iter()
+                .map(|(name, count, enabled)| {
+                    serde_json::json!({ "name": name, "snippets": count, "enabled": enabled })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({ "schema": 1, "config": path.display().to_string(), "groups": groups })
+            );
+        } else if groups.is_empty() {
+            println!("No snippet groups. Give snippets a group with `group = \"NAME\"`.");
+        } else {
+            for (name, count, enabled) in &groups {
+                let noun = if *count == 1 { "snippet" } else { "snippets" };
+                println!(
+                    "{:<4} {name} ({count} {noun})",
+                    if *enabled { "on" } else { "off" }
+                );
+            }
+        }
+        return Ok(());
+    }
+    let wanted = match action.as_str() {
+        "enable" => Some(true),
+        "disable" => Some(false),
+        "toggle" => None,
+        _ => usage_bail!("{USAGE}"),
+    };
+    if rest.is_empty() || rest.len() > 2 {
+        usage_bail!("{USAGE}");
+    }
+    let name = rest.remove(0);
+    let path = rest
+        .pop()
+        .map(crate::args::config_path_arg)
+        .transpose()?
+        .unwrap_or_else(default_config_path);
+    let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
+    let config = &loaded.config;
+    let known = config.groups().iter().any(|(group, _)| *group == name)
+        || config.settings.disabled_groups.contains(&name);
+    if !known {
+        bail!("no snippet is in group {name:?} (see `wayexpand group list`)");
+    }
+    let enable = wanted.unwrap_or(!config.group_enabled(&name));
+    if config.group_enabled(&name) == enable {
+        println!(
+            "group {name} is already {}",
+            if enable { "on" } else { "off" }
+        );
+        return Ok(());
+    }
+    let mut disabled = config.settings.disabled_groups.clone();
+    disabled.retain(|group| *group != name);
+    if !enable {
+        disabled.push(name.clone());
+    }
+    let mutation = if disabled.is_empty() {
+        wayexpand_core::ConfigMutation::InheritSetting {
+            key: wayexpand_core::SettingKey::DisabledGroups,
+        }
+    } else {
+        wayexpand_core::ConfigMutation::SetSetting {
+            key: wayexpand_core::SettingKey::DisabledGroups,
+            value: toml::Value::Array(disabled.into_iter().map(toml::Value::String).collect()),
+        }
+    };
+    Config::apply_mutation_if_revision_matches(&path, &loaded.revision, mutation).map_err(
+        |error| {
+            config_error(format!(
+                "could not save configuration: {}",
+                error.safe_summary()
+            ))
+        },
+    )?;
+    println!("group {name} {}", if enable { "on" } else { "off" });
+    Ok(())
 }

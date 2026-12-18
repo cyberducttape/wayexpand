@@ -23,7 +23,10 @@ optdepends=(
     'jq: for the isolated certification harness'
     'wl-clipboard: for the certification harness clipboard scenarios'
     'polkit: for action-specific authorization of broker actions'
+    'tzdata: time zones in date variables'
 )
+# The tests read the system tz database.
+checkdepends=('tzdata')
 source=("https://github.com/cyberducttape/wayexpand/releases/download/1.3.7/wayexpand-1.3.7.tar.gz")
 sha256sums=('bb8ccf2ff063b794a5d32278784c10114b5ae24a98bfa636c8bbb7c7642911c9')
 conflicts=('wayexpand-git')

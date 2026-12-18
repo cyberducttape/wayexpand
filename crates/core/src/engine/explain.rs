@@ -178,6 +178,25 @@ impl ExpansionEngine {
             explanation.push("enabled", CheckStatus::Fail, "snippet is disabled");
         }
 
+        if !expansion.group.is_empty() {
+            if self.config.group_enabled(&expansion.group) {
+                explanation.push(
+                    "group",
+                    CheckStatus::Pass,
+                    format!("group {} is on", expansion.group),
+                );
+            } else {
+                explanation.push(
+                    "group",
+                    CheckStatus::Fail,
+                    format!(
+                        "group {group} is switched off (wayexpand group enable {group})",
+                        group = expansion.group
+                    ),
+                );
+            }
+        }
+
         if expansion.delivery == crate::ExpansionDelivery::GenerateOnly {
             explanation.push(
                 "delivery",
@@ -226,6 +245,13 @@ impl ExpansionEngine {
                 CheckStatus::Info,
                 "word boundary: fires when a space or punctuation follows, and the character \
                  before the trigger must not be a letter or digit",
+            ),
+            // Regex triggers are not in the literal trie, so the lookup
+            // above never selects one.
+            MatchMode::Regex => explanation.push(
+                "match mode",
+                CheckStatus::Info,
+                "regex: fires as soon as the pattern matches the end of what was typed",
             ),
         }
 

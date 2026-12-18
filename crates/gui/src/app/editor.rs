@@ -116,6 +116,7 @@ impl GuiApp {
             || draft.committed_aliases() != expansion.aliases
             || draft.description != expansion.description
             || draft.category != expansion.category
+            || draft.group.trim() != expansion.group
             || draft.replacement != expansion.replacement
             || draft.committed_tags() != expansion.tags
             || draft.committed_app_filter() != expansion.app_filter
@@ -753,6 +754,15 @@ impl GuiApp {
                         );
                     });
 
+                    form_row(ui, strings.snippet_group(), columns, |ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut draft.group)
+                                .margin(theme::FIELD_MARGIN)
+                                .hint_text(strings.snippet_group_hint())
+                                .desired_width(field_width),
+                        );
+                    });
+
                     form_row(ui, strings.output_file(), columns, |ui| {
                         ui.add(
                             TextEdit::singleline(&mut draft.output_file)
@@ -855,6 +865,12 @@ impl GuiApp {
                                     MatchMode::WordBoundary,
                                     strings.word_boundary(),
                                 );
+                                ui.radio_value(
+                                    &mut draft.match_mode,
+                                    MatchMode::Regex,
+                                    strings.regex_mode(),
+                                )
+                                .on_hover_text(strings.regex_mode_tooltip());
                                 ui.separator();
                                 ui.checkbox(&mut draft.propagate_case, strings.propagate_case())
                                     .on_hover_text(strings.propagate_case_tooltip());

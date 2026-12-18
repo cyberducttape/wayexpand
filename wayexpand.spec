@@ -15,10 +15,13 @@ BuildRequires:  pkg-config
 # composition tests read the XKB Compose tables libX11-common ships.
 BuildRequires:  git-core
 BuildRequires:  libX11-common
+# Time zone tests in %check read the system tz database.
+BuildRequires:  tzdata
 BuildRequires:  wayland-devel
 BuildRequires:  libxkbcommon-devel
 Recommends:     ibus
 Recommends:     polkit
+Recommends:     tzdata
 
 %description
 WayExpand is a local Wayland text expander with a graphical editor, CLI,

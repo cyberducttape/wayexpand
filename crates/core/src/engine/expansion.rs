@@ -472,9 +472,47 @@ impl ExpansionEngine {
         Some((config_index, suffix.raw_length))
     }
 
-    /// Whether the buffer, with `character` already appended, now ends in a
-    /// complete trigger that nothing can extend.
+    /// A literal trigger that settled on this keystroke, or else a regex
+    /// trigger matching the end of the buffer. A literal trigger that is
+    /// still waiting (a longer trigger or a word boundary could follow) does
+    /// not hold back a regex trigger that matches now.
     fn settled_match(&mut self) -> SettledMatch {
+        match self.settled_literal_match() {
+            SettledMatch::Continue => match self.regex_match() {
+                Some((config_index, length)) => SettledMatch::Take {
+                    config_index,
+                    length,
+                },
+                None => SettledMatch::Continue,
+            },
+            settled => settled,
+        }
+    }
+
+    /// The one regex trigger that matches a suffix of the buffer and may
+    /// fire here; none if several do. Its named groups are left in
+    /// `regex_captures` for the replacement to read.
+    fn regex_match(&mut self) -> Option<(usize, usize)> {
+        let triggers = std::sync::Arc::clone(self.validated.regex_triggers.as_ref()?);
+        let text = Zeroizing::new(self.buffer.iter().collect::<String>());
+        let found = triggers.find(&text, |config_index, start| {
+            let length = text[start..].chars().count();
+            // A match that begins at the oldest retained character might
+            // have begun earlier, in evicted text: fail closed, as
+            // word-boundary triggers do.
+            let may_begin_in_evicted_text = start == 0 && self.buffer_truncated;
+            !may_begin_in_evicted_text
+                && !self.suffix_is_restored_reservation(length)
+                && self.match_allowed(config_index, length)
+        })?;
+        let length = text[found.start..].chars().count();
+        self.regex_captures = std::sync::Arc::new(found.captures);
+        Some((found.config_index, length))
+    }
+
+    /// Whether the buffer, with `character` already appended, now ends in a
+    /// complete literal trigger that nothing can extend.
+    fn settled_literal_match(&mut self) -> SettledMatch {
         let Some(suffix) = self.find_match_suffix() else {
             return SettledMatch::Continue;
         };
@@ -784,7 +822,11 @@ impl ExpansionEngine {
                     config_index,
                     length,
                 } => {
-                    if let Some(output) = P::take(self, config_index, length, None) {
+                    let taken = P::take(self, config_index, length, None);
+                    // The replacement has rendered; captured text must not
+                    // outlive it.
+                    self.regex_captures = Default::default();
+                    if let Some(output) = taken {
                         let bytes = P::output_bytes(&output);
                         if result_bytes.saturating_add(bytes) > MAX_RESULT_BYTES_PER_EVENT {
                             self.discard_after_result_limit();
