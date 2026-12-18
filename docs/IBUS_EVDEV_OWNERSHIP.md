@@ -57,6 +57,15 @@ re-acquired the lock. Resets now carry a single-use challenge, issued by
 the daemon to the verified holder. Issuing a new challenge invalidates
 every earlier one, so a reset can never be replayed across acquisitions.
 
+Revision 10 (WE-1217-05): the production state machines exist
+(`wayexpand_core::ownership`, not connected), and they show a gap no
+revision closed. IBus receives keys over D-Bus and the release over the
+control socket, so a key the daemon matched can reach a stalled IBus engine
+after the release, and IBus would match it again. "IBus event boundary"
+describes the gap, what was tried, and why each candidate fails. **The
+handoff cannot be enabled, even experimentally, until it is closed.** The
+daemon's event floor is now exclusive.
+
 Revision 9: the simulator now exists (`crates/core/src/ownership_model.rs`)
 and found three things in revision 8's offer replies. A `never-held`
 refusal closes its epoch, so checking `closed` first answered a duplicate
@@ -725,14 +734,67 @@ lengthen that interval while it is unbroken; nothing can bridge a gap:
 4. **Queued input from an inactive interval stays ineligible.** The daemon
    keeps an *event floor*: the `CLOCK_MONOTONIC` time at which the current
    held interval began. A key event reaches the matcher only if its kernel
-   timestamp is at or after the floor and before `deadline − GUARD`, the
+   timestamp is strictly after the floor and before `deadline − GUARD`, the
    deadline in force when the event is *checked*. Events stamped while no
    epoch was held, or during an earlier epoch, are dropped however late
    they are read, and a renewal never moves the floor back.
 
+A key stamped in the same instant as the grant may already have been
+matched by IBus, so the floor itself is excluded.
+
 IBus applies the mirror rule: it does not send a renewal after its own
 clock passed the latest deadline it sent minus GUARD, and it treats any
 reply to such a renewal (were one sent by a stalled IBus) as non-proof.
+IBus has no mirror of rule 4, because its key events carry no timestamp;
+see the next section.
+
+### IBus event boundary (open, WE-1217-05)
+
+Rule 4 protects the daemon from keys that arrive late. Nothing protects
+IBus. Its keys travel compositor → application → ibus-daemon → engine,
+while the release travels over the control socket, and nothing orders the
+two paths. If the engine (or anything before it) is slow, a key the daemon
+matched during the lease can still be queued for the engine when the
+release arrives. The engine enters Owner and matches that key again: the
+same trigger expands twice. Clearing the matcher buffer on entry does not
+help when the whole trigger is still queued. The test
+`ownership::simulation::a_delayed_ibus_key_can_still_be_matched_twice`
+reproduces this with the production state machines, and fails once the gap
+is closed.
+
+What IBus needs is a boundary in its own key stream: a point after which
+no key the daemon could have matched can still arrive. Candidates
+examined:
+
+| Candidate | Why it does not close the gap |
+|---|---|
+| Timestamps, like rule 4 | `ProcessKeyEvent` carries keyval, keycode and modifiers, no time. Receipt time is not press time after a stall. |
+| A quiet period after the release | Measured on receipt, so a stalled engine sees no gap and then a burst of old keys. |
+| A D-Bus round trip to ibus-daemon after the release | Fences only the ibus-daemon → engine leg. Keys still inside the application, or between it and ibus-daemon, arrive after the reply. |
+| A round trip through the application (for example a surrounding-text request) | The application reads keys from its Wayland connection and the request from D-Bus; nothing orders the two. |
+| The next focus change after the release | Focus events and keys share the engine's connection, and ibus-daemon forwards only the focused context's keys, so this looked sound. But a focus event already queued before the release (a tab switch inside the leased window, which keeps the lease) can be handled after it, and re-arms IBus just before lease keys queued behind it. It also leaves IBus idle after the common "leave the terminal" path until a second focus change. |
+| The keys the daemon matched, sent with the release, aligned against what IBus receives | IBus receives a subsequence of the physical keys (compositor shortcuts never reach it), and keys pressed before the offer can arrive after it, so no start point is shared; the list is unbounded while renewals continue and is itself sensitive. |
+
+Directions still open:
+
+1. **GNOME's path.** On GNOME, the shell's own input method (a
+   `ClutterInputMethod`) passes keys to ibus-daemon, not the application. The key stream
+   then has a single producer that also orders focus changes, which may
+   allow a sound boundary there. To be checked against Mutter and IBus
+   source, and measured.
+2. **Compositor timestamps.** `wl_keyboard.key` carries a millisecond
+   timestamp, normally from `CLOCK_MONOTONIC`. If any IBus front end (or
+   an IBus extension) can pass it to the engine, rule 4 works for IBus too.
+3. **No return in the same context.** IBus never resumes matching in an
+   input context that a lease covered, only in contexts created or focused
+   after the release, accepting the stale-focus hole above only if it can
+   be shown not to occur for a given front end.
+
+Each needs a real-IBus experiment: stop the engine (`SIGSTOP`) during a
+lease, type a trigger, release, resume, and check that the trigger is not
+matched again. The randomized simulation must model delayed IBus delivery,
+including focus events queued before the release, before any rule is
+accepted.
 
 These are simulator invariants: no renewal is ever applied to an ended
 epoch, no epoch is held in two separate intervals, the matcher state is
@@ -1046,6 +1108,10 @@ None of these fields contain app IDs, window titles or text.
    policy).
 
 ## Open questions
+
+0. **IBus event boundary (blocker).** See "IBus event boundary". If no
+   sound boundary exists for a front end, the handoff stays unavailable
+   there.
 
 1. **TTL.** Is TTL = 1.5 s acceptable? A shorter TTL gives faster recovery
    but more renewal traffic. The renewal is one control-socket round trip
