@@ -16,11 +16,35 @@ pub(super) trait KeyboardDeviceAccess: Send {
     fn name(&self) -> Option<&str>;
     fn as_fd(&self) -> BorrowedFd<'_>;
     fn fetch_events(&mut self, events: &mut Vec<evdev::InputEvent>) -> std::io::Result<()>;
+    /// Whether this device stamps its events with `CLOCK_MONOTONIC`.
+    fn monotonic_timestamps(&self) -> bool {
+        false
+    }
 }
 
 pub struct KeyboardDevice {
     path: PathBuf,
     device: Device,
+    monotonic: bool,
+}
+
+/// Ask the kernel to stamp this descriptor's events with `CLOCK_MONOTONIC`
+/// (`EVIOCSCLOCKID`) instead of the wall clock, which can jump. The setting
+/// belongs to this open descriptor only. Returns whether the kernel agreed.
+fn use_monotonic_clock(device: &Device) -> bool {
+    use std::os::fd::AsRawFd;
+    // _IOW('E', 0xa0, int)
+    const EVIOCSCLOCKID: libc::c_ulong = 0x4004_45a0;
+    let clock: libc::c_int = libc::CLOCK_MONOTONIC;
+    // SAFETY: the descriptor is open for the lifetime of `device`, and the
+    // kernel reads one int from the pointer, which outlives the call.
+    unsafe {
+        libc::ioctl(
+            device.as_raw_fd(),
+            EVIOCSCLOCKID as _,
+            &clock as *const libc::c_int,
+        ) == 0
+    }
 }
 
 impl KeyboardDevice {
@@ -44,6 +68,10 @@ impl KeyboardDevice {
 }
 
 impl KeyboardDeviceAccess for KeyboardDevice {
+    fn monotonic_timestamps(&self) -> bool {
+        self.monotonic
+    }
+
     fn path(&self) -> &Path {
         KeyboardDevice::path(self)
     }
@@ -347,7 +375,20 @@ fn discover() -> Discovery {
             continue;
         }
         match device_seat(&path, selected_seat) {
-            SeatMembership::Selected => keyboards.push(KeyboardDevice { path, device }),
+            SeatMembership::Selected => {
+                let monotonic = use_monotonic_clock(&device);
+                if !monotonic {
+                    tracing::debug!(
+                        path = %path.display(),
+                        "keyboard does not accept monotonic event timestamps"
+                    );
+                }
+                keyboards.push(KeyboardDevice {
+                    path,
+                    device,
+                    monotonic,
+                });
+            }
             SeatMembership::Other => {}
             SeatMembership::Unknown => detection_incomplete = true,
         }

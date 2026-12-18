@@ -125,6 +125,8 @@ fn source_with_provider(provider: Box<dyn KeyboardLayoutProvider>) -> EvdevSourc
         layout_available: false,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -171,6 +173,111 @@ fn device_specific_layouts_translate_each_captured_keyboard_independently() {
         .contains(&InputEvent::TextChar('z')));
 }
 
+/// A keyboard whose events carry `CLOCK_MONOTONIC` stamps.
+struct MonotonicKeyboard(PathBuf, UnixStream);
+
+impl device::KeyboardDeviceAccess for MonotonicKeyboard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn name(&self) -> Option<&str> {
+        None
+    }
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.1.as_fd()
+    }
+
+    fn fetch_events(&mut self, output: &mut Vec<evdev::InputEvent>) -> std::io::Result<()> {
+        output.clear();
+        Ok(())
+    }
+
+    fn monotonic_timestamps(&self) -> bool {
+        true
+    }
+}
+
+const TEST_NOW_NS: u64 = 5_000_000_000;
+
+/// A key event stamped `age` before the test clock's now.
+fn key_pressed_ago(code: u16, value: i32, age: Duration) -> evdev::InputEvent {
+    let stamp = Duration::from_nanos(TEST_NOW_NS) - age;
+    let raw = libc::input_event {
+        time: libc::timeval {
+            tv_sec: stamp.as_secs() as libc::time_t,
+            tv_usec: libc::suseconds_t::from(stamp.subsec_micros() as i32),
+        },
+        type_: evdev::EventType::KEY.0,
+        code,
+        value,
+    };
+    evdev::InputEvent::from(raw)
+}
+
+fn stamped_source() -> EvdevSource {
+    let mut source = source_with_provider(Box::new(TestLayoutProvider));
+    let (reader, _writer) = UnixStream::pair().unwrap();
+    source.devices = vec![Box::new(MonotonicKeyboard(
+        PathBuf::from("/dev/input/event0"),
+        reader,
+    ))];
+    source.monotonic_now = || Some(TEST_NOW_NS);
+    source
+}
+
+#[test]
+fn a_key_read_long_after_it_was_pressed_is_not_matched() {
+    let mut source = stamped_source();
+    let fresh = Duration::from_millis(900);
+    source.translate(key_pressed_ago(30, 1, fresh));
+    source.translate(key_pressed_ago(30, 0, fresh));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('a')));
+
+    // Read after a stall: the trigger typed so far ends, nothing is matched.
+    let stale = Duration::from_millis(1100);
+    source.translate(key_pressed_ago(30, 1, stale));
+    assert!(source.keys_held(), "the key is still tracked as held");
+    source.translate(key_pressed_ago(30, 2, stale));
+    source.translate(key_pressed_ago(30, 0, stale));
+    assert_eq!(source.take_pending_events(), vec![InputEvent::Reset]);
+    assert!(!source.keys_held());
+    assert_eq!(source.input_diagnostics().stale_key_events_total, 3);
+}
+
+#[test]
+fn a_stale_modifier_still_counts_for_the_next_fresh_key() {
+    let mut source = stamped_source();
+    // Shift was pressed before a stall and is still down.
+    source.translate(key_pressed_ago(42, 1, Duration::from_secs(3)));
+    source.translate(key_pressed_ago(30, 1, Duration::ZERO));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('A')));
+}
+
+#[test]
+fn a_device_without_monotonic_stamps_is_never_judged_stale() {
+    let mut source = stamped_source();
+    // A wall-clock stamp is far ahead of the monotonic clock.
+    source.monotonic_now = || Some(1_000);
+    source.translate(key_pressed_ago(30, 1, Duration::ZERO));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('a')));
+    // A device that did not accept the clock request.
+    let mut source = source_with_provider(Box::new(TestLayoutProvider));
+    source.monotonic_now = || Some(TEST_NOW_NS);
+    source.translate(key_pressed_ago(30, 1, Duration::from_secs(4)));
+    assert!(source
+        .take_pending_events()
+        .contains(&InputEvent::TextChar('a')));
+    assert_eq!(source.input_diagnostics().stale_key_events_total, 0);
+}
+
 #[test]
 fn unavailable_layout_provider_fails_closed_but_tracks_physical_keys() {
     let mut source = source_with_provider(Box::new(UnavailableLayoutProvider));
@@ -181,6 +288,7 @@ fn unavailable_layout_provider_fails_closed_but_tracks_physical_keys() {
         EvdevInputDiagnostics {
             raw_key_events_total: 1,
             layout_unavailable_key_events_total: 1,
+            stale_key_events_total: 0,
         }
     );
     assert!(source.keys_held());
@@ -206,6 +314,7 @@ fn available_layout_counts_raw_keys_without_exposing_key_values() {
         EvdevInputDiagnostics {
             raw_key_events_total: 1,
             layout_unavailable_key_events_total: 0,
+            stale_key_events_total: 0,
         }
     );
     assert!(source
@@ -478,6 +587,8 @@ fn readable_fake_keyboard_events_are_processed_and_disconnect_resets_state() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -557,6 +668,8 @@ fn output_monitor_observes_physical_input_without_refreshing_devices() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -649,6 +762,8 @@ fn hotplug_test_source(directory: &std::path::Path) -> (EvdevSource, UnixStream)
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -738,6 +853,8 @@ fn topology_notification_interrupts_before_a_buffered_raw_event_slice() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: (0..MAX_RAW_EVENTS_PER_SLICE * 4)
             .map(|_| evdev::InputEvent::new(evdev::EventType::SYNCHRONIZATION.0, 0, 0))
@@ -782,6 +899,8 @@ fn buffered_key_activity_interrupts_before_raw_backlog_translation() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events,
         raw_event_cursor: 0,
@@ -829,6 +948,8 @@ fn output_monitor_detects_modifier_activity_without_matcher_input() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -876,6 +997,8 @@ fn oversized_device_batches_are_translated_in_bounded_slices_without_loss() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -939,6 +1062,8 @@ fn event_slice_budget_does_not_hide_input_waiting_on_another_device() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -978,6 +1103,8 @@ fn press(state: &mut State, code: u16) -> Option<InputEvent> {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -1032,6 +1159,8 @@ fn auto_repeat_forwards_text_without_a_hotkey_event() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -1061,6 +1190,8 @@ fn release_events_do_not_emit_text() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -1088,6 +1219,8 @@ fn held_keys_are_tracked_until_released() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -1128,6 +1261,8 @@ fn identical_keycodes_remain_held_across_devices() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -1184,6 +1319,8 @@ fn surviving_keyboard_modifiers_are_replayed_after_disconnect() {
             layout_available: true,
             raw_key_events_total: 0,
             layout_unavailable_key_events_total: 0,
+            stale_key_events_total: 0,
+            monotonic_now: || None,
             pending: VecDeque::new(),
             raw_events: Vec::new(),
             raw_event_cursor: 0,
@@ -1254,6 +1391,8 @@ fn quiet_period_rejects_already_queued_input() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::from([InputEvent::Text("a".into())]),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -1283,6 +1422,8 @@ fn auto_repeat_does_not_clear_the_held_key() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -1311,6 +1452,8 @@ fn disconnect_resets_held_keys_and_modifier_state() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -1349,6 +1492,8 @@ fn held_key_at_release_deadline_is_rejected() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -1375,6 +1520,8 @@ fn empty_device_set_is_not_treated_as_a_successful_poll() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,
@@ -1403,6 +1550,8 @@ fn pending_event_overflow_resets_the_queue_and_accepts_fresh_input() {
         layout_available: true,
         raw_key_events_total: 0,
         layout_unavailable_key_events_total: 0,
+        stale_key_events_total: 0,
+        monotonic_now: || None,
         pending: VecDeque::new(),
         raw_events: Vec::new(),
         raw_event_cursor: 0,

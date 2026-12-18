@@ -911,7 +911,7 @@ fn status_json_matches_documented_stable_contract() {
          backend=input-method-v2\n\
          route_id=input-method-v2\n\
          backend_mode=unknown\n\
-         status_schema=45\n\
+         status_schema=46\n\
          daemon_commit=test-commit\n\
          daemon_version=1.3.3-dev+test-commit\n\
          daemon_instance_id=1234-5678\n\
@@ -1036,6 +1036,7 @@ fn status_json_matches_documented_stable_contract() {
          input_events_total=42\n\
          evdev_raw_key_events_total=84\n\
          evdev_layout_unavailable_key_events_total=0\n\
+         evdev_stale_key_events_total=0\n\
          matcher_evaluations_total=5\n\
          matches_found_total=2\n\
          expansion_attempts_total=2\n\
@@ -1106,7 +1107,7 @@ fn status_json_matches_documented_stable_contract() {
     let contract: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/contracts/status-json.json"))
             .expect("status contract fixture must be valid JSON");
-    assert_eq!(contract["schema_version"], 28);
+    assert_eq!(contract["schema_version"], 29);
     assert_eq!(contract["daemon_control_schema"], CONTROL_STATUS_SCHEMA);
     assert_ne!(
         contract["schema_version"],

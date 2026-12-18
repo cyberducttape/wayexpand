@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- evdev capture asks the kernel for `CLOCK_MONOTONIC` key timestamps and does
+  not match a key read more than a second after it was pressed, as after the
+  daemon was stalled or suspended. Such a key still updates modifier state,
+  and a stale press ends the trigger being typed. The new status counter
+  `evdev_stale_key_events_total` (status schema 46) and `wayexpand debug`
+  report them. Keyboards that refuse the monotonic clock are not judged.
 - niri: the last focus check before non-atomic output reads the window and
   overview state from one event-stream snapshot and refuses an incomplete or
   ambiguous one; separate requests could straddle a focus change.
