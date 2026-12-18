@@ -418,7 +418,8 @@ and PIN fields are refused.
   (`scripts/test-labwc-e2e.sh`); not certified on a physical labwc desktop
 - ✅ Window tracking (app_filter) over `wlr-foreign-toplevel-management`.
   The service recognizes labwc by `LABWC_PID` or `XDG_CURRENT_DESKTOP`,
-  which labwc exports to user services when it runs on a real display.
+  which labwc exports to user services when it runs on a real display;
+  `LABWC_PID` counts only if that labwc serves `WAYLAND_DISPLAY`.
 - ⚠️ labwc keeps the window under a launcher or panel menu activated, so
   app-filtered snippets for that window can still expand while you type in
   the launcher

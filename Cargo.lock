@@ -4763,6 +4763,9 @@ dependencies = [
 name = "wayexpand-session"
 version = "1.3.7"
 dependencies = [
+ "async-io",
+ "futures-lite",
+ "rustix 1.1.6",
  "wayexpand-backend-cosmic-window",
  "wayexpand-backend-gnome-window",
  "wayexpand-backend-ipc-window",
@@ -4770,6 +4773,7 @@ dependencies = [
  "wayexpand-backend-toplevel-window",
  "wayexpand-backend-x11",
  "wayexpand-core",
+ "zbus 5.19.0",
 ]
 
 [[package]]
