@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- evdev capture asks the kernel for `CLOCK_BOOTTIME` key timestamps, which
+  keep counting through suspend, and does not match a key read more than a
+  second after it was pressed, as after the daemon was stalled or the system
+  resumed. Such a key still updates modifier state, and a stale press or
+  autorepeat ends the trigger being typed, since the application received it.
+  The new status counter `evdev_stale_key_events_total` (status schema 46)
+  and `wayexpand debug` report them. Keyboards that refuse the clock are not
+  judged.
 - Compositor detection asks which process serves the session's Wayland
   display (the socket's kernel peer credentials) before trusting another
   compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc
