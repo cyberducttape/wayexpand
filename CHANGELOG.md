@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- libei: when an output request times out, the abandoned session worker
+  now stops at its next key instead of finishing the expansion, which could
+  otherwise land in the middle of a replacement session's output.
+- The daemon no longer rebuilds its full status up to every 2 ms while
+  non-atomic output is pending; after the first pending turn it refreshes
+  at the ordinary once-a-second cadence.
 - Compositor detection checks the Sway, Hyprland, niri and miracle-wm IPC
   sockets, and a GNOME or KDE desktop name, against the process serving this
   session's Wayland display (WX-1218-02). An endpoint or label shown to

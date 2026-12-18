@@ -168,6 +168,10 @@ pub(crate) struct PendingOutput {
     follow_up: Vec<InputEvent>,
     integrity: OutputIntegrityGate,
     interrupted_at: Option<Instant>,
+    /// Whether status was published for this transaction. The first pending
+    /// turn publishes at once; later ones (up to every 2 ms while non-atomic
+    /// output is watched for input) use the ordinary bounded cadence.
+    status_published: bool,
 }
 
 impl Daemon {
@@ -247,6 +251,7 @@ impl Daemon {
                         follow_up,
                         integrity: OutputIntegrityGate::default(),
                         interrupted_at: None,
+                        status_published: false,
                     });
                     return Ok(());
                 }
@@ -351,7 +356,13 @@ impl Daemon {
         }
         self.cancel_non_atomic_output_on_new_input(Duration::ZERO);
         let metrics = self.config.engine.command_metrics();
-        self.publish_status(metrics);
+        match self.pending_output.as_mut() {
+            Some(pending) if !pending.status_published => {
+                pending.status_published = true;
+                self.publish_status(metrics);
+            }
+            _ => self.publish_status_if_due(metrics),
+        }
         let Some(pending) = self.pending_output.as_ref() else {
             return Ok(Step::Next);
         };
