@@ -299,6 +299,12 @@ pub struct HyprlandWindowTracker {
 }
 
 impl HyprlandWindowTracker {
+    /// The request socket of the Hyprland instance this environment names,
+    /// so callers can ask which process serves it.
+    pub fn request_socket() -> Option<PathBuf> {
+        instance_dir().ok().map(|dir| dir.join(".socket.sock"))
+    }
+
     /// A bounded, side-effect-free check that Hyprland answers requests.
     pub fn probe() -> Result<(), IpcWindowError> {
         let version = request(&instance_dir()?, "j/version")?;
