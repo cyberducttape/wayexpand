@@ -21,6 +21,9 @@
 # keyboard. Results are evidence for the
 # output path on this Sway version, not compositor certification.
 #
+# --layout LAYOUTS[:VARIANTS] (with E2E_INPUT_SOURCE=input-method) types with
+# these XKB layouts and runs the layout capture scenarios by default.
+#
 # --keep leaves the work directory (logs, sink states) for inspection.
 # E2E_SKIP_BUILD=1 uses binaries already built in CARGO_TARGET_DIR.
 # This permits runtime tests in an isolated compositor image without Rust.
@@ -30,6 +33,15 @@ keep=false
 if [ "${1:-}" = --keep ]; then
     keep=true
     shift
+fi
+layout=
+if [ "${1:-}" = --layout ]; then
+    layout=${2:?missing value for --layout}
+    shift 2
+    if [ "${E2E_INPUT_SOURCE:-}" != input-method ]; then
+        printf '%s\n' 'error: --layout needs E2E_INPUT_SOURCE=input-method' >&2
+        exit 2
+    fi
 fi
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 
@@ -158,6 +170,7 @@ env -i "${session_env[@]}" \
     E2E_WORK="$work" \
     E2E_RESULTS="$results" \
     E2E_SCENARIOS="$*" \
+    E2E_LAYOUT="$layout" \
     E2E_INPUT_SOURCE="${E2E_INPUT_SOURCE:-stdin}" \
     E2E_SOAK_SECONDS="${E2E_SOAK_SECONDS:-90}" \
     E2E_FOCUS_STRESS_ROUNDS="${E2E_FOCUS_STRESS_ROUNDS:-12}" \
@@ -196,7 +209,7 @@ if [ -s "$work/runtime-status" ]; then
     printf 'route focus-mode %s\n' "$(status_field compatibility_mode)"
 fi
 case "${E2E_INPUT_SOURCE:-stdin}" in
-    input-method) capture_label='input-method-v2 capture' ;;
+    input-method) capture_label="input-method-v2 capture${layout:+, layout $layout}" ;;
     *) capture_label='capture simulated' ;;
 esac
 printf '\n%s passed, %s failed, %s unverified (Sway %s, headless, %s, focus tracked over IPC)\n' \

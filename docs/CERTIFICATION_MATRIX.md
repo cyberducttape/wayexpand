@@ -605,8 +605,9 @@ all 20 output scenarios the same day. Keys from other *virtual* keyboards
 (on-screen keyboards, remote-desktop tools) still cannot trigger expansions
 on niri 26.04. Capture with the German and French layouts (moved and AltGr
 keys in triggers, dead-key text) and across a live us-to-de switch passed in
-the same harness. A trigger that itself needs a dead key does not match. A
-physical keyboard has not been tested.
+the same harness. Triggers containing a dead-key character (`;rêve`) match
+there and in headless Sway 1.11 and labwc 0.9.6. A physical keyboard has not
+been tested.
 
 **Route limitations:**
 - `app_filter` requires `NIRI_SOCKET` in the WayExpand service environment
