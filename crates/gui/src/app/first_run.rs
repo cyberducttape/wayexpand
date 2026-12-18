@@ -696,6 +696,98 @@ impl GuiApp {
         }
     }
 
+    /// The login entry that reopens WayExpand after a GNOME setup logout is
+    /// one-shot. A launch from it already removed it in `main`; any other
+    /// launch removes this configuration's entry when it has no pending
+    /// setup, so WayExpand never keeps starting at every login. An entry
+    /// continuing another configuration's setup is kept.
+    ///
+    /// A launch continues setup by itself only for the transaction its entry
+    /// was made for: after a cancel and a new pause, a delayed launch from
+    /// the old entry just opens WayExpand.
+    pub(crate) fn prepare_finish_setup_launch(
+        &mut self,
+        launched_by_login_entry: bool,
+        transaction: Option<&str>,
+    ) {
+        if !launched_by_login_entry && !self.gnome_setup_resume_pending {
+            if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for(&self.path) {
+                eprintln!("could not remove the one-time WayExpand login entry: {error}");
+                let notice = self.strings.login_entry_not_removed(error.to_string());
+                self.notices.push(notice);
+            }
+        }
+        self.finish_setup_transaction = transaction
+            .filter(|_| launched_by_login_entry && self.gnome_setup_resume_pending)
+            .filter(|transaction| paused_setup_transaction_is(&self.path, transaction))
+            .map(str::to_owned);
+    }
+
+    /// Continue the paused setup the user already started, once, as soon as
+    /// no other task is running. Guided setup still stops and asks for any
+    /// consent or administrator approval it has not been given.
+    pub(crate) fn continue_finish_setup_launch(&mut self) {
+        if self.finish_setup_transaction.is_none() || self.setup_task.is_some() {
+            return;
+        }
+        let Some(transaction) = self.finish_setup_transaction.take() else {
+            return;
+        };
+        // Checked again here, not only at launch: a cancel and a new pause
+        // in between must not let this launch continue the newer setup.
+        if self.gnome_setup_resume_pending && paused_setup_transaction_is(&self.path, &transaction)
+        {
+            self.finish_paused_setup_transaction(transaction);
+        }
+    }
+
+    /// Continue a setup paused for logout. Everything approved before the
+    /// logout is reused; guided setup asks only for what is still missing.
+    pub(crate) fn finish_paused_setup(&mut self) {
+        // The user chose to finish the setup that is paused now; bind the
+        // run to that transaction so a change before it starts is noticed.
+        match pending_paused_setup_transaction(&self.path) {
+            Some(pending) => self.finish_paused_setup_transaction(pending),
+            None => {
+                self.logout_to_finish_setup = false;
+                self.start_guided_setup();
+            }
+        }
+    }
+
+    fn finish_paused_setup_transaction(&mut self, transaction: String) {
+        self.logout_to_finish_setup = false;
+        self.finish_paused_setup_transaction = Some(transaction);
+        self.start_guided_setup();
+        if self.setup_task.is_none() {
+            self.finish_paused_setup_transaction = None;
+        }
+    }
+
+    /// The user's explicit choice on the logout card: reopen WayExpand once
+    /// after the next login to finish, or not.
+    fn set_finish_setup_reopen(&mut self, reopen: bool) {
+        let result = if reopen {
+            std::env::current_exe().and_then(|gui| {
+                wayexpand_core::install_finish_setup_autostart(
+                    &wayexpand_core::stable_gui_executable(&gui),
+                    &self.path,
+                )
+                .map(drop)
+            })
+        } else {
+            wayexpand_core::remove_finish_setup_autostart_for(&self.path).map(drop)
+        };
+        if let Err(error) = result {
+            // Say why and what to do: another setup holding the entry, a
+            // filesystem that cannot hold it safely and a permissions problem
+            // need different steps. It stays until closed.
+            let notice = login_entry_problem(&self.strings, &error);
+            self.status = Status::warning(self.strings.logout_to_finish_auto_failed());
+            self.notices.push(notice);
+        }
+    }
+
     fn cancel_gnome_setup_resume(&mut self) {
         self.start_cli_task(
             vec!["setup".into(), "--cancel-resume".into()],
@@ -765,8 +857,7 @@ impl GuiApp {
         let terminal_only_daemon =
             daemon_running && super::next_step::terminal_route_is_scoped(&self.daemon_status);
         let gnome_ibus = uses_gnome_ibus_route_with_scope(
-            wayexpand_backend_selection::Compositor::detect()
-                == wayexpand_backend_selection::Compositor::Gnome
+            self.compositor == wayexpand_backend_selection::Compositor::Gnome
                 || self.ibus_route.as_ref().is_some_and(|report| {
                     report.desktop == wayexpand_backend_ibus::chain::IbusDesktop::Gnome
                 }),
@@ -788,8 +879,7 @@ impl GuiApp {
             runtime::status_field(&self.daemon_status, "source").as_deref(),
             terminal_only_daemon,
         );
-        let kde_ibus = wayexpand_backend_selection::Compositor::detect()
-            == wayexpand_backend_selection::Compositor::KdePlasma
+        let kde_ibus = self.compositor == wayexpand_backend_selection::Compositor::KdePlasma
             && terminal_only_daemon
             && (self.ibus_active
                 || self.ibus_route.as_ref().is_some_and(|report| {
@@ -1095,20 +1185,41 @@ impl GuiApp {
                     );
                 });
                 ui.add_space(if compact_first_run { 8.0 } else { 14.0 });
-                if self.gnome_setup_resume_pending {
+                let resume_card_visible =
+                    self.gnome_setup_resume_pending && !self.resume_card_postponed;
+                if resume_card_visible && self.logout_to_finish_setup {
                     theme::card(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.colored_label(palette.warning, self.strings.gnome_resume_title());
-                        ui.label(self.strings.gnome_resume_body());
+                        ui.label(
+                            RichText::new(self.strings.logout_to_finish_title())
+                                .strong()
+                                .color(palette.accent),
+                        );
+                        let mut reopen =
+                            wayexpand_core::finish_setup_autostart_installed_for(&self.path);
+                        ui.label(if reopen {
+                            self.strings.logout_to_finish_body_reopens()
+                        } else {
+                            self.strings.logout_to_finish_body_manual()
+                        });
+                        if ui
+                            .checkbox(&mut reopen, self.strings.logout_to_finish_auto_checkbox())
+                            .changed()
+                        {
+                            self.set_finish_setup_reopen(reopen);
+                        }
                         ui.horizontal_wrapped(|ui| {
                             if theme::primary_button(
                                 ui,
                                 palette,
-                                self.strings.gnome_resume_button(),
+                                self.strings.logout_to_finish_button(),
                             )
                             .clicked()
                             {
-                                self.start_guided_setup();
+                                self.request_gnome_logout();
+                            }
+                            if ui.button(self.strings.logout_to_finish_later()).clicked() {
+                                self.resume_card_postponed = true;
                             }
                             if ui
                                 .button(self.strings.gnome_resume_cancel_button())
@@ -1119,7 +1230,41 @@ impl GuiApp {
                         });
                     });
                     ui.add_space(10.0);
-                } else if gnome_resume_marker_present {
+                } else if resume_card_visible {
+                    theme::card(ui, palette, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(self.strings.gnome_resume_title())
+                                .strong()
+                                .color(palette.accent),
+                        );
+                        ui.label(self.strings.gnome_resume_body());
+                        ui.horizontal_wrapped(|ui| {
+                            if theme::primary_button(
+                                ui,
+                                palette,
+                                self.strings.gnome_resume_button(),
+                            )
+                            .clicked()
+                            {
+                                self.finish_paused_setup();
+                            }
+                            if ui.button(self.strings.logout_to_finish_button()).clicked() {
+                                self.request_gnome_logout();
+                            }
+                            if ui.button(self.strings.logout_to_finish_later()).clicked() {
+                                self.resume_card_postponed = true;
+                            }
+                            if ui
+                                .button(self.strings.gnome_resume_cancel_button())
+                                .clicked()
+                            {
+                                self.cancel_gnome_setup_resume();
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                } else if gnome_resume_marker_present && !self.gnome_setup_resume_pending {
                     theme::card(ui, palette, |ui| {
                         ui.set_width(ui.available_width());
                         ui.colored_label(palette.warning, self.strings.gnome_resume_stale_title());
@@ -1896,9 +2041,7 @@ impl GuiApp {
                 // of the first working action, especially in a short window.
                 theme::card(ui, palette, |ui| {
                     ui.set_width(ui.available_width());
-                    if wayexpand_backend_selection::Compositor::detect()
-                        == wayexpand_backend_selection::Compositor::Gnome
-                    {
+                    if self.compositor == wayexpand_backend_selection::Compositor::Gnome {
                         let version_hint = detected_gnome_version
                             .as_deref()
                             .map(|version| {
@@ -2569,5 +2712,61 @@ impl GuiApp {
             }
         }
         ui.add_space(6.0);
+    }
+}
+
+/// A login-entry failure in words a user can act on.
+/// The pending paused setup for `config` (its transaction and plan, from
+/// one read of the marker), if any. Tests stand in for it so they never
+/// write markers under the real account's state directory.
+pub(crate) fn pending_paused_setup(
+    config: &std::path::Path,
+) -> Option<wayexpand_core::SetupResumeTransaction> {
+    #[cfg(test)]
+    if let Some(pending) = PENDING_TRANSACTION_FOR_TEST.with(|cell| cell.borrow().clone()) {
+        return pending;
+    }
+    wayexpand_core::gnome_ibus_setup_resume_transaction(config)
+}
+
+/// The pending paused setup's transaction ID for `config`, if any.
+pub(crate) fn pending_paused_setup_transaction(config: &std::path::Path) -> Option<String> {
+    pending_paused_setup(config).map(|pending| pending.id)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Some(pending)` replaces the marker lookup in this test thread.
+    pub(crate) static PENDING_TRANSACTION_FOR_TEST: std::cell::RefCell<
+        Option<Option<wayexpand_core::SetupResumeTransaction>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether `transaction` is still the pending paused setup for `config`.
+pub(crate) fn paused_setup_transaction_is(config: &std::path::Path, transaction: &str) -> bool {
+    pending_paused_setup_transaction(config).is_some_and(|pending| pending == transaction)
+}
+
+pub(crate) fn login_entry_problem(
+    strings: &crate::lang::Strings,
+    error: &std::io::Error,
+) -> String {
+    if let Some(held) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<wayexpand_core::LoginEntryHeldByOtherSetup>())
+    {
+        let other = held
+            .config
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        return strings.login_entry_held_by_other_setup(&other);
+    }
+    match error.kind() {
+        std::io::ErrorKind::Unsupported => strings.login_entry_unsupported_filesystem().into(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            strings.login_entry_permission_denied(error.to_string())
+        }
+        _ => strings.login_entry_failed(error.to_string()),
     }
 }

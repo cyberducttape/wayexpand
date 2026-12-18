@@ -156,6 +156,8 @@ pub(crate) fn status_as_json(response: &str) -> Result<serde_json::Value> {
                         | "partial_write_total"
                         | "output_retiring_workers"
                         | "output_stalled_ms"
+                        | "recovery_withdrawals_unconfirmed"
+                        | "recovery_withdrawals_untracked_total"
                         | "backend_shutdown_workers_active"
                         | "backend_shutdown_workers_started_total"
                         | "backend_shutdown_workers_acknowledged_total"

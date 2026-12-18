@@ -33,6 +33,8 @@
 # separate test virtual keyboard, not a physical one.
 #
 # --keep leaves the work directory (logs, sink states) for inspection.
+# E2E_SKIP_BUILD=1 uses binaries already built in CARGO_TARGET_DIR.
+# This permits runtime tests in an isolated compositor image without Rust.
 set -euo pipefail
 
 keep=false
@@ -93,8 +95,10 @@ if [ "$startup_seconds" -lt 1 ] || [ "$startup_seconds" -gt 180 ]; then
     printf '%s\n' 'error: E2E_WAYFIRE_STARTUP_SECONDS must be between 1 and 180' >&2
     exit 2
 fi
-cargo build --quiet --locked -p wayexpand -p wayexpand-daemon -p wayexpand-e2e \
-    --manifest-path "$project_dir/Cargo.toml"
+if [ "${E2E_SKIP_BUILD:-0}" != 1 ]; then
+    cargo build --quiet --locked -p wayexpand -p wayexpand-daemon -p wayexpand-e2e \
+        --manifest-path "$project_dir/Cargo.toml"
+fi
 bin="$target_dir/debug"
 work=$(mktemp -d "$target_dir/wayfire-e2e.XXXXXX")
 chmod 700 "$work"

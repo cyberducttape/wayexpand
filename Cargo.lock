@@ -248,7 +248,7 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "windows-sys 0.59.0",
- "x11rb",
+ "x11rb 0.13.2",
 ]
 
 [[package]]
@@ -286,7 +286,7 @@ checksum = "b60a01f4fbcba6a522ec4d285893bd0ce36f5987a8b3bf636e6aeb2d2acdf8ac"
 dependencies = [
  "bitflags 2.13.2",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "serde",
  "serde_repr",
  "tokio",
@@ -1557,9 +1557,9 @@ checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
 name = "futures-lite"
-version = "2.6.1"
+version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f78e10609fe0e0b3f4157ffab1876319b5b0db102a2c60dc4626306dc46b44ad"
+checksum = "28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730"
 dependencies = [
  "fastrand",
  "futures-core",
@@ -1647,13 +1647,13 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "libc",
- "r-efi 6.0.0",
+ "r-efi 7.2.0",
 ]
 
 [[package]]
@@ -1751,9 +1751,9 @@ dependencies = [
 
 [[package]]
 name = "granit-parser"
-version = "2.2.0"
+version = "3.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
+checksum = "a5881e6505660c4aed7f51996c1de13aa09c1e9a61a09ab30132ed870bb26368"
 dependencies = [
  "arraydeque",
  "smallvec",
@@ -2088,7 +2088,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -3264,9 +3264,9 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "radium"
@@ -3531,9 +3531,9 @@ dependencies = [
 
 [[package]]
 name = "serde-saphyr"
-version = "2.2.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
+checksum = "cc57e92db721674b093ae5f4381b58270e51703cb03c967c9b9cbb3a3195fe58"
 dependencies = [
  "annotate-snippets",
  "encoding_rs_io",
@@ -3902,7 +3902,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -4265,7 +4265,7 @@ version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "js-sys",
  "serde_core",
  "wasm-bindgen",
@@ -4397,7 +4397,7 @@ name = "wayexpand"
 version = "1.3.7"
 dependencies = [
  "anyhow",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
  "rustix 1.1.6",
  "semver",
@@ -4455,6 +4455,7 @@ version = "1.3.7"
 dependencies = [
  "async-io",
  "futures-lite",
+ "rustix 1.1.6",
  "sha2",
  "thiserror 2.0.21",
  "wayexpand-core",
@@ -4474,15 +4475,11 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "wayexpand-backend-cosmic-window",
  "wayexpand-backend-gnome-window",
- "wayexpand-backend-ipc-window",
- "wayexpand-backend-kwin-window",
- "wayexpand-backend-toplevel-window",
- "wayexpand-backend-x11",
  "wayexpand-build-info",
  "wayexpand-core",
  "wayexpand-process-supervisor",
+ "wayexpand-session",
  "xkeysym",
  "zbus 5.19.0",
  "zeroize",
@@ -4522,7 +4519,7 @@ version = "1.3.7"
 dependencies = [
  "async-io",
  "futures-lite",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
  "thiserror 2.0.21",
  "tracing",
@@ -4556,17 +4553,13 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
- "wayexpand-backend-cosmic-window",
  "wayexpand-backend-evdev",
- "wayexpand-backend-gnome-window",
  "wayexpand-backend-ibus",
  "wayexpand-backend-input-method",
- "wayexpand-backend-ipc-window",
- "wayexpand-backend-kwin-window",
- "wayexpand-backend-toplevel-window",
  "wayexpand-backend-wlroots",
  "wayexpand-backend-x11",
  "wayexpand-core",
+ "wayexpand-session",
 ]
 
 [[package]]
@@ -4603,7 +4596,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "wayexpand-core",
- "x11rb",
+ "x11rb 0.14.0",
  "xkbcommon-rs",
  "xkeysym",
 ]
@@ -4640,7 +4633,7 @@ name = "wayexpand-core"
 version = "1.3.7"
 dependencies = [
  "criterion",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
  "loom",
  "rustix 1.1.6",
@@ -4717,9 +4710,10 @@ dependencies = [
  "wayexpand-core",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "wayland-scanner",
- "x11rb",
+ "x11rb 0.14.0",
  "xkbcommon",
  "xkeysym",
  "zbus 5.19.0",
@@ -4763,6 +4757,23 @@ dependencies = [
  "libc",
  "serde",
  "tracing",
+]
+
+[[package]]
+name = "wayexpand-session"
+version = "1.3.7"
+dependencies = [
+ "async-io",
+ "futures-lite",
+ "rustix 1.1.6",
+ "wayexpand-backend-cosmic-window",
+ "wayexpand-backend-gnome-window",
+ "wayexpand-backend-ipc-window",
+ "wayexpand-backend-kwin-window",
+ "wayexpand-backend-toplevel-window",
+ "wayexpand-backend-x11",
+ "wayexpand-core",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -5435,7 +5446,7 @@ dependencies = [
  "web-time",
  "windows-sys 0.52.0",
  "x11-dl",
- "x11rb",
+ "x11rb 0.13.2",
  "xkbcommon-dl",
 ]
 
@@ -5492,7 +5503,18 @@ dependencies = [
  "libloading",
  "once_cell",
  "rustix 1.1.6",
- "x11rb-protocol",
+ "x11rb-protocol 0.13.2",
+]
+
+[[package]]
+name = "x11rb"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a8885a854a8bfdf87a301e53e41b17c5f8f33639903131338b997b1eb614f44"
+dependencies = [
+ "gethostname",
+ "rustix 1.1.6",
+ "x11rb-protocol 0.14.0",
 ]
 
 [[package]]
@@ -5500,6 +5522,12 @@ name = "x11rb-protocol"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
+
+[[package]]
+name = "x11rb-protocol"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acf4d1bc32aa46eec18caa634ec3cf4c05bfa151f12b93b510b15190f69a1ca8"
 
 [[package]]
 name = "xcursor"

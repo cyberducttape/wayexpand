@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Nested labwc end-to-end tests.
+# Nested or headless labwc end-to-end tests.
 #
 #   scripts/test-labwc-e2e.sh [--keep] [SCENARIO...]
 #   E2E_INPUT_SOURCE=input-method scripts/test-labwc-e2e.sh [--keep]
+#   E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-labwc-e2e.sh [--keep]
 #
-# labwc needs a DRM device or a parent compositor, so this harness runs a
+# By default this harness runs a
 # private labwc *nested* in the current Wayland session (it opens one window
 # there) with its own runtime directory, home and configuration, then runs
 # the scenarios in scripts/labwc-e2e-session.sh against WayExpand's
 # production daemon. Nothing touches the running desktop's settings, its
-# WayExpand daemon, or the user's configuration. CI runners have neither a
-# GPU nor a parent compositor, so this runs on developer machines only.
+# WayExpand daemon, or the user's configuration. E2E_HEADLESS=1 instead
+# uses wlroots' headless backend and pixman renderer, requiring no GPU or
+# parent compositor.
 #
 # LABWC may name a labwc binary (for example one unpacked from a package
 # without installing it); set LD_LIBRARY_PATH for its libraries. A nested
@@ -24,13 +26,27 @@
 # source with its virtual-keyboard pass-through. Keyboard input comes from a
 # separate test virtual keyboard, not a physical one.
 #
+# --layout LAYOUTS[:VARIANTS] (with E2E_INPUT_SOURCE=input-method) types with
+# these XKB layouts and runs the layout capture scenarios by default.
+#
 # --keep leaves the work directory (logs, sink states) for inspection.
+# E2E_SKIP_BUILD=1 uses binaries already built in CARGO_TARGET_DIR.
+# This permits runtime tests in an isolated compositor image without Rust.
 set -euo pipefail
 
 keep=false
 if [ "${1:-}" = --keep ]; then
     keep=true
     shift
+fi
+layout=
+if [ "${1:-}" = --layout ]; then
+    layout=${2:?missing value for --layout}
+    shift 2
+    if [ "${E2E_INPUT_SOURCE:-}" != input-method ]; then
+        printf '%s\n' 'error: --layout needs E2E_INPUT_SOURCE=input-method' >&2
+        exit 2
+    fi
 fi
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 
@@ -46,18 +62,26 @@ for tool in mkfifo timeout; do
     }
 done
 parent_display=${WAYLAND_DISPLAY:-}
-if [ -z "$parent_display" ] || [ -z "${XDG_RUNTIME_DIR:-}" ]; then
-    printf '%s\n' 'error: run this from a Wayland session; labwc runs nested in it' >&2
-    exit 2
+compositor_env=()
+session_mode=nested
+if [ "${E2E_HEADLESS:-0}" = 1 ]; then
+    session_mode=headless
+    compositor_env=(WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1)
+else
+    if [ -z "$parent_display" ] || [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+        printf '%s\n' 'error: run this from a Wayland session; labwc runs nested in it' >&2
+        exit 2
+    fi
+    case "$parent_display" in
+        /*) parent_socket=$parent_display ;;
+        *) parent_socket="$XDG_RUNTIME_DIR/$parent_display" ;;
+    esac
+    [ -S "$parent_socket" ] || {
+        printf 'error: parent Wayland socket %s not found\n' "$parent_socket" >&2
+        exit 2
+    }
+    compositor_env=(WAYLAND_DISPLAY="$parent_socket")
 fi
-case "$parent_display" in
-    /*) parent_socket=$parent_display ;;
-    *) parent_socket="$XDG_RUNTIME_DIR/$parent_display" ;;
-esac
-[ -S "$parent_socket" ] || {
-    printf 'error: parent Wayland socket %s not found\n' "$parent_socket" >&2
-    exit 2
-}
 
 cd "$project_dir"
 target_dir=${CARGO_TARGET_DIR:-"$project_dir/target"}
@@ -77,8 +101,10 @@ if [ "$startup_seconds" -lt 1 ] || [ "$startup_seconds" -gt 180 ]; then
     printf '%s\n' 'error: E2E_LABWC_STARTUP_SECONDS must be between 1 and 180' >&2
     exit 2
 fi
-cargo build --quiet --locked -p wayexpand -p wayexpand-daemon -p wayexpand-e2e \
-    --manifest-path "$project_dir/Cargo.toml"
+if [ "${E2E_SKIP_BUILD:-0}" != 1 ]; then
+    cargo build --quiet --locked -p wayexpand -p wayexpand-daemon -p wayexpand-e2e \
+        --manifest-path "$project_dir/Cargo.toml"
+fi
 bin="$target_dir/debug"
 work=$(mktemp -d "$target_dir/labwc-e2e.XXXXXX")
 chmod 700 "$work"
@@ -173,7 +199,7 @@ fi
 
 # The nested compositor connects to the parent through an absolute socket
 # path, so its own clients get a private runtime directory.
-setsid env -i "${session_env[@]}" WAYLAND_DISPLAY="$parent_socket" \
+setsid env -i "${session_env[@]}" "${compositor_env[@]}" \
     "$labwc" --config-dir "$work/home/.config/labwc" >"$work/labwc.log" 2>&1 &
 labwc_pid=$!
 
@@ -204,6 +230,7 @@ env -i "${session_env[@]}" \
     E2E_CONFIG="$runtime/expansions.toml" \
     E2E_RESULTS="$results" \
     E2E_SCENARIOS="$*" \
+    E2E_LAYOUT="$layout" \
     E2E_INPUT_SOURCE="${E2E_INPUT_SOURCE:-stdin}" \
     E2E_LABWC_STARTUP_SECONDS="$startup_seconds" \
     E2E_SOAK_SECONDS="${E2E_SOAK_SECONDS:-90}" \
@@ -234,10 +261,10 @@ while read -r outcome name detail; do
     esac
 done <"$results"
 case "${E2E_INPUT_SOURCE:-stdin}" in
-    input-method) capture_label='input-method-v2 capture' ;;
+    input-method) capture_label="input-method-v2 capture${layout:+, layout $layout}" ;;
     *) capture_label='capture simulated' ;;
 esac
-printf '\n%s passed, %s failed, %s unverified (labwc %s, nested, %s, focus from wlr-foreign-toplevel)\n' \
+printf '\n%s passed, %s failed, %s unverified (labwc %s, %s, %s, focus from wlr-foreign-toplevel)\n' \
     "$pass" "$fail" "$unverified" \
-    "$("$labwc" --version 2>/dev/null | awk 'NR == 1 {print $2}')" "$capture_label"
+    "$("$labwc" --version 2>/dev/null | awk 'NR == 1 {print $2}')" "$session_mode" "$capture_label"
 [ "$fail" -eq 0 ] && [ "$unverified" -eq 0 ]

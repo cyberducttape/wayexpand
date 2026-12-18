@@ -677,8 +677,21 @@ pub(super) fn handle_grab_key(
         Some(KeyAction::Character(character)) => Some(&*character.encode_utf8(&mut character_text)),
         _ => None,
     };
-    let safe_compose_modifier = raw_keysym
-        .is_some_and(|keysym| matches!(keysym, xkeysym::key::Shift_L | xkeysym::key::Shift_R));
+    // Only a shortcut abandons a dead key. Shift and AltGr select the next
+    // character, and the dead key itself may need them: their release comes
+    // after it.
+    let shortcut_modifier_pressed = key_state == wl_keyboard::KeyState::Pressed
+        && raw_keysym.is_some_and(|keysym| {
+            matches!(
+                keysym,
+                xkeysym::key::Control_L
+                    | xkeysym::key::Control_R
+                    | xkeysym::key::Alt_L
+                    | xkeysym::key::Alt_R
+                    | xkeysym::key::Super_L
+                    | xkeysym::key::Super_R
+            )
+        });
     let compose_active = state
         .local_compose
         .as_ref()
@@ -693,7 +706,7 @@ pub(super) fn handle_grab_key(
     } else {
         None
     };
-    let compose_update = if is_modifier && !safe_compose_modifier && compose_active {
+    let compose_update = if shortcut_modifier_pressed && compose_active {
         state
             .local_compose
             .as_mut()
@@ -706,17 +719,11 @@ pub(super) fn handle_grab_key(
             return;
         }
         Some(ComposeUpdate::Composed(text)) => {
-            if !text.is_empty() {
-                output.commit(state, &text);
-                state.queue_event(InputEvent::Text(text));
-            }
+            commit_composed_text(state, output, text);
             return;
         }
         Some(ComposeUpdate::Cancelled(fallback)) => {
-            if !fallback.is_empty() {
-                output.commit(state, &fallback);
-                state.queue_event(InputEvent::Text(fallback));
-            }
+            commit_cancelled_composition(state, output, fallback);
             if matches!(
                 action,
                 Some(KeyAction::Character(_) | KeyAction::Text(_) | KeyAction::Commit(_))
@@ -729,9 +736,6 @@ pub(super) fn handle_grab_key(
                 begin_local_composition(state);
             }
         }
-    }
-    if is_modifier && compose_active && safe_compose_modifier {
-        return;
     }
     let event_state = match key_state {
         wl_keyboard::KeyState::Pressed => KeyEventState::Pressed,

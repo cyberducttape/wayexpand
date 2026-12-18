@@ -1211,6 +1211,33 @@ then
     cat "$E2E_WORK/ibus-after-input-context.json"
     exit 1
 fi
+# The GUI decides whether a paused setup may finish unattended from the
+# check table in backend-ibus (GNOME_SETUP_CHECKS); a GNOME report must list
+# exactly those checks, or every finish falls back to the review. The table
+# is read from the source tree, which certification installs do not carry.
+gnome_setup_checks_source="$E2E_PROJECT_DIR/crates/backend-ibus/src/chain.rs"
+if [ -f "$gnome_setup_checks_source" ]; then
+    if ! python3 - "$E2E_WORK/ibus-after-input-context.json" "$gnome_setup_checks_source" <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    report = json.load(source)
+with open(sys.argv[2], encoding="utf-8") as source:
+    text = source.read()
+table = text.split("pub const GNOME_SETUP_CHECKS", 1)[1].split("];", 1)[0]
+expected = re.findall(r'\(\s*"([a-z-]+)",\s*GnomeSetupCheckRule::', table)
+actual = [check["id"] for check in report["checks"]]
+assert report["desktop"] == "gnome", report["desktop"]
+assert sorted(actual) == sorted(expected), {"report": actual, "table": expected}
+print(f"pass gnome-setup-check-table {len(expected)} checks match")
+PY
+    then
+        log "fail gnome-setup-check-table the GNOME report and GNOME_SETUP_CHECKS differ"
+        exit 1
+    fi
+fi
 
 start_sink() {
     WAYLAND_DISPLAY="$display" "$E2E_BIN_DIR/wx-e2e-sink" "$1" "$E2E_WORK/$1.json" \
@@ -1498,6 +1525,86 @@ run_terminal_xim_case unicode-passthrough 'Grüße'
 run_qt_xim_case password ';e2e' ';e2e' true
 run_gtk_ibus_case password ';e2e' ';e2e' true
 run_gtk_ibus_case gtk4-password ';e2e' ';e2e' true 4
+
+# WE-1211-34: setup activates only through the Shell, extension build and
+# loaded extension instance it verified. Activating through a fresh context
+# works; one verified before the extension was reloaded (GNOME Shell keeps
+# running, and its bus name) is refused.
+if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --activate-in-context xkb us \
+    >"$E2E_WORK/context-activation.log" 2>&1 \
+    || ! grep -F 'activated-source xkb us' "$E2E_WORK/context-activation.log" >/dev/null; then
+    log "fail context-activation $(cat "$E2E_WORK/context-activation.log")"
+    exit 1
+fi
+log "pass context-activation"
+reload_fifo="$E2E_WORK/extension-reload.fifo"
+mkfifo "$reload_fifo"
+"$E2E_BIN_DIR/wx-e2e-gnome-tracker" --expect-reload-refusal ibus wayexpand \
+    <"$reload_fifo" >"$E2E_WORK/context-reload.log" 2>&1 &
+reload_pid=$!
+exec 9>"$reload_fifo"
+tries=200
+until grep -F 'context-verified' "$E2E_WORK/context-reload.log" >/dev/null 2>&1; do
+    tries=$((tries - 1))
+    if [ "$tries" -le 0 ] || ! kill -0 "$reload_pid" 2>/dev/null; then
+        log "fail context-reload-refused the context was not verified: $(cat "$E2E_WORK/context-reload.log")"
+        exit 1
+    fi
+    sleep 0.1
+done
+gnome_shell_extensions_call DisableExtension "$E2E_UUID" >/dev/null || true
+tries=100
+until gnome_extension_state_inactive "$(extension_state)"; do
+    tries=$((tries - 1))
+    if [ "$tries" -le 0 ]; then
+        log "fail context-reload-refused could not disable the extension: $(extension_state)"
+        exit 1
+    fi
+    sleep 0.1
+done
+gnome_shell_extensions_call EnableExtension "$E2E_UUID" >/dev/null || true
+tries=100
+until gnome_extension_state_active "$(extension_state)"; do
+    tries=$((tries - 1))
+    if [ "$tries" -le 0 ]; then
+        log "fail context-reload-refused could not enable the extension again: $(extension_state)"
+        exit 1
+    fi
+    sleep 0.1
+done
+echo go >&9
+exec 9>&-
+if ! wait "$reload_pid" \
+    || ! grep -F 'pass refused-extension-reloaded' "$E2E_WORK/context-reload.log" >/dev/null; then
+    log "fail context-reload-refused $(cat "$E2E_WORK/context-reload.log")"
+    exit 1
+fi
+log "pass context-reload-refused"
+# WE-1211-39: the fence is enforced by Shell itself, in the same main-loop
+# turn as the activation, so a reload after WayExpand's last read is refused
+# too. A request naming an instance that is not loaded stands in for it, and
+# the active source must be left alone.
+if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --active-source >"$E2E_WORK/fence-before.log" 2>&1 \
+    || ! grep -E '^active-source [a-z]+ .+' "$E2E_WORK/fence-before.log" >/dev/null; then
+    log "fail instance-fence could not observe the active source before the stale request: $(cat "$E2E_WORK/fence-before.log")"
+    exit 1
+fi
+if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --expect-instance-fence xkb us \
+    >"$E2E_WORK/instance-fence.log" 2>&1 \
+    || ! grep -F 'pass refused-by-shell-fence' "$E2E_WORK/instance-fence.log" >/dev/null; then
+    log "fail instance-fence $(cat "$E2E_WORK/instance-fence.log")"
+    exit 1
+fi
+if ! "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --active-source >"$E2E_WORK/fence-after.log" 2>&1 \
+    || ! grep -E '^active-source [a-z]+ .+' "$E2E_WORK/fence-after.log" >/dev/null; then
+    log "fail instance-fence could not observe the active source after the stale request: $(cat "$E2E_WORK/fence-after.log")"
+    exit 1
+fi
+if ! cmp -s "$E2E_WORK/fence-before.log" "$E2E_WORK/fence-after.log"; then
+    log "fail instance-fence the refused request changed the active source: $(cat "$E2E_WORK/fence-before.log") -> $(cat "$E2E_WORK/fence-after.log")"
+    exit 1
+fi
+log "pass instance-fence"
 
 if ! gnome_shell_extensions_call DisableExtension "$E2E_UUID" >/dev/null; then
     log "fail extension-disabled could not disable the extension through GNOME Shell D-Bus"

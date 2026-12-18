@@ -14,14 +14,14 @@ packagers and source-build users need a compatible toolchain.
 ## Quick Reference
 
 <!-- generated-install-status:start -->
-**Publication status from the shared manifest (audited 2026-11-18):** GitHub experimental-preview release 1.3.6 binary assets published: True. Launchpad PPA: experimental daily builds for ['amd64'].
+**Publication status from the shared manifest (audited 2026-12-14):** GitHub experimental-preview release 1.3.7 binary assets published: True. Launchpad PPA: experimental daily builds for amd64.
 
-| Distribution | PPA package status |
-|---|---|
-| Ubuntu 26.04 (Resolute) | 1.3.6 — current |
-| Ubuntu 26.10 (Stonking) | 1.3.6 — current |
-| Ubuntu 24.04 (Noble) | 0.2.0 — stale |
-| Ubuntu 22.04 (Jammy) | 0.2.0 — stale |
+| Distribution | PPA package status | Source snapshot | Latest build |
+|---|---|---|---|
+| Ubuntu 26.04 (Resolute) | 1.3.7 — current | 2026-12-14 | succeeded |
+| Ubuntu 26.10 (Stonking) | 1.3.7 — current | 2026-12-14 | succeeded |
+| Ubuntu 24.04 (Noble) | 0.2.0 — stale | 2026-09-16 | not-built |
+| Ubuntu 22.04 (Jammy) | 0.2.0 — stale | 2026-09-16 | not-built |
 
 Fedora Copr published: False; Arch AUR submitted: False. Package CI targets: Ubuntu 24.04, Ubuntu 26.04, Fedora 45. Physical desktop certification: False. Previous-package upgrade CI passed: True.
 
@@ -342,6 +342,23 @@ listed but not judged. To check by hand:
 
 ```bash
 python3 scripts/check-launchpad-builds.py
+```
+
+A successful build is still not proof users get current code: the PPA keeps
+serving the last package that built. `scripts/check-ppa-revision.py`
+downloads the newest published amd64 package of each series, reads the
+build commit compiled into `usr/bin/wayexpand` (without running it), and
+reports how many commits it is behind `main` through `gh`; it exits 1 unless
+every series is built from the current tip (`--max-behind N` relaxes that).
+Record what it reports (`snapshot`, `source_commit`, `latest_build`,
+`status`) in `packaging/release-status.json` and run
+`python3 scripts/generate-install-status.py --write`: the README's status
+row, install table, availability note and PPA section are all generated
+from that manifest, and a series can be `current` only while its builds
+succeed.
+
+```bash
+python3 -I scripts/check-ppa-revision.py
 ```
 
 **Note:** See [RELEASING.md](RELEASING.md) for the authoritative release version workflow

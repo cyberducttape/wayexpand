@@ -1,0 +1,29 @@
+matches:
+  - trigger: ":num"
+    replace: 123
+  - trigger: ":qnum"
+    replace: "123"
+  - trigger: ":bool"
+    replace: true
+  - trigger: ":qbool"
+    replace: "true"
+  - trigger: ":yes"
+    replace: yes
+  - trigger: ":octal"
+    replace: 0755
+  - trigger: ":hex"
+    replace: 0x1F
+  - trigger: ":float"
+    replace: 1.50
+  - trigger: ":exp"
+    replace: 1e3
+  - trigger: ":null"
+    replace: ~
+  - trigger: ":date"
+    replace: 2026-12-13
+  - trigger: ":colon"
+    replace: "a: b"
+  - trigger: 42
+    replace: numeric trigger
+  - trigger: ":inf"
+    replace: .inf

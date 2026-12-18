@@ -1,8 +1,8 @@
 # WayExpand Compositor Certification Matrix
 
 **WayExpand version scope:** 1.3.7 release line
-**Matrix revision:** 2026-11-21.1
-**Last Updated:** 2026-11-21
+**Matrix revision:** 2026-12-16.1
+**Last Updated:** 2026-12-16
 **Status:** No compositor route is production-certified
 
 ## Overview
@@ -10,6 +10,8 @@
 This matrix records compatibility observations and certification evidence. A
 manual test is not certification; the machine-readable artifact from
 `wayexpand certify` is the single source of truth for production certification.
+The latest isolated compositor results and remaining gaps are recorded in
+[the 2026-12-16 audit](evidence/compositor-audit-2026-12-16.md).
 
 > **Important:** A route is production-certified only when a reviewed machine-readable artifact has `certification_scope: production`, records real-session evidence, and the live daemon satisfies the required capability contract. Compatibility verification, manual observations, and protocol availability do not certify a production route.
 
@@ -543,6 +545,12 @@ virtual-keyboard output on 2026-12-05, after app identity was withheld
 (`app-filter-withheld-identity` replaces `app-filter-follows-focus`). It uses simulated keyboards and does not certify physical
 keyboards, real applications or a full COSMIC session. COSMIC has no CI job.
 
+On 2026-12-16, the Fedora 44 nested run exposed a test startup race: the
+focus tracker could send its first window update after synthetic typing had
+begun, resetting a trigger across Backspace. The harness now waits for the
+focused-window update before typing. This is a test of the nested session,
+not physical keyboard certification.
+
 Focused-window tracking binds `ext_foreign_toplevel_list_v1` for app IDs,
 titles and stable identifiers, and `zcosmic_toplevel_info_v1` (version 2 or
 later) for each window's state. These protocols do not identify the surface
@@ -580,8 +588,26 @@ applications or a full niri session. niri has no CI job.
 Focused-window tracking reads niri's JSON event stream on `$NIRI_SOCKET`.
 niri reports no focused window while a layer-shell surface has keyboard
 focus; the tracker also reports none while the overview is open, since keys
-go to the overview. The check just before non-atomic output asks niri for
-the overview state and focused window on a fresh connection.
+go to the overview. The check just before non-atomic output reads a fresh
+event-stream snapshot containing both window and overview state. It refuses
+an incomplete or ambiguous snapshot.
+
+A nested run with Fedora 44's released niri 26.04 on 2026-12-16 first failed
+every capture scenario: the input method held its keyboard grab, but the
+test virtual keyboard's keys reached the client directly. The cause is the
+test keyboard, not capture. niri 26.04 pins a smithay from before its
+virtual-keyboard rework (2026-10-07, smithay commit 7454d68a), which writes
+a virtual keyboard's keys straight to the focused client, past any grab; the
+source build that passed pins a later smithay. With keys typed into a
+headless Sway hosting niri (`E2E_HEADLESS=1`), so that niri receives them as
+hardware input, released niri 26.04 passed all 16 input-method scenarios and
+all 20 output scenarios the same day. Keys from other *virtual* keyboards
+(on-screen keyboards, remote-desktop tools) still cannot trigger expansions
+on niri 26.04. Capture with the German and French layouts (moved and AltGr
+keys in triggers, dead-key text) and across a live us-to-de switch passed in
+the same harness. Triggers containing a dead-key character (`;rêve`) match
+there and in headless Sway 1.11 and labwc 0.9.6. A physical keyboard has not
+been tested.
 
 **Route limitations:**
 - `app_filter` requires `NIRI_SOCKET` in the WayExpand service environment

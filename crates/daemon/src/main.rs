@@ -18,6 +18,7 @@ mod paste;
 mod pending_output;
 mod policy;
 mod reactor;
+mod recovery;
 mod refusal_notice;
 mod reload;
 mod route_refresh;
@@ -179,6 +180,15 @@ impl EventError {
         (source.message == limit.message(capabilities.insertion_mode)).then_some(limit)
     }
 
+    /// The transaction stopped after confirmed progress (erase or insert),
+    /// so the target text may have changed and the trigger may be gone.
+    fn may_have_erased_trigger(&self) -> bool {
+        matches!(
+            self.source,
+            wayexpand_core::TransactionOutcome::UnknownPartialFailure { .. }
+        )
+    }
+
     fn expansion_rejected(&self) -> bool {
         matches!(
             &self.source,
@@ -204,6 +214,12 @@ fn backend_refusal_category(message: &str) -> Option<&'static str> {
         Some("active-layout-unavailable")
     } else if message.starts_with("the EIS server is still sending device updates") {
         Some("keyboard-state-busy")
+    } else if message == crate::uinput::REFUSAL_CONTROL_CHARACTERS
+        || message.starts_with("[terminal-paste:terminal_control_keys_refused]")
+    {
+        Some("control-characters")
+    } else if message == crate::uinput::REFUSAL_LAYOUT_CHARACTER {
+        Some("unicode-keymap")
     } else {
         None
     }

@@ -1011,6 +1011,9 @@ fn status_json_matches_documented_stable_contract() {
          output_health=ok\n\
          output_uncertain_total=1\n\
          output_retiring_workers=0\n\
+         recovery_withdrawals_unconfirmed=0\n\
+         recovery_withdrawals_untracked_total=0\n\
+         recovery_withdrawals_tracking=complete\n\
          output_stalled_ms=0\n\
          backend_shutdown_workers_active=0\n\
          backend_shutdown_workers_started_total=0\n\
@@ -1665,6 +1668,40 @@ fn maximum_setup_offers_permission_guidance_for_raw_input() {
         .unwrap(),
         "evdev"
     );
+}
+
+#[test]
+fn maximum_setup_only_names_the_uinput_route_when_it_could_work() {
+    let policy = OrganizationPolicy::default();
+    let usable = wayexpand_backend_selection::Capabilities {
+        has_uinput: true,
+        uinput_seat_supported: true,
+        compositor: wayexpand_backend_selection::Compositor::River,
+        ..Default::default()
+    };
+    assert!(crate::setup::uinput_alternative(&usable, &policy).contains("--backend evdev-uinput"));
+    for unusable in [
+        wayexpand_backend_selection::Capabilities {
+            has_uinput: false,
+            ..usable.clone()
+        },
+        wayexpand_backend_selection::Capabilities {
+            uinput_seat_supported: false,
+            ..usable.clone()
+        },
+        wayexpand_backend_selection::Capabilities {
+            compositor: wayexpand_backend_selection::Compositor::Mir,
+            ..usable.clone()
+        },
+    ] {
+        assert_eq!(crate::setup::uinput_alternative(&unusable, &policy), "");
+    }
+    let libei_only = OrganizationPolicy {
+        safe_mode: true,
+        allowed_backends: vec!["libei".into()],
+        ..Default::default()
+    };
+    assert_eq!(crate::setup::uinput_alternative(&usable, &libei_only), "");
 }
 
 #[test]

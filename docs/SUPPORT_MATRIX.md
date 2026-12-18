@@ -12,8 +12,8 @@ Wayland session alone does not imply that a backend is usable.
 **Product scope (current):** WayExpand is intended for direct keyboard input
 and text that an input method has already committed. Active external
 IME/preedit composition is explicitly unsupported. Local XKB dead-key and
-Compose sequences are treated as composition boundaries and are only matched
-after their committed Unicode text arrives. This is a scope boundary, not a claim
+Compose sequences are followed on the input-method route: the matcher sees only
+the character they commit, which may be part of a trigger (`;rêve`). This is a scope boundary, not a claim
 that any desktop is currently production-certified; certification applies only
 to the tested backend, compositor, client, and layout combinations.
 

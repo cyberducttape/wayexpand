@@ -3,6 +3,10 @@
 /// Version of the daemon's stable key/value control-socket status contract.
 /// Increment when a consumer must distinguish a newer required field set.
 pub const CONTROL_STATUS_SCHEMA: u32 = 45;
+/// Stable problem ID in GNOME rollback messages that ask the user to finish
+/// restoring input sources by hand; front ends offer to open the keyboard
+/// settings when they see it, without parsing the instructions.
+pub const GNOME_INPUT_SOURCE_MANUAL_RECOVERY_ID: &str = "WX-GNOME-INPUT-SOURCE-MANUAL-001";
 
 pub use limits::{CommandLimits, COMMAND_LIMITS, CONTROL_MAX_RESPONSE_BYTES};
 pub use wayexpand_process_supervisor::containment_mode as command_containment_mode;
@@ -19,6 +23,7 @@ mod config;
 mod config_identity;
 mod daemon_client;
 mod daemon_status;
+mod desktop_name;
 mod engine;
 mod executables;
 mod expansion_diagnosis;
@@ -32,6 +37,8 @@ pub mod limits;
 mod matcher;
 mod migration;
 mod output_text;
+#[cfg(test)]
+mod ownership_model;
 mod pack;
 mod paths;
 mod policy;
@@ -48,15 +55,17 @@ pub use autokey_import::{
     import_autokey, AutoKeyImport, AutoKeyImportError, AutoKeyImportMode, AutoKeyImportReport,
     AutoKeyImportWarning,
 };
+pub use desktop_name::DesktopName;
+
 pub use backend::{
     configured_libei_socket, direct_libei_socket_discovered, discover_backends,
     keystroke_max_chars, set_keystroke_max_chars, window_update_channel, BackendKind, BackendState,
     BackendStatus, FocusCheck, FocusStamp, FocusWitness, InjectorCapabilities, InjectorError,
     InjectorErrorKind, InputSource, InputSourceCapabilities, InputSourceError, KeyEventState,
-    OutputCheckpoint, OutputProgress, ProcessIdentityState, ReplacementAdmission,
-    ReplacementDelivery, ReplacementGuarantee, TextInjector, WindowIdentitySource, WindowTracker,
-    WindowTrackerError, WindowUpdate, WindowUpdateReceiver, WindowUpdateSendError,
-    WindowUpdateSender,
+    OutputCheckpoint, OutputProgress, PreflightFailure, PreflightRefusal, ProcessIdentityState,
+    ReplacementAdmission, ReplacementDelivery, ReplacementGuarantee, TextInjector,
+    WindowIdentitySource, WindowTracker, WindowTrackerError, WindowUpdate, WindowUpdateReceiver,
+    WindowUpdateSendError, WindowUpdateSender,
 };
 pub use capabilities::{all_capabilities, Capabilities, TextMethod};
 pub use clipboard_policy::{
@@ -123,10 +132,16 @@ pub use policy::{
 pub use profiles::{ProfileAssignments, ProfileAssignmentsError};
 pub use session_context::SessionContextReport;
 pub use setup_resume::{
-    clear_gnome_ibus_setup_resume, gnome_ibus_setup_resume_marker_present,
-    gnome_ibus_setup_resume_pending, gnome_ibus_setup_resume_pending_for_session,
-    gnome_ibus_setup_resume_transaction_pending, mark_gnome_ibus_setup_resume,
-    mark_gnome_ibus_setup_resume_detailed, SetupResumeError,
+    clear_gnome_ibus_setup_resume, finish_setup_autostart_installed_for,
+    gnome_ibus_setup_resume_marker_present, gnome_ibus_setup_resume_pending,
+    gnome_ibus_setup_resume_pending_for_session, gnome_ibus_setup_resume_plan,
+    gnome_ibus_setup_resume_transaction, gnome_ibus_setup_resume_transaction_pending,
+    gnome_setup_plan, install_finish_setup_autostart, mark_gnome_ibus_setup_resume,
+    mark_gnome_ibus_setup_resume_detailed, remove_finish_setup_autostart_for,
+    remove_finish_setup_autostart_for_transaction, setup_build_identity,
+    setup_output_paused_for_logout, stable_gui_executable, LoginEntryHeldByOtherSetup,
+    SetupResumeError, SetupResumeTransaction, FINISH_SETUP_ARGUMENT,
+    FINISH_SETUP_TRANSACTION_OPTION, SETUP_PAUSED_FOR_LOGOUT_LINE,
 };
 pub use store::{ConfigSnapshot, ConfigStore, ConfigStoreStatus};
 pub use template::{

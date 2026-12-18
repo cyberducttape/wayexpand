@@ -28,14 +28,16 @@ fn worker_deadline(keys: usize) -> Duration {
     )
 }
 use wayexpand_core::{
-    InjectorCapabilities, InjectorError, KeyEventState, Modifiers, OutputCheckpoint, TextInjector,
+    InjectorCapabilities, InjectorError, KeyEventState, Modifiers, OutputCheckpoint,
+    PreflightFailure, TextInjector,
 };
 
 type Reply = SyncSender<Result<(), InjectorError>>;
+type PreflightReply = SyncSender<Result<(), PreflightFailure>>;
 
 enum SessionCommand {
     Checkpoint(OutputCheckpoint),
-    Preflight(String, Reply),
+    Preflight(String, PreflightReply),
     Erase(String, Reply),
     Insert(String, Reply),
     Replace(String, String, Reply),
@@ -112,21 +114,21 @@ impl LibeiInjector {
     /// fails as a transport failure with an uncertain outcome (the caller
     /// discards the expansion and never replays it), and this handle stops
     /// using the worker.
-    fn call_with_deadline(
+    fn call_with_deadline<E: From<InjectorError>>(
         &mut self,
         deadline: Duration,
-        request: impl FnOnce(Reply) -> SessionCommand,
-    ) -> Result<(), InjectorError> {
+        request: impl FnOnce(SyncSender<Result<(), E>>) -> SessionCommand,
+    ) -> Result<(), E> {
         let (reply, response) = mpsc::sync_channel(1);
         let Some(sender) = self.sender.as_ref() else {
-            return Err(worker_unavailable());
+            return Err(worker_unavailable().into());
         };
         sender
             .send(request(reply))
-            .map_err(|_| worker_unavailable())?;
+            .map_err(|_| E::from(worker_unavailable()))?;
         match response.recv_timeout(deadline) {
             Ok(result) => result,
-            Err(RecvTimeoutError::Disconnected) => Err(worker_unavailable()),
+            Err(RecvTimeoutError::Disconnected) => Err(worker_unavailable().into()),
             Err(RecvTimeoutError::Timeout) => {
                 // Closing the channel lets the worker exit once it is free;
                 // later requests fail at once instead of queueing behind it.
@@ -139,7 +141,8 @@ impl LibeiInjector {
                         deadline.as_secs()
                     ),
                     retryable: true,
-                })
+                }
+                .into())
             }
         }
     }
@@ -187,7 +190,13 @@ impl TextInjector for LibeiInjector {
     }
 
     fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
-        self.call(0, |reply| SessionCommand::Preflight(text.to_owned(), reply))
+        self.preflight_route(text).map_err(InjectorError::from)
+    }
+
+    fn preflight_route(&mut self, text: &str) -> Result<(), PreflightFailure> {
+        self.call_with_deadline(worker_deadline(0), |reply| {
+            SessionCommand::Preflight(text.to_owned(), reply)
+        })
     }
 
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
@@ -266,7 +275,7 @@ impl Drop for LibeiInjector {
 
 trait SessionOperations {
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint);
-    fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError>;
+    fn preflight_route(&mut self, text: &str) -> Result<(), PreflightFailure>;
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError>;
     fn insert(&mut self, text: &str) -> Result<(), InjectorError>;
     fn replace(&mut self, trigger: &str, text: &str) -> Result<(), InjectorError>;
@@ -290,8 +299,8 @@ impl SessionOperations for LibeiSession {
         LibeiSession::set_output_checkpoint(self, checkpoint);
     }
 
-    fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
-        LibeiSession::preflight_text(self, text)
+    fn preflight_route(&mut self, text: &str) -> Result<(), PreflightFailure> {
+        LibeiSession::preflight_route(self, text)
     }
 
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {
@@ -339,7 +348,11 @@ fn session_loop(session: &mut impl SessionOperations, receiver: Receiver<Session
                 session.set_output_checkpoint(checkpoint);
                 continue;
             }
-            SessionCommand::Preflight(text, reply) => (reply, session.preflight_text(&text)),
+            SessionCommand::Preflight(text, reply) => {
+                // A closed reply means the caller gave up waiting.
+                let _ = reply.send(session.preflight_route(&text));
+                continue;
+            }
             SessionCommand::Erase(trigger, reply) => (reply, session.erase(&trigger)),
             SessionCommand::Insert(text, reply) => (reply, session.insert(&text)),
             SessionCommand::Replace(trigger, text, reply) => {
@@ -522,7 +535,7 @@ mod tests {
     impl SessionOperations for FailingSession {
         fn set_output_checkpoint(&mut self, _: OutputCheckpoint) {}
 
-        fn preflight_text(&mut self, _: &str) -> Result<(), InjectorError> {
+        fn preflight_route(&mut self, _: &str) -> Result<(), PreflightFailure> {
             Ok(())
         }
 

@@ -51,20 +51,22 @@ local, offline, no account, no telemetry.
 | Linux architectures | x86_64 and aarch64 build paths |
 | Desktop integration | Wayland backends available; compositor support varies |
 | Production certification | No compositor has accepted physical-session certification; see the [certification matrix](docs/CERTIFICATION_MATRIX.md) |
-| Distribution packages | Prebuilt `.tar.gz`, `.deb` and `.rpm` with checksums on every GitHub release since 1.3.6; Ubuntu 26.04+ amd64 daily PPA; no Fedora Copr repository yet; certification pending |
+| Distribution packages | Prebuilt `.tar.gz`, `.deb` and `.rpm` with checksums on GitHub release 1.3.7; Ubuntu 26.04+ amd64 daily PPA; no Fedora Copr repository yet; certification pending |
 
 ## Install
 
+<!-- generated-install-table:start -->
 | Your system | Install with |
 | --- | --- |
 | Debian, Ubuntu (amd64) | the `.deb` from the [latest GitHub release](https://github.com/cyberducttape/wayexpand/releases/latest) |
 | Fedora and other RPM distributions (x86_64) | the `.rpm` from the [latest GitHub release](https://github.com/cyberducttape/wayexpand/releases/latest) |
 | Any distribution, x86_64 or aarch64 | the [release archive](#release-archive) (`.tar.gz`), installed for your user |
-| Ubuntu 26.04 or newer (amd64), daily builds | the [WayExpand PPA](#ubuntu-ppa) |
+| Ubuntu 26.04 (Resolute) and Ubuntu 26.10 (Stonking) (amd64), daily builds | the [WayExpand PPA](#ubuntu-ppa) |
 | Anything else, or to build it yourself | [a source build](#build-from-source), about five minutes |
+<!-- generated-install-table:end -->
 
 <!-- generated-install-status:start -->
-**Package availability (audited 2026-11-18):** GitHub experimental-preview release 1.3.6 has prebuilt binaries with checksums (`.tar.gz`, `.deb`, `.rpm`). PPA experimental daily builds for Ubuntu 26.04 (Resolute) (amd64), Ubuntu 26.10 (Stonking) (amd64). PPA packages for Ubuntu 24.04 (Noble) (0.2.0, stale), Ubuntu 22.04 (Jammy) (0.2.0, stale) lag behind; prefer the GitHub release there. Fedora Copr: not published yet. Package availability is separate from desktop certification.
+**Package availability (audited 2026-12-14):** GitHub experimental-preview release 1.3.7 has prebuilt binaries with checksums (`.tar.gz`, `.deb`, `.rpm`). PPA experimental daily builds for Ubuntu 26.04 (Resolute) (amd64), Ubuntu 26.10 (Stonking) (amd64). PPA packages for Ubuntu 24.04 (Noble) (0.2.0 built from 2026-09-16 source), Ubuntu 22.04 (Jammy) (0.2.0 built from 2026-09-16 source) lag behind; prefer the GitHub release there. Fedora Copr: not published yet. Package availability is separate from desktop certification.
 <!-- generated-install-status:end -->
 
 This guide follows the current source checkout; published packages may not yet
@@ -119,9 +121,9 @@ sudo apt update
 sudo apt install wayexpand
 ```
 
-The PPA publishes experimental daily builds for Ubuntu 26.04 (Resolute) and
-newer on amd64. Ubuntu 24.04 cannot be served yet because its archive has no
-Rust 1.92; build from source there.
+<!-- generated-ppa-section:start -->
+The PPA publishes experimental daily builds for Ubuntu 26.04 (Resolute) and Ubuntu 26.10 (Stonking) on amd64. Ubuntu 24.04 cannot be served yet because its archive has no Rust 1.92; build from source there.
+<!-- generated-ppa-section:end -->
 
 ### Build from source
 

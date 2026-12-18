@@ -330,6 +330,7 @@ rather than installed. CI does not run this harness.
 ```sh
 scripts/test-niri-e2e.sh [--keep] [SCENARIO...]
 E2E_INPUT_SOURCE=input-method scripts/test-niri-e2e.sh [--keep]
+E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-niri-e2e.sh [--keep]
 ```
 
 The same harness for niri: a private niri nested in your session, the
@@ -339,6 +340,18 @@ keyboard), focus from the production niri IPC tracker, and windows focused
 with `niri msg action focus-window`. `NIRI=` names a niri built from source
 (`cargo build --release --no-default-features` is enough); `niri msg` is
 run from the same binary. CI does not run this harness.
+
+`E2E_HEADLESS=1` hosts niri in a private headless Sway (which must be
+installed), so no GPU or Wayland session is needed, and types into that Sway
+instead of into niri. Use it for input-method capture on niri 26.04: that
+release sends a virtual keyboard's keys past the input-method grab, so the
+other modes report capture failures there that hardware keys do not have.
+With `--layout de`, `--layout fr` or `--layout us,de:,` (before any scenario
+names), niri and the typist use those XKB layouts and the run checks capture
+of moved and AltGr characters, dead keys inside and outside triggers, and a
+layout switch made while the daemon runs. `--layout us:altgr-intl` covers a
+dead key that needs AltGr. `test-sway-e2e.sh` and `test-labwc-e2e.sh` take the
+same option with `E2E_INPUT_SOURCE=input-method`.
 
 ## Xvfb X11 test
 
@@ -353,11 +366,12 @@ EWMH tracker and the layout from the production X11 layout source.
 decodes keys as a core-protocol client does. Capture is simulated on stdin;
 the clipboard scenarios are not run. CI runs this as `x11-e2e`.
 
-## Nested labwc test
+## Nested or headless labwc test
 
 ```sh
 LABWC=/path/to/labwc scripts/test-labwc-e2e.sh [--keep] [SCENARIO...]
 E2E_INPUT_SOURCE=input-method scripts/test-labwc-e2e.sh [--keep]
+E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-labwc-e2e.sh [--keep]
 ```
 
 The same harness for labwc, with focus from the production
@@ -365,7 +379,21 @@ The same harness for labwc, with focus from the production
 protocol's `activate` request (`wx-e2e-wlr-activate`), since labwc has no
 focus command. `layer-shell-focus-identity` is not run: labwc keeps the
 window under a layer surface activated. A nested labwc does not export its
-environment to systemd or D-Bus. CI does not run this harness.
+environment to systemd or D-Bus. `E2E_HEADLESS=1` uses wlroots' headless
+backend with pixman, so a GPU and parent Wayland session are unnecessary.
+CI does not run this harness.
+
+For isolated runtime images without Rust, first build the CLI, daemon and
+helpers from the source being tested:
+
+```sh
+cargo build --locked -p wayexpand -p wayexpand-daemon -p wayexpand-e2e
+```
+
+The Sway, Hyprland, COSMIC, niri, labwc and Wayfire harnesses accept
+`E2E_SKIP_BUILD=1` to use that build in `CARGO_TARGET_DIR` (default:
+`target`). Rebuild after source changes; skipping compilation does not
+verify that existing binaries match the checkout.
 
 ## Nested Wayfire test
 

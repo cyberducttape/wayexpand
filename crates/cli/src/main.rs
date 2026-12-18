@@ -191,6 +191,7 @@ fn run() -> Result<()> {
         Some("upgrade") => commands::upgrade::upgrade_command(args)?,
         Some("explain") => explain_command(args)?,
         Some("why") => commands::why::why_command(args)?,
+        Some("recovery") => commands::recovery::recovery_command(args)?,
         Some("stats") => stats_command(args)?,
         Some("sync") => sync_command(args)?,
         Some("certify") => certify_command(args)?,

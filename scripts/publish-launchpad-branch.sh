@@ -158,17 +158,20 @@ remote_commit=$(awk -v ref="$remote_ref" '$2 == ref { print $1; exit }' "$remote
         # rather than the whole vendor tree, and skip an unchanged tree.
         run_remote 'fetch published build branch' 300 2 "$tmpdir/fetch.stdout" \
             env GIT_SSH_COMMAND="$ssh_command" \
-            git fetch --quiet --depth=1 "$remote_url" "$remote_ref" || exit $?
+            git -C "$source_dir" fetch --quiet --depth=1 "$remote_url" "$remote_ref" || exit $?
         if [ "$(git -C "$source_dir" rev-parse 'FETCH_HEAD^{tree}')" = "$(git -C "$source_dir" rev-parse 'HEAD^{tree}')" ]; then
             printf '%s is current with GitHub source %s; nothing to publish\n' \
                 "$branch" "$(git -C "$project_dir" rev-parse --short=12 HEAD)"
             exit 0
         fi
     fi
+    # Every Git command here must name the publication tree: run in the
+    # project checkout, `HEAD` is GitHub main without vendor/ or the revision
+    # stamp, which Launchpad cannot build.
     lease="--force-with-lease=${remote_ref}:${remote_commit}"
     run_remote 'push vendored build branch' 300 2 "$tmpdir/push.stdout" \
         env GIT_SSH_COMMAND="$ssh_command" \
-        git push "$lease" "$remote_url" "HEAD:$remote_ref" || exit $?
+        git -C "$source_dir" push "$lease" "$remote_url" "HEAD:$remote_ref" || exit $?
 )
 
 printf 'Published %s to %s for GitHub source %s\n' \

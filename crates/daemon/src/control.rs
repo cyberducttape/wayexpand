@@ -856,6 +856,114 @@ fn valid_context_key(terminal_id: &str, session_id: &str) -> bool {
         && session_id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// `wayexpand recovery`: list, copy or discard texts kept for manual
+/// recovery. Responses are one JSON object and never contain the texts;
+/// copies go to the clipboard only.
+fn recovery_request(command: &str) -> Option<String> {
+    use crate::recovery::Part;
+    use crate::refusal_notice::ControlCopy;
+    let mut words: Vec<&str> = command.split_whitespace().collect();
+    if !words
+        .first()
+        .is_some_and(|verb| verb.starts_with("recovery-"))
+    {
+        return None;
+    }
+    // A client that shows items names the daemon run they came from, so an
+    // ID from before a restart cannot reach a different item.
+    let instance = match words.last().and_then(|word| word.strip_prefix("instance=")) {
+        Some(token) if words.len() > 1 && words[0] != "recovery-status" => {
+            words.pop();
+            Some(token)
+        }
+        _ => None,
+    };
+    let stale = !crate::recovery::instance_matches(instance);
+    let id = |word: Option<&&str>| word.map(|word| word.parse::<u64>().ok());
+    let response = match words.as_slice() {
+        ["recovery-status"] => {
+            let mut status = crate::recovery::status_json(std::time::Instant::now());
+            let support = crate::clipboard::copy_support();
+            status["clipboard_export"] = serde_json::json!({
+                "available": support == crate::clipboard::CopySupport::Available,
+                "state": support.as_str(),
+                "reason": support.reason(),
+            });
+            status
+        }
+        ["recovery-copy", part, rest @ ..] if rest.len() <= 1 => {
+            let (Some(part), Some(id)) = (Part::parse(part), id(rest.first()).unwrap_or(Some(0)))
+            else {
+                return Some("{\"error\":\"usage\"}\n".to_owned());
+            };
+            let id = (id != 0).then_some(id);
+            if stale {
+                return Some(format!(
+                    "{}\n",
+                    serde_json::json!({"result": "unavailable", "error": "stale-instance"})
+                ));
+            }
+            match crate::refusal_notice::copy_for_control(id, part) {
+                ControlCopy::Copied(id) => {
+                    serde_json::json!({"result": "copied", "id": id, "part": part.as_str()})
+                }
+                ControlCopy::Pending(id, op) => serde_json::json!({
+                    "result": "pending", "id": id, "part": part.as_str(), "operation": op
+                }),
+                ControlCopy::Failed(id, reason) => serde_json::json!({
+                    "result": "failed", "id": id, "part": part.as_str(), "reason": reason
+                }),
+                ControlCopy::Unsupported(reason) => serde_json::json!({
+                    "result": "unsupported", "part": part.as_str(), "reason": reason
+                }),
+                ControlCopy::Unavailable(error) => {
+                    serde_json::json!({"result": "unavailable", "error": error.as_str()})
+                }
+            }
+        }
+        ["recovery-discard", rest @ ..] if rest.len() <= 1 => {
+            let Some(id) = id(rest.first()).unwrap_or(Some(0)) else {
+                return Some("{\"error\":\"usage\"}\n".to_owned());
+            };
+            let id = (id != 0).then_some(id);
+            // Discarding cancels and erases: an export still pending for a
+            // discarded text is withdrawn, and the reply says whether that
+            // was confirmed.
+            // All are cancelled at once; the wait for confirmation is
+            // bounded in total. Withdrawing stops WayExpand offering a
+            // text, but cannot erase a copy a clipboard manager already
+            // took: `copies_already_offered` counts copies that had
+            // offered the text before they were stopped.
+            if stale {
+                return Some(format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "discarded": 0,
+                        "copies_withdrawn": 0,
+                        "copies_unconfirmed": 0,
+                        "copies_already_offered": 0,
+                        "texts_offered_earlier": 0,
+                        "error": "stale-instance",
+                    })
+                ));
+            }
+            let discarded = crate::recovery::discard(id);
+            let summary =
+                crate::clipboard::withdraw_all(&discarded.tickets, crate::recovery::WITHDRAW_WAIT);
+            serde_json::json!({
+                "discarded": discarded.items,
+                "copies_withdrawn": summary.withdrawn,
+                "copies_unconfirmed": summary.unconfirmed,
+                "copies_already_offered": summary.offered,
+                // Includes copies that ended before the discard.
+                "texts_offered_earlier": discarded.offered_earlier,
+            })
+        }
+        _ => return Some("{\"error\":\"usage\"}\n".to_owned()),
+    };
+    Some(format!("{response}\n"))
+}
+
 fn session_context_request(
     command: &str,
     store: &Arc<Mutex<crate::session_context::SessionContextStore>>,
@@ -1357,6 +1465,10 @@ fn handle_request(mut stream: UnixStream, flags: Flags) -> Result<()> {
         stream.write_all(response.as_bytes())?;
         return Ok(());
     }
+    if let Some(response) = recovery_request(&command) {
+        stream.write_all(response.as_bytes())?;
+        return Ok(());
+    }
     let response = match command.trim() {
         "status" => format!(
             "running\n{}\n",
@@ -1467,6 +1579,10 @@ fn is_mutating_request(command: &str) -> bool {
         || command.starts_with("stats-clear ")
         || command.starts_with("context-set ")
         || command.starts_with("context-clear ")
+        || command == "recovery-copy"
+        || command.starts_with("recovery-copy ")
+        || command == "recovery-discard"
+        || command.starts_with("recovery-discard ")
 }
 
 fn peer_uid_is_authorized(peer_uid: u32, daemon_uid: u32) -> bool {
@@ -2308,6 +2424,10 @@ mod tests {
     #[test]
     fn tracked_inserts_count_as_mutations_and_results_do_not() {
         assert!(is_mutating_request("insert-target-tracked 4 abcd ;sig"));
+        assert!(is_mutating_request("recovery-copy snippet"));
+        assert!(is_mutating_request("recovery-copy trigger 3"));
+        assert!(is_mutating_request("recovery-discard"));
+        assert!(!is_mutating_request("recovery-status"));
         assert!(!is_mutating_request("insert-result 4"));
     }
 
@@ -2773,5 +2893,73 @@ mod tests {
             handle_request(server, flags.clone()).unwrap();
             assert_eq!(woken(), wakes, "{command:?}");
         }
+    }
+
+    #[test]
+    fn malformed_recovery_requests_change_nothing() {
+        assert_eq!(recovery_request("status"), None, "not a recovery request");
+        for request in [
+            "recovery-copy",
+            "recovery-copy everything",
+            "recovery-copy snippet x",
+            "recovery-copy snippet 1 2",
+            "recovery-discard x",
+            "recovery-discard 1 2",
+            "recovery-status now",
+            "recovery-unknown",
+        ] {
+            assert_eq!(
+                recovery_request(request).as_deref(),
+                Some("{\"error\":\"usage\"}\n"),
+                "{request}"
+            );
+        }
+        let status: serde_json::Value =
+            serde_json::from_str(&recovery_request("recovery-status").unwrap()).unwrap();
+        assert_eq!(status["persisted"], false);
+        assert_eq!(status["timed_eviction"], true);
+        assert_eq!(status["clipboard_export"]["available"], true);
+        assert!(status["items"].is_array());
+        assert_eq!(
+            status["instance"].as_str(),
+            Some(crate::recovery::instance())
+        );
+    }
+
+    // WE-1211-11: item IDs start again after a restart. A copy or discard
+    // that names another daemon run is refused and changes nothing; one
+    // that names this run, or none (older clients), proceeds.
+    #[test]
+    fn recovery_actions_from_another_daemon_run_are_refused() {
+        let _guard = crate::recovery::global_store_test_lock();
+        crate::recovery::clear_for_test();
+        let text = || {
+            Some(crate::recovery::ExportableText {
+                text: zeroize::Zeroizing::new("kept".into()),
+                class: wayexpand_core::ClipboardContentClass::public_text(),
+            })
+        };
+        let id = crate::recovery::record("character", text(), None, std::time::Instant::now())
+            .expect("kept");
+        let reply = |request: String| -> serde_json::Value {
+            serde_json::from_str(&recovery_request(&request).unwrap()).unwrap()
+        };
+        let stale = reply(format!("recovery-discard {id} instance=0123456789abcdef"));
+        assert_eq!(stale["error"], "stale-instance");
+        assert_eq!(stale["discarded"], 0);
+        let stale = reply(format!(
+            "recovery-copy snippet {id} instance=0123456789abcdef"
+        ));
+        assert_eq!(stale["result"], "unavailable");
+        assert_eq!(stale["error"], "stale-instance");
+        let stale = reply("recovery-discard instance=0123456789abcdef".to_owned());
+        assert_eq!(stale["discarded"], 0, "discard-all is fenced too");
+        let current = reply(format!(
+            "recovery-discard {id} instance={}",
+            crate::recovery::instance()
+        ));
+        assert_eq!(current["discarded"], 1);
+        assert_eq!(current["error"], serde_json::Value::Null);
+        crate::recovery::clear_for_test();
     }
 }

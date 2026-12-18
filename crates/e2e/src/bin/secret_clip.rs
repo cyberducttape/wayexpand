@@ -11,8 +11,11 @@
 //! does not use ext-data-control and maps a toplevel window to read the
 //! clipboard on KWin, which moves keyboard focus away from the window a
 //! scenario is about to type into.
+//!
+//! `wx-e2e-secret-clip --read` prints the selection's plain text the same
+//! way, also without a surface, and nothing when there is no text.
 
-use std::io::Write;
+use std::io::{Read, Write};
 
 use anyhow::{bail, Context, Result};
 use wayland_client::{
@@ -38,6 +41,8 @@ struct State {
     /// `--list-types`: keep offers and record the selection's types.
     listing: bool,
     offer_types: std::collections::HashMap<wayland_client::backend::ObjectId, Vec<String>>,
+    /// `--read`: the offers themselves, to receive the selection's text.
+    offers: std::collections::HashMap<wayland_client::backend::ObjectId, ExtDataControlOfferV1>,
     selection: Option<Option<wayland_client::backend::ObjectId>>,
 }
 
@@ -127,6 +132,10 @@ impl Dispatch<ExtDataControlOfferV1, ()> for State {
         }
         if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
             state
+                .offers
+                .entry(wayland_client::Proxy::id(offer))
+                .or_insert_with(|| offer.clone());
+            state
                 .offer_types
                 .entry(wayland_client::Proxy::id(offer))
                 .or_default()
@@ -141,9 +150,10 @@ wayland_client::delegate_noop!(State: ignore ExtDataControlManagerV1);
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(text), None) = (args.next(), args.next()) else {
-        bail!("usage: wx-e2e-secret-clip TEXT | --list-types");
+        bail!("usage: wx-e2e-secret-clip TEXT | --list-types | --read");
     };
-    let listing = text == "--list-types";
+    let reading = text == "--read";
+    let listing = text == "--list-types" || reading;
     let connection = Connection::connect_to_env().context("no Wayland display")?;
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
@@ -166,6 +176,26 @@ fn main() -> Result<()> {
         let Some(selection) = state.selection.take() else {
             bail!("the compositor did not report the current selection");
         };
+        if reading {
+            let offer = selection.as_ref().and_then(|id| {
+                let types = state.offer_types.get(id)?;
+                let mime_type = TEXT_TYPES
+                    .iter()
+                    .find(|wanted| types.iter().any(|offered| offered == *wanted))?;
+                Some((state.offers.get(id)?.clone(), *mime_type))
+            });
+            if let Some((offer, mime_type)) = offer {
+                let (mut reader, writer) = std::io::pipe()?;
+                offer.receive(mime_type.to_owned(), std::os::fd::AsFd::as_fd(&writer));
+                connection.flush()?;
+                drop(writer);
+                let mut text = Vec::new();
+                reader.read_to_end(&mut text)?;
+                std::io::stdout().lock().write_all(&text)?;
+            }
+            device.destroy();
+            return Ok(());
+        }
         let types = selection
             .and_then(|id| state.offer_types.remove(&id))
             .unwrap_or_default();

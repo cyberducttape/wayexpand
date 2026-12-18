@@ -19,7 +19,14 @@ set -u
 # shellcheck source=scripts/e2e-lib.sh
 . "$(dirname -- "$0")/e2e-lib.sh"
 
-export WX_E2E_TYPIST=wlroots
+# With WX_E2E_PARENT_DISPLAY (headless mode) the user types into the private
+# compositor that hosts niri, which niri receives as hardware input: niri
+# 26.04 does not pass virtual keyboards through the input-method grab.
+if [ -n "${WX_E2E_PARENT_DISPLAY:-}" ]; then
+    export WX_E2E_TYPIST=parent
+else
+    export WX_E2E_TYPIST=wlroots
+fi
 e2e_output_backend=wlroots
 e2e_compatibility_mode=tracked-focus
 # This private harness deliberately exercises explicitly enabled paced
@@ -39,6 +46,41 @@ activate() {
     [ -n "$window_id" ] || return 1
     niri msg action focus-window --id "$window_id" >>"$case_dir/niri-msg.log" 2>&1 || return 1
     wait_until 30 sink_focused "$1"
+}
+
+# compositor_layouts_are LAYOUTS: niri reports exactly these (comma separated)
+# layouts, in order. It names them as xkeyboard-config describes them.
+compositor_layouts_are() {
+    expected_names=
+    old_ifs=$IFS
+    IFS=,
+    for layout_name in $1; do
+        case "$layout_name" in
+            us)
+                described='English (US)'
+                if [ "${E2E_LAYOUT:-}" = us:altgr-intl ]; then
+                    described='English (intl., with AltGr dead keys)'
+                fi
+                ;;
+            de) described=German ;;
+            fr) described=French ;;
+            *) IFS=$old_ifs; return 1 ;;
+        esac
+        expected_names="$expected_names$described;"
+    done
+    IFS=$old_ifs
+    [ "$(niri msg --json keyboard-layouts | jq -r '[.names[] + ";"] | add')" = "$expected_names" ]
+}
+
+# Switch to the second layout, for niri and for the typist.
+switch_layout() {
+    niri msg action switch-layout next >>"$case_dir/niri-msg.log" 2>&1 || return 1
+    wait_until 30 second_layout_is_active || return 1
+    typist_layout 2
+}
+
+second_layout_is_active() {
+    [ "$(niri msg --json keyboard-layouts | jq .current_idx)" = 1 ]
 }
 
 route_ready() {
@@ -87,6 +129,12 @@ if ! wait_until "$((startup_seconds * 10))" niri msg version \
 fi
 trap end_case EXIT
 trap 'exit 1' INT TERM
+
+typist_layout 1
+if [ -n "${E2E_LAYOUT:-}" ]; then
+    run_layout_capture_scenarios
+    exit 0
+fi
 
 if [ "$e2e_input_source" = input-method ]; then
     run_backend_conformance_suite input-method app-filter-follows-focus layer-shell-focus-identity \

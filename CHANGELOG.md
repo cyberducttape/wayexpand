@@ -4,6 +4,421 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Compositor detection asks which process serves the session's Wayland
+  display (the socket's kernel peer credentials) before trusting another
+  compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc
+  owns this display, so a nested session no longer follows its parent labwc
+  (WE-1217-02). With no desktop metadata, KWin or GNOME Shell is chosen only
+  if it serves this display; the IBus service used to take whichever of the
+  two answered first (WE-1217-01). `Compositor::resolve` reports why a
+  session is unresolved: missing metadata, conflicting endpoints, or an
+  endpoint it could not confirm.
+- niri: the last focus check before non-atomic output reads the window and
+  overview state from one event-stream snapshot and refuses an incomplete or
+  ambiguous one; separate requests could straddle a focus change.
+- One parser in `wayexpand-core` (`DesktopName`) recognizes desktops from
+  `XDG_CURRENT_DESKTOP` for backend selection, the IBus service, setup,
+  `doctor` and the GUI (WE-1216-14). It compares whole components, so a name
+  that only contains "wayfire" no longer selects Wayfire's tracker.
+- The IBus service resolves its window tracker exactly as the daemon does, so
+  a nested session with inherited compositor variables no longer follows its
+  parent's windows (WE-1216-17). IBus checks use the shared desktop-name
+  parser (WE-1216-16).
+- Window-tracker discovery names the Sway, Hyprland, niri, COSMIC, labwc and
+  Wayfire trackers; it used to say only KDE and GNOME had one.
+- The uinput route honours the configured layout fallback it is given on
+  every desktop without a live layout provider.
+- The backend explanation names the focused-window tracker in use instead of
+  "not shipped" outside KDE (WE-1216-09).
+- When maximum-compatibility setup finds no output, it names the explicit
+  `evdev-uinput` route if this session and policy allow it (WE-1216-04). It
+  never selects uinput itself.
+- The niri and labwc end-to-end harnesses run headless (`E2E_HEADLESS=1`).
+  niri's types into the compositor hosting it: niri 26.04 does not pass
+  virtual keyboards through the input-method grab (WE-1216-02). That typist
+  supports other XKB layouts, AltGr and dead keys, and `--layout` runs
+  German, French and layout-switch capture scenarios (WE-1216-13). Sway and
+  labwc run the same scenarios with `--layout` (WE-1216-20).
+- A trigger may contain a character typed with a dead key or Compose sequence,
+  such as `;rêve`, on the input-method route; composing used to discard the
+  trigger typed so far (WE-1216-15). A cancelled sequence's leftover text
+  ends the trigger instead of completing it, and a focus change discards the
+  sequence (WE-1217-03). Composed text typed right behind a key still being
+  passed through now reaches the application after that key, not before it
+  (WE-1217-04).
+- A dead key typed with AltGr or Shift (`~` on many layouts) composes when the
+  modifier is released before the next letter; releasing AltGr used to cancel
+  it, and Shift could stay held in the application.
+
+- An unattended GNOME setup finish requires a complete preflight report
+  (WX-1213-24). The checks a GNOME report contains, and what an unattended
+  finish needs of each, are one table in `backend-ibus`
+  (`GNOME_SETUP_CHECKS`) shared by the CLI and the GUI: a missing check, an
+  unknown extra one, or a safety prerequisite (`tools`, `gnome-session`)
+  that is not an explicit pass opens the review. The GNOME end-to-end test
+  checks a live report lists exactly those checks.
+- The one-time login entry is published with a single no-replace rename of
+  the complete, synced file (WX-1213-25). The fallback that created it in
+  place, visible half-written and deleted by path on a failed write, is
+  gone; hard links are no longer used.
+- Each setup pause is a transaction with a random id, recorded in its
+  marker and login entry and passed as `--finish-setup CONFIG
+  --transaction=ID` (WX-1213-26). A delayed launch from a cancelled pause's
+  entry neither removes nor continues a newer pause of the same
+  configuration.
+- Setup continuation markers are read once (WX-1213-27): opened without
+  following links, checked as a private user-owned regular file through the
+  open file, size-bounded and parsed into one snapshot that supplies the
+  pending state, transaction and plan.
+- Setup continuations moved to `~/.local/state/wayexpand/setup-resume/`
+  (marker v4), so a read-only configuration directory works, and a
+  configuration keeps its identity when its file, a dangling link to it or
+  its directories come into existence or disappear (WX-1213-28). v3 markers
+  beside the configuration (unreleased) are not resumed.
+- The GUI explains why it cannot reopen after login (another
+  configuration's setup holds the entry, a filesystem that cannot hold it
+  safely, a permissions problem) in a notice that stays until closed,
+  instead of one generic warning (WX-1213-29).
+- README install guidance is generated from the release-status manifest
+  (WX-1213-35): the status row, the install table and the PPA section no
+  longer recommend the PPA while its packages are behind.
+  `scripts/check-ppa-revision.py` reports the commit compiled into each
+  published PPA package and how far it is behind `main`; today both series
+  serve `a97d37aede5d` (8 December), 191 commits behind.
+- Fix the Ubuntu PPA build (WX-1213-08). Since 8 December the publisher's
+  `git fetch` and `git push` ran in the project checkout instead of the
+  vendored publication tree, so every sync pushed GitHub main to
+  `launchpad-vendored` and Launchpad stopped at `debian/rules clean` with
+  "missing or invalid build revision". The PPA kept serving the 8 December
+  1.3.7 snapshot. The workflow test now publishes to a local repository and
+  checks the branch carries `vendor/` and the revision stamp.
+- GNOME setup continuations are bound to one configuration (WX-1213-07).
+  The marker was shared by every configuration in a directory, so pausing
+  setup for `work.toml` showed as pending for `personal.toml`, and
+  cancelling one cleared the other. Each configuration now has its own
+  marker, stored next to the configuration file with every symbolic link
+  resolved, and named after and recording a SHA-256 of that resolved path,
+  so a link in another directory, a chain of links or a relative path
+  reaches the same continuation (WX-1213-17). Markers from earlier
+  versions are not resumed.
+- The one-time login entry records the same configuration identity, so
+  cancelling or finishing setup through any path to a configuration
+  removes its entry (WX-1213-18). Only one setup reopens WayExpand at
+  login: setup for another configuration no longer replaces the entry of
+  a setup that is still pending, and says which configuration holds it;
+  an entry left by a finished or cancelled setup is replaced (WX-1213-19).
+- On a filesystem without no-replace renames, the one-time login entry is
+  not added, and an existing one is left in place with instructions,
+  instead of being checked and deleted in a way that could remove a file
+  swapped in meanwhile (WX-1213-09). When WayExpand cannot remove the
+  entry, the GUI shows a notice that stays until closed, also on the
+  library recovery screen and when the background runtime fails to start
+  (WX-1213-21).
+- The GUI validates a setup preflight report as a whole (current schema,
+  well-formed checks, no repeated check ids) before reading anything from
+  it; a malformed report opens diagnostics instead of the setup review
+  (WX-1213-14, WX-1213-20).
+- README and packaging docs: package availability refreshed for the 1.3.7
+  release (WX-1213-15). The release-status manifest records each PPA
+  series' source snapshot date and latest build result, and a series can
+  be called current only while its builds succeed (WX-1213-22).
+- Library intake runs git with automatic gc and maintenance off. git ran
+  them detached after a fetch, beyond the process-group kill and resource
+  limits, and a repack could delete a pack while intake measured it,
+  failing the add with a bare "No such file or directory" (WX-1213-23;
+  about 1 in 50 parallel test runs before, none in 300 after).
+- Espanso import is pinned by golden fixtures covering YAML that parsers
+  disagree on, so a YAML library upgrade cannot change imports unnoticed.
+- The one-time GNOME login entry now reopens WayExpand with the
+  configuration whose setup paused, so a custom configuration is resumed
+  instead of the default one. Finishing, cancelling or opening another
+  configuration leaves its entry alone. Paths that would need escaping in a
+  desktop entry are refused (WX-1212-01). The entry is published only with operations
+  that fail when a file exists (a hard link, or an exclusive create where
+  the filesystem has no hard links), and removal moves whatever is there to
+  a private name and deletes it only if it is the matching WayExpand
+  entry, putting anything else back without replacing a newer file. A
+  launch from the entry removes only its own configuration's entry, once.
+- Finishing a paused setup after login skips the review only when the plan
+  recorded with the pause (IBus route, `compatibility_mode`, `--terminals` /
+  `--evdev-apps` coverage and exact build: version and commit, versioned
+  format) matches what it would run and the setup check shows no problem setup cannot
+  fix by itself; otherwise the review opens and names it (WX-1212-03). The
+  check fails closed: a report that is not a GNOME report, is empty or
+  malformed, has an unknown state, or lacks passing `tools` and
+  `gnome-session` checks always shows the review. A build without a known
+  commit never skips it.
+- **Log out now** reports when `gnome-session-quit` fails and says how to
+  log out from the system menu (WX-1212-04).
+- IBus checks carry a typed `remediation`; `install_package` is read from it
+  instead of comparing the human-readable fix text (WX-1212-05).
+- The GUI detects the compositor once at start, and its tests pin it, so they
+  give the same results under GNOME, KDE, Sway or headless CI (WX-1212-06).
+- `wayexpand upgrade --check` on GNOME reports `not_installed` or
+  `not_in_use` instead of `unknown` when no WayExpand extension is installed
+  or loaded, and `update_required` (run `wayexpand setup`) when the
+  installed per-user copy is an older build than the package bundles, which
+  a logout alone would load again. In the GUI, **Check again** while
+  another task runs keeps the review's findings instead of clearing them.
+- `wayexpand ibus status --json` (and the IBus route in `doctor --json`)
+  adds `install_package` to a failed `tools` check when the fix is
+  installing `ibus`: the package manager, package and exact command. The
+  GUI reads it instead of parsing the human-readable `fix`, offers
+  **Check again** next to the copy button, and re-runs the setup checks by
+  itself when you return to the window after copying the command.
+- First-time GNOME setup no longer stalls at the required logout. When setup
+  pauses so GNOME can load the WayExpand extension, the GUI shows a
+  **Log out now** card instead of a setup failure report, and a one-time login
+  entry reopens WayExpand after the next login to finish. The card's
+  **Continue setup automatically after login** checkbox controls the entry,
+  and **Remind me later** hides the card for now. The entry runs only in GNOME
+  sessions, is added only for the first pause of a continuation, and is
+  removed as soon as WayExpand opens (even on the recovery screen), setup
+  finishes, or the continuation is cancelled. Only setup's exact pause line
+  shows the logout card; a failure that merely suggests logging out still
+  shows its report. Finishing skips the review dialog only
+  when replacement consent was already saved before the logout and no
+  administrator step is needed. The resume card, logout message and
+  replacement-consent checkbox use plainer wording in English, German and
+  Indonesian.
+- GNOME rollback now reads the extension's user-switch counter before it
+  checks the active source, and Shell enforces that counter on the
+  activation, so a layout switch made at any moment after the check is kept.
+  When the extension cannot vouch for user switches, rollback activates
+  nothing and leaves recovery to the user (WX-1211-49).
+- GNOME rollback re-reads the active input source just before it writes the
+  restored source list, so switching back to WayExpand at that point stops
+  the removal. That read comes before the final source-list comparison, so
+  a list change made meanwhile is not overwritten either. GSettings has no
+  conditional write: a change in the moment between that comparison and the
+  write is still not caught, and manual recovery stays the fallback.
+- Manual rollback instructions now follow the automatic order (switch away
+  first, then remove WayExpand), name layouts as GNOME shows them (for
+  example "German (no dead keys)") instead of `xkb:de+nodeadkeys`, and carry
+  the stable ID `WX-GNOME-INPUT-SOURCE-MANUAL-001`. The GUI's setup report
+  then offers **Open keyboard settings** (WX-1211-50).
+- The GUI's version check reads `gnome_extension_runtime`: when GNOME Shell
+  still runs the previous extension build it offers **Log out now** or
+  **Later**, and an unreadable state is never reported as current
+  (WX-UX-001).
+- PR CI's concurrency lane now also triggers for the CLI, GUI, TUI, backend
+  selection, GNOME window backend, action broker, broker crates and process
+  supervisor, matching every package in the stress matrix; a test keeps the
+  matrix and the classifier in step (WX-1211-51).
+- GNOME rollback after a failed setup no longer overwrites layout changes
+  made while it runs. It activates the previous source through its own
+  freshly verified Shell context (owner, extension build and instance),
+  only while the source it expects is still active. It then re-reads the
+  source list, recalculates the removal against the latest list, and writes
+  only if the list is unchanged, retrying up to three times. If it cannot
+  finish, it names the previous source and how to restore it by hand.
+- `wayexpand upgrade --check` reports whether GNOME Shell still runs an
+  older build of the WayExpand extension (`gnome_extension_runtime` in
+  JSON) and that a logout loads the new one. Expansion keeps working until
+  then.
+- CI runs the concurrent stress, seeded fault and daemon soak jobs on pull
+  requests that touch the daemon, the core engine or the capture and output
+  backends, not only on pushes.
+- The GNOME window tracker now finds GNOME Shell's extension-management
+  interface on GNOME Shell 50, which serves it only at `/org/gnome/Shell`.
+  Before, `doctor`, `setup` and the daemon queried only
+  `/org/gnome/Shell/Extensions`, so on GNOME 50 they could never confirm,
+  enable or roll back the WayExpand extension, and `app_filter` snippets
+  never matched. Both paths are now tried, in the same order as the
+  end-to-end scripts.
+- `wayexpand setup` on GNOME no longer rolls back a freshly installed
+  extension when GNOME Shell refuses to enable it because the extension was
+  installed after this login. Setup keeps the installed copy and reports
+  `not-loaded-this-session`, asking for one logout and login, instead of
+  removing the files the next login needs.
+- GNOME setup's activation context now also pins the loaded extension
+  instance. Activation checks the Shell owner, the extension build and that
+  instance, so an extension reloaded or replaced without GNOME Shell
+  restarting is refused before anything is activated. Every activation
+  request made through the context names that instance, and GNOME Shell
+  enforces it in the same main-loop turn as each attempt. This holds
+  whether or not the extension can vouch for user switches: the new
+  `ActivateInputSourceInInstance` method replaces the unfenced fallback,
+  and the extension's `InputSourceSwitchProtocol` is now 2, so an
+  extension still loaded from before the upgrade is refused until you log
+  in again. Setup also revalidates the context just before activating,
+  even when WayExpand was already registered.
+- GNOME setup reads, modifies and writes the input-source list with no
+  D-Bus round trip in between. It writes only if the list is unchanged
+  since it was read, retries up to three times, and otherwise stops without
+  writing. This is best-effort conflict detection, not an atomic update:
+  GSettings has no compare-and-set, so a layout change that lands in the
+  moment between setup's last check and its write can still be
+  overwritten.
+- Rollback after a failed GNOME setup undoes only what setup itself did. A
+  journal records whether setup wrote the WayExpand source and whether it
+  requested activation, each as not attempted, uncertain or applied. A
+  WayExpand source you registered or activated yourself during setup is
+  left alone; an uncertain change is undone like an applied one.
+- `recovery_withdrawals_unconfirmed` now also counts copies withdrawn by
+  `recovery-discard`, and copies kept on an item whose other text is still
+  held, each once. Withdrawals count from the moment they are made: a
+  discard's copies are watched before it waits on them, and the sweeper's
+  batch stays visible while it waits. A discard also wakes the sweeper.
+  `recovery_withdrawals_tracking` becomes `degraded` once
+  any withdrawal went unwatched, so a zero count is not read as proof that
+  every cancelled session ended.
+- When organization policy drops one text of a recovery item, that text's
+  pending copy is cancelled at once but stays on the item until it ends. A
+  later discard of the remaining text still warns if that copy offered the
+  text.
+- Recovery copies withdrawn on expiry, eviction or a policy change that do
+  not confirm stopping in time are now watched until they end, without being
+  waited on again. `status` reports `recovery_withdrawals_unconfirmed` and
+  `recovery_withdrawals_untracked_total`, and `wayexpand doctor --json`
+  reports them under `daemon.recovery_withdrawals`.
+- GNOME setup binds the input-source change to one verified Shell instance
+  and extension build. It checks them again immediately before changing
+  GNOME's source list, and activates only through that Shell. A failed
+  rollback now names the source to restore by hand.
+- An extension with a newer switch protocol than WayExpand now gets "update
+  WayExpand" advice. Before, it got the "log out and back in" advice meant
+  for an old extension.
+- Setup now refuses to switch GNOME's input source through a loaded
+  WayExpand extension that predates the switch protocol. That older
+  extension can only activate unconditionally, with no deadline in Shell.
+  Setup checks this before it registers anything, and the error says to log
+  out and back in so the installed extension loads.
+- A recovery copy's clipboard exposure is now read only after its session
+  is seen to have ended, and before its ticket is forgotten. A copy that
+  offers the text and ends at that moment is no longer missed.
+- Documented what cancelling a recovery copy guarantees. A copy cancelled
+  before it began publishing never sends its selection. One that had begun
+  is always counted as possibly offered. Only `copies_withdrawn` means the
+  copy has stopped.
+- Fixed a race in a clipboard withdrawal test that failed CI's concurrent
+  stress job.
+- Withdrawing a recovery copy no longer waits for that copy, even while it
+  is writing its clipboard selection. Cancellation and the copy's progress
+  now share one atomic state, so a withdrawal returns within its time limit.
+  A copy caught mid-write is reported as possibly offered, and as
+  unconfirmed if it does not stop in time. The global recovery lock is never
+  held while waiting for a copy.
+- A selection write that fails part-way is recorded as uncertain, and such
+  a copy never reports success. A copy reports success only if it confirms
+  clipboard ownership before any withdrawal, so a withdrawn copy cannot
+  report "copied".
+- Discard replies add `texts_offered_earlier`. It counts discarded items
+  whose text was offered by a copy that has since ended, so that earlier
+  clipboard exposure is still reported. `copies_already_offered` now also
+  counts ended copies. The CLI and GUI warn in both cases.
+- `wayexpand recovery` warns on standard error when `--id` is given without
+  `--instance`.
+- A recovery copy now sets and sends its clipboard selection under the
+  same lock that withdrawing takes. A withdrawal that returns first means no
+  selection request was ever sent, so a discarded copy can no longer replace
+  the clipboard afterwards. Copies track three stages separately: allowed to
+  publish, request sent, and ownership confirmed.
+- Retrying an unconfirmed recovery copy keeps the earlier copy's
+  cancellation handle until that copy has stopped. A discard right after the
+  retry withdraws and reports both copies.
+- A text that expires, is evicted or is no longer allowed by policy has its
+  pending copy cancelled at that moment. The background sweeper now only
+  waits for the copy to confirm it stopped.
+- `wayexpand recovery copy-*` and `discard` accept `--instance TOKEN`, the
+  `instance` from `recovery status --json`. A request from before a daemon
+  restart is then refused with a specific message instead of acting on a
+  different item.
+- The GUI now shows both discard warnings when both apply (a copy that did
+  not confirm stopping, and text already offered on the clipboard). It no
+  longer reports a discard that removed nothing as a success.
+- Documented that a GNOME extension older than the switch protocol, still
+  loaded before a new login, gets no Shell-side activation deadline.
+- GNOME input-source activation fixes the deadline it gives GNOME Shell
+  once, at the start, from the same deadline as WayExpand's own. Before,
+  time spent connecting to the session bus was not deducted, so Shell could
+  still switch the source after WayExpand had reported the activation as
+  unconfirmed. Activation requests, and extension enable and disable, now
+  go to the unique bus name of the Shell that WayExpand verified, not to
+  `org.gnome.Shell`, so a service that takes over the name in between never
+  receives them.
+- A recovery copy and its withdrawal now decide atomically which came first.
+  A withdrawn copy can no longer put the text on the clipboard after its
+  last check, and a withdrawal that comes after the offer reports it in
+  `copies_already_offered`.
+- A recovery copy whose result never arrived is now `unconfirmed`, not
+  `failed`. It keeps its cancellation handle until its clipboard session is
+  known to have stopped, so a discard, expiry or retry still withdraws a
+  session that might yet finish. A retry stops it before starting again.
+- `recovery-status` reports a per-run `instance` token. The GUI sends it
+  with copy and discard, and the daemon refuses (`stale-instance`) requests
+  that name another run. Item IDs restart at 1 after a daemon restart, so a
+  GUI left open could otherwise act on a different item with the same ID.
+- Expiry, eviction and policy changes now withdraw all pending recovery
+  copies at once, under one shared wait, as an explicit discard does.
+- The GUI now shows the result of a recovery discard, including copies that
+  did not confirm stopping and texts that had already been offered on the
+  clipboard.
+- Withdrawing a recovery copy (on discard, expiry or a policy change) no
+  longer goes through the clipboard copy service. Before, a withdrawal could
+  deadlock that service, and its 1-second limit did not bound waiting to
+  submit the request. The copy's cancellation handle is now made and stored
+  with the recovery item before the copy is dispatched. Cancelling sets it
+  directly, and the copy checks it immediately before it offers the text.
+  So a discard that races the start of a copy still stops it. `wayexpand
+  recovery discard` reports copies that had already offered the text, which
+  a clipboard manager may have kept.
+- Refusal notices are sent to the notification service's verified unique
+  bus name rather than its well-known name. A service that restarts between
+  the check and the notice can no longer receive the old instance's
+  replacement ID: WayExpand submits a fresh notice to the new instance.
+- The setup lock is now released explicitly when setup, recovery or a login
+  refresh finishes. An flock lock belongs to the open file description, and
+  a process spawned at the same moment shares it until it starts its
+  program, so the lock could stay held briefly after the holder finished and
+  a following setup was told another one was running. Found by the
+  concurrent stress job.
+- Input method v2: a replacement now refuses when the input context changed
+  after the trigger was matched (focus moved, the field was deactivated, or
+  it became sensitive), even if the newly focused field also ends with the
+  same trigger. Previously, a focus change and the new field's report
+  arriving together while the input method settled its output or waited for
+  a lagging report could delete the trigger text in the wrong field.
+- GNOME: switching input sources (for example to WayExpand's IBus source
+  during setup) is now confirmed by watching GNOME's active source rather
+  than by a single read after the request: three reads in a row must show
+  it. GNOME can reload its input-source manager just after activating a
+  source, when the source list was changed or IBus became ready, and
+  restore the previous one. WayExpand then requests the source again (up to
+  three times) and, if GNOME keeps restoring it, says which source it ended
+  on. It requests again only when the WayExpand GNOME Shell extension shows
+  the user made no switch meanwhile (it counts the interactive switches
+  from the keyboard shortcut and the panel menu, which GNOME's reload does
+  not make). So a user who switches back to their previous layout during
+  setup is not overridden; with an extension that cannot tell, WayExpand
+  does not request again. The extension follows the same rule in its own
+  retries while GNOME is still registering a source or starting IBus: a
+  user switch stops them and is reported. Every request, retries included,
+  carries the switch count WayExpand took before the first one, and GNOME
+  Shell checks it in the same step as the activation, so a switch made
+  between WayExpand's check and its next request is not undone either.
+  Shell also gets WayExpand's deadline, as an absolute monotonic time: a
+  request it handles late (its main loop was busy), or a retry that comes
+  due late, activates nothing and is reported as expired. Shell's deadline
+  ends 250 ms before WayExpand stops waiting, so nothing is switched after
+  WayExpand gave up. The count only vouches for "no switch" while
+  every source is watched; a source it cannot watch, or a replaced input
+  source manager, makes it unavailable. Each count is tied to the
+  extension instance that kept it, so a count from before the extension
+  was reloaded never matches one from after. WayExpand uses the count only
+  when the extension advertises the switch protocol
+  (`InputSourceSwitchProtocol` = 1); without it, it makes one
+  unconditional request and no retry. An extension that advertises the
+  protocol but lacks the conditional method is reported as an error,
+  never answered with an unconditional activation. A source someone else
+  switched to meanwhile is left as chosen and reported, never overridden. The whole switch is
+  bounded by one 12-second deadline, set before WayExpand looks for GNOME
+  Shell, split between connecting and each call so neither can overrun it,
+  and checked after every D-Bus call, so a result that arrives late,
+  including the last confirming read, is reported as unconfirmed rather
+  than as success.
+  A source GNOME has not registered yet, or whose IBus engine is not ready,
+  is reported as not available yet instead of as a failed activation.
 - Input method v2: an expansion is no longer refused because the field's
   report lags behind characters the input method has just committed. When
   the field answered a commit later than the 50 ms pacing wait, an answer
@@ -57,6 +472,80 @@ All notable changes to WayExpand are documented here.
   trigger unchanged. `E2E_FOCUS_STRESS_SEED` replays a run's round plan
   (the seed is printed); `E2E_FOCUS_STRESS_ROUNDS` sets the round count
   (default 12).
+- uinput output no longer pauses because a keyboard-like device without a
+  Caps Lock indicator is attached next to a normal keyboard. A device that
+  cannot send any key the active layout maps to a lock is ignored. On KDE
+  Plasma and GNOME, which keep one keyboard state per seat and mirror it to
+  every keyboard's LEDs, a lit or unlit Caps Lock LED is authoritative.
+  Elsewhere, a lock-capable device without an indicator still pauses output.
+  Devices that are not full keyboards but can hold a modifier or change a
+  lock (a Shift pedal, a macro pad with Caps Lock) are now checked too, so a
+  modifier held on one pauses output instead of being ignored.
+- uinput output now honours `terminal_paste`: in listed terminals and
+  `raw_capture_apps`, multi-line and long replacements are pasted through
+  the clipboard instead of being refused. uinput presses the paste shortcut
+  itself after checking that no physical modifier is held.
+- Paste mode now switches to clipboard delivery only when the typing
+  backend refused the text itself: a character the active layout cannot
+  type, text over the keystroke limit, or a line break. Previously any
+  preflight refusal did. A held physical modifier, a focus change, an
+  unavailable layout or policy now refuses, and a lost connection
+  reconnects. libei keeps clipboard delivery when its server omits the
+  active layout group, because the paste shortcut uses fixed keycodes.
+- A replacement refused because it contains a line break or tab (uinput,
+  or a terminal with paste disabled), or a character the active layout
+  cannot type on uinput, now shows the refusal notification with its
+  "Copy snippet" action. Nothing is erased or typed. Status reports
+  `output_last_unsupported: "control-characters"` for line breaks and tabs.
+- When output stops after it started (for example, clipboard ownership
+  changes after the trigger was erased and restoring the trigger is not
+  safe), the daemon now shows a notification that the trigger may be gone
+  and the snippet missing or incomplete. It offers **Copy snippet** and
+  **Copy trigger**; each copies only when pressed, and nothing is replayed
+  automatically. `refusal_notifications = false` turns the notification off.
+- Refused and interrupted snippets stay recoverable without the
+  notification: new `wayexpand recovery status|copy-snippet|copy-trigger|
+  discard` and a **Recover a snippet** card in the GUI diagnostics. This also
+  works when notifications are off, dismissed or replaced by a newer one. A
+  copy removes the text only after the clipboard confirms it, so a failed
+  copy can be retried; before, pressing the button consumed the text even
+  when the copy failed. Up to three items are kept for ten minutes, in
+  memory only, and a sweeper wipes them when they expire even if nothing
+  reads them again (notifications off or unreachable, GUI closed, no later
+  expansion). It also wipes held texts once organization policy stops
+  allowing their export. A copy still unconfirmed when `wayexpand recovery`
+  stops waiting is followed up: a later confirmation removes the text and
+  a failure shows in `wayexpand recovery status`.
+- Snippet recovery needs `ext-data-control-v1`, so it is **not available on
+  GNOME** (Mutter does not offer it). There the notification shows no copy
+  button, `wayexpand recovery status` and the GUI explain why, a copy request
+  returns `unsupported` instead of a generic failure, and no text is kept.
+  A clipboard that is only unreachable for now (the compositor did not
+  answer) is reported as temporary: texts are kept until they expire and
+  copies are still attempted.
+- The GUI's **Recover a snippet** card shows each item's time left. A copy
+  waiting for confirmation shows as pending and cannot be started again
+  until it finishes. A failed copy shows its reason and a **Retry copy**
+  button, and the card refreshes by itself while a copy is pending. The
+  time left counts down locally, and expired items drop off on their own.
+  Each copy has an operation ID, and only the latest copy of a text can
+  change its state. The daemon runs one copy of a text at a time: a second
+  request from the CLI, another GUI or a notification gets the pending
+  operation instead of starting another.
+- A notification's copy buttons now name the recovery item they copy, and
+  a click copies only the item that notification currently shows. Before,
+  a notification server that kept the ID when a newer refusal replaced the
+  notice could make the button copy the older snippet. Clicks on replaced
+  notices, or from before a notification-service restart, copy nothing.
+  Actions also count only from the notification service instance (its
+  unique bus name) that showed the notice. A service that restarts between
+  two notices is noticed before the next one is shown, and its successor's
+  reused IDs are never replaced.
+- Discarding a recovery item cancels and erases it: a clipboard copy of it
+  that has not finished is withdrawn, so its text is not offered on the
+  clipboard afterwards, and `wayexpand recovery discard` reports whether
+  that was confirmed. Texts that expire, or that organization policy stops
+  allowing, have pending copies withdrawn the same way.
 - Input-method emergency pass-through now starts at half of the bounded
   deferred-input queue, leaving half the queue for the rest of a compositor
   dispatch batch after matching is suspended. Activation and hard queue

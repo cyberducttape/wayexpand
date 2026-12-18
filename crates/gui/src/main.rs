@@ -55,9 +55,11 @@ use wayexpand_core::{
 /// when deciding whether a saved GNOME continuation belongs to this login.
 /// `XDG_CURRENT_DESKTOP` is descriptive metadata and may be absent or stale;
 /// it must not make the CLI resume setup while the GUI hides the continuation.
-pub(crate) fn gnome_setup_resume_pending_for_current_session(path: &Path) -> bool {
-    let is_gnome = wayexpand_backend_selection::Compositor::detect()
-        == wayexpand_backend_selection::Compositor::Gnome;
+pub(crate) fn gnome_setup_resume_pending_for_current_session(
+    path: &Path,
+    compositor: wayexpand_backend_selection::Compositor,
+) -> bool {
+    let is_gnome = compositor == wayexpand_backend_selection::Compositor::Gnome;
     let is_wayland =
         env::var("XDG_SESSION_TYPE").is_ok_and(|session| session.eq_ignore_ascii_case("wayland"));
     wayexpand_core::gnome_ibus_setup_resume_pending_for_session(path, is_gnome, is_wayland)
@@ -532,6 +534,11 @@ struct GuiApp {
     desktop_test_review_open: bool,
     backend_test_help_open: bool,
     service_restart_confirm_open: bool,
+    /// The upgrade check found GNOME Shell still running the previous
+    /// extension build: offer a logout or let the user postpone it.
+    upgrade_logout_prompt_open: bool,
+    /// A running `gnome-session-quit`; reports whether GNOME accepted it.
+    logout_request: Option<mpsc::Receiver<bool>>,
     service_restart_unit: Option<String>,
     service_restart_reset_portal_token: bool,
     reset_dialog_open: bool,
@@ -577,6 +584,24 @@ struct GuiApp {
     diagnostics_sender: Option<SyncSender<runtime::Request>>,
     runtime_sender: Option<SyncSender<runtime::Request>>,
     runtime_receiver: Option<mpsc::Receiver<runtime::Completion>>,
+    /// Problems that need the user to act by hand, such as a login entry
+    /// WayExpand could not remove. Unlike `status`, later messages do not
+    /// replace them: they stay until dismissed.
+    notices: Vec<String>,
+    /// Items the service keeps for `wayexpand recovery`, without text.
+    recovery_items: Vec<serde_json::Value>,
+    /// The service run the shown items came from; sent back with copy and
+    /// discard so IDs from before a restart cannot reach other items.
+    recovery_instance: Option<String>,
+    /// Why this session can never copy recovery text, from `recovery-status`.
+    recovery_export_unavailable: Option<String>,
+    /// Why the clipboard is unreachable right now (copies may still work later).
+    recovery_export_temporary: Option<String>,
+    /// When to ask the service again while a copy is pending.
+    recovery_refresh_at: Option<Instant>,
+    /// When the last `recovery-status` arrived: item lifetimes count down
+    /// from it on the local monotonic clock.
+    recovery_status_at: Option<Instant>,
     diagnostics_running: bool,
     diagnostics_checked_at: Option<Instant>,
     pending_control: usize,
@@ -661,6 +686,31 @@ struct GuiApp {
     /// its first real-app test is pending.
     setup_unverified_rollback_available: bool,
     gnome_setup_resume_pending: bool,
+    /// The compositor this GUI runs under, detected once at load. Code reads
+    /// this field rather than detecting again, so tests can pin it and give
+    /// the same result under any desktop.
+    pub(crate) compositor: wayexpand_backend_selection::Compositor,
+    /// Opened by the one-time login entry after setup paused for a GNOME
+    /// logout: the transaction to continue once, as soon as no other task
+    /// runs. The ID itself is kept, not a yes/no, so it can be checked again
+    /// when setup actually starts.
+    finish_setup_transaction: Option<String>,
+    /// Finishing this paused-setup transaction: skip the review dialog when
+    /// nothing new needs approval (see `finish_paused_setup_without_review`).
+    finish_paused_setup_transaction: Option<String>,
+    /// Passed to the next setup command as `--transaction=ID`, so the CLI
+    /// checks under its setup lock that this transaction is still pending.
+    setup_resume_transaction: Option<String>,
+    /// Setup paused in this run because GNOME needs a fresh login; the first
+    /// run guide shows the logout card instead of "Finish setup".
+    logout_to_finish_setup: bool,
+    /// "Remind me later" on the setup continuation card, for this run only;
+    /// the continuation and its login entry are kept.
+    resume_card_postponed: bool,
+    /// The user copied the IBus install command from setup's review; re-run
+    /// the checks when they return to the window.
+    ibus_package_command_copied: bool,
+    setup_window_was_focused: bool,
     onboarding_show_troubleshooting: bool,
     language: Language,
     strings: Strings,
@@ -988,7 +1038,15 @@ impl GuiApp {
         let config_document = persistence::read_config_document(loaded.source())?;
         let config_revision = loaded.revision.clone();
         let config = loaded.config;
-        let gnome_setup_resume_pending = gnome_setup_resume_pending_for_current_session(&path);
+        // Tests run as if under no known compositor, whatever desktop runs
+        // them; a test that needs one sets `compositor` itself.
+        let compositor = if cfg!(test) {
+            wayexpand_backend_selection::Compositor::Unknown
+        } else {
+            wayexpand_backend_selection::Compositor::detect()
+        };
+        let gnome_setup_resume_pending =
+            gnome_setup_resume_pending_for_current_session(&path, compositor);
         let preview_library_snippets = config.includable_snippets();
         let preview_library_revision = config_revision.clone();
         let search_index = library::SearchIndex::new(&config);
@@ -1101,6 +1159,8 @@ impl GuiApp {
             desktop_test_review_open: false,
             backend_test_help_open: false,
             service_restart_confirm_open: false,
+            upgrade_logout_prompt_open: false,
+            logout_request: None,
             service_restart_unit: None,
             service_restart_reset_portal_token: false,
             reset_dialog_open: false,
@@ -1153,6 +1213,13 @@ impl GuiApp {
             diagnostics_sender: None,
             runtime_sender: None,
             runtime_receiver: None,
+            notices: Vec::new(),
+            recovery_items: Vec::new(),
+            recovery_instance: None,
+            recovery_export_unavailable: None,
+            recovery_export_temporary: None,
+            recovery_refresh_at: None,
+            recovery_status_at: None,
             diagnostics_running: false,
             diagnostics_checked_at: None,
             pending_control: 0,
@@ -1222,6 +1289,14 @@ impl GuiApp {
             desktop_test_dialog_required,
             setup_unverified_rollback_available: false,
             gnome_setup_resume_pending,
+            compositor,
+            finish_setup_transaction: None,
+            finish_paused_setup_transaction: None,
+            setup_resume_transaction: None,
+            logout_to_finish_setup: false,
+            resume_card_postponed: false,
+            ibus_package_command_copied: false,
+            setup_window_was_focused: true,
             onboarding_show_troubleshooting: false,
             language: prefs.language,
             strings,
@@ -1277,6 +1352,8 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         let ctx = &ctx;
+        self.continue_finish_setup_launch();
+        self.poll_logout_request(ctx);
         if let Some(capture) = self.screenshot.as_mut() {
             let view = capture.take_view();
             capture.tick(ctx);
@@ -1386,6 +1463,7 @@ impl eframe::App for GuiApp {
         // edge, and the editor's action bar sits above the status line but
         // only across the editor itself.
         self.render_status_bar(root, &palette);
+        self.render_notices(root, &palette);
         self.render_snippet_list(root, &palette);
         self.render_editor_actions(root, &palette);
         // First run already has a dedicated, guided matcher/desktop test.
@@ -1398,6 +1476,7 @@ impl eframe::App for GuiApp {
         self.render_pending_action(ctx, &palette);
         self.render_evdev_setup(ctx, &palette);
         self.render_setup_consent(ctx);
+        self.render_upgrade_logout_prompt(ctx);
         self.render_installation_repair_dialog(ctx, &palette);
         if self.any_dialog_open() {
             // Dim the window behind an open dialog so it reads as one.
@@ -1455,10 +1534,11 @@ pub(crate) fn app_icon() -> egui::IconData {
 /// Resolve the optional CONFIG argument. An unrecognized option is an error
 /// rather than a path: treating `--version` as a config file would create it
 /// in the working directory on the first save.
-fn run_recovery(path: PathBuf, error: String) -> Result<()> {
+fn run_recovery(path: PathBuf, error: String, notice: Option<String>) -> Result<()> {
     let prefs = load_gui_prefs();
     let strings = Strings::new(prefs.language);
-    let recovery = recovery::RecoveryApp::new(path, error, strings);
+    let notice = notice.map(|error| strings.login_entry_not_removed(&error));
+    let recovery = recovery::RecoveryApp::new(path, error, notice, strings);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([760.0, 560.0])
@@ -1494,7 +1574,7 @@ fn config_path_argument(argument: Option<String>) -> Result<PathBuf> {
 fn main() -> Result<()> {
     if matches!(env::args().nth(1).as_deref(), Some("--help" | "-h")) {
         println!(
-            "Usage: wayexpand-gui [CONFIG]\n       wayexpand-gui --picker [--copy-only] [CONFIG]\n       wayexpand-gui --form SPEC\n\nNative Wayland settings editor for WayExpand.\n\n--picker     Quick-insert window for searching saved snippets.\n--copy-only  Copy the selected snippet for manual paste; do not request insertion.\n--form       Snippet form window; started by the daemon for snippets with fields."
+            "Usage: wayexpand-gui [CONFIG]\n       wayexpand-gui --finish-setup CONFIG [--transaction=ID]\n       wayexpand-gui --picker [--copy-only] [CONFIG]\n       wayexpand-gui --form SPEC\n\nNative Wayland settings editor for WayExpand.\n\n--picker     Quick-insert window for searching saved snippets.\n--copy-only  Copy the selected snippet for manual paste; do not request insertion.\n--form       Snippet form window; started by the daemon for snippets with fields.\n--finish-setup  Continue a GNOME setup paused for logout; started once by a login entry."
         );
         return Ok(());
     }
@@ -1521,12 +1601,44 @@ fn main() -> Result<()> {
         let path = config_path_argument(config)?;
         return picker::run(path, copy_only);
     }
-    let path = config_path_argument(env::args().nth(1))?;
+    let finish_setup = env::args().nth(1).as_deref() == Some(wayexpand_core::FINISH_SETUP_ARGUMENT);
+    let path = config_path_argument(env::args().nth(if finish_setup { 2 } else { 1 }))?;
+    // `--finish-setup CONFIG --transaction=ID`: the paused setup the login
+    // entry was made for. Entries from before transactions carry none.
+    let finish_transaction = if finish_setup {
+        match env::args().nth(3) {
+            None => None,
+            Some(argument) => {
+                match argument.strip_prefix(wayexpand_core::FINISH_SETUP_TRANSACTION_OPTION) {
+                    Some(id) if env::args().nth(4).is_none() => Some(id.to_owned()),
+                    _ => anyhow::bail!("unexpected argument {argument}; see wayexpand-gui --help"),
+                }
+            }
+        }
+    } else {
+        None
+    };
+    let mut login_entry_error = None;
+    if finish_setup {
+        // One-shot: remove the login entry before anything can fail, so even
+        // a library that opens the recovery screen is not reopened at every
+        // login. Only the entry that launched this GUI, for this
+        // configuration and transaction: a delayed launch must not remove a
+        // newer continuation of another configuration, or a newer pause of
+        // this one. This is the only removal on this path.
+        if let Err(error) = wayexpand_core::remove_finish_setup_autostart_for_transaction(
+            &path,
+            finish_transaction.as_deref(),
+        ) {
+            eprintln!("could not remove the one-time WayExpand login entry: {error}");
+            login_entry_error = Some(error.to_string());
+        }
+    }
     // A library that fails to load opens a recovery screen instead of
     // stopping the GUI before its window appears.
     let mut app = match GuiApp::load(path.clone()) {
         Ok(app) => app,
-        Err(error) => return run_recovery(path, error.to_string()),
+        Err(error) => return run_recovery(path, error.to_string(), login_entry_error),
     };
     if let Err(error) = app.start_runtime() {
         eprintln!("WayExpand background runtime could not start: {error:#}");
@@ -1535,6 +1647,13 @@ fn main() -> Result<()> {
     }
     app.ensure_onboarding_test_snippet();
     app.check_unverified_route_trial();
+    // Left in place, the entry reopens WayExpand at every login: say so,
+    // and how to remove it, until the user dismisses it.
+    if let Some(error) = login_entry_error {
+        let notice = app.strings.login_entry_not_removed(&error);
+        app.notices.push(notice);
+    }
+    app.prepare_finish_setup_launch(finish_setup, finish_transaction.as_deref());
     if app.runtime_unavailable {
         app.status = Status::error(app.strings.background_runtime_unavailable(
             app.clipboard_fallback_allowed(),

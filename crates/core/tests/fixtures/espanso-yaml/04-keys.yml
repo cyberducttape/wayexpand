@@ -1,0 +1,12 @@
+matches:
+  - trigger: ":dup"
+    replace: "first"
+    replace: "second"
+  - {trigger: ":flow", replace: "flow style"}
+  - ? trigger
+    : ":complex"
+    replace: "complex key"
+  - "trigger": ":quotedkey"
+    "replace": "quoted key"
+  - trigger: ":yes2"
+    replace: on

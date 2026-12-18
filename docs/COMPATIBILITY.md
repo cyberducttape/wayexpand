@@ -340,7 +340,12 @@ verified rather than merely free of hard failures.
   `engine`, GNOME session/source checks, `field-input`, `surrounding-text`,
   and `target-insertion`),
   `title`, `state` (`pass`, `warn`, `fail`, `unknown`, or `skip`), `detail`,
-  `problem_id` (stable diagnostic ID or null), and `fix` (string or null).
+  `problem_id` (stable diagnostic ID or null), `fix` (string or null), and
+  `install_package` (object or null; additive). `install_package` is set only
+  on a failed `tools` check whose fix is installing the missing `ibus`
+  command on a recognized distribution: `manager` (`apt`, `dnf`, `pacman`, or
+  `zypper`), `package` (`ibus`), and `command` (the exact command line).
+  Consumers should act on this object rather than parse `fix`.
   Component registration failures use `WX-IBUS-001`, an unselected engine
   uses `WX-IBUS-002`, replacement refusal uses `WX-POLICY-001`, conflicting
   Plasma Wayland toolkit overrides use `WX-IBUS-TOOLKIT-001`, an unavailable KWin IBus
@@ -880,12 +885,15 @@ performed its test.
 - `raw_capture_fallback_enabled` (bool): Whether the validated configuration enables app-scoped raw-capture matching. IBus setup clears it until coordinated runtime ownership is available. It does not prove that evdev is receiving events or that a target field can be safely replaced. Added in status schema 32.
 - `raw_capture_app_count` (integer): Number of effective app IDs assigned to the active raw-capture fallback, or zero when disabled. The IDs themselves are not exposed. Added in status schema 32.
 - `capture_app_scope_state` (string): `unrestricted`, `allowed`, `outside_allowlist`, or `unknown`. It reports whether the current focus is accepted by the daemon's application scope without exposing an app ID. `unknown` means a live focus tracker or app identity is unavailable; scoped matching fails closed in that state. Added in status schema 33.
-- `terminal_paste` (string): Paste mode in effect for the focused window: `off`, `multiline`, or `always`. It is the configured `settings.terminal_paste` while one of `settings.terminal_apps` has focus on the libei route, and `off` otherwise. Added in status schema 44.
+- `terminal_paste` (string): Paste mode in effect for the focused window: `off`, `multiline`, or `always`. It is the configured `settings.terminal_paste` while one of `settings.terminal_apps` has focus on the libei or uinput route, and `off` otherwise. Added in status schema 44.
 - `terminal_paste_destination` (string): Content-free class of the active paste target: `none`, `listed_terminal`, or `scoped_application`. Use it with `terminal_paste` to distinguish an enabled setting from a focused terminal that actually qualifies for the terminal paste shortcut. Added in status schema 45.
 - `terminal_paste_total` (integer): Complete clipboard text transfers observed after a terminal paste shortcut since daemon start. Wayland does not identify the reader as the focused terminal, so this counter does not confirm target insertion. Added in status schema 44.
 - `terminal_paste_fallbacks_total` (integer): Pastes that could not start (no data control, or a clipboard holding non-text data) and were typed instead. Added in status schema 44.
 - `terminal_paste_unread_total` (integer): Paste keys pressed that the terminal never answered by reading the clipboard; such outcomes are uncertain. Added in status schema 44.
 - `terminal_paste_last_failure` (string): Content-free failure category from the latest output transaction, or `none`. Categories distinguish trigger-erasure focus refusal, EIS device/disconnect/backlog/flush failures, cancellation, input interruption, safety-check failure, paste-key failure, and clipboard preparation refusals such as rich data, sensitive metadata, incomplete MIME lists, or an unrestorable selection. A complete clipboard transfer is a distinct acknowledged outcome, not a failure. It never contains an error string or text content. Added in status contract version 26.
+- `recovery_withdrawals_unconfirmed` (integer): Cancelled snippet-recovery clipboard copies whose session has not yet confirmed ending, each counted once. This covers withdrawals on expiry, eviction, policy changes and `recovery-discard`, and copies kept on an item whose other text is still held. Each counts from the moment it is made: queued for the sweeper, while the sweeper or a discard is waiting on it, and afterwards. They are watched until they end, without being waited on again. Content-free; `wayexpand doctor --json` reports it as `daemon.recovery_withdrawals.unconfirmed`.
+- `recovery_withdrawals_untracked_total` (integer): Unconfirmed withdrawals no longer watched because more than 32 were pending at once. Reported by doctor as `daemon.recovery_withdrawals.untracked_total`.
+- `recovery_withdrawals_tracking` (string): `complete`, or `degraded` once any withdrawal went unwatched. When `degraded`, an `unconfirmed` count of zero does not prove every cancelled session has ended. Reported by doctor as `daemon.recovery_withdrawals.tracking`. All three added without a status schema change.
 - `input_events_total` (integer): Count of text/key/backspace/delimiter events accepted by the matching engine since daemon start. It contains no key or text values and is intended for sanitized live diagnostics. Added in status schema 27.
 - `evdev_raw_key_events_total` (integer): Count of raw key press, release, and repeat events processed by the evdev source since daemon start. It contains no keycodes or text and distinguishes device activity from matcher input. Added in status schema 34.
 - `evdev_layout_unavailable_key_events_total` (integer): Count of evdev key events discarded because no trustworthy active keyboard layout snapshot was available. Added in status schema 34.
@@ -905,7 +913,7 @@ performed its test.
 - `output_refused_total` (integer): Outputs refused before their first keystroke since daemon start: no consent, a focus change after the match, or focus no tracker could confirm. Nothing was erased or inserted for them and they are never retried. Added in status schema 8.
 - `output_last_refusal` (string): Reason for the most recent refusal: `compatibility-mode-off`, `focus-changed`, `focus-unconfirmed`, or `none`. Added in status schema 8.
 - `output_unsupported_total` (integer): Expansions refused before typing because the output route could not type them exactly: a character outside its set (a keystroke route types only characters the active keyboard layout produces directly, or only ASCII if it cannot check the layout), more characters than it accepts, or a cursor move it cannot make. Not counted in `output_refused_total`. `wayexpand explain` names the cause for a given trigger. Added in 1.3.x without a schema change.
-- `output_last_unsupported` (string): Cause of the most recent pre-insertion refusal: `unicode`, `too-long`, `cursor`, `unicode-keymap` (the active libei keymap cannot type a character), `fallback-too-slow`, `layout-mismatch`, `active-layout-unavailable`, `keyboard-state-busy`, or `none`. This diagnostic contains no snippet text or character values. Backend-specific labels added in status schema 25.
+- `output_last_unsupported` (string): Cause of the most recent pre-insertion refusal: `unicode`, `too-long`, `cursor`, `unicode-keymap` (the active libei keymap cannot type a character), `fallback-too-slow`, `layout-mismatch`, `active-layout-unavailable`, `keyboard-state-busy`, `control-characters` (a newline or tab the typing route does not synthesize), or `none`. This diagnostic contains no snippet text or character values. Backend-specific labels added in status schema 25.
 - `command_containment` (string): Selected cleanup mechanism: `cgroup` or `process-group`; `invalid` means an unrecognized `WAYEXPAND_PROCESS_CGROUP` value and command startup fails.
 - `command_containment_mode` (string): Configured policy: `required-cgroup` (the default and bundled systemd mode), `process-group-compatibility` (only when `WAYEXPAND_PROCESS_CGROUP=disabled` is explicitly set), or `invalid`. Required cgroup setup fails closed for each command if the delegated cgroup is unavailable. Added additively without changing the status schema.
 - `command_containment_self_test` (string): `passed` only after the daemon launches a harmless child that starts a new session and confirms cgroup cancellation/reaping from its own service context; `failed-permission-denied`, `failed-not-found`, `failed-timeout`, `failed-unsupported`, `failed-other`, `explicitly-disabled`, `invalid-policy`, or `unsupported-platform` report degraded guarantees. The Action Broker publishes the equivalent value in the `action_broker` object. `wayexpand doctor --security` requires `passed` for each command-capable service.
@@ -1123,6 +1131,66 @@ with a reported outcome; the picker uses it. The daemon replies
 `insert-result` is read-only and allowed when
 `disable_control_socket_mutations` is true; `insert-target-tracked` is not.
 Neither reply includes snippet content.
+
+`recovery-status`, `recovery-copy <snippet|trigger> [id]` and
+`recovery-discard [id]` (used by `wayexpand recovery` and the GUI) reach the
+snippets the daemon kept after refusing them or after output stopped
+part-way. Each reply is one JSON object and never contains the texts.
+`recovery-status` returns `items` (newest first; each has `id`, `reason`,
+`snippet`, `trigger`, `age_seconds`, `expires_in_seconds`, `snippet_copy` and
+`trigger_copy` (`idle`, `pending`, `unconfirmed` or `failed`, or null for a
+text the item does not hold; `unconfirmed` means the copy reported no success
+but its clipboard session has not been seen to stop, so a retry or discard
+stops that session first, and it reads `failed` once the session has ended)
+and `copy_failure` (the latest failure reason, or null)),
+`window_seconds`, `max_items`, `persisted` (always `false`), `instance` (a
+random token for this daemon run; item IDs start again at 1 after a restart),
+`timed_eviction` (always `true`: texts are wiped when they expire even if
+nothing reads the store) and `clipboard_export` (`available`, `state` and
+`reason`). `state` is `available`, `temporarily-unavailable` (the
+compositor did not answer; texts are kept until they expire and copies are
+still attempted) or `unsupported` (no Wayland display, or no
+`ext-data-control-v1`, as on GNOME; no texts are kept). `recovery-copy` returns
+`result`: `copied` (the text is then removed), `pending` (the clipboard did
+not confirm within 1.5 s; the text is kept, and the daemon keeps waiting:
+a later confirmation removes it, a failure shows in `recovery-status`;
+`operation` identifies the copy, and only the latest copy of a text may
+change its state, so a slow earlier copy cannot overwrite a newer one),
+`failed` with `reason` (kept), `unsupported` with `reason` (this session
+cannot export to the clipboard), or `unavailable` with `error` `not-found`
+or `part-unavailable`. Without an
+id it copies from the newest item that has that part; `recovery-discard`
+without an id discards every item. Discarding cancels and erases: a copy
+of a discarded text that is still pending is withdrawn (its text is no
+longer offered on the clipboard), and the reply has `discarded`,
+`copies_withdrawn` (copies whose session is confirmed to have ended),
+`copies_unconfirmed` (copies whose cancellation was requested but whose
+session did not confirm ending within 1 s in total), `copies_already_offered`
+(copies, running or ended, that may have sent their clipboard selection:
+withdrawing ends WayExpand's offer but cannot erase a copy a clipboard
+manager kept) and `texts_offered_earlier` (discarded items whose text any
+copy may ever have offered, including copies whose tracking ended before the
+discard). Cancelling is a request and never waits. A copy that had not yet
+begun publishing when it was cancelled never sends a selection request; one
+that had begun may still send it, and is then always counted in
+`copies_already_offered`. Only `copies_withdrawn` means the copy has
+stopped. A text that expires or that
+organization policy no longer allows is withdrawn the same way. Only one
+copy of a text runs at a time: `recovery-copy` while one is pending
+returns `pending` with that copy's `operation`. `recovery-copy` and
+`recovery-discard` accept a final `instance=<token>` word naming the run the
+client's item list came from (the GUI sends it); when it names another run,
+nothing changes and the reply is `{"result":"unavailable","error":"stale-instance"}`
+for a copy, or `discarded` 0 with `error` `stale-instance` for a discard.
+Without the word, the request applies to the current run as before.
+`wayexpand recovery copy-*` and `discard` send it when given
+`--instance TOKEN`, and exit `1` with a stale-instance message when the
+daemon refuses it. With `--id` but without `--instance` they still act on the current
+run, and print a warning on standard error. A malformed request returns
+`{"error":"usage"}` and changes nothing. `recovery-status` is read-only;
+`recovery-copy` and `recovery-discard` are refused when
+`disable_control_socket_mutations` is true. `wayexpand recovery copy-*` exits
+`1` unless the result is `copied`.
 
 `wayexpand insert --verified <trigger>` is the verified-target form of the
 CLI: it reads `focus` and sends `insert-target` for the window focused when

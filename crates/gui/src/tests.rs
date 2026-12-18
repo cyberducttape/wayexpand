@@ -107,6 +107,7 @@ fn ibus_capture_and_insertion_readiness_use_their_own_checks() {
                 problem_id: None,
                 detail: "installed".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "daemon",
@@ -115,6 +116,7 @@ fn ibus_capture_and_insertion_readiness_use_their_own_checks() {
                 problem_id: None,
                 detail: "running".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "registered",
@@ -123,6 +125,7 @@ fn ibus_capture_and_insertion_readiness_use_their_own_checks() {
                 problem_id: None,
                 detail: "registered".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "manifest-scope",
@@ -131,6 +134,7 @@ fn ibus_capture_and_insertion_readiness_use_their_own_checks() {
                 problem_id: None,
                 detail: "protected system executable".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "selected",
@@ -139,6 +143,7 @@ fn ibus_capture_and_insertion_readiness_use_their_own_checks() {
                 problem_id: None,
                 detail: "selected".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "engine",
@@ -147,6 +152,7 @@ fn ibus_capture_and_insertion_readiness_use_their_own_checks() {
                 problem_id: None,
                 detail: "running".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "consent",
@@ -155,6 +161,7 @@ fn ibus_capture_and_insertion_readiness_use_their_own_checks() {
                 problem_id: Some("WX-POLICY-001"),
                 detail: "replacement is disabled".into(),
                 fix: Some("review compatibility mode".into()),
+                remediation: None,
             },
         ],
         activity: None,
@@ -4941,6 +4948,7 @@ fn ibus_setup_consent_exposes_unsafe_shared_manifest_scope() {
             problem_id: Some("WX-IBUS-MULTIUSER-001"),
             detail: "shared manifest refers to a home-directory executable".into(),
             fix: None,
+            remediation: None,
         }],
         activity: None,
     });
@@ -5016,6 +5024,7 @@ fn header_reports_a_live_ibus_engine_instead_of_a_stopped_service() {
                 problem_id: None,
                 detail: "protected system executable".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "engine",
@@ -5024,6 +5033,7 @@ fn header_reports_a_live_ibus_engine_instead_of_a_stopped_service() {
                 problem_id: None,
                 detail: "running".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "selected",
@@ -5032,6 +5042,7 @@ fn header_reports_a_live_ibus_engine_instead_of_a_stopped_service() {
                 problem_id: None,
                 detail: "WayExpand is selected".into(),
                 fix: None,
+                remediation: None,
             },
         ],
         activity: Some(live_ibus_reading(pid, started)),
@@ -5081,6 +5092,7 @@ fn kde_header_requires_selected_engine_and_fresh_process_evidence() {
                 problem_id: None,
                 detail: "protected system executable".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "registered",
@@ -5089,6 +5101,7 @@ fn kde_header_requires_selected_engine_and_fresh_process_evidence() {
                 problem_id: None,
                 detail: "registered".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "engine",
@@ -5097,6 +5110,7 @@ fn kde_header_requires_selected_engine_and_fresh_process_evidence() {
                 problem_id: None,
                 detail: "running".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "selected",
@@ -5105,6 +5119,7 @@ fn kde_header_requires_selected_engine_and_fresh_process_evidence() {
                 problem_id: Some("WX-IBUS-002"),
                 detail: "another engine is selected".into(),
                 fix: Some("select WayExpand".into()),
+                remediation: None,
             },
         ],
         activity: Some(live_ibus_reading(pid, started)),
@@ -5142,6 +5157,7 @@ fn gnome_route_readiness_follows_the_engine_not_the_companion_daemon() {
         problem_id: None,
         detail: String::new(),
         fix: None,
+        remediation: None,
     };
     let mut app = header_test_app("gnome-route-ready");
     let engine_pid = 42_424;
@@ -6105,6 +6121,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "protected system executable".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "engine",
@@ -6113,6 +6130,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "running".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "registered",
@@ -6121,6 +6139,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "registered".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "selected",
@@ -6129,6 +6148,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "WayExpand is selected".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "config-generation",
@@ -6137,6 +6157,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "expected configuration loaded".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "consent",
@@ -6145,6 +6166,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: String::new(),
                 fix: None,
+                remediation: None,
             },
         ],
         activity: Some(live_ibus_reading(pid, started)),
@@ -6162,6 +6184,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "protected system executable".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "engine",
@@ -6170,6 +6193,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "running".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "registered",
@@ -6178,6 +6202,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "registered".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "selected",
@@ -6186,6 +6211,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "WayExpand is selected".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "config-generation",
@@ -6194,6 +6220,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "expected configuration loaded".into(),
                 fix: None,
+                remediation: None,
             },
             IbusCheck {
                 id: "consent",
@@ -6202,6 +6229,7 @@ fn the_header_is_green_only_for_a_confirmed_insertion_in_this_session() {
                 problem_id: None,
                 detail: "allowed for test".into(),
                 fix: None,
+                remediation: None,
             },
         ],
         activity: Some(live_ibus_reading(pid, started)),
@@ -6511,4 +6539,303 @@ fn snippet_list_route_verdicts_follow_the_daemons_output_route() {
         app.route_fits().unwrap()[1],
         RouteFit::Refused(RouteLimit::Unicode { position: 3, .. })
     ));
+}
+
+#[test]
+fn snippet_recovery_discards_report_their_outcome_and_name_the_service_run() {
+    // WE-1211-13: the discard result is shown, including copies that did
+    // not confirm stopping or had already offered the text. WE-1211-11: the
+    // shown list's service run is remembered, and a refusal because the
+    // service restarted says so.
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-recovery-discard-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.finish_recovery(
+        "recovery-status",
+        Ok(
+            serde_json::json!({"items": [{"id": 1, "reason": "character", "snippet": true}],
+            "instance": "run-a"}),
+        ),
+    );
+    assert_eq!(app.recovery_instance.as_deref(), Some("run-a"));
+    let discard = |copies: serde_json::Value| {
+        let mut reply = serde_json::json!({"discarded": 1, "copies_withdrawn": 0,
+            "copies_unconfirmed": 0, "copies_already_offered": 0});
+        for (key, value) in copies.as_object().unwrap() {
+            reply[key] = value.clone();
+        }
+        reply
+    };
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(serde_json::json!({}))),
+    );
+    assert!(app.status.is_success());
+    assert_eq!(app.status.text(), app.strings.snippet_recovery_discarded());
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(
+            serde_json::json!({"copies_withdrawn": 1, "copies_already_offered": 1}),
+        )),
+    );
+    assert!(!app.status.is_success() && !app.status.is_error());
+    assert_eq!(
+        app.status.text(),
+        app.strings.snippet_recovery_discard_offered()
+    );
+    // WE-1211-17: both warnings at once, and nothing discarded is not a
+    // success.
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(
+            serde_json::json!({"copies_unconfirmed": 1, "copies_already_offered": 1}),
+        )),
+    );
+    let text = app.status.text().to_owned();
+    assert!(text.contains(&app.strings.snippet_recovery_discard_unconfirmed(1)));
+    assert!(text.contains(app.strings.snippet_recovery_discard_offered()));
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(serde_json::json!({"discarded": 0}))),
+    );
+    assert!(!app.status.is_success());
+    assert_eq!(
+        app.status.text(),
+        app.strings.snippet_recovery_discard_none()
+    );
+    // WE-1211-21: a copy that ended before the discard still warns.
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(serde_json::json!({"texts_offered_earlier": 1}))),
+    );
+    assert_eq!(
+        app.status.text(),
+        app.strings.snippet_recovery_discard_offered()
+    );
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(discard(serde_json::json!({"copies_unconfirmed": 2}))),
+    );
+    assert_eq!(
+        app.status.text(),
+        app.strings.snippet_recovery_discard_unconfirmed(2)
+    );
+    app.finish_recovery(
+        "recovery-discard 1 instance=run-a",
+        Ok(serde_json::json!({"discarded": 0, "error": "stale-instance"})),
+    );
+    assert_eq!(app.status.text(), app.strings.snippet_recovery_stale());
+    app.finish_recovery(
+        "recovery-copy snippet 1 instance=run-a",
+        Ok(serde_json::json!({"result": "unavailable", "error": "stale-instance"})),
+    );
+    assert_eq!(app.status.text(), app.strings.snippet_recovery_stale());
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn snippet_recovery_completions_update_the_list_and_status() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-recovery-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [{"id": 2, "reason": "interrupted", "snippet": true, "trigger": true}]})),
+    );
+    assert_eq!(app.recovery_items.len(), 1);
+    app.finish_recovery(
+        "recovery-copy trigger 2",
+        Ok(serde_json::json!({"result": "copied", "id": 2, "part": "trigger"})),
+    );
+    assert!(app.status.is_success());
+    app.finish_recovery(
+        "recovery-copy snippet 2",
+        Ok(serde_json::json!({"result": "failed", "id": 2, "reason": "no clipboard"})),
+    );
+    assert!(app.status.is_error());
+    // A service that cannot answer clears the list instead of keeping a
+    // stale one.
+    app.finish_recovery("recovery-status", Err("not reachable".into()));
+    assert!(app.recovery_items.is_empty());
+
+    // A pending copy is visible, so the card can hold further copies of
+    // that text until it is confirmed or fails.
+    app.finish_recovery(
+        "recovery-status",
+        Ok(
+            serde_json::json!({"items": [{"id": 3, "reason": "character", "snippet": true,
+            "trigger": false, "snippet_copy": "pending", "trigger_copy": null,
+            "expires_in_seconds": 400}]}),
+        ),
+    );
+    assert!(app.recovery_copy_pending());
+    // The lifetime counts down locally from the report, without a refresh.
+    let item = app.recovery_items[0].clone();
+    let reported_at = app.recovery_status_at.unwrap();
+    assert_eq!(app.recovery_seconds_left(&item, reported_at), Some(400));
+    assert_eq!(
+        app.recovery_seconds_left(&item, reported_at + Duration::from_secs(150)),
+        Some(250)
+    );
+    assert_eq!(
+        app.recovery_seconds_left(&item, reported_at + Duration::from_secs(900)),
+        Some(0)
+    );
+    app.finish_recovery(
+        "recovery-status",
+        Ok(
+            serde_json::json!({"items": [{"id": 3, "reason": "character", "snippet": true,
+            "trigger": false, "snippet_copy": "failed", "copy_failure": "not confirmed"}]}),
+        ),
+    );
+    assert!(!app.recovery_copy_pending());
+
+    // A clipboard that is only unreachable right now keeps the copy buttons.
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [], "clipboard_export": {
+            "available": false, "state": "temporarily-unavailable",
+            "reason": "the compositor did not answer"
+        }})),
+    );
+    assert!(app.recovery_export_unavailable.is_none());
+    assert_eq!(
+        app.recovery_export_temporary.as_deref(),
+        Some("the compositor did not answer")
+    );
+
+    // A desktop without clipboard export is reported as such, not as a
+    // failed copy, and the card explains it instead of offering copies.
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [], "clipboard_export": {
+            "available": false,
+            "reason": "the compositor does not offer ext-data-control-v1"
+        }})),
+    );
+    assert_eq!(
+        app.recovery_export_unavailable.as_deref(),
+        Some("the compositor does not offer ext-data-control-v1")
+    );
+    app.finish_recovery(
+        "recovery-copy snippet 2",
+        Ok(serde_json::json!({"result": "unsupported", "reason": "no data control"})),
+    );
+    assert!(!app.status.is_error());
+    app.finish_recovery(
+        "recovery-status",
+        Ok(serde_json::json!({"items": [], "clipboard_export": {"available": true}})),
+    );
+    assert!(app.recovery_export_unavailable.is_none());
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn a_login_launch_never_continues_a_pause_that_replaced_its_own() {
+    use crate::app::first_run::PENDING_TRANSACTION_FOR_TEST;
+    use crate::app::setup::{current_setup_build, CLI_TASKS_FOR_TEST};
+    use wayexpand_backend_ibus::chain::{GnomeSetupCheckRule, GNOME_SETUP_CHECKS};
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-finish-transaction-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.gnome_setup_resume_pending = true;
+    app.config.settings.compatibility_mode = wayexpand_core::CompatibilityMode::TrackedFocus;
+    // A setup paused with the plan this build would run now, so nothing but
+    // the transaction stands between the preflight and an unattended finish.
+    let plan = current_setup_build().map(|build| {
+        wayexpand_core::gnome_setup_plan(
+            wayexpand_core::CompatibilityMode::TrackedFocus,
+            false,
+            false,
+            &build,
+        )
+    });
+    let pending = |id: &str| {
+        let transaction = wayexpand_core::SetupResumeTransaction {
+            id: id.to_owned(),
+            plan: plan.clone(),
+        };
+        PENDING_TRANSACTION_FOR_TEST.with(|cell| *cell.borrow_mut() = Some(Some(transaction)));
+    };
+    // A complete GNOME report in which every check passes (desktop is
+    // skipped on GNOME): on its own, it allows an unattended finish.
+    let checks: Vec<_> = GNOME_SETUP_CHECKS
+        .iter()
+        .map(|(id, rule)| {
+            let state = match rule {
+                GnomeSetupCheckRule::MustSkip => "skip",
+                _ => "pass",
+            };
+            serde_json::json!({"id": id, "state": state})
+        })
+        .collect();
+    let report = serde_json::json!({"schema": 4, "desktop": "gnome", "checks": checks}).to_string();
+    let take_tasks = || {
+        CLI_TASKS_FOR_TEST
+            .with(|cell| cell.borrow_mut().replace(Vec::new()))
+            .unwrap_or_default()
+    };
+    take_tasks();
+
+    // The entry was made for transaction A, and A is pending at launch.
+    pending("a");
+    app.prepare_finish_setup_launch(true, Some("a"));
+    assert_eq!(app.finish_setup_transaction.as_deref(), Some("a"));
+
+    // Before the launch gets to run setup, the user cancels and pauses a
+    // new setup of the same configuration: B is pending now.
+    pending("b");
+    app.continue_finish_setup_launch();
+    assert!(take_tasks().is_empty(), "the old launch started a command");
+    assert!(app.finish_paused_setup_transaction.is_none());
+    assert!(app.finish_setup_transaction.is_none());
+
+    // A launch for a transaction that is not pending does not arm at all.
+    app.prepare_finish_setup_launch(true, Some("a"));
+    assert!(app.finish_setup_transaction.is_none());
+
+    // The preflight result decides with the same complete report both ways.
+    if plan.is_some() {
+        // A is still current: setup runs unattended and the CLI is told
+        // which transaction to check under its lock.
+        pending("a");
+        app.finish_paused_setup_transaction = Some("a".into());
+        let _ = app.setup_preflight_result(&report);
+        let tasks = take_tasks();
+        assert_eq!(tasks.len(), 1, "{tasks:?}");
+        assert_eq!(tasks[0].first().map(String::as_str), Some("setup"));
+        assert!(
+            tasks[0]
+                .iter()
+                .any(|argument| argument == "--transaction=a"),
+            "{tasks:?}"
+        );
+        app.setup_consent_open = false;
+    } else {
+        eprintln!("this build has no exact identity, so a paused plan never matches; checking only the refusal");
+    }
+    // B replaced A between starting and the preflight's return: nothing
+    // runs, and the review opens instead.
+    pending("b");
+    app.finish_paused_setup_transaction = Some("a".into());
+    let _ = app.setup_preflight_result(&report);
+    assert!(
+        take_tasks().is_empty(),
+        "a replaced transaction finished unattended"
+    );
+    assert!(app.setup_consent_open, "the review did not open");
+    assert!(app.setup_resume_transaction.is_none());
+
+    CLI_TASKS_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+    PENDING_TRANSACTION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
+    let _ = fs::remove_file(&path);
 }

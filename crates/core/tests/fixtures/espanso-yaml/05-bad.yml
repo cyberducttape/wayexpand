@@ -1,0 +1,3 @@
+matches:
+  - trigger: ":bad"
+    replace: [unclosed

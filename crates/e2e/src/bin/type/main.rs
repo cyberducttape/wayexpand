@@ -12,7 +12,10 @@
 //!   method's keyboard grab decodes too) and supports only `key Left`, the
 //!   one named key that injector can send;
 //! - `xtest` (for X11) sends XTEST key events on `DISPLAY`, through the same
-//!   injector the daemon's `--backend=xtest` uses.
+//!   injector the daemon's `--backend=xtest` uses;
+//! - `parent` types the keys of `WX_E2E_PARENT_LAYOUT` (XKB
+//!   `LAYOUT[:VARIANT]`, default `us`), with AltGr and dead keys, into the private compositor hosting a nested one
+//!   (`WX_E2E_PARENT_DISPLAY`), so they arrive as its hardware input does.
 //!
 //! The `chord` operation sends a modifier shortcut through that same output
 //! API, for example Ctrl+Shift+V in the KWin clipboard regression.
@@ -23,6 +26,8 @@
 //! from the compositor; this helper never guesses.
 
 use std::io::BufRead;
+
+mod parent_keyboard;
 
 use anyhow::{bail, Context, Result};
 use wayexpand_backend_libei::{ActiveKeyboardLayout, LibeiInjector, LibeiOptions};
@@ -138,7 +143,11 @@ fn connect() -> Result<Box<dyn TextInjector>> {
                     .context("connecting to the X server's XTEST extension")?,
             ))
         }
-        _ => bail!("WX_E2E_TYPIST must be libei, wlroots or xtest"),
+        Ok("parent") => Ok(Box::new(
+            parent_keyboard::ParentKeyboard::connect()
+                .context("creating a keyboard on the host compositor")?,
+        )),
+        _ => bail!("WX_E2E_TYPIST must be libei, wlroots, xtest or parent"),
     }
 }
 
@@ -212,7 +221,13 @@ fn main() -> Result<()> {
         [mode, text] if mode == "text" => injector.insert(text).map_err(|error| error.message),
         // Its per-output keymap already sends real key events, which an
         // input method's grab receives like a physical keyboard's.
-        [mode, text] if mode == "keys" && injector.name() == "wlroots-virtual-keyboard" => {
+        [mode, text]
+            if mode == "keys"
+                && matches!(
+                    injector.name(),
+                    "wlroots-virtual-keyboard" | parent_keyboard::NAME
+                ) =>
+        {
             injector.insert(text).map_err(|error| error.message)
         }
         [mode, name, rest @ ..]
@@ -286,7 +301,10 @@ fn main() -> Result<()> {
         ),
     };
     let outcome = result.map_err(|message| anyhow::anyhow!("typing failed: {message}"));
-    if injector.name() == "wlroots-virtual-keyboard" {
+    if matches!(
+        injector.name(),
+        "wlroots-virtual-keyboard" | parent_keyboard::NAME
+    ) {
         // Sway 1.11 delivers none of a virtual keyboard's keys when its
         // client disconnects right after sending them. The daemon's keyboard
         // lives as long as the daemon; this one-shot typist must linger.

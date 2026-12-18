@@ -127,11 +127,16 @@ if [ "${FAKE_CARGO_MODE:-success}" = failure ]; then
     exit 9
 fi
 mkdir -p vendor/test-crate
+printf '%s\n' '[package]' 'name = "test-crate"' >vendor/test-crate/Cargo.toml
 printf '%s\n' '[source.crates-io]' 'replace-with = "vendored-sources"'
 EOF
 cat >"$test_root/bin/git" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [ -n "${FAKE_LAUNCHPAD_URL:-}" ] && [[ " $* " == *' remote get-url '* ]]; then
+    printf '%s\n' "$FAKE_LAUNCHPAD_URL"
+    exit 0
+fi
 if [ "${FAKE_GIT_MODE:-success}" = auth ] && [[ " $* " == *' ls-remote '* ]]; then
     printf '%s\n' 'Permission denied (publickey).' >&2
     exit 128
@@ -191,6 +196,26 @@ else
 fi
 test "$status" -eq 22
 grep -F -- 'Git publication failure' "$test_root/publish.log" >/dev/null
+
+# A successful publication pushes the vendored publication tree, never the
+# project checkout's HEAD: the branch must carry vendor/, the Cargo source
+# replacement and the revision stamp debian/rules requires. Publish to a
+# local bare repository twice; the second run must find nothing to publish.
+"$real_git" init --quiet --bare "$test_root/launchpad.git"
+for run in first second; do
+    FAKE_CARGO_MODE=success FAKE_LAUNCHPAD_URL="$test_root/launchpad.git" \
+        bash "$project_dir/scripts/publish-launchpad-branch.sh" \
+        >"$test_root/success-$run.log" 2>&1
+done
+grep -F -- 'Published launchpad-vendored' "$test_root/success-first.log" >/dev/null
+grep -F -- 'nothing to publish' "$test_root/success-second.log" >/dev/null
+published=$("$real_git" -C "$test_root/launchpad.git" rev-parse refs/heads/launchpad-vendored)
+test "$published" != "$("$real_git" -C "$project_dir" rev-parse HEAD)"
+"$real_git" -C "$test_root/launchpad.git" cat-file -e \
+    "$published:vendor/test-crate/Cargo.toml"
+"$real_git" -C "$test_root/launchpad.git" cat-file -e "$published:.cargo/config.toml"
+test "$("$real_git" -C "$test_root/launchpad.git" show "$published:debian/wayexpand-build-sha")" \
+    = "$("$real_git" -C "$project_dir" rev-parse --short=12 HEAD)"
 
 # A divergent Launchpad tag is refused unless a manual run names that tag and
 # the commit Launchpad has now; the replacement is then leased on the tag ref.

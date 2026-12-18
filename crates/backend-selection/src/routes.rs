@@ -486,7 +486,7 @@ fn route_availability_with_layout_fallback(
         ),
         "evdev-uinput"
             if !capabilities.has_keyboard_layout_provider
-                && !crate::configured_xkb_fallback_requested() =>
+                && !configured_layout_fallback =>
         {
             Err("this session has no known active keyboard-layout provider")
         }
@@ -1028,6 +1028,47 @@ mod resolved_route_tests {
     fn unknown_injection_backend_keeps_its_policy_identity() {
         assert_eq!(injection_policy_name("libei"), "libei");
         assert_eq!(injection_policy_name("future-output"), "future-output");
+    }
+
+    #[test]
+    fn uinput_uses_the_supplied_layout_fallback_for_every_desktop_without_a_provider() {
+        let route = route_contract_by_id("evdev-uinput").unwrap();
+        for compositor in [
+            Compositor::Cosmic,
+            Compositor::Niri,
+            Compositor::Labwc,
+            Compositor::Wayfire,
+            Compositor::River,
+            Compositor::Unknown,
+        ] {
+            let capabilities = Capabilities {
+                has_dev_input: true,
+                has_uinput: true,
+                uinput_seat_supported: true,
+                compositor,
+                ..Capabilities::default()
+            };
+            assert!(
+                route_availability_with_layout_fallback(
+                    route,
+                    &capabilities,
+                    IbusReadiness::Unavailable,
+                    false,
+                )
+                .is_err(),
+                "{compositor:?}"
+            );
+            assert!(
+                route_availability_with_layout_fallback(
+                    route,
+                    &capabilities,
+                    IbusReadiness::Unavailable,
+                    true,
+                )
+                .is_ok(),
+                "{compositor:?}"
+            );
+        }
     }
 
     #[test]

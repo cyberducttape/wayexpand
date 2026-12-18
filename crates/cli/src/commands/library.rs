@@ -725,10 +725,13 @@ fn repository_pack_bytes(repository: &Path) -> Result<u64> {
     let mut total = 0u64;
     let packs = repository.join(".git/objects/pack");
     for entry in fs::read_dir(packs).context("could not inspect Git pack storage")? {
-        let entry = entry?;
+        let entry = entry.context("could not inspect Git pack storage")?;
         if entry.path().extension().is_some_and(|ext| ext == "pack") {
+            let metadata = entry
+                .metadata()
+                .context("could not measure a Git pack (it changed during the check)")?;
             total = total
-                .checked_add(entry.metadata()?.len())
+                .checked_add(metadata.len())
                 .ok_or_else(|| anyhow::anyhow!("Git pack size overflow"))?;
         }
     }

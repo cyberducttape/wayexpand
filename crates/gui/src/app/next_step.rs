@@ -784,8 +784,7 @@ impl GuiApp {
             && self.ibus_diagnostics_fresh() == Some(true)
             && self.ibus_check_state("selected") == IbusCheckState::Pass
             && self.ibus_check_state("engine") == IbusCheckState::Pass
-            && (wayexpand_backend_selection::Compositor::detect()
-                != wayexpand_backend_selection::Compositor::Gnome
+            && (self.compositor != wayexpand_backend_selection::Compositor::Gnome
                 || self.ibus_check_state("gnome-source-active") == IbusCheckState::Pass)
     }
 
@@ -799,7 +798,7 @@ impl GuiApp {
         let active_daemon_source = daemon_running
             .then(|| runtime::status_field(&self.daemon_status, "source"))
             .flatten();
-        let compositor = wayexpand_backend_selection::Compositor::detect();
+        let compositor = self.compositor;
         let gnome_session = compositor == wayexpand_backend_selection::Compositor::Gnome
             || self.ibus_route.as_ref().is_some_and(|report| {
                 report.desktop == wayexpand_backend_ibus::chain::IbusDesktop::Gnome

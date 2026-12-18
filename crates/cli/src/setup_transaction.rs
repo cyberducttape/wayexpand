@@ -903,6 +903,22 @@ pub(crate) struct SetupLock {
     _files: Vec<fs::File>,
 }
 
+impl Drop for SetupLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // An flock lock belongs to the open file description, not to this
+        // descriptor. A process spawned by any thread copies the descriptor
+        // table and holds that description until it execs (close-on-exec
+        // acts only then), so closing our descriptor alone can leave the
+        // lock held after setup has finished. LOCK_UN releases it for every
+        // copy.
+        for file in &self._files {
+            // SAFETY: flock on a descriptor this lock owns.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
 pub(crate) fn acquire_setup_lock() -> Result<SetupLock> {
     use std::os::unix::fs::MetadataExt;
     let mut lock = acquire_setup_lock_at(&canonical_lock_path()?)?;
@@ -912,8 +928,8 @@ pub(crate) fn acquire_setup_lock() -> Result<SetupLock> {
     if fs::metadata(&legacy_runtime)
         .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == uid)
     {
-        let legacy = acquire_setup_lock_at(&legacy_runtime.join("wayexpand-setup.lock"))?;
-        lock._files.extend(legacy._files);
+        let mut legacy = acquire_setup_lock_at(&legacy_runtime.join("wayexpand-setup.lock"))?;
+        lock._files.append(&mut legacy._files);
     }
     Ok(lock)
 }
@@ -2838,16 +2854,18 @@ mod tests {
         const HELPER: &str = "WAYEXPAND_SETUP_LOCK_SUBPROCESS_PATH";
         const EXPECT: &str = "WAYEXPAND_SETUP_LOCK_SUBPROCESS_EXPECT";
         if let (Some(path), Some(expect)) = (std::env::var_os(HELPER), std::env::var_os(EXPECT)) {
-            let acquired = acquire_setup_lock_at(Path::new(&path)).is_ok();
-            assert_eq!(acquired, expect == "acquire");
-            return;
+            match (acquire_setup_lock_at(Path::new(&path)), expect == "acquire") {
+                (Err(error), true) => panic!("could not acquire the released lock: {error:#}"),
+                (Ok(_), false) => panic!("acquired a lock another process holds"),
+                _ => return,
+            }
         }
 
         let home = unique_test_directory("lock-subprocess");
         let path = home.join("wayexpand/setup.lock");
         let test_exe = std::env::current_exe().unwrap();
         let run_child = |expected: &str| {
-            let status = std::process::Command::new(&test_exe)
+            let output = std::process::Command::new(&test_exe)
                 .args([
                     "--exact",
                     "setup_transaction::tests::setup_lock_is_exclusive_across_processes",
@@ -2855,15 +2873,39 @@ mod tests {
                 ])
                 .env(HELPER, &path)
                 .env(EXPECT, expected)
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success(), "setup-lock subprocess failed: {expected}");
+            assert!(
+                output.status.success(),
+                "setup-lock subprocess failed: {expected}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
 
-        let held = acquire_setup_lock_at(&path).unwrap();
-        run_child("reject");
-        drop(held);
-        run_child("acquire");
+        // Several cycles: other tests in this binary spawn processes
+        // concurrently, which is what once kept a dropped lock held.
+        for _ in 0..5 {
+            let held = acquire_setup_lock_at(&path).unwrap();
+            run_child("reject");
+            drop(held);
+            run_child("acquire");
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn dropping_the_lock_releases_it_while_a_copy_of_its_descriptor_is_open() {
+        // A process spawned while setup holds the lock shares the lock's
+        // open file description until it execs. Model that copy with dup.
+        let home = unique_test_directory("lock-inherited");
+        let path = home.join("wayexpand/setup.lock");
+        let lock = acquire_setup_lock_at(&path).unwrap();
+        let inherited = lock._files[0].try_clone().unwrap();
+        drop(lock);
+        let again = acquire_setup_lock_at(&path)
+            .expect("the lock is released although a copy of its descriptor is still open");
+        drop(again);
+        drop(inherited);
         fs::remove_dir_all(home).unwrap();
     }
 

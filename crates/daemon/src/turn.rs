@@ -596,6 +596,7 @@ impl Daemon {
     /// output actor and schedule a reconnect, and only permanent failures end
     /// the event loop. The expansion is never replayed.
     pub(crate) fn recover_from_output_error(&mut self, error: EventError) -> Result<()> {
+        self.offer_interrupted_output_recovery(&error);
         if error.applied_with_cursor_position_failure() && !error.retryable() {
             warn!(
                 outcome = error.diagnostic_category(),
@@ -766,6 +767,25 @@ impl Daemon {
         Ok(())
     }
 
+    /// Output that stopped after it started may have erased the trigger and
+    /// left the snippet missing. It is never replayed automatically (that
+    /// could type into the wrong window), so offer the user a manual
+    /// recovery instead: copy the snippet or their erased trigger, from the
+    /// notification or with `wayexpand recovery` (also when notifications
+    /// are off).
+    fn offer_interrupted_output_recovery(&self, error: &EventError) {
+        if !error.may_have_erased_trigger() {
+            return;
+        }
+        crate::refusal_notice::announce_interrupted(
+            error.result.replacement_text(),
+            error.result.matched_text.as_str(),
+            error.result.insert.clipboard_content_class(),
+            &self.policy,
+            self.config.engine.refusal_notifications(),
+        );
+    }
+
     /// Count an expansion the route refused because it could not type it.
     pub(crate) fn note_unsupported_output(&self, error: &EventError) {
         let reason = if let Some(category) = error
@@ -784,12 +804,13 @@ impl Daemon {
         } else {
             None
         };
-        if let Some(reason) = reason.filter(|_| self.config.engine.refusal_notifications()) {
+        if let Some(reason) = reason {
             crate::refusal_notice::announce(
                 reason,
                 error.result.replacement_text(),
                 error.result.insert.clipboard_content_class(),
                 &self.policy,
+                self.config.engine.refusal_notifications(),
             );
         }
     }

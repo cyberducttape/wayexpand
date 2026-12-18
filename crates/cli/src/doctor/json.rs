@@ -140,6 +140,15 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
                     "source": snapshot.get("source"),
                     "backend": snapshot.get("backend"),
                     "output": output_health_from_status(&snapshot, &services),
+                    // Recovery copies whose cancellation is set but whose
+                    // clipboard session has not confirmed ending yet.
+                    "recovery_withdrawals": {
+                        "unconfirmed": snapshot.get("recovery_withdrawals_unconfirmed"),
+                        "untracked_total": snapshot.get("recovery_withdrawals_untracked_total"),
+                        // `degraded`: some went unwatched, so zero
+                        // unconfirmed does not prove they all ended.
+                        "tracking": snapshot.get("recovery_withdrawals_tracking"),
+                    },
                     "insertion": insertion_from_status(&snapshot),
                     "session_capabilities": session_capabilities_from_status(&snapshot, &services),
                     "capabilities": {

@@ -673,10 +673,20 @@ struct DataDevice {
     device: ExtDataControlDeviceV1,
 }
 
+pub(super) const NO_DATA_CONTROL: &str = "the compositor does not offer ext-data-control-v1";
+pub(super) const NO_WAYLAND_DISPLAY: &str = "no Wayland display";
+
+/// Whether this session lets the daemon own the clipboard without focus:
+/// it needs a Wayland display that offers `ext-data-control-v1` (GNOME's
+/// Mutter does not).
+pub(super) fn probe_copy_support(deadline: Instant) -> Result<(), &'static str> {
+    DataDevice::open(deadline).map(|_| ())
+}
+
 impl DataDevice {
     fn open(deadline: Instant) -> Result<Self, &'static str> {
         if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return Err("no Wayland display");
+            return Err(NO_WAYLAND_DISPLAY);
         }
         let Ok(connection) = Connection::connect_to_env() else {
             return Err("cannot connect to the Wayland display");
@@ -691,7 +701,7 @@ impl DataDevice {
         let (Some((seat_name, seat_version)), Some((manager_name, _))) =
             (state.seat, state.manager)
         else {
-            return Err("the compositor does not offer ext-data-control-v1");
+            return Err(NO_DATA_CONTROL);
         };
         let seat: wl_seat::WlSeat = registry.bind(seat_name, seat_version.min(1), &handle, ());
         let manager: ExtDataControlManagerV1 = registry.bind(manager_name, 1, &handle, ());
@@ -728,7 +738,29 @@ pub(super) fn copy_session(
     for mime_type in TEXT_TYPES {
         source.offer(mime_type.to_owned());
     }
-    device.set_selection(Some(&source));
+    // Publication is decided against withdrawal atomically: one that came
+    // first keeps the request from ever being sent; one that comes while it
+    // is being written does not wait, and is told the text may have been
+    // offered. A write that fails part-way leaves the submission uncertain.
+    if !abort.publish(|| {
+        device.set_selection(Some(&source));
+        match connection.flush() {
+            Ok(()) => true,
+            // Buffered whole; the next flush (the sync below) sends it.
+            Err(wayland_client::backend::WaylandError::Io(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                true
+            }
+            Err(_) => false,
+        }
+    }) {
+        source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return Ok(());
+    }
     if !sync_offer_events(
         &connection,
         &mut queue,
@@ -763,6 +795,20 @@ pub(super) fn copy_session(
         manager.destroy();
         let _ = connection.flush();
         return Err("clipboard ownership was not retained");
+    }
+    // Success is reported only if ownership is claimed before any
+    // withdrawal; a withdrawal after the claim knows the text was on the
+    // clipboard.
+    if !abort.claim_ownership() {
+        source.destroy();
+        device.destroy();
+        manager.destroy();
+        let _ = connection.flush();
+        return if abort.is_cancelled() {
+            Ok(())
+        } else {
+            Err("the clipboard selection could not be submitted cleanly")
+        };
     }
     let _ = result.try_send(super::CopyResult::Copied);
     loop {

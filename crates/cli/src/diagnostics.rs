@@ -661,16 +661,19 @@ fn ipc_window_tracker_environment_finding(
     };
     // Unknown (no systemd user manager answer) is not evidence of a problem.
     let environment = manager_environment?;
-    let desktop_names = |name: &str| {
-        environment.lines().any(|line| {
-            line.strip_prefix("XDG_CURRENT_DESKTOP=")
-                .is_some_and(|value| value.to_ascii_lowercase().contains(name))
-        })
-    };
+    // The same parser the service uses to recognize its desktop.
+    let exported_desktop = environment
+        .lines()
+        .find_map(|line| line.strip_prefix("XDG_CURRENT_DESKTOP="))
+        .and_then(wayexpand_core::DesktopName::parse);
     match compositor {
-        Compositor::Labwc if desktop_names("labwc") => return None,
+        Compositor::Labwc if exported_desktop == Some(wayexpand_core::DesktopName::Labwc) => {
+            return None
+        }
         // Present but naming another desktop is still a problem here.
-        Compositor::Wayfire if desktop_names("wayfire") => return None,
+        Compositor::Wayfire if exported_desktop == Some(wayexpand_core::DesktopName::Wayfire) => {
+            return None
+        }
         Compositor::Wayfire => {}
         _ => {}
     }
@@ -1005,6 +1008,7 @@ mod tests {
             problem_id: Some(problem_id),
             detail: "sanitized bridge diagnostic".into(),
             fix: Some("specific repair and retest".into()),
+            remediation: None,
         }
     }
 
@@ -1066,6 +1070,19 @@ mod tests {
             Some("XDG_CURRENT_DESKTOP=Wayfire:wlroots\n"),
         )
         .is_none());
+        assert!(ipc_window_tracker_environment_finding(
+            Compositor::Wayfire,
+            Some("XDG_CURRENT_DESKTOP=LXDE-pi-wayfire\n"),
+        )
+        .is_none());
+        assert!(
+            ipc_window_tracker_environment_finding(
+                Compositor::Wayfire,
+                Some("XDG_CURRENT_DESKTOP=not-wayfire\n"),
+            )
+            .is_some(),
+            "the service would not recognize this name either"
+        );
         assert!(ipc_window_tracker_environment_finding(Compositor::KdePlasma, Some("")).is_none());
     }
 

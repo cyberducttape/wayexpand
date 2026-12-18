@@ -34,8 +34,12 @@ impl GuiApp {
         }
         for completion in completions {
             match completion {
+                runtime::Completion::Recovery { command, result } => {
+                    self.finish_recovery(&command, result);
+                }
                 runtime::Completion::Diagnostics(snapshot) => {
                     let snapshot = *snapshot;
+                    self.request_recovery("recovery-status".into());
                     self.backend_status = snapshot.backend_status;
                     self.administrator_policy = snapshot.administrator_policy;
                     self.recommended_route = snapshot.recommended_route;

@@ -341,14 +341,14 @@ impl PasteInjector {
         {
             DeliveryRoute::ClipboardPaste
         } else {
-            // This preflight checks text size and mutable keyboard-layout
-            // representability. If the terminal mode is active and only
-            // keyboard layout/size prevents direct typing, choose clipboard
-            // delivery instead. Other direct-output refusals remain fatal.
-            match self.inner.preflight_text(text) {
+            // Only a refusal caused by the text itself (a character the
+            // layout cannot type, its length, line breaks) is answered with
+            // clipboard delivery. A held modifier, a focus change, an
+            // unavailable layout or policy is refused; a lost connection
+            // stays retryable so the daemon reconnects.
+            match self.inner.preflight_route(text) {
                 Ok(()) => DeliveryRoute::KeySequence,
-                Err(_) if mode != TerminalPaste::Off => DeliveryRoute::ClipboardPaste,
-                Err(error) => return Err(error),
+                Err(failure) => route_after_refusal(mode, failure)?,
             }
         };
         if route == DeliveryRoute::KeySequence {
@@ -726,6 +726,20 @@ fn has_terminal_control_chars(text: &str) -> bool {
 /// type exactly what they would without paste mode (bounded by
 /// `keystroke_max_chars`); terminals additionally refuse Enter and Tab unless
 /// multiline typing was explicitly allowed.
+/// The delivery route after the typing backend refused `text`, or the
+/// refusal itself when clipboard paste cannot help.
+fn route_after_refusal(
+    mode: TerminalPaste,
+    failure: wayexpand_core::PreflightFailure,
+) -> Result<DeliveryRoute, InjectorError> {
+    match failure.refusal {
+        wayexpand_core::PreflightRefusal::RouteSolvable if mode != TerminalPaste::Off => {
+            Ok(DeliveryRoute::ClipboardPaste)
+        }
+        _ => Err(failure.error),
+    }
+}
+
 fn allows_typing_fallback(text: &str, terminal: bool, allow_multiline_typing: bool) -> bool {
     let control_ok = !terminal || !has_terminal_control_chars(text) || allow_multiline_typing;
     control_ok && text.chars().count() <= wayexpand_core::keystroke_max_chars()
@@ -949,6 +963,47 @@ mod tests {
         fn insert(&mut self, _text: &str) -> Result<(), InjectorError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn only_route_solvable_refusals_switch_to_clipboard_delivery() {
+        use wayexpand_core::{PreflightFailure, PreflightRefusal};
+        let failure = |refusal, retryable| {
+            PreflightFailure::new(
+                refusal,
+                InjectorError {
+                    backend: "test",
+                    message: format!("{refusal:?}"),
+                    retryable,
+                },
+            )
+        };
+        assert_eq!(
+            route_after_refusal(
+                TerminalPaste::Multiline,
+                failure(PreflightRefusal::RouteSolvable, false)
+            )
+            .unwrap(),
+            DeliveryRoute::ClipboardPaste
+        );
+        // Outside paste mode nothing is rerouted.
+        assert!(route_after_refusal(
+            TerminalPaste::Off,
+            failure(PreflightRefusal::RouteSolvable, false)
+        )
+        .is_err());
+        for refusal in [PreflightRefusal::ModifierHeld, PreflightRefusal::Refuse] {
+            let error =
+                route_after_refusal(TerminalPaste::Multiline, failure(refusal, false)).unwrap_err();
+            assert!(!error.retryable, "{refusal:?} must be refused");
+        }
+        // A lost connection stays retryable so the daemon reconnects.
+        let error = route_after_refusal(
+            TerminalPaste::Multiline,
+            failure(PreflightRefusal::Disconnected, true),
+        )
+        .unwrap_err();
+        assert!(error.retryable);
     }
 
     #[test]

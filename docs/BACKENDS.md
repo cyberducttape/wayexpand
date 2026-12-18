@@ -202,14 +202,31 @@ long, a character the active layout lacks, a cursor move) is refused before
 the trigger is erased, so the trigger stays where you typed it. The daemon
 then shows a desktop notification naming the reason, never the trigger or
 text. Its **Copy snippet** button puts the text on the clipboard for you to
-paste; nothing is pasted automatically, and the text is forgotten after two
-minutes. Turn this off with `refusal_notifications = false` in `[settings]` or
-in the GUI's Engine settings. The copy button needs `ext-data-control-v1`
-(KWin 6, Sway, Hyprland); GNOME's Mutter does not offer it.
+paste; nothing is pasted automatically. The text is removed only after the
+clipboard confirms the copy, so a failed copy can be retried. Turn the
+notification off with `refusal_notifications = false` in `[settings]` or in
+the GUI's Engine settings; the snippet stays recoverable either way with
+`wayexpand recovery copy-snippet` or the GUI's **Recover a snippet** card,
+which also work after the notification was dismissed or replaced. The daemon
+keeps at most three such items for ten minutes, in memory only, so they are
+gone after it restarts. They are wiped when the ten minutes are up even if
+nothing reads them, and earlier when organization policy stops allowing
+their export. If output stops after it started, for
+example when clipboard ownership changes after the trigger was erased and
+restoring the trigger would not be safe, the notification says the trigger
+may be gone and offers **Copy trigger** next to **Copy snippet**, so you can
+restore either by pasting. The expansion is never retried automatically,
+because that could type into another window. Copying needs `ext-data-control-v1`
+(KWin 6, Sway, Hyprland). GNOME's Mutter does not offer it, so on GNOME
+snippet recovery is not available: the notification offers no copy button,
+`wayexpand recovery status` and the GUI say why, and no text is kept. A replacement
+containing a line break or tab that the route would have to type as Enter
+or Tab keys is refused the same way, so a terminal never runs a half-typed
+command.
 
 **Terminal paste mode.** In terminals, typing a multi-line replacement runs
 each line in the shell as its Enter arrives. With `terminal_paste` set, the
-libei route pastes replacements in `terminal_apps` instead:
+libei and uinput routes paste replacements in `terminal_apps` instead:
 
 ```toml
 [settings]
@@ -463,8 +480,9 @@ is open, so app filters fail closed in both cases.
 
 On labwc and Wayfire, `crates/backend-toplevel-window` reads
 `wlr-foreign-toplevel-management-unstable-v1`. It is selected only when
-the session is one of them (`LABWC_PID`, or `XDG_CURRENT_DESKTOP` naming
-labwc or Wayfire);
+the session is one of them (`XDG_CURRENT_DESKTOP` naming labwc or Wayfire,
+or `LABWC_PID` naming the labwc process that serves this session's Wayland
+display; an inherited PID of another labwc does not count);
 Sway, Hyprland, niri and COSMIC keep their own trackers. Each toplevel's
 app ID and `activated` state take effect at its `done` event; the focused
 window is the single activated toplevel, and none or more than one reports
@@ -507,6 +525,42 @@ Wayland loads a newly installed extension at the next login, which setup and
 `wayexpand doctor` say explicitly. `scripts/test-gnome-e2e.sh` (CI's
 `gnome-e2e`) runs the extension and tracker in a private, headless GNOME
 Shell.
+
+When setup switches GNOME's input source (for the IBus route), it asks the
+extension to activate it. An extension that speaks the input-source switch
+protocol (`InputSourceSwitchProtocol` 2, shipped with this release) is given
+an absolute deadline, fixed when the activation starts, after which Shell
+activates nothing. Every request goes to the unique bus name of the Shell
+WayExpand verified, not to `org.gnome.Shell`. An older extension, still
+loaded in a session that has not logged in again since an upgrade, offers
+only an unconditional activation that Shell could still perform after
+WayExpand stopped waiting. WayExpand therefore refuses to switch the source
+through it, before requesting anything, and says to log out and back in so
+the installed extension is loaded. An extension that speaks a newer switch
+protocol than WayExpand is refused too, with advice to update WayExpand
+instead. Setup verifies the Shell instance and extension build once, checks
+them again immediately before it changes GNOME's input-source list, and
+activates only through that same Shell, so a Shell or extension reload
+during setup stops it before anything changes. If rollback cannot switch
+back to the previous source, the error names that source and how to select
+it by hand. `wayexpand doctor` also reports a loaded
+extension that does not match the installed one.
+
+Setup's activation context pins the GNOME Shell bus owner, the extension
+build and the loaded extension instance. Every activation request through it
+names that instance, and Shell checks it in the same main-loop turn as each
+attempt: through `ActivateInputSourceIfUnchanged` when the extension can
+vouch for user switches, otherwise through `ActivateInputSourceInInstance`.
+An extension reloaded or replaced without Shell restarting therefore never
+performs a stale activation.
+
+The source-list update is best-effort conflict detection, not an atomic
+compare-and-set: GSettings offers none. Setup writes only if the list is
+unchanged just before the write and retries a detected change, but a change
+landing between that check and the write can still be overwritten. If setup
+fails, rollback undoes only the changes its journal records: it removes the
+WayExpand source only if setup wrote it (or a failed write may have), and
+restores the previous source only if setup requested activation.
 
 ## uinput output (opt-in)
 
@@ -631,8 +685,10 @@ does not advertise a measured throughput, so output deadlines use only the
 base completion allowance.
 
 UTF-8/Unicode-aware matching describes committed text only. WayExpand does not
-support IME preedit/composition state; CJK, dead-key, Compose, Fcitx, and IBus
-composition workflows must complete before a trigger is expected to match.
+support IME preedit/composition state; CJK, Fcitx, and IBus composition
+workflows must complete before a trigger is expected to match. Characters typed
+with dead keys or Compose can be part of a trigger on the input-method route;
+the evdev and IBus routes do not see them.
 The backend caps each generated replacement at 8192 characters because every
 character becomes synthetic keyboard traffic; larger replacements are rejected
 before the trigger is erased. There is also a separate XKB keycode limit: each

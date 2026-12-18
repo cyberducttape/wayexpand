@@ -548,6 +548,7 @@ mod ibus_summary_tests {
             problem_id: None,
             detail: String::new(),
             fix: None,
+            remediation: None,
         }
     }
 
@@ -586,6 +587,7 @@ mod ibus_summary_tests {
                 problem_id: Some("WX-IBUS-MULTIUSER-001"),
                 detail: "shared manifest resolves into a user's home".into(),
                 fix: Some("repair the shared IBus registration".into()),
+                remediation: None,
             },
         );
         assert_eq!(

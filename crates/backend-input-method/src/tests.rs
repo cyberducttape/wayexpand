@@ -15,6 +15,13 @@ enum FakeWaylandEvent {
     FailFlush,
     /// The client reports this text with the cursor at its end, then `done`.
     Report(&'static str),
+    /// In one dispatch: focus leaves the field, another normal field is
+    /// activated, and it reports this text.
+    SwitchFieldReporting(&'static str),
+    /// The client reports this text with the cursor at the given byte.
+    ReportAt(&'static str, u32),
+    /// The same field becomes a password field and reports this text.
+    BecomeSensitiveReporting(&'static str),
 }
 
 struct FakeWaylandTransport {
@@ -56,6 +63,36 @@ impl WaylandEventTransport for FakeWaylandTransport {
             }
             Some(FakeWaylandEvent::Deactivate) => state.deactivate(),
             Some(FakeWaylandEvent::Report(text)) => {
+                let end = u32::try_from(text.len()).unwrap();
+                state.set_surrounding_text(text.into(), end, end);
+                state.finish_protocol_batch();
+            }
+            Some(FakeWaylandEvent::ReportAt(text, cursor)) => {
+                state.set_surrounding_text(text.into(), cursor, cursor);
+                state.finish_protocol_batch();
+            }
+            Some(FakeWaylandEvent::BecomeSensitiveReporting(text)) => {
+                use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+                    ContentHint, ContentPurpose,
+                };
+                state.set_content_type(
+                    WEnum::Value(ContentHint::None),
+                    WEnum::Value(ContentPurpose::Password),
+                );
+                let end = u32::try_from(text.len()).unwrap();
+                state.set_surrounding_text(text.into(), end, end);
+                state.finish_protocol_batch();
+            }
+            Some(FakeWaylandEvent::SwitchFieldReporting(text)) => {
+                use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
+                    ContentHint, ContentPurpose,
+                };
+                state.deactivate();
+                state.activate();
+                state.set_content_type(
+                    WEnum::Value(ContentHint::None),
+                    WEnum::Value(ContentPurpose::Normal),
+                );
                 let end = u32::try_from(text.len()).unwrap();
                 state.set_surrounding_text(text.into(), end, end);
                 state.finish_protocol_batch();
@@ -143,10 +180,117 @@ fn a_report_lagging_behind_sent_text_is_waited_for_before_refusing() {
     source.state.pacer.note_sent(Instant::now());
     writer.write_all(b"r").unwrap();
 
-    source.await_trigger_report(";g").unwrap();
+    source
+        .await_trigger_report(";g", source.state.context_generation)
+        .unwrap();
     assert_eq!(
         trigger_delete_length(source.state.surrounding_text.as_ref(), ";g").unwrap(),
         2
+    );
+}
+
+#[test]
+fn a_lagging_report_is_accepted_by_the_replacement_preflight() {
+    let (mut source, mut writer) = source_reporting(";o;", [FakeWaylandEvent::Report(";o;g")]);
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"r").unwrap();
+
+    assert_eq!(source.prepare_replacement(";g").unwrap(), 2);
+}
+
+#[test]
+fn another_field_reporting_the_same_trigger_while_waiting_is_refused() {
+    // Focus moves while the report is awaited, and the new field happens to
+    // end with the same trigger: deleting there would hit the wrong field.
+    let (mut source, mut writer) =
+        source_reporting(";o;", [FakeWaylandEvent::SwitchFieldReporting("x;g")]);
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"s").unwrap();
+
+    let error = source.prepare_replacement(";g").unwrap_err();
+    assert_eq!(error.message, InjectorError::REFUSAL_TARGET_TEXT_MISMATCH);
+    assert!(!error.retryable);
+}
+
+#[test]
+fn a_boundary_queued_behind_the_matched_key_refuses_the_replacement() {
+    // The field already ends with the trigger, but a focus change arrived
+    // after the matched key and the caller has not seen it yet.
+    let (mut source, _writer) = source_reporting(";g", []);
+    source
+        .state
+        .queue_event(InputEvent::FocusChanged { sensitive: false });
+    source.state.surrounding_text = surrounding(";g");
+
+    let error = source.prepare_replacement(";g").unwrap_err();
+    assert_eq!(error.message, InjectorError::REFUSAL_TARGET_TEXT_MISMATCH);
+}
+
+#[test]
+fn several_delayed_reports_are_read_until_the_current_one_arrives() {
+    // Two answers to older commits arrive before the one that includes the
+    // trigger's last character.
+    let (mut source, mut writer) = source_reporting(
+        ";o;",
+        [
+            FakeWaylandEvent::Report(";o"),
+            FakeWaylandEvent::Report(";o;"),
+            FakeWaylandEvent::Report(";o;g"),
+        ],
+    );
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"abc").unwrap();
+
+    assert_eq!(source.prepare_replacement(";g").unwrap(), 2);
+}
+
+#[test]
+fn a_cursor_moved_away_from_the_trigger_in_the_same_field_is_refused() {
+    // Same field, same text, but the user moved the cursor to the start:
+    // the trigger is no longer before the cursor, and no report puts it
+    // back before the grace ends.
+    let (mut source, mut writer) = source_reporting(";o;", [FakeWaylandEvent::ReportAt(";o;g", 0)]);
+    source
+        .state
+        .pacer
+        .note_sent(Instant::now() - (pacing::REPORT_GRACE - Duration::from_millis(60)));
+    writer.write_all(b"m").unwrap();
+
+    let error = source.prepare_replacement(";g").unwrap_err();
+    assert_eq!(error.message, InjectorError::REFUSAL_TARGET_TEXT_MISMATCH);
+}
+
+#[test]
+fn a_trigger_before_a_cursor_moved_within_the_same_field_is_still_replaced() {
+    // The cursor sits right after the trigger with text following it: the
+    // deletion is relative to the cursor, so this is still the trigger.
+    let (mut source, mut writer) =
+        source_reporting(";o;", [FakeWaylandEvent::ReportAt(";o;g tail", 4)]);
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"m").unwrap();
+
+    assert_eq!(source.prepare_replacement(";g").unwrap(), 2);
+}
+
+#[test]
+fn a_field_turning_sensitive_while_output_is_pending_refuses_the_replacement() {
+    // The field becomes a password field and even reports text ending with
+    // the trigger; nothing may be deleted there.
+    let (mut source, mut writer) =
+        source_reporting(";o;", [FakeWaylandEvent::BecomeSensitiveReporting(";o;g")]);
+    source.state.pacer.note_sent(Instant::now());
+    writer.write_all(b"p").unwrap();
+
+    let start = Instant::now();
+    let error = source.prepare_replacement(";g").unwrap_err();
+    assert_eq!(error.message, InjectorError::REFUSAL_TARGET_TEXT_MISMATCH);
+    assert!(
+        start.elapsed() < pacing::REPORT_GRACE,
+        "refused at the boundary"
+    );
+    assert!(
+        source.state.surrounding_text.is_none(),
+        "sensitive text is not kept"
     );
 }
 
@@ -158,7 +302,9 @@ fn a_trigger_the_client_never_reports_is_still_refused_after_the_grace() {
     source.state.pacer.note_sent(sent);
 
     let start = Instant::now();
-    source.await_trigger_report(";g").unwrap();
+    source
+        .await_trigger_report(";g", source.state.context_generation)
+        .unwrap();
     assert!(start.elapsed() < Duration::from_secs(1));
     assert_eq!(
         trigger_delete_length(source.state.surrounding_text.as_ref(), ";g")
@@ -174,7 +320,9 @@ fn without_recent_output_a_missing_trigger_is_refused_at_once() {
     // fails the test if it is asked to dispatch.
     let (mut source, _writer) = source_reporting("moved", []);
 
-    source.await_trigger_report(";g").unwrap();
+    source
+        .await_trigger_report(";g", source.state.context_generation)
+        .unwrap();
     assert!(trigger_delete_length(source.state.surrounding_text.as_ref(), ";g").is_err());
 }
 
@@ -185,7 +333,9 @@ fn a_focus_change_while_waiting_ends_the_wait_and_refuses() {
     writer.write_all(b"d").unwrap();
 
     let start = Instant::now();
-    source.await_trigger_report(";g").unwrap();
+    source
+        .await_trigger_report(";g", source.state.context_generation)
+        .unwrap();
     assert!(
         start.elapsed() < pacing::REPORT_GRACE,
         "the focus boundary ends the wait"
@@ -637,7 +787,7 @@ fn local_composition_notifications_are_balanced_and_idempotent() {
 }
 
 #[test]
-fn multikey_sequence_keeps_the_engine_guarded_until_composed_text_commits() {
+fn a_followed_sequence_is_invisible_to_the_matcher_until_it_commits() {
     let mut state = StateData::new();
     if state.local_compose.is_none() {
         panic!("the test locale must provide an XKB Compose table");
@@ -656,7 +806,7 @@ fn multikey_sequence_keeps_the_engine_guarded_until_composed_text_commits() {
             apply_compose_update(&mut state, update),
             ComposeUpdate::Pending
         ));
-        assert!(state.composition_active);
+        assert!(state.events.is_empty());
     }
 
     let update = state
@@ -668,14 +818,7 @@ fn multikey_sequence_keeps_the_engine_guarded_until_composed_text_commits() {
         apply_compose_update(&mut state, update),
         ComposeUpdate::Composed(text) if text == "©"
     ));
-    assert!(!state.composition_active);
-    assert_eq!(
-        state.events,
-        VecDeque::from([
-            InputEvent::CompositionChanged { active: true },
-            InputEvent::CompositionChanged { active: false },
-        ])
-    );
+    assert!(state.events.is_empty());
 }
 
 #[test]
@@ -698,10 +841,8 @@ fn lifecycle_reset_clears_unfinished_compose_state() {
             ComposeUpdate::Pending
         ));
     }
-    assert!(state.composition_active);
 
     reset_local_composition(&mut state);
-    assert!(!state.composition_active);
     assert!(!state
         .local_compose
         .as_ref()
@@ -714,18 +855,12 @@ fn lifecycle_reset_clears_unfinished_compose_state() {
             .feed(xkeysym::key::c, Some("c")),
         ComposeUpdate::Inactive
     ));
-    assert_eq!(
-        state.events,
-        VecDeque::from([
-            InputEvent::CompositionChanged { active: true },
-            InputEvent::CompositionChanged { active: false },
-        ])
-    );
+    assert!(state.events.is_empty());
 }
 
 #[test]
 fn pending_pass_through_preserves_modifiers() {
-    let mut pending = VecDeque::from([PendingKeyPassThrough {
+    let mut pending = keys([PendingKeyPassThrough {
         keycode: 105,
         modifiers: Modifiers {
             alt: true,
@@ -759,7 +894,7 @@ fn pending_pass_through_preserves_modifiers() {
 
 #[test]
 fn failed_pass_through_keeps_held_press_until_injector_recovers() {
-    let mut pending = VecDeque::from([
+    let mut pending = keys([
         PendingKeyPassThrough {
             keycode: 29,
             modifiers: Modifiers::default(),
@@ -795,7 +930,7 @@ fn failed_pass_through_keeps_held_press_until_injector_recovers() {
 
 #[test]
 fn missing_pass_through_does_not_consume_held_key_events() {
-    let mut pending = VecDeque::from([PendingKeyPassThrough {
+    let mut pending = keys([PendingKeyPassThrough {
         keycode: 105,
         modifiers: Modifiers {
             ctrl: true,
@@ -1131,7 +1266,7 @@ fn reconnect_starts_without_stale_virtual_keys() {
 
 #[test]
 fn missing_pass_through_injector_is_reported_not_silent() {
-    let mut pending = VecDeque::from([PendingKeyPassThrough {
+    let mut pending = keys([PendingKeyPassThrough {
         keycode: 1,
         modifiers: Modifiers::default(),
         state: KeyEventState::Pressed,
@@ -1147,7 +1282,7 @@ fn missing_pass_through_injector_is_reported_not_silent() {
 
 #[test]
 fn pass_through_injector_failure_is_reported_not_silent() {
-    let mut pending = VecDeque::from([PendingKeyPassThrough {
+    let mut pending = keys([PendingKeyPassThrough {
         keycode: 1,
         modifiers: Modifiers::default(),
         state: KeyEventState::Pressed,
@@ -1736,12 +1871,12 @@ fn pass_through_queue_is_bounded_and_overflow_is_reported() {
     for i in 0..MAX_PENDING_KEY_PASS_THROUGH {
         state
             .pending_key_pass_through
-            .push_back(PendingKeyPassThrough {
+            .push_back(PendingPassThrough::Key(PendingKeyPassThrough {
                 keycode: (i % 256) as u32,
                 modifiers: Modifiers::default(),
                 state: KeyEventState::Pressed,
                 ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
-            });
+            }));
     }
 
     assert_eq!(
@@ -1751,12 +1886,12 @@ fn pass_through_queue_is_bounded_and_overflow_is_reported() {
 
     state
         .pending_key_pass_through
-        .push_back(PendingKeyPassThrough {
+        .push_back(PendingPassThrough::Key(PendingKeyPassThrough {
             keycode: 1,
             modifiers: Modifiers::default(),
             state: KeyEventState::Pressed,
             ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
-        });
+        }));
 
     assert_eq!(
         state.pending_key_pass_through.len(),
@@ -1772,12 +1907,12 @@ fn dropped_key_up_at_queue_capacity_remains_tracked_for_teardown() {
     for index in 0..MAX_PENDING_KEY_PASS_THROUGH {
         state
             .pending_key_pass_through
-            .push_back(PendingKeyPassThrough {
+            .push_back(PendingPassThrough::Key(PendingKeyPassThrough {
                 keycode: index as u32,
                 modifiers: Modifiers::default(),
                 state: KeyEventState::Pressed,
                 ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
-            });
+            }));
     }
 
     state.queue_virtual_key_event(999, Modifiers::default(), KeyEventState::Released);
@@ -1869,7 +2004,7 @@ fn shift_modifies_key_action() {
 
 #[test]
 fn multiple_queued_keys_are_passed_through_in_order() {
-    let mut pending = VecDeque::from([
+    let mut pending = keys([
         PendingKeyPassThrough {
             keycode: 105,
             modifiers: Modifiers {
@@ -1942,7 +2077,7 @@ fn multiple_queued_keys_are_passed_through_in_order() {
 
 #[test]
 fn injector_error_stops_pass_through_and_preserves_remaining_keys() {
-    let mut pending = VecDeque::from([
+    let mut pending = keys([
         PendingKeyPassThrough {
             keycode: 105,
             modifiers: Modifiers::default(),
@@ -1971,8 +2106,8 @@ fn injector_error_stops_pass_through_and_preserves_remaining_keys() {
         2,
         "failed and not-yet-sent keys should be preserved on error"
     );
-    assert_eq!(pending.front().unwrap().keycode, 105);
-    assert_eq!(pending.get(1).unwrap().keycode, 106);
+    assert_eq!(pending.front().unwrap().key().unwrap().keycode, 105);
+    assert_eq!(pending.get(1).unwrap().key().unwrap().keycode, 106);
 }
 
 #[test]
@@ -1980,12 +2115,12 @@ fn focus_change_clears_pending_keys() {
     let mut state_data = StateData::new();
     state_data
         .pending_key_pass_through
-        .push_back(PendingKeyPassThrough {
+        .push_back(PendingPassThrough::Key(PendingKeyPassThrough {
             keycode: 203,
             modifiers: Modifiers::default(),
             state: KeyEventState::Pressed,
             ..PendingKeyPassThrough::new(0, Modifiers::default(), KeyEventState::Pressed)
-        });
+        }));
 
     assert_eq!(state_data.pending_key_pass_through.len(), 1);
 
@@ -2059,6 +2194,10 @@ fn grab_state() -> StateData {
     state
 }
 
+fn keys<const N: usize>(keys: [PendingKeyPassThrough; N]) -> VecDeque<PendingPassThrough> {
+    keys.into_iter().map(PendingPassThrough::Key).collect()
+}
+
 fn normal_grab_state() -> StateData {
     let mut state = grab_state();
     state.sensitive_content = false;
@@ -2073,13 +2212,22 @@ fn tap(state: &mut StateData, output: &RecordingGrabOutput, key: u32) {
 /// Deliver queued events the way `InputMethodSource::deliver_event` does,
 /// returning what the matcher receives (chords omitted).
 fn deliver_queued(state: &mut StateData, injector: &mut RecordingInjector) -> Vec<InputEvent> {
+    deliver_queued_to(state, injector, &RecordingGrabOutput::default())
+}
+
+/// [`deliver_queued`], committing queued composed text through `output`.
+fn deliver_queued_to(
+    state: &mut StateData,
+    injector: &mut RecordingInjector,
+    output: &RecordingGrabOutput,
+) -> Vec<InputEvent> {
     let mut delivered = Vec::new();
     while let Some(event) = state.events.pop_front() {
         let event = if matches!(event, InputEvent::Reset) {
-            let key =
-                pass_through_pending_key(&mut state.pending_key_pass_through, Some(&mut *injector))
-                    .unwrap();
-            after_pass_through(&mut state.surrounding_text, key)
+            deliver_pending_pass_through(state, Some(&mut *injector), |state, text| {
+                protocol::GrabOutput::commit(output, state, text);
+            })
+            .unwrap()
         } else {
             Some(event)
         };
@@ -2136,6 +2284,266 @@ fn shift_inside_a_trigger_does_not_end_it() {
     assert_eq!(
         injector.events,
         vec![(42, KeyEventState::Pressed), (42, KeyEventState::Released)]
+    );
+}
+
+/// A field on `layout` with a trigger `;rêve`, and everything the user types
+/// in it handled as the daemon does.
+struct ComposingField {
+    state: StateData,
+    output: RecordingGrabOutput,
+    injector: RecordingInjector,
+    engine: wayexpand_core::ExpansionEngine,
+    matched: Vec<String>,
+}
+
+impl ComposingField {
+    fn new(layout: &str, variant: &str) -> Self {
+        Self::with_trigger(layout, variant, ";rêve")
+    }
+
+    fn with_trigger(layout: &str, variant: &str, trigger: &str) -> Self {
+        let mut state = normal_grab_state();
+        state.keyboard_state = Some(keymap_state(layout, variant).expect("layout is installed"));
+        state.surrounding_text = surrounding("");
+        assert!(state.local_compose.is_some(), "no XKB Compose table");
+        let config = wayexpand_core::Config::parse(&format!(
+            "[[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"dream\"\n"
+        ))
+        .unwrap();
+        Self {
+            state,
+            output: RecordingGrabOutput::default(),
+            injector: recording_injector(),
+            engine: wayexpand_core::ExpansionEngine::new(config).unwrap(),
+            matched: Vec::new(),
+        }
+    }
+
+    fn key(&mut self, key: u32, key_state: wl_keyboard::KeyState) {
+        protocol::handle_grab_key(&mut self.state, &self.output, key, key_state);
+        for event in deliver_queued_to(&mut self.state, &mut self.injector, &self.output) {
+            for result in self.engine.process(event) {
+                self.matched.push(result.matched_text.to_string());
+            }
+        }
+    }
+
+    /// Tap the key that types `keysym` at the current modifier level.
+    fn tap(&mut self, keysym: &str) {
+        let key = evdev_key_for_keysym(self.state.keyboard_state.as_ref().unwrap(), keysym)
+            .unwrap_or_else(|| panic!("no key for {keysym}"));
+        self.key(key, wl_keyboard::KeyState::Pressed);
+        self.key(key, wl_keyboard::KeyState::Released);
+    }
+
+    /// Tap each keysym, holding Shift for those on the shifted level.
+    /// Shift does not end a trigger.
+    fn type_keysyms(&mut self, keysyms: &[&str]) {
+        for keysym in keysyms {
+            let state = self.state.keyboard_state.as_ref().unwrap();
+            if evdev_key_for_keysym(state, keysym).is_some() {
+                self.tap(keysym);
+                continue;
+            }
+            self.key(42, wl_keyboard::KeyState::Pressed);
+            self.tap(keysym);
+            self.key(42, wl_keyboard::KeyState::Released);
+        }
+    }
+
+    fn tap_all(&mut self, keysyms: &[&str]) {
+        for keysym in keysyms {
+            self.tap(keysym);
+        }
+    }
+
+    fn text(&self) -> String {
+        self.state
+            .surrounding_text
+            .as_ref()
+            .unwrap()
+            .text
+            .to_string()
+    }
+}
+
+#[test]
+fn a_trigger_containing_a_composed_character_matches_once() {
+    let mut field = ComposingField::new("us", "intl");
+    field.tap_all(&["semicolon", "r"]);
+    field.key(42, wl_keyboard::KeyState::Pressed);
+    // Shift+6, releasing Shift only after the dead key.
+    field.tap("dead_circumflex");
+    field.key(42, wl_keyboard::KeyState::Released);
+    assert_eq!(field.text(), ";r", "nothing is shown while composing");
+    field.tap_all(&["e", "v", "e"]);
+
+    assert_eq!(field.text(), ";rêve", "the composed letter is typed once");
+    assert_eq!(field.matched, [";rêve"]);
+    // Both Shift transitions reached the client, so it is not left held.
+    assert_eq!(
+        field.injector.events,
+        [(42, KeyEventState::Pressed), (42, KeyEventState::Released)]
+    );
+}
+
+#[test]
+fn releasing_alt_gr_does_not_cancel_the_dead_key_it_selected() {
+    let mut field = ComposingField::new("us", "altgr-intl");
+    field.tap_all(&["semicolon", "r"]);
+    field.key(100, wl_keyboard::KeyState::Pressed);
+    field.tap("dead_circumflex");
+    field.key(100, wl_keyboard::KeyState::Released);
+    field.tap_all(&["e", "v", "e"]);
+
+    assert_eq!(field.text(), ";rêve");
+    assert_eq!(field.matched, [";rêve"]);
+}
+
+#[test]
+fn cancelled_composition_never_completes_a_trigger() {
+    // No composition of circumflex and v exists: both are dropped, as
+    // without WayExpand, and the rest is not the trigger.
+    let mut field = ComposingField::new("de", "");
+    field.key(42, wl_keyboard::KeyState::Pressed);
+    field.tap("semicolon");
+    field.key(42, wl_keyboard::KeyState::Released);
+    field.tap_all(&["r", "dead_circumflex", "v", "e", "v", "e"]);
+    assert!(field.matched.is_empty());
+    let after_cancel = field.text();
+    assert!(!after_cancel.contains('ê'), "{after_cancel}");
+
+    // A shortcut abandons the dead key; the next letter is plain.
+    let mut field = ComposingField::new("us", "intl");
+    field.tap_all(&["semicolon", "r"]);
+    field.key(42, wl_keyboard::KeyState::Pressed);
+    field.tap("dead_circumflex");
+    field.key(42, wl_keyboard::KeyState::Released);
+    field.key(29, wl_keyboard::KeyState::Pressed);
+    field.key(29, wl_keyboard::KeyState::Released);
+    field.tap_all(&["e", "v", "e"]);
+    assert_eq!(field.text(), ";reve");
+    assert!(field.matched.is_empty());
+}
+
+#[test]
+fn a_cancelled_sequences_fallback_never_completes_a_trigger() {
+    // No composition of circumflex and v exists. Whatever the cancelled
+    // sequence leaves in the field, ";r" typed before it is not a prefix
+    // of a trigger any more.
+    for (layout, variant) in [("de", ""), ("us", "intl")] {
+        let mut field = ComposingField::with_trigger(layout, variant, ";rv");
+        field.type_keysyms(&["semicolon", "r", "dead_circumflex", "v"]);
+        assert!(field.matched.is_empty(), "{layout}: {}", field.text());
+        // A later, complete trigger still matches.
+        field.type_keysyms(&["space", "semicolon", "r", "v"]);
+        assert_eq!(field.matched, [";rv"], "{layout}");
+    }
+}
+
+#[test]
+fn backspace_during_composition_keeps_the_matcher_equal_to_the_field() {
+    let mut field = ComposingField::new("de", "");
+    field.key(42, wl_keyboard::KeyState::Pressed);
+    field.tap("semicolon");
+    field.key(42, wl_keyboard::KeyState::Released);
+    field.tap_all(&["r", "dead_circumflex", "BackSpace"]);
+    // The dead key is dropped and Backspace deletes the letter before it.
+    assert_eq!(field.text(), ";");
+    field.tap_all(&["dead_circumflex", "e", "v", "e"]);
+    assert_eq!(field.text(), ";êve");
+    assert!(field.matched.is_empty(), "the deleted r is not remembered");
+
+    field.tap_all(&["BackSpace"; 3]);
+    field.tap_all(&["r", "dead_circumflex", "e", "v", "e"]);
+    assert_eq!(field.text(), ";rêve");
+    assert_eq!(field.matched, [";rêve"]);
+}
+
+#[test]
+fn a_focus_change_during_composition_ends_the_trigger() {
+    let mut field = ComposingField::new("de", "");
+    field.key(42, wl_keyboard::KeyState::Pressed);
+    field.tap("semicolon");
+    field.key(42, wl_keyboard::KeyState::Released);
+    field.tap_all(&["r", "dead_circumflex"]);
+
+    field.state.deactivate();
+    field.state.activate();
+    field.state.sensitive_content = false;
+    field
+        .state
+        .queue_event(InputEvent::FocusChanged { sensitive: false });
+    field.state.keyboard_state = keymap_state("de", "");
+    field.state.surrounding_text = surrounding("");
+    field.tap_all(&["e", "v", "e"]);
+
+    assert_eq!(
+        field.text(),
+        "eve",
+        "the dead key belonged to the old field"
+    );
+    assert!(field.matched.is_empty());
+}
+
+#[test]
+fn composed_text_waits_behind_keys_still_being_passed_through() {
+    let mut state = normal_grab_state();
+    state.keyboard_state = keymap_state("de", "");
+    state.surrounding_text = surrounding("");
+    let output = RecordingGrabOutput::default();
+    let mut injector = recording_injector();
+    let keymap = keymap_state("de", "").unwrap();
+    let key = |name| evdev_key_for_keysym(&keymap, name).unwrap();
+    // Enter waits for pass-through, so "r" is queued behind it.
+    tap(&mut state, &output, 28);
+    tap(&mut state, &output, key("r"));
+    tap(&mut state, &output, key("dead_circumflex"));
+    tap(&mut state, &output, key("e"));
+    assert!(
+        output.commits.borrow().is_empty(),
+        "committed now, ê would reach the client before Enter and r"
+    );
+    // Typed after it, so it waits too.
+    tap(&mut state, &output, key("v"));
+
+    let events = deliver_queued_to(&mut state, &mut injector, &output);
+    assert_eq!(output.commits.borrow().as_slice(), ["ê"]);
+    let pressed: Vec<u32> = injector
+        .events
+        .iter()
+        .filter(|(_, key_state)| *key_state == KeyEventState::Pressed)
+        .map(|(keycode, _)| *keycode)
+        .collect();
+    assert_eq!(pressed, [28, key("r"), key("v")]);
+    assert!(
+        events.ends_with(&[
+            InputEvent::Delimiter('\n'),
+            InputEvent::TextChar('r'),
+            InputEvent::Text("ê".into()),
+            InputEvent::TextChar('v'),
+        ]),
+        "{events:?}"
+    );
+    assert_eq!(state.surrounding_text.unwrap().text.as_str(), "rêv");
+}
+
+#[test]
+fn composed_text_still_queued_is_dropped_on_focus_change() {
+    let mut state = normal_grab_state();
+    state.keyboard_state = keymap_state("de", "");
+    let output = RecordingGrabOutput::default();
+    let keymap = keymap_state("de", "").unwrap();
+    let key = |name| evdev_key_for_keysym(&keymap, name).unwrap();
+    tap(&mut state, &output, 28);
+    tap(&mut state, &output, key("dead_circumflex"));
+    tap(&mut state, &output, key("e"));
+    state.queue_event(InputEvent::FocusChanged { sensitive: false });
+    deliver_queued_to(&mut state, &mut recording_injector(), &output);
+    assert!(
+        output.commits.borrow().is_empty(),
+        "it belongs to the old field"
     );
 }
 
@@ -2498,12 +2906,10 @@ fn next_matcher_event(
     loop {
         if let Some(event) = state.events.pop_front() {
             let event = if matches!(event, InputEvent::Reset) {
-                let key = pass_through_pending_key(
-                    &mut state.pending_key_pass_through,
-                    Some(&mut *injector),
-                )
-                .unwrap();
-                after_pass_through(&mut state.surrounding_text, key)
+                deliver_pending_pass_through(state, Some(&mut *injector), |state, text| {
+                    protocol::GrabOutput::commit(output, state, text);
+                })
+                .unwrap()
             } else {
                 Some(event)
             };

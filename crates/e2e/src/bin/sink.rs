@@ -313,6 +313,12 @@ impl Dispatch<ZwpTextInputV3, ()> for Sink {
         match event {
             Event::Enter { .. } => {
                 state.text_input_active = true;
+                // Text-input focus has its own enter event. A compositor
+                // may send wl_keyboard.enter first and discard enable
+                // requests made before text-input focus is established.
+                if state.text_input_enabled {
+                    state.enable_text_input();
+                }
                 state.write_state();
             }
             Event::Leave { .. } => {
@@ -405,10 +411,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Sink {
             }
             wl_keyboard::Event::Enter { .. } => {
                 state.focused = true;
-                if state.text_input_enabled {
-                    state.enable_text_input();
-                    let _ = connection.flush();
-                }
                 state.write_state();
             }
             wl_keyboard::Event::Leave { .. } => {

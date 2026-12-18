@@ -183,6 +183,25 @@ pub enum LibeiError {
 }
 
 impl LibeiError {
+    /// How delivery planning may answer this error as a preflight refusal.
+    pub fn preflight_refusal(&self) -> wayexpand_core::PreflightRefusal {
+        use wayexpand_core::PreflightRefusal;
+        match self {
+            _ if self.is_retryable() => PreflightRefusal::Disconnected,
+            // Properties of the text: clipboard paste can carry it.
+            Self::UnsupportedCharacter(_)
+            | Self::TextTooLarge { .. }
+            | Self::ControlCharacter(_)
+            | Self::FallbackTooSlow { .. } => PreflightRefusal::RouteSolvable,
+            // The server sent a keymap but not its active group, so keysym
+            // typing cannot be checked. The paste chord uses fixed keycodes
+            // and does not depend on it; clipboard paste stays available
+            // here as before.
+            Self::UnknownActiveLayout(_) => PreflightRefusal::RouteSolvable,
+            _ => PreflightRefusal::Refuse,
+        }
+    }
+
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Connect(error) => matches!(

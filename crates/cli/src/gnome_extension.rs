@@ -247,6 +247,17 @@ fn assess_build_identity(
     }
 }
 
+/// The build identity of the extension copy GNOME Shell loads at login:
+/// `None` when no copy is installed, `Some(None)` when the copy's files or
+/// metadata do not form a valid build, and `Some(Some(identity))` otherwise.
+pub(crate) fn installed_build_identity() -> Option<Option<String>> {
+    let directory = installed_copy()?;
+    Some(
+        disk_build_identity(&directory)
+            .filter(|identity| disk_metadata_matches_build(&directory, identity)),
+    )
+}
+
 /// Where GNOME Shell will load the extension from: a user copy wins over a
 /// system copy.
 pub(crate) fn installed_copy() -> Option<PathBuf> {
@@ -1199,6 +1210,14 @@ pub(crate) fn setup_gnome_window_tracker() -> SetupOutcome {
         activation_attempted = true;
         match enable_extension() {
             Ok(true) => {}
+            // Shell refuses to enable an extension it has not discovered,
+            // which is every extension installed after this login. Keep the
+            // installed copy: the re-read below still reports it unknown, and
+            // the not-loaded-this-session check asks for a logout and resume
+            // instead of rolling back the install the next login needs.
+            Ok(false) if status.state == ExtensionState::Unknown => {
+                println!("  GNOME Shell has not discovered the newly installed extension in this session");
+            }
             Ok(false) => {
                 println!("  readiness: not-loaded-this-session — GNOME Shell did not accept activation of the newly installed extension");
                 println!("  Fix: log out of GNOME and log back in only after confirming the installed extension in `wayexpand doctor --gnome --json`");

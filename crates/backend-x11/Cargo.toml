@@ -17,6 +17,6 @@ thiserror.workspace = true
 tracing.workspace = true
 rustix = { workspace = true, features = ["event"] }
 unicode-segmentation.workspace = true
-x11rb = { version = "0.13", features = ["xkb", "xtest"] }
+x11rb = { version = "0.14", features = ["xkb", "xtest"] }
 xkbcommon-rs.workspace = true
 xkeysym = "0.2.1"

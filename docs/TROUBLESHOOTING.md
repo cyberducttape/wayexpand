@@ -278,9 +278,57 @@ result in the affected application.
 If setup installed the Shell extension and asked for a logout/login, its
 continuation is valid only in a GNOME Wayland session and expires after 14
 days. On another desktop, ordinary `wayexpand setup` uses that desktop's
-normal backend recommendation and leaves the continuation untouched. To
-discard an abandoned or unsupported continuation, run
-`wayexpand setup --cancel-resume`.
+normal backend recommendation and leaves the continuation untouched. Each
+configuration has its own continuation, kept privately in
+`~/.local/state/wayexpand/setup-resume/` (never beside the configuration,
+so a read-only configuration directory works) and bound to the
+configuration file with every symbolic link resolved, also one that does
+not exist yet. Pausing, finishing or cancelling setup for one configuration
+does not affect another, and every path to one configuration reaches the
+same continuation. Each pause is a separate transaction with a random id:
+a login entry left from a cancelled pause neither removes nor continues a
+newer pause of the same configuration. To discard an abandoned or
+unsupported continuation, run `wayexpand setup --cancel-resume`. A
+continuation saved by an earlier version, beside the configuration, is not
+resumed; run setup again.
+
+While the continuation is pending, setup also writes a one-time login entry,
+`~/.config/autostart/wayexpand-finish-setup.desktop`, which runs
+`wayexpand-gui --finish-setup CONFIG --transaction=ID` in GNOME sessions only, with the
+absolute path of the configuration whose setup paused, so a custom
+configuration is the one resumed. WayExpand removes the entry when it starts
+from it, and when that configuration's setup finishes or its continuation is
+cancelled, so it never starts WayExpand at every login. Finishing or
+cancelling another configuration's setup leaves the entry alone. Paths that
+would need escaping in a desktop entry (control characters, `"`, `` ` ``,
+`$` or `\`) are not written; setup then asks you to reopen WayExpand
+yourself. WayExpand writes the entry only with operations that fail when a
+file is already there, and deletes only an entry it has moved to a private
+name and checked, so a file with that name that it did not write is not
+replaced or deleted. If another program writes there while WayExpand is
+putting a file back, the newer file stays and the error says where the
+older one was kept. On a home filesystem without hard links the entry is
+created directly. On one without no-replace renames no entry is added,
+because it could not be removed safely; an entry already there is left in
+place, and WayExpand says so and how to delete it by hand. If the entry
+cannot be written, setup says so: after logging back in, open WayExpand and
+choose **Finish setup**. Only one setup reopens WayExpand at login: while
+one configuration's setup is pending, setup for another configuration does
+not take over the entry and says which configuration holds it; finish or
+cancel that setup first, or open WayExpand by hand after logging in. Only the first pause
+of a continuation adds it: if setup pauses again after a login, open WayExpand
+and choose **Finish setup**, and run `wayexpand doctor --gnome` to see why
+GNOME has not loaded the extension. The GUI's logout card has a
+**Continue setup automatically after login** checkbox that adds or removes the
+entry. Launched this way, the GUI continues setup without another click only
+when the replacement consent was already saved, the setup plan recorded
+when setup paused (the IBus route, the `compatibility_mode`, any
+`--terminals` or `--evdev-apps` coverage, and the exact WayExpand build) matches
+what it would run now, no administrator step is needed, and the setup check finds no problem that setup cannot fix by itself
+(such as IBus having been uninstalled meanwhile); otherwise it shows the
+review with the new problem. If GNOME does not start logging out when you
+choose **Log out now**, WayExpand says so; log out from the system menu
+instead.
 
 ### WX-PORTAL-001
 
@@ -640,7 +688,8 @@ ls "$XDG_RUNTIME_DIR"/wayexpand-window-tracker-*.js 2>/dev/null || echo "None fo
 **Why:** WayExpand reads the focused window from the compositor's IPC socket,
 found through `SWAYSOCK` (Sway), `HYPRLAND_INSTANCE_SIGNATURE` (Hyprland) or
 `NIRI_SOCKET` (niri). On labwc and Wayfire it reads a Wayland protocol, but
-recognizes the desktop by `LABWC_PID` or `XDG_CURRENT_DESKTOP`. A systemd
+recognizes the desktop by `LABWC_PID` (only if that labwc serves the
+display named by `WAYLAND_DISPLAY`) or `XDG_CURRENT_DESKTOP`. A systemd
 user service only sees those variables if the session exported them
 (`WX-WINDOW-ENV-001`). Check with `wayexpand doctor`, or:
 

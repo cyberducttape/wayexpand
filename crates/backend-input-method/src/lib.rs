@@ -234,6 +234,29 @@ impl PendingKeyPassThrough {
     }
 }
 
+/// One step that must reach the client in typing order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingPassThrough {
+    Key(PendingKeyPassThrough),
+    /// Text composed from several keys. It has no key of its own to pass
+    /// through, so it waits here and is committed in its place: committed
+    /// at once, it would overtake the keys ahead of it.
+    Commit {
+        text: Zeroizing<String>,
+        /// Shown to the matcher; a cancelled sequence's fallback is not.
+        matched: bool,
+    },
+}
+
+impl PendingPassThrough {
+    fn key(&self) -> Option<&PendingKeyPassThrough> {
+        match self {
+            Self::Key(key) => Some(key),
+            Self::Commit { .. } => None,
+        }
+    }
+}
+
 /// The matcher event delivered after a passed-through key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PassThroughMatcher {
@@ -349,6 +372,10 @@ struct StateData {
     /// layout groups mean something only relative to one keymap, so held
     /// modifier updates carry the generation they arrived under.
     keymap_generation: u64,
+    /// Counts input-context boundaries (activation, deactivation, a change
+    /// of field sensitivity). A replacement refuses when one passed after
+    /// the match it was asked to apply.
+    context_generation: u64,
     keyboard_state: Option<State>,
     surrounding_text: Option<SurroundingText>,
     /// Surrounding text of the batch in progress. The protocol applies a
@@ -367,7 +394,7 @@ struct StateData {
     error: Option<InputMethodError>,
     /// Key events (Linux evdev numbering plus effective modifiers) from
     /// unsupported keys that must be passed through to a separate injector.
-    pending_key_pass_through: VecDeque<PendingKeyPassThrough>,
+    pending_key_pass_through: VecDeque<PendingPassThrough>,
     /// Safety ledger of physical keys whose virtual press may have been or
     /// may yet be sent. A key-up retires an entry only after its matching
     /// release is queued; teardown also inspects pending transitions because
@@ -412,6 +439,7 @@ impl StateData {
             emergency_passthrough_activations: 0,
             emergency_queue_exhaustions: 0,
             keymap_generation: 0,
+            context_generation: 0,
             keyboard_state: None,
             surrounding_text: None,
             pending_surrounding_text: None,
@@ -544,6 +572,7 @@ impl StateData {
         // prevents stale text from being processed across activation,
         // deactivation, or a sensitive-field transition.
         if matches!(event, InputEvent::FocusChanged { .. }) {
+            self.context_generation = self.context_generation.wrapping_add(1);
             if self.emergency_passthrough && !self.deferred_grab.is_empty() {
                 tracing::warn!(
                     code = "input_method_emergency_input_retired_at_boundary",
@@ -566,6 +595,10 @@ impl StateData {
             let mut kept = VecDeque::with_capacity(self.pending_key_pass_through.len());
             let mut dropped_presses = Vec::new();
             for pending in self.pending_key_pass_through.drain(..) {
+                // Text composed in the old field must not land in the new one.
+                let PendingPassThrough::Key(pending) = pending else {
+                    continue;
+                };
                 match pending.state {
                     KeyEventState::Pressed => dropped_presses.push(pending.keycode),
                     KeyEventState::Released => {
@@ -575,7 +608,7 @@ impl StateData {
                         {
                             dropped_presses.remove(index);
                         } else {
-                            kept.push_back(pending);
+                            kept.push_back(PendingPassThrough::Key(pending));
                         }
                     }
                 }
@@ -607,11 +640,11 @@ impl StateData {
             self.quiet_release_keys.clear();
             for keycode in held {
                 self.pending_key_pass_through
-                    .push_back(PendingKeyPassThrough::new(
+                    .push_back(PendingPassThrough::Key(PendingKeyPassThrough::new(
                         keycode,
                         Modifiers::default(),
                         KeyEventState::Released,
-                    ));
+                    )));
                 self.events.push_back(InputEvent::Reset);
             }
             self.events.push_back(event);
@@ -736,13 +769,13 @@ impl StateData {
             }
         };
         self.pending_key_pass_through
-            .push_back(PendingKeyPassThrough {
+            .push_back(PendingPassThrough::Key(PendingKeyPassThrough {
                 keycode,
                 modifiers,
                 state: key_state,
                 matcher,
                 surrounding,
-            });
+            }));
         // The marker that delivers this key; `deliver_event` turns it into
         // the key's matcher event.
         self.queue_event(InputEvent::Reset);
@@ -800,6 +833,8 @@ fn reset_local_composition(state: &mut StateData) {
     finish_local_composition(state);
 }
 
+/// A dead or Compose key that WayExpand cannot follow went to the client. What
+/// it composes is unknown, so matching stays suspended until the next text.
 fn begin_local_composition(state: &mut StateData) {
     if !state.composition_active {
         state.composition_active = true;
@@ -809,11 +844,81 @@ fn begin_local_composition(state: &mut StateData) {
 
 fn apply_compose_update(state: &mut StateData, update: ComposeUpdate) -> ComposeUpdate {
     match update {
-        ComposeUpdate::Pending => begin_local_composition(state),
+        // The sequence is followed here until it commits or is cancelled, and
+        // the client has seen none of it, so the trigger typed so far stays
+        // valid: only the resulting text reaches the matcher.
+        ComposeUpdate::Pending => {}
         ComposeUpdate::Composed(_) | ComposeUpdate::Cancelled(_) => finish_local_composition(state),
         ComposeUpdate::Inactive => {}
     }
     update
+}
+
+/// Commit text composed from several keys and show it to the matcher.
+fn commit_composed_text(state: &mut StateData, output: &impl protocol::GrabOutput, text: String) {
+    commit_from_composition(state, output, text, true);
+}
+
+/// Commit what a cancelled sequence leaves, and end the trigger first. The
+/// fallback is not what the user meant to type, so a trigger typed before
+/// the sequence must not complete with it.
+fn commit_cancelled_composition(
+    state: &mut StateData,
+    output: &impl protocol::GrabOutput,
+    fallback: String,
+) {
+    if fallback.is_empty() {
+        // Nothing reaches the field, so the matcher still equals it.
+        return;
+    }
+    // Unlike `Reset`, this is not a pass-through marker, so it keeps its
+    // place behind queued keys.
+    state.queue_event(InputEvent::CompositionChanged { active: false });
+    commit_from_composition(state, output, fallback, false);
+}
+
+/// Behind keys still waiting for pass-through, the text waits its turn in
+/// the same queue; see [`PendingPassThrough::Commit`].
+fn commit_from_composition(
+    state: &mut StateData,
+    output: &impl protocol::GrabOutput,
+    text: String,
+    matched: bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if state.pending_key_pass_through.is_empty() {
+        output.commit(state, &text);
+        if matched {
+            state.queue_event(InputEvent::Text(text));
+        } else {
+            let mut text = text;
+            text.zeroize();
+        }
+        return;
+    }
+    if state.pending_key_pass_through.len() >= MAX_PENDING_KEY_PASS_THROUGH {
+        let mut text = text;
+        text.zeroize();
+        state.error = Some(InputMethodError::PassThrough {
+            message: format!(
+                "key pass-through queue overflow (max {} keys pending)",
+                MAX_PENDING_KEY_PASS_THROUGH
+            ),
+            retryable: true,
+        });
+        state.queue_event(InputEvent::Reset);
+        return;
+    }
+    state
+        .pending_key_pass_through
+        .push_back(PendingPassThrough::Commit {
+            text: Zeroizing::new(text),
+            matched,
+        });
+    // The marker that delivers it, like a pass-through key's.
+    state.queue_event(InputEvent::Reset);
 }
 
 fn forward_commit(state: &mut StateData, connection: &Connection, text: &str) {
@@ -990,12 +1095,14 @@ fn matcher_event_for_unsupported_key() -> InputEvent {
     InputEvent::Reset
 }
 
+/// Send every queued key at teardown. Queued composed text is dropped: the
+/// input method it would go through is being torn down.
 fn pass_through_pending_keys(
-    pending_keys: &mut VecDeque<PendingKeyPassThrough>,
+    pending_keys: &mut VecDeque<PendingPassThrough>,
     injector: Option<&mut dyn TextInjector>,
 ) -> Result<(), InputSourceError> {
     let Some(injector) = injector else {
-        if let Some(pending) = pending_keys.front() {
+        if let Some(pending) = pending_keys.iter().find_map(PendingPassThrough::key) {
             return Err(source_error(InputMethodError::PassThrough {
                 message: format!(
                     "unsupported key {} was captured but no key pass-through injector is attached",
@@ -1004,28 +1111,33 @@ fn pass_through_pending_keys(
                 retryable: true,
             }));
         }
+        pending_keys.clear();
         return Ok(());
     };
-    while let Some(pending) = pending_keys.front().copied() {
-        injector
-            .inject_key_event(pending.keycode, pending.modifiers, pending.state)
-            .map_err(|error| {
-                source_error(InputMethodError::PassThrough {
-                    message: error.to_string(),
-                    retryable: error.retryable,
-                })
-            })?;
+    while let Some(front) = pending_keys.front() {
+        if let PendingPassThrough::Key(pending) = *front {
+            injector
+                .inject_key_event(pending.keycode, pending.modifiers, pending.state)
+                .map_err(|error| {
+                    source_error(InputMethodError::PassThrough {
+                        message: error.to_string(),
+                        retryable: error.retryable,
+                    })
+                })?;
+        }
         pending_keys.pop_front();
     }
     Ok(())
 }
 
+/// Deliver the oldest queued step. A key goes through `injector`; composed
+/// text is returned for the caller to commit.
 fn pass_through_pending_key(
-    pending_keys: &mut VecDeque<PendingKeyPassThrough>,
+    pending_keys: &mut VecDeque<PendingPassThrough>,
     injector: Option<&mut dyn TextInjector>,
-) -> Result<Option<PendingKeyPassThrough>, InputSourceError> {
-    let Some(pending) = pending_keys.front().copied() else {
-        return Ok(None);
+) -> Result<Option<PendingPassThrough>, InputSourceError> {
+    let Some(PendingPassThrough::Key(pending)) = pending_keys.front().cloned() else {
+        return Ok(pending_keys.pop_front());
     };
     let Some(injector) = injector else {
         return Err(source_error(InputMethodError::PassThrough {
@@ -1045,7 +1157,26 @@ fn pass_through_pending_key(
             })
         })?;
     pending_keys.pop_front();
-    Ok(Some(pending))
+    Ok(Some(PendingPassThrough::Key(pending)))
+}
+
+/// Deliver the oldest queued step for its marker and return what the matcher
+/// sees. Composed text is committed through `commit` in its place in the queue.
+fn deliver_pending_pass_through(
+    state: &mut StateData,
+    injector: Option<&mut dyn TextInjector>,
+    commit: impl FnOnce(&mut StateData, &str),
+) -> Result<Option<InputEvent>, InputSourceError> {
+    match pass_through_pending_key(&mut state.pending_key_pass_through, injector)? {
+        Some(PendingPassThrough::Commit { text, matched }) => {
+            commit(state, &text);
+            Ok(matched.then(|| InputEvent::Text(text.to_string())))
+        }
+        Some(PendingPassThrough::Key(key)) => {
+            Ok(after_pass_through(&mut state.surrounding_text, Some(key)))
+        }
+        None => Ok(after_pass_through(&mut state.surrounding_text, None)),
+    }
 }
 
 /// Apply a delivered pass-through key's effects and return the matcher
@@ -1102,7 +1233,12 @@ fn release_virtual_keys_from_state(state: &mut StateData, injector: Option<&mut 
             // A failed transition has an ambiguous delivery outcome: the
             // compositor may have observed a press even though flush failed.
             // Keep its keycode until we've attempted a compensating release.
-            for pending in state.pending_key_pass_through.iter().rev() {
+            for pending in state
+                .pending_key_pass_through
+                .iter()
+                .rev()
+                .filter_map(PendingPassThrough::key)
+            {
                 if !release_keys.contains(&pending.keycode) {
                     release_keys.push(pending.keycode);
                 }
@@ -1590,16 +1726,31 @@ impl InputMethodSource {
     /// `pacing::ACK_WAIT`, an answer to an older commit is taken as its
     /// answer, and the stale text replaces the model. Before the trigger
     /// check refuses, read further reports until `pacing::REPORT_GRACE`
-    /// after the last commit. Nothing is sent here, and the trigger check
-    /// still decides: a focus change, newer typing or a client that never
-    /// reports the trigger still refuses.
-    fn await_trigger_report(&mut self, trigger: &str) -> Result<(), InjectorError> {
+    /// after the last commit. Nothing is sent here. Waiting stops at an
+    /// input-context boundary, which [`Self::prepare_replacement`] refuses
+    /// even if the new field ends with the same text. Keys typed meanwhile
+    /// stay deferred behind the replacement, as they would without the wait.
+    /// The trigger check still decides, so a client that never reports the
+    /// trigger still refuses.
+    ///
+    /// `generation` is the input-context generation the replacement belongs
+    /// to; a boundary already passed (while settling) ends the wait at once.
+    fn await_trigger_report(
+        &mut self,
+        trigger: &str,
+        generation: u64,
+    ) -> Result<(), InjectorError> {
         let transport_error = |message: String| InjectorError {
             backend: SOURCE_NAME,
             message,
             retryable: true,
         };
         while !surrounding_ends_with_trigger(self.state.surrounding_text.as_ref(), trigger) {
+            // A report after a boundary describes another field, even if it
+            // ends with the same trigger; the caller refuses.
+            if self.state.context_generation != generation {
+                break;
+            }
             // Re-read each time: a focus boundary discards the deadline.
             let Some(deadline) = self.state.pacer.report_deadline() else {
                 break;
@@ -1625,6 +1776,40 @@ impl InputMethodSource {
         Ok(())
     }
 
+    /// Everything before a replacement's requests are sent: settle held
+    /// output, wait for a lagging report, and return the trigger's byte
+    /// length. Refuses if the input context changed after the match: a
+    /// boundary still queued behind the matched key, or one that arrived
+    /// while settling or waiting. Either way the field now described may not
+    /// be the one the trigger was typed in, even if it ends with the same
+    /// text.
+    fn prepare_replacement(&mut self, trigger: &str) -> Result<u32, InjectorError> {
+        let context_changed = || InjectorError {
+            backend: SOURCE_NAME,
+            message: InjectorError::REFUSAL_TARGET_TEXT_MISMATCH.into(),
+            retryable: false,
+        };
+        if self
+            .state
+            .events
+            .iter()
+            .any(|event| matches!(event, InputEvent::FocusChanged { .. }))
+        {
+            return Err(context_changed());
+        }
+        let generation = self.state.context_generation;
+        self.settle_paced_output().map_err(|error| InjectorError {
+            backend: SOURCE_NAME,
+            message: error.to_string(),
+            retryable: true,
+        })?;
+        self.await_trigger_report(trigger, generation)?;
+        if self.state.context_generation != generation {
+            return Err(context_changed());
+        }
+        trigger_delete_length(self.state.surrounding_text.as_ref(), trigger)
+    }
+
     /// Hand a queued event to the caller. A `Reset` marks a pass-through
     /// key, which reaches the client before the matcher sees what it means;
     /// `None` is a key the matcher ignores.
@@ -1642,14 +1827,14 @@ impl InputMethodSource {
             .key_pass_through
             .as_mut()
             .map(|injector| injector.as_mut() as &mut dyn TextInjector);
-        let result = pass_through_pending_key(&mut self.state.pending_key_pass_through, injector);
+        let transport = self.transport.as_ref();
+        let result = deliver_pending_pass_through(&mut self.state, injector, |state, text| {
+            protocol::GrabOutput::commit(&TransportOutput(transport), state, text);
+        });
         if result.is_err() {
             self.release_virtual_keys();
         }
-        Ok(after_pass_through(
-            &mut self.state.surrounding_text,
-            result?,
-        ))
+        result
     }
 }
 
@@ -1793,13 +1978,7 @@ impl TextInjector for InputMethodSource {
     }
 
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {
-        self.settle_paced_output().map_err(|error| InjectorError {
-            backend: SOURCE_NAME,
-            message: error.to_string(),
-            retryable: true,
-        })?;
-        self.await_trigger_report(trigger)?;
-        let bytes = trigger_delete_length(self.state.surrounding_text.as_ref(), trigger)?;
+        let bytes = self.prepare_replacement(trigger)?;
         let Some(input_method) = self.state.input_method.as_ref() else {
             return Err(InjectorError {
                 backend: SOURCE_NAME,
@@ -1849,13 +2028,7 @@ impl TextInjector for InputMethodSource {
 
     fn replace(&mut self, trigger: &str, text: &str) -> Result<(), InjectorError> {
         validate_commit_text(text)?;
-        self.settle_paced_output().map_err(|error| InjectorError {
-            backend: SOURCE_NAME,
-            message: error.to_string(),
-            retryable: true,
-        })?;
-        self.await_trigger_report(trigger)?;
-        let bytes = trigger_delete_length(self.state.surrounding_text.as_ref(), trigger)?;
+        let bytes = self.prepare_replacement(trigger)?;
         let Some(input_method) = self.state.input_method.as_ref() else {
             return Err(InjectorError {
                 backend: SOURCE_NAME,

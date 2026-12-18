@@ -22,6 +22,7 @@ pub(crate) mod pack_lock;
 pub(crate) mod pack_quality;
 pub(crate) mod pack_trust;
 pub(crate) mod profile;
+pub(crate) mod recovery;
 pub(crate) mod reset;
 pub(crate) mod restore;
 pub(crate) mod service;

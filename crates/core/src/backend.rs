@@ -889,6 +889,15 @@ pub trait TextInjector: Send {
     fn preflight_text(&mut self, _text: &str) -> Result<(), InjectorError> {
         Ok(())
     }
+    /// [`TextInjector::preflight_text`] with a typed reason, for delivery
+    /// planning: only a [`PreflightRefusal::RouteSolvable`] refusal may be
+    /// answered by delivering the text another way (clipboard paste). The
+    /// default classifies only by `retryable`, so a backend that does not
+    /// classify its own refusals never has one rerouted.
+    fn preflight_route(&mut self, text: &str) -> Result<(), PreflightFailure> {
+        self.preflight_text(text)
+            .map_err(PreflightFailure::unclassified)
+    }
     /// Install a check for backends that type over time. They must call it
     /// before each synthesized character and stop with a non-retryable error
     /// when it fails. Backends that write in one burst may ignore it.
@@ -1027,6 +1036,10 @@ impl<T: TextInjector + ?Sized> TextInjector for Box<T> {
         (**self).preflight_text(text)
     }
 
+    fn preflight_route(&mut self, text: &str) -> Result<(), PreflightFailure> {
+        (**self).preflight_route(text)
+    }
+
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
         (**self).set_output_checkpoint(checkpoint)
     }
@@ -1090,6 +1103,59 @@ pub struct InjectorError {
     /// lets the daemon distinguish a lost compositor/session from invalid
     /// expansion data that must not be retried indefinitely.
     pub retryable: bool,
+}
+
+/// Why a backend's preflight refused a replacement text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreflightRefusal {
+    /// The text itself is the problem and another delivery route can carry
+    /// it: a character the active layout cannot type, text over the
+    /// keystroke limit, or control characters such as line breaks.
+    RouteSolvable,
+    /// A physical modifier is held. Typing now would corrupt the output;
+    /// another route would not fix that either. Refuse, or retry later.
+    ModifierHeld,
+    /// The backend's connection or session is gone; reconnect.
+    Disconnected,
+    /// Focus changed, the layout is unavailable, policy forbids it, or the
+    /// backend did not classify the refusal: refuse.
+    Refuse,
+}
+
+/// A typed preflight refusal; `error` is what the user and logs see.
+#[derive(Debug, Clone)]
+pub struct PreflightFailure {
+    pub refusal: PreflightRefusal,
+    pub error: InjectorError,
+}
+
+impl PreflightFailure {
+    pub fn new(refusal: PreflightRefusal, error: InjectorError) -> Self {
+        Self { refusal, error }
+    }
+
+    /// A refusal the backend did not classify: transport failures reconnect,
+    /// everything else is refused, never rerouted.
+    pub fn unclassified(error: InjectorError) -> Self {
+        let refusal = if error.retryable {
+            PreflightRefusal::Disconnected
+        } else {
+            PreflightRefusal::Refuse
+        };
+        Self { refusal, error }
+    }
+}
+
+impl From<InjectorError> for PreflightFailure {
+    fn from(error: InjectorError) -> Self {
+        Self::unclassified(error)
+    }
+}
+
+impl From<PreflightFailure> for InjectorError {
+    fn from(failure: PreflightFailure) -> Self {
+        failure.error
+    }
 }
 
 /// Classifies an injector failure for the daemon's recovery policy.
@@ -1425,11 +1491,9 @@ fn discover_window_tracker(wayland: bool) -> (BackendState, String) {
 }
 
 fn discover_window_tracker_for_desktop(desktop: &str) -> (BackendState, String) {
-    let gnome = desktop
-        .to_lowercase()
-        .split(':')
-        .any(|part| part == "gnome");
-    if gnome {
+    use crate::DesktopName;
+    let name = DesktopName::parse(desktop);
+    if name == Some(DesktopName::Gnome) {
         (
             BackendState::Implemented,
             "GNOME detected; uses the WayExpand GNOME Shell extension (runtime-gated on GNOME Shell 46, 48, 50, and 51), because \
@@ -1438,7 +1502,7 @@ fn discover_window_tracker_for_desktop(desktop: &str) -> (BackendState, String) 
              enables it"
                 .into(),
         )
-    } else if desktop.to_lowercase().contains("kde") {
+    } else if name == Some(DesktopName::KdePlasma) {
         (
             BackendState::Implemented,
             "KDE Plasma detected; uses KWin's scripting D-Bus interface (org.kde.kwin.Scripting), \
@@ -1446,13 +1510,28 @@ fn discover_window_tracker_for_desktop(desktop: &str) -> (BackendState, String) 
              Wayland protocol"
                 .into(),
         )
+    } else if let Some(detail) = match name {
+        Some(DesktopName::Sway) => Some("Sway detected; uses its IPC socket (SWAYSOCK)"),
+        Some(DesktopName::Hyprland) => {
+            Some("Hyprland detected; uses its event socket (HYPRLAND_INSTANCE_SIGNATURE)")
+        }
+        Some(DesktopName::Niri) => Some("niri detected; uses its IPC event stream (NIRI_SOCKET)"),
+        Some(DesktopName::Cosmic) => Some(
+            "COSMIC detected; uses its toplevel protocols, which do not prove keyboard focus, \
+             so app_filter snippets stay off",
+        ),
+        Some(DesktopName::Labwc | DesktopName::Wayfire) => {
+            Some("labwc or Wayfire detected; uses wlr-foreign-toplevel-management")
+        }
+        _ => None,
+    } {
+        (BackendState::Implemented, detail.into())
     } else {
         (
             BackendState::NotImplemented,
             format!(
-                "app_filter-scoped expansions need a compositor-specific window tracker; \
-                 KDE Plasma (KWin) and GNOME (WayExpand Shell extension) are implemented \
-                 (detected desktop: {})",
+                "app_filter-scoped expansions need a compositor-specific window tracker, \
+                 and WayExpand has none for this desktop (detected desktop: {})",
                 if desktop.is_empty() {
                     "unknown"
                 } else {
@@ -1620,6 +1699,27 @@ mod tests {
 
     #[test]
     fn gnome_window_tracking_diagnostic_only_names_runtime_gated_shell_majors() {
+        for desktop in [
+            "sway",
+            "Hyprland",
+            "niri",
+            "COSMIC",
+            "labwc:wlroots",
+            "Wayfire",
+        ] {
+            assert_eq!(
+                discover_window_tracker_for_desktop(desktop).0,
+                BackendState::Implemented,
+                "{desktop}"
+            );
+        }
+        for desktop in ["", "river", "not-wayfire"] {
+            assert_eq!(
+                discover_window_tracker_for_desktop(desktop).0,
+                BackendState::NotImplemented,
+                "{desktop}"
+            );
+        }
         let (state, detail) = discover_window_tracker_for_desktop("GNOME");
         assert_eq!(state, BackendState::Implemented);
         assert!(detail.contains("GNOME Shell 46, 48, 50, and 51"));

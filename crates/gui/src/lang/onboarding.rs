@@ -340,9 +340,11 @@ mod tests {
         for language in [Language::English, Language::German, Language::Indonesian] {
             let strings = Strings::new(language);
             let text = format!(
-                "{} {}",
+                "{} {} {} {}",
                 strings.gnome_resume_body(),
-                strings.gnome_select_help()
+                strings.gnome_select_help(),
+                strings.logout_to_finish_body_reopens(),
+                strings.logout_to_finish_body_manual()
             );
             for backend_term in [
                 "IBus",
