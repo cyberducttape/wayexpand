@@ -117,7 +117,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 chmod 0700 "$runtime"
-mkdir -p "$work/home" "$work/config/wayexpand" "$work/cache" "$work/component" \
+mkdir -p "$work/home" "$work/config/wayexpand" "$work/cache" "$work/component" "$work/probe-component" \
     "$work/home/.local/share/gnome-shell/extensions/$uuid" \
     "$work/home/.local/share/gnome-shell/extensions/$controller_uuid"
 cp "$project_dir/gnome-extension/$uuid/metadata.json" "$project_dir/gnome-extension/$uuid/extension.js" \
@@ -152,7 +152,9 @@ probe_engine_xml() {
     printf '<longname>%s</longname><description>WayExpand test probe</description>' "$1"
     printf '<rank>0</rank></engine>'
 }
-cat >"$work/component/wayexpand-terminal-probe.xml" <<PROBE
+# It lives in its own directory so that it is found even when
+# E2E_IBUS_COMPONENT_PATH points IBus at the installed WayExpand component.
+cat >"$work/probe-component/wayexpand-terminal-probe.xml" <<PROBE
 <?xml version="1.0" encoding="utf-8"?>
 <component>
 <name>org.wayexpand.TerminalProbe</name>
@@ -163,7 +165,7 @@ cat >"$work/component/wayexpand-terminal-probe.xml" <<PROBE
 <engines>$(probe_engine_xml wxprobe-commit)$(probe_engine_xml wxprobe-keys)</engines>
 </component>
 PROBE
-chmod 0700 "$work/component"
+chmod 0700 "$work/component" "$work/probe-component"
 
 cat >"$work/session.sh" <<'EOF'
 #!/bin/sh
@@ -1799,7 +1801,7 @@ env -i \
     XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
     XDG_RUNTIME_DIR="$runtime" \
     WAYLAND_DISPLAY=wayexpand-gnome-e2e \
-    IBUS_COMPONENT_PATH="${E2E_IBUS_COMPONENT_PATH:-$work/component:/usr/share/ibus/component}" \
+    IBUS_COMPONENT_PATH="$work/probe-component:${E2E_IBUS_COMPONENT_PATH:-$work/component:/usr/share/ibus/component}" \
     GTK_IM_MODULE=ibus \
     GDK_BACKEND=wayland \
     XDG_CURRENT_DESKTOP=GNOME \
