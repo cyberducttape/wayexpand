@@ -2,7 +2,7 @@
 
 /// Version of the daemon's stable key/value control-socket status contract.
 /// Increment when a consumer must distinguish a newer required field set.
-pub const CONTROL_STATUS_SCHEMA: u32 = 45;
+pub const CONTROL_STATUS_SCHEMA: u32 = 46;
 /// Stable problem ID in GNOME rollback messages that ask the user to finish
 /// restoring input sources by hand; front ends offer to open the keyboard
 /// settings when they see it, without parsing the instructions.

@@ -505,6 +505,56 @@ Still open:
       switching, modifiers, Unicode, and active-application policy on real desktops.
 - [ ] Real external IME/preedit cooperation (see section 6).
 
+Ideas from a comparison with SnipExpand (2026-12-18). Each is checked
+against the current code; design them independently rather than porting.
+
+- [ ] **Application tests in disposable VMs.** QEMU/KVM images (Ubuntu and
+      Fedora GNOME, KDE Plasma, Hyprland, Sway, COSMIC) that install the real
+      packages and check exact UTF-8 output, multiline text, cursor placement,
+      undo, reloads and repeated expansions in Firefox, Chromium, an editor
+      and a terminal editor. The current harnesses test protocols with test
+      clients, not the applications people use. A release could require a
+      passing run for its exact commit.
+- [ ] **Fcitx5 bridge lifecycle.** WayExpand already talks to a Fcitx5
+      direct-commit bridge (`crates/backend-libei/src/fcitx5.rs`), but the
+      user must install the bridge separately, and only the libei route uses
+      it. Detect Fcitx5, check that a compatible bridge is loaded, report it
+      in setup, and make it usable from every output route under the same
+      focus and replacement checks. This does not change GNOME's IBus limits.
+- [ ] **Persistent Unicode keymaps.** Build the virtual-keyboard keymaps for
+      the library's characters when a configuration loads, instead of
+      checking or uploading one during an expansion. Benchmark first; it may
+      not be faster everywhere.
+- [ ] **Keys typed during an expansion (evdev only).** Holding back and
+      replaying physical keys with `EVIOCGRAB` while text is inserted. Only
+      as an explicit opt-in, with bounded queues, focus fencing, timeout
+      recovery and fault-injection tests: a grab can leave a keyboard
+      unresponsive, modifiers stuck, or replay keys into the wrong window.
+      The input-method routes stay preferred.
+- [ ] **Regex triggers with named captures** (for example
+      `;ssh:(?P<host>...)` → `ssh {{capture:host}}`). `MatchMode` has only
+      `Immediate` and `WordBoundary`. Keep the trie for literal triggers and
+      add a separate, bounded regex path with explicit precedence, capture
+      validation and refusal of ambiguous matches.
+- [ ] **Snippet groups** that can be switched on and off independently of
+      the active profile (`wayexpand group list/enable/disable/toggle`),
+      fitting the pack catalog.
+- [ ] **Coding-agent skill and editor schemas.** An installed `SKILL.md`
+      that teaches agents to create, validate, import and diagnose snippets
+      without injecting text or running commands, and JSON schemas for TOML
+      completion in editors (beyond `wayexpand schema`).
+- [ ] **Espanso Hub packages** (`wayexpand pack inspect|install
+      espanso:<name>`) through the existing strict Espanso importer and pack
+      validation.
+- [ ] **Time zones in date variables** (`{{date:%H:%M|tz=UTC}}`, IANA
+      names). Date variables use local time only today.
+- [ ] **Omarchy integration.**
+
+Keep, where SnipExpand differs: app exclusions fail closed when the focused
+application is unknown (SnipExpand allows the expansion), capture stays
+multi-backend rather than global evdev, and organization policy, signed
+packs, the action broker and output-uncertainty recovery stay.
+
 ## Maintainability
 
 Not release blockers; they keep 2.0 tractable.
