@@ -1682,7 +1682,10 @@ run_client_keymap_layout_scenarios() {
     WX_E2E_TYPIST=parent
     WX_E2E_PARENT_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
     export WX_E2E_TYPIST WX_E2E_PARENT_DISPLAY
+    # Both are called by the layout scenarios through run_scenarios.
+    # shellcheck disable=SC2329
     compositor_layouts_are() { :; }
+    # shellcheck disable=SC2329
     switch_layout() { typist_layout 2; }
     typist_layout 1
     run_layout_capture_scenarios
