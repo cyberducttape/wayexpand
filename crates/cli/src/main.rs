@@ -15,6 +15,7 @@ mod setup_ibus;
 mod setup_service;
 mod setup_transaction;
 mod sync;
+mod wayfire_config;
 
 use anyhow::{bail, Context, Error, Result};
 use backup::{create_backup, default_backup_destination};
