@@ -15,10 +15,13 @@ BuildRequires:  pkg-config
 # composition tests read the XKB Compose tables libX11-common ships.
 BuildRequires:  git-core
 BuildRequires:  libX11-common
+# Time zone tests in %check read the system tz database.
+BuildRequires:  tzdata
 BuildRequires:  wayland-devel
 BuildRequires:  libxkbcommon-devel
 Recommends:     ibus
 Recommends:     polkit
+Recommends:     tzdata
 
 %description
 WayExpand is a local Wayland text expander with a graphical editor, CLI,
@@ -54,6 +57,8 @@ install -Dm644 scripts/e2e-lib.sh %{buildroot}%{_libexecdir}/wayexpand-certifica
 install -Dm644 scripts/kwin-e2e-report.sh %{buildroot}%{_libexecdir}/wayexpand-certification/kwin-e2e-report.sh
 install -Dm644 desktop/wayexpand.desktop %{buildroot}%{_datadir}/applications/wayexpand.desktop
 install -Dm644 installer-components.toml %{buildroot}%{_datadir}/wayexpand/installer-components.toml
+install -Dm644 schemas/wayexpand-config.schema.json %{buildroot}%{_datadir}/wayexpand/schemas/wayexpand-config.schema.json
+install -Dm644 skills/wayexpand/SKILL.md %{buildroot}%{_datadir}/wayexpand/skills/wayexpand/SKILL.md
 install -Dm644 polkit/org.wayexpand.action.policy %{buildroot}%{_datadir}/polkit-1/actions/org.wayexpand.action.policy
 install -Dm644 desktop/wayexpand-ibus.xml %{buildroot}%{_datadir}/ibus/component/wayexpand-ibus.xml
 install -Dm644 gnome-extension/wayexpand-window-tracker@cyberducttape.github.io/metadata.json %{buildroot}%{_datadir}/gnome-shell/extensions/wayexpand-window-tracker@cyberducttape.github.io/metadata.json
@@ -102,6 +107,8 @@ install -Dm644 LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
 %{_datadir}/gnome-shell/extensions/wayexpand-window-tracker@cyberducttape.github.io/
 %{_datadir}/applications/wayexpand.desktop
 %{_datadir}/wayexpand/installer-components.toml
+%{_datadir}/wayexpand/schemas/
+%{_datadir}/wayexpand/skills/
 %{_datadir}/polkit-1/actions/org.wayexpand.action.policy
 %{_datadir}/metainfo/io.github.cyberducttape.WayExpand.metainfo.xml
 %{_mandir}/man1/wayexpand.1*

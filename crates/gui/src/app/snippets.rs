@@ -86,6 +86,7 @@ impl GuiApp {
 
     pub(crate) fn create_new_snippet(&mut self) {
         let mut draft_expansion = ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":new".into(),
             replacement: String::new(),
@@ -142,6 +143,7 @@ impl GuiApp {
             return false;
         }
         let mut example = ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ";hello".into(),
             replacement: "WayExpand is working!".into(),

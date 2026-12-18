@@ -459,6 +459,7 @@ fn convert_phrase(
         .clone();
     let aliases = abbreviations.cloned().collect();
     Ok(Some(ExpansionConfig {
+        group: String::new(),
         id: ExpansionConfig::new_id(),
         trigger,
         replacement: phrase,

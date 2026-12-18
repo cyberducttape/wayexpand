@@ -29,6 +29,10 @@ pub const MAX_DESCRIPTION_CHARS: usize = 512;
 pub const MAX_TAGS: usize = 32;
 pub const MAX_TAG_CHARS: usize = 64;
 pub const MAX_CATEGORY_CHARS: usize = 64;
+/// Characters in a snippet group name.
+pub const MAX_GROUP_CHARS: usize = 64;
+/// Entries in `settings.disabled_groups`.
+pub const MAX_DISABLED_GROUPS: usize = 256;
 pub const MAX_APP_FILTERS: usize = 32;
 pub const MAX_APP_FILTER_CHARS: usize = 256;
 pub const MAX_PROCESS_EXECUTABLE_PATH_CHARS: usize = 4096;
@@ -48,6 +52,13 @@ pub const MAX_TOTAL_TRIGGER_CHARS: usize = 256 * 1024;
 pub const MAX_EFFECTIVE_TRIGGER_SCALARS: usize = 1_000_000;
 /// Effective triggers in the matcher.
 pub const MAX_EFFECTIVE_TRIGGERS: usize = 100_000;
+/// Enabled regex triggers (`match_mode = "regex"`). Each keystroke that
+/// completes no literal trigger runs one combined pass over the buffer.
+pub const MAX_REGEX_TRIGGERS: usize = 64;
+/// Bytes in one regex trigger pattern.
+pub const MAX_REGEX_PATTERN_BYTES: usize = 512;
+/// Bytes of compiled program one regex trigger may use.
+pub const MAX_REGEX_PROGRAM_BYTES: usize = 256 * 1024;
 
 // ---- Replacements and templates ----------------------------------------
 
