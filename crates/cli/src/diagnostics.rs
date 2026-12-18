@@ -720,8 +720,8 @@ fn wayfire_input_method_finding(
         "Wayfire has input-method-v2 turned off, so WayExpand's recommended route is unavailable",
         ["zwp_input_method_manager_v2 is not offered by the compositor".to_owned()],
         [
-            "Add `enable_input_method_v2 = true` under [workarounds] in wayfire.ini, then restart Wayfire.".to_owned(),
-            "Then run `wayexpand setup --check`.".to_owned(),
+            "Run `wayexpand setup` in a terminal to add `enable_input_method_v2 = true` under [workarounds] in wayfire.ini, or add it yourself, then restart Wayfire.".to_owned(),
+            "Then run `wayexpand setup` again.".to_owned(),
         ],
     ))
 }

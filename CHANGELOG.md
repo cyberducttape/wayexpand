@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Wayfire: `wayexpand setup` offers to turn on the two settings WayExpand
+  needs under `[workarounds]` in the `wayfire.ini` Wayfire loaded
+  (`enable_input_method_v2` and `keep_last_toplevel_activated = false`)
+  (WX-1216-07). It changes the file only after you agree, at an interactive
+  terminal, backs it up to `wayfire.ini.bak` first, changes only the values
+  and lines it needs (line endings, comments and spacing are kept), does not
+  overwrite a file edited meanwhile, and leaves a symbolic link alone with
+  instructions. Nothing is offered when you choose a route that does not use
+  the input method, and a non-interactive setup only prints the lines.
 - evdev capture asks the kernel for `CLOCK_BOOTTIME` key timestamps, which
   keep counting through suspend, and does not match a key read more than a
   second after it was pressed, as after the daemon was stalled or the system

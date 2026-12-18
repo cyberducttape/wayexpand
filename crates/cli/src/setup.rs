@@ -215,7 +215,7 @@ pub(crate) fn setup_backend_for_mode_with_layout_fallback(
             if !capabilities.has_input_method_v2 {
                 if capabilities.compositor == wayexpand_backend_selection::Compositor::Wayfire {
                     bail!(
-                        "Experimental mode requires input-method-v2, which Wayfire turns off by default: add `enable_input_method_v2 = true` under [workarounds] in wayfire.ini and restart Wayfire"
+                        "Experimental mode requires input-method-v2, which Wayfire turns off by default: run `wayexpand setup` in a terminal to add `enable_input_method_v2 = true` under [workarounds] in wayfire.ini, then restart Wayfire"
                     )
                 }
                 bail!(
