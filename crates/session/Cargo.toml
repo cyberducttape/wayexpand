@@ -19,3 +19,7 @@ wayexpand-backend-ipc-window = { path = "../backend-ipc-window" }
 wayexpand-backend-kwin-window = { path = "../backend-kwin-window" }
 wayexpand-backend-toplevel-window = { path = "../backend-toplevel-window" }
 wayexpand-backend-x11 = { path = "../backend-x11" }
+async-io = "2"
+futures-lite = "2"
+rustix = { workspace = true, features = ["net", "process"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }

@@ -56,7 +56,12 @@ compositor_layouts_are() {
     IFS=,
     for layout_name in $1; do
         case "$layout_name" in
-            us) described='English (US)' ;;
+            us)
+                described='English (US)'
+                if [ "${E2E_LAYOUT:-}" = us:altgr-intl ]; then
+                    described='English (intl., with AltGr dead keys)'
+                fi
+                ;;
             de) described=German ;;
             fr) described=French ;;
             *) IFS=$old_ifs; return 1 ;;
@@ -76,18 +81,6 @@ switch_layout() {
 
 second_layout_is_active() {
     [ "$(niri msg --json keyboard-layouts | jq .current_idx)" = 1 ]
-}
-
-# typist_layout N: the host keyboard has the keys of the Nth layout.
-typist_layout() {
-    layout_variants=
-    case "${E2E_LAYOUT:-us}" in
-        *:*) layout_variants=${E2E_LAYOUT#*:} ;;
-    esac
-    layout_names=${E2E_LAYOUT:-us}
-    layout_names=${layout_names%%:*}
-    WX_E2E_PARENT_LAYOUT="$(printf '%s' "$layout_names" | cut -d, -f"$1"):$(printf '%s' "$layout_variants" | cut -d, -f"$1")"
-    export WX_E2E_PARENT_LAYOUT
 }
 
 route_ready() {
@@ -139,10 +132,7 @@ trap 'exit 1' INT TERM
 
 typist_layout 1
 if [ -n "${E2E_LAYOUT:-}" ]; then
-    case "$E2E_LAYOUT" in
-        *,*) run_scenarios input-method-layout-switch ;;
-        *) run_scenarios 'input-method-layout-capture input-method-layout-dead-key' ;;
-    esac
+    run_layout_capture_scenarios
     exit 0
 fi
 

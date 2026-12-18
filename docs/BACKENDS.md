@@ -480,8 +480,9 @@ is open, so app filters fail closed in both cases.
 
 On labwc and Wayfire, `crates/backend-toplevel-window` reads
 `wlr-foreign-toplevel-management-unstable-v1`. It is selected only when
-the session is one of them (`LABWC_PID`, or `XDG_CURRENT_DESKTOP` naming
-labwc or Wayfire);
+the session is one of them (`XDG_CURRENT_DESKTOP` naming labwc or Wayfire,
+or `LABWC_PID` naming the labwc process that serves this session's Wayland
+display; an inherited PID of another labwc does not count);
 Sway, Hyprland, niri and COSMIC keep their own trackers. Each toplevel's
 app ID and `activated` state take effect at its `done` event; the focused
 window is the single activated toplevel, and none or more than one reports
@@ -684,8 +685,10 @@ does not advertise a measured throughput, so output deadlines use only the
 base completion allowance.
 
 UTF-8/Unicode-aware matching describes committed text only. WayExpand does not
-support IME preedit/composition state; CJK, dead-key, Compose, Fcitx, and IBus
-composition workflows must complete before a trigger is expected to match.
+support IME preedit/composition state; CJK, Fcitx, and IBus composition
+workflows must complete before a trigger is expected to match. Characters typed
+with dead keys or Compose can be part of a trigger on the input-method route;
+the evdev and IBus routes do not see them.
 The backend caps each generated replacement at 8192 characters because every
 character becomes synthetic keyboard traffic; larger replacements are rejected
 before the trigger is erased. There is also a separate XKB keycode limit: each
