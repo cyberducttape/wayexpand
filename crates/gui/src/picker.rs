@@ -3160,6 +3160,7 @@ mod tests {
         assert!(!copy_only_picker_available(&config, false));
 
         let mut expansion = ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":private".into(),
             replacement: "{{secret}}".into(),
@@ -3584,6 +3585,7 @@ mod tests {
     #[test]
     fn clipboard_snippets_are_hidden_without_a_daemon_reader() {
         let expansion = ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":clip".into(),
             replacement: "{{clipboard}}".into(),
@@ -3649,6 +3651,7 @@ mod tests {
     fn copy_only_mode_hides_clipboard_and_secret_templates() {
         for variable in ["clipboard", "secret"] {
             let expansion = ExpansionConfig {
+                group: String::new(),
                 id: ExpansionConfig::new_id(),
                 trigger: format!(":{variable}"),
                 replacement: format!("{{{{{variable}}}}}"),
@@ -3671,6 +3674,7 @@ mod tests {
     #[test]
     fn picker_hides_app_scoped_snippets_from_manual_copy_paths() {
         let expansion = ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":production".into(),
             replacement: "restricted operational text".into(),
@@ -3693,6 +3697,7 @@ mod tests {
     #[test]
     fn search_entry_caches_delivery_eligibility() {
         let expansion = ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":host".into(),
             replacement: "admin@host".into(),
@@ -3782,6 +3787,7 @@ mod tests {
     #[test]
     fn form_snippets_are_not_mistaken_for_direct_insert_entries() {
         let expansion = ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":form".into(),
             replacement: "Hello {{field:name}}".into(),

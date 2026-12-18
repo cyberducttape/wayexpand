@@ -169,6 +169,14 @@ after a backup. Forms are recognized but not filled in, command-backed
 expansions are never executed, and application filters are not exercised.
 Without --add, converted TOML is printed to standard output as before.
 .TP
+.B group list [--json] [CONFIG]
+List snippet groups, their snippet counts, and whether each is on.
+.TP
+.B group enable|disable|toggle NAME [CONFIG]
+Switch every snippet in group NAME on or off by editing
+.I settings.disabled_groups
+atomically. Snippets keep their own enabled state.
+.TP
 .B set-enabled TRIGGER on|off [CONFIG]
 Enable or disable an expansion and save the configuration atomically.
 .TP

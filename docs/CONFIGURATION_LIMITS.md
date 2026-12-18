@@ -23,6 +23,8 @@ page and the associated tests together.
 | App-filter length | 256 Unicode scalar values |
 | Template `env:` allowlist | 32 names |
 | Category length | 64 Unicode scalar values |
+| Group name length | 64 Unicode scalar values (no control characters or surrounding spaces) |
+| `disabled_groups` entries | 256 |
 | Command arguments | 32 |
 | Command program length | 256 Unicode scalar values |
 | Command argument length | 1,024 Unicode scalar values each |

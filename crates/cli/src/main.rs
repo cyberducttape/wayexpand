@@ -163,6 +163,7 @@ fn run() -> Result<()> {
         Some("list") => list_command(args)?,
         Some("search") => search_command(args)?,
         Some("schema") => schema_command(args)?,
+        Some("group") => commands::config::group_command(args)?,
         Some("validate") => validate_command(args)?,
         Some("import") => import_command(args)?,
         Some("pack") => pack_command(args)?,

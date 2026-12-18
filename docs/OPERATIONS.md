@@ -275,6 +275,28 @@ Available values are `{{date}}`, `{{time}}`, `{{datetime}}` (UTC),
 variables make validation fail before a configuration reload is activated.
 Template values are rendered only when an expansion matches.
 
+### Snippet groups
+
+Give snippets a `group` to switch them on and off together, independent of
+profiles:
+
+```toml
+[[expansion]]
+trigger = ";addr"
+replacement = "Example Corp, 1 Main Street"
+group = "work"
+```
+
+`wayexpand group list` shows each group and whether it is on.
+`wayexpand group disable work`, `enable` and `toggle` edit
+`settings.disabled_groups` in place and keep the file's formatting; a
+running daemon picks the change up like any other edit. A switched-off
+group's snippets keep their own `enabled` value, do not expand, and cannot
+be included with `{{snippet:...}}`, and `wayexpand explain` names the group.
+Triggers must stay unique across all groups, so switching a group on can
+never make the library invalid. Packs may put their snippets in groups, but
+only your own files can switch groups off.
+
 ### Generate-only scripts
 
 Store a reusable script as a template without registering its trigger for

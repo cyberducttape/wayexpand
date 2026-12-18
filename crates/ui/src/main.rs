@@ -454,6 +454,7 @@ impl App {
             Some(Prompt::NewReplacement { trigger }) => {
                 let previous = self.config.clone();
                 self.config.expansion.push(wayexpand_core::ExpansionConfig {
+                    group: String::new(),
                     id: wayexpand_core::ExpansionConfig::new_id(),
                     trigger,
                     replacement: input,

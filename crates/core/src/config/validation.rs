@@ -184,6 +184,15 @@ impl Config {
                 });
             }
         }
+        if self.settings.disabled_groups.len() > crate::limits::MAX_DISABLED_GROUPS
+            || !self
+                .settings
+                .disabled_groups
+                .iter()
+                .all(|name| valid_group_name(name, false))
+        {
+            return Err(ConfigError::InvalidDisabledGroups);
+        }
         let undo_chord = self
             .settings
             .undo_chord
@@ -424,6 +433,9 @@ impl Config {
             {
                 return Err(ConfigError::InvalidCategory { index });
             }
+            if !valid_group_name(&expansion.group, true) {
+                return Err(ConfigError::InvalidGroup { index });
+            }
             if let Some(output_file) = &expansion.output_file {
                 validate_output_file(output_file, expansion.command.is_some())
                     .map_err(|reason| ConfigError::InvalidOutputFile { index, reason })?;
@@ -568,6 +580,11 @@ impl Config {
             }
         }
 
+        // Triggers stay unique across groups, checked above over every
+        // enabled snippet, so switching a group on can never make the
+        // library invalid. Only the matcher leaves switched-off groups out.
+        enabled.retain(|(index, _)| self.group_enabled(&self.expansion[*index].group));
+
         // Validate organization policies
         if self.organization.max_replacement_size > 0
             && self.organization.max_replacement_size < 256
@@ -711,3 +728,15 @@ pub fn relative_output_path(output_file: &str) -> Result<std::path::PathBuf, &'s
 
 /// Bytes in an `output_file` path.
 const MAX_OUTPUT_FILE_BYTES: usize = 255;
+
+/// A group name: at most `MAX_GROUP_CHARS` characters without control
+/// characters, and with no surrounding whitespace. Only a snippet's own
+/// `group` may be empty (no group).
+fn valid_group_name(name: &str, allow_empty: bool) -> bool {
+    if name.is_empty() {
+        return allow_empty;
+    }
+    name.chars().count() <= crate::limits::MAX_GROUP_CHARS
+        && !name.chars().any(char::is_control)
+        && name.trim() == name
+}

@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Snippet groups (SE-006): snippets take a `group`, and `wayexpand group
+  list|enable|disable|toggle` switches a whole group via
+  `settings.disabled_groups`, independent of profiles. Switched-off snippets
+  keep their own `enabled` state, are left out of the matcher and of
+  `{{snippet:...}}` includes, and `wayexpand explain` names the group.
+  Triggers stay unique across groups, so enabling one can never invalidate
+  the library, and content packs cannot switch groups off. The GUI editor
+  has a Group field.
 - Compositor detection asks which process serves the session's Wayland
   display (the socket's kernel peer credentials) before trusting another
   compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc
