@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Compositor detection asks which process serves the session's Wayland
+  display (the socket's kernel peer credentials) before trusting another
+  compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc
+  owns this display, so a nested session no longer follows its parent labwc
+  (WE-1217-02). With no desktop metadata, KWin or GNOME Shell is chosen only
+  if it serves this display; the IBus service used to take whichever of the
+  two answered first (WE-1217-01). `Compositor::resolve` reports why a
+  session is unresolved: missing metadata, conflicting endpoints, or an
+  endpoint it could not confirm.
 - niri: the last focus check before non-atomic output reads the window and
   overview state from one event-stream snapshot and refuses an incomplete or
   ambiguous one; separate requests could straddle a focus change.
