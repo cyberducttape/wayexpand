@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Nested COSMIC (cosmic-comp) end-to-end tests.
+# Nested or headless COSMIC (cosmic-comp) end-to-end tests.
 #
 #   scripts/test-cosmic-e2e.sh [--keep] [SCENARIO...]
 #   E2E_INPUT_SOURCE=input-method scripts/test-cosmic-e2e.sh [--keep]
+#   E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-cosmic-e2e.sh [--keep]
 #
 # cosmic-comp needs a DRM device or a parent compositor, so this harness
 # runs a private cosmic-comp *nested* in the current Wayland session (it
@@ -10,8 +11,10 @@
 # configuration, then runs the scenarios in scripts/cosmic-e2e-session.sh
 # against WayExpand's production daemon. Nothing touches the running
 # desktop's settings, its WayExpand daemon, or the user's configuration.
-# CI runners have neither a GPU nor a parent compositor, so this runs on
-# developer machines only.
+# cosmic-comp has no headless backend, so E2E_HEADLESS=1 instead starts a
+# private Weston on its headless backend and pixman renderer and nests
+# cosmic-comp in that, rendering through Mesa's software EGL; it needs
+# weston but no GPU or parent compositor.
 #
 # COSMIC_COMP may name a cosmic-comp binary (for example one built from
 # source without installing it); set LD_LIBRARY_PATH for its libraries.
@@ -47,18 +50,29 @@ for tool in jq mkfifo timeout; do
     }
 done
 parent_display=${WAYLAND_DISPLAY:-}
-if [ -z "$parent_display" ] || [ -z "${XDG_RUNTIME_DIR:-}" ]; then
-    printf '%s\n' 'error: run this from a Wayland session; cosmic-comp runs nested in it' >&2
-    exit 2
+session_mode=nested
+parent_socket=
+if [ "${E2E_HEADLESS:-0}" = 1 ]; then
+    session_mode=headless
+    weston=${WESTON:-$(command -v weston || true)}
+    if [ -z "$weston" ] || [ ! -x "$weston" ]; then
+        printf '%s\n' 'error: E2E_HEADLESS=1 needs weston as the headless parent (or set WESTON=/path/to/weston)' >&2
+        exit 2
+    fi
+else
+    if [ -z "$parent_display" ] || [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+        printf '%s\n' 'error: run this from a Wayland session; cosmic-comp runs nested in it (or set E2E_HEADLESS=1)' >&2
+        exit 2
+    fi
+    case "$parent_display" in
+        /*) parent_socket=$parent_display ;;
+        *) parent_socket="$XDG_RUNTIME_DIR/$parent_display" ;;
+    esac
+    [ -S "$parent_socket" ] || {
+        printf 'error: parent Wayland socket %s not found\n' "$parent_socket" >&2
+        exit 2
+    }
 fi
-case "$parent_display" in
-    /*) parent_socket=$parent_display ;;
-    *) parent_socket="$XDG_RUNTIME_DIR/$parent_display" ;;
-esac
-[ -S "$parent_socket" ] || {
-    printf 'error: parent Wayland socket %s not found\n' "$parent_socket" >&2
-    exit 2
-}
 
 cd "$project_dir"
 target_dir=${CARGO_TARGET_DIR:-"$project_dir/target"}
@@ -93,6 +107,7 @@ results="$work/results.txt"
 : >"$results"
 
 cosmic_pid=
+weston_pid=
 # Stop every process of this user whose private runtime or HOME belongs to
 # this run; no unrelated process can have either value.
 reap_session_processes() {
@@ -144,6 +159,10 @@ cleanup() {
     if [ -n "$cosmic_pid" ]; then
         wait "$cosmic_pid" 2>/dev/null || true
     fi
+    if [ -n "$weston_pid" ]; then
+        kill -TERM -- "-$weston_pid" 2>/dev/null || true
+        wait "$weston_pid" 2>/dev/null || true
+    fi
     rm -rf "$runtime"
     if [ "$keep" = true ]; then
         printf 'Kept %s\n' "$work"
@@ -171,6 +190,25 @@ if [ -n "${LD_LIBRARY_PATH:-}" ]; then
 fi
 if [ "${E2E_WAYLAND_DEBUG:-0}" = 1 ]; then
     session_env+=(WAYLAND_DEBUG=client)
+fi
+
+if [ "$session_mode" = headless ]; then
+    # The parent's socket is not named wayland-*, so the search for
+    # cosmic-comp's own socket below cannot pick it up.
+    parent_socket="$runtime/weston-parent"
+    setsid env -i "${session_env[@]}" "$weston" --backend=headless --renderer=pixman \
+        --socket=weston-parent --width=1280 --height=800 --idle-time=0 \
+        >"$work/weston.log" 2>&1 &
+    weston_pid=$!
+    for _ in $(seq "$((startup_seconds * 10))"); do
+        [ -S "$parent_socket" ] && break
+        sleep 0.1
+    done
+    if [ ! -S "$parent_socket" ]; then
+        printf '%s\n' 'error: the private headless Weston did not start; its log:' >&2
+        tail -20 "$work/weston.log" >&2
+        exit 2
+    fi
 fi
 
 # The nested compositor connects to the parent through an absolute socket
@@ -238,6 +276,6 @@ case "${E2E_INPUT_SOURCE:-stdin}" in
     input-method) capture_label='input-method-v2 capture' ;;
     *) capture_label='capture simulated' ;;
 esac
-printf '\n%s passed, %s failed, %s unverified (cosmic-comp, nested, %s, focus tracked over COSMIC toplevel info)\n' \
-    "$pass" "$fail" "$unverified" "$capture_label"
+printf '\n%s passed, %s failed, %s unverified (cosmic-comp, %s, %s, focus tracked over COSMIC toplevel info)\n' \
+    "$pass" "$fail" "$unverified" "$session_mode" "$capture_label"
 [ "$fail" -eq 0 ] && [ "$unverified" -eq 0 ]
