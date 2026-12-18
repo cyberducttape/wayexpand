@@ -9,6 +9,8 @@
 # Usage: scripts/test-gnome-e2e.sh [--keep]
 #   E2E_BIN=DIR        use prebuilt wayexpand, wayexpand-ibus, and wx-e2e-* binaries
 #   E2E_SKIP_BUILD=1   do not run cargo build
+#   WX_GNOME_E2E_ONLY=vte-probe  run only the VTE terminal-replacement probe
+#   WX_GNOME_VTE_PROBE_ROUNDS=N  repeat each VTE probe case N times (default 3)
 set -eu
 
 project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -23,8 +25,11 @@ for argument in "$@"; do
         *) printf '%s\n' "usage: $0 [--keep]" >&2; exit 2 ;;
     esac
 done
-for tool in gnome-shell dbus-run-session gsettings gdbus xdotool xprop xdpyinfo \
-    iconv locale xterm timeout python3 pgrep; do
+required_tools="gnome-shell dbus-run-session gsettings gdbus timeout python3 pgrep"
+if [ -z "${WX_GNOME_E2E_ONLY:-}" ]; then
+    required_tools="$required_tools xdotool xprop xdpyinfo iconv locale xterm"
+fi
+for tool in $required_tools; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         printf '%s\n' "error: $tool is required (install GNOME Shell, XWayland, xdotool and the GTK/IBus test dependencies)" >&2
         exit 2
@@ -65,13 +70,28 @@ browser_bin=${E2E_BROWSER_BIN:-}
 if [ -z "$browser_bin" ]; then
     browser_bin=$(command -v google-chrome-stable || command -v google-chrome || true)
 fi
-if [ -z "$browser_bin" ] || [ ! -x "$browser_bin" ]; then
-    printf '%s\n' "error: Google Chrome is required (or set E2E_BROWSER_BIN)" >&2
-    exit 2
-fi
-if ! python3 -c 'import websocket' >/dev/null 2>&1; then
-    printf '%s\n' "error: python3-websocket is required for Chromium DevTools verification" >&2
-    exit 2
+# WX_GNOME_E2E_ONLY=vte-probe runs only the VTE terminal-replacement probe,
+# for developers; it needs no browser.
+only=${WX_GNOME_E2E_ONLY:-}
+case "$only" in
+    '' | vte-probe) ;;
+    *)
+        printf '%s\n' "error: WX_GNOME_E2E_ONLY must be empty or vte-probe" >&2
+        exit 2
+        ;;
+esac
+if [ -z "$only" ]; then
+    if [ -z "$browser_bin" ] || [ ! -x "$browser_bin" ]; then
+        printf '%s\n' "error: Google Chrome is required (or set E2E_BROWSER_BIN)" >&2
+        exit 2
+    fi
+    if ! python3 -c 'import websocket' >/dev/null 2>&1; then
+        printf '%s\n' "error: python3-websocket is required for Chromium DevTools verification" >&2
+        exit 2
+    fi
+elif [ -z "$browser_bin" ]; then
+    # The probe-only session never starts a browser.
+    browser_bin=/bin/false
 fi
 
 bin_dir=${E2E_BIN:-"$project_dir/target/debug"}
@@ -123,6 +143,24 @@ chmod 0700 "$work/config" "$work/config/wayexpand"
 chmod 0600 "$work/config/wayexpand/expansions.toml"
 sed "s|<exec>wayexpand-ibus</exec>|<exec>$bin_dir/wayexpand-ibus</exec>|" \
     "$project_dir/desktop/wayexpand-ibus.xml" >"$work/component/wayexpand.xml"
+# A test-only stand-in engine for the VTE terminal-replacement probe.
+probe_engine_xml() {
+    printf '<engine><name>%s</name><language>en</language><license>MIT</license>' "$1"
+    printf '<author>WayExpand tests</author><icon></icon><layout>us</layout>'
+    printf '<longname>%s</longname><description>WayExpand test probe</description>' "$1"
+    printf '<rank>0</rank></engine>'
+}
+cat >"$work/component/wayexpand-terminal-probe.xml" <<PROBE
+<?xml version="1.0" encoding="utf-8"?>
+<component>
+<name>org.wayexpand.TerminalProbe</name>
+<description>WayExpand VTE probe engine (tests only)</description>
+<exec>/usr/bin/env WX_TERMINAL_PROBE_LOG=$runtime/wxprobe-contexts.log $(command -v python3) -I $project_dir/scripts/certification-clients/ibus_terminal_probe_engine.py --ibus</exec>
+<version>1</version><author>WayExpand tests</author><license>MIT</license>
+<homepage>https://github.com/cyberducttape/wayexpand</homepage><textdomain>wayexpand</textdomain>
+<engines>$(probe_engine_xml wxprobe-commit)$(probe_engine_xml wxprobe-keys)</engines>
+</component>
+PROBE
 chmod 0700 "$work/component"
 
 cat >"$work/session.sh" <<'EOF'
@@ -415,6 +453,86 @@ type_gnome_remote_input() {
         2>"$E2E_WORK/mutter-input-$case_name.err"
 }
 
+# Measure whether an IBus engine can replace a trigger in a VTE terminal,
+# which reports no surrounding text: forwarded BackSpaces, then the
+# replacement as CommitText or as forwarded keys, through GTK's IBus module
+# and through GNOME's own input method (GTK's Wayland module). The results are
+# reported as "probe" lines; they decide the design and fail nothing yet.
+run_vte_probe() {
+    if ! python3 -c 'import gi; gi.require_version("Gtk", "4.0"); gi.require_version("Vte", "3.91")' \
+        >/dev/null 2>&1; then
+        log "probe gnome-vte skipped: the GTK 4 VTE introspection data is not installed"
+        return 0
+    fi
+    if ! ibus list-engine --name-only 2>/dev/null | grep -Fx wxprobe-commit >/dev/null; then
+        log "probe gnome-vte skipped: IBus did not load the stand-in probe engine"
+        return 0
+    fi
+    saved_sources=$(gsettings get org.gnome.desktop.input-sources sources)
+    gsettings set org.gnome.desktop.input-sources sources \
+        "$(printf '%s' "$saved_sources" | sed "s/]\$/, ('ibus', 'wxprobe-commit'), ('ibus', 'wxprobe-keys')]/")"
+    for probe_engine in commit keys; do
+        tries=50
+        until "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --activate-source ibus "wxprobe-$probe_engine" \
+            >"$E2E_WORK/vte-probe-activate-$probe_engine.log" 2>&1; do
+            tries=$((tries - 1))
+            if [ "$tries" -le 0 ]; then
+                log "probe gnome-vte-$probe_engine error: GNOME could not activate the probe engine: $(tr '\n' ' ' <"$E2E_WORK/vte-probe-activate-$probe_engine.log")"
+                continue 2
+            fi
+            sleep 0.1
+        done
+        tries=100
+        until ibus engine 2>/dev/null | grep -Fx "wxprobe-$probe_engine" >/dev/null; do
+            tries=$((tries - 1))
+            if [ "$tries" -le 0 ]; then
+                log "probe gnome-vte-$probe_engine error: IBus did not switch to the probe engine"
+                continue 2
+            fi
+            sleep 0.1
+        done
+        probe_rounds=${E2E_VTE_PROBE_ROUNDS:-3}
+        for probe_run in $(seq "$probe_rounds" | sed 's/^/ibus:/; p; s/^ibus:/wayland:/'); do
+            probe_im=${probe_run%%:*}
+            probe_case="vte-$probe_im-$probe_engine-${probe_run#*:}"
+            app_id="org.wayexpand.GnomeVteProbe.$probe_im$probe_engine"
+            marker="$E2E_WORK/vte-focused-$probe_case"
+            ready_marker="$E2E_WORK/vte-ready-$probe_case"
+            rm -f "$marker" "$ready_marker" "$E2E_WORK/vte-child-ready-$probe_case" \
+                "$XDG_RUNTIME_DIR/wxprobe-contexts.log"
+            set --
+            if [ "$probe_im" = ibus ]; then
+                set -- IBUS_ADDRESS="$(ibus address)"
+            fi
+            timeout 40s env -u DISPLAY -u XAUTHORITY -u IBUS_ADDRESS "$@" \
+                GTK_IM_MODULE="$probe_im" \
+                GDK_BACKEND=wayland \
+                GTK_E2E_FOCUS_MARKER="$marker" \
+                GTK_E2E_READY_MARKER="$ready_marker" \
+                GTK_E2E_APP_ID="$app_id" \
+                python3 "$E2E_PROJECT_DIR/scripts/certification-clients/vte_ibus_probe.py" \
+                --output "$E2E_WORK/vte-bytes-$probe_case" \
+                --child-ready "$E2E_WORK/vte-child-ready-$probe_case" \
+                >"$E2E_WORK/vte-probe-$probe_case.log" 2>&1 &
+            terminal_pid=$!
+            if ! type_gnome_remote_input "$probe_case" ';e2e' "$app_id" "$marker" "$ready_marker"; then
+                log "probe gnome-$probe_case error: no test input was sent: $(tail -n 3 "$E2E_WORK/mutter-input-$probe_case.err" | tr '\n' ' ')"
+                kill "$terminal_pid" 2>/dev/null || true
+            fi
+            wait "$terminal_pid" 2>/dev/null || true
+            terminal_pid=
+            log "probe gnome-$probe_case $(grep -E '^probe-(result|error)' "$E2E_WORK/vte-probe-$probe_case.log" | tail -n 1)"
+            log "probe gnome-$probe_case-context $(grep -F trigger "$XDG_RUNTIME_DIR/wxprobe-contexts.log" 2>/dev/null | tail -n 1)"
+            if ! grep -q '^probe-result' "$E2E_WORK/vte-probe-$probe_case.log"; then
+                tail -n 5 "$E2E_WORK/vte-probe-$probe_case.log" | sed 's/^/  /'
+            fi
+        done
+    done
+    gsettings set org.gnome.desktop.input-sources sources "$saved_sources"
+    "$E2E_BIN_DIR/wx-e2e-gnome-tracker" --activate-source ibus wayexpand \
+        >"$E2E_WORK/vte-probe-restore.log" 2>&1 || true
+}
+
 tries=600
 until gnome_extension_state_active "$(extension_state)"; do
     tries=$((tries - 1))
@@ -450,6 +568,11 @@ while :; do
     fi
     sleep 0.1
 done
+
+if [ "${E2E_ONLY:-}" = vte-probe ]; then
+    run_vte_probe
+    exit 0
+fi
 
 # A generic session-bus client must not read focus/layout metadata, switch the
 # active input source, or subscribe to focused-window metadata. Check explicit
@@ -1605,6 +1728,7 @@ if ! cmp -s "$E2E_WORK/fence-before.log" "$E2E_WORK/fence-after.log"; then
     exit 1
 fi
 log "pass instance-fence"
+run_vte_probe
 
 if ! gnome_shell_extensions_call DisableExtension "$E2E_UUID" >/dev/null; then
     log "fail extension-disabled could not disable the extension through GNOME Shell D-Bus"
@@ -1650,6 +1774,8 @@ env -i \
     E2E_WORK="$work" \
     E2E_BIN_DIR="$bin_dir" \
     E2E_BROWSER_BIN="$browser_bin" \
+    E2E_ONLY="$only" \
+    E2E_VTE_PROBE_ROUNDS="${WX_GNOME_VTE_PROBE_ROUNDS:-3}" \
     E2E_BROWSER_NO_SANDBOX="${E2E_BROWSER_NO_SANDBOX:-0}" \
     E2E_PROJECT_DIR="$project_dir" \
     E2E_UUID="$uuid" \
@@ -1662,6 +1788,13 @@ env -i \
 cat "$runtime_version_result_file" >>"$work/results.txt"
 
 cat "$work/results.txt"
+if [ -n "$only" ]; then
+    exit "$status"
+fi
+# Surface the VTE probe's measurements in the CI summary.
+grep '^probe gnome-vte' "$work/results.txt" | while IFS= read -r probe_line; do
+    printf '::notice title=GNOME VTE probe::%s\n' "$probe_line"
+done
 expected_checks='gnome-shell-runtime-version extension-active unauthorized-tracker-subscription extension-initial-build extension-upgrade-not-current ibus-engine-registered gnome-ibus-source-registered ibus-engine-active deprecated-current-no-activation gnome-ibus-source-active gnome-x11-terminal-baseline gnome-gtk-wayland-baseline gnome-gtk-insertion gnome-gtk-unicode gnome-gtk-password gnome-gtk-gtk4-insertion gnome-gtk-gtk4-unicode gnome-gtk-gtk4-password gnome-qt-safe-passthrough gnome-qt-unicode-passthrough gnome-qt-password gnome-terminal-safe-passthrough gnome-terminal-unicode-passthrough gnome-layout-de gnome-layout-fr extension-disabled extension-after-login gnome-ibus-source-persisted-after-login gnome-ibus-source-after-login gnome-gtk-after-login'
 missing_check=
 for check in $expected_checks; do

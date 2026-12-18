@@ -53,6 +53,27 @@ safe to recommend for everyday desktop use.
 - [ ] Test GTK, Electron, Firefox, Chromium, terminals, password fields, focus
       changes, and compositor/session restart.
 - [ ] Document whether the result is certified, experimental, or unsupported.
+- [ ] Terminal expansion through IBus alone, replacing the refused IBus+evdev
+      handoff for terminals. VTE terminals (Ptyxis, GNOME Terminal) report no
+      surrounding text, so the IBus engine refuses to replace there. The
+      `gnome-e2e` VTE probe (`WX_GNOME_E2E_ONLY=vte-probe`, stand-in engine
+      `ibus_terminal_probe_engine.py`) measured, on GNOME Shell 51 and VTE
+      0.84.3 with 8 runs per case:
+      - Through GNOME's own input method (GTK's default Wayland module;
+        IBus capabilities 9, no surrounding text), forwarded BackSpaces
+        followed by forwarded keys arrived in order 8 of 8 times. BackSpaces
+        followed by `CommitText` were reordered 3 of 8 times, so a commit
+        must never follow forwarded deletions.
+      - Through GTK's IBus module (`GTK_IM_MODULE=ibus`; capabilities 41),
+        every forwarded BackSpace was lost, leaving the trigger in place.
+        Terminal replacement must stay off there.
+      - Both paths report the terminal content purpose (10).
+
+      Next: an opt-in engine mode for terminal-purpose fields on GNOME's
+      input-method path, deleting with forwarded BackSpaces and inserting with
+      forwarded keys only (text the keymap cannot type is refused), and
+      resetting its own key history on anything it cannot account for.
+      Unicode replacements and other Shell versions still need measuring.
 
 ### 3. Sway and Hyprland certification
 
