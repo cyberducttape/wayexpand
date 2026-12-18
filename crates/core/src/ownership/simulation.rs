@@ -492,3 +492,80 @@ fn at_most_one_side_ever_matches_and_ownership_always_returns() {
         assert!(count > 400, "too few {what}: {total:?}");
     }
 }
+
+/// Known gap (WE-1217-05), recorded so it cannot be forgotten: IBus receives
+/// keys over D-Bus and the daemon's release over the control socket, and
+/// nothing orders the two. A key the daemon matched during the lease can
+/// still be waiting for a stalled engine when the release arrives, and the
+/// engine then matches it as owner. No event boundary closes this yet, so
+/// the handoff must stay off. When one is added, this test must fail: turn
+/// it into a check that the delayed key is refused.
+#[test]
+fn a_delayed_ibus_key_can_still_be_matched_twice() {
+    let now = 1_000_000_000_000;
+    let engine = ProcessIdentity {
+        pid: 1,
+        start_time: 1,
+    };
+    let peer = Peer {
+        identity: engine,
+        name: NameCheck::Holder,
+    };
+    let focus = window(0);
+    let context = |now| HolderContext {
+        now,
+        focus: Some(&focus),
+        in_scope: true,
+        config: Some("0"),
+        paused: false,
+        output_connected: true,
+        output_idle: true,
+    };
+    let mut grantor = Grantor::new(session());
+    let mut holder = Holder::new("d".into(), session());
+    let mut exchange = |grantor: &mut Grantor, holder: &mut Holder, request: Request, now| {
+        let reply = holder
+            .handle(&request, peer, Challenge(7), &context(now))
+            .expect("addressed to this daemon");
+        grantor.reply(now, &reply);
+    };
+    grantor.name_acquired();
+    grantor.daemon_found("d");
+    for _ in 0..2 {
+        let request = grantor.poll(now).expect("challenge, then reset");
+        exchange(&mut grantor, &mut holder, request, now);
+    }
+    assert!(grantor.may_match());
+    let offer = grantor
+        .offer(
+            now,
+            OfferContext {
+                focus: focus.clone(),
+                config: "0".into(),
+                in_scope: true,
+                surrounding_text: SurroundingTextEvidence::Insufficient,
+                idle: true,
+            },
+        )
+        .expect("an offer");
+    exchange(&mut grantor, &mut holder, offer, now);
+    assert_eq!(grantor.state(), GrantorState::Yielded);
+
+    // The user types; the daemon matches the key. The IBus engine is
+    // stalled, so the same key waits in its D-Bus queue.
+    let stamp = now + 10;
+    assert!(holder.accepts_event(stamp, &context(now + 20)));
+    let ibus_queue = [stamp];
+
+    let revoke = grantor.withdraw(now + 30).expect("a revoke");
+    exchange(&mut grantor, &mut holder, revoke, now + 30);
+    assert_eq!(holder.held(), None);
+
+    // The engine resumes: the release was handled first, then the queue.
+    for _key in ibus_queue {
+        assert!(
+            grantor.may_match(),
+            "the gap is closed: update this test and WE-1217-05"
+        );
+    }
+}
