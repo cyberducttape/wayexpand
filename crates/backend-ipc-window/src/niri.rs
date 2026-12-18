@@ -211,8 +211,17 @@ struct State {
 
 impl State {
     fn apply(&mut self, event: &Value, include_titles: bool) -> Result<(), IpcWindowError> {
-        let Some((kind, body)) = event.as_object().and_then(|object| object.iter().next()) else {
+        // niri sends each event as an object with exactly one member, named
+        // after the event. More than one is malformed: acting on any member
+        // would apply part of an event.
+        let Some(object) = event.as_object() else {
             return Err(IpcWindowError::Protocol("event is not an object".into()));
+        };
+        let mut members = object.iter();
+        let (Some((kind, body)), None) = (members.next(), members.next()) else {
+            return Err(IpcWindowError::Protocol(
+                "event does not have exactly one variant".into(),
+            ));
         };
         match kind.as_str() {
             "WindowsChanged" => {
@@ -541,6 +550,14 @@ mod tests {
     }
 
     #[test]
+    fn unknown_well_formed_events_are_still_tolerated() {
+        let mut state = State::default();
+        state
+            .apply(&json!({"SomeFutureEvent": {"anything": [1, 2]}}), false)
+            .unwrap();
+    }
+
+    #[test]
     fn incomplete_or_ambiguous_snapshots_never_authorize_a_window() {
         let mut state = State::default();
         state
@@ -608,6 +625,9 @@ mod tests {
             json!({"WindowFocusChanged": {"id": "2"}}),
             json!({"WindowClosed": {}}),
             json!({"WindowOpenedOrChanged": {"window": {"id": 1, "app_id": "foot"}}}),
+            // Two variants in one event, even if each would be valid alone.
+            json!({"WindowFocusChanged": {"id": 1}, "WindowClosed": {"id": 1}}),
+            json!({}),
         ] {
             let dir = TempDir::new();
             let events = initial(vec![window(1, "foot", "", true)]);
