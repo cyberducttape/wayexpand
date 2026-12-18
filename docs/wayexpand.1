@@ -223,8 +223,20 @@ List configured expansions and hotkeys.
 .B search QUERY [--json] [CONFIG]
 Search configured triggers, descriptions, and tags.
 .TP
-.B schema
+.B schema [--json-schema]
 Print the stable machine-readable TOML configuration shape for authoring tools.
+With
+.BR --json-schema ,
+print a JSON Schema for editors instead.
+.TP
+.B agent-skill [--install DIR [--force]]
+Print the coding-agent skill (SKILL.md) that teaches agents to edit, validate,
+import and diagnose snippets without typing text or running commands. With
+.BR --install ,
+write it to
+.IR DIR /wayexpand/SKILL.md;
+an existing file is replaced only with
+.BR --force .
 .TP
 .B validate [--fleet] [--json] [--deny-risks] [CONFIG]
 Parse and validate a configuration file without starting the daemon. With

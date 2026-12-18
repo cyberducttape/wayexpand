@@ -1,0 +1,563 @@
+{
+  "$defs": {
+    "CommandConfig": {
+      "additionalProperties": false,
+      "description": "A program to run, or a named broker action. Its standard output is the replacement.",
+      "properties": {
+        "action": {
+          "description": "Named action of the action broker, instead of `program`.",
+          "type": "string"
+        },
+        "args": {
+          "description": "Arguments, passed without a shell.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "cache_ms": {
+          "default": 0,
+          "description": "Reuse the output for this long; 0 runs the command every time.",
+          "maximum": 60000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "environment": {
+          "default": "minimal",
+          "description": "`minimal` passes only PATH and the names in `pass_env`.",
+          "enum": [
+            "minimal",
+            "inherit"
+          ]
+        },
+        "pass_env": {
+          "description": "Environment variables passed to the program.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "program": {
+          "description": "Program to run; an absolute path when organization policy requires one.",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "default": 500,
+          "description": "Time limit in milliseconds.",
+          "maximum": 5000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ExpansionConfig": {
+      "additionalProperties": false,
+      "description": "One snippet: typing `trigger` replaces it with `replacement`.",
+      "properties": {
+        "aliases": {
+          "description": "More triggers for the same replacement.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "app_filter": {
+          "description": "Apps where the snippet may expand: exact app IDs, or `app_id_exact:`, `app_id_glob:`, `title_contains:`. Empty means everywhere; with no known window a filtered snippet never expands.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "category": {
+          "description": "Group shown in the library.",
+          "maxLength": 64,
+          "type": "string"
+        },
+        "command": {
+          "additionalProperties": false,
+          "description": "A program to run, or a named broker action. Its standard output is the replacement.",
+          "properties": {
+            "action": {
+              "description": "Named action of the action broker, instead of `program`.",
+              "type": "string"
+            },
+            "args": {
+              "description": "Arguments, passed without a shell.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "type": "array"
+            },
+            "cache_ms": {
+              "default": 0,
+              "description": "Reuse the output for this long; 0 runs the command every time.",
+              "maximum": 60000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "environment": {
+              "default": "minimal",
+              "description": "`minimal` passes only PATH and the names in `pass_env`.",
+              "enum": [
+                "minimal",
+                "inherit"
+              ]
+            },
+            "pass_env": {
+              "description": "Environment variables passed to the program.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "type": "array"
+            },
+            "program": {
+              "description": "Program to run; an absolute path when organization policy requires one.",
+              "type": "string"
+            },
+            "timeout_ms": {
+              "default": 500,
+              "description": "Time limit in milliseconds.",
+              "maximum": 5000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "delivery": {
+          "default": "insert",
+          "description": "`generate_only` keeps the snippet out of typing; render it with `wayexpand new`.",
+          "enum": [
+            "insert",
+            "generate_only"
+          ]
+        },
+        "description": {
+          "description": "Shown in the picker and library.",
+          "maxLength": 512,
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Disabled snippets never expand.",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Stable identity, independent of the trigger. Assigned automatically when missing.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "match_mode": {
+          "default": "immediate",
+          "description": "`immediate` expands on the last trigger character; `word-boundary` waits for a boundary and refuses inside words.",
+          "enum": [
+            "immediate",
+            "word-boundary"
+          ]
+        },
+        "output_file": {
+          "description": "File name `wayexpand new` writes this snippet to, relative to the current directory.",
+          "type": "string"
+        },
+        "propagate_case": {
+          "default": false,
+          "description": "Typing the trigger capitalized or in capitals does the same to the replacement.",
+          "type": "boolean"
+        },
+        "replacement": {
+          "description": "Text to insert. A template: see docs/TEMPLATES.md for `{{...}}` variables.",
+          "type": "string"
+        },
+        "tags": {
+          "description": "Labels for searching and filtering.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "trigger": {
+          "description": "Text that starts the expansion (at most 128 characters).",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "trigger",
+        "replacement"
+      ],
+      "type": "object"
+    },
+    "HotkeyConfig": {
+      "additionalProperties": false,
+      "description": "A key chord that runs a command.",
+      "properties": {
+        "chord": {
+          "description": "Key chord, for example `Ctrl+Alt+D`.",
+          "type": "string"
+        },
+        "command": {
+          "additionalProperties": false,
+          "description": "A program to run, or a named broker action. Its standard output is the replacement.",
+          "properties": {
+            "action": {
+              "description": "Named action of the action broker, instead of `program`.",
+              "type": "string"
+            },
+            "args": {
+              "description": "Arguments, passed without a shell.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "type": "array"
+            },
+            "cache_ms": {
+              "default": 0,
+              "description": "Reuse the output for this long; 0 runs the command every time.",
+              "maximum": 60000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "environment": {
+              "default": "minimal",
+              "description": "`minimal` passes only PATH and the names in `pass_env`.",
+              "enum": [
+                "minimal",
+                "inherit"
+              ]
+            },
+            "pass_env": {
+              "description": "Environment variables passed to the program.",
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "type": "array"
+            },
+            "program": {
+              "description": "Program to run; an absolute path when organization policy requires one.",
+              "type": "string"
+            },
+            "timeout_ms": {
+              "default": 500,
+              "description": "Time limit in milliseconds.",
+              "maximum": 5000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "description": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Disabled hotkeys do nothing.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "chord",
+        "command"
+      ],
+      "type": "object"
+    },
+    "OrganizationPolicy": {
+      "additionalProperties": false,
+      "description": "Organization policy. Normally set by an administrator's policy file, not here.",
+      "properties": {
+        "allow_secret_clipboard_delivery": {
+          "default": false,
+          "description": "Allow clipboard delivery of secret-classified text.",
+          "type": "boolean"
+        },
+        "allow_weak_app_filters": {
+          "default": false,
+          "description": "Allow weak app filters in safe mode.",
+          "type": "boolean"
+        },
+        "allowed_backends": {
+          "description": "Backends that may run; empty allows all.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allowed_packs": {
+          "description": "Packs that may load; empty allows all.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "audit_prefix": {
+          "description": "Prefix for audit log lines.",
+          "type": "string"
+        },
+        "disable_clipboard": {
+          "default": false,
+          "description": "Refuse `{{clipboard}}`.",
+          "type": "boolean"
+        },
+        "disable_commands": {
+          "default": false,
+          "description": "Refuse command-backed snippets.",
+          "type": "boolean"
+        },
+        "disable_control_socket_mutations": {
+          "default": false,
+          "description": "Make the control socket read-only.",
+          "type": "boolean"
+        },
+        "disable_hotkeys": {
+          "default": false,
+          "description": "Refuse hotkeys.",
+          "type": "boolean"
+        },
+        "disable_template_env": {
+          "default": false,
+          "description": "Refuse `{{env:NAME}}`.",
+          "type": "boolean"
+        },
+        "disable_title_matching": {
+          "default": false,
+          "description": "Ignore `title_contains:` app filters.",
+          "type": "boolean"
+        },
+        "max_replacement_size": {
+          "default": 0,
+          "description": "Largest replacement in bytes; 0 is unlimited, otherwise at least 256.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "minimum_replacement_guarantee": {
+          "description": "Weakest replacement guarantee an output route may have.",
+          "enum": [
+            "unsupported",
+            "best-effort",
+            "verified",
+            "atomic"
+          ]
+        },
+        "pack_signers_file": {
+          "description": "File of trusted pack signers.",
+          "type": "string"
+        },
+        "require_absolute_commands": {
+          "default": false,
+          "description": "Require absolute command paths.",
+          "type": "boolean"
+        },
+        "require_atomic_replace": {
+          "default": false,
+          "description": "Allow only atomic replacement routes.",
+          "type": "boolean"
+        },
+        "require_broker_actions": {
+          "default": false,
+          "description": "Allow commands only as named broker actions.",
+          "type": "boolean"
+        },
+        "require_composition_aware": {
+          "default": false,
+          "description": "Require routes that see input-method composition.",
+          "type": "boolean"
+        },
+        "require_exclusive_capture": {
+          "default": false,
+          "description": "Require one capture route.",
+          "type": "boolean"
+        },
+        "require_sensitive_focus": {
+          "default": false,
+          "description": "Require routes that detect password fields.",
+          "type": "boolean"
+        },
+        "require_signed_packs": {
+          "default": false,
+          "description": "Load only signed packs.",
+          "type": "boolean"
+        },
+        "require_verified_insert_target": {
+          "default": false,
+          "description": "Require a verified insertion target.",
+          "type": "boolean"
+        },
+        "safe_mode": {
+          "default": false,
+          "description": "Enforce the policy strictly.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Settings": {
+      "additionalProperties": false,
+      "description": "Behavior of this library. See docs/OPERATIONS.md.",
+      "properties": {
+        "allow_clipboard": {
+          "default": false,
+          "description": "Allow the `{{clipboard}}` variable. Off by default: clipboards hold secrets.",
+          "type": "boolean"
+        },
+        "clipboard_mode": {
+          "default": "prefetch",
+          "description": "When `{{clipboard}}` is read.",
+          "enum": [
+            "prefetch",
+            "fresh",
+            "disabled"
+          ]
+        },
+        "compatibility_mode": {
+          "default": "off",
+          "description": "Let non-atomic routes replace triggers. Set by `wayexpand setup`.",
+          "enum": [
+            "off",
+            "tracked-focus",
+            "untracked-focus"
+          ]
+        },
+        "fcitx5_direct_commit": {
+          "default": false,
+          "description": "Use an installed Fcitx5 direct-commit bridge on the libei route.",
+          "type": "boolean"
+        },
+        "font_scale": {
+          "default": "normal",
+          "description": "Text size in the GUI.",
+          "enum": [
+            "small",
+            "normal",
+            "large",
+            "extra-large",
+            "huge"
+          ]
+        },
+        "ibus_commit_max_chars": {
+          "default": 4096,
+          "description": "Longest replacement the IBus route commits.",
+          "maximum": 65536,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "keystroke_max_chars": {
+          "default": 8,
+          "description": "Longest text a paced keystroke route types.",
+          "maximum": 5000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "libei_token_persistence": {
+          "default": true,
+          "description": "Remember the remote-desktop portal's consent between sessions.",
+          "type": "boolean"
+        },
+        "max_buffer_chars": {
+          "default": 128,
+          "description": "Characters of typing history kept for matching.",
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "raw_capture_apps": {
+          "description": "More apps owned by the evdev fallback beside IBus.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "raw_capture_fallback_enabled": {
+          "default": false,
+          "description": "Hand `terminal_apps` and `raw_capture_apps` to the evdev companion. Set by setup.",
+          "type": "boolean"
+        },
+        "refusal_notifications": {
+          "default": true,
+          "description": "Notify when a snippet cannot be typed here.",
+          "type": "boolean"
+        },
+        "template_env": {
+          "description": "Environment variables templates may read with `{{env:NAME}}`.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "terminal_apps": {
+          "description": "Terminal apps, by app ID or verified executable.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "terminal_paste": {
+          "default": "off",
+          "description": "Paste replacements into terminals instead of typing them.",
+          "enum": [
+            "off",
+            "multiline",
+            "always"
+          ]
+        },
+        "terminal_paste_allow_clipboard_loss": {
+          "default": false,
+          "description": "Allow terminal paste to replace clipboard contents it cannot restore.",
+          "type": "boolean"
+        },
+        "terminal_paste_allow_multiline_typing": {
+          "default": false,
+          "description": "Allow typing multi-line replacements into terminals when paste is unavailable.",
+          "type": "boolean"
+        },
+        "undo_chord": {
+          "description": "Chord that reverts the last expansion right after it, for example `Ctrl+Z`; `off` disables it.",
+          "type": "string"
+        },
+        "usage_stats": {
+          "default": true,
+          "description": "Count expansions locally (IDs and dates, never text).",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "https://raw.githubusercontent.com/cyberducttape/wayexpand/main/schemas/wayexpand-config.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "WayExpand snippet library (expansions.toml).",
+  "properties": {
+    "expansion": {
+      "items": {
+        "$ref": "#/$defs/ExpansionConfig"
+      },
+      "type": "array"
+    },
+    "hotkey": {
+      "items": {
+        "$ref": "#/$defs/HotkeyConfig"
+      },
+      "type": "array"
+    },
+    "organization": {
+      "$ref": "#/$defs/OrganizationPolicy"
+    },
+    "settings": {
+      "$ref": "#/$defs/Settings"
+    }
+  },
+  "title": "WayExpand configuration",
+  "type": "object"
+}

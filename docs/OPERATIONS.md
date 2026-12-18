@@ -304,6 +304,28 @@ interactively. Generated files use restrictive permissions and are not run by
 WayExpand. Running or piping the output to an interpreter remains an explicit
 operator action. The GUI snippet editor has the same Generate only option.
 
+### Editor completion and coding agents
+
+`wayexpand schema --json-schema` prints a JSON Schema (draft 2020-12) for
+`expansions.toml`, covering every field, enum value and limit. A test keeps
+it identical to what the configuration parser accepts. Taplo and Even Better
+TOML pick it up from a first line such as
+
+```toml
+#:schema /usr/share/wayexpand/schemas/wayexpand-config.schema.json
+```
+
+(the Debian, RPM and Arch packages install that file; the published copy is
+`schemas/wayexpand-config.schema.json` in the repository).
+
+`wayexpand agent-skill` prints a `SKILL.md` that teaches coding agents to
+create, validate, import and diagnose snippets. It tells them never to type
+text into other applications, never to run snippet commands (and that
+`test` and `preview` would), and to leave the service alone.
+`wayexpand agent-skill --install DIR` writes it to `DIR/wayexpand/SKILL.md`
+for an agent that loads skills from `DIR`. It refuses to replace an existing
+file without `--force`.
+
 ### Command-backed snippets
 
 For trusted, local system information, an expansion may run one program

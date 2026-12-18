@@ -311,6 +311,12 @@ Searches expansions by trigger, description, and tags.
 Prints the stable, machine-readable TOML configuration shape for editor and
 authoring integrations. `schema_version` changes only when the top-level
 contract changes; `Config` remains authoritative for defaults and validation.
+`json_schema` names the published JSON Schema. Field lists come from that
+schema, which tests keep identical to the fields the parser accepts.
+
+With `--json-schema`, prints that JSON Schema (draft 2020-12) instead. It
+matches `schemas/wayexpand-config.schema.json`; new fields, enum values and
+descriptions may be added compatibly.
 
 **Stability:** 🔒 **Stable** — schema version and type/field names are stable;
 new fields may be added compatibly.

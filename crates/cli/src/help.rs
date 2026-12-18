@@ -203,7 +203,8 @@ pub(crate) const COMMANDS: &[Command] = &[
         "library add <git-url> [--name NAME] [--branch BRANCH] [--approved-revision FULL_COMMIT] [--json]",
         "library list|path|search|remove ...",
     ]).advanced(),
-    command("schema", Snippets, "Print the configuration schema for editors and tools", &["schema"]).advanced(),
+    command("schema", Snippets, "Print the configuration schema for editors and tools", &["schema [--json-schema]"]).advanced(),
+    command("agent-skill", Snippets, "Print or install the coding-agent skill for editing snippets", &["agent-skill [--install DIR [--force]]"]).advanced(),
     command("context", Snippets, "Shell context for snippets that adapt to host and project", &[
         "context integration bash|zsh|fish",
         "context report|status|clear ...",

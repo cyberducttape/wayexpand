@@ -559,14 +559,28 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
 /// tools. This is intentionally descriptive; Config remains authoritative for
 /// defaults, limits, and unknown-field rejection.
 pub(crate) fn schema_command(mut args: Args) -> Result<()> {
+    let json_schema = match args.next().as_deref() {
+        None => false,
+        Some("--json-schema") => true,
+        Some(_) => usage_bail!("usage: wayexpand schema [--json-schema]"),
+    };
     if args.next().is_some() {
-        usage_bail!("usage: wayexpand schema");
+        usage_bail!("usage: wayexpand schema [--json-schema]");
     }
+    let schema = super::json_schema::config_schema();
+    if json_schema {
+        println!("{}", serde_json::to_string_pretty(&schema)?);
+        return Ok(());
+    }
+    // The original summary, with field lists taken from the JSON Schema so
+    // both stay in step with the configuration types.
+    let fields = |definition| super::json_schema::field_names(&schema, definition);
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "schema_version": 1,
             "format": "toml",
+            "json_schema": super::json_schema::SCHEMA_ID,
             "root": {
                 "expansion": { "type": "array", "items": "ExpansionConfig" },
                 "hotkey": { "type": "array", "items": "HotkeyConfig" },
@@ -576,21 +590,15 @@ pub(crate) fn schema_command(mut args: Args) -> Result<()> {
             "types": {
                 "ExpansionConfig": {
                     "required": ["trigger", "replacement"],
-                    "fields": ["id", "trigger", "replacement", "delivery", "description", "tags", "category", "enabled", "match_mode", "aliases", "app_filter", "propagate_case", "command", "output_file"]
+                    "fields": fields("ExpansionConfig")
                 },
                 "HotkeyConfig": {
                     "required": ["chord", "command"],
-                    "fields": ["chord", "description", "command", "enabled"]
+                    "fields": fields("HotkeyConfig")
                 },
-                "Settings": {
-                    "fields": ["max_buffer_chars", "undo_chord", "font_scale", "libei_token_persistence", "fcitx5_direct_commit", "template_env", "allow_clipboard", "clipboard_mode", "usage_stats", "terminal_paste", "terminal_paste_allow_clipboard_loss", "terminal_paste_allow_multiline_typing"]
-                },
-                "CommandConfig": {
-                    "fields": ["action", "program", "args", "timeout_ms", "cache_ms", "environment", "pass_env"]
-                },
-                "OrganizationPolicy": {
-                    "fields": ["safe_mode", "disable_commands", "require_broker_actions", "disable_hotkeys", "require_absolute_commands", "disable_title_matching", "allow_weak_app_filters", "require_atomic_replace", "require_exclusive_capture", "minimum_replacement_guarantee", "require_sensitive_focus", "require_composition_aware", "require_verified_insert_target", "allow_secret_clipboard_delivery", "disable_control_socket_mutations", "max_replacement_size", "allowed_backends", "allowed_packs", "require_signed_packs", "pack_signers_file", "disable_clipboard", "disable_template_env", "audit_prefix"]
-                }
+                "Settings": { "fields": fields("Settings") },
+                "CommandConfig": { "fields": fields("CommandConfig") },
+                "OrganizationPolicy": { "fields": fields("OrganizationPolicy") }
             }
         }))?
     );

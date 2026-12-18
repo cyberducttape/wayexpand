@@ -66,6 +66,8 @@ package() {
     # Install desktop entry
     install -Dm644 desktop/wayexpand.desktop "${pkgdir}/usr/share/applications/wayexpand.desktop"
     install -Dm644 installer-components.toml "${pkgdir}/usr/share/wayexpand/installer-components.toml"
+    install -Dm644 schemas/wayexpand-config.schema.json "${pkgdir}/usr/share/wayexpand/schemas/wayexpand-config.schema.json"
+    install -Dm644 skills/wayexpand/SKILL.md "${pkgdir}/usr/share/wayexpand/skills/wayexpand/SKILL.md"
     install -Dm644 polkit/org.wayexpand.action.policy \
         "${pkgdir}/usr/share/polkit-1/actions/org.wayexpand.action.policy"
     install -Dm644 desktop/wayexpand-ibus.xml "${pkgdir}/usr/share/ibus/component/wayexpand-ibus.xml"

@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Editor and coding-agent support (SE-007): `wayexpand schema --json-schema`
+  prints a JSON Schema for `expansions.toml` (also shipped as
+  `schemas/wayexpand-config.schema.json` and installed under
+  `/usr/share/wayexpand/schemas/`), and tests keep it identical to the
+  fields and enum values the parser accepts. `wayexpand agent-skill [--install
+  DIR]` prints or installs a `SKILL.md` that teaches agents to edit,
+  validate, import and diagnose snippets without typing text or running
+  snippet commands. `wayexpand schema` now lists every settings field; its
+  old list had fallen behind.
 - Compositor detection asks which process serves the session's Wayland
   display (the socket's kernel peer credentials) before trusting another
   compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc
