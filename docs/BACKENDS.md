@@ -480,8 +480,9 @@ is open, so app filters fail closed in both cases.
 
 On labwc and Wayfire, `crates/backend-toplevel-window` reads
 `wlr-foreign-toplevel-management-unstable-v1`. It is selected only when
-the session is one of them (`LABWC_PID`, or `XDG_CURRENT_DESKTOP` naming
-labwc or Wayfire);
+the session is one of them (`XDG_CURRENT_DESKTOP` naming labwc or Wayfire,
+or `LABWC_PID` naming the labwc process that serves this session's Wayland
+display; an inherited PID of another labwc does not count);
 Sway, Hyprland, niri and COSMIC keep their own trackers. Each toplevel's
 app ID and `activated` state take effect at its `done` event; the focused
 window is the single activated toplevel, and none or more than one reports
