@@ -656,6 +656,10 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     if crate::wayfire_config::offer_repair(
         &capabilities,
         std::io::stdin().is_terminal() && !apply_requested && !assume_yes,
+        requested_mode.as_deref() != Some("maximum")
+            && requested_backend
+                .as_deref()
+                .is_none_or(|backend| backend == "input-method"),
     )? {
         eprintln!("SETUP RESULT: ACTION REQUIRED");
         bail!("WX-WAYFIRE-IM-001: restart Wayfire so it turns on input-method-v2, then run `wayexpand setup` again");

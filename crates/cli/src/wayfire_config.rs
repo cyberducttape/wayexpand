@@ -4,7 +4,8 @@
 //! window under a launcher activated (`WX-WAYFIRE-FOCUS-001`). Both are one
 //! line each under `[workarounds]` in `wayfire.ini`. Setup offers to add
 //! them, keeps a backup, and replaces the file atomically with its mode
-//! unchanged. Everything else in the file is left byte for byte.
+//! unchanged. Apart from the values it changes and the lines it adds, the
+//! file is left byte for byte, and an edit made meanwhile is not overwritten.
 
 use crate::*;
 use std::os::unix::fs::PermissionsExt;
@@ -49,17 +50,45 @@ fn key_of(line: &str) -> Option<&str> {
     line.split_once('=').map(|(key, _)| key.trim())
 }
 
+/// The byte range of a `key = value` line's value: the first word after
+/// `=`, so indentation, spacing and anything after the value (an inline
+/// comment) are kept when it is replaced. An empty value is an empty range
+/// just after `=` and its spaces.
+fn value_range(line: &str) -> Option<std::ops::Range<usize>> {
+    let equals = line.find('=')?;
+    let after = &line[equals + 1..];
+    let start = equals + 1 + (after.len() - after.trim_start().len());
+    let length = line[start..]
+        .find(char::is_whitespace)
+        .unwrap_or(line.len() - start);
+    Some(start..start + length)
+}
+
 /// `config` with every setting in [`SETTINGS`] in force, and the keys that
-/// changed. `None` if nothing needs to change.
+/// changed. `None` if nothing needs to change. Only the values that change
+/// and the lines that are added differ from `config`: line endings (CRLF
+/// included), a missing final newline, comments and spacing are kept.
 pub(crate) fn repaired(config: &str) -> Option<(String, Vec<&'static str>)> {
-    let mut lines: Vec<String> = config.lines().map(str::to_owned).collect();
+    let eol = if config.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    // Each line as its content and its own terminator.
+    let mut lines: Vec<(String, String)> = config
+        .split_inclusive('\n')
+        .map(|line| {
+            let content = line.trim_end_matches(['\n', '\r']);
+            (content.to_owned(), line[content.len()..].to_owned())
+        })
+        .collect();
+    let final_newline = lines.last().is_none_or(|(_, end)| !end.is_empty());
     let mut changed = Vec::new();
     for (key, value) in SETTINGS {
-        let wanted = format!("{key} = {value}");
         let mut section = "";
         let mut found = false;
         let mut first_header = None;
-        for (index, line) in lines.iter_mut().enumerate() {
+        for (index, (line, _)) in lines.iter_mut().enumerate() {
             if let Some(name) = section_name(line) {
                 section = if name == SECTION { SECTION } else { "" };
                 if section == SECTION && first_header.is_none() {
@@ -71,9 +100,11 @@ pub(crate) fn repaired(config: &str) -> Option<(String, Vec<&'static str>)> {
                 continue;
             }
             found = true;
-            let current = line.split_once('=').map(|(_, value)| value.trim());
-            if !current.is_some_and(|current| current.eq_ignore_ascii_case(value)) {
-                *line = wanted.clone();
+            let Some(range) = value_range(line) else {
+                continue;
+            };
+            if !line[range.clone()].eq_ignore_ascii_case(value) {
+                line.replace_range(range, value);
                 if !changed.contains(&key) {
                     changed.push(key);
                 }
@@ -83,23 +114,27 @@ pub(crate) fn repaired(config: &str) -> Option<(String, Vec<&'static str>)> {
             continue;
         }
         changed.push(key);
+        let wanted = (format!("{key} = {value}"), eol.to_owned());
         match first_header {
             Some(header) => {
                 // At the end of the section, before any blank lines.
                 let mut end = lines[header + 1..]
                     .iter()
-                    .position(|line| section_name(line).is_some())
+                    .position(|(line, _)| section_name(line).is_some())
                     .map_or(lines.len(), |offset| header + 1 + offset);
-                while end > header + 1 && lines[end - 1].trim().is_empty() {
+                while end > header + 1 && lines[end - 1].0.trim().is_empty() {
                     end -= 1;
                 }
                 lines.insert(end, wanted);
             }
             None => {
-                if lines.last().is_some_and(|line| !line.trim().is_empty()) {
-                    lines.push(String::new());
+                if lines
+                    .last()
+                    .is_some_and(|(line, _)| !line.trim().is_empty())
+                {
+                    lines.push((String::new(), eol.to_owned()));
                 }
-                lines.push(format!("[{SECTION}]"));
+                lines.push((format!("[{SECTION}]"), eol.to_owned()));
                 lines.push(wanted);
             }
         }
@@ -107,8 +142,18 @@ pub(crate) fn repaired(config: &str) -> Option<(String, Vec<&'static str>)> {
     if changed.is_empty() {
         return None;
     }
-    let mut text = lines.join("\n");
-    text.push('\n');
+    let count = lines.len();
+    let mut text = String::with_capacity(config.len() + 128);
+    for (index, (line, mut end)) in lines.into_iter().enumerate() {
+        if index + 1 < count && end.is_empty() {
+            // A line that was last, unterminated, now has lines after it.
+            end = eol.to_owned();
+        } else if index + 1 == count && !final_newline {
+            end.clear();
+        }
+        text.push_str(&line);
+        text.push_str(&end);
+    }
     Some((text, changed))
 }
 
@@ -140,14 +185,34 @@ pub(crate) fn apply(path: &Path) -> Result<Option<Applied>> {
     };
     let backup = crate::backup::default_backup_destination(path);
     crate::backup::create_backup(path, &backup)?;
-    write_replacing(path, &text, metadata.permissions().mode() & 0o7777)
-        .with_context(|| format!("writing {}", path.display()))?;
+    write_replacing(path, &config, &text, metadata.permissions().mode() & 0o7777).with_context(
+        || {
+            format!(
+                "writing {} (the original is backed up at {})",
+                path.display(),
+                backup.display()
+            )
+        },
+    )?;
+    // Read back what Wayfire will read.
+    let written =
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    if repaired(&written).is_some() {
+        bail!(
+            "{} still lacks the settings after writing; the original is backed up at {}",
+            path.display(),
+            backup.display()
+        );
+    }
     Ok(Some(Applied { backup, changed }))
 }
 
 /// Replace `path` by a rename from a new sibling file, so Wayfire, which
-/// watches its configuration, never reads half a file.
-fn write_replacing(path: &Path, text: &str, mode: u32) -> io::Result<()> {
+/// watches its configuration, never reads half a file. Refuses if the file
+/// no longer holds `expected`, so an edit made meanwhile (by the user or a
+/// settings tool) is not overwritten; only the instant between that check
+/// and the rename stays open.
+fn write_replacing(path: &Path, expected: &str, text: &str, mode: u32) -> io::Result<()> {
     let file_name = path
         .file_name()
         .ok_or_else(|| io::Error::other("the configuration path has no file name"))?;
@@ -166,6 +231,11 @@ fn write_replacing(path: &Path, text: &str, mode: u32) -> io::Result<()> {
         file.write_all(text.as_bytes())?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
+        if fs::read(path)? != expected.as_bytes() {
+            return Err(io::Error::other(
+                "the file changed while setup was editing it; it was not replaced",
+            ));
+        }
         fs::rename(&temporary, path)?;
         let parent = path
             .parent()
@@ -182,11 +252,16 @@ fn write_replacing(path: &Path, text: &str, mode: u32) -> io::Result<()> {
 /// On Wayfire, offer to turn on what WayExpand needs. Only an interactive
 /// setup edits the file, after asking; otherwise the lines are printed.
 /// Returns `true` when setup must stop for a Wayfire restart.
+/// `input_method_route` is false when the user explicitly chose a route
+/// that does not use the input method; nothing is offered then.
 pub(crate) fn offer_repair(
     capabilities: &wayexpand_backend_selection::Capabilities,
     interactive: bool,
+    input_method_route: bool,
 ) -> Result<bool> {
-    if capabilities.compositor != wayexpand_backend_selection::Compositor::Wayfire {
+    if capabilities.compositor != wayexpand_backend_selection::Compositor::Wayfire
+        || !input_method_route
+    {
         return Ok(false);
     }
     let Some(path) = config_path() else {
@@ -222,6 +297,13 @@ pub(crate) fn offer_repair(
             "lets WayExpand see when a launcher or panel has the keyboard (applies at once)"
         };
         println!("  {key} = {value}    # {why}");
+    }
+    if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        println!(
+            "{} is a symbolic link, perhaps managed by a dotfiles tool, so setup leaves it alone. Add the lines to the file it points to (or its source) yourself.\n",
+            path.display()
+        );
+        return Ok(false);
     }
     if !interactive {
         println!("Run `wayexpand setup` in a terminal to add them, or add them yourself.\n");
@@ -290,6 +372,49 @@ mod tests {
             changed,
             ["enable_input_method_v2", "keep_last_toplevel_activated"]
         );
+    }
+
+    #[test]
+    fn line_endings_comments_and_spacing_are_kept() {
+        // CRLF, an inline comment, odd spacing, and no final newline.
+        let config = "[core]\r\nplugins = foo\r\n[workarounds]\r\n  keep_last_toplevel_activated=true  # mine\r\nother = 1";
+        let (text, _) = repaired(config).unwrap();
+        assert_eq!(
+            text,
+            "[core]\r\nplugins = foo\r\n[workarounds]\r\n  keep_last_toplevel_activated=false  # mine\r\n\
+             other = 1\r\nenable_input_method_v2 = true"
+        );
+        // An empty value gets one; a file without the section gains it.
+        let (text, _) = repaired("[workarounds]\nenable_input_method_v2 =\n").unwrap();
+        assert!(text.starts_with("[workarounds]\nenable_input_method_v2 =true\n"));
+        assert!(repaired(&text).is_none());
+        let (text, _) = repaired("").unwrap();
+        assert_eq!(
+            text,
+            "[workarounds]\nenable_input_method_v2 = true\nkeep_last_toplevel_activated = false\n"
+        );
+    }
+
+    #[test]
+    fn a_file_changed_meanwhile_is_not_overwritten() {
+        let directory =
+            std::env::temp_dir().join(format!("wx-wayfire-{}-{}", std::process::id(), line!()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("wayfire.ini");
+        fs::write(&path, "[core]\nedited = by someone else\n").unwrap();
+        let error = write_replacing(&path, "[core]\n", "[workarounds]\n", 0o644).unwrap_err();
+        assert!(error.to_string().contains("changed"));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[core]\nedited = by someone else\n"
+        );
+        assert_eq!(
+            fs::read_dir(&directory).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

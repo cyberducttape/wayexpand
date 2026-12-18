@@ -8,9 +8,11 @@ All notable changes to WayExpand are documented here.
   needs under `[workarounds]` in the `wayfire.ini` Wayfire loaded
   (`enable_input_method_v2` and `keep_last_toplevel_activated = false`)
   (WX-1216-07). It changes the file only after you agree, at an interactive
-  terminal, backs it up to `wayfire.ini.bak` first, keeps its mode and every
-  other line, and refuses a symbolic link. A non-interactive setup only
-  prints the lines.
+  terminal, backs it up to `wayfire.ini.bak` first, changes only the values
+  and lines it needs (line endings, comments and spacing are kept), does not
+  overwrite a file edited meanwhile, and leaves a symbolic link alone with
+  instructions. Nothing is offered when you choose a route that does not use
+  the input method, and a non-interactive setup only prints the lines.
 - Compositor detection asks which process serves the session's Wayland
   display (the socket's kernel peer credentials) before trusting another
   compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc
