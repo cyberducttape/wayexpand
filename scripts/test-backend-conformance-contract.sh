@@ -72,10 +72,20 @@ for session in kwin sway hyprland cosmic labwc niri wayfire; do
         printf '%s has invalid POSIX shell syntax\n' "$path" >&2
         exit 1
     }
-    grep -F 'run_backend_conformance_suite output' "$path" >/dev/null || {
-        printf '%s does not run the shared output profile\n' "$session" >&2
-        exit 1
-    }
+    if [ "$session" = cosmic ]; then
+        # COSMIC exposes no focused-surface identity, so keystroke output is
+        # blocked there by design; its session must check that block instead
+        # of running output scenarios that cannot become ready.
+        grep -F 'run_scenarios keystroke-route-blocked-without-focus-identity' "$path" >/dev/null || {
+            printf '%s\n' 'cosmic does not check that keystroke output is blocked' >&2
+            exit 1
+        }
+    else
+        grep -F 'run_backend_conformance_suite output' "$path" >/dev/null || {
+            printf '%s does not run the shared output profile\n' "$session" >&2
+            exit 1
+        }
+    fi
     grep -F 'run_backend_conformance_suite input-method' "$path" >/dev/null || {
         printf '%s does not run the shared input-method profile\n' "$session" >&2
         exit 1

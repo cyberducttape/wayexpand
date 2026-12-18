@@ -11,6 +11,28 @@ All notable changes to WayExpand are documented here.
   parent's, no longer selects that compositor's window tracker or layout
   source. When either side cannot be identified, the earlier checks decide as
   before. KWin counts when its display socket comes from its wrapper process.
+- `scripts/test-wayfire-e2e.sh` and `scripts/test-cosmic-e2e.sh` accept
+  `E2E_HEADLESS=1`, so they run without a GPU or a desktop session (COSMIC
+  nests in a private headless Weston). COSMIC's simulated-capture run now
+  checks that keystroke output is refused while the focused surface cannot be
+  identified, instead of waiting for a route that is blocked by design.
+- Wayfire: `wayexpand setup` offers to turn on the two settings WayExpand
+  needs under `[workarounds]` in the `wayfire.ini` Wayfire loaded
+  (`enable_input_method_v2` and `keep_last_toplevel_activated = false`)
+  (WX-1216-07). It changes the file only after you agree, at an interactive
+  terminal, backs it up to `wayfire.ini.bak` first, changes only the values
+  and lines it needs (line endings, comments and spacing are kept), does not
+  overwrite a file edited meanwhile, and leaves a symbolic link alone with
+  instructions. Nothing is offered when you choose a route that does not use
+  the input method, and a non-interactive setup only prints the lines.
+- evdev capture asks the kernel for `CLOCK_BOOTTIME` key timestamps, which
+  keep counting through suspend, and does not match a key read more than a
+  second after it was pressed, as after the daemon was stalled or the system
+  resumed. Such a key still updates modifier state, and a stale press or
+  autorepeat ends the trigger being typed, since the application received it.
+  The new status counter `evdev_stale_key_events_total` (status schema 46)
+  and `wayexpand debug` report them. Keyboards that refuse the clock are not
+  judged.
 - Compositor detection asks which process serves the session's Wayland
   display (the socket's kernel peer credentials) before trusting another
   compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc
@@ -31,6 +53,8 @@ All notable changes to WayExpand are documented here.
   a nested session with inherited compositor variables no longer follows its
   parent's windows (WE-1216-17). IBus checks use the shared desktop-name
   parser (WE-1216-16).
+- niri focus checks reject a window list with a malformed or duplicate record,
+  and malformed focus events, instead of skipping them (WX-1216-01).
 - Window-tracker discovery names the Sway, Hyprland, niri, COSMIC, labwc and
   Wayfire trackers; it used to say only KDE and GNOME had one.
 - The uinput route honours the configured layout fallback it is given on
