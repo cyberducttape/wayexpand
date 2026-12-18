@@ -20,9 +20,19 @@ impl EvdevSource {
             return;
         };
         self.raw_key_events_total = self.raw_key_events_total.saturating_add(1);
+        let stale = self.key_is_stale(device_index, &event);
+        if stale {
+            self.stale_key_events_total = self.stale_key_events_total.saturating_add(1);
+        }
         let keycode = u32::from(key_code.code());
         let device_specific = self.layout_provider.has_device_specific_snapshots();
         if value == 2 {
+            if stale {
+                // The application still received the repeat, so the text
+                // the matcher has seen is no longer what was typed.
+                self.queue_event(InputEvent::Reset);
+                return;
+            }
             let layout_available = if device_specific {
                 self.refresh_device_layout(device_index)
             } else {
@@ -76,6 +86,22 @@ impl EvdevSource {
             }
             return;
         }
+        if stale {
+            // Keep modifiers and dead keys in step with the keyboard, but
+            // match nothing from the key, and end the trigger it interrupts.
+            let _ = if device_specific {
+                self.device_layout_states
+                    .get_mut(device_index)
+                    .and_then(|layout| layout.state.as_mut())
+                    .and_then(|state| key_action_and_update(state, keycode, key_state))
+            } else {
+                key_action_and_update(&mut self.state, keycode, key_state)
+            };
+            if key_state == KeyState::Pressed {
+                self.queue_event(InputEvent::Reset);
+            }
+            return;
+        }
         if key_state == KeyState::Pressed {
             let chord = if device_specific {
                 self.device_layout_states
@@ -98,6 +124,25 @@ impl EvdevSource {
             key_action_and_update(&mut self.state, keycode, key_state)
         };
         self.queue_action(action);
+    }
+
+    /// Whether `event` was pressed more than [`STALE_KEY_AFTER`] ago.
+    fn key_is_stale(&self, device_index: usize, event: &evdev::InputEvent) -> bool {
+        if !self
+            .devices
+            .get(device_index)
+            .is_some_and(|device| device.boottime_timestamps())
+        {
+            return false;
+        }
+        let Some(now) = (self.boottime_now)() else {
+            return false;
+        };
+        // The kernel's timeval, read back from evdev's epoch-based view.
+        let Ok(stamp) = event.timestamp().duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        u64::try_from(stamp.as_nanos()).is_ok_and(|stamp| stamp_is_stale(stamp, now))
     }
 
     pub(super) fn refresh_device_layout(&mut self, device_index: usize) -> bool {
