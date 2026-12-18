@@ -37,7 +37,18 @@ All notable changes to WayExpand are documented here.
   niri's types into the compositor hosting it: niri 26.04 does not pass
   virtual keyboards through the input-method grab (WE-1216-02). That typist
   supports other XKB layouts, AltGr and dead keys, and `--layout` runs
-  German, French and layout-switch capture scenarios (WE-1216-13).
+  German, French and layout-switch capture scenarios (WE-1216-13). Sway and
+  labwc run the same scenarios with `--layout` (WE-1216-20).
+- A trigger may contain a character typed with a dead key or Compose sequence,
+  such as `;rêve`, on the input-method route; composing used to discard the
+  trigger typed so far (WE-1216-15). A cancelled sequence's leftover text
+  ends the trigger instead of completing it, and a focus change discards the
+  sequence (WE-1217-03). Composed text typed right behind a key still being
+  passed through now reaches the application after that key, not before it
+  (WE-1217-04).
+- A dead key typed with AltGr or Shift (`~` on many layouts) composes when the
+  modifier is released before the next letter; releasing AltGr used to cancel
+  it, and Shift could stay held in the application.
 
 - An unattended GNOME setup finish requires a complete preflight report
   (WX-1213-24). The checks a GNOME report contains, and what an unattended

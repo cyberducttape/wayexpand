@@ -1653,6 +1653,44 @@ EOF
     return "$result"
 }
 
+# typist_layout N: the host keyboard has the keys of the Nth layout.
+typist_layout() {
+    layout_variants=
+    case "${E2E_LAYOUT:-us}" in
+        *:*) layout_variants=${E2E_LAYOUT#*:} ;;
+    esac
+    layout_names=${E2E_LAYOUT:-us}
+    layout_names=${layout_names%%:*}
+    WX_E2E_PARENT_LAYOUT="$(printf '%s' "$layout_names" | cut -d, -f"$1"):$(printf '%s' "$layout_variants" | cut -d, -f"$1")"
+    export WX_E2E_PARENT_LAYOUT
+}
+
+# The layout scenarios E2E_LAYOUT is for, unless the run names others.
+run_layout_capture_scenarios() {
+    case "$E2E_LAYOUT" in
+        *,*) run_scenarios input-method-layout-switch ;;
+        de | fr) run_scenarios 'input-method-layout-capture input-method-layout-dead-key' ;;
+        *) run_scenarios input-method-layout-dead-key ;;
+    esac
+}
+
+# Run them where the compositor under test sends a virtual keyboard's keys
+# through the input-method grab (wlroots). The typist's keymap then travels
+# with its keyboard, so the compositor's own configuration does not matter;
+# a layout switch is a keyboard with the other keymap.
+run_client_keymap_layout_scenarios() {
+    WX_E2E_TYPIST=parent
+    WX_E2E_PARENT_DISPLAY="$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
+    export WX_E2E_TYPIST WX_E2E_PARENT_DISPLAY
+    # Both are called by the layout scenarios through run_scenarios.
+    # shellcheck disable=SC2329
+    compositor_layouts_are() { :; }
+    # shellcheck disable=SC2329
+    switch_layout() { typist_layout 2; }
+    typist_layout 1
+    run_layout_capture_scenarios
+}
+
 # layout_capture_text LAYOUT: text whose keys move, or need AltGr, there.
 layout_capture_text() {
     case "$1" in
@@ -1688,15 +1726,14 @@ scenario_input_method_layout_capture() {
     return "$result"
 }
 
-# A dead key composes through the input method exactly, and a trigger typed
-# after the composition expands. A trigger that itself needs a dead key does
-# not: composing resets the trigger buffer (docs/COMPATIBILITY.md).
+# A dead key composes through the input method, exactly once, in ordinary
+# text and inside a trigger.
 scenario_input_method_layout_dead_key() {
     layout=${E2E_LAYOUT:-}
     require_layout "$layout" || return 2
-    printf '[[expansion]]\ntrigger = ";ok"\nreplacement = "expanded"\n' | write_config
+    printf '[[expansion]]\ntrigger = ";rêve"\nreplacement = "expanded"\n' | write_config
     start_input_method_case start_sink || return 2
-    expand_in e2e-a "" "rêve ;ok" || return 2
+    expand_in e2e-a "" "rêve ;rêve" || return 2
     wait_until 50 sink_text_is e2e-a "rêve expanded"
     result=$?
     printf 'layout=%s ' "$layout"

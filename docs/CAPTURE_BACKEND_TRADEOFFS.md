@@ -10,8 +10,9 @@ WayExpand must choose between two fundamentally different capture methods:
 - **What it captures:** Committed text and locally resolved keyboard text
 - **What it misses:** Raw keyboard input (Escape, arrow keys, function keys)
 - **IME limitation:** Active external preedit is not exposed to the current
-  backend; finish CJK, Fcitx, IBus, dead-key, or Compose composition before
-  typing a WayExpand trigger
+  backend; finish CJK, Fcitx, or IBus composition before typing a WayExpand
+  trigger. Dead keys and Compose sequences are followed locally and may be
+  part of a trigger
 - **Security:** Fails closed until content-purpose information is available;
   password-field behavior remains compositor/client dependent and uncertified
 - **Compatibility:** Requires a compositor/input-method-v2 implementation;

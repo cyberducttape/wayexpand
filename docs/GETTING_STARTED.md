@@ -160,8 +160,9 @@ authorized standalone browser-scoped evdev route. It does not run beside IBus;
 runtime ownership coordination is required before that fallback is offered. Browser and embedded-editor support
 must be verified per client; success in one text field does not establish it.
 
-Active IME/preedit, dead-key, and Compose composition is not handled: triggers
-are matched against committed text. App-filtered snippets depend on the
+Active IME/preedit composition is not handled: triggers are matched against
+committed text. Triggers containing a dead-key or Compose character work on the
+input-method route only. App-filtered snippets depend on the
 specific route's focus tracker and fail closed when app identity is missing,
 stale, or unbound to the active input context. The GNOME Shell extension
 provides authenticated focus updates to subscribing WayExpand services; the

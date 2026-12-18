@@ -10,7 +10,9 @@
 //! Keys go to whatever window the host has focused. The host is therefore
 //! named explicitly with `WX_E2E_PARENT_DISPLAY`, which only harnesses that
 //! started a private host compositor set; there is no fallback to
-//! `WAYLAND_DISPLAY`.
+//! `WAYLAND_DISPLAY`. Where a virtual keyboard does go through the
+//! input-method grab (wlroots), a layout run names the compositor under test
+//! itself: the keymap of `WX_E2E_PARENT_LAYOUT` travels with the keyboard.
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -39,14 +41,14 @@ const PLUG_IN_DELAY: Duration = Duration::from_millis(250);
 /// XKB keycodes are evdev codes plus this offset.
 const XKB_OFFSET: u32 = 8;
 const LEFT_SHIFT: u32 = 42;
-const ALT_GR: u32 = 100;
 
-/// A key and the modifiers that select one of its levels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A key, the modifier keys held to reach one of its levels, and the XKB
+/// modifier mask those produce.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Key {
     code: u32,
-    shift: bool,
-    alt_gr: bool,
+    held: Vec<u32>,
+    mask: xkb::ModMask,
 }
 
 struct State;
@@ -78,54 +80,117 @@ fn layout_keymap(layout: &str) -> Result<xkb::Keymap> {
     .with_context(|| format!("compiling the {layout} keymap"))
 }
 
-/// Dead keys and the letters they compose, per the standard Compose table.
-const DEAD_KEYS: &[(u32, &str, &str)] = &[
-    (
-        xkb::keysyms::KEY_dead_circumflex,
-        "aeiouAEIOU",
-        "âêîôûÂÊÎÔÛ",
-    ),
-    (xkb::keysyms::KEY_dead_acute, "aeiouAEIOU", "áéíóúÁÉÍÓÚ"),
-    (xkb::keysyms::KEY_dead_grave, "aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
-    (xkb::keysyms::KEY_dead_diaeresis, "aeiouAEIOU", "äëïöüÄËÏÖÜ"),
-    (xkb::keysyms::KEY_dead_tilde, "anoANO", "ãñõÃÑÕ"),
-];
+/// Evdev codes of every key in `keymap`.
+fn key_codes(keymap: &xkb::Keymap) -> impl Iterator<Item = u32> {
+    (keymap.min_keycode().raw()..=keymap.max_keycode().raw())
+        .filter_map(|code| code.checked_sub(XKB_OFFSET))
+}
 
-/// How to type every character `keymap` reaches through Shift, AltGr or a
-/// dead key. A direct key wins over a dead-key sequence.
-fn character_keys(keymap: &xkb::Keymap) -> HashMap<char, Vec<Key>> {
-    let mut keys = HashMap::new();
-    let mut dead = HashMap::new();
-    for level in 0..4 {
-        for xkb_code in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
-            // The keypad repeats digits and operators; the main block has
-            // the lower codes and comes first.
-            let Some(code) = xkb_code.checked_sub(XKB_OFFSET) else {
+/// The modifier keys of `keymap` and the mask each sets while held. Locks
+/// and latches outlast the key, so they are left out.
+fn modifier_keys(keymap: &xkb::Keymap) -> Vec<(u32, xkb::ModMask)> {
+    key_codes(keymap)
+        // xkeyboard-config's placeholder keys (<LVL3>, <LVL5>, <ALT>,
+        // <META>, <SUPR>, <HYPR>); no keyboard has them.
+        .filter(|code| !matches!(code, 84 | 195..=199))
+        .filter_map(|code| {
+            let mut state = xkb::State::new(keymap);
+            state.update_key((code + XKB_OFFSET).into(), xkb::KeyDirection::Down);
+            let mask = state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
+            state.update_key((code + XKB_OFFSET).into(), xkb::KeyDirection::Up);
+            (mask != 0 && state.serialize_mods(xkb::STATE_MODS_EFFECTIVE) == 0)
+                .then_some((code, mask))
+        })
+        .collect()
+}
+
+/// The fewest modifier keys that together set exactly `mask`.
+fn keys_holding(modifiers: &[(u32, xkb::ModMask)], mask: xkb::ModMask) -> Option<Vec<u32>> {
+    if mask == 0 {
+        return Some(Vec::new());
+    }
+    if let Some((code, _)) = modifiers.iter().find(|(_, sets)| *sets == mask) {
+        return Some(vec![*code]);
+    }
+    modifiers.iter().enumerate().find_map(|(index, first)| {
+        modifiers[index + 1..]
+            .iter()
+            .find(|second| first.1 | second.1 == mask)
+            .map(|second| vec![first.0, second.0])
+    })
+}
+
+/// The first key sequence for each keysym `keymap` can type, fewest held
+/// modifiers first. The keypad repeats digits and operators; the main block
+/// has the lower codes and comes first.
+fn symbol_keys(keymap: &xkb::Keymap) -> Vec<(xkb::Keysym, Key)> {
+    let modifiers = modifier_keys(keymap);
+    let mut symbols = Vec::new();
+    for code in key_codes(keymap) {
+        let xkb_code = (code + XKB_OFFSET).into();
+        for level in 0..keymap.num_levels_for_key(xkb_code, 0) {
+            let [symbol] = keymap.key_get_syms_by_level(xkb_code, 0, level) else {
                 continue;
             };
-            let key = Key {
-                code,
-                shift: level % 2 == 1,
-                alt_gr: level >= 2,
-            };
-            for sym in keymap.key_get_syms_by_level(xkb_code.into(), 0, level) {
-                dead.entry(sym.raw()).or_insert(key);
-                if let Some(character) =
-                    char::from_u32(xkb::keysym_to_utf32(*sym)).filter(|c| !c.is_control())
-                {
-                    keys.entry(character).or_insert_with(|| vec![key]);
-                }
+            let mut masks = [0; 16];
+            let count = keymap.key_get_mods_for_level(xkb_code, 0, level, &mut masks);
+            if let Some((mask, held)) = masks[..count.min(masks.len())]
+                .iter()
+                .filter_map(|mask| Some((*mask, keys_holding(&modifiers, *mask)?)))
+                .min_by_key(|(_, held)| held.len())
+            {
+                symbols.push((*symbol, Key { code, held, mask }));
             }
         }
     }
-    for (sym, bases, composed) in DEAD_KEYS {
-        let Some(dead_key) = dead.get(sym) else {
-            continue;
-        };
-        for (base, composed) in bases.chars().zip(composed.chars()) {
-            if let Some([base_key]) = keys.get(&base).map(Vec::as_slice) {
-                let sequence = vec![*dead_key, *base_key];
-                keys.entry(composed).or_insert(sequence);
+    symbols.sort_by_key(|(_, key)| key.held.len());
+    symbols
+}
+
+/// The Compose table the daemon under test uses: the locale's.
+fn compose_state() -> Result<xkb::compose::State> {
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| "C.UTF-8".into());
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let table =
+        xkb::compose::Table::new_from_locale(&context, &locale, xkb::compose::COMPILE_NO_FLAGS)
+            .map_err(|()| anyhow::anyhow!("no Compose table for locale {locale:?}"))?;
+    Ok(xkb::compose::State::new(
+        &table,
+        xkb::compose::STATE_NO_FLAGS,
+    ))
+}
+
+/// How to type every character `keymap` reaches with one key, or with a dead
+/// key and one more. A direct key wins over a dead-key sequence.
+fn character_keys(
+    keymap: &xkb::Keymap,
+    compose: &mut xkb::compose::State,
+) -> HashMap<char, Vec<Key>> {
+    let symbols = symbol_keys(keymap);
+    let mut keys = HashMap::new();
+    for (symbol, key) in &symbols {
+        if let Some(character) = symbol.key_char().filter(|c| !c.is_control()) {
+            keys.entry(character).or_insert_with(|| vec![key.clone()]);
+        }
+    }
+    let dead = xkb::keysyms::KEY_dead_grave..=xkb::keysyms::KEY_dead_greek;
+    for (dead_symbol, dead_key) in symbols.iter().filter(|(s, _)| dead.contains(&s.raw())) {
+        for (symbol, key) in &symbols {
+            compose.reset();
+            compose.feed(*dead_symbol);
+            compose.feed(*symbol);
+            if compose.status() != xkb::compose::Status::Composed {
+                continue;
+            }
+            let text = compose.utf8().unwrap_or_default();
+            let mut characters = text.chars();
+            if let (Some(character), None) = (characters.next(), characters.next()) {
+                keys.entry(character)
+                    .or_insert_with(|| vec![dead_key.clone(), key.clone()]);
             }
         }
     }
@@ -167,7 +232,7 @@ impl ParentKeyboard {
         );
         queue.roundtrip(&mut State)?;
         std::thread::sleep(PLUG_IN_DELAY);
-        let keys = character_keys(&keymap);
+        let keys = character_keys(&keymap, &mut compose_state()?);
         Ok(Self {
             queue,
             keyboard,
@@ -233,14 +298,7 @@ impl TextInjector for ParentKeyboard {
                 .cloned()
                 .ok_or_else(|| refused(format!("no key of this layout types {character:?}")))?;
             for key in sequence {
-                // XKB's real modifier bits: Shift, and Mod5 for AltGr.
-                let (held, mask): (&[u32], u32) = match (key.shift, key.alt_gr) {
-                    (false, false) => (&[], 0),
-                    (true, false) => (&[LEFT_SHIFT], 1),
-                    (false, true) => (&[ALT_GR], 1 << 7),
-                    (true, true) => (&[LEFT_SHIFT, ALT_GR], 1 | 1 << 7),
-                };
-                self.press(key.code, held, mask)?;
+                self.press(key.code, &key.held, key.mask)?;
             }
         }
         Ok(())
@@ -324,15 +382,18 @@ mod tests {
     use super::*;
 
     fn keys(layout: &str) -> HashMap<char, Vec<Key>> {
-        character_keys(&layout_keymap(layout).unwrap())
+        character_keys(
+            &layout_keymap(layout).unwrap(),
+            &mut compose_state().unwrap(),
+        )
     }
 
-    fn key(code: u32, shift: bool, alt_gr: bool) -> Key {
-        Key {
-            code,
-            shift,
-            alt_gr,
-        }
+    /// Each key's code and held modifier keys.
+    fn typed(keys: &HashMap<char, Vec<Key>>, character: char) -> Vec<(u32, &[u32])> {
+        keys[&character]
+            .iter()
+            .map(|key| (key.code, key.held.as_slice()))
+            .collect()
     }
 
     #[test]
@@ -341,21 +402,35 @@ mod tests {
         for character in ' '..='~' {
             assert!(keys.contains_key(&character), "{character:?}");
         }
-        assert_eq!(keys[&'s'], [key(31, false, false)]);
-        assert_eq!(keys[&':'], [key(39, true, false)]);
-        assert_eq!(keys[&'1'], [key(2, false, false)]);
+        assert_eq!(typed(&keys, 's'), [(31, &[][..])]);
+        assert_eq!(typed(&keys, ':'), [(39, &[LEFT_SHIFT][..])]);
+        assert_eq!(typed(&keys, '1'), [(2, &[][..])]);
     }
 
     #[test]
     fn other_layouts_move_keys_and_use_alt_gr_and_dead_keys() {
+        const ALT_GR: u32 = 100;
         let german = keys("de");
-        assert_eq!(german[&'z'], [key(21, false, false)]);
-        assert_eq!(german[&'@'], [key(16, false, true)]);
-        assert_eq!(german[&'ä'], [key(40, false, false)]);
-        assert_eq!(german[&'ê'], [key(41, false, false), key(18, false, false)]);
+        assert_eq!(typed(&german, 'z'), [(21, &[][..])]);
+        assert_eq!(typed(&german, '@'), [(16, &[ALT_GR][..])]);
+        assert_eq!(typed(&german, 'ä'), [(40, &[][..])]);
+        assert_eq!(typed(&german, 'ê'), [(41, &[][..]), (18, &[][..])]);
         let french = keys("fr");
-        assert_eq!(french[&'a'], [key(16, false, false)]);
-        assert_eq!(french[&'1'], [key(2, true, false)]);
+        assert_eq!(typed(&french, 'a'), [(16, &[][..])]);
+        assert_eq!(typed(&french, '1'), [(2, &[LEFT_SHIFT][..])]);
+        // The dead key itself needs AltGr.
+        let international = keys("us:altgr-intl");
+        assert_eq!(typed(&international, 'ê')[0], (7, &[ALT_GR][..]));
         assert!(layout_keymap("us,de").is_err());
+    }
+
+    #[test]
+    fn modifier_masks_come_from_the_keymap() {
+        // Neo reaches its third level with Caps Lock's key and has no AltGr.
+        let neo = keys("de:neo");
+        let brace = &neo[&'{'][0];
+        assert_eq!(brace.held.len(), 1);
+        assert_ne!(brace.held, [LEFT_SHIFT]);
+        assert_ne!(brace.mask, 0);
     }
 }
