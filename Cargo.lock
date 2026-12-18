@@ -4636,6 +4636,7 @@ dependencies = [
  "getrandom 0.4.4",
  "libc",
  "loom",
+ "regex",
  "rustix 1.1.6",
  "semver",
  "serde",

@@ -269,6 +269,35 @@ so a trigger followed by a letter cannot flash-expand and become part of a
 larger word. Boundary checks are Unicode-aware and treat letters, numbers, and
 `_` as word characters.
 
+With `match_mode = "regex"` the trigger is a regular expression, matched
+against the end of what was typed. Named groups become `{{capture:NAME}}`:
+
+```toml
+[[expansion]]
+trigger = ':issue(?P<number>\d+)\.'
+match_mode = "regex"
+replacement = "https://github.com/example/project/issues/{{capture:number}}"
+```
+
+Typing `:issue42.` replaces those nine characters with the link. The rules:
+
+- A regex trigger fires as soon as it matches. A literal trigger that
+  completes on the same keystroke wins; one still waiting for a longer
+  trigger or a word boundary does not hold it back.
+- The pattern sees only the typing buffer (`max_buffer_chars`), which focus
+  changes, cursor keys and resets clear. A match that would begin at the
+  oldest retained character after older text was dropped is refused, as for
+  word-boundary triggers. `^` means the start of that buffer, not of a line.
+- Syntax is the Rust `regex` crate's. It has no backreferences or
+  lookaround and runs in linear time, so no pattern can stall typing.
+  Patterns that can match empty text, are longer than 512 bytes, or compile
+  to more than 256 KiB are refused, and a library may enable at most 64.
+- Regex triggers take no aliases, `propagate_case`, commands or forms.
+  `app_filter` applies as usual. If several regex triggers match, the first
+  in the file wins.
+- A template that names a group the pattern lacks, or uses `{{capture:...}}`
+  in a snippet without a regex trigger, fails validation.
+
 Available values are `{{date}}`, `{{time}}`, `{{datetime}}` (UTC),
 `{{local_date}}`, `{{local_time}}`, `{{local_datetime}}` (system time zone), `{{username}}`,
 `{{hostname}}`, `{{unix_timestamp}}`, `{{newline}}`, and `{{tab}}`. Unknown

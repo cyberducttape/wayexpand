@@ -2656,15 +2656,16 @@ pub(crate) fn set_enabled_command(mut args: Args) -> Result<()> {
 
 pub(crate) fn set_mode_command(mut args: Args) -> Result<()> {
     let trigger = args.next().ok_or_else(|| {
-        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]")
+        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary|regex> [config]")
     })?;
     let value = args.next().ok_or_else(|| {
-        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]")
+        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary|regex> [config]")
     })?;
     let mode = match value.as_str() {
         "immediate" => MatchMode::Immediate,
         "word-boundary" => MatchMode::WordBoundary,
-        _ => usage_bail!("match mode must be immediate or word-boundary, not {value:?}"),
+        "regex" => MatchMode::Regex,
+        _ => usage_bail!("match mode must be immediate, word-boundary or regex, not {value:?}"),
     };
     let path = args
         .next()
@@ -2672,7 +2673,7 @@ pub(crate) fn set_mode_command(mut args: Args) -> Result<()> {
         .transpose()?
         .unwrap_or_else(default_config_path);
     if args.next().is_some() {
-        usage_bail!("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]");
+        usage_bail!("usage: wayexpand set-mode <trigger> <immediate|word-boundary|regex> [config]");
     }
     let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
     let Some(mut expansion) = loaded

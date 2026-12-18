@@ -29,6 +29,8 @@ unicode-general-category.workspace = true
 getrandom.workspace = true
 semver.workspace = true
 zeroize.workspace = true
+# Regex triggers. Linear-time matching only: no backreferences or lookaround.
+regex = "1.13"
 
 [features]
 # Exposes the engine state-machine checker to the fuzz crate.

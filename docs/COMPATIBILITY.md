@@ -1242,7 +1242,7 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   bare values are exact normalized app IDs, or use `app_id_exact:`,
   `app_id_glob:`, and `title_contains:` explicitly
 - `ExpansionConfig::tags` — optional searchable tags
-- `ExpansionConfig::match_mode` — expansion matching mode ("immediate" or "word-boundary", default "immediate")
+- `ExpansionConfig::match_mode` — expansion matching mode ("immediate", "word-boundary" or "regex", default "immediate")
 
 **New fields** (1.0.1+ and later 1.x releases):
 - `Settings::usage_stats` (bool, default `true`, omitted when `true`) —
