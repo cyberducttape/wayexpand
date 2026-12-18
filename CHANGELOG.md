@@ -32,6 +32,8 @@ All notable changes to WayExpand are documented here.
   a nested session with inherited compositor variables no longer follows its
   parent's windows (WE-1216-17). IBus checks use the shared desktop-name
   parser (WE-1216-16).
+- niri focus checks reject a window list with a malformed or duplicate record,
+  and malformed focus events, instead of skipping them (WX-1216-01).
 - Window-tracker discovery names the Sway, Hyprland, niri, COSMIC, labwc and
   Wayfire trackers; it used to say only KDE and GNOME had one.
 - The uinput route honours the configured layout fallback it is given on
