@@ -6,7 +6,10 @@
 //! crate of its own because `wayexpand-backend-selection` depends on the IBus
 //! backend, which needs the same answer.
 
-use std::{env, fs, path::PathBuf};
+mod display;
+
+pub use display::wayland_display_server_pid;
+use std::{cell::OnceCell, env, fs, path::PathBuf};
 use wayexpand_backend_cosmic_window::CosmicWindowTracker;
 use wayexpand_backend_gnome_window::GnomeWindowTracker;
 use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker};
@@ -109,6 +112,31 @@ impl WindowTrackerKind {
     }
 }
 
+/// How [`Compositor::resolve`] decided, or why it could not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionResolution {
+    /// The evidence identifies this session's compositor.
+    Resolved(Compositor),
+    /// Nothing names a compositor, and none on the session bus owns the
+    /// display.
+    MissingMetadata,
+    /// Live endpoints of more than one compositor reached this process, as
+    /// in a nested session that inherited its parent's environment.
+    ConflictingEndpoints,
+    /// Something names a compositor that could not be confirmed to own this
+    /// session's display, or that WayExpand does not recognize.
+    Unverified,
+}
+
+impl SessionResolution {
+    pub fn compositor(self) -> Compositor {
+        match self {
+            Self::Resolved(compositor) => compositor,
+            _ => Compositor::Unknown,
+        }
+    }
+}
+
 /// Best-effort classification of the compositor that owns this session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Compositor {
@@ -160,15 +188,23 @@ impl Compositor {
     }
 
     pub fn detect() -> Self {
+        Self::resolve().compositor()
+    }
+
+    /// Resolve this session's compositor, and say why when it cannot be.
+    pub fn resolve() -> SessionResolution {
         // A live compositor IPC endpoint is stronger evidence than a desktop
         // label, which may be inherited by nested sessions. Keep the probes
         // bounded and side-effect free, then use the exact same result for
         // layout-provider selection and route planning.
-        let labwc_valid = env::var_os("LABWC_PID").is_some_and(|pid| {
-            labwc_pid_value_is_valid(&pid, |pid| {
-                fs::read_to_string(format!("/proc/{pid}/comm")).ok()
-            })
-        });
+        let display = OnceCell::new();
+        let display_pid = || *display.get_or_init(wayland_display_server_pid);
+        let labwc = labwc_endpoint(
+            env::var_os("LABWC_PID").as_deref(),
+            |pid| fs::read_to_string(format!("/proc/{pid}/comm")).ok(),
+            display_pid,
+        );
+        let labwc_valid = labwc == LabwcEndpoint::OwnsDisplay;
         let miracle_socket = env::var_os("MIRACLESOCK").map(PathBuf::from);
         let miracle_valid = miracle_socket
             .as_deref()
@@ -211,16 +247,30 @@ impl Compositor {
             // More than one live IPC endpoint can mean this process inherited
             // a parent compositor's environment. Reachability does not tell
             // us which endpoint owns the current Wayland display.
-            return Self::Unknown;
+            return SessionResolution::ConflictingEndpoints;
         }
         let endpoint = Self::unique_endpoint(endpoints.iter().copied());
         if endpoint == Some(Self::Labwc) {
             // labwc is also used underneath desktops whose XDG_CURRENT_DESKTOP
-            // names GNOME, Budgie, or Xfce. Its validated PID is the stronger
-            // session marker in that case.
-            return Self::Labwc;
+            // names GNOME, Budgie, or Xfce. Its PID, shown to own this
+            // display, is the stronger session marker in that case.
+            return SessionResolution::Resolved(Self::Labwc);
         }
-        Self::resolve_desktop_and_endpoint(desktop, endpoint)
+        match Self::resolve_desktop_and_endpoint(desktop, endpoint) {
+            Self::Unknown if names_no_compositor(|name| env::var_os(name)) => {
+                // ibus-daemon and user services can start before the session
+                // exports its desktop name. KWin and GNOME Shell are then
+                // found on the session bus, but only the one serving this
+                // display counts; answering first proves nothing.
+                resolve_from_bus_owners(
+                    display_pid(),
+                    || display::bus_name_owner_pid("org.kde.KWin"),
+                    || display::bus_name_owner_pid("org.gnome.Shell"),
+                )
+            }
+            Self::Unknown => SessionResolution::Unverified,
+            compositor => SessionResolution::Resolved(compositor),
+        }
     }
 
     fn unique_endpoint(endpoints: impl IntoIterator<Item = Self>) -> Option<Self> {
@@ -322,16 +372,68 @@ impl Compositor {
     }
 }
 
-fn labwc_pid_value_is_valid(
-    value: &std::ffi::OsStr,
+/// What `LABWC_PID` shows about this session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LabwcEndpoint {
+    /// Unset, malformed, or no labwc process has that PID.
+    Absent,
+    /// That labwc serves this session's Wayland display.
+    OwnsDisplay,
+    /// A labwc runs, but this session's display belongs to another process
+    /// or could not be asked: an environment inherited by a nested session.
+    Unverified,
+}
+
+fn labwc_endpoint(
+    value: Option<&std::ffi::OsStr>,
     read_comm: impl FnOnce(u32) -> Option<String>,
-) -> bool {
-    value
-        .to_str()
+    display_pid: impl FnOnce() -> Option<u32>,
+) -> LabwcEndpoint {
+    let Some(pid) = value
+        .and_then(|value| value.to_str())
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|pid| *pid > 0)
-        .and_then(read_comm)
-        .is_some_and(|comm| comm.trim() == "labwc")
+        .filter(|pid| read_comm(*pid).is_some_and(|comm| comm.trim() == "labwc"))
+    else {
+        return LabwcEndpoint::Absent;
+    };
+    if display_pid() == Some(pid) {
+        LabwcEndpoint::OwnsDisplay
+    } else {
+        LabwcEndpoint::Unverified
+    }
+}
+
+/// Whether the environment says nothing about which compositor this is.
+pub fn names_no_compositor(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    [
+        "XDG_CURRENT_DESKTOP",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "NIRI_SOCKET",
+        "MIRACLESOCK",
+        "SWAYSOCK",
+        "LABWC_PID",
+    ]
+    .iter()
+    .all(|name| var(name).is_none_or(|value| value.is_empty()))
+}
+
+/// The session-bus compositor that serves `display`, if exactly one does.
+/// The bus is asked only once the display's owner is known.
+fn resolve_from_bus_owners(
+    display: Option<u32>,
+    kwin: impl FnOnce() -> Option<u32>,
+    shell: impl FnOnce() -> Option<u32>,
+) -> SessionResolution {
+    let Some(display) = display else {
+        return SessionResolution::Unverified;
+    };
+    match (kwin() == Some(display), shell() == Some(display)) {
+        (true, false) => SessionResolution::Resolved(Compositor::KdePlasma),
+        (false, true) => SessionResolution::Resolved(Compositor::Gnome),
+        (false, false) => SessionResolution::MissingMetadata,
+        (true, true) => SessionResolution::Unverified,
+    }
 }
 
 #[cfg(test)]
@@ -484,17 +586,102 @@ mod tests {
     #[test]
     fn labwc_pid_marker_requires_a_live_labwc_process() {
         use std::ffi::OsStr;
+        let labwc = |_| Some("labwc\n".to_owned());
+        let display = || Some(123);
 
-        assert!(labwc_pid_value_is_valid(OsStr::new("123"), |pid| {
-            assert_eq!(pid, 123);
-            Some("labwc\n".into())
-        }));
-        assert!(!labwc_pid_value_is_valid(OsStr::new("not-a-pid"), |_| {
-            Some("labwc".into())
-        }));
-        assert!(!labwc_pid_value_is_valid(OsStr::new("123"), |_| {
-            Some("hyprland\n".into())
-        }));
-        assert!(!labwc_pid_value_is_valid(OsStr::new("123"), |_| None));
+        assert_eq!(
+            labwc_endpoint(
+                Some(OsStr::new("123")),
+                |pid| {
+                    assert_eq!(pid, 123);
+                    Some("labwc\n".into())
+                },
+                display
+            ),
+            LabwcEndpoint::OwnsDisplay
+        );
+        for value in [None, Some("not-a-pid"), Some("0")] {
+            assert_eq!(
+                labwc_endpoint(value.map(OsStr::new), labwc, display),
+                LabwcEndpoint::Absent
+            );
+        }
+        assert_eq!(
+            labwc_endpoint(
+                Some(OsStr::new("123")),
+                |_| Some("hyprland\n".into()),
+                display
+            ),
+            LabwcEndpoint::Absent
+        );
+        assert_eq!(
+            labwc_endpoint(Some(OsStr::new("123")), |_| None, display),
+            LabwcEndpoint::Absent
+        );
+    }
+
+    #[test]
+    fn an_inherited_labwc_pid_does_not_claim_a_nested_display() {
+        use std::ffi::OsStr;
+        let labwc = |_| Some("labwc\n".to_owned());
+        // The parent labwc is alive, but this display is served by the
+        // nested compositor, or its owner could not be asked.
+        for display in [Some(456), None] {
+            assert_eq!(
+                labwc_endpoint(Some(OsStr::new("123")), labwc, || display),
+                LabwcEndpoint::Unverified
+            );
+        }
+    }
+
+    #[test]
+    fn a_bus_compositor_counts_only_if_it_serves_this_display() {
+        use SessionResolution::*;
+        let none = || None;
+        assert_eq!(
+            resolve_from_bus_owners(Some(7), || Some(7), none),
+            Resolved(Compositor::KdePlasma)
+        );
+        assert_eq!(
+            resolve_from_bus_owners(Some(7), none, || Some(7)),
+            Resolved(Compositor::Gnome)
+        );
+        // KWin answers first, but it is the parent session's.
+        assert_eq!(
+            resolve_from_bus_owners(Some(7), || Some(3), || Some(4)),
+            MissingMetadata
+        );
+        assert_eq!(
+            resolve_from_bus_owners(Some(7), none, none),
+            MissingMetadata
+        );
+        assert_eq!(
+            resolve_from_bus_owners(None, || panic!("not asked"), || panic!("not asked")),
+            Unverified
+        );
+    }
+
+    #[test]
+    fn only_compositor_metadata_counts_as_naming_one() {
+        let var = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).into())
+            }
+        };
+        assert!(names_no_compositor(var(&[(
+            "WAYLAND_DISPLAY",
+            "wayland-0"
+        )])));
+        assert!(names_no_compositor(var(&[("XDG_CURRENT_DESKTOP", "")])));
+        assert!(!names_no_compositor(var(&[("XDG_CURRENT_DESKTOP", "KDE")])));
+        assert!(!names_no_compositor(var(&[("LABWC_PID", "1")])));
+        assert!(!names_no_compositor(var(&[("NIRI_SOCKET", "x")])));
+        assert!(!names_no_compositor(var(&[(
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "x"
+        )])));
     }
 }
