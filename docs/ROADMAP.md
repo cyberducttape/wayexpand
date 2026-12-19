@@ -523,8 +523,13 @@ against the current code; design them independently rather than porting.
       focus and replacement checks. This does not change GNOME's IBus limits.
 - [ ] **Persistent Unicode keymaps.** Build the virtual-keyboard keymaps for
       the library's characters when a configuration loads, instead of
-      checking or uploading one during an expansion. Benchmark first; it may
-      not be faster everywhere.
+      checking or uploading one during an expansion. Benchmarked on
+      2026-12-19 and deferred: building a generated keymap takes under
+      0.1 ms, and libxkbcommon compiles one in about 1 ms whatever its size
+      (0.97 ms for 10 characters, 1.23 ms for 230), so an upload costs
+      about 2 ms (compositor and client), less than one paced keystroke
+      (12 ms). Revisit only if a client is shown to mishandle keymap
+      changes during output.
 - [ ] **Keys typed during an expansion (evdev only).** Holding back and
       replaying physical keys with `EVIOCGRAB` while text is inserted. Only
       as an explicit opt-in, with bounded queues, focus fencing, timeout
