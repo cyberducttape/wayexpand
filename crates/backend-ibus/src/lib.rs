@@ -3358,6 +3358,67 @@ replacement = "Hello there"
     }
 
     #[test]
+    fn a_reload_while_text_is_held_never_loses_or_reorders_it() {
+        // Same configuration: the new matcher starts empty, so the trigger
+        // in progress cannot complete, but every typed character arrives.
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "a:s");
+        assert_eq!(terminal.preedit, ":s");
+        // The helper sets the compatibility mode in code; a real
+        // configuration carries it.
+        let reloaded = ENABLED.replace(
+            "[settings]\n",
+            "[settings]\ncompatibility_mode = \"tracked-focus\"\n",
+        );
+        adapter
+            .replace_config(Config::parse(&reloaded).unwrap())
+            .unwrap();
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(format!("{}{}", terminal.sent, terminal.preedit), "a:sig");
+        // Matching works again for the next trigger.
+        terminal.type_text(&mut adapter, " :sig");
+        assert!(
+            terminal.sent.ends_with(" Best, Sam!"),
+            "{:?}",
+            terminal.sent
+        );
+
+        // Terminal preedit turned off: the held text is committed before
+        // the next key, which then reaches the terminal as usual.
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "a:s");
+        adapter
+            .replace_config(
+                Config::parse(&ENABLED.replace("ibus_terminal_preedit = true", "")).unwrap(),
+            )
+            .unwrap();
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(terminal.sent, "a:sig");
+        assert!(terminal.preedit.is_empty());
+    }
+
+    #[test]
+    fn a_field_that_turns_sensitive_releases_held_text_and_holds_nothing_more() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":s");
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_PASSWORD, 0);
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(terminal.sent, ":sig");
+        assert!(terminal.preedit.is_empty());
+        // Back to a terminal: holding resumes.
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+        terminal.type_text(&mut adapter, " :sig");
+        assert!(
+            terminal.sent.ends_with(" Best, Sam!"),
+            "{:?}",
+            terminal.sent
+        );
+    }
+
+    #[test]
     fn regex_triggers_are_never_held_and_do_not_expand_in_terminals() {
         let mut adapter = terminal_adapter(
             "[settings]\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = '(?P<n>[0-9]+)kg'\nmatch_mode = \"regex\"\nreplacement = \"{{capture:n}} kilograms\"\n",

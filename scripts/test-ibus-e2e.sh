@@ -85,6 +85,14 @@ EOF
 chmod 0600 "$work/config/wayexpand/snippets.d/layer.toml"
 sed "s|<exec>wayexpand-ibus</exec>|<exec>$bin_dir/wayexpand-ibus</exec>|" \
     "$project_dir/desktop/wayexpand-ibus.xml" >"$work/component/wayexpand.xml"
+# IBus's own keyboard-layout engines, to switch input sources mid-trigger.
+engine_switch=
+for simple in /usr/share/ibus/component/simple.xml; do
+    if [ -f "$simple" ]; then
+        cp "$simple" "$work/component/simple.xml"
+        engine_switch=--engine-switch
+    fi
+done
 
 cat >"$work/session.sh" <<'EOF'
 #!/bin/sh
@@ -139,7 +147,7 @@ if [ "$registered" -ne 1 ]; then
 fi
 status=0
 "$E2E_BIN_DIR/wx-e2e-ibus" "$XDG_RUNTIME_DIR/wayexpand-ibus-status.json" \
-    --layer-dir "$XDG_CONFIG_HOME/wayexpand/snippets.d" --terminal-preedit || status=$?
+    --layer-dir "$XDG_CONFIG_HOME/wayexpand/snippets.d" --terminal-preedit $E2E_ENGINE_SWITCH || status=$?
 if [ "$status" -eq 0 ]; then
     # Exercise a toolkit joining an already-selected global engine, as GNOME
     # does after changing its input source. This catches tests that only pass
@@ -184,6 +192,7 @@ env -i \
     RUST_LOG=info \
     E2E_WORK="$work" \
     E2E_BIN_DIR="$bin_dir" \
+    E2E_ENGINE_SWITCH="$engine_switch" \
     dbus-run-session -- "$work/session.sh" >"$work/results.txt" 2>"$work/client.log" || status=$?
 
 cat "$work/results.txt"

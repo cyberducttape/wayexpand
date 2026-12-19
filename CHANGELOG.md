@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `scripts/test-ibus-e2e.sh` also switches input sources while a terminal
+  trigger is held and checks that ibus-daemon commits the held text; unit
+  tests cover configuration reloads and fields turning sensitive while text
+  is held.
+
 - The IBus engine now refuses replacements containing control characters
   other than line breaks and tabs, like every other output route. Before, an
   Escape in a replacement was committed as text, and in terminal preedit
