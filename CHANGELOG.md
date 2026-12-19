@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand doctor` reports the optional Fcitx5 direct-commit bridge:
+  whether Fcitx5 runs, whether a compatible bridge answers, and whether the
+  setting and the current output route use it (JSON: `fcitx5`).
+
 - libei: when an output request times out, the abandoned session worker
   now stops at its next key instead of finishing the expansion, which could
   otherwise land in the middle of a replacement session's output.
