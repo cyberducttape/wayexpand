@@ -4,6 +4,20 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Espanso Hub packages: add an offline copy of the hub with `wayexpand
+  library add https://github.com/espanso/hub --name espanso-hub`, then
+  `wayexpand pack search`, `pack inspect espanso:<package>` and `pack install
+  espanso:<package>[@<version>]`. Only each package's manifest and match file
+  are checked out; matches go through the strict importer, so anything that
+  would run a command or needs a feature WayExpand lacks is left out and
+  listed. Converted packs are ordinary unsigned packs (`espanso.<package>`)
+  that keep every install check, and converting a package twice gives the
+  same fingerprint.
+- Espanso import: `word: true` now converts to the word-boundary match mode
+  instead of being reported as unmapped (and dropped under `--strict`);
+  `search_terms`, and the `name` and `parent` labels of older hub packages,
+  are accepted as metadata.
+
 - libei: when an output request times out, the abandoned session worker
   now stops at its next key instead of finishing the expansion, which could
   otherwise land in the middle of a replacement session's output.

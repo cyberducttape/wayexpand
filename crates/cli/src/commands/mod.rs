@@ -11,6 +11,7 @@ pub(crate) mod config_inspect;
 pub(crate) mod context;
 pub(crate) mod daemon;
 pub(crate) mod debug;
+pub(crate) mod espanso_hub;
 pub(crate) mod health;
 pub(crate) mod ibus;
 pub(crate) mod import_add;
