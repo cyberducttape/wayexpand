@@ -617,6 +617,11 @@ pub enum MatchMode {
     #[default]
     Immediate,
     WordBoundary,
+    /// `trigger` is a regular expression matched against the end of what
+    /// was typed; its named groups are available as `{{capture:NAME}}`.
+    /// Fires as soon as it matches, when no literal trigger completes on
+    /// the same keystroke.
+    Regex,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -848,6 +853,11 @@ impl ExpansionDelivery {
 }
 
 impl ExpansionConfig {
+    /// Whether `trigger` is a regular expression rather than literal text.
+    pub fn is_regex(&self) -> bool {
+        self.match_mode == MatchMode::Regex
+    }
+
     /// Whether this entry is enabled for passive keyboard matching.
     pub fn is_keyboard_matchable(&self) -> bool {
         self.enabled && self.delivery == ExpansionDelivery::Insert
@@ -1073,6 +1083,8 @@ pub struct ValidatedConfig {
     pub(crate) snippets: Arc<crate::SnippetLibrary>,
     pub(crate) undo_chord: Option<KeyChord>,
     pub(crate) hotkeys: HashMap<KeyChord, usize>,
+    /// Compiled regex triggers; `None` when the configuration has none.
+    pub(crate) regex_triggers: Option<Arc<crate::regex_trigger::RegexTriggers>>,
 }
 
 #[derive(Clone)]
@@ -1094,6 +1106,7 @@ pub(crate) struct ValidatedMetadata {
     pub(crate) template_dependencies: Vec<crate::TemplateDependencyMetadata>,
     pub(crate) undo_chord: Option<KeyChord>,
     pub(crate) hotkeys: HashMap<KeyChord, usize>,
+    pub(crate) regex_triggers: Vec<(usize, regex::Regex)>,
 }
 
 impl ValidatedConfig {
@@ -1200,7 +1213,10 @@ impl Config {
         for expansion in self.expansion.iter().filter(|expansion| {
             // Form snippets are not includable: their fields could
             // only be filled by the form of the snippet that owns them.
+            // A regex trigger has no literal name to include it by, and
+            // its captures exist only when it matched.
             expansion.is_keyboard_matchable()
+                && !expansion.is_regex()
                 && expansion.command.is_none()
                 && crate::form_fields(&expansion.replacement).is_ok_and(|fields| fields.is_empty())
         }) {

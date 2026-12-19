@@ -8074,3 +8074,211 @@ fn engines_from_one_validated_generation_share_matcher_but_not_input_state() {
     assert!(first.buffer.iter().copied().eq(['x']));
     assert!(second.buffer.is_empty());
 }
+
+fn regex_engine(extra: &str) -> ExpansionEngine {
+    ExpansionEngine::new(
+        Config::parse(&format!(
+            r#"
+        {extra}
+        [[expansion]]
+        trigger = ':add(?P<a>\d+)\+(?P<b>\d+)='
+        match_mode = "regex"
+        replacement = "{{{{capture:a}}}} plus {{{{capture:b}}}}"
+    "#
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn regex_triggers_fire_on_match_with_their_captures() {
+    let mut engine = regex_engine("");
+    let results = type_text(&mut engine, "see :add12+30=");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].matched_text, ":add12+30=");
+    assert_eq!(results[0].insert, "12 plus 30");
+    // Captured text is wiped once the replacement has rendered, and the
+    // buffer is consumed so the trigger cannot fire twice.
+    assert!(engine.regex_captures.is_empty());
+    assert!(type_text(&mut engine, "x").is_empty());
+}
+
+#[test]
+fn regex_triggers_render_captures_on_the_deferred_path() {
+    let mut engine = regex_engine("");
+    let pending: Vec<_> = ":add1+2="
+        .chars()
+        .flat_map(|character| engine.process_deferred_char(character))
+        .collect();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].matched_text, ":add1+2=");
+    assert_eq!(pending[0].template_text, "1 plus 2");
+    assert!(engine.regex_captures.is_empty());
+}
+
+#[test]
+fn literal_triggers_win_and_a_waiting_literal_does_not_block_a_regex() {
+    let mut engine = regex_engine(
+        r#"
+        [[expansion]]
+        trigger = ":add1+2="
+        replacement = "literal"
+
+        [[expansion]]
+        trigger = "+3="
+        replacement = "pending literal"
+        match_mode = "word-boundary"
+    "#,
+    );
+    assert_eq!(type_text(&mut engine, ":add1+2=")[0].insert, "literal");
+    // `+3=` waits for a word boundary; the regex matches now and fires.
+    assert_eq!(type_text(&mut engine, " :add1+3=")[0].insert, "1 plus 3");
+}
+
+#[test]
+fn regex_matches_that_may_begin_in_evicted_text_fail_closed() {
+    let mut engine = ExpansionEngine::new(
+        Config::parse(
+            r#"
+        [settings]
+        max_buffer_chars = 4
+        [[expansion]]
+        trigger = 'x+y'
+        match_mode = "regex"
+        replacement = "matched"
+    "#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // The buffer holds "xxxy", but more x's were typed before it.
+    assert!(type_text(&mut engine, "xxxxxy").is_empty());
+    // A match that starts inside the buffer is fine.
+    assert_eq!(type_text(&mut engine, " xy")[0].matched_text, "xy");
+}
+
+#[test]
+fn regex_triggers_respect_app_filters_and_fail_closed_without_a_window() {
+    let mut engine = ExpansionEngine::new(
+        Config::parse(
+            r##"
+        [[expansion]]
+        trigger = ':n(?P<n>\d)'
+        match_mode = "regex"
+        replacement = "#{{capture:n}}"
+        app_filter = ["org.example.editor"]
+    "##,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(type_text(&mut engine, ":n1").is_empty());
+    engine.process(InputEvent::WindowChanged(Some(WindowContext {
+        app_id: Some("org.example.editor".into()),
+        title: None,
+        instance_id: None,
+    })));
+    assert_eq!(type_text(&mut engine, ":n2")[0].insert, "#2");
+}
+
+#[test]
+fn regex_trigger_configurations_are_validated() {
+    let invalid = |body: &str| {
+        Config::parse(&format!("[[expansion]]\nmatch_mode = \"regex\"\n{body}\n")).unwrap_err()
+    };
+    for (body, reason) in [
+        (
+            "trigger = ':a\\d'\nreplacement = 'x'\naliases = [':b']",
+            "regex triggers take no aliases",
+        ),
+        (
+            "trigger = ':a\\d'\nreplacement = 'x'\npropagate_case = true",
+            "regex triggers do not support propagate_case",
+        ),
+        (
+            "trigger = ':a\\d'\nreplacement = 'x'\n[expansion.command]\nprogram = '/bin/true'",
+            "regex triggers cannot run commands",
+        ),
+        (
+            "trigger = ':a\\d'\nreplacement = '{{field:Name}}'",
+            "regex triggers cannot open forms",
+        ),
+        (
+            "trigger = 'a*'\nreplacement = 'x'",
+            "pattern can match empty text",
+        ),
+        (
+            "trigger = ':a('\nreplacement = 'x'",
+            "pattern is not a valid regular expression",
+        ),
+    ] {
+        match invalid(body) {
+            ConfigError::InvalidRegexTrigger { reason: got, .. } => assert_eq!(got, reason),
+            other => panic!("{body}: {other:?}"),
+        }
+    }
+    assert!(matches!(
+        invalid("trigger = ':a(?P<n>\\d)'\nreplacement = '{{capture:m}}'"),
+        ConfigError::InvalidTemplate {
+            source: crate::TemplateError::UnknownCapture { .. },
+            ..
+        }
+    ));
+    // Captures exist only for regex triggers.
+    assert!(matches!(
+        Config::parse("[[expansion]]\ntrigger = ':a'\nreplacement = '{{capture:n}}'\n")
+            .unwrap_err(),
+        ConfigError::InvalidTemplate {
+            source: crate::TemplateError::UnknownCapture { .. },
+            ..
+        }
+    ));
+    // A safe summary never echoes the pattern.
+    let error = invalid("trigger = 'secret-pattern('\nreplacement = 'x'");
+    assert!(!error.safe_summary().contains("secret-pattern"));
+
+    let too_many: String = (0..=crate::limits::MAX_REGEX_TRIGGERS)
+        .map(|index| {
+            format!(
+                "[[expansion]]\ntrigger = ':r{index}\\d'\nmatch_mode = \"regex\"\nreplacement = 'x'\n"
+            )
+        })
+        .collect();
+    assert!(matches!(
+        Config::parse(&too_many).unwrap_err(),
+        ConfigError::TooManyRegexTriggers { .. }
+    ));
+}
+
+#[test]
+fn regex_triggers_are_not_includable_or_literal() {
+    let config = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ':x\d'
+        match_mode = "regex"
+        replacement = "regex"
+    "#,
+    )
+    .unwrap();
+    assert!(config.includable_snippets().is_empty());
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    // The pattern's own text is not a literal trigger.
+    assert!(type_text(&mut engine, ":x\\d ").is_empty());
+}
+
+#[test]
+fn regex_matches_shared_by_two_triggers_fail_closed() {
+    let mut engine = regex_engine(
+        r#"
+        [[expansion]]
+        trigger = ':add\d+\+3='
+        match_mode = "regex"
+        replacement = "rival"
+    "#,
+    );
+    assert!(type_text(&mut engine, ":add1+3=").is_empty());
+    assert!(engine.regex_captures.is_empty());
+    assert_eq!(type_text(&mut engine, " :add1+4=")[0].insert, "1 plus 4");
+}

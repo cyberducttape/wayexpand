@@ -120,6 +120,10 @@ pub struct TemplateContext {
     /// desktop expansion leaves this absent and fails closed for context
     /// variables; `wayexpand context render` supplies a fresh report.
     pub session_context: Option<crate::SessionContextReport>,
+    /// Named groups of the regex trigger that matched, for
+    /// `{{capture:NAME}}`. Empty outside a regex match (previews), where
+    /// captures render as empty text.
+    pub captures: Arc<FormValues>,
 }
 
 impl std::fmt::Debug for TemplateContext {
@@ -134,6 +138,7 @@ impl std::fmt::Debug for TemplateContext {
             .field("clipboard_available", &self.clipboard.is_some())
             .field("validating", &self.validating)
             .field("fields", &self.fields)
+            .field("captures", &self.captures)
             .field("session_context_available", &self.session_context.is_some())
             .finish()
     }
@@ -868,6 +873,24 @@ fn parse_field_length(value: &str) -> Result<usize, TemplateError> {
 }
 
 /// Parse a form marker. Returns `None` for other template variables.
+/// A regex group name as the `regex` crate accepts it, limited to ASCII.
+fn is_capture_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    name.len() <= 64
+        && characters
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// The group names a template reads through `{{capture:NAME}}`.
+pub fn capture_variables(template: &str) -> Vec<&str> {
+    template_variables(template)
+        .into_iter()
+        .filter_map(|name| name.trim().strip_prefix("capture:"))
+        .collect()
+}
+
 fn parse_form_field(name: &str) -> Option<Result<FormField, TemplateError>> {
     if let Some(spec) = name
         .strip_prefix("field:")
@@ -1107,6 +1130,10 @@ pub enum TemplateError {
     InvalidField,
     #[error("a form field has no value")]
     FieldValueMissing,
+    #[error("{{{{capture:NAME}}}} needs an ASCII group name of at most 64 characters")]
+    InvalidCapture,
+    #[error("{{{{capture:{name}}}}} names no group of this snippet's regex trigger")]
+    UnknownCapture { name: String },
     #[error("date format {format:?} is not supported (see docs/TEMPLATES.md)")]
     InvalidDateFormat { format: String },
     #[error("time zone {zone:?} is not in the system's time zone database (use an IANA name such as Europe/Berlin)")]
@@ -1131,6 +1158,8 @@ impl TemplateError {
             Self::EnvNotAllowed { .. } => "environment variable is not allowlisted",
             Self::SessionContextUnavailable { .. } => "terminal context is unavailable or expired",
             Self::InvalidDateFormat { .. } => "unsupported date format",
+            Self::InvalidCapture => "invalid capture variable",
+            Self::UnknownCapture { .. } => "capture variable names no regex group",
             Self::UnknownTimeZone { .. } => "unknown time zone",
             Self::InvalidRandom { .. } => "malformed random variable",
             Self::Unclosed { .. } => "unclosed template variable",
@@ -1514,6 +1543,8 @@ enum Variable {
     Clipboard,
     Cursor,
     Field(FormField),
+    /// `{{capture:NAME}}`: a named group of the regex trigger that matched.
+    Capture(String),
     ShellQuotedField(FormField),
     SessionContext(SessionContextField),
     ShellQuotedSessionContext(SessionContextField),
@@ -1588,6 +1619,13 @@ fn parse_variable(name: &str) -> Result<Variable, TemplateError> {
         "tab" => Variable::Tab,
         "clipboard" => Variable::Clipboard,
         "cursor" => Variable::Cursor,
+        other if other.starts_with("capture:") => {
+            let name = &other["capture:".len()..];
+            if !is_capture_name(name) {
+                return Err(TemplateError::InvalidCapture);
+            }
+            Variable::Capture(name.to_owned())
+        }
         other
             if other.starts_with("field:")
                 || other.starts_with("prompt:")
@@ -1769,6 +1807,9 @@ fn evaluate<'a>(
                 RenderValue::owned((reader.0)().ok_or(TemplateError::ClipboardUnavailable)?)
             }
         },
+        Variable::Capture(name) => {
+            RenderValue::Borrowed(context.captures.get(name).map_or("", String::as_str))
+        }
         Variable::Field(field) => match context.fields.get(&field.key) {
             Some(value) => {
                 field

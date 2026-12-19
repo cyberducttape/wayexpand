@@ -4672,6 +4672,7 @@ dependencies = [
  "jiff",
  "libc",
  "loom",
+ "regex",
  "rustix 1.1.6",
  "semver",
  "serde",

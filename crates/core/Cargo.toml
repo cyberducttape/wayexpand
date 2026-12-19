@@ -29,6 +29,8 @@ unicode-general-category.workspace = true
 getrandom.workspace = true
 semver.workspace = true
 zeroize.workspace = true
+# Regex triggers. Linear-time matching only: no backreferences or lookaround.
+regex = "1.13"
 jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-zoneinfo"] }
 
 [features]

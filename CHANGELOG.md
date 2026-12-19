@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Regex triggers: with `match_mode = "regex"`, the trigger is a regular
+  expression matched against the end of what was typed, and its named
+  groups fill `{{capture:NAME}}` in the replacement (SE-005). Matching is
+  linear-time and runs only when no literal trigger completes; a match that
+  may begin in evicted text, or that several regex triggers share, fails
+  closed. Patterns are bounded (64 per
+  library, 512 bytes, 256 KiB compiled), and regex snippets stay static: no
+  aliases, case propagation, commands or forms. The GUI editor, the TUI and
+  `wayexpand set-mode` know the new mode.
 - Date variables take an IANA time zone: `{{datetime@America/Denver}}`,
   `{{time+1d@Asia/Tokyo}}`, `{{date@Europe/Berlin:%H:%M}}` (SE-009). Zones
   come from the system tz database (`tzdata`, now a recommended package and a
@@ -37,6 +46,10 @@ All notable changes to WayExpand are documented here.
   The new status counter `evdev_stale_key_events_total` (status schema 46)
   and `wayexpand debug` report them. Keyboards that refuse the clock are not
   judged.
+- Date variables take an IANA time zone: `{{datetime@America/Denver}}`,
+  `{{time+1d@Asia/Tokyo}}`, `{{date@Europe/Berlin:%H:%M}}` (SE-009). Zones
+  come from the system tz database (`tzdata`, now a recommended package and a
+  build dependency for the tests); an unknown zone is a validation error.
 - Compositor detection asks which process serves the session's Wayland
   display (the socket's kernel peer credentials) before trusting another
   compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc

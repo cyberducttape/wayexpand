@@ -22,6 +22,7 @@ others must be enabled explicitly and can be disabled by organization policy.
 | `{{date:FORMAT}}`, `{{local_date+1d:FORMAT}}` | Any clock variable, with or without an offset, in your own format (below) |
 | `{{uuid}}` | A new random UUID (version 4) each time |
 | `{{uuid:NAME}}` | One random UUID per name, repeated wherever the name appears in the same expansion |
+| `{{capture:NAME}}` | The text a named group of the snippet's regex trigger matched (see `match_mode = "regex"` in [OPERATIONS.md](OPERATIONS.md)); empty for a group that took no part |
 | `{{random:KIND:LENGTH}}` | LENGTH random characters (1–256) of a KIND: `hex`, `digits`, `lower` (a–z, 0–9), `alpha`, `alnum`, or `password` |
 | `{{random:A\|B\|C}}` | One of 2–32 options, picked at random |
 

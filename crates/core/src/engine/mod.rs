@@ -151,6 +151,10 @@ pub struct ExpansionEngine {
     /// Reused temporary storage for NFC normalization and raw-offset mapping
     /// of decomposed input suffixes.
     match_scratch: MatchScratch,
+    /// Named groups of the regex trigger being taken, read by
+    /// [`Self::template_context`] while its replacement renders and wiped
+    /// right after.
+    regex_captures: std::sync::Arc<crate::FormValues>,
     buffer: VecDeque<char>,
     /// UTF-8 length of `buffer`, maintained with the character deque so
     /// grapheme backspace can address bounded suffix chunks without rescanning
@@ -407,6 +411,7 @@ impl ExpansionEngine {
             terminal_apps_only: false,
             matcher,
             match_scratch: MatchScratch::default(),
+            regex_captures: Default::default(),
             buffer: VecDeque::new(),
             buffered_bytes: 0,
             non_ascii_buffer_chars: 0,
@@ -562,6 +567,7 @@ impl ExpansionEngine {
                 .clone()
                 .filter(|_| self.config.settings.allow_clipboard && !enforcement.disable_clipboard),
             session_context: self.template_base.session_context.clone(),
+            captures: std::sync::Arc::clone(&self.regex_captures),
             ..crate::TemplateContext::system()
         }
     }

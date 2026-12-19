@@ -15,6 +15,7 @@ page and the associated tests together.
 | Trigger length | 128 Unicode scalar values |
 | Aliases per expansion | 32 (each follows the trigger length limit) |
 | Effective triggers (after case and Unicode-normalization variants) | 100,000 triggers, 1,000,000 scalar values |
+| Regex triggers (`match_mode = "regex"`) | 64 enabled, 512 bytes and 256 KiB compiled each |
 | Replacement size | 1 MiB |
 | Description length | 512 Unicode scalar values |
 | Tags per expansion | 32 |
