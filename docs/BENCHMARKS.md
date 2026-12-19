@@ -97,6 +97,51 @@ Run it with:
 cargo bench --locked -p wayexpand-gui --bench gui_edit -- quick_picker_query_ranking
 ```
 
+## Regex triggers and keystroke cost: 2026-12-19
+
+`crates/core/benches/matcher.rs` group `regex_keystroke` measures an engine
+with 9,936 literal snippets and the maximum 64 regex triggers (shape
+`:rNN(?P<n>[0-9]{1,6})(?P<u>kg|lb|km|mi)=`), its buffer already full of
+prose. Regex triggers run as one `RegexSet` pass on every keystroke that
+completes no literal trigger, so the ordinary keystroke below is what every
+key costs a regex user.
+
+```sh
+cargo bench --locked -p wayexpand-core --bench matcher -- "regex_keystroke|matcher_latency|long_buffer_keystroke/type"
+```
+
+Intel Core i7-7820HQ (8 threads), rustc 1.96.0, release profile; criterion
+medians:
+
+| Measurement | Buffer 128 (default) | Buffer 4,096 (maximum) |
+| --- | ---: | ---: |
+| Ordinary keystroke, type + BackSpace pair, 64 regex triggers | 0.95 µs | 20.9 µs |
+| Keystroke completing a regex trigger (captures and rendering) | 17.0 µs | 42.1 µs |
+| Literal trigger typed in full, 100 / 1,000 / 10,000 snippets | 2.69 / 2.74 / 2.87 µs | — |
+| Ordinary keystroke pair, ASCII / NFD prose, no regex | — | 0.14 / 40.1 µs |
+
+All are far inside the audit's proposed targets (ordinary keystroke under
+100 µs, literal match under 250 µs, regex match under 1 ms). The cost grows
+with the buffer because the regex pass reads the whole buffer; at the
+default size it is negligible. No change was made.
+
+### Idle CPU of the running services
+
+Measured on the developer's GNOME 50 desktop by sampling `utime + stime`
+from `/proc` over 60 s with no typing in progress:
+
+| Process | CPU | Notes |
+| --- | ---: | --- |
+| `wayexpand-daemon --source=control` (1.3.7-dev+240d78445501) | 0.65% | 0.69% averaged over its first 70 minutes; the GNOME keyboard-layout poll thread was the largest share |
+| `wayexpand-ibus` | 0.07% | 30 s sample |
+
+The control daemon polled the GNOME Shell extension for the keyboard layout
+twice a second although it only types for quick insert and hotkeys. The poll
+now stops after 30 s without a layout request and the first request after
+that waits for a fresh read (see `GNOME_LAYOUT_IDLE_AFTER` in
+`crates/daemon/src/evdev_layout.rs`). Remeasure after installing a build
+with that change.
+
 ## Baseline: 2026-10-01
 
 Captured on an AMD Ryzen 7 7735U (16 logical CPUs), Linux x86_64, with

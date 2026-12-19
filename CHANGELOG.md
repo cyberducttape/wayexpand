@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- On GNOME, the daemon no longer polls the Shell extension for the keyboard
+  layout twice a second while nothing needs it: the poll stops after 30 s
+  without a layout request, and the first request after that waits for a
+  fresh read. The control service, which only types for quick insert and
+  hotkeys, measured 0.65% idle CPU with the old poll.
+- A `regex_keystroke` benchmark measures the per-keystroke cost of regex
+  triggers (about 1 µs at the default buffer with 64 regex triggers); results
+  are in docs/BENCHMARKS.md.
+
 - Espanso Hub packages: add an offline copy of the hub with `wayexpand
   library add https://github.com/espanso/hub --name espanso-hub`, then
   `wayexpand pack search`, `pack inspect espanso:<package>` and `pack install
