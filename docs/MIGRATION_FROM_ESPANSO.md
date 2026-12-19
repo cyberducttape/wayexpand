@@ -119,7 +119,7 @@ extensions are reported for manual review rather than silently approximated.
 | Static and multiline replacements | Supported | Supported |
 | Forms and interactive variables | Supported | Text and choice forms; supported built-in variables convert during import |
 | Scripts and command integrations | Supported | Structured command expansions with bounds and timeouts; imported scripts are not enabled automatically |
-| Community package workflow | Espanso Hub and package commands | Versioned offline packs, Git-based sharing, review checks, and optional signatures; no central registry or automatic update service |
+| Community package workflow | Espanso Hub and package commands | Versioned offline packs, Git-based sharing, review checks, and optional signatures; Espanso Hub packages install from an offline hub copy with `wayexpand pack install espanso:<package>` (see [PACKS.md](PACKS.md#espanso-hub-packages)); no central registry or automatic update service |
 | Search interface | Supported | GUI library search and filtering |
 | Application-specific configuration | Supported on supported platforms; Espanso documents this as unavailable on Wayland | `app_filter` through the KWin tracker on KDE Plasma or the bundled GNOME Shell extension (GNOME 46, 48, 50, 51); not yet certified in a physical session, and fail-closed where no tracker identifies the window |
 | Linux Wayland input route | Wayland distribution path with documented limitations | Native input/injection routes with explicit capability and lifecycle diagnostics |

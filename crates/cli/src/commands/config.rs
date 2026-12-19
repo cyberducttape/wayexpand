@@ -1873,7 +1873,7 @@ fn collect_pack_review_files(
 }
 
 pub(crate) fn pack_command(args: Args) -> Result<()> {
-    const USAGE: &str = "usage: wayexpand pack lint <directory> [--json] [--require-signature] [--signers FILE]\n       wayexpand pack test <directory> [--json]\n       wayexpand pack inspect <directory-or-registered-catalog/pack-id> [--json] [--signers FILE]\n       wayexpand pack search <query> | <catalog-directory> [query] [--json] [--signers FILE]\n       wayexpand pack install <directory-or-registered-catalog/pack-id> [--replace [--allow-downgrade]] [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack diff <installed-id> <candidate-directory> [--json]\n       wayexpand pack rollback-review <installed-id> --json [--signers FILE]\n       wayexpand pack rollback <installed-id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack list [--json] | path <id> | remove <id>\n       wayexpand pack lock [--check [--json]] [--lock FILE]\n       wayexpand pack outdated <catalog-directory-or-name> [--json] [--signers FILE]\n       wayexpand pack update <catalog-directory> <id> | <registered-catalog>/<id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack sync <catalog-directory> [--lock FILE] [--allow-actions] [--signers FILE]\n       wayexpand pack sign <directory> --key FILE";
+    const USAGE: &str = "usage: wayexpand pack lint <directory> [--json] [--require-signature] [--signers FILE]\n       wayexpand pack test <directory> [--json]\n       wayexpand pack inspect <directory-or-registered-catalog/pack-id-or-espanso:package> [--json] [--signers FILE]\n       wayexpand pack search <query> | <catalog-directory> [query] [--json] [--signers FILE]\n       wayexpand pack install <directory-or-registered-catalog/pack-id-or-espanso:package> [--replace [--allow-downgrade]] [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack diff <installed-id> <candidate-directory> [--json]\n       wayexpand pack rollback-review <installed-id> --json [--signers FILE]\n       wayexpand pack rollback <installed-id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack list [--json] | path <id> | remove <id>\n       wayexpand pack lock [--check [--json]] [--lock FILE]\n       wayexpand pack outdated <catalog-directory-or-name> [--json] [--signers FILE]\n       wayexpand pack update <catalog-directory> <id> | <registered-catalog>/<id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack sync <catalog-directory> [--lock FILE] [--allow-actions] [--signers FILE]\n       wayexpand pack sign <directory> --key FILE";
     let mut rest: Vec<String> = args.collect();
     if rest
         .first()
@@ -2176,8 +2176,21 @@ pub(crate) fn pack_command(args: Args) -> Result<()> {
     if requested_json && action != "list" && action != "inspect" {
         usage_bail!("--json is only supported by `wayexpand pack list` and `pack inspect`");
     }
+    let hub_pack = if matches!(action.as_str(), "inspect" | "install") {
+        match super::espanso_hub::parse_reference(path) {
+            Some(reference) => {
+                let converted = super::espanso_hub::convert_reference(&reference?)?;
+                super::espanso_hub::print_conversion_summary(&converted);
+                Some(converted)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let requested_path = PathBuf::from(path);
     let path = match action.as_str() {
+        _ if hub_pack.is_some() => hub_pack.as_ref().unwrap().directory.clone(),
         "inspect" => {
             if requested_path.exists() {
                 resolve_pack_path(&requested_path)
@@ -2368,7 +2381,11 @@ pub(crate) fn pack_command(args: Args) -> Result<()> {
                     "{}",
                     serde_json::json!({
                         "manifest": inspection.manifest,
-                        "path": path.display().to_string(),
+                        "path": match &hub_pack {
+                            Some(_) => requested_path.display().to_string(),
+                            None => path.display().to_string(),
+                        },
+                        "espanso_conversion": hub_pack.as_ref().map(super::espanso_hub::conversion_json),
                         "fingerprint": inspection.fingerprint,
                         "snippet_files": inspection.snippet_files,
                         "expansion_count": inspection.expansion_count,
@@ -2520,16 +2537,27 @@ fn search_registered_pack_catalogs(query: &str, signers: &Path, json_output: boo
         }
         return Ok(());
     }
+    let (hubs, libraries): (Vec<_>, Vec<_>) = libraries
+        .into_iter()
+        .partition(|(_, path)| wayexpand_core::is_espanso_hub(path));
     if !json_output {
         println!(
             "Searching {} registered catalog(s); results are untrusted until reviewed:",
-            libraries.len()
+            libraries.len() + hubs.len()
         );
         for (name, catalog) in libraries {
             println!("\n{name}:");
             search_pack_catalog(&catalog, query, signers, false)?;
         }
+        for (name, hub) in hubs {
+            println!("\n{name}:");
+            super::espanso_hub::search_hub(&name, &hub, query, false)?;
+        }
         return Ok(());
+    }
+    let mut hub_packages = Vec::new();
+    for (name, hub) in &hubs {
+        hub_packages.extend(super::espanso_hub::search_hub(name, hub, query, true)?);
     }
 
     let normalized_query = query.trim().to_lowercase();
@@ -2607,6 +2635,7 @@ fn search_registered_pack_catalogs(query: &str, signers: &Path, json_output: boo
             "signers_file": signers.display().to_string(),
             "sources": sources,
             "packs": all_packs,
+            "espanso_hub_packages": hub_packages,
         })
     );
     Ok(())

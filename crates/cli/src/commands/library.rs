@@ -103,6 +103,15 @@ pub(crate) fn library_command(args: Args) -> Result<()> {
                         "installed": false,
                     })
                 );
+            } else if wayexpand_core::is_espanso_hub(&path) {
+                println!(
+                    "Added Espanso Hub copy {name} at {revision} ({selected_branch}); {pack_count} package(s) available offline."
+                );
+                if revision_pinned {
+                    println!("The hub copy is pinned to the approved commit {revision}.");
+                }
+                println!("Find packages with `wayexpand pack search <query>` and review one with `wayexpand pack inspect espanso:<package>`.");
+                println!("Hub packages are unreviewed; only matches that convert exactly are kept, and nothing from the hub is ever run.");
             } else {
                 println!(
                     "Added {name} at {revision} ({selected_branch}); {pack_count} valid pack(s) available offline."
@@ -151,6 +160,17 @@ pub(crate) fn library_command(args: Args) -> Result<()> {
                 })?;
             }
             let query = rest.get(2).map(String::as_str).unwrap_or_default();
+            if wayexpand_core::is_espanso_hub(&path) {
+                let packages =
+                    super::espanso_hub::search_hub(&rest[1], &path, query, requested_json)?;
+                if requested_json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"query": query, "espanso_hub_packages": packages})
+                    );
+                }
+                return Ok(());
+            }
             config::search_pack_catalog(&path, query, signers, requested_json)
         }
         Some("remove")
@@ -465,13 +485,23 @@ fn add_repository_at(
         if repository_pack_bytes(&stage)? > budgets.network_bytes {
             bail!("library download exceeds the network budget");
         }
-        validate_fetched_blob_sizes(
-            &stage,
-            &entries,
-            &budgets,
-            git_limits(budgets.network_bytes),
-        )?;
-        let catalog_paths = permitted_catalog_paths(&entries)?;
+        let hub = is_espanso_hub_tree(&entries);
+        let catalog_paths = if hub {
+            espanso_hub_checkout_paths(
+                &stage,
+                &entries,
+                &budgets,
+                git_limits(budgets.network_bytes),
+            )?
+        } else {
+            validate_fetched_blob_sizes(
+                &stage,
+                &entries,
+                &budgets,
+                git_limits(budgets.network_bytes),
+            )?;
+            permitted_catalog_paths(&entries)?
+        };
         if catalog_paths.is_empty() {
             bail!("repository contains no catalog files");
         }
@@ -490,11 +520,20 @@ fn add_repository_at(
         if !output.status.success() {
             bail!("could not check out the permitted WayExpand catalog paths");
         }
-        let catalog = config::scan_pack_catalog(&stage)?;
-        if catalog.packs.is_empty() {
-            bail!("repository contains no valid WayExpand packs");
-        }
-        let pack_count = catalog.packs.len();
+        let pack_count = if hub {
+            let (packages, _) = wayexpand_core::list_espanso_hub(&stage)
+                .map_err(|error| config_error(format!("Espanso Hub checkout: {error}")))?;
+            if packages.is_empty() {
+                bail!("repository contains no valid Espanso Hub packages");
+            }
+            packages.len()
+        } else {
+            let catalog = config::scan_pack_catalog(&stage)?;
+            if catalog.packs.is_empty() {
+                bail!("repository contains no valid WayExpand packs");
+            }
+            catalog.packs.len()
+        };
         rename_directory_without_replacement(&stage, &target).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 config_error(format!(
@@ -689,6 +728,124 @@ fn validate_fetched_blob_sizes(
         }
     }
     Ok(())
+}
+
+/// An Espanso Hub tree has `packages/<name>/<version>/_manifest.yml` files
+/// and nothing that makes it a WayExpand catalog.
+fn is_espanso_hub_tree(entries: &[TreeEntry]) -> bool {
+    !entries
+        .iter()
+        .any(|entry| entry.path == "wayexpand-pack.toml" || entry.path.starts_with("packs/"))
+        && entries
+            .iter()
+            .any(|entry| espanso_hub_file(&entry.path).is_some())
+}
+
+/// `(name, version)` for the two hub files WayExpand reads; everything else
+/// in the hub (scripts, images, READMEs) is never checked out.
+fn espanso_hub_file(path: &str) -> Option<(&str, &str)> {
+    let parts: Vec<_> = path.split('/').collect();
+    match parts.as_slice() {
+        [wayexpand_core::ESPANSO_HUB_PACKAGES_DIR, name, version, file]
+            if matches!(
+                *file,
+                wayexpand_core::ESPANSO_HUB_MANIFEST_FILE
+                    | wayexpand_core::ESPANSO_HUB_PACKAGE_FILE
+            ) && wayexpand_core::is_valid_espanso_hub_name(name)
+                && semver::Version::parse(version).is_ok() =>
+        {
+            Some((name, version))
+        }
+        _ => None,
+    }
+}
+
+/// Choose the hub files to check out. The bounded fetch skipped blobs over
+/// the per-file limit, so a package version whose files are missing or too
+/// large is left out rather than failing the whole hub; the aggregate size of
+/// what remains is still bounded.
+fn espanso_hub_checkout_paths(
+    repository: &Path,
+    entries: &[TreeEntry],
+    budgets: &LibraryBudgets,
+    limits: sync::GitResourceLimits,
+) -> Result<Vec<String>> {
+    let candidates: Vec<&TreeEntry> = entries
+        .iter()
+        .filter(|entry| espanso_hub_file(&entry.path).is_some())
+        .collect();
+    let mut input = Vec::with_capacity(candidates.len() * 42);
+    for entry in &candidates {
+        input.extend_from_slice(entry.oid.as_bytes());
+        input.push(b'\n');
+    }
+    let output = sync::git_library_output_bounded_no_lazy_fetch(
+        repository,
+        &[
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ],
+        Some(input),
+        limits,
+    )?;
+    if !output.status.success() {
+        bail!("could not inspect fetched library blob sizes");
+    }
+    let records: Vec<_> = output
+        .stdout
+        .split(|b| *b == b'\n')
+        .filter(|r| !r.is_empty())
+        .collect();
+    if records.len() != candidates.len() {
+        bail!("library blob size inventory was incomplete");
+    }
+    let mut versions: std::collections::BTreeMap<(&str, &str), (u64, usize, bool)> =
+        std::collections::BTreeMap::new();
+    for (entry, record) in candidates.iter().zip(records) {
+        let line = std::str::from_utf8(record).context("Git returned invalid blob metadata")?;
+        let fields: Vec<_> = line.split(' ').collect();
+        let size = match fields.as_slice() {
+            [oid, "blob", size] if *oid == entry.oid => size
+                .parse::<u64>()
+                .ok()
+                .filter(|size| *size <= budgets.blob_bytes),
+            [oid, "missing"] if *oid == entry.oid => None,
+            _ => bail!("library blob size inventory does not match the tree"),
+        };
+        let key = espanso_hub_file(&entry.path).expect("filtered above");
+        let slot = versions.entry(key).or_insert((0, 0, true));
+        match size {
+            Some(size) => {
+                slot.0 += size;
+                slot.1 += 1;
+            }
+            None => slot.2 = false,
+        }
+    }
+    let mut aggregate = 0u64;
+    let mut paths = Vec::new();
+    for ((name, version), (size, files, usable)) in versions {
+        if !usable || files != 2 {
+            continue;
+        }
+        aggregate = aggregate.saturating_add(size);
+        if aggregate > budgets.checkout_bytes {
+            bail!(
+                "library exceeds the {}-byte aggregate checkout limit",
+                budgets.checkout_bytes
+            );
+        }
+        for file in [
+            wayexpand_core::ESPANSO_HUB_MANIFEST_FILE,
+            wayexpand_core::ESPANSO_HUB_PACKAGE_FILE,
+        ] {
+            paths.push(format!(
+                "{}/{name}/{version}/{file}",
+                wayexpand_core::ESPANSO_HUB_PACKAGES_DIR
+            ));
+        }
+    }
+    Ok(paths)
 }
 
 fn permitted_catalog_paths(entries: &[TreeEntry]) -> Result<Vec<String>> {
@@ -1248,6 +1405,59 @@ mod tests {
         assert_eq!(count, 1);
         assert!(path.join("wayexpand-pack.toml").is_file());
         assert!(!path.join("packs").exists());
+    }
+
+    #[test]
+    fn add_checks_out_only_espanso_hub_package_files_and_skips_oversized_ones() {
+        let tree = TestTree::new("espanso-hub");
+        let repository = tree.0.join("source");
+        let write = |relative: &str, contents: &[u8]| {
+            let path = repository.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        };
+        write("README.md", b"hub\n");
+        write(
+            "packages/greetings/0.1.0/_manifest.yml",
+            b"name: greetings\ntitle: Greetings\nversion: 0.1.0\n",
+        );
+        write(
+            "packages/greetings/0.1.0/package.yml",
+            b"matches:\n  - trigger: ':hi'\n    replace: Hello\n",
+        );
+        write("packages/greetings/0.1.0/run.py", b"import os\n");
+        write("packages/greetings/0.1.0/README.md", b"readme\n");
+        write(
+            "packages/huge/1.0.0/_manifest.yml",
+            b"name: huge\ntitle: Huge\nversion: 1.0.0\n",
+        );
+        let mut huge = b"matches:\n".to_vec();
+        huge.resize((MAX_BLOB_BYTES + 1) as usize, b'#');
+        write("packages/huge/1.0.0/package.yml", &huge);
+        git(&repository, &["init", "--quiet", "-b", "main"]);
+        git(&repository, &["config", "user.name", "WayExpand test"]);
+        git(
+            &repository,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        git(&repository, &["config", "uploadpack.allowFilter", "true"]);
+        git(&repository, &["add", "--all"]);
+        git(&repository, &["commit", "--quiet", "-m", "hub"]);
+
+        let root = tree.0.join("libraries");
+        let remote = format!("file://{}", repository.display());
+        let (path, _, _, count) =
+            add_repository_at(&root, &remote, "espanso-hub", Some("main"), None).unwrap();
+        assert_eq!(count, 1);
+        assert!(wayexpand_core::is_espanso_hub(&path));
+        assert!(path.join("packages/greetings/0.1.0/package.yml").is_file());
+        assert!(path
+            .join("packages/greetings/0.1.0/_manifest.yml")
+            .is_file());
+        assert!(!path.join("packages/greetings/0.1.0/run.py").exists());
+        assert!(!path.join("packages/greetings/0.1.0/README.md").exists());
+        assert!(!path.join("README.md").exists());
+        assert!(!path.join("packages/huge").exists());
     }
 
     #[test]
