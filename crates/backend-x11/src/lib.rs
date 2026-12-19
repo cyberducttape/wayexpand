@@ -1,6 +1,6 @@
 //! X11 backends: focused-window tracking through the window manager's EWMH
-//! properties, the X server's active XKB layout, and text output through the
-//! XTEST extension.
+//! properties, the X server's active XKB layout, text output through the
+//! XTEST extension, and reading the `CLIPBOARD` selection.
 //!
 //! Everything here talks to the X server named by `DISPLAY` with the
 //! session's own credentials (`XAUTHORITY`), as any X client does. X11 lets
@@ -8,6 +8,7 @@
 //! backends need no extra privilege; they are only ever selected in an X11
 //! session.
 
+mod clipboard;
 mod layout;
 mod tracker;
 mod xtest;
@@ -25,6 +26,9 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+pub use clipboard::read_clipboard;
+#[doc(hidden)]
+pub use clipboard::serve_clipboard_for_tests;
 pub use layout::{X11KeyboardLayout, X11LayoutSnapshot};
 pub use tracker::{X11WindowTracker, BACKEND_NAME as WINDOW_TRACKER_NAME};
 pub use xtest::{LayoutSource, XTestInjector, BACKEND_NAME as XTEST_BACKEND_NAME};

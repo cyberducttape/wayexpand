@@ -494,7 +494,8 @@ sure your display manager exports those values or run
 `systemctl --user import-environment DISPLAY XAUTHORITY` from your session
 startup. Setup only offers the XTest route after it can reach the X server,
 verify XTEST/XKEYBOARD and the complete active XKB symbol map, and find the
-EWMH active-window property. `{clipboard}` is not available on X11.
+EWMH active-window property. `{clipboard}` reads the X11 `CLIPBOARD`
+selection.
 Neither route has been tested on a physical X11 desktop yet.
 
 ---

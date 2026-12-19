@@ -712,7 +712,10 @@ simulated on stdin. No physical X11 session has been tested.
 **Limitations:**
 - X11 does not isolate clients: any X client can read keys and inject them,
   so the route offers none of the protections a Wayland input method has.
-- `{clipboard}` reads the Wayland clipboard and fails closed on X11.
+- `{clipboard}` reads the X11 `CLIPBOARD` selection as `UTF8_STRING`
+  (including ICCCM `INCR` transfers); an empty clipboard, a refused
+  conversion, invalid UTF-8 or a timeout fails closed. Tested headlessly in
+  Xvfb only.
 - XTest output is not atomic (`best_effort` replacement). Characters missing
   from the layout are typed through spare keycodes, which other X clients
   briefly see in the key mapping. WayExpand verifies spare mappings under a

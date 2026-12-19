@@ -50,12 +50,63 @@ route_ready() {
     return 1
 }
 
+# --- X11 clipboard -------------------------------------------------------
+
+# The shared clipboard scenarios seed the Wayland clipboard with wl-copy.
+# Here wx-e2e-x11-clip owns the X11 CLIPBOARD selection instead, and the
+# daemon reads it at render time.
+x11_clipboard_case() {
+    expected=$1
+    shift
+    clipboard_config
+    start_input_method_case start_sink || return 2
+    clip_pid=
+    if [ "$#" -gt 0 ]; then
+        "$bin/wx-e2e-x11-clip" serve "$@" >>"$case_dir/clipboard.log" 2>&1 &
+        clip_pid=$!
+        sleep 0.5
+        kill -0 "$clip_pid" 2>/dev/null || {
+            printf 'wx-e2e-x11-clip could not own the clipboard'
+            return 2
+        }
+    fi
+    result=2
+    if activate e2e-a && expand_in e2e-a "" ";q"; then
+        if [ "$expected" = ";q" ]; then
+            # Fails closed: give a read time to finish, then nothing changed.
+            sleep 1.5
+            sink_text_is e2e-a ";q"
+        else
+            wait_until 50 sink_text_is e2e-a "$expected"
+        fi
+        result=$?
+    fi
+    if [ -n "$clip_pid" ]; then
+        kill "$clip_pid" 2>/dev/null || true
+        wait "$clip_pid" 2>/dev/null || true
+    fi
+    describe e2e-a
+    return "$result"
+}
+
+scenario_x11_clipboard_variable() {
+    x11_clipboard_case hello hello 60
+}
+
+scenario_x11_clipboard_incremental_transfer() {
+    # The owner answers with the ICCCM INCR protocol in 64-byte chunks.
+    x11_clipboard_case "$(printf '%0200d' 0 | tr 0 x)" '@repeat:x:200' 60 --incr 64
+}
+
+scenario_x11_clipboard_empty_fails_closed() {
+    # Nothing owns CLIPBOARD on the fresh Xvfb display.
+    x11_clipboard_case ";q"
+}
+
 # --- runner -------------------------------------------------------------
 
-# clipboard-variable and clipboard-empty-fails-closed are not run: the
-# {clipboard} variable reads the Wayland clipboard, which an X11 session
-# does not have (it fails closed there).
 trap end_case EXIT
 trap 'exit 1' INT TERM
 
-run_backend_conformance_suite output-x11 app-filter-follows-focus unicode-spare-keys-are-reused
+run_backend_conformance_suite output-x11 app-filter-follows-focus unicode-spare-keys-are-reused \
+    x11-clipboard-variable x11-clipboard-incremental-transfer x11-clipboard-empty-fails-closed

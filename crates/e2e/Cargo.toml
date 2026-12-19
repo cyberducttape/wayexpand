@@ -52,6 +52,10 @@ path = "src/bin/x11_sink.rs"
 name = "wx-e2e-x11-focus"
 path = "src/bin/x11_focus.rs"
 
+[[bin]]
+name = "wx-e2e-x11-clip"
+path = "src/bin/x11_clip.rs"
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

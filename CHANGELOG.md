@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `{clipboard}` works on X11: the daemon reads the `CLIPBOARD` selection as
+  UTF-8 text, including large ICCCM `INCR` transfers, and fails closed on an
+  empty clipboard, a refused conversion, invalid UTF-8 or a timeout. The X11
+  end-to-end harness gains clipboard scenarios.
+
 - Espanso Hub packages: add an offline copy of the hub with `wayexpand
   library add https://github.com/espanso/hub --name espanso-hub`, then
   `wayexpand pack search`, `pack inspect espanso:<package>` and `pack install

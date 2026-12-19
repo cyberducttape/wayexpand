@@ -375,8 +375,10 @@ Runs the shared scenarios in a private Xvfb (`XVFB=` names the binary),
 with output from the production XTEST backend, focus from the production
 EWMH tracker and the layout from the production X11 layout source.
 `wx-e2e-x11-focus` stands in for the window manager and `wx-e2e-x11-sink`
-decodes keys as a core-protocol client does. Capture is simulated on stdin;
-the clipboard scenarios are not run. CI runs this as `x11-e2e`.
+decodes keys as a core-protocol client does. Capture is simulated on stdin.
+The clipboard scenarios run as X11 variants: `wx-e2e-x11-clip` owns the
+`CLIPBOARD` selection (optionally answering with `INCR` in small chunks) and
+the daemon reads it. CI runs this as `x11-e2e`.
 
 ## Nested or headless labwc test
 
