@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fleet layers with more than about 2,000 snippet files failed to reload:
+  loading creates a `.<file>.wayexpand.lock` beside each file, and those
+  counted against the 4,096-entry directory limit. Lock files now have
+  their own limit, so the documented 4,096 files load and reload.
+
 - libei: when an output request times out, the abandoned session worker
   now stops at its next key instead of finishing the expansion, which could
   otherwise land in the middle of a replacement session's output.
