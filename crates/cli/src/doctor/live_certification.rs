@@ -59,6 +59,25 @@ struct HarnessResult {
     reason: Option<&'static str>,
 }
 
+/// The report keeps only one status per check. When
+/// `WAYEXPAND_CERTIFY_HARNESS_OUTPUT` names a file, the harness's full output,
+/// which says why a scenario failed, is written there too (for CI and
+/// developers; the harness output holds only test text).
+fn save_harness_output(stdout: &[u8], stderr: &[u8]) {
+    let Some(path) = env::var_os("WAYEXPAND_CERTIFY_HARNESS_OUTPUT") else {
+        return;
+    };
+    let mut contents = stdout.to_vec();
+    contents.extend_from_slice(b"\n--- stderr ---\n");
+    contents.extend_from_slice(stderr);
+    if let Err(error) = std::fs::write(&path, contents) {
+        eprintln!(
+            "warning: could not write the harness output to {}: {error}",
+            Path::new(&path).display()
+        );
+    }
+}
+
 fn run_harness() -> HarnessResult {
     let Some((script, prebuilt_bin)) = harness_paths() else {
         return unavailable("the isolated KWin harness is not included in this installation");
@@ -92,6 +111,7 @@ fn run_harness() -> HarnessResult {
         Ok(output) => output,
         Err(_) => return unavailable("could not start the isolated KWin harness"),
     };
+    save_harness_output(&timeout.stdout, &timeout.stderr);
     let stdout = String::from_utf8_lossy(&timeout.stdout);
     let stderr = String::from_utf8_lossy(&timeout.stderr);
     let mut outcomes = BTreeMap::new();
