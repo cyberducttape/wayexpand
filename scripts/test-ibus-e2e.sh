@@ -68,6 +68,7 @@ chmod 0700 "$work/home" "$work/runtime" "$work/config" "$work/config/wayexpand"
 cat >"$work/config/wayexpand/expansions.toml" <<'EOF'
 [settings]
 compatibility_mode = "tracked-focus"
+ibus_terminal_preedit = true
 
 [[expansion]]
 trigger = ";e2e"
@@ -138,7 +139,7 @@ if [ "$registered" -ne 1 ]; then
 fi
 status=0
 "$E2E_BIN_DIR/wx-e2e-ibus" "$XDG_RUNTIME_DIR/wayexpand-ibus-status.json" \
-    --layer-dir "$XDG_CONFIG_HOME/wayexpand/snippets.d" || status=$?
+    --layer-dir "$XDG_CONFIG_HOME/wayexpand/snippets.d" --terminal-preedit || status=$?
 if [ "$status" -eq 0 ]; then
     # Exercise a toolkit joining an already-selected global engine, as GNOME
     # does after changing its input source. This catches tests that only pass

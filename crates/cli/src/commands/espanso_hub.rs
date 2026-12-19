@@ -102,7 +102,7 @@ pub(crate) fn convert_reference(reference: &HubReference<'_>) -> Result<Converte
     };
     let directory = private_conversion_directory()?;
     // Construct the guard first so the directory is removed on every path.
-    let cleanup = CleanupDirectory(directory.clone());
+    let mut cleanup = CleanupDirectory(Some(directory.clone()));
     let conversion =
         wayexpand_core::convert_espanso_hub_package(&package, &directory).map_err(|error| {
             config_error(format!(
@@ -110,7 +110,7 @@ pub(crate) fn convert_reference(reference: &HubReference<'_>) -> Result<Converte
                 package.name, package.version
             ))
         })?;
-    std::mem::forget(cleanup);
+    cleanup.disarm();
     Ok(ConvertedHubPack {
         directory,
         library,
@@ -118,11 +118,21 @@ pub(crate) fn convert_reference(reference: &HubReference<'_>) -> Result<Converte
     })
 }
 
-struct CleanupDirectory(PathBuf);
+/// Removes a directory when dropped, unless disarmed once its ownership has
+/// passed elsewhere.
+struct CleanupDirectory(Option<PathBuf>);
+
+impl CleanupDirectory {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for CleanupDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 }
 
