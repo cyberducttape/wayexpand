@@ -7,7 +7,11 @@
 use super::{ConnectCancellation, LibeiError, LibeiOptions, LibeiSession, BACKEND_NAME};
 use std::{
     io,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
+        Arc,
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -55,6 +59,24 @@ pub struct LibeiInjector {
     capabilities: InjectorCapabilities,
     status_detail: &'static str,
     output_checkpoint: OutputCheckpoint,
+    /// Set when a request times out. Every checkpoint the worker uses also
+    /// checks it, so a worker that was slow rather than stuck stops at its
+    /// next key instead of finishing an abandoned expansion, possibly into
+    /// whatever a replacement session is typing.
+    retired: Arc<AtomicBool>,
+}
+
+/// The checkpoint the worker actually uses: the caller's, then the
+/// retirement flag. The caller's comes first so it keeps owning progress.
+fn retirable(checkpoint: OutputCheckpoint, retired: &Arc<AtomicBool>) -> OutputCheckpoint {
+    let retired = Arc::clone(retired);
+    checkpoint.and(OutputCheckpoint::new(move || {
+        if retired.load(Ordering::Acquire) {
+            Err("the libei session timed out and was retired".into())
+        } else {
+            Ok(())
+        }
+    }))
 }
 
 impl LibeiInjector {
@@ -71,6 +93,8 @@ impl LibeiInjector {
     ) -> Result<Self, LibeiError> {
         let (sender, receiver) = mpsc::sync_channel(1);
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let retired = Arc::new(AtomicBool::new(false));
+        let worker_retired = Arc::clone(&retired);
         let worker = thread::Builder::new()
             .name("wayexpand-libei-session".into())
             .spawn(
@@ -81,7 +105,7 @@ impl LibeiInjector {
                             session.shutdown();
                             return;
                         }
-                        session_loop(&mut session, receiver);
+                        session_loop(&mut session, receiver, &worker_retired);
                         session.shutdown();
                     }
                     Err(error) => {
@@ -98,6 +122,7 @@ impl LibeiInjector {
             capabilities,
             status_detail,
             output_checkpoint: OutputCheckpoint::default(),
+            retired,
         })
     }
 
@@ -130,8 +155,10 @@ impl LibeiInjector {
             Ok(result) => result,
             Err(RecvTimeoutError::Disconnected) => Err(worker_unavailable().into()),
             Err(RecvTimeoutError::Timeout) => {
-                // Closing the channel lets the worker exit once it is free;
+                // Retiring stops a worker that is still typing at its next
+                // key. Closing the channel lets it exit once it is free;
                 // later requests fail at once instead of queueing behind it.
+                self.retired.store(true, Ordering::Release);
                 self.sender = None;
                 self.worker = None;
                 Err(InjectorError {
@@ -341,11 +368,16 @@ impl SessionOperations for LibeiSession {
     }
 }
 
-fn session_loop(session: &mut impl SessionOperations, receiver: Receiver<SessionCommand>) {
+fn session_loop(
+    session: &mut impl SessionOperations,
+    receiver: Receiver<SessionCommand>,
+    retired: &Arc<AtomicBool>,
+) {
+    session.set_output_checkpoint(retirable(OutputCheckpoint::default(), retired));
     while let Ok(command) = receiver.recv() {
         let (reply, result) = match command {
             SessionCommand::Checkpoint(checkpoint) => {
-                session.set_output_checkpoint(checkpoint);
+                session.set_output_checkpoint(retirable(checkpoint, retired));
                 continue;
             }
             SessionCommand::Preflight(text, reply) => {
@@ -408,6 +440,7 @@ mod tests {
             capabilities: InjectorCapabilities::default(),
             status_detail: "test",
             output_checkpoint: OutputCheckpoint::default(),
+            retired: Arc::new(AtomicBool::new(false)),
         };
 
         let started = Instant::now();
@@ -429,6 +462,109 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(100));
         assert!(error.retryable);
         stuck.join().unwrap();
+    }
+
+    /// Types one key per character, checking its checkpoint before each
+    /// like the real session.
+    struct PacedSession {
+        checkpoint: OutputCheckpoint,
+        typed: Arc<AtomicUsize>,
+    }
+
+    impl SessionOperations for PacedSession {
+        fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
+            self.checkpoint = checkpoint;
+        }
+
+        fn preflight_route(&mut self, _: &str) -> Result<(), PreflightFailure> {
+            Ok(())
+        }
+
+        fn erase(&mut self, _: &str) -> Result<(), InjectorError> {
+            Ok(())
+        }
+
+        fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
+            for _ in text.chars() {
+                self.checkpoint.check().map_err(|message| InjectorError {
+                    backend: BACKEND_NAME,
+                    message,
+                    retryable: false,
+                })?;
+                self.typed.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        }
+
+        fn replace(&mut self, _: &str, _: &str) -> Result<(), InjectorError> {
+            Ok(())
+        }
+
+        fn move_cursor_left(&mut self, _: usize) -> Result<(), InjectorError> {
+            Ok(())
+        }
+
+        fn inject_key(&mut self, _: u32) -> Result<(), InjectorError> {
+            Ok(())
+        }
+
+        fn inject_key_with_modifiers(&mut self, _: u32, _: Modifiers) -> Result<(), InjectorError> {
+            Ok(())
+        }
+
+        fn inject_key_event(
+            &mut self,
+            _: u32,
+            _: Modifiers,
+            _: KeyEventState,
+        ) -> Result<(), InjectorError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_timed_out_worker_stops_typing_at_its_next_key_and_exits() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let retired = Arc::new(AtomicBool::new(false));
+        let typed = Arc::new(AtomicUsize::new(0));
+        let mut session = PacedSession {
+            checkpoint: OutputCheckpoint::default(),
+            typed: Arc::clone(&typed),
+        };
+        let worker_retired = Arc::clone(&retired);
+        let (exited_sender, exited) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            session_loop(&mut session, receiver, &worker_retired);
+            let _ = exited_sender.send(());
+        });
+        let mut injector = LibeiInjector {
+            sender: Some(sender),
+            worker: None,
+            capabilities: InjectorCapabilities::default(),
+            status_detail: "test",
+            output_checkpoint: OutputCheckpoint::default(),
+            retired,
+        };
+        // A caller checkpoint that always passes: only retirement stops it.
+        injector.set_output_checkpoint(OutputCheckpoint::new(|| Ok(())));
+
+        // 200 keys at 10 ms take 2 s; the deadline is 50 ms.
+        let error = injector
+            .call_with_deadline(Duration::from_millis(50), |reply| {
+                SessionCommand::Insert("x".repeat(200), reply)
+            })
+            .unwrap_err();
+        assert!(error.message.contains("output may be partial"));
+        exited
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the retired worker should stop typing and exit");
+        let stopped_at = typed.load(Ordering::SeqCst);
+        assert!(
+            stopped_at < 50,
+            "kept typing {stopped_at} keys after the timeout"
+        );
+        worker.join().unwrap();
     }
 
     #[test]
@@ -590,7 +726,8 @@ mod tests {
             fail_next_insert: true,
             insert_calls: Arc::clone(&insert_calls),
         };
-        let worker = thread::spawn(move || session_loop(&mut session, receiver));
+        let retired = Arc::new(AtomicBool::new(false));
+        let worker = thread::spawn(move || session_loop(&mut session, receiver, &retired));
 
         let (reply, result) = mpsc::sync_channel(1);
         sender

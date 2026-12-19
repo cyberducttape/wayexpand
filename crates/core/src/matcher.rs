@@ -8,6 +8,15 @@ const NO_VALUE: u32 = u32::MAX;
 pub enum MatcherBuildError {
     #[error("matcher has more than {maximum} triggers")]
     TooManyTriggers { maximum: usize },
+    #[error("matcher tries have more than {maximum} nodes or edges")]
+    TooManyNodes { maximum: usize },
+}
+
+/// A node or edge position, checked to fit the arena's `u32` indices.
+fn arena_index(index: usize) -> Result<u32, MatcherBuildError> {
+    u32::try_from(index).map_err(|_| MatcherBuildError::TooManyNodes {
+        maximum: u32::MAX as usize,
+    })
 }
 
 fn trigger_index(index: usize) -> Result<u32, MatcherBuildError> {
@@ -102,7 +111,7 @@ impl TrieBuilder {
         }
     }
 
-    fn freeze(self) -> Trie {
+    fn freeze(self) -> Result<Trie, MatcherBuildError> {
         let mut sorted_edges: Vec<_> = self
             .children
             .into_iter()
@@ -121,17 +130,17 @@ impl TrieBuilder {
                 let (_, character, target) = sorted_edges[edge_index];
                 edges.push(Edge {
                     character,
-                    target: target as u32,
+                    target: arena_index(target)?,
                 });
                 edge_index += 1;
             }
             nodes.push(Node {
-                first_edge: start as u32,
-                edge_count: (edge_index - start) as u32,
+                first_edge: arena_index(start)?,
+                edge_count: arena_index(edge_index - start)?,
                 value,
             });
         }
-        Trie { nodes, edges }
+        Ok(Trie { nodes, edges })
     }
 }
 
@@ -181,8 +190,8 @@ impl Matcher {
             forward.insert(trigger.chars(), NO_VALUE);
         }
         Ok(Self {
-            root: root.freeze(),
-            forward: forward.freeze(),
+            root: root.freeze()?,
+            forward: forward.freeze()?,
             max_trigger_chars,
         })
     }
@@ -267,7 +276,7 @@ impl Matcher {
 
 #[cfg(test)]
 mod tests {
-    use super::{trigger_index, Matcher, MatcherBuildError, NO_VALUE};
+    use super::{arena_index, trigger_index, Matcher, MatcherBuildError, NO_VALUE};
 
     #[test]
     fn trigger_index_rejects_the_reserved_sentinel_without_panicking() {
@@ -279,6 +288,17 @@ mod tests {
                 maximum: NO_VALUE as usize
             })
         );
+    }
+
+    #[test]
+    fn arena_indices_beyond_u32_are_errors_not_truncation() {
+        assert_eq!(arena_index(u32::MAX as usize).unwrap(), u32::MAX);
+        if let Some(beyond) = (u32::MAX as usize).checked_add(1) {
+            assert!(matches!(
+                arena_index(beyond),
+                Err(MatcherBuildError::TooManyNodes { .. })
+            ));
+        }
     }
 
     #[test]

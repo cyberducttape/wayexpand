@@ -434,8 +434,10 @@ impl Drop for GnomeKeyboardLayoutProvider {
 
 fn gnome_layout_worker(shared: Arc<SharedSnapshot>, stopping: Arc<AtomicBool>) {
     let mut last_layout: Option<(String, String, String, String, Vec<String>)> = None;
+    // One bus connection for the whole poll, not a new one twice a second.
+    let mut reader = wayexpand_backend_gnome_window::KeyboardLayoutReader::new();
     while !stopping.load(Ordering::Acquire) {
-        match wayexpand_backend_gnome_window::active_keyboard_layout() {
+        match reader.read() {
             Ok((kind, id, xkb_id, model, options)) => {
                 let layout = (
                     kind.clone(),
