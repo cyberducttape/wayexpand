@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Espanso Hub search results show how each package converts (snippets kept
+  and left out, and the main reasons), worked out once when the hub copy is
+  added. Hub import now drops all duplicate triggers in one pass, so packages
+  with hundreds of duplicates (such as `air-codes`) convert, and adding a hub
+  copy no longer spends minutes revalidating one package per duplicate.
+
 - The IBus engine now refuses replacements containing control characters
   other than line breaks and tabs, like every other output route. Before, an
   Escape in a replacement was committed as text, and in terminal preedit
