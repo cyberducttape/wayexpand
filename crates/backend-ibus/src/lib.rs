@@ -1958,18 +1958,28 @@ replacement = "sigtext"
 
     #[test]
     fn control_characters_other_than_line_breaks_and_tabs_are_never_committed() {
-        let config = Config::parse(
-            "[settings]\ncompatibility_mode = \"tracked-focus\"\n[[expansion]]\ntrigger = \":esc\"\nreplacement = \"a\\u001bb\"\n",
-        )
-        .unwrap();
-        let mut adapter = focused(IbusEngineAdapter::new(
-            ExpansionEngine::new(config).unwrap(),
-        ));
-        adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
-        adapter.set_content_type(0, 0);
-        let mut client = Client::default();
-        client.type_text(&mut adapter, ":esc");
-        assert_eq!(client.text(), ":esc");
+        // C0 (ESC, BEL), DEL and C1 (NEL, CSI): none may reach a field,
+        // and a refusal leaves the trigger untouched.
+        for escaped in ["\\u001b", "\\u0007", "\\u007f", "\\u0085", "\\u009b"] {
+            let config = Config::parse(&format!(
+                "[settings]\ncompatibility_mode = \"tracked-focus\"\n[[expansion]]\ntrigger = \":esc\"\nreplacement = \"a{escaped}b\"\n",
+            ))
+            .unwrap();
+            let mut adapter = focused(IbusEngineAdapter::new(
+                ExpansionEngine::new(config).unwrap(),
+            ));
+            adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+            adapter.set_content_type(0, 0);
+            let mut client = Client::default();
+            let actions = client.type_text(&mut adapter, ":esc");
+            assert_eq!(client.text(), ":esc", "{escaped}");
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, IbusAction::DeleteSurroundingText { .. })),
+                "{escaped} deleted the trigger"
+            );
+        }
     }
 
     #[test]
