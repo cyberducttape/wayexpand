@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Date variables take an IANA time zone: `{{datetime@America/Denver}}`,
+  `{{time+1d@Asia/Tokyo}}`, `{{date@Europe/Berlin:%H:%M}}` (SE-009). Zones
+  come from the system tz database (`tzdata`, now a recommended package and a
+  build dependency for the tests); an unknown zone is a validation error.
 - Compositor detection checks the Sway, Hyprland, niri and miracle-wm IPC
   sockets, and a GNOME or KDE desktop name, against the process serving this
   session's Wayland display (WX-1218-02). An endpoint or label shown to

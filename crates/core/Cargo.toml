@@ -29,6 +29,7 @@ unicode-general-category.workspace = true
 getrandom.workspace = true
 semver.workspace = true
 zeroize.workspace = true
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-zoneinfo"] }
 
 [features]
 # Exposes the engine state-machine checker to the fuzz crate.
