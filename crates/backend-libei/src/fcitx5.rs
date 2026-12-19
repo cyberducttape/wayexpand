@@ -130,6 +130,69 @@ impl Client {
     }
 }
 
+/// What `wayexpand doctor` can tell about Fcitx5 and the bridge, without
+/// starting either (no D-Bus auto-start).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeProbe {
+    /// No session bus could be reached in time.
+    SessionBusUnavailable,
+    /// Nothing owns `org.fcitx.Fcitx5`.
+    FcitxNotRunning,
+    /// Fcitx5 runs, but the bridge object does not answer `BuildId`.
+    BridgeMissing,
+    /// A compatible bridge answered with this build ID (sanitised).
+    Bridge { build_id: String },
+}
+
+/// Probe for Fcitx5 and a compatible bridge, bounded by the same timeouts
+/// as the injector's own connection.
+pub fn probe() -> BridgeProbe {
+    let Some(connection) = block_on(race(
+        async {
+            let builder = zbus::connection::Builder::session()
+                .ok()?
+                .method_timeout(METHOD_TIMEOUT);
+            builder.build().await.ok()
+        },
+        async {
+            async_io::Timer::after(CONNECT_TIMEOUT).await;
+            None
+        },
+    )) else {
+        return BridgeProbe::SessionBusUnavailable;
+    };
+    let running = block_on(async {
+        let proxy = zbus::fdo::DBusProxy::new(&connection).await.ok()?;
+        let name = zbus::names::BusName::try_from(SERVICE).ok()?;
+        proxy.name_has_owner(name).await.ok()
+    });
+    match running {
+        None => return BridgeProbe::SessionBusUnavailable,
+        Some(false) => return BridgeProbe::FcitxNotRunning,
+        Some(true) => {}
+    }
+    match block_on(Client { connection }.build_id()) {
+        Ok(build_id) => BridgeProbe::Bridge {
+            build_id: printable_build_id(&build_id),
+        },
+        Err(_) => BridgeProbe::BridgeMissing,
+    }
+}
+
+/// The build ID comes from another process; keep it short and printable.
+fn printable_build_id(build_id: &str) -> String {
+    let cleaned: String = build_id
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(64)
+        .collect();
+    if cleaned.trim().is_empty() {
+        "unknown".into()
+    } else {
+        cleaned
+    }
+}
+
 fn classify_status(status: u32) -> ReplaceResult {
     match status {
         INVALID_REQUEST => ReplaceResult::Blocked("Fcitx5 bridge rejected the request".into()),
@@ -154,6 +217,13 @@ fn classify_status(status: u32) -> ReplaceResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_ids_are_printable_and_bounded() {
+        assert_eq!(printable_build_id("1.2\u{1b}[31m"), "1.2[31m");
+        assert_eq!(printable_build_id("\n"), "unknown");
+        assert_eq!(printable_build_id(&"x".repeat(100)).len(), 64);
+    }
 
     #[test]
     fn only_no_focus_allows_raw_route_fallback() {
