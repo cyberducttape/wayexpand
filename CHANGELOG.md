@@ -4,6 +4,20 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- IBus can expand in terminals (experimental, opt-in): with
+  `ibus_terminal_preedit = true`, a field that reports the terminal input
+  purpose (Ptyxis, GNOME Terminal and other VTE terminals) holds a possible
+  trigger as preedit and commits the replacement instead of deleting text the
+  terminal never reports. Command and cursor-placing snippets are refused
+  there; line breaks also need `terminal_paste_allow_multiline_typing`. The
+  GNOME acceptance test checks it in a VTE terminal through both of GTK's
+  input paths. `wayexpand ibus status` no longer suggests the refused
+  `--terminals` route.
+- `scripts/test-wayfire-e2e.sh` and `scripts/test-cosmic-e2e.sh` accept
+  `E2E_HEADLESS=1`, so they run without a GPU or a desktop session (COSMIC
+  nests in a private headless Weston). COSMIC's simulated-capture run now
+  checks that keystroke output is refused while the focused surface cannot be
+  identified, instead of waiting for a route that is blocked by design.
 - Editor and coding-agent support (SE-007): `wayexpand schema --json-schema`
   prints a JSON Schema for `expansions.toml` (also shipped as
   `schemas/wayexpand-config.schema.json` and installed under

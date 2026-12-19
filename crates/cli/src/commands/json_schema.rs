@@ -324,6 +324,10 @@ fn settings() -> Value {
                 "refusal_notifications",
                 boolean("Notify when a snippet cannot be typed here.", true),
             ),
+            (
+                "ibus_terminal_preedit",
+                boolean("Experimental: let the IBus engine expand in terminals by holding a possible trigger as preedit. Held characters show even at password prompts.", false),
+            ),
         ],
         &[],
     )

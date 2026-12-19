@@ -232,6 +232,7 @@ pub enum SettingKey {
     TerminalPasteAllowClipboardLoss,
     TerminalPasteAllowMultilineTyping,
     RefusalNotifications,
+    IbusTerminalPreedit,
     DisabledGroups,
 }
 
@@ -257,6 +258,7 @@ impl SettingKey {
             Self::TerminalPasteAllowClipboardLoss => "terminal_paste_allow_clipboard_loss",
             Self::TerminalPasteAllowMultilineTyping => "terminal_paste_allow_multiline_typing",
             Self::RefusalNotifications => "refusal_notifications",
+            Self::IbusTerminalPreedit => "ibus_terminal_preedit",
             Self::DisabledGroups => "disabled_groups",
         }
     }
@@ -469,6 +471,15 @@ pub struct Settings {
     /// when on.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub refusal_notifications: bool,
+    /// Let the IBus engine expand in terminal fields, which report no
+    /// surrounding text. A possible trigger is held as preedit (shown at the
+    /// cursor but not yet sent to the terminal) and then committed either as
+    /// the replacement or unchanged, so nothing is ever deleted. Experimental
+    /// and off by default: held characters are drawn even at a password
+    /// prompt that does not echo. Replacements with line breaks or tabs also
+    /// need `terminal_paste_allow_multiline_typing`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ibus_terminal_preedit: bool,
     /// Snippet groups that are switched off: their snippets keep their own
     /// `enabled` state but do not expand. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -675,6 +686,7 @@ impl Default for Settings {
             terminal_paste_allow_clipboard_loss: false,
             terminal_paste_allow_multiline_typing: false,
             refusal_notifications: true,
+            ibus_terminal_preedit: false,
             disabled_groups: Vec::new(),
         }
     }

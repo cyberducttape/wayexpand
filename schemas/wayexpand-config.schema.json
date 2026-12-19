@@ -465,6 +465,11 @@
           "minimum": 1,
           "type": "integer"
         },
+        "ibus_terminal_preedit": {
+          "default": false,
+          "description": "Experimental: let the IBus engine expand in terminals by holding a possible trigger as preedit. Held characters show even at password prompts.",
+          "type": "boolean"
+        },
         "keystroke_max_chars": {
           "default": 8,
           "description": "Longest text a paced keystroke route types.",

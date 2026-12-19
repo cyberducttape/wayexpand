@@ -1395,6 +1395,12 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   explicitly allows synthetic Enter and Tab key delivery for terminal
   replacements containing line breaks or tabs, even when terminal paste mode
   is off. Enter may execute shell lines and Tab may invoke completion.
+- `Settings::ibus_terminal_preedit` (bool, default `false`, experimental)
+  lets the IBus engine expand in fields that report the terminal input
+  purpose. A possible trigger is held as commit-mode preedit and then
+  committed as the replacement or unchanged; nothing is deleted. Snippets
+  with commands or a cursor position are refused there, and replacements with
+  line breaks or tabs also need `terminal_paste_allow_multiline_typing`.
 - `ExpansionConfig::output_file` (relative path string or absent, omitted
   from saved TOML and JSON when absent) — the file `wayexpand new` writes the
   snippet to. It may not be absolute or contain `..`, and command-backed

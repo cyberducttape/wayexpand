@@ -146,6 +146,7 @@ pub mod telemetry;
 pub use telemetry::{IbusFieldVerdict, IbusRefusal, IbusTelemetry};
 mod text;
 use text::{keysym_to_char, replacement_actions, SurroundingText};
+use zeroize::Zeroize;
 mod policy;
 
 /// Whether an IBus content type must disable capture. Password and PIN
@@ -204,7 +205,15 @@ pub enum IbusAction {
     DeleteSurroundingText { nchars: u32 },
     /// Commit text at the application cursor.
     CommitText(wayexpand_core::SensitiveText),
+    /// Show `text` as preedit at the cursor, in commit mode (a client that
+    /// resets or loses focus commits it). Empty text hides the preedit.
+    /// Used only by terminal preedit, which holds a possible trigger here
+    /// instead of sending it to a terminal it cannot delete from.
+    UpdatePreedit(wayexpand_core::SensitiveText),
 }
+
+/// IBus `IBUS_INPUT_PURPOSE_TERMINAL`.
+pub const IBUS_INPUT_PURPOSE_TERMINAL: u32 = 10;
 
 /// Result of processing one IBus key press.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -250,6 +259,12 @@ pub struct IbusEngineAdapter {
     gnome_focus_binding: Option<String>,
     ibus_context_identity: Option<String>,
     evdev_fallback_ready: Option<Arc<EvdevFallbackReadiness>>,
+    /// Terminal preedit: typed text that could still become a trigger,
+    /// shown as preedit and not yet sent to the terminal.
+    held: String,
+    /// Set while processing a key when terminal preedit already decided
+    /// what happens to `held`.
+    held_settled: bool,
 }
 
 /// An emitted IBus signal sequence is not confirmation that the target
@@ -352,6 +367,8 @@ impl IbusEngineAdapter {
             gnome_focus_binding: None,
             ibus_context_identity: None,
             evdev_fallback_ready: None,
+            held: String::new(),
+            held_settled: false,
         }
     }
 
@@ -659,6 +676,7 @@ impl IbusEngineAdapter {
     /// unique per input context; object paths are generated once per engine
     /// instance by the service factory.
     pub fn focus_in_for_context(&mut self, input_context_path: Option<&str>) {
+        self.forget_held();
         self.output_retired = false;
         self.enabled = true;
         self.surrounding = None;
@@ -687,6 +705,9 @@ impl IbusEngineAdapter {
     }
 
     pub fn focus_out(&mut self) {
+        // Held preedit was sent in commit mode: the client commits it itself
+        // when focus leaves.
+        self.forget_held();
         self.note(|telemetry, field| telemetry.focus_out(field));
         self.enabled = false;
         self.surrounding = None;
@@ -747,8 +768,108 @@ impl IbusEngineAdapter {
     /// surrounding-text model are dropped. The field's content type is
     /// unchanged by a reset and is kept.
     pub fn reset(&mut self) {
+        // As at focus-out, the client commits held commit-mode preedit.
+        self.forget_held();
         self.surrounding = None;
         self.engine.process(InputEvent::Reset);
+    }
+
+    /// Whether this field uses terminal preedit: the user enabled
+    /// `ibus_terminal_preedit` and the client reported a terminal.
+    fn terminal_preedit_active(&self) -> bool {
+        self.engine.ibus_terminal_preedit()
+            && self
+                .content_type
+                .is_some_and(|(purpose, _)| purpose == IBUS_INPUT_PURPOSE_TERMINAL)
+    }
+
+    fn forget_held(&mut self) {
+        self.held.zeroize();
+        self.held.clear();
+    }
+
+    /// Hide the held preedit and commit it unchanged.
+    fn release_held(&mut self) -> Vec<IbusAction> {
+        if self.held.is_empty() {
+            return Vec::new();
+        }
+        let held = std::mem::take(&mut self.held);
+        vec![
+            IbusAction::UpdatePreedit(String::new().into()),
+            IbusAction::CommitText(held.into()),
+        ]
+    }
+
+    /// Whether a terminal-preedit replacement may be emitted: the part of
+    /// the trigger already typed must be exactly the end of what is held
+    /// (nothing reached the terminal), and the text must be plain.
+    fn held_confirms(&self, delivered: &str, result: &ExpansionResult) -> bool {
+        if !self.held.ends_with(delivered) {
+            return false;
+        }
+        let control = result
+            .insert
+            .chars()
+            .chain(result.reinsert_after)
+            .any(char::is_control);
+        !control || self.engine.terminal_paste_allow_multiline_typing()
+    }
+
+    /// The terminal-preedit form of a replacement: hide the preedit and
+    /// commit whatever was held before the trigger, then the replacement.
+    fn held_replacement(
+        &mut self,
+        delivered: &str,
+        replacement: Vec<IbusAction>,
+    ) -> Vec<IbusAction> {
+        let mut text = std::mem::take(&mut self.held);
+        text.truncate(text.len() - delivered.len());
+        for action in replacement {
+            if let IbusAction::CommitText(inserted) = action {
+                text.push_str(inserted.as_str());
+            }
+        }
+        vec![
+            IbusAction::UpdatePreedit(String::new().into()),
+            IbusAction::CommitText(text.into()),
+        ]
+    }
+
+    /// Terminal preedit for a key that produced no replacement: hold the
+    /// longest end of the typed text that could still become a trigger and
+    /// commit the rest.
+    fn hold_typed(&mut self, character: char, keep_nothing: bool) -> IbusKeyResult {
+        self.held_settled = true;
+        let was_held = !self.held.is_empty();
+        let mut candidate = std::mem::take(&mut self.held);
+        candidate.push(character);
+        let keep = if keep_nothing {
+            0
+        } else {
+            self.engine
+                .held_trigger_prefix_chars()
+                .min(candidate.chars().count())
+        };
+        let commit_chars = candidate.chars().count() - keep;
+        let split = candidate
+            .char_indices()
+            .nth(commit_chars)
+            .map_or(candidate.len(), |(index, _)| index);
+        self.held = candidate.split_off(split);
+        let mut actions = Vec::new();
+        if !candidate.is_empty() {
+            if was_held {
+                actions.push(IbusAction::UpdatePreedit(String::new().into()));
+            }
+            actions.push(IbusAction::CommitText(candidate.into()));
+        }
+        if !self.held.is_empty() {
+            actions.push(IbusAction::UpdatePreedit(self.held.clone().into()));
+        }
+        IbusKeyResult {
+            handled: true,
+            actions,
+        }
     }
 
     /// Retire this engine instance after output could have been partially
@@ -847,7 +968,7 @@ impl IbusEngineAdapter {
         } else if state & IBUS_RELEASE_MASK == 0 {
             let captured = self.enabled
                 && self.capability_block.is_none()
-                && self.advertises_surrounding_text()
+                && (self.advertises_surrounding_text() || self.terminal_preedit_active())
                 && !self.evdev_fallback_owns_focus()
                 && !self.engine.is_sensitive_focus()
                 && !self.engine.is_user_paused();
@@ -899,7 +1020,25 @@ impl IbusEngineAdapter {
         self.engine.expire_command_cache();
     }
 
-    fn process_key_event_inner(&mut self, keyval: u32, _keycode: u32, state: u32) -> IbusKeyResult {
+    /// Terminal preedit releases held text before any key it did not
+    /// handle itself, so held characters always precede that key. Keys that
+    /// only change modifiers keep it held.
+    fn process_key_event_inner(&mut self, keyval: u32, keycode: u32, state: u32) -> IbusKeyResult {
+        self.held_settled = false;
+        let mut result = self.process_key_event_core(keyval, keycode, state);
+        if state & IBUS_RELEASE_MASK == 0
+            && !self.held_settled
+            && !self.held.is_empty()
+            && !is_modifier_only_key(keyval)
+        {
+            let mut actions = self.release_held();
+            actions.append(&mut result.actions);
+            result.actions = actions;
+        }
+        result
+    }
+
+    fn process_key_event_core(&mut self, keyval: u32, _keycode: u32, state: u32) -> IbusKeyResult {
         // IBus delivers both press and release events through this method.
         // Releases carry IBUS_RELEASE_MASK and must not be interpreted as a
         // second printable character or delimiter.
@@ -924,7 +1063,8 @@ impl IbusEngineAdapter {
         // cannot safely replace a trigger in the target. Pass every event
         // through untouched instead of consuming characters and only
         // discovering the missing contract when a trigger matches.
-        if !self.advertises_surrounding_text() {
+        let hold = self.terminal_preedit_active();
+        if !hold && !self.advertises_surrounding_text() {
             self.engine.process(InputEvent::Reset);
             return IbusKeyResult::default();
         }
@@ -965,6 +1105,16 @@ impl IbusEngineAdapter {
 
         if keyval == xkeysym::key::BackSpace {
             self.engine.process(InputEvent::Backspace);
+            if hold && !self.held.is_empty() {
+                // The deleted character was still held: shrink the preedit
+                // instead of sending BackSpace to the terminal.
+                self.held_settled = true;
+                self.held.pop();
+                return IbusKeyResult {
+                    handled: true,
+                    actions: vec![IbusAction::UpdatePreedit(self.held.clone().into())],
+                };
+            }
             return IbusKeyResult::default();
         }
 
@@ -982,6 +1132,12 @@ impl IbusEngineAdapter {
             self.engine.process(InputEvent::Reset);
             return IbusKeyResult::default();
         };
+        if hold && character.is_control() {
+            // Enter and Tab act in a terminal (run a line, complete a word):
+            // release what is held and let the key through.
+            self.engine.process(InputEvent::Reset);
+            return IbusKeyResult::default();
+        }
 
         let delimiter =
             character.is_whitespace() || !character.is_alphanumeric() && character != '_';
@@ -1000,6 +1156,15 @@ impl IbusEngineAdapter {
         let mut policy_blocked = false;
         for pending_result in pending {
             let has_command = pending_result.command.is_some();
+            if hold && has_command {
+                // Command output completes later, after this key; terminal
+                // preedit has nothing to delete it with.
+                self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
+                self.engine
+                    .restore_deferred_match(&pending_result.matched_text);
+                policy_blocked = true;
+                continue;
+            }
 
             if let Some(command) = &pending_result.command {
                 if command.action.is_none()
@@ -1051,7 +1216,12 @@ impl IbusEngineAdapter {
                     // replacement unless the client's own text confirms the
                     // rest of the trigger sits right before the cursor.
                     let (delivered, replacement) = replacement_actions(&result, false);
-                    if !self.surrounding_confirms(delivered.as_str()) {
+                    let confirmed = if hold {
+                        self.held_confirms(delivered.as_str(), &result)
+                    } else {
+                        self.surrounding_confirms(delivered.as_str())
+                    };
+                    if !confirmed {
                         self.last_replacement_state = Some(IbusReplacementState::Refused);
                         self.note_surrounding_refusal();
                         warn!(
@@ -1066,7 +1236,13 @@ impl IbusEngineAdapter {
                         policy_blocked = true;
                         continue;
                     }
-                    actions.extend(replacement);
+                    if hold {
+                        self.held_settled = true;
+                        let replacement = self.held_replacement(delivered.as_str(), replacement);
+                        actions.extend(replacement);
+                    } else {
+                        actions.extend(replacement);
+                    }
                     self.pending_output = Some(result);
                     self.last_replacement_state = Some(IbusReplacementState::Prepared);
                 }
@@ -1086,6 +1262,10 @@ impl IbusEngineAdapter {
             // below and the next trigger starts from a clean boundary.
             self.engine.process(InputEvent::Reset);
             actions.clear();
+        }
+
+        if actions.is_empty() && hold {
+            return self.hold_typed(character, policy_blocked);
         }
 
         if actions.is_empty() {
@@ -1713,6 +1893,7 @@ replacement = "Incident {{field:hostname}}"
                             self.cursor += 1;
                         }
                     }
+                    IbusAction::UpdatePreedit(_) => {}
                 }
             }
         }
@@ -2912,5 +3093,269 @@ timeout_ms = 1000
 
         assert!(Arc::ptr_eq(first.engine.validated_config(), &validated));
         assert!(Arc::ptr_eq(second.engine.validated_config(), &validated));
+    }
+}
+
+#[cfg(test)]
+mod terminal_preedit_tests {
+    use super::*;
+    use wayexpand_core::{Config, ExpansionEngine};
+
+    const SHIFT_MASK: u32 = 1;
+    const CONTROL_MASK: u32 = 1 << 2;
+    /// What GNOME's input method reports for a VTE terminal.
+    const GNOME_TERMINAL_CAPS: u32 = 9;
+    /// What GTK's IBus module reports for a VTE terminal.
+    const GTK_TERMINAL_CAPS: u32 = 41;
+
+    /// A terminal as IBus sees it: no surrounding text, keys the engine does
+    /// not handle go to the child as bytes, and preedit is drawn but not sent
+    /// until committed. A reset commits commit-mode preedit, as GTK and
+    /// GNOME Shell do.
+    #[derive(Default)]
+    struct Terminal {
+        sent: String,
+        preedit: String,
+    }
+
+    impl Terminal {
+        fn key(&mut self, adapter: &mut IbusEngineAdapter, keyval: u32, state: u32) {
+            let result = adapter.process_key_event(keyval, 0, state);
+            // Signals arrive before the method reply that lets a key through.
+            for action in &result.actions {
+                match action {
+                    IbusAction::CommitText(text) => self.sent.push_str(text.as_str()),
+                    IbusAction::UpdatePreedit(text) => self.preedit = text.as_str().to_owned(),
+                    IbusAction::DeleteSurroundingText { .. } => {
+                        panic!("a terminal cannot delete surrounding text")
+                    }
+                }
+            }
+            if result.handled {
+                adapter.output_succeeded();
+            } else if state & IBUS_RELEASE_MASK == 0 && !is_modifier_only_key(keyval) {
+                match keyval {
+                    xkeysym::key::BackSpace => self.sent.push('\x7f'),
+                    xkeysym::key::Return => self.sent.push('\r'),
+                    _ => {
+                        if state & CONTROL_MASK != 0 {
+                            self.sent.push('^');
+                        } else if let Some(character) = keysym_to_char(keyval) {
+                            self.sent.push(character);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn type_text(&mut self, adapter: &mut IbusEngineAdapter, text: &str) {
+            for character in text.chars() {
+                self.key(adapter, character as u32, 0);
+            }
+        }
+
+        fn reset(&mut self, adapter: &mut IbusEngineAdapter) {
+            self.sent.push_str(&std::mem::take(&mut self.preedit));
+            adapter.reset();
+        }
+    }
+
+    fn terminal_adapter(toml: &str, capabilities: u32) -> IbusEngineAdapter {
+        let config = Config::parse(toml).unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config).unwrap());
+        adapter
+            .engine
+            .set_compatibility_mode(wayexpand_core::CompatibilityMode::TrackedFocus);
+        adapter.focus_in();
+        adapter.set_capabilities(capabilities);
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+        adapter
+    }
+
+    const ENABLED: &str = r#"[settings]
+ibus_terminal_preedit = true
+
+[[expansion]]
+trigger = ":sig"
+replacement = "Best, Sam!"
+
+[[expansion]]
+trigger = ";;hello"
+replacement = "Hello there"
+"#;
+
+    #[test]
+    fn off_by_default_a_terminal_gets_the_trigger_unchanged() {
+        let mut adapter = terminal_adapter(
+            "[[expansion]]\ntrigger = \":sig\"\nreplacement = \"text\"\n",
+            GNOME_TERMINAL_CAPS,
+        );
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "ls :sig");
+        assert_eq!(terminal.sent, "ls :sig");
+        assert!(terminal.preedit.is_empty());
+    }
+
+    #[test]
+    fn a_trigger_is_held_then_replaced_without_reaching_the_terminal() {
+        for capabilities in [GNOME_TERMINAL_CAPS, GTK_TERMINAL_CAPS] {
+            let mut adapter = terminal_adapter(ENABLED, capabilities);
+            let mut terminal = Terminal::default();
+            terminal.type_text(&mut adapter, "ls :si");
+            assert_eq!(terminal.sent, "ls ");
+            assert_eq!(terminal.preedit, ":si");
+            terminal.type_text(&mut adapter, "g");
+            assert_eq!(terminal.sent, "ls Best, Sam!");
+            assert!(terminal.preedit.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_prefix_that_does_not_become_a_trigger_is_sent_unchanged() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":six :");
+        assert_eq!(terminal.sent, ":six ");
+        assert_eq!(terminal.preedit, ":");
+    }
+
+    #[test]
+    fn overlapping_prefixes_hold_only_the_part_that_can_still_match() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ";;;hel");
+        assert_eq!(terminal.sent, ";");
+        assert_eq!(terminal.preedit, ";;hel");
+        terminal.type_text(&mut adapter, "lo");
+        assert_eq!(terminal.sent, ";Hello there");
+    }
+
+    #[test]
+    fn backspace_edits_the_held_text_and_otherwise_reaches_the_terminal() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "a:sx");
+        assert_eq!(terminal.sent, "a:sx");
+        terminal.type_text(&mut adapter, ":s");
+        terminal.key(&mut adapter, xkeysym::key::BackSpace, 0);
+        assert_eq!(terminal.preedit, ":");
+        terminal.key(&mut adapter, xkeysym::key::BackSpace, 0);
+        assert!(terminal.preedit.is_empty());
+        terminal.key(&mut adapter, xkeysym::key::BackSpace, 0);
+        assert_eq!(terminal.sent, "a:sx\x7f");
+        // Text that already reached the terminal is never deleted, so a
+        // trigger completed over it is refused.
+        terminal.type_text(&mut adapter, ":sx");
+        terminal.key(&mut adapter, xkeysym::key::BackSpace, 0);
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(terminal.sent, "a:sx\x7f:sx\x7fig");
+        // A correction made while the text is held still matches.
+        terminal.type_text(&mut adapter, " :sx");
+        terminal.key(&mut adapter, xkeysym::key::BackSpace, 0);
+        assert_eq!(terminal.preedit, "");
+        terminal.type_text(&mut adapter, " :si");
+        terminal.key(&mut adapter, xkeysym::key::BackSpace, 0);
+        assert_eq!(terminal.preedit, ":s");
+        terminal.type_text(&mut adapter, "ig");
+        assert!(
+            terminal.sent.ends_with(" :sx\x7f Best, Sam!"),
+            "{:?}",
+            terminal.sent
+        );
+    }
+
+    #[test]
+    fn enter_and_shortcuts_release_held_text_before_the_key() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":si");
+        terminal.key(&mut adapter, xkeysym::key::Return, 0);
+        assert_eq!(terminal.sent, ":si\r");
+        assert!(terminal.preedit.is_empty());
+        terminal.type_text(&mut adapter, ":s");
+        terminal.key(&mut adapter, 'c' as u32, CONTROL_MASK);
+        assert_eq!(terminal.sent, ":si\r:s^");
+        // Nothing held across the shortcut can complete a trigger.
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(terminal.sent, ":si\r:s^ig");
+    }
+
+    #[test]
+    fn a_modifier_press_keeps_the_text_held() {
+        let mut adapter = terminal_adapter(
+            "[settings]\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = \":Sig\"\nreplacement = \"x\"\n",
+            GNOME_TERMINAL_CAPS,
+        );
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":");
+        terminal.key(&mut adapter, xkeysym::key::Shift_L, 0);
+        terminal.key(&mut adapter, 'S' as u32, SHIFT_MASK);
+        terminal.key(&mut adapter, xkeysym::key::Shift_L, IBUS_RELEASE_MASK);
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(terminal.sent, "x");
+    }
+
+    #[test]
+    fn a_reset_leaves_held_text_to_the_client_and_matching_restarts() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":s");
+        terminal.reset(&mut adapter);
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(terminal.sent, ":sig");
+        assert!(terminal.preedit.is_empty());
+    }
+
+    #[test]
+    fn word_boundary_triggers_expand_on_their_boundary() {
+        let mut adapter = terminal_adapter(
+            "[settings]\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = \"sig\"\nreplacement = \"Sam\"\nmatch_mode = \"word-boundary\"\n",
+            GNOME_TERMINAL_CAPS,
+        );
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "a sig ");
+        assert_eq!(terminal.sent, "a Sam ");
+        terminal.type_text(&mut adapter, "sigs ");
+        assert_eq!(terminal.sent, "a Sam sigs ");
+    }
+
+    #[test]
+    fn line_breaks_need_the_multiline_opt_in() {
+        let toml = |allow: bool| {
+            format!(
+                "[settings]\nibus_terminal_preedit = true\nterminal_paste_allow_multiline_typing = {allow}\n[[expansion]]\ntrigger = \":sig\"\nreplacement = \"a\\nb\"\n"
+            )
+        };
+        let mut adapter = terminal_adapter(&toml(false), GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":sig");
+        assert_eq!(terminal.sent, ":sig");
+        assert!(terminal.preedit.is_empty());
+
+        let mut adapter = terminal_adapter(&toml(true), GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":sig");
+        assert_eq!(terminal.sent, "a\nb");
+    }
+
+    #[test]
+    fn other_fields_keep_the_surrounding_text_rules() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        adapter.set_content_type(0, 0);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":sig");
+        assert_eq!(terminal.sent, ":sig");
+        assert!(terminal.preedit.is_empty());
+    }
+
+    #[test]
+    fn password_fields_are_never_held() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        // IBUS_INPUT_PURPOSE_PASSWORD.
+        adapter.set_content_type(8, 0);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":sig");
+        assert_eq!(terminal.sent, ":sig");
+        assert!(terminal.preedit.is_empty());
     }
 }
