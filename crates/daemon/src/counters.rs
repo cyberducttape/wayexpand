@@ -51,6 +51,7 @@ fn disconnect_reason(code: u8) -> &'static str {
         3 => "connect_failed",
         4 => "output_transaction_failed",
         5 => "route_state_stale",
+        6 => "input_method_unavailable",
         _ => "none",
     }
 }
@@ -125,6 +126,7 @@ fn reason_code(reason: &str) -> u8 {
         "connect_failed" => 3,
         "output_transaction_failed" => 4,
         "route_state_stale" => 5,
+        "input_method_unavailable" => 6,
         _ => 0,
     }
 }
