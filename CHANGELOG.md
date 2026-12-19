@@ -13,6 +13,50 @@ All notable changes to WayExpand are documented here.
 - The daemon no longer rebuilds its full status up to every 2 ms while
   non-atomic output is pending; after the first pending turn it refreshes
   at the ordinary once-a-second cadence.
+- IBus can expand in terminals (experimental, opt-in): with
+  `ibus_terminal_preedit = true`, a field that reports the terminal input
+  purpose (Ptyxis, GNOME Terminal and other VTE terminals) holds a possible
+  trigger as preedit and commits the replacement instead of deleting text the
+  terminal never reports. Command and cursor-placing snippets are refused
+  there; line breaks also need `terminal_paste_allow_multiline_typing`. The
+  GNOME acceptance test checks it in a VTE terminal through both of GTK's
+  input paths. `wayexpand ibus status` no longer suggests the refused
+  `--terminals` route.
+- `scripts/test-wayfire-e2e.sh` and `scripts/test-cosmic-e2e.sh` accept
+  `E2E_HEADLESS=1`, so they run without a GPU or a desktop session (COSMIC
+  nests in a private headless Weston). COSMIC's simulated-capture run now
+  checks that keystroke output is refused while the focused surface cannot be
+  identified, instead of waiting for a route that is blocked by design.
+- Editor and coding-agent support (SE-007): `wayexpand schema --json-schema`
+  prints a JSON Schema for `expansions.toml` (also shipped as
+  `schemas/wayexpand-config.schema.json` and installed under
+  `/usr/share/wayexpand/schemas/`), and tests keep it identical to the
+  fields and enum values the parser accepts. `wayexpand agent-skill [--install
+  DIR]` prints or installs a `SKILL.md` that teaches agents to edit,
+  validate, import and diagnose snippets without typing text or running
+  snippet commands. `wayexpand schema` now lists every settings field; its
+  old list had fallen behind.
+- Snippet groups (SE-006): snippets take a `group`, and `wayexpand group
+  list|enable|disable|toggle` switches a whole group via
+  `settings.disabled_groups`, independent of profiles. Switched-off snippets
+  keep their own `enabled` state, are left out of the matcher and of
+  `{{snippet:...}}` includes, and `wayexpand explain` names the group.
+  Triggers stay unique across groups, so enabling one can never invalidate
+  the library, and content packs cannot switch groups off. The GUI editor
+  has a Group field.
+- Regex triggers: with `match_mode = "regex"`, the trigger is a regular
+  expression matched against the end of what was typed, and its named
+  groups fill `{{capture:NAME}}` in the replacement (SE-005). Matching is
+  linear-time and runs only when no literal trigger completes; a match that
+  may begin in evicted text, or that several regex triggers share, fails
+  closed. Patterns are bounded (64 per
+  library, 512 bytes, 256 KiB compiled), and regex snippets stay static: no
+  aliases, case propagation, commands or forms. The GUI editor, the TUI and
+  `wayexpand set-mode` know the new mode.
+- Date variables take an IANA time zone: `{{datetime@America/Denver}}`,
+  `{{time+1d@Asia/Tokyo}}`, `{{date@Europe/Berlin:%H:%M}}` (SE-009). Zones
+  come from the system tz database (`tzdata`, now a recommended package and a
+  build dependency for the tests); an unknown zone is a validation error.
 - Compositor detection checks the Sway, Hyprland, niri and miracle-wm IPC
   sockets, and a GNOME or KDE desktop name, against the process serving this
   session's Wayland display (WX-1218-02). An endpoint or label shown to
@@ -42,6 +86,10 @@ All notable changes to WayExpand are documented here.
   The new status counter `evdev_stale_key_events_total` (status schema 46)
   and `wayexpand debug` report them. Keyboards that refuse the clock are not
   judged.
+- Date variables take an IANA time zone: `{{datetime@America/Denver}}`,
+  `{{time+1d@Asia/Tokyo}}`, `{{date@Europe/Berlin:%H:%M}}` (SE-009). Zones
+  come from the system tz database (`tzdata`, now a recommended package and a
+  build dependency for the tests); an unknown zone is a validation error.
 - Compositor detection asks which process serves the session's Wayland
   display (the socket's kernel peer credentials) before trusting another
   compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc

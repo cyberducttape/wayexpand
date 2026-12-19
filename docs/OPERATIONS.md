@@ -269,11 +269,63 @@ so a trigger followed by a letter cannot flash-expand and become part of a
 larger word. Boundary checks are Unicode-aware and treat letters, numbers, and
 `_` as word characters.
 
+With `match_mode = "regex"` the trigger is a regular expression, matched
+against the end of what was typed. Named groups become `{{capture:NAME}}`:
+
+```toml
+[[expansion]]
+trigger = ':issue(?P<number>\d+)\.'
+match_mode = "regex"
+replacement = "https://github.com/example/project/issues/{{capture:number}}"
+```
+
+Typing `:issue42.` replaces those nine characters with the link. The rules:
+
+- A regex trigger fires as soon as it matches. A literal trigger that
+  completes on the same keystroke wins; one still waiting for a longer
+  trigger or a word boundary does not hold it back.
+- The pattern sees only the typing buffer (`max_buffer_chars`), which focus
+  changes, cursor keys and resets clear. A match that would begin at the
+  oldest retained character after older text was dropped is refused, as for
+  word-boundary triggers. `^` means the start of that buffer, not of a line.
+- Syntax is the Rust `regex` crate's. It has no backreferences or
+  lookaround and runs in linear time, so no pattern can stall typing.
+  Patterns that can match empty text, are longer than 512 bytes, or compile
+  to more than 256 KiB are refused, and a library may enable at most 64.
+- Regex triggers take no aliases, `propagate_case`, commands or forms.
+  `app_filter` applies as usual. If more than one regex trigger that may
+  fire in the focused application matches, none fires: file order is not
+  kept when layers and packs merge, so it cannot break the tie.
+- A template that names a group the pattern lacks, or uses `{{capture:...}}`
+  in a snippet without a regex trigger, fails validation.
+
 Available values are `{{date}}`, `{{time}}`, `{{datetime}}` (UTC),
 `{{local_date}}`, `{{local_time}}`, `{{local_datetime}}` (system time zone), `{{username}}`,
 `{{hostname}}`, `{{unix_timestamp}}`, `{{newline}}`, and `{{tab}}`. Unknown
 variables make validation fail before a configuration reload is activated.
 Template values are rendered only when an expansion matches.
+
+### Snippet groups
+
+Give snippets a `group` to switch them on and off together, independent of
+profiles:
+
+```toml
+[[expansion]]
+trigger = ";addr"
+replacement = "Example Corp, 1 Main Street"
+group = "work"
+```
+
+`wayexpand group list` shows each group and whether it is on.
+`wayexpand group disable work`, `enable` and `toggle` edit
+`settings.disabled_groups` in place and keep the file's formatting; a
+running daemon picks the change up like any other edit. A switched-off
+group's snippets keep their own `enabled` value, do not expand, and cannot
+be included with `{{snippet:...}}`, and `wayexpand explain` names the group.
+Triggers must stay unique across all groups, so switching a group on can
+never make the library invalid. Packs may put their snippets in groups, but
+only your own files can switch groups off.
 
 ### Generate-only scripts
 
@@ -303,6 +355,28 @@ Form fields can also be provided with `--set unit=nginx.service` or filled in
 interactively. Generated files use restrictive permissions and are not run by
 WayExpand. Running or piping the output to an interpreter remains an explicit
 operator action. The GUI snippet editor has the same Generate only option.
+
+### Editor completion and coding agents
+
+`wayexpand schema --json-schema` prints a JSON Schema (draft 2020-12) for
+`expansions.toml`, covering every field, enum value and limit. A test keeps
+it identical to what the configuration parser accepts. Taplo and Even Better
+TOML pick it up from a first line such as
+
+```toml
+#:schema /usr/share/wayexpand/schemas/wayexpand-config.schema.json
+```
+
+(the Debian, RPM and Arch packages install that file; the published copy is
+`schemas/wayexpand-config.schema.json` in the repository).
+
+`wayexpand agent-skill` prints a `SKILL.md` that teaches coding agents to
+create, validate, import and diagnose snippets. It tells them never to type
+text into other applications, never to run snippet commands (and that
+`test` and `preview` would), and to leave the service alone.
+`wayexpand agent-skill --install DIR` writes it to `DIR/wayexpand/SKILL.md`
+for an agent that loads skills from `DIR`. It refuses to replace an existing
+file without `--force`.
 
 ### Command-backed snippets
 

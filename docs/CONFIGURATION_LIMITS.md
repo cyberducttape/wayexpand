@@ -15,6 +15,7 @@ page and the associated tests together.
 | Trigger length | 128 Unicode scalar values |
 | Aliases per expansion | 32 (each follows the trigger length limit) |
 | Effective triggers (after case and Unicode-normalization variants) | 100,000 triggers, 1,000,000 scalar values |
+| Regex triggers (`match_mode = "regex"`) | 64 enabled, 512 bytes and 256 KiB compiled each |
 | Replacement size | 1 MiB |
 | Description length | 512 Unicode scalar values |
 | Tags per expansion | 32 |
@@ -23,6 +24,8 @@ page and the associated tests together.
 | App-filter length | 256 Unicode scalar values |
 | Template `env:` allowlist | 32 names |
 | Category length | 64 Unicode scalar values |
+| Group name length | 64 Unicode scalar values (no control characters or surrounding spaces) |
+| `disabled_groups` entries | 256 |
 | Command arguments | 32 |
 | Command program length | 256 Unicode scalar values |
 | Command argument length | 1,024 Unicode scalar values each |

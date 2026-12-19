@@ -53,6 +53,19 @@ safe to recommend for everyday desktop use.
 - [ ] Test GTK, Electron, Firefox, Chromium, terminals, password fields, focus
       changes, and compositor/session restart.
 - [ ] Document whether the result is certified, experimental, or unsupported.
+- [x] Terminal expansion through IBus alone, instead of the refused
+      IBus+evdev handoff: opt-in `ibus_terminal_preedit` holds a possible
+      trigger as preedit in terminal-purpose fields and commits the
+      replacement, so nothing is deleted (see BACKENDS.md, "IBus in
+      terminals"). The `gnome-e2e` VTE cases check it through GTK's IBus
+      module and GNOME's input method. The stand-in probe engine showed why
+      deleting does not work there: forwarded BackSpaces were lost through
+      GTK's IBus module, reordered with `CommitText` through GNOME's input
+      method, and forwarded keys ignore the Shift state, so a replacement
+      cannot be typed as keys either.
+- [ ] Confirm terminal preedit on other GNOME Shell versions (CI's Ubuntu
+      jobs lack the VTE introspection data), in non-VTE terminals, and that
+      held preedit is committed, not dropped, when focus moves.
 
 ### 3. Sway and Hyprland certification
 

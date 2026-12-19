@@ -10,6 +10,11 @@ The fixtures are exercised by `wayexpand pack test`, run alongside
 validation. The catalog is local and works offline. Install only the libraries
 you want.
 
+A pack may put its snippets in a `group` (for example the pack's name), so
+users can switch them off with `wayexpand group disable NAME` without
+uninstalling the pack. A pack cannot switch groups off itself:
+`settings.disabled_groups` from a pack layer is ignored.
+
 ## Authoring and CI checks
 
 Run the same checks locally and in a Git hook or CI job:

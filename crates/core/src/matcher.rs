@@ -218,6 +218,14 @@ impl Matcher {
         Some(node)
     }
 
+    /// Whether `text` is the start of (or all of) some configured trigger.
+    pub fn is_trigger_prefix<I>(&self, text: I) -> bool
+    where
+        I: IntoIterator<Item = char>,
+    {
+        self.forward_node(text).is_some()
+    }
+
     /// Whether some configured trigger extends `trigger` with `next`.
     pub fn can_continue<I>(&self, trigger: I, next: char) -> bool
     where
@@ -315,6 +323,9 @@ mod tests {
         assert!(!matcher.can_continue(":a".chars(), 'x'));
         // A complete trigger that nothing extends.
         assert!(!matcher.has_continuation(":address".chars()));
+        assert!(matcher.is_trigger_prefix(":".chars()));
+        assert!(matcher.is_trigger_prefix(":address".chars()));
+        assert!(!matcher.is_trigger_prefix(":ax".chars()));
         // A prefix that leaves the trie entirely answers no rather than
         // reporting the root's children.
         assert!(!matcher.has_continuation("nope".chars()));

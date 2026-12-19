@@ -1523,6 +1523,7 @@ fn malformed_config_is_an_error() {
 fn engine_rejects_manually_constructed_invalid_config() {
     let config = Config {
         expansion: vec![crate::ExpansionConfig {
+            group: String::new(),
             id: crate::ExpansionConfig::new_id(),
             trigger: String::new(),
             replacement: "value".into(),
@@ -8073,4 +8074,340 @@ fn engines_from_one_validated_generation_share_matcher_but_not_input_state() {
     first.process(InputEvent::TextChar('x'));
     assert!(first.buffer.iter().copied().eq(['x']));
     assert!(second.buffer.is_empty());
+}
+
+#[test]
+fn switched_off_groups_do_not_expand_and_switch_back_on() {
+    let library = |disabled: &str| {
+        Config::parse(&format!(
+            r#"
+        [settings]
+        disabled_groups = [{disabled}]
+
+        [[expansion]]
+        trigger = ";addr"
+        replacement = "Work address"
+        group = "work"
+
+        [[expansion]]
+        trigger = ";x"
+        replacement = "ungrouped"
+    "#
+        ))
+        .unwrap()
+    };
+    let config = library("\"work\"");
+    assert!(!config.group_enabled("work"));
+    assert!(config.group_enabled(""));
+    assert_eq!(config.groups(), vec![("work".to_owned(), 1)]);
+    // Not includable while off, either.
+    assert!(!config.includable_snippets().contains_key(";addr"));
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    assert!(type_text(&mut engine, ";addr").is_empty());
+    assert_eq!(type_text(&mut engine, " ;x")[0].insert, "ungrouped");
+    let explanation = engine.explain(";addr", "unknown");
+    assert!(explanation
+        .checks
+        .iter()
+        .any(|check| check.name == "group" && check.status == CheckStatus::Fail));
+
+    let mut engine = ExpansionEngine::new(library("")).unwrap();
+    assert_eq!(type_text(&mut engine, ";addr")[0].insert, "Work address");
+}
+
+#[test]
+fn triggers_stay_unique_across_groups() {
+    // Switching a group on must never be able to make a library invalid.
+    let error = Config::parse(
+        r#"
+        [settings]
+        disabled_groups = ["home"]
+        [[expansion]]
+        trigger = ";addr"
+        replacement = "Work"
+        group = "work"
+        [[expansion]]
+        trigger = ";addr"
+        replacement = "Home"
+        group = "home"
+    "#,
+    )
+    .unwrap_err();
+    assert!(matches!(error, ConfigError::DuplicateTrigger { .. }));
+}
+
+#[test]
+fn group_names_are_validated() {
+    for (body, expect_group_error) in [
+        (
+            "[[expansion]]\ntrigger = ';a'\nreplacement = 'x'\ngroup = ' work'\n",
+            true,
+        ),
+        (
+            "[[expansion]]\ntrigger = ';a'\nreplacement = 'x'\ngroup = \"a\\tb\"\n",
+            true,
+        ),
+        (
+            &format!(
+                "[[expansion]]\ntrigger = ';a'\nreplacement = 'x'\ngroup = '{}'\n",
+                "g".repeat(crate::limits::MAX_GROUP_CHARS + 1)
+            ),
+            true,
+        ),
+        ("[settings]\ndisabled_groups = ['']\n", false),
+        ("[settings]\ndisabled_groups = [\"a\\nb\"]\n", false),
+    ] {
+        let error = Config::parse(body).unwrap_err();
+        if expect_group_error {
+            assert!(
+                matches!(error, ConfigError::InvalidGroup { .. }),
+                "{body}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, ConfigError::InvalidDisabledGroups),
+                "{body}: {error:?}"
+            );
+        }
+    }
+    let too_many: Vec<String> = (0..=crate::limits::MAX_DISABLED_GROUPS)
+        .map(|index| format!("'g{index}'"))
+        .collect();
+    assert!(matches!(
+        Config::parse(&format!(
+            "[settings]\ndisabled_groups = [{}]\n",
+            too_many.join(",")
+        )),
+        Err(ConfigError::InvalidDisabledGroups)
+    ));
+}
+
+fn regex_engine(extra: &str) -> ExpansionEngine {
+    ExpansionEngine::new(
+        Config::parse(&format!(
+            r#"
+        {extra}
+        [[expansion]]
+        trigger = ':add(?P<a>\d+)\+(?P<b>\d+)='
+        match_mode = "regex"
+        replacement = "{{{{capture:a}}}} plus {{{{capture:b}}}}"
+    "#
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn regex_triggers_fire_on_match_with_their_captures() {
+    let mut engine = regex_engine("");
+    let results = type_text(&mut engine, "see :add12+30=");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].matched_text, ":add12+30=");
+    assert_eq!(results[0].insert, "12 plus 30");
+    // Captured text is wiped once the replacement has rendered, and the
+    // buffer is consumed so the trigger cannot fire twice.
+    assert!(engine.regex_captures.is_empty());
+    assert!(type_text(&mut engine, "x").is_empty());
+}
+
+#[test]
+fn regex_triggers_render_captures_on_the_deferred_path() {
+    let mut engine = regex_engine("");
+    let pending: Vec<_> = ":add1+2="
+        .chars()
+        .flat_map(|character| engine.process_deferred_char(character))
+        .collect();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].matched_text, ":add1+2=");
+    assert_eq!(pending[0].template_text, "1 plus 2");
+    assert!(engine.regex_captures.is_empty());
+}
+
+#[test]
+fn literal_triggers_win_and_a_waiting_literal_does_not_block_a_regex() {
+    let mut engine = regex_engine(
+        r#"
+        [[expansion]]
+        trigger = ":add1+2="
+        replacement = "literal"
+
+        [[expansion]]
+        trigger = "+3="
+        replacement = "pending literal"
+        match_mode = "word-boundary"
+    "#,
+    );
+    assert_eq!(type_text(&mut engine, ":add1+2=")[0].insert, "literal");
+    // `+3=` waits for a word boundary; the regex matches now and fires.
+    assert_eq!(type_text(&mut engine, " :add1+3=")[0].insert, "1 plus 3");
+}
+
+#[test]
+fn regex_matches_that_may_begin_in_evicted_text_fail_closed() {
+    let mut engine = ExpansionEngine::new(
+        Config::parse(
+            r#"
+        [settings]
+        max_buffer_chars = 4
+        [[expansion]]
+        trigger = 'x+y'
+        match_mode = "regex"
+        replacement = "matched"
+    "#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // The buffer holds "xxxy", but more x's were typed before it.
+    assert!(type_text(&mut engine, "xxxxxy").is_empty());
+    // A match that starts inside the buffer is fine.
+    assert_eq!(type_text(&mut engine, " xy")[0].matched_text, "xy");
+}
+
+#[test]
+fn regex_triggers_respect_app_filters_and_fail_closed_without_a_window() {
+    let mut engine = ExpansionEngine::new(
+        Config::parse(
+            r##"
+        [[expansion]]
+        trigger = ':n(?P<n>\d)'
+        match_mode = "regex"
+        replacement = "#{{capture:n}}"
+        app_filter = ["org.example.editor"]
+    "##,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(type_text(&mut engine, ":n1").is_empty());
+    engine.process(InputEvent::WindowChanged(Some(WindowContext {
+        app_id: Some("org.example.editor".into()),
+        title: None,
+        instance_id: None,
+    })));
+    assert_eq!(type_text(&mut engine, ":n2")[0].insert, "#2");
+}
+
+#[test]
+fn regex_trigger_configurations_are_validated() {
+    let invalid = |body: &str| {
+        Config::parse(&format!("[[expansion]]\nmatch_mode = \"regex\"\n{body}\n")).unwrap_err()
+    };
+    for (body, reason) in [
+        (
+            "trigger = ':a\\d'\nreplacement = 'x'\naliases = [':b']",
+            "regex triggers take no aliases",
+        ),
+        (
+            "trigger = ':a\\d'\nreplacement = 'x'\npropagate_case = true",
+            "regex triggers do not support propagate_case",
+        ),
+        (
+            "trigger = ':a\\d'\nreplacement = 'x'\n[expansion.command]\nprogram = '/bin/true'",
+            "regex triggers cannot run commands",
+        ),
+        (
+            "trigger = ':a\\d'\nreplacement = '{{field:Name}}'",
+            "regex triggers cannot open forms",
+        ),
+        (
+            "trigger = 'a*'\nreplacement = 'x'",
+            "pattern can match empty text",
+        ),
+        (
+            "trigger = ':a('\nreplacement = 'x'",
+            "pattern is not a valid regular expression",
+        ),
+    ] {
+        match invalid(body) {
+            ConfigError::InvalidRegexTrigger { reason: got, .. } => assert_eq!(got, reason),
+            other => panic!("{body}: {other:?}"),
+        }
+    }
+    assert!(matches!(
+        invalid("trigger = ':a(?P<n>\\d)'\nreplacement = '{{capture:m}}'"),
+        ConfigError::InvalidTemplate {
+            source: crate::TemplateError::UnknownCapture { .. },
+            ..
+        }
+    ));
+    // Captures exist only for regex triggers.
+    assert!(matches!(
+        Config::parse("[[expansion]]\ntrigger = ':a'\nreplacement = '{{capture:n}}'\n")
+            .unwrap_err(),
+        ConfigError::InvalidTemplate {
+            source: crate::TemplateError::UnknownCapture { .. },
+            ..
+        }
+    ));
+    // A safe summary never echoes the pattern.
+    let error = invalid("trigger = 'secret-pattern('\nreplacement = 'x'");
+    assert!(!error.safe_summary().contains("secret-pattern"));
+
+    let too_many: String = (0..=crate::limits::MAX_REGEX_TRIGGERS)
+        .map(|index| {
+            format!(
+                "[[expansion]]\ntrigger = ':r{index}\\d'\nmatch_mode = \"regex\"\nreplacement = 'x'\n"
+            )
+        })
+        .collect();
+    assert!(matches!(
+        Config::parse(&too_many).unwrap_err(),
+        ConfigError::TooManyRegexTriggers { .. }
+    ));
+}
+
+#[test]
+fn regex_triggers_are_not_includable_or_literal() {
+    let config = Config::parse(
+        r#"
+        [[expansion]]
+        trigger = ':x\d'
+        match_mode = "regex"
+        replacement = "regex"
+    "#,
+    )
+    .unwrap();
+    assert!(config.includable_snippets().is_empty());
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    // The pattern's own text is not a literal trigger.
+    assert!(type_text(&mut engine, ":x\\d ").is_empty());
+}
+
+#[test]
+fn regex_matches_shared_by_two_triggers_fail_closed() {
+    let mut engine = regex_engine(
+        r#"
+        [[expansion]]
+        trigger = ':add\d+\+3='
+        match_mode = "regex"
+        replacement = "rival"
+    "#,
+    );
+    assert!(type_text(&mut engine, ":add1+3=").is_empty());
+    assert!(engine.regex_captures.is_empty());
+    assert_eq!(type_text(&mut engine, " :add1+4=")[0].insert, "1 plus 4");
+}
+
+#[test]
+fn regex_triggers_in_switched_off_groups_do_not_expand() {
+    let library = |disabled: &str| {
+        Config::parse(&format!(
+            r##"
+        [settings]
+        disabled_groups = [{disabled}]
+        [[expansion]]
+        trigger = ':n(?P<n>\d)'
+        match_mode = "regex"
+        replacement = "#{{{{capture:n}}}}"
+        group = "work"
+    "##
+        ))
+        .unwrap()
+    };
+    let mut engine = ExpansionEngine::new(library("\"work\"")).unwrap();
+    assert!(type_text(&mut engine, ":n1").is_empty());
+    let mut engine = ExpansionEngine::new(library("")).unwrap();
+    assert_eq!(type_text(&mut engine, ":n2")[0].insert, "#2");
 }

@@ -179,6 +179,8 @@ fn render_preserving_source_unvalidated(
         terminal_paste_allow_clipboard_loss,
         terminal_paste_allow_multiline_typing,
         refusal_notifications,
+        ibus_terminal_preedit,
+        disabled_groups,
     );
 
     Ok(document)
@@ -289,6 +291,7 @@ fn patch_expansion_table(
         description,
         tags,
         category,
+        group,
         app_filter,
         match_mode,
         command,
