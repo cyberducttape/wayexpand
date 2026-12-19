@@ -25,6 +25,11 @@ const authorizationSource = readFileSync(
 test('subscription requires the current user and an installed executable path', () => {
     assert.equal(isAuthorizedTrackerClient(1000, 1000, '/usr/bin/wayexpand-daemon'), true);
     assert.equal(isAuthorizedTrackerClient(1000, 1000, '/usr/libexec/wayexpand/wayexpand-ibus'), true);
+    // The settings app reads the active input source for its GNOME checks.
+    assert.equal(isAuthorizedTrackerClient(1000, 1000, '/usr/bin/wayexpand-gui'), true);
+    assert.equal(isAuthorizedTrackerClient(1000, 1000,
+        '/home/alice/.local/lib/wayexpand/1.2.3-abc123/bin/wayexpand-gui', '/home/alice'), true);
+    assert.equal(isAuthorizedTrackerClient(1000, 1000, '/tmp/wayexpand-gui'), false);
     // GJS exposes get_user_id() as a string; D-Bus uint32 unpacks as number.
     assert.equal(isAuthorizedTrackerClient(1000, '1000', '/usr/bin/wayexpand-daemon'), true);
     assert.equal(isAuthorizedTrackerClient('1000', 1000, '/usr/bin/wayexpand-daemon'), true);

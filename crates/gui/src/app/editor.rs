@@ -422,7 +422,10 @@ impl GuiApp {
             }
         };
         let mut toggle_advanced = false;
-        let daemon_capabilities = self.daemon_capabilities.clone();
+        let daemon_capabilities = self
+            .daemon_capabilities
+            .clone()
+            .filter(|_| !self.control_only_service());
         // The pane itself is the surface: a card inside the pane inside the
         // window added a frame without adding meaning.
         egui::Frame::new()
