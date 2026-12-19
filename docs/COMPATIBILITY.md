@@ -216,6 +216,18 @@ out. Forms require a verified replacement route at runtime.
 
 ---
 
+### `wayexpand group list --json [config]`
+
+`{"schema": 1, "config": PATH, "groups": [{"name", "snippets", "enabled"}]}`.
+Groups appear in first-use order, followed by switched-off groups that no
+snippet uses (with `snippets: 0`). `group enable|disable|toggle NAME` edits
+`settings.disabled_groups` atomically, keeping the file's formatting, and
+refuses a name that is neither used nor listed.
+
+**Stability:** 🔒 **Stable** — fields may be added compatibly.
+
+---
+
 ### `wayexpand list --json [config]`
 
 Lists all configured expansions and hotkeys.
@@ -311,6 +323,12 @@ Searches expansions by trigger, description, and tags.
 Prints the stable, machine-readable TOML configuration shape for editor and
 authoring integrations. `schema_version` changes only when the top-level
 contract changes; `Config` remains authoritative for defaults and validation.
+`json_schema` names the published JSON Schema. Field lists come from that
+schema, which tests keep identical to the fields the parser accepts.
+
+With `--json-schema`, prints that JSON Schema (draft 2020-12) instead. It
+matches `schemas/wayexpand-config.schema.json`; new fields, enum values and
+descriptions may be added compatibly.
 
 **Stability:** 🔒 **Stable** — schema version and type/field names are stable;
 new fields may be added compatibly.
@@ -1246,6 +1264,11 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
 - `ExpansionConfig::match_mode` — expansion matching mode ("immediate", "word-boundary" or "regex", default "immediate")
 
 **New fields** (1.0.1+ and later 1.x releases):
+- `ExpansionConfig::group` (string, default empty, omitted when empty) and
+  `Settings::disabled_groups` (list of group names, default empty, omitted
+  when empty) — snippets in a listed group keep their own `enabled` value
+  but do not expand. Triggers stay unique across groups. Content packs cannot
+  set `disabled_groups`. Older readers reject both keys.
 - `Settings::usage_stats` (bool, default `true`, omitted when `true`) —
   record local usage statistics; see `wayexpand stats`.
 - `Settings::refusal_notifications` (bool, default `true`, omitted when

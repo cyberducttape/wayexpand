@@ -178,6 +178,25 @@ impl ExpansionEngine {
             explanation.push("enabled", CheckStatus::Fail, "snippet is disabled");
         }
 
+        if !expansion.group.is_empty() {
+            if self.config.group_enabled(&expansion.group) {
+                explanation.push(
+                    "group",
+                    CheckStatus::Pass,
+                    format!("group {} is on", expansion.group),
+                );
+            } else {
+                explanation.push(
+                    "group",
+                    CheckStatus::Fail,
+                    format!(
+                        "group {group} is switched off (wayexpand group enable {group})",
+                        group = expansion.group
+                    ),
+                );
+            }
+        }
+
         if expansion.delivery == crate::ExpansionDelivery::GenerateOnly {
             explanation.push(
                 "delivery",

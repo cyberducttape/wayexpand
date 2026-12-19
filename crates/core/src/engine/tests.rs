@@ -1523,6 +1523,7 @@ fn malformed_config_is_an_error() {
 fn engine_rejects_manually_constructed_invalid_config() {
     let config = Config {
         expansion: vec![crate::ExpansionConfig {
+            group: String::new(),
             id: crate::ExpansionConfig::new_id(),
             trigger: String::new(),
             replacement: "value".into(),
@@ -8075,6 +8076,112 @@ fn engines_from_one_validated_generation_share_matcher_but_not_input_state() {
     assert!(second.buffer.is_empty());
 }
 
+#[test]
+fn switched_off_groups_do_not_expand_and_switch_back_on() {
+    let library = |disabled: &str| {
+        Config::parse(&format!(
+            r#"
+        [settings]
+        disabled_groups = [{disabled}]
+
+        [[expansion]]
+        trigger = ";addr"
+        replacement = "Work address"
+        group = "work"
+
+        [[expansion]]
+        trigger = ";x"
+        replacement = "ungrouped"
+    "#
+        ))
+        .unwrap()
+    };
+    let config = library("\"work\"");
+    assert!(!config.group_enabled("work"));
+    assert!(config.group_enabled(""));
+    assert_eq!(config.groups(), vec![("work".to_owned(), 1)]);
+    // Not includable while off, either.
+    assert!(!config.includable_snippets().contains_key(";addr"));
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    assert!(type_text(&mut engine, ";addr").is_empty());
+    assert_eq!(type_text(&mut engine, " ;x")[0].insert, "ungrouped");
+    let explanation = engine.explain(";addr", "unknown");
+    assert!(explanation
+        .checks
+        .iter()
+        .any(|check| check.name == "group" && check.status == CheckStatus::Fail));
+
+    let mut engine = ExpansionEngine::new(library("")).unwrap();
+    assert_eq!(type_text(&mut engine, ";addr")[0].insert, "Work address");
+}
+
+#[test]
+fn triggers_stay_unique_across_groups() {
+    // Switching a group on must never be able to make a library invalid.
+    let error = Config::parse(
+        r#"
+        [settings]
+        disabled_groups = ["home"]
+        [[expansion]]
+        trigger = ";addr"
+        replacement = "Work"
+        group = "work"
+        [[expansion]]
+        trigger = ";addr"
+        replacement = "Home"
+        group = "home"
+    "#,
+    )
+    .unwrap_err();
+    assert!(matches!(error, ConfigError::DuplicateTrigger { .. }));
+}
+
+#[test]
+fn group_names_are_validated() {
+    for (body, expect_group_error) in [
+        (
+            "[[expansion]]\ntrigger = ';a'\nreplacement = 'x'\ngroup = ' work'\n",
+            true,
+        ),
+        (
+            "[[expansion]]\ntrigger = ';a'\nreplacement = 'x'\ngroup = \"a\\tb\"\n",
+            true,
+        ),
+        (
+            &format!(
+                "[[expansion]]\ntrigger = ';a'\nreplacement = 'x'\ngroup = '{}'\n",
+                "g".repeat(crate::limits::MAX_GROUP_CHARS + 1)
+            ),
+            true,
+        ),
+        ("[settings]\ndisabled_groups = ['']\n", false),
+        ("[settings]\ndisabled_groups = [\"a\\nb\"]\n", false),
+    ] {
+        let error = Config::parse(body).unwrap_err();
+        if expect_group_error {
+            assert!(
+                matches!(error, ConfigError::InvalidGroup { .. }),
+                "{body}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, ConfigError::InvalidDisabledGroups),
+                "{body}: {error:?}"
+            );
+        }
+    }
+    let too_many: Vec<String> = (0..=crate::limits::MAX_DISABLED_GROUPS)
+        .map(|index| format!("'g{index}'"))
+        .collect();
+    assert!(matches!(
+        Config::parse(&format!(
+            "[settings]\ndisabled_groups = [{}]\n",
+            too_many.join(",")
+        )),
+        Err(ConfigError::InvalidDisabledGroups)
+    ));
+}
+
 fn regex_engine(extra: &str) -> ExpansionEngine {
     ExpansionEngine::new(
         Config::parse(&format!(
@@ -8281,4 +8388,26 @@ fn regex_matches_shared_by_two_triggers_fail_closed() {
     assert!(type_text(&mut engine, ":add1+3=").is_empty());
     assert!(engine.regex_captures.is_empty());
     assert_eq!(type_text(&mut engine, " :add1+4=")[0].insert, "1 plus 4");
+}
+
+#[test]
+fn regex_triggers_in_switched_off_groups_do_not_expand() {
+    let library = |disabled: &str| {
+        Config::parse(&format!(
+            r##"
+        [settings]
+        disabled_groups = [{disabled}]
+        [[expansion]]
+        trigger = ':n(?P<n>\d)'
+        match_mode = "regex"
+        replacement = "#{{{{capture:n}}}}"
+        group = "work"
+    "##
+        ))
+        .unwrap()
+    };
+    let mut engine = ExpansionEngine::new(library("\"work\"")).unwrap();
+    assert!(type_text(&mut engine, ":n1").is_empty());
+    let mut engine = ExpansionEngine::new(library("")).unwrap();
+    assert_eq!(type_text(&mut engine, ":n2")[0].insert, "#2");
 }

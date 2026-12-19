@@ -15,6 +15,7 @@ pub(crate) mod health;
 pub(crate) mod ibus;
 pub(crate) mod import_add;
 pub(crate) mod install;
+pub(crate) mod json_schema;
 pub(crate) mod library;
 pub(crate) mod metrics;
 pub(crate) mod new;

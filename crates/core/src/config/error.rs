@@ -77,6 +77,10 @@ pub enum ConfigError {
     InvalidAppFilter { index: usize },
     #[error("expansion {index} has an invalid category")]
     InvalidCategory { index: usize },
+    #[error("expansion {index} has an invalid group name (at most 64 characters, no control characters)")]
+    InvalidGroup { index: usize },
+    #[error("settings.disabled_groups is invalid (at most 256 names of at most 64 characters, no control characters)")]
+    InvalidDisabledGroups,
     #[error("expansion {index} has an invalid output_file: {reason}")]
     InvalidOutputFile { index: usize, reason: &'static str },
     #[error("expansion {index} has an invalid regex trigger: {reason}")]
@@ -231,6 +235,8 @@ impl ConfigError {
             Self::InvalidCategory { index } => {
                 format!("expansion {index} has an invalid category")
             }
+            Self::InvalidGroup { index } => format!("expansion {index} has an invalid group name"),
+            Self::InvalidDisabledGroups => "settings.disabled_groups is invalid".into(),
             Self::InvalidOutputFile { index, reason } => {
                 format!("expansion {index} has an invalid output_file: {reason}")
             }

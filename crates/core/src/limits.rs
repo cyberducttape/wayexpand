@@ -29,6 +29,10 @@ pub const MAX_DESCRIPTION_CHARS: usize = 512;
 pub const MAX_TAGS: usize = 32;
 pub const MAX_TAG_CHARS: usize = 64;
 pub const MAX_CATEGORY_CHARS: usize = 64;
+/// Characters in a snippet group name.
+pub const MAX_GROUP_CHARS: usize = 64;
+/// Entries in `settings.disabled_groups`.
+pub const MAX_DISABLED_GROUPS: usize = 256;
 pub const MAX_APP_FILTERS: usize = 32;
 pub const MAX_APP_FILTER_CHARS: usize = 256;
 pub const MAX_PROCESS_EXECUTABLE_PATH_CHARS: usize = 4096;

@@ -232,6 +232,7 @@ pub enum SettingKey {
     TerminalPasteAllowClipboardLoss,
     TerminalPasteAllowMultilineTyping,
     RefusalNotifications,
+    DisabledGroups,
 }
 
 impl SettingKey {
@@ -256,6 +257,7 @@ impl SettingKey {
             Self::TerminalPasteAllowClipboardLoss => "terminal_paste_allow_clipboard_loss",
             Self::TerminalPasteAllowMultilineTyping => "terminal_paste_allow_multiline_typing",
             Self::RefusalNotifications => "refusal_notifications",
+            Self::DisabledGroups => "disabled_groups",
         }
     }
 }
@@ -467,6 +469,10 @@ pub struct Settings {
     /// when on.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub refusal_notifications: bool,
+    /// Snippet groups that are switched off: their snippets keep their own
+    /// `enabled` state but do not expand. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled_groups: Vec<String>,
 }
 
 /// When replacements in terminal apps are pasted rather than typed.
@@ -669,6 +675,7 @@ impl Default for Settings {
             terminal_paste_allow_clipboard_loss: false,
             terminal_paste_allow_multiline_typing: false,
             refusal_notifications: true,
+            disabled_groups: Vec::new(),
         }
     }
 }
@@ -806,6 +813,11 @@ pub struct ExpansionConfig {
     pub tags: Vec<String>,
     #[serde(default)]
     pub category: String,
+    /// Snippet group, switched on and off as a whole with
+    /// `settings.disabled_groups` (`wayexpand group`). Empty means no group:
+    /// always on.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     /// App filters. Bare values are exact normalized desktop app IDs.
     /// Explicit operators are `app_id_exact:...`, `app_id_glob:...`, and
     /// `title_contains:...`; only the first is a security-strength match.
@@ -1208,6 +1220,38 @@ impl Config {
     /// `{{snippet:TRIGGER}}`. Command-backed and disabled snippets are not
     /// includable. Each snippet's replacement is stored once and shared by
     /// its trigger and every alias.
+    /// Whether snippets in `group` may expand: the empty group always may,
+    /// a named one unless `settings.disabled_groups` lists it.
+    pub fn group_enabled(&self, group: &str) -> bool {
+        group.is_empty()
+            || !self
+                .settings
+                .disabled_groups
+                .iter()
+                .any(|name| name == group)
+    }
+
+    /// Whether the passive matcher considers `expansion`: enabled, inserted
+    /// rather than generate-only, and in a group that is switched on.
+    pub fn expansion_is_active(&self, expansion: &ExpansionConfig) -> bool {
+        expansion.is_keyboard_matchable() && self.group_enabled(&expansion.group)
+    }
+
+    /// Named groups in first-use order, with their snippet count.
+    pub fn groups(&self) -> Vec<(String, usize)> {
+        let mut groups: Vec<(String, usize)> = Vec::new();
+        for expansion in &self.expansion {
+            if expansion.group.is_empty() {
+                continue;
+            }
+            match groups.iter_mut().find(|(name, _)| *name == expansion.group) {
+                Some((_, count)) => *count += 1,
+                None => groups.push((expansion.group.clone(), 1)),
+            }
+        }
+        groups
+    }
+
     pub fn includable_snippets(&self) -> std::sync::Arc<crate::SnippetLibrary> {
         let mut snippets = HashMap::new();
         for expansion in self.expansion.iter().filter(|expansion| {
@@ -1215,7 +1259,7 @@ impl Config {
             // only be filled by the form of the snippet that owns them.
             // A regex trigger has no literal name to include it by, and
             // its captures exist only when it matched.
-            expansion.is_keyboard_matchable()
+            self.expansion_is_active(expansion)
                 && !expansion.is_regex()
                 && expansion.command.is_none()
                 && crate::form_fields(&expansion.replacement).is_ok_and(|fields| fields.is_empty())

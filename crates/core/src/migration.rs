@@ -501,6 +501,7 @@ fn import_espanso_file_with_limit(
             });
         }
         expansion.push(ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger,
             replacement,

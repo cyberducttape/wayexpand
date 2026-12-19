@@ -116,6 +116,7 @@ impl GuiApp {
             || draft.committed_aliases() != expansion.aliases
             || draft.description != expansion.description
             || draft.category != expansion.category
+            || draft.group.trim() != expansion.group
             || draft.replacement != expansion.replacement
             || draft.committed_tags() != expansion.tags
             || draft.committed_app_filter() != expansion.app_filter
@@ -750,6 +751,15 @@ impl GuiApp {
                                         .desired_width(ui.available_width().max(120.0)),
                                 );
                             },
+                        );
+                    });
+
+                    form_row(ui, strings.snippet_group(), columns, |ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut draft.group)
+                                .margin(theme::FIELD_MARGIN)
+                                .hint_text(strings.snippet_group_hint())
+                                .desired_width(field_width),
                         );
                     });
 

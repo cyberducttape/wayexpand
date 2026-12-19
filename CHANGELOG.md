@@ -4,6 +4,23 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Editor and coding-agent support (SE-007): `wayexpand schema --json-schema`
+  prints a JSON Schema for `expansions.toml` (also shipped as
+  `schemas/wayexpand-config.schema.json` and installed under
+  `/usr/share/wayexpand/schemas/`), and tests keep it identical to the
+  fields and enum values the parser accepts. `wayexpand agent-skill [--install
+  DIR]` prints or installs a `SKILL.md` that teaches agents to edit,
+  validate, import and diagnose snippets without typing text or running
+  snippet commands. `wayexpand schema` now lists every settings field; its
+  old list had fallen behind.
+- Snippet groups (SE-006): snippets take a `group`, and `wayexpand group
+  list|enable|disable|toggle` switches a whole group via
+  `settings.disabled_groups`, independent of profiles. Switched-off snippets
+  keep their own `enabled` state, are left out of the matcher and of
+  `{{snippet:...}}` includes, and `wayexpand explain` names the group.
+  Triggers stay unique across groups, so enabling one can never invalidate
+  the library, and content packs cannot switch groups off. The GUI editor
+  has a Group field.
 - Regex triggers: with `match_mode = "regex"`, the trigger is a regular
   expression matched against the end of what was typed, and its named
   groups fill `{{capture:NAME}}` in the replacement (SE-005). Matching is
