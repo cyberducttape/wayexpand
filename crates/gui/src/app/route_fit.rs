@@ -36,12 +36,23 @@ impl GuiApp {
     /// With terminal paste on, that companion pastes in every app it serves,
     /// so judge snippets by paste instead.
     pub(crate) fn route_output_capabilities(&self) -> Option<InjectorCapabilities> {
+        if self.control_only_service() {
+            return None;
+        }
         let output = self.daemon_capabilities.as_ref()?.output_capabilities()?;
         Some(scoped_paste_capabilities(
             output,
             self.scoped_libei_companion(),
             self.config.settings.terminal_paste,
         ))
+    }
+
+    /// Whether the running service only types quick insert and hotkey output
+    /// (`source=stdin`, the control service beside the IBus engine). Its
+    /// output route never types automatic expansions, so its limits, such as
+    /// the keystroke character cap, say nothing about whether a snippet fits.
+    pub(crate) fn control_only_service(&self) -> bool {
+        crate::runtime::status_field(&self.daemon_status, "source").as_deref() == Some("stdin")
     }
 
     /// Whether the daemon is the app-scoped libei companion and terminal

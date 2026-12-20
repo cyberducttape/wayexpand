@@ -15,6 +15,25 @@ All notable changes to WayExpand are documented here.
   first keystroke after the erase and every eighth one after). Raw key
   events cannot be atomic: a stop leaves the erased trigger and any typed
   text in place, and the error says so.
+- On GNOME with IBus, the settings app no longer says it cannot verify the
+  active input source: the GNOME Shell extension now answers
+  `wayexpand-gui`, which it refused before, so the app's check always came
+  back unknown while `wayexpand doctor --gnome` passed. Takes effect after
+  the updated extension is installed and you log out and back in.
+- The settings app no longer judges snippets by the control service's
+  8-character keystroke limit. That service only types quick insert and
+  hotkey output; automatic expansions go through IBus, which inserts whole
+  text.
+
+- Espanso Hub search results show how each package converts (snippets kept
+  and left out, and the main reasons), worked out once when the hub copy is
+  added. Hub import now drops all duplicate triggers in one pass, so packages
+  with hundreds of duplicates (such as `air-codes`) convert, and adding a hub
+  copy no longer spends minutes revalidating one package per duplicate.
+- `scripts/test-ibus-e2e.sh` also switches input sources while a terminal
+  trigger is held and checks that ibus-daemon commits the held text; unit
+  tests cover configuration reloads and fields turning sensitive while text
+  is held.
 
 - The IBus engine now refuses replacements containing control characters
   other than line breaks and tabs, like every other output route. Before, an

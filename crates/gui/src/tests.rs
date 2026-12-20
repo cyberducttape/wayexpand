@@ -6556,6 +6556,13 @@ fn snippet_list_route_verdicts_follow_the_daemons_output_route() {
         "hints never repeat snippet text"
     );
 
+    // The control service beside IBus types only quick insert and hotkeys;
+    // its keystroke limit never judges snippets.
+    app.daemon_status = "status_schema=38\nsource=stdin\n".into();
+    assert!(app.route_fits().is_none());
+    app.daemon_status.clear();
+    assert!(app.route_fits().is_some());
+
     // A daemon that does not report layout checking is ASCII-only.
     app.daemon_capabilities = Some(runtime::DaemonCapabilities {
         injection_mode: Some("libei keysym fallback"),
