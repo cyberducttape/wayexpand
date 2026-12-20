@@ -376,6 +376,49 @@ review fields, capabilities, and allowed actions) cannot contain control
 characters, including newlines, because it is displayed before any trust
 decision.
 
+## Espanso Hub packages
+
+An offline copy of the [Espanso Hub](https://github.com/espanso/hub) can be
+added like any other Git catalog. Its packages are then searched, inspected
+and installed by name with an `espanso:` reference:
+
+```bash
+wayexpand library add https://github.com/espanso/hub --name espanso-hub
+wayexpand pack search greek
+wayexpand pack inspect espanso:greek-letters
+wayexpand pack install espanso:greek-letters
+wayexpand pack install espanso:greek-letters@0.1.0 --replace
+```
+
+Use `espanso:<library>/<package>` when more than one hub copy is registered.
+Without `@<version>` the highest version available offline is used.
+
+Hub packages are unreviewed third-party content, so they are handled
+conservatively:
+
+- Library intake checks out only each package's `_manifest.yml` and
+  `package.yml`. Scripts, images and other files in the hub are never written
+  to disk. A package version whose files exceed the per-blob limit is left out
+  instead of failing the whole hub.
+- Each package is converted with the strict Espanso importer (see
+  [Migrating from Espanso](MIGRATION_FROM_ESPANSO.md)). A match is kept only
+  if it converts exactly. Shell and script variables, clipboard access, and
+  options without a WayExpand equivalent are left out, as is every
+  definition of a trigger that the package defines more than once. `pack
+  inspect` and `pack install` list what was left out, naming each match by
+  its trigger only. A package with nothing convertible is refused.
+- The result is an ordinary unsigned pack with the ID `espanso.<package>`,
+  no review record, and an attribution naming the hub package and version.
+  Installation applies the usual signature policy, organization policy,
+  version ordering and fingerprint checks. Organizations that require
+  signed packs therefore refuse hub packages unless they review and sign a
+  converted copy themselves.
+- Conversion is deterministic: converting the same package version again
+  gives the same fingerprint, so `--expected-fingerprint` and pack locks work.
+
+Hub packages do not carry a machine-readable license; check the package's
+page before redistributing a converted copy.
+
 ## Inspect and import
 
 Inspect a pack before importing it:

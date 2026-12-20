@@ -94,7 +94,10 @@ Inside each compositor session:
   capture or an active desktop has been certified.
 
 The JSON report includes the WayExpand build version, commit, and Unix run
-timestamp so an archived result can be tied to the tested binary. Its scope
+timestamp so an archived result can be tied to the tested binary. The report
+keeps one status per check; set `WAYEXPAND_CERTIFY_HARNESS_OUTPUT=FILE` to also
+save the harness's full output, which says why a scenario failed.
+`scripts/test-doctor-certify.sh` does this and prints the file on failure. Its scope
 and limitations are included in the report; a private headless result is not
 evidence of physical keyboard capture or certification on the active desktop.
 
