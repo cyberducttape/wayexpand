@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- On GNOME with IBus, the settings app no longer says it cannot verify the
+  active input source: the GNOME Shell extension now answers
+  `wayexpand-gui`, which it refused before, so the app's check always came
+  back unknown while `wayexpand doctor --gnome` passed. Takes effect after
+  the updated extension is installed and you log out and back in.
+- The settings app no longer judges snippets by the control service's
+  8-character keystroke limit. That service only types quick insert and
+  hotkey output; automatic expansions go through IBus, which inserts whole
+  text.
+
 - Espanso Hub search results show how each package converts (snippets kept
   and left out, and the main reasons), worked out once when the hub copy is
   added. Hub import now drops all duplicate triggers in one pass, so packages
