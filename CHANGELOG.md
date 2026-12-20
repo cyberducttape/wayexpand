@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Fleet layers with more than about 2,000 snippet files failed to reload:
+  loading creates a `.<file>.wayexpand.lock` beside each file, and those
+  counted against the 4,096-entry directory limit. Lock files now have
+  their own limit, so the documented 4,096 files load and reload.
 - Espanso Hub packages: add an offline copy of the hub with `wayexpand
   library add https://github.com/espanso/hub --name espanso-hub`, then
   `wayexpand pack search`, `pack inspect espanso:<package>` and `pack install
