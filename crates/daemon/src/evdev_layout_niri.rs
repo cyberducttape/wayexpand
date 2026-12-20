@@ -11,7 +11,8 @@
 //! snapshot and no per-device one. There is no snapshot, so keys fail
 //! closed, while niri's layouts are unknown (before the first report, after
 //! a malformed one, or while its IPC is disconnected) or no received keymap
-//! has their names. Keymaps without named layouts, such as the ones virtual
+//! has their names. Keymaps are forgotten when the Wayland connection ends
+//! and are trusted again only once the next connection receives them. Keymaps without named layouts, such as the ones virtual
 //! keyboards (including WayExpand's own) upload, are never cached.
 
 use super::sway_layout::{keymap_loop, KeymapCache};
@@ -130,14 +131,21 @@ fn snapshot_for(
     })
 }
 
+/// Recompute and publish the snapshot from the current inputs. The
+/// `published` lock is held while the inputs are read, so republishes are
+/// serialized and the last one always reflects the latest inputs: a keymap
+/// update racing an IPC disconnect cannot publish a snapshot computed
+/// before the disconnect after the disconnect withdrew it. Lock order is
+/// `published`, then `layouts`, then `keymaps`; the input writers hold only
+/// their own lock and release it before calling this.
 fn republish(shared: &Shared) {
-    let snapshot = match (shared.layouts.lock(), shared.keymaps.lock()) {
+    let Ok(mut published) = shared.published.lock() else {
+        return;
+    };
+    *published = match (shared.layouts.lock(), shared.keymaps.lock()) {
         (Ok(layouts), Ok(keymaps)) => snapshot_for(layouts.as_ref(), &keymaps),
         _ => None,
     };
-    if let Ok(mut published) = shared.published.lock() {
-        *published = snapshot;
-    }
 }
 
 fn set_layouts(shared: &Shared, layouts: Option<NiriKeyboardLayouts>) {
@@ -189,7 +197,7 @@ fn layout_worker(shared: Arc<Shared>, stopping: Arc<AtomicBool>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::sway_layout::keymap_layout_names;
+    use super::super::sway_layout::{forget_keymaps, keymap_layout_names};
     use super::*;
     use xkbcommon_rs::{Context, Keymap, KeymapFormat};
 
@@ -302,6 +310,55 @@ mod tests {
         );
         assert!(shared.published.lock().unwrap().is_some());
         set_layouts(&shared, None);
+        assert!(shared.published.lock().unwrap().is_none());
+    }
+
+    fn shared_with_us_published() -> Shared {
+        let (cache, names) = cache_with(&keymap("us"));
+        let shared = Shared {
+            keymaps: Mutex::new(cache),
+            layouts: Mutex::new(None),
+            published: Mutex::new(None),
+            first_attempt: Mutex::new(false),
+            ready: Condvar::new(),
+        };
+        set_layouts(
+            &shared,
+            Some(NiriKeyboardLayouts {
+                names,
+                current_idx: 0,
+            }),
+        );
+        assert!(shared.published.lock().unwrap().is_some());
+        shared
+    }
+
+    #[test]
+    fn keymap_updates_racing_a_disconnect_never_revive_the_snapshot() {
+        for _ in 0..50 {
+            let shared = shared_with_us_published();
+            let stop = AtomicBool::new(false);
+            thread::scope(|scope| {
+                // The keymap worker republishing as keymaps arrive.
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Acquire) {
+                        republish(&shared);
+                    }
+                });
+                set_layouts(&shared, None);
+                assert!(shared.published.lock().unwrap().is_none());
+                thread::sleep(Duration::from_millis(1));
+                stop.store(true, Ordering::Release);
+            });
+            assert!(shared.published.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_lost_wayland_connection_forgets_keymaps_and_withdraws_the_snapshot() {
+        let shared = shared_with_us_published();
+        forget_keymaps(&shared.keymaps, &|| republish(&shared));
+        assert!(shared.keymaps.lock().unwrap().by_names.is_empty());
         assert!(shared.published.lock().unwrap().is_none());
     }
 }

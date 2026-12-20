@@ -420,8 +420,20 @@ pub(super) fn keymap_loop(
         if let Err(error) = run_keymap_connection(keymaps, changed, stopping) {
             tracing::debug!(%error, compositor, "keymap connection ended");
         }
+        // Keymap changes are unseen until the next connection, which gets
+        // the current keymap when it creates its keyboard. Until then no
+        // cached keymap may be trusted, even under the same layout names:
+        // XKB options can change without changing them.
+        forget_keymaps(keymaps, changed);
         sleep_or_stop(stopping, RECONNECT_INTERVAL);
     }
+}
+
+pub(super) fn forget_keymaps(keymaps: &Mutex<KeymapCache>, changed: &dyn Fn()) {
+    if let Ok(mut keymaps) = keymaps.lock() {
+        keymaps.by_names.clear();
+    }
+    changed();
 }
 
 fn run_keymap_connection(

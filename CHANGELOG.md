@@ -11,6 +11,12 @@ All notable changes to WayExpand are documented here.
   malformed, disconnected or unmatched. Unit-tested only; not yet run on a
   real niri session.
 
+- On Sway and niri, the evdev layout source forgets the keymaps it cached
+  when its Wayland connection ends, and trusts one again only after the
+  next connection receives it. Before, a keymap cached before a reconnect
+  could be reused under the same layout names after its XKB options had
+  changed.
+
 - The IBus engine now refuses replacements containing control characters
   other than line breaks and tabs, like every other output route. Before, an
   Escape in a replacement was committed as text, and in terminal preedit
