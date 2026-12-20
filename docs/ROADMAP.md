@@ -63,9 +63,17 @@ safe to recommend for everyday desktop use.
       GTK's IBus module, reordered with `CommitText` through GNOME's input
       method, and forwarded keys ignore the Shift state, so a replacement
       cannot be typed as keys either.
+- [x] Held preedit is committed, not dropped, when focus moves, the client
+      resets, or the user switches input source: `scripts/test-ibus-e2e.sh`
+      checks each against a real ibus-daemon. Unit tests cover a config
+      reload and a field turning sensitive while text is held.
 - [ ] Confirm terminal preedit on other GNOME Shell versions (CI's Ubuntu
-      jobs lack the VTE introspection data), in non-VTE terminals, and that
-      held preedit is committed, not dropped, when focus moves.
+      jobs lack the VTE introspection data), in non-VTE terminals, and in a
+      physical session. Not covered: ibus-daemon exiting while text is held.
+- [ ] The IBus+evdev ownership handoff (draft #339) stays disabled
+      (`EVDEV_FALLBACK_HANDOFF_ENABLED = false`); terminal preedit closes the
+      gap it was meant to fill. Revisit only for a front end where preedit
+      cannot work, after the draft's open questions are decided.
 
 ### 3. Sway and Hyprland certification
 
