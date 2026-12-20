@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- When the compositor withdraws the input method because another one (such as
+  Fcitx5 on Omarchy) holds the seat, the daemon now records
+  `input_method_unavailable` instead of `transport_lost`, and `wayexpand why`
+  reports `WX-IM-TAKEN-001` with how to resolve it.
+
 - `wayexpand doctor` reports the optional Fcitx5 direct-commit bridge:
   whether Fcitx5 runs, whether a compatible bridge answers, and whether the
   setting and the current output route use it (JSON: `fcitx5`).

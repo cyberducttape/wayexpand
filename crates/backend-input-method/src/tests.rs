@@ -1478,6 +1478,16 @@ fn connection_poll_errors_are_terminal() {
 #[test]
 fn transport_failures_are_retryable_but_protocol_failures_are_not() {
     assert!(InputMethodError::Unavailable.is_retryable());
+    assert_eq!(
+        InputMethodError::Unavailable.to_string(),
+        UNAVAILABLE_MESSAGE
+    );
+    assert!(is_unavailable_error(&source_error(
+        InputMethodError::Unavailable
+    )));
+    assert!(!is_unavailable_error(&source_error(
+        InputMethodError::Transport("gone".into())
+    )));
     assert!(InputMethodError::Transport("socket closed".into()).is_retryable());
     assert!(InputMethodError::Timeout("startup".into()).is_retryable());
     assert!(!InputMethodError::Protocol("unsupported key".into()).is_retryable());

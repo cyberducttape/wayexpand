@@ -558,7 +558,11 @@ against the current code; design them independently rather than porting.
       10,000-snippet or size limits.
 - [ ] **Time zones in date variables** (`{{date:%H:%M|tz=UTC}}`, IANA
       names). Date variables use local time only today.
-- [ ] **Omarchy integration.**
+- [ ] **Omarchy integration.** Diagnosis is in: when another input method
+      such as Omarchy's Fcitx5 holds the seat, the daemon records
+      `input_method_unavailable` and `wayexpand why` reports
+      `WX-IM-TAKEN-001`, and TROUBLESHOOTING.md covers Omarchy. Still to do:
+      a test on a real Omarchy install.
 
 Keep, where SnipExpand differs: app exclusions fail closed when the focused
 application is unknown (SnipExpand allows the expansion), capture stays
