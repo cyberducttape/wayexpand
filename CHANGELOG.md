@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- niri gains a keyboard layout source for raw evdev capture: the layout
+  names and active index from niri's event stream, paired with the keymap
+  niri sends over Wayland whose layout names match, so the evdev fallback
+  is now offered on niri. Keys fail closed while niri's layouts are unknown,
+  malformed, disconnected or unmatched. Unit-tested only; not yet run on a
+  real niri session.
+
 - The IBus engine now refuses replacements containing control characters
   other than line breaks and tabs, like every other output route. Before, an
   Escape in a replacement was committed as text, and in terminal preedit

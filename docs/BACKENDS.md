@@ -809,6 +809,15 @@ one not typed on since the daemon started) fails closed until the compositor
 sends it, and a keymap change that keeps the same layout names applies once
 the compositor re-sends that keyboard's keymap.
 
+niri works the same way with one keymap for the seat: its event stream
+reports the layout names and active index (`KeyboardLayoutsChanged`,
+`KeyboardLayoutSwitched`), and the keymap niri sends to `wl_keyboard` whose
+layout names are exactly those is used at that index. Until niri reports its
+layouts, after a malformed report or an index outside the names, while the
+IPC connection is down, and when no received keymap has niri's names, there
+is no snapshot and keys fail closed. This is unit-tested only; it has not
+been run against a real niri session.
+
 Other Wayland compositors do not yet have a live layout provider. Their evdev
 route remains unavailable by default. An operator who has verified that every
 captured keyboard uses one fixed layout can opt into a static fallback before

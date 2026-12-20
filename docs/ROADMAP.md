@@ -109,9 +109,12 @@ safe to recommend for everyday desktop use.
       `E2E_HEADLESS=1` needs no GPU or Wayland session, so it could run in CI.
 - [x] input-method-v2 with key pass-through on its own virtual keyboard,
       recommended by setup.
-- [ ] Keyboard layout source for raw evdev capture. niri's IPC reports only
-      layout names and the active index, so this needs the Sway approach:
-      the compositor's `wl_keyboard` keymap, matched by layout names.
+- [x] Keyboard layout source for raw evdev capture: niri's IPC layout names
+      and active index, paired with the compositor's `wl_keyboard` keymap
+      whose layout names match (the Sway approach). Unit-tested only.
+- [ ] Run evdev capture on niri with US and German layouts and a runtime
+      layout switch (nested `scripts/test-niri-e2e.sh` or a physical
+      session).
 - [ ] Certify on a physical niri desktop with real applications.
 
 ### 3c. labwc and Wayfire support
