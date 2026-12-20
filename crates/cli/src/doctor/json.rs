@@ -117,6 +117,16 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
     let daemon_status_snapshot = read_daemon_status()
         .ok()
         .and_then(|response| status_as_json(&response).ok());
+    let fcitx5 = crate::doctor::backends::fcitx5_probe_json(
+        &wayexpand_backend_libei::probe_fcitx5_bridge(),
+        config_result
+            .as_ref()
+            .is_ok_and(|config| config.settings.fcitx5_direct_commit),
+        daemon_status_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.get("backend"))
+            .and_then(serde_json::Value::as_str),
+    );
     let daemon = match read_daemon_status() {
         Ok(response) => match status_as_json(&response) {
             Ok(snapshot) => {
@@ -307,6 +317,7 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
             "route": ibus_route,
         },
         "gnome_window_tracker": crate::gnome_extension::doctor_report(),
+        "fcitx5": fcitx5,
         "feature_support": {
             "ime_preedit": {
                 "status": "unsupported",

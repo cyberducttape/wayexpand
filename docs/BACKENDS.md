@@ -87,7 +87,12 @@ held text unchanged, and BackSpace edits the held text. At a reset or focus
 change the engine forgets the held text, and ibus-daemon commits it, because
 it was sent as commit-on-focus-out preedit. `scripts/test-ibus-e2e.sh` checks
 this against a real ibus-daemon with a client that never commits preedit
-itself (verified with IBus 1.5.35 and CI's Ubuntu IBus).
+itself, at FocusOut, at Reset, and when the input source is switched to
+another IBus engine mid-trigger (verified with IBus 1.5.35 and CI's Ubuntu
+IBus). Unit tests cover a configuration reload and a field turning into a
+password field while text is held: the held text is committed before the
+next key, in order. Not covered: ibus-daemon exiting while text is held,
+where what happens to the client's preedit depends on the toolkit.
 
 Limits:
 
@@ -172,7 +177,9 @@ verifies the exact UTF-8 suffix at the input context cursor and performs the
 delete/commit through Fcitx5; when surrounding text is unavailable it may use
 only its short-lived, input-context-bound fallback permit. WayExpand does not
 start, install, or compile the bridge, and silently keeps the ordinary libei
-route when no bridge is present.
+route when no bridge is present. `wayexpand doctor` reports whether Fcitx5 is
+running, whether a compatible bridge answers, and whether the current setting
+and output route actually use it.
 
 Bridge refusals for selections, mismatches, password fields, sensitive hints,
 unknown statuses, and transport failures are fail-closed. In particular,

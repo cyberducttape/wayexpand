@@ -346,7 +346,7 @@ fn wait_for_content_type(
 }
 
 const USAGE: &str =
-    "usage: wx-e2e-ibus <status-file> [--expect-active] [--single-expansion] [--layer-dir DIR] [--terminal-preedit]";
+    "usage: wx-e2e-ibus <status-file> [--expect-active] [--single-expansion] [--layer-dir DIR] [--terminal-preedit [--engine-switch]]";
 
 /// With `ibus_terminal_preedit`, a terminal field gets a partial trigger as
 /// preedit, never as committed text. The engine forgets what it held at
@@ -356,6 +356,7 @@ const USAGE: &str =
 fn check_terminal_preedit(
     results: &mut Results,
     status_file: &Path,
+    engine_switch: bool,
     connection: &Connection,
     events: &mpsc::Receiver<(String, Event)>,
 ) -> Result<()> {
@@ -442,6 +443,62 @@ fn check_terminal_preedit(
         ),
     );
     terminal.call("FocusOut", &())?;
+
+    if engine_switch {
+        // Switching input sources mid-trigger: ibus-daemon disables this
+        // engine, which forgets what it held; the daemon must commit it.
+        let mut terminal = field("e2e-preedit-switch")?;
+        terminal.type_text(&partial)?;
+        let held = terminal.contents().is_empty();
+        set_global_engine(connection, OTHER_ENGINE)?;
+        terminal.drain(Duration::from_millis(300));
+        let after_switch = terminal.contents();
+        set_global_engine(connection, "wayexpand")?;
+        results.check(
+            "terminal-preedit-engine-switch-commits",
+            held && after_switch == partial,
+            format!("held before the switch: {held}; text after switching to {OTHER_ENGINE}: {after_switch:?}"),
+        );
+        terminal.call("FocusOut", &())?;
+    }
+    Ok(())
+}
+
+/// An engine from IBus's own `simple.xml` component, used to switch away.
+const OTHER_ENGINE: &str = "xkb:us::eng";
+
+fn global_engine_name(connection: &Connection) -> Result<String> {
+    let engine: OwnedValue = connection
+        .call_method(Some(IBUS), IBUS_PATH, Some(IBUS), "GetGlobalEngine", &())?
+        .body()
+        .deserialize()?;
+    // IBusEngineDesc serializes its name as the third field.
+    Ok(match &*engine {
+        Value::Structure(structure) => match structure.fields().get(2) {
+            Some(Value::Str(name)) => name.to_string(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    })
+}
+
+fn set_global_engine(connection: &Connection, name: &str) -> Result<()> {
+    connection
+        .call_method(
+            Some(IBUS),
+            IBUS_PATH,
+            Some(IBUS),
+            "SetGlobalEngine",
+            &(name,),
+        )
+        .with_context(|| format!("SetGlobalEngine({name})"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while global_engine_name(connection)? != name {
+        if Instant::now() > deadline {
+            bail!("the global engine did not become {name}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
     Ok(())
 }
 
@@ -497,9 +554,11 @@ fn main() -> Result<()> {
     let mut single_expansion = false;
     let mut layer_dir: Option<PathBuf> = None;
     let mut terminal_preedit = false;
+    let mut engine_switch = false;
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some("--terminal-preedit") if !terminal_preedit => terminal_preedit = true,
+            Some("--engine-switch") if !engine_switch => engine_switch = true,
             Some("--expect-active") if !expect_active => expect_active = true,
             Some("--single-expansion") if !single_expansion => single_expansion = true,
             Some("--layer-dir") if layer_dir.is_none() => {
@@ -708,9 +767,6 @@ fn main() -> Result<()> {
         ),
     );
     terminal.call("FocusOut", &())?;
-    if terminal_preedit {
-        check_terminal_preedit(&mut results, &status_file, &connection, &events)?;
-    }
 
     // Telemetry: the engine published its activity, passed terminal
     // input through without capturing it, and never recorded typed text.
@@ -767,6 +823,17 @@ fn main() -> Result<()> {
         ),
     }
 
+    // After the telemetry checks: these fields would push the ones they
+    // read out of the engine's short list of recent fields.
+    if terminal_preedit {
+        check_terminal_preedit(
+            &mut results,
+            &status_file,
+            engine_switch,
+            &connection,
+            &events,
+        )?;
+    }
     if results.failed {
         std::process::exit(1);
     }

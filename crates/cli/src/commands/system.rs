@@ -1141,6 +1141,18 @@ pub(crate) fn doctor_command(args: Args) -> Result<()> {
     let evdev_consent_ok = crate::doctor::backends::print_evdev_consent_diagnostics();
     let capture_ready = print_backend_diagnostics(true);
     print_capabilities_diagnostics();
+    crate::doctor::backends::print_fcitx5_diagnostics(
+        Config::load_read_only(&config_path)
+            .is_ok_and(|loaded| loaded.config.settings.fcitx5_direct_commit),
+        crate::doctor::status::read_daemon_status()
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("backend=").map(str::to_owned))
+            })
+            .as_deref(),
+    );
     if !config_ok
         || !control_socket_ok
         || !output_ok

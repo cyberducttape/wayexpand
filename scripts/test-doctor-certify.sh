@@ -5,7 +5,7 @@ project_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 binary=${1:-"$project_dir/target/debug/wayexpand"}
 report=$(mktemp "${TMPDIR:-/tmp}/wayexpand-doctor-certify.XXXXXX")
 report_error="$report.stderr"
-trap 'rm -f "$report" "$report.stderr" "$report.invalid"' EXIT INT TERM
+trap 'rm -f "$report" "$report.stderr" "$report.invalid" "$report.harness"' EXIT INT TERM
 
 command -v jq >/dev/null 2>&1 || {
     printf '%s\n' 'error: jq is required' >&2
@@ -22,10 +22,15 @@ if "$binary" doctor --certify unexpected >"$report.invalid" 2>&1; then
 fi
 grep -F 'wayexpand doctor --certify [--json]' "$report.invalid" >/dev/null
 
-if ! "$binary" doctor --certify --json >"$report" 2>"$report_error"; then
+if ! WAYEXPAND_CERTIFY_HARNESS_OUTPUT="$report.harness" \
+    "$binary" doctor --certify --json >"$report" 2>"$report_error"; then
     printf '%s\n' 'error: doctor --certify failed; captured report follows:' >&2
     cat "$report" >&2
     cat "$report_error" >&2
+    if [ -s "$report.harness" ]; then
+        printf '\n%s\n' 'harness output (why each scenario passed or failed):' >&2
+        cat "$report.harness" >&2
+    fi
     exit 1
 fi
 if ! jq -e '
