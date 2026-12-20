@@ -521,6 +521,8 @@ against the current code; design them independently rather than porting.
       it. Detect Fcitx5, check that a compatible bridge is loaded, report it
       in setup, and make it usable from every output route under the same
       focus and replacement checks. This does not change GNOME's IBus limits.
+      Detection and reporting are done (`wayexpand doctor`, text and JSON);
+      using the bridge from the other output routes remains.
 - [ ] **Persistent Unicode keymaps.** Build the virtual-keyboard keymaps for
       the library's characters when a configuration loads, instead of
       checking or uploading one during an expansion. Benchmarked on

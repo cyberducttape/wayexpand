@@ -4,6 +4,9 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand doctor` reports the optional Fcitx5 direct-commit bridge:
+  whether Fcitx5 runs, whether a compatible bridge answers, and whether the
+  setting and the current output route use it (JSON: `fcitx5`).
 - Fleet layers with more than about 2,000 snippet files failed to reload:
   loading creates a `.<file>.wayexpand.lock` beside each file, and those
   counted against the 4,096-entry directory limit. Lock files now have
