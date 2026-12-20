@@ -529,10 +529,17 @@ against the current code; design them independently rather than porting.
       it. Detect Fcitx5, check that a compatible bridge is loaded, report it
       in setup, and make it usable from every output route under the same
       focus and replacement checks. This does not change GNOME's IBus limits.
+      Detection and reporting are done (`wayexpand doctor`, text and JSON);
+      using the bridge from the other output routes remains.
 - [ ] **Persistent Unicode keymaps.** Build the virtual-keyboard keymaps for
       the library's characters when a configuration loads, instead of
-      checking or uploading one during an expansion. Benchmark first; it may
-      not be faster everywhere.
+      checking or uploading one during an expansion. Benchmarked on
+      2026-12-19 and deferred: building a generated keymap takes under
+      0.1 ms, and libxkbcommon compiles one in about 1 ms whatever its size
+      (0.97 ms for 10 characters, 1.23 ms for 230), so an upload costs
+      about 2 ms (compositor and client), less than one paced keystroke
+      (12 ms). Revisit only if a client is shown to mishandle keymap
+      changes during output.
 - [ ] **Keys typed during an expansion (evdev only).** Holding back and
       replaying physical keys with `EVIOCGRAB` while text is inserted. Only
       as an explicit opt-in, with bounded queues, focus fencing, timeout
@@ -564,7 +571,11 @@ against the current code; design them independently rather than porting.
       copy is added or updated rather than on every search.
 - [ ] **Time zones in date variables** (`{{date:%H:%M|tz=UTC}}`, IANA
       names). Date variables use local time only today.
-- [ ] **Omarchy integration.**
+- [ ] **Omarchy integration.** Diagnosis is in: when another input method
+      such as Omarchy's Fcitx5 holds the seat, the daemon records
+      `input_method_unavailable` and `wayexpand why` reports
+      `WX-IM-TAKEN-001`, and TROUBLESHOOTING.md covers Omarchy. Still to do:
+      a test on a real Omarchy install.
 
 Keep, where SnipExpand differs: app exclusions fail closed when the focused
 application is unknown (SnipExpand allows the expansion), capture stays

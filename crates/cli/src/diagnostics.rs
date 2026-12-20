@@ -171,6 +171,41 @@ fn focused_scope_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding
     }
 }
 
+/// The compositor keeps withdrawing the input method, which on wlroots
+/// compositors means another input method holds the seat. Omarchy, for
+/// example, sets up Fcitx5 on Hyprland.
+fn input_method_taken_finding(
+    daemon: &serde_json::Value,
+    fcitx5_running: Option<bool>,
+) -> Option<DiagnosticFinding> {
+    let field = |key: &str| daemon.get(key).and_then(serde_json::Value::as_str);
+    if field("source") != Some("input-method")
+        || field("input_last_disconnect_reason") != Some("input_method_unavailable")
+        || field("input_connection_state") == Some("connected")
+    {
+        return None;
+    }
+    let mut evidence = vec![
+        "The compositor sent input-method `unavailable`; the daemon keeps retrying.".to_owned(),
+    ];
+    let mut actions = Vec::new();
+    if fcitx5_running == Some(true) {
+        evidence.push("Fcitx5 is running in this session.".to_owned());
+        actions.push("If you do not need Fcitx5, stop it and remove it from your session autostart, then restart wayexpand.service.".to_owned());
+    } else {
+        actions.push("Find and stop the other input method (Fcitx5, IBus, or an on-screen keyboard), then restart wayexpand.service.".to_owned());
+    }
+    actions.push("To keep the other input method, switch WayExpand to the evdev route: `wayexpand setup --mode maximum` (read docs/BACKENDS_SENSITIVE_FIELDS.md first).".to_owned());
+    Some(finding(
+        "WX-IM-TAKEN-001",
+        Severity::Error,
+        Component::Input,
+        "Another input method holds the compositor's input-method interface, so WayExpand cannot read typing",
+        evidence,
+        actions,
+    ))
+}
+
 fn compositor_focus_finding(daemon: &serde_json::Value) -> Option<DiagnosticFinding> {
     match daemon
         .get("window_tracker_identity_source")
@@ -249,6 +284,18 @@ pub(crate) fn collect(trigger: Option<&str>) -> serde_json::Value {
 
     let mut findings = Vec::new();
     if let Some(finding) = daemon.as_ref().and_then(compositor_focus_finding) {
+        findings.push(finding);
+    }
+    if let Some(finding) = daemon.as_ref().and_then(|daemon| {
+        input_method_taken_finding(daemon, {
+            use wayexpand_backend_libei::Fcitx5BridgeProbe as Probe;
+            match wayexpand_backend_libei::probe_fcitx5_bridge() {
+                Probe::SessionBusUnavailable => None,
+                Probe::FcitxNotRunning => Some(false),
+                Probe::BridgeMissing | Probe::Bridge { .. } => Some(true),
+            }
+        })
+    }) {
         findings.push(finding);
     }
     if let Some(finding) = wayfire_input_method_finding(
@@ -1084,6 +1131,31 @@ mod tests {
             "the service would not recognize this name either"
         );
         assert!(ipc_window_tracker_environment_finding(Compositor::KdePlasma, Some("")).is_none());
+    }
+
+    #[test]
+    fn a_withdrawn_input_method_names_the_conflict() {
+        let daemon = serde_json::json!({
+            "source": "input-method",
+            "input_last_disconnect_reason": "input_method_unavailable",
+            "input_connection_state": "backoff",
+        });
+        let finding = super::input_method_taken_finding(&daemon, Some(true)).expect("finding");
+        assert_eq!(finding.id, "WX-IM-TAKEN-001");
+        assert!(finding.evidence.iter().any(|line| line.contains("Fcitx5")));
+        assert!(super::input_method_taken_finding(&daemon, None)
+            .expect("finding")
+            .suggested_actions[0]
+            .contains("Find and stop"));
+        let mut connected = daemon.clone();
+        connected["input_connection_state"] = "connected".into();
+        assert!(super::input_method_taken_finding(&connected, Some(true)).is_none());
+        let mut lost = daemon.clone();
+        lost["input_last_disconnect_reason"] = "transport_lost".into();
+        assert!(super::input_method_taken_finding(&lost, Some(true)).is_none());
+        let mut evdev = daemon;
+        evdev["source"] = "evdev".into();
+        assert!(super::input_method_taken_finding(&evdev, Some(true)).is_none());
     }
 
     #[test]
