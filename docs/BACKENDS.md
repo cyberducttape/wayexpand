@@ -172,7 +172,9 @@ verifies the exact UTF-8 suffix at the input context cursor and performs the
 delete/commit through Fcitx5; when surrounding text is unavailable it may use
 only its short-lived, input-context-bound fallback permit. WayExpand does not
 start, install, or compile the bridge, and silently keeps the ordinary libei
-route when no bridge is present.
+route when no bridge is present. `wayexpand doctor` reports whether Fcitx5 is
+running, whether a compatible bridge answers, and whether the current setting
+and output route actually use it.
 
 Bridge refusals for selections, mismatches, password fields, sensitive hints,
 unknown statuses, and transport failures are fail-closed. In particular,

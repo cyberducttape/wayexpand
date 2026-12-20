@@ -18,6 +18,18 @@ All notable changes to WayExpand are documented here.
   ibus-daemon: a trigger expands, and held text is committed at FocusOut and
   Reset without the client's help.
 
+- When the compositor withdraws the input method because another one (such as
+  Fcitx5 on Omarchy) holds the seat, the daemon now records
+  `input_method_unavailable` instead of `transport_lost`, and `wayexpand why`
+  reports `WX-IM-TAKEN-001` with how to resolve it.
+
+- `wayexpand doctor` reports the optional Fcitx5 direct-commit bridge:
+  whether Fcitx5 runs, whether a compatible bridge answers, and whether the
+  setting and the current output route use it (JSON: `fcitx5`).
+- Fleet layers with more than about 2,000 snippet files failed to reload:
+  loading creates a `.<file>.wayexpand.lock` beside each file, and those
+  counted against the 4,096-entry directory limit. Lock files now have
+  their own limit, so the documented 4,096 files load and reload.
 - Espanso Hub packages: add an offline copy of the hub with `wayexpand
   library add https://github.com/espanso/hub --name espanso-hub`, then
   `wayexpand pack search`, `pack inspect espanso:<package>` and `pack install

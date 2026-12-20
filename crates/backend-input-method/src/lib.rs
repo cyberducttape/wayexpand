@@ -302,6 +302,8 @@ pub enum InputMethodError {
     SeatSelection(#[from] WaylandSeatSelectionError),
     #[error("the selected Wayland seat disappeared")]
     SeatRemoved,
+    /// The compositor sent `unavailable`: usually another input method
+    /// (such as Fcitx5) already holds the seat's input-method interface.
     #[error("input method became unavailable")]
     Unavailable,
     #[error("input method keymap could not be decoded: {0}")]
@@ -332,6 +334,15 @@ impl InputMethodError {
                 }
         )
     }
+}
+
+/// The [`InputSourceError::message`] of an [`InputMethodError::Unavailable`],
+/// so the daemon can tell that case from a lost transport.
+pub const UNAVAILABLE_MESSAGE: &str = "input method became unavailable";
+
+/// Whether a source error is the compositor's `unavailable` event.
+pub fn is_unavailable_error(error: &InputSourceError) -> bool {
+    error.source == SOURCE_NAME && error.message == UNAVAILABLE_MESSAGE
 }
 
 fn source_error(error: InputMethodError) -> InputSourceError {
