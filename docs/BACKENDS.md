@@ -83,8 +83,11 @@ possible trigger is held as preedit, drawn at the cursor but not yet sent to
 the terminal, and then committed either as the replacement or unchanged. The
 trigger never reaches the terminal, so nothing has to be deleted. Any key the
 engine cannot account for (Enter, Tab, arrows, shortcuts) first releases the
-held text unchanged, and BackSpace edits the held text. A reset or focus
-change leaves the held text to the client, which commits it.
+held text unchanged, and BackSpace edits the held text. At a reset or focus
+change the engine forgets the held text, and ibus-daemon commits it, because
+it was sent as commit-on-focus-out preedit. `scripts/test-ibus-e2e.sh` checks
+this against a real ibus-daemon with a client that never commits preedit
+itself (verified with IBus 1.5.35 and CI's Ubuntu IBus).
 
 Limits:
 
@@ -93,7 +96,12 @@ Limits:
 - Command snippets and snippets that place the cursor are refused in
   terminals. Replacements containing line breaks or tabs are refused unless
   `terminal_paste_allow_multiline_typing = true`, because Enter can run a
-  shell line.
+  shell line. That setting covers only line breaks and tabs: a replacement
+  with any other control character (such as Escape) is refused on every
+  route, IBus included.
+- Regex triggers never expand in terminal fields. Only literal-trigger
+  prefixes are held, so the text a regex matches has already reached the
+  terminal and cannot be replaced; it is left as typed.
 - Only fields that report the terminal purpose are affected; other fields
   keep the surrounding-text check.
 

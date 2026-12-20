@@ -4,6 +4,20 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The IBus engine now refuses replacements containing control characters
+  other than line breaks and tabs, like every other output route. Before, an
+  Escape in a replacement was committed as text, and in terminal preedit
+  `terminal_paste_allow_multiline_typing` let it through.
+- A libei worker that closes while a passed-through key is still pressed
+  (for example after a timeout between a modifier's press and release) now
+  releases it, instead of leaving it held until the compositor drops the
+  device.
+- The Espanso Hub conversion cleanup guard is disarmed instead of leaked
+  with `mem::forget`.
+- `scripts/test-ibus-e2e.sh` checks terminal preedit against a real
+  ibus-daemon: a trigger expands, and held text is committed at FocusOut and
+  Reset without the client's help.
+
 - When the compositor withdraws the input method because another one (such as
   Fcitx5 on Omarchy) holds the seat, the daemon now records
   `input_method_unavailable` instead of `transport_lost`, and `wayexpand why`

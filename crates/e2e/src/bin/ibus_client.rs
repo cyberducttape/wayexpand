@@ -41,6 +41,7 @@ const CAP_FOCUS: u32 = 1 << 3;
 const CAP_SURROUNDING_TEXT: u32 = 1 << 5;
 const PURPOSE_FREE_FORM: u32 = 0;
 const PURPOSE_PASSWORD: u32 = 8;
+const PURPOSE_TERMINAL: u32 = wayexpand_backend_ibus::IBUS_INPUT_PURPOSE_TERMINAL;
 const RELEASE_MASK: u32 = 1 << 30;
 const TRIGGER: &str = ";e2e";
 const REPLACEMENT: &str = "expanded";
@@ -345,7 +346,104 @@ fn wait_for_content_type(
 }
 
 const USAGE: &str =
-    "usage: wx-e2e-ibus <status-file> [--expect-active] [--single-expansion] [--layer-dir DIR]";
+    "usage: wx-e2e-ibus <status-file> [--expect-active] [--single-expansion] [--layer-dir DIR] [--terminal-preedit]";
+
+/// With `ibus_terminal_preedit`, a terminal field gets a partial trigger as
+/// preedit, never as committed text. The engine forgets what it held at
+/// FocusOut and Reset because ibus-daemon commits commit-mode preedit
+/// itself; this checks that with a real ibus-daemon. The client here never
+/// commits preedit on its own, so a daemon that dropped it would fail.
+fn check_terminal_preedit(
+    results: &mut Results,
+    status_file: &Path,
+    connection: &Connection,
+    events: &mpsc::Receiver<(String, Event)>,
+) -> Result<()> {
+    let partial: String = TRIGGER.chars().take(2).collect();
+    // Focus a new terminal field and wait until the engine has seen its
+    // content type; keys sent earlier pass through uncaptured.
+    let field = |name| -> Result<Field<'_>> {
+        let baseline = wayexpand_backend_ibus::telemetry::read_status_at(status_file)
+            .and_then(|reading| {
+                reading
+                    .status
+                    .recent_fields
+                    .iter()
+                    .map(|field| field.sequence)
+                    .max()
+            })
+            .unwrap_or(0);
+        let terminal = create_field(connection, events, name, CAP_PREEDIT | CAP_FOCUS, false)?;
+        terminal.call("FocusIn", &())?;
+        terminal.set_content_type(PURPOSE_TERMINAL)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let ready = wayexpand_backend_ibus::telemetry::read_status_at(status_file).is_some_and(
+                |reading| {
+                    reading.status.recent_fields.iter().any(|field| {
+                        field.sequence > baseline
+                            && field.focused
+                            && field.content_type
+                                == wayexpand_backend_ibus::telemetry::IbusContentTypeState::Normal
+                    })
+                },
+            );
+            if ready {
+                return Ok(terminal);
+            }
+            if Instant::now() >= deadline {
+                bail!("IBus engine did not observe the terminal field's content type");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    let mut terminal = field("e2e-preedit-expand")?;
+    terminal.type_text(TRIGGER)?;
+    results.check(
+        "terminal-preedit-expands",
+        terminal.contents() == REPLACEMENT,
+        format!(
+            "terminal field after the trigger: {:?}",
+            terminal.contents()
+        ),
+    );
+    terminal.call("FocusOut", &())?;
+
+    let mut terminal = field("e2e-preedit-focus-out")?;
+    terminal.type_text(&partial)?;
+    let held = terminal.contents().is_empty();
+    terminal.call("FocusOut", &())?;
+    terminal.drain(Duration::from_millis(300));
+    results.check(
+        "terminal-preedit-focus-out-commits",
+        held && terminal.contents() == partial,
+        format!(
+            "held before FocusOut: {held}; text after FocusOut: {:?}",
+            terminal.contents()
+        ),
+    );
+
+    let mut terminal = field("e2e-preedit-reset")?;
+    terminal.type_text(&partial)?;
+    let held = terminal.contents().is_empty();
+    terminal.call("Reset", &())?;
+    terminal.drain(Duration::from_millis(300));
+    let after_reset = terminal.contents();
+    // Matching restarts after a reset: the rest of the trigger is plain text.
+    let rest: String = TRIGGER.chars().skip(2).collect();
+    terminal.type_text(&rest)?;
+    results.check(
+        "terminal-preedit-reset-commits",
+        held && after_reset == partial && terminal.contents() == TRIGGER,
+        format!(
+            "held before Reset: {held}; after Reset: {after_reset:?}; after typing on: {:?}",
+            terminal.contents()
+        ),
+    );
+    terminal.call("FocusOut", &())?;
+    Ok(())
+}
 
 /// Snippets from `snippets.d` expand like primary ones, and a layer added
 /// while the engine runs is served without a restart.
@@ -398,8 +496,10 @@ fn main() -> Result<()> {
     let mut expect_active = false;
     let mut single_expansion = false;
     let mut layer_dir: Option<PathBuf> = None;
+    let mut terminal_preedit = false;
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
+            Some("--terminal-preedit") if !terminal_preedit => terminal_preedit = true,
             Some("--expect-active") if !expect_active => expect_active = true,
             Some("--single-expansion") if !single_expansion => single_expansion = true,
             Some("--layer-dir") if layer_dir.is_none() => {
@@ -608,6 +708,9 @@ fn main() -> Result<()> {
         ),
     );
     terminal.call("FocusOut", &())?;
+    if terminal_preedit {
+        check_terminal_preedit(&mut results, &status_file, &connection, &events)?;
+    }
 
     // Telemetry: the engine published its activity, passed terminal
     // input through without capturing it, and never recorded typed text.
