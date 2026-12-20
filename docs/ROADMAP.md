@@ -564,11 +564,10 @@ against the current code; design them independently rather than porting.
       (93 without leaving anything out); the rest need scripts, shell
       commands, the clipboard or forms with dynamic variables, or exceed the
       10,000-snippet or size limits.
-- [ ] **Espanso Hub compatibility in search results.** `pack search` lists
-      hub packages by name only; `pack inspect espanso:<name>` shows what
-      converts before installing. Show the match counts (total, kept, left
-      out) and the main reasons in search results too, computed when the hub
-      copy is added or updated rather than on every search.
+- [x] **Espanso Hub compatibility in search results.** Search shows kept
+      and left-out counts and the main reasons, computed once per hub copy.
+      Of the 192 packages a hub copy holds (9 of 201 exceed the download
+      limits), 128 convert, 93 fully.
 - [ ] **Time zones in date variables** (`{{date:%H:%M|tz=UTC}}`, IANA
       names). Date variables use local time only today.
 - [ ] **Omarchy integration.** Diagnosis is in: when another input method

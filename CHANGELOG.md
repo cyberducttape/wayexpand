@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Espanso Hub search results show how each package converts (snippets kept
+  and left out, and the main reasons), worked out once when the hub copy is
+  added. Hub import now drops all duplicate triggers in one pass, so packages
+  with hundreds of duplicates (such as `air-codes`) convert, and adding a hub
+  copy no longer spends minutes revalidating one package per duplicate.
 - `scripts/test-ibus-e2e.sh` also switches input sources while a terminal
   trigger is held and checks that ibus-daemon commits the held text; unit
   tests cover configuration reloads and fields turning sensitive while text

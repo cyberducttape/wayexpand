@@ -90,6 +90,13 @@ pub(crate) fn library_command(args: Args) -> Result<()> {
             let revision_pinned = revision.is_some();
             let (path, revision, selected_branch, pack_count) =
                 add_repository(remote, &name, branch.as_deref(), revision.as_deref())?;
+            if wayexpand_core::is_espanso_hub(&path) {
+                // Search shows how each package converts; work that out now
+                // rather than on the first search. A failure only defers it.
+                if let Err(error) = super::espanso_hub::compatibility_index(&path) {
+                    eprintln!("Could not check package compatibility yet ({error:#}); `wayexpand pack search` will retry.");
+                }
+            }
             if requested_json {
                 println!(
                     "{}",
