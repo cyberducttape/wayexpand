@@ -63,9 +63,17 @@ safe to recommend for everyday desktop use.
       GTK's IBus module, reordered with `CommitText` through GNOME's input
       method, and forwarded keys ignore the Shift state, so a replacement
       cannot be typed as keys either.
+- [x] Held preedit is committed, not dropped, when focus moves, the client
+      resets, or the user switches input source: `scripts/test-ibus-e2e.sh`
+      checks each against a real ibus-daemon. Unit tests cover a config
+      reload and a field turning sensitive while text is held.
 - [ ] Confirm terminal preedit on other GNOME Shell versions (CI's Ubuntu
-      jobs lack the VTE introspection data), in non-VTE terminals, and that
-      held preedit is committed, not dropped, when focus moves.
+      jobs lack the VTE introspection data), in non-VTE terminals, and in a
+      physical session. Not covered: ibus-daemon exiting while text is held.
+- [ ] The IBus+evdev ownership handoff (draft #339) stays disabled
+      (`EVDEV_FALLBACK_HANDOFF_ENABLED = false`); terminal preedit closes the
+      gap it was meant to fill. Revisit only for a front end where preedit
+      cannot work, after the draft's open questions are decided.
 
 ### 3. Sway and Hyprland certification
 
@@ -521,10 +529,17 @@ against the current code; design them independently rather than porting.
       it. Detect Fcitx5, check that a compatible bridge is loaded, report it
       in setup, and make it usable from every output route under the same
       focus and replacement checks. This does not change GNOME's IBus limits.
+      Detection and reporting are done (`wayexpand doctor`, text and JSON);
+      using the bridge from the other output routes remains.
 - [ ] **Persistent Unicode keymaps.** Build the virtual-keyboard keymaps for
       the library's characters when a configuration loads, instead of
-      checking or uploading one during an expansion. Benchmark first; it may
-      not be faster everywhere.
+      checking or uploading one during an expansion. Benchmarked on
+      2026-12-19 and deferred: building a generated keymap takes under
+      0.1 ms, and libxkbcommon compiles one in about 1 ms whatever its size
+      (0.97 ms for 10 characters, 1.23 ms for 230), so an upload costs
+      about 2 ms (compositor and client), less than one paced keystroke
+      (12 ms). Revisit only if a client is shown to mishandle keymap
+      changes during output.
 - [ ] **Keys typed during an expansion (evdev only).** Holding back and
       replaying physical keys with `EVIOCGRAB` while text is inserted. Only
       as an explicit opt-in, with bounded queues, focus fencing, timeout
@@ -549,9 +564,17 @@ against the current code; design them independently rather than porting.
       (93 without leaving anything out); the rest need scripts, shell
       commands, the clipboard or forms with dynamic variables, or exceed the
       10,000-snippet or size limits.
+- [x] **Espanso Hub compatibility in search results.** Search shows kept
+      and left-out counts and the main reasons, computed once per hub copy.
+      Of the 192 packages a hub copy holds (9 of 201 exceed the download
+      limits), 128 convert, 93 fully.
 - [ ] **Time zones in date variables** (`{{date:%H:%M|tz=UTC}}`, IANA
       names). Date variables use local time only today.
-- [ ] **Omarchy integration.**
+- [ ] **Omarchy integration.** Diagnosis is in: when another input method
+      such as Omarchy's Fcitx5 holds the seat, the daemon records
+      `input_method_unavailable` and `wayexpand why` reports
+      `WX-IM-TAKEN-001`, and TROUBLESHOOTING.md covers Omarchy. Still to do:
+      a test on a real Omarchy install.
 
 Keep, where SnipExpand differs: app exclusions fail closed when the focused
 application is unknown (SnipExpand allows the expansion), capture stays

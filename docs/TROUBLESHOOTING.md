@@ -772,6 +772,29 @@ is not connected, so typing there is not seen. Click another window and
 back (or another field), and expansion works again. Logging in starts the
 service before any field has focus, so this does not happen at login.
 
+### Another input method holds the seat (Fcitx5, Omarchy)
+
+On wlroots compositors and niri, only one client can hold the
+input-method interface for a seat. If Fcitx5, IBus, or an on-screen keyboard
+already holds it, the compositor withdraws WayExpand's grab: the daemon keeps
+retrying, `wayexpand status` shows `input_last_disconnect_reason=input_method_unavailable`,
+and `wayexpand why` reports `WX-IM-TAKEN-001`.
+
+Omarchy (Hyprland under uwsm) sets Fcitx5's environment variables in
+`~/.config/environment.d/fcitx.conf`. If Fcitx5 is running there, choose one:
+
+- Stop Fcitx5 and keep it from starting, if you do not use it, then
+  `systemctl --user restart wayexpand.service`.
+- Keep Fcitx5 and use the evdev route instead:
+  `wayexpand setup --mode maximum` (read
+  [BACKENDS_SENSITIVE_FIELDS.md](BACKENDS_SENSITIVE_FIELDS.md) first).
+
+Omarchy expects your own autostart entries in `~/.config/hypr/autostart.conf`,
+in the form `exec-once = uwsm-app -- <command>`. WayExpand itself runs as a
+systemd user service, so it does not need an entry there. Omarchy has not been
+tested with WayExpand; this section is based on Omarchy's shipped
+configuration.
+
 ### GNOME
 
 #### App_filter not supported

@@ -102,7 +102,7 @@ pub(crate) fn convert_reference(reference: &HubReference<'_>) -> Result<Converte
     };
     let directory = private_conversion_directory()?;
     // Construct the guard first so the directory is removed on every path.
-    let cleanup = CleanupDirectory(directory.clone());
+    let mut cleanup = CleanupDirectory(Some(directory.clone()));
     let conversion =
         wayexpand_core::convert_espanso_hub_package(&package, &directory).map_err(|error| {
             config_error(format!(
@@ -110,7 +110,7 @@ pub(crate) fn convert_reference(reference: &HubReference<'_>) -> Result<Converte
                 package.name, package.version
             ))
         })?;
-    std::mem::forget(cleanup);
+    cleanup.disarm();
     Ok(ConvertedHubPack {
         directory,
         library,
@@ -118,11 +118,21 @@ pub(crate) fn convert_reference(reference: &HubReference<'_>) -> Result<Converte
     })
 }
 
-struct CleanupDirectory(PathBuf);
+/// Removes a directory when dropped, unless disarmed once its ownership has
+/// passed elsewhere.
+struct CleanupDirectory(Option<PathBuf>);
+
+impl CleanupDirectory {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for CleanupDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -215,6 +225,246 @@ fn summary_matches(summary: &wayexpand_core::EspansoHubSummary, query: &str) -> 
             .any(|tag| tag.to_lowercase().contains(query))
 }
 
+/// How a hub package converts, cached per hub copy so that search can show
+/// it. Reasons are fixed categories, never hub-supplied text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HubCompatibility {
+    pub version: String,
+    pub convertible: bool,
+    pub kept: usize,
+    pub left_out: usize,
+    /// The most common reasons matches were left out, most frequent first.
+    pub reasons: Vec<ReasonCount>,
+    /// Why the package cannot be converted at all, when it cannot.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReasonCount {
+    pub reason: String,
+    pub count: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CompatibilityIndex {
+    format: u32,
+    /// The hub copy's commit and the converter's build: a change to either
+    /// recomputes the index.
+    revision: String,
+    converter: String,
+    packages: std::collections::BTreeMap<String, HubCompatibility>,
+}
+
+const COMPATIBILITY_INDEX_FILE: &str = ".wayexpand-hub-compatibility.json";
+const COMPATIBILITY_INDEX_FORMAT: u32 = 1;
+const MAX_COMPATIBILITY_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+const SHOWN_REASONS: usize = 3;
+
+/// A fixed category for a left-out match's reason.
+fn reason_category(reason: &str) -> &'static str {
+    let has = |needle: &str| reason.contains(needle);
+    if has("executes external code") {
+        "runs scripts or shell commands"
+    } else if has("clipboard") {
+        "reads the clipboard"
+    } else if has("form") {
+        "uses a form WayExpand cannot convert"
+    } else if has("nested match") {
+        "uses nested matches"
+    } else if has("defined more than once") {
+        "defines a trigger more than once"
+    } else if has("template syntax") {
+        "uses template syntax WayExpand cannot parse"
+    } else if has("no safe automatic conversion") {
+        "uses an unsupported variable type"
+    } else if has("date variable") {
+        "uses date options WayExpand cannot convert"
+    } else if has("choice variable") || has("random variable") {
+        "uses choice or random lists that need manual conversion"
+    } else if has("option") || has("parameters") {
+        "uses options WayExpand does not map"
+    } else if has("no `trigger`") {
+        "has no trigger"
+    } else {
+        "uses another unsupported feature"
+    }
+}
+
+fn top_reasons<'a>(reasons: impl IntoIterator<Item = &'a str>) -> Vec<ReasonCount> {
+    let mut counts: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    for reason in reasons {
+        *counts.entry(reason_category(reason)).or_default() += 1;
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(right.0)));
+    counts
+        .into_iter()
+        .take(SHOWN_REASONS)
+        .map(|(reason, count)| ReasonCount {
+            reason: reason.to_owned(),
+            count,
+        })
+        .collect()
+}
+
+fn problem_category(error: &wayexpand_core::EspansoHubError) -> &'static str {
+    use wayexpand_core::EspansoHubError as E;
+    match error {
+        E::NothingConverted { .. } => "no match converts safely",
+        E::TooLarge { .. } => "a package file exceeds the size limit",
+        E::Manifest(_) => "its manifest is invalid",
+        E::Import(_) => "its match file cannot be imported",
+        E::Pack(_) => "the converted pack exceeds pack limits",
+        E::Read { .. } | E::NotRegular { .. } => "a package file cannot be read",
+        _ => "it cannot be converted",
+    }
+}
+
+/// Convert one package into a private temporary directory, only to learn
+/// how it converts.
+fn assess_package(package: &wayexpand_core::EspansoHubPackage) -> Result<HubCompatibility> {
+    let directory = private_conversion_directory()?;
+    let result = wayexpand_core::convert_espanso_hub_package(package, &directory);
+    let _ = fs::remove_dir_all(&directory);
+    Ok(match result {
+        Ok(conversion) => HubCompatibility {
+            version: package.version.clone(),
+            convertible: true,
+            kept: conversion.inspection.expansion_count,
+            left_out: conversion.report.unsupported,
+            reasons: top_reasons(
+                conversion
+                    .report
+                    .unsupported_matches
+                    .iter()
+                    .map(|unsupported| unsupported.reason.as_str()),
+            ),
+            problem: None,
+        },
+        Err(error) => {
+            let (left_out, reasons) = match &error {
+                wayexpand_core::EspansoHubError::NothingConverted {
+                    unsupported,
+                    reasons,
+                } => (
+                    *unsupported,
+                    top_reasons(reasons.iter().map(String::as_str)),
+                ),
+                _ => (0, Vec::new()),
+            };
+            HubCompatibility {
+                version: package.version.clone(),
+                convertible: false,
+                kept: 0,
+                left_out,
+                reasons,
+                problem: Some(problem_category(&error).to_owned()),
+            }
+        }
+    })
+}
+
+fn read_compatibility_index(path: &Path, revision: &str) -> Option<CompatibilityIndex> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path.join(COMPATIBILITY_INDEX_FILE))
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_COMPATIBILITY_INDEX_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_COMPATIBILITY_INDEX_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let index: CompatibilityIndex = serde_json::from_str(&text).ok()?;
+    (index.format == COMPATIBILITY_INDEX_FORMAT
+        && index.revision == revision
+        && index.converter == build_info::COMMIT)
+        .then_some(index)
+}
+
+/// The compatibility of every package in a hub copy: read from the cache
+/// when it is for this commit and this build, otherwise computed (once, by
+/// converting each package) and cached. Packages that cannot be listed are
+/// left out of the map.
+pub(crate) fn compatibility_index(
+    path: &Path,
+) -> Result<std::collections::BTreeMap<String, HubCompatibility>> {
+    let revision = crate::sync::git_library_ok(path, &["rev-parse", "HEAD"])?;
+    if let Some(index) = read_compatibility_index(path, &revision) {
+        return Ok(index.packages);
+    }
+    let (summaries, _) = wayexpand_core::list_espanso_hub(path)
+        .map_err(|error| config_error(format!("Espanso Hub copy: {error}")))?;
+    eprintln!(
+        "Checking how {} Espanso Hub package(s) convert; this happens once per hub copy…",
+        summaries.len()
+    );
+    let mut packages = std::collections::BTreeMap::new();
+    for summary in summaries {
+        if let Ok(package) =
+            wayexpand_core::find_espanso_hub_package(path, &summary.name, Some(&summary.version))
+        {
+            packages.insert(summary.name, assess_package(&package)?);
+        }
+    }
+    let index = CompatibilityIndex {
+        format: COMPATIBILITY_INDEX_FORMAT,
+        revision,
+        converter: build_info::COMMIT.to_owned(),
+        packages,
+    };
+    // Written beside the checkout's files and renamed into place, so a
+    // reader never sees a partial index. A failed write only costs a
+    // recomputation next time.
+    let temporary = path.join(format!(
+        "{COMPATIBILITY_INDEX_FILE}.{}.tmp",
+        std::process::id()
+    ));
+    let written = serde_json::to_vec(&index)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temporary)?;
+            std::io::Write::write_all(&mut file, &bytes)?;
+            file.sync_all()?;
+            fs::rename(&temporary, path.join(COMPATIBILITY_INDEX_FILE))
+        });
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    Ok(index.packages)
+}
+
+/// One line for search results.
+fn compatibility_line(compatibility: &HubCompatibility) -> String {
+    let reasons = compatibility
+        .reasons
+        .iter()
+        .map(|reason| format!("{} ({})", reason.reason, reason.count))
+        .collect::<Vec<_>>()
+        .join("; ");
+    match (&compatibility.problem, compatibility.left_out) {
+        (Some(problem), _) if reasons.is_empty() => format!("Cannot be converted: {problem}"),
+        (Some(problem), _) => format!("Cannot be converted: {problem}; left out: {reasons}"),
+        (None, 0) => format!("Converts fully: {} snippet(s)", compatibility.kept),
+        (None, left_out) => format!(
+            "Converts {} of {} snippet(s); left out: {reasons}",
+            compatibility.kept,
+            compatibility.kept + left_out
+        ),
+    }
+}
+
 /// Search one hub copy. Returns the JSON entries; prints them unless `json`.
 pub(crate) fn search_hub(
     library: &str,
@@ -229,6 +479,18 @@ pub(crate) fn search_hub(
         .into_iter()
         .filter(|summary| summary_matches(summary, &query))
         .collect();
+    // Compatibility is informational: a failure to compute it never hides
+    // search results.
+    let compatibility = if matches.is_empty() {
+        Default::default()
+    } else {
+        compatibility_index(path).unwrap_or_default()
+    };
+    let compatibility_of = |summary: &wayexpand_core::EspansoHubSummary| {
+        compatibility
+            .get(&summary.name)
+            .filter(|entry| entry.version == summary.version)
+    };
     if !json {
         if matches.is_empty() {
             println!("No matching Espanso Hub packages in {library}.");
@@ -252,6 +514,9 @@ pub(crate) fn search_hub(
                 if !summary.description.is_empty() {
                     println!("  {}", summary.description);
                 }
+                if let Some(entry) = compatibility_of(summary) {
+                    println!("  {}", compatibility_line(entry));
+                }
             }
         }
         if invalid > 0 {
@@ -261,7 +526,9 @@ pub(crate) fn search_hub(
     Ok(matches
         .into_iter()
         .map(|summary| {
+            let compatibility = compatibility_of(&summary).cloned();
             serde_json::json!({
+                "compatibility": compatibility,
                 "reference": format!("{REFERENCE_PREFIX}{}", summary.name),
                 "library": library,
                 "package": summary.name,
@@ -279,6 +546,113 @@ pub(crate) fn search_hub(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn left_out_reasons_become_fixed_categories() {
+        assert_eq!(
+            reason_category("shell variable `out` executes external code and was not imported"),
+            "runs scripts or shell commands"
+        );
+        assert_eq!(
+            reason_category(
+                "the trigger is defined more than once, so neither definition was imported"
+            ),
+            "defines a trigger more than once"
+        );
+        // Hub-supplied names never reach the category.
+        assert_eq!(
+            reason_category(
+                "strict mode discarded the match because option `\u{1b}[31m` is not mapped"
+            ),
+            "uses options WayExpand does not map"
+        );
+        assert_eq!(
+            reason_category("something new"),
+            "uses another unsupported feature"
+        );
+        let reasons = top_reasons([
+            "clipboard variable `c` was not imported",
+            "shell variable `a` executes external code and was not imported",
+            "script variable `b` executes external code and was not imported",
+            "match has no `trigger` or `triggers` value",
+            "nested match references \":x\", which was not imported as a static snippet",
+        ]);
+        assert_eq!(reasons.len(), SHOWN_REASONS);
+        assert_eq!(reasons[0].reason, "runs scripts or shell commands");
+        assert_eq!(reasons[0].count, 2);
+    }
+
+    #[test]
+    fn compatibility_lines_say_what_converts() {
+        let mut entry = HubCompatibility {
+            version: "1.0.0".into(),
+            convertible: true,
+            kept: 48,
+            left_out: 0,
+            reasons: Vec::new(),
+            problem: None,
+        };
+        assert_eq!(compatibility_line(&entry), "Converts fully: 48 snippet(s)");
+        entry.left_out = 2;
+        entry.reasons = vec![ReasonCount {
+            reason: "reads the clipboard".into(),
+            count: 2,
+        }];
+        assert_eq!(
+            compatibility_line(&entry),
+            "Converts 48 of 50 snippet(s); left out: reads the clipboard (2)"
+        );
+        entry.convertible = false;
+        entry.kept = 0;
+        entry.problem = Some("no match converts safely".into());
+        assert_eq!(
+            compatibility_line(&entry),
+            "Cannot be converted: no match converts safely; left out: reads the clipboard (2)"
+        );
+    }
+
+    #[test]
+    fn a_stale_or_foreign_compatibility_index_is_ignored() {
+        let directory = std::env::temp_dir().join(format!(
+            "wayexpand-hub-index-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let write = |format: u32, revision: &str, converter: &str| {
+            let index = CompatibilityIndex {
+                format,
+                revision: revision.into(),
+                converter: converter.into(),
+                packages: Default::default(),
+            };
+            fs::write(
+                directory.join(COMPATIBILITY_INDEX_FILE),
+                serde_json::to_vec(&index).unwrap(),
+            )
+            .unwrap();
+        };
+        write(COMPATIBILITY_INDEX_FORMAT, "abc", build_info::COMMIT);
+        assert!(read_compatibility_index(&directory, "abc").is_some());
+        assert!(read_compatibility_index(&directory, "def").is_none());
+        write(COMPATIBILITY_INDEX_FORMAT, "abc", "another-build");
+        assert!(read_compatibility_index(&directory, "abc").is_none());
+        write(COMPATIBILITY_INDEX_FORMAT + 1, "abc", build_info::COMMIT);
+        assert!(read_compatibility_index(&directory, "abc").is_none());
+        // A symlinked index is never followed.
+        write(COMPATIBILITY_INDEX_FORMAT, "abc", build_info::COMMIT);
+        fs::rename(
+            directory.join(COMPATIBILITY_INDEX_FILE),
+            directory.join("real.json"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("real.json", directory.join(COMPATIBILITY_INDEX_FILE)).unwrap();
+        assert!(read_compatibility_index(&directory, "abc").is_none());
+        fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn references_parse_strictly() {

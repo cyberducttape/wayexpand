@@ -605,3 +605,161 @@ mod ibus_summary_tests {
         );
     }
 }
+
+/// What doctor says about Fcitx5 and the direct-commit bridge. Informational:
+/// it never fails doctor, because the bridge is optional and off by default.
+pub(crate) struct Fcitx5Assessment {
+    pub(crate) state: &'static str,
+    pub(crate) line: Option<String>,
+    pub(crate) next: Option<&'static str>,
+}
+
+/// `enabled` is `settings.fcitx5_direct_commit`; `backend` is the running
+/// daemon's output backend, when known. Only the libei route uses the bridge.
+pub(crate) fn fcitx5_assessment(
+    probe: &wayexpand_backend_libei::Fcitx5BridgeProbe,
+    enabled: bool,
+    backend: Option<&str>,
+) -> Fcitx5Assessment {
+    use wayexpand_backend_libei::Fcitx5BridgeProbe as Probe;
+    let libei = backend == Some("libei");
+    match probe {
+        Probe::SessionBusUnavailable => Fcitx5Assessment {
+            state: "unknown",
+            line: enabled.then(|| "Fcitx5 direct commit: enabled, but the session bus could not be reached to look for the bridge".into()),
+            next: None,
+        },
+        Probe::FcitxNotRunning => Fcitx5Assessment {
+            state: "fcitx5-not-running",
+            line: enabled.then(|| "Fcitx5 direct commit: enabled, but Fcitx5 is not running; the libei route types normally".into()),
+            next: None,
+        },
+        Probe::BridgeMissing => Fcitx5Assessment {
+            state: "bridge-missing",
+            line: Some(if enabled {
+                "Fcitx5 direct commit: enabled, but Fcitx5 has no compatible bridge loaded; the libei route types normally".into()
+            } else {
+                "Fcitx5: running without a compatible direct-commit bridge (optional)".into()
+            }),
+            next: enabled.then_some("Install and load a compatible Fcitx5 bridge addon, or set fcitx5_direct_commit = false; see docs/BACKENDS.md"),
+        },
+        Probe::Bridge { build_id } => {
+            let (state, line, next) = match (enabled, libei) {
+                (true, true) => (
+                    "in-use",
+                    format!("Fcitx5 direct commit: in use on the libei route (bridge {build_id})"),
+                    None,
+                ),
+                (true, false) => (
+                    "enabled-unused",
+                    format!(
+                        "Fcitx5 direct commit: enabled and the bridge ({build_id}) is loaded, but the current route ({}) does not use it",
+                        backend.unwrap_or("unknown")
+                    ),
+                    Some("Only the libei output route uses the Fcitx5 bridge"),
+                ),
+                (false, _) => (
+                    "available",
+                    format!("Fcitx5 direct commit: a compatible bridge ({build_id}) is loaded but not enabled"),
+                    Some("Set fcitx5_direct_commit = true to let the libei route commit through it; see docs/BACKENDS.md"),
+                ),
+            };
+            Fcitx5Assessment {
+                state,
+                line: Some(line),
+                next,
+            }
+        }
+    }
+}
+
+pub(crate) fn fcitx5_probe_json(
+    probe: &wayexpand_backend_libei::Fcitx5BridgeProbe,
+    enabled: bool,
+    backend: Option<&str>,
+) -> serde_json::Value {
+    use wayexpand_backend_libei::Fcitx5BridgeProbe as Probe;
+    let assessment = fcitx5_assessment(probe, enabled, backend);
+    serde_json::json!({
+        "state": assessment.state,
+        "setting_enabled": enabled,
+        "fcitx5_running": match probe {
+            Probe::SessionBusUnavailable => serde_json::Value::Null,
+            Probe::FcitxNotRunning => false.into(),
+            Probe::BridgeMissing | Probe::Bridge { .. } => true.into(),
+        },
+        "bridge_build_id": match probe {
+            Probe::Bridge { build_id } => serde_json::Value::from(build_id.as_str()),
+            _ => serde_json::Value::Null,
+        },
+        "detail": assessment.line,
+        "next": assessment.next,
+    })
+}
+
+/// Print the Fcitx5 line, if there is anything worth saying.
+pub(crate) fn print_fcitx5_diagnostics(enabled: bool, backend: Option<&str>) {
+    let probe = wayexpand_backend_libei::probe_fcitx5_bridge();
+    let assessment = fcitx5_assessment(&probe, enabled, backend);
+    if let Some(line) = assessment.line {
+        println!("{line}");
+        if let Some(next) = assessment.next {
+            println!("  Next: {next}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fcitx5_tests {
+    use super::*;
+    use wayexpand_backend_libei::Fcitx5BridgeProbe as Probe;
+
+    fn bridge() -> Probe {
+        Probe::Bridge {
+            build_id: "0.3".into(),
+        }
+    }
+
+    #[test]
+    fn fcitx5_is_silent_unless_it_is_running_or_enabled() {
+        for probe in [Probe::SessionBusUnavailable, Probe::FcitxNotRunning] {
+            assert!(fcitx5_assessment(&probe, false, Some("libei"))
+                .line
+                .is_none());
+            assert!(fcitx5_assessment(&probe, true, Some("libei"))
+                .line
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn fcitx5_reports_whether_the_bridge_is_actually_used() {
+        assert_eq!(
+            fcitx5_assessment(&bridge(), true, Some("libei")).state,
+            "in-use"
+        );
+        let unused = fcitx5_assessment(&bridge(), true, Some("input-method"));
+        assert_eq!(unused.state, "enabled-unused");
+        assert!(unused.line.unwrap().contains("input-method"));
+        assert_eq!(
+            fcitx5_assessment(&bridge(), false, Some("libei")).state,
+            "available"
+        );
+        let missing = fcitx5_assessment(&Probe::BridgeMissing, true, Some("libei"));
+        assert_eq!(missing.state, "bridge-missing");
+        assert!(missing.next.is_some());
+        assert!(fcitx5_assessment(&Probe::BridgeMissing, false, None)
+            .next
+            .is_none());
+    }
+
+    #[test]
+    fn fcitx5_json_reports_running_and_build() {
+        let report = fcitx5_probe_json(&bridge(), true, Some("libei"));
+        assert_eq!(report["fcitx5_running"], true);
+        assert_eq!(report["bridge_build_id"], "0.3");
+        assert_eq!(report["state"], "in-use");
+        let report = fcitx5_probe_json(&Probe::SessionBusUnavailable, false, None);
+        assert!(report["fcitx5_running"].is_null());
+    }
+}
