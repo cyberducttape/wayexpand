@@ -715,6 +715,31 @@ fn validate_dropping_invalid_matches(
         .iter()
         .map(|warning| warning.trigger.clone())
         .collect();
+    // Every duplicate at once, with the check validation uses (effective
+    // triggers of keyboard-matchable literal snippets). Removing them one
+    // validation at a time cost a full revalidation per duplicate.
+    let mut owners: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    for (index, expansion) in config.expansion.iter().enumerate() {
+        if expansion.is_keyboard_matchable() && !expansion.is_regex() {
+            for trigger in expansion.effective_triggers() {
+                owners.entry(trigger).or_default().push(index);
+            }
+        }
+    }
+    let mut duplicated: Vec<usize> = owners
+        .into_values()
+        .filter(|indices| indices.len() > 1)
+        .flatten()
+        .collect();
+    duplicated.sort_unstable();
+    duplicated.dedup();
+    drop_matches(
+        config,
+        report,
+        &warned,
+        duplicated,
+        "the trigger is defined more than once, so neither definition was imported",
+    );
     for _ in 0..MAX_DROPPED_INVALID_MATCHES {
         let (drop, reason): (Vec<usize>, &str) = match config.validate() {
             Ok(()) => return Ok(()),
@@ -734,21 +759,33 @@ fn validate_dropping_invalid_matches(
             ),
             Err(error) => return Err(error.into()),
         };
-        for index in drop.into_iter().rev() {
-            let expansion = config.expansion.remove(index);
-            if warned.contains(&expansion.trigger) {
-                report.migrated_with_warnings = report.migrated_with_warnings.saturating_sub(1);
-            } else {
-                report.fully_migrated = report.fully_migrated.saturating_sub(1);
-            }
-            report.unsupported += 1;
-            report.unsupported_matches.push(EspansoUnsupportedMatch {
-                trigger: expansion.trigger,
-                reason: reason.into(),
-            });
-        }
+        drop_matches(config, report, &warned, drop, reason);
     }
     config.validate().map_err(Into::into)
+}
+
+/// Remove the expansions at `indices` (ascending, unique) and record each
+/// as left out for `reason`.
+fn drop_matches(
+    config: &mut Config,
+    report: &mut EspansoImportReport,
+    warned: &std::collections::HashSet<String>,
+    indices: Vec<usize>,
+    reason: &str,
+) {
+    for index in indices.into_iter().rev() {
+        let expansion = config.expansion.remove(index);
+        if warned.contains(&expansion.trigger) {
+            report.migrated_with_warnings = report.migrated_with_warnings.saturating_sub(1);
+        } else {
+            report.fully_migrated = report.fully_migrated.saturating_sub(1);
+        }
+        report.unsupported += 1;
+        report.unsupported_matches.push(EspansoUnsupportedMatch {
+            trigger: expansion.trigger,
+            reason: reason.into(),
+        });
+    }
 }
 
 fn remove_unresolved_nested_matches(config: &mut Config, report: &mut EspansoImportReport) {
@@ -1027,6 +1064,30 @@ mod tests {
             .unsupported_matches
             .iter()
             .all(|unsupported| !unsupported.reason.contains("(>_<)")));
+    }
+
+    #[test]
+    fn hub_packages_drop_any_number_of_duplicates_in_one_pass() {
+        // More duplicates than the per-validation removal cap allows.
+        let mut yaml = String::from("matches:\n  - trigger: ':keep'\n    replace: kept\n");
+        for index in 0..300 {
+            for copy in 0..2 {
+                yaml.push_str(&format!(
+                    "  - trigger: ':d{index}'\n    replace: 'copy {copy}'\n"
+                ));
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-espanso-many-dups-{}.yml",
+            std::process::id()
+        ));
+        fs::write(&path, yaml).unwrap();
+        let imported = import_espanso_package_file(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(imported.config.expansion.len(), 1);
+        assert_eq!(imported.config.expansion[0].trigger, ":keep");
+        assert_eq!(imported.report.unsupported, 600);
+        assert_eq!(imported.report.fully_migrated, 1);
     }
 
     #[test]

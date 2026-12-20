@@ -519,6 +519,22 @@ impl IbusEngineAdapter {
     fn output_admitted(&mut self, result: &wayexpand_core::ExpansionResult) -> bool {
         let replacement_chars =
             result.insert.chars().count() + usize::from(result.reinsert_after.is_some());
+        // The control-character contract every other output route enforces:
+        // only line breaks and tabs are text. An escape or other control
+        // character would reach the client as committed text.
+        let checked = match result.reinsert_after {
+            Some(character) => {
+                let mut text = result.insert.to_string();
+                text.push(character);
+                wayexpand_core::validate_output_text(&text)
+            }
+            None => wayexpand_core::validate_output_text(&result.insert),
+        };
+        if let Err(error) = checked {
+            self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
+            warn!(%error, "IBus replacement refused by the output text contract");
+            return false;
+        }
         let limit = self.engine.ibus_commit_max_chars();
         if replacement_chars > limit {
             self.note(|telemetry, field| telemetry.refusal(field, IbusRefusal::Policy));
@@ -807,12 +823,18 @@ impl IbusEngineAdapter {
         if !self.held.ends_with(delivered) {
             return false;
         }
-        let control = result
-            .insert
-            .chars()
-            .chain(result.reinsert_after)
-            .any(char::is_control);
-        !control || self.engine.terminal_paste_allow_multiline_typing()
+        // Multiline permission covers only line breaks and tabs (Enter and
+        // Tab). Any other control character is never committed to a
+        // terminal, whatever the setting.
+        let mut line_breaks_or_tabs = false;
+        for character in result.insert.chars().chain(result.reinsert_after) {
+            match character {
+                '\n' | '\r' | '\t' => line_breaks_or_tabs = true,
+                character if character.is_control() => return false,
+                _ => {}
+            }
+        }
+        !line_breaks_or_tabs || self.engine.terminal_paste_allow_multiline_typing()
     }
 
     /// The terminal-preedit form of a replacement: hide the preedit and
@@ -1932,6 +1954,32 @@ replacement = "sigtext"
         client.type_text(&mut adapter, ":sig");
         assert_eq!(client.text(), ":sig");
         assert_eq!(adapter.last_expansion_outcome(), None);
+    }
+
+    #[test]
+    fn control_characters_other_than_line_breaks_and_tabs_are_never_committed() {
+        // C0 (ESC, BEL), DEL and C1 (NEL, CSI): none may reach a field,
+        // and a refusal leaves the trigger untouched.
+        for escaped in ["\\u001b", "\\u0007", "\\u007f", "\\u0085", "\\u009b"] {
+            let config = Config::parse(&format!(
+                "[settings]\ncompatibility_mode = \"tracked-focus\"\n[[expansion]]\ntrigger = \":esc\"\nreplacement = \"a{escaped}b\"\n",
+            ))
+            .unwrap();
+            let mut adapter = focused(IbusEngineAdapter::new(
+                ExpansionEngine::new(config).unwrap(),
+            ));
+            adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+            adapter.set_content_type(0, 0);
+            let mut client = Client::default();
+            let actions = client.type_text(&mut adapter, ":esc");
+            assert_eq!(client.text(), ":esc", "{escaped}");
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, IbusAction::DeleteSurroundingText { .. })),
+                "{escaped} deleted the trigger"
+            );
+        }
     }
 
     #[test]
@@ -3317,6 +3365,94 @@ replacement = "Hello there"
         assert_eq!(terminal.sent, "a Sam ");
         terminal.type_text(&mut adapter, "sigs ");
         assert_eq!(terminal.sent, "a Sam sigs ");
+    }
+
+    #[test]
+    fn a_reload_while_text_is_held_never_loses_or_reorders_it() {
+        // Same configuration: the new matcher starts empty, so the trigger
+        // in progress cannot complete, but every typed character arrives.
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "a:s");
+        assert_eq!(terminal.preedit, ":s");
+        // The helper sets the compatibility mode in code; a real
+        // configuration carries it.
+        let reloaded = ENABLED.replace(
+            "[settings]\n",
+            "[settings]\ncompatibility_mode = \"tracked-focus\"\n",
+        );
+        adapter
+            .replace_config(Config::parse(&reloaded).unwrap())
+            .unwrap();
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(format!("{}{}", terminal.sent, terminal.preedit), "a:sig");
+        // Matching works again for the next trigger.
+        terminal.type_text(&mut adapter, " :sig");
+        assert!(
+            terminal.sent.ends_with(" Best, Sam!"),
+            "{:?}",
+            terminal.sent
+        );
+
+        // Terminal preedit turned off: the held text is committed before
+        // the next key, which then reaches the terminal as usual.
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "a:s");
+        adapter
+            .replace_config(
+                Config::parse(&ENABLED.replace("ibus_terminal_preedit = true", "")).unwrap(),
+            )
+            .unwrap();
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(terminal.sent, "a:sig");
+        assert!(terminal.preedit.is_empty());
+    }
+
+    #[test]
+    fn a_field_that_turns_sensitive_releases_held_text_and_holds_nothing_more() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":s");
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_PASSWORD, 0);
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(terminal.sent, ":sig");
+        assert!(terminal.preedit.is_empty());
+        // Back to a terminal: holding resumes.
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+        terminal.type_text(&mut adapter, " :sig");
+        assert!(
+            terminal.sent.ends_with(" Best, Sam!"),
+            "{:?}",
+            terminal.sent
+        );
+    }
+
+    #[test]
+    fn regex_triggers_are_never_held_and_do_not_expand_in_terminals() {
+        let mut adapter = terminal_adapter(
+            "[settings]\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = '(?P<n>[0-9]+)kg'\nmatch_mode = \"regex\"\nreplacement = \"{{capture:n}} kilograms\"\n",
+            GNOME_TERMINAL_CAPS,
+        );
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "12k");
+        assert_eq!(terminal.sent, "12k");
+        assert!(terminal.preedit.is_empty());
+        terminal.type_text(&mut adapter, "g");
+        assert_eq!(terminal.sent, "12kg");
+        assert!(terminal.preedit.is_empty());
+    }
+
+    #[test]
+    fn multiline_permission_never_admits_other_control_characters() {
+        let mut adapter = terminal_adapter(
+            "[settings]\nibus_terminal_preedit = true\nterminal_paste_allow_multiline_typing = true\n[[expansion]]\ntrigger = \":esc\"\nreplacement = \"a\\u001b[2Jb\"\n",
+            GNOME_TERMINAL_CAPS,
+        );
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":esc");
+        assert_eq!(terminal.sent, ":esc");
+        assert!(terminal.preedit.is_empty());
     }
 
     #[test]

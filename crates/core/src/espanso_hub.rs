@@ -74,7 +74,11 @@ pub enum EspansoHubError {
     #[error("package matches could not be imported: {0}")]
     Import(#[from] MigrationError),
     #[error("package has no match that converts safely ({unsupported} unsupported)")]
-    NothingConverted { unsupported: usize },
+    NothingConverted {
+        unsupported: usize,
+        /// Why each match was left out; reasons never quote snippet text.
+        reasons: Vec<String>,
+    },
     #[error("could not write the converted pack: {0}")]
     Write(io::Error),
     #[error("converted pack is invalid: {0}")]
@@ -267,6 +271,12 @@ pub fn convert_espanso_hub_package(
     if imported.config.expansion.is_empty() {
         return Err(EspansoHubError::NothingConverted {
             unsupported: imported.report.unsupported,
+            reasons: imported
+                .report
+                .unsupported_matches
+                .into_iter()
+                .map(|unsupported| unsupported.reason)
+                .collect(),
         });
     }
     let pack_manifest = PackManifest {
@@ -745,7 +755,8 @@ mod tests {
         let out = temp_dir();
         assert!(matches!(
             convert_espanso_hub_package(&found, out.path()),
-            Err(EspansoHubError::NothingConverted { unsupported: 1 })
+            Err(EspansoHubError::NothingConverted { unsupported: 1, ref reasons })
+                if reasons.len() == 1
         ));
     }
 

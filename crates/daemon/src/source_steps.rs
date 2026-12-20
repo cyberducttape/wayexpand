@@ -292,9 +292,18 @@ impl Daemon {
             }
             Ok(None) => {}
             Err(error) if error.retryable => {
-                warn!(%error, "input-method connection lost; reconnecting");
+                let unavailable = wayexpand_backend_input_method::is_unavailable_error(&error);
+                if unavailable {
+                    warn!("the compositor withdrew the input method, usually because another input method (such as Fcitx5) holds it; retrying");
+                } else {
+                    warn!(%error, "input-method connection lost; reconnecting");
+                }
                 self.input_method = None;
-                crate::counters::note_input_disconnected("transport_lost");
+                crate::counters::note_input_disconnected(if unavailable {
+                    "input_method_unavailable"
+                } else {
+                    "transport_lost"
+                });
                 self.connection_state = "reconnecting";
                 self.schedule_input_retry();
                 process_event_with_pending_buffer(
