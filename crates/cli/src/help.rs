@@ -195,6 +195,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     command("pack", Snippets, "Lint, test, sign, install and roll back snippet packs", &[
         "pack search <query>",
         "pack install <catalog>/<pack-id> ...",
+        "pack inspect|install espanso:<package>[@<version>] ...",
         "pack lint|test|diff|search|inspect|install|outdated|update ...",
         "pack lock|sync|list|path|remove|rollback|import|verify|sign ...",
     ])

@@ -525,8 +525,13 @@ against the current code; design them independently rather than porting.
       using the bridge from the other output routes remains.
 - [ ] **Persistent Unicode keymaps.** Build the virtual-keyboard keymaps for
       the library's characters when a configuration loads, instead of
-      checking or uploading one during an expansion. Benchmark first; it may
-      not be faster everywhere.
+      checking or uploading one during an expansion. Benchmarked on
+      2026-12-19 and deferred: building a generated keymap takes under
+      0.1 ms, and libxkbcommon compiles one in about 1 ms whatever its size
+      (0.97 ms for 10 characters, 1.23 ms for 230), so an upload costs
+      about 2 ms (compositor and client), less than one paced keystroke
+      (12 ms). Revisit only if a client is shown to mishandle keymap
+      changes during output.
 - [ ] **Keys typed during an expansion (evdev only).** Holding back and
       replaying physical keys with `EVIOCGRAB` while text is inserted. Only
       as an explicit opt-in, with bounded queues, focus fencing, timeout
@@ -545,9 +550,12 @@ against the current code; design them independently rather than porting.
       that teaches agents to create, validate, import and diagnose snippets
       without injecting text or running commands, and JSON schemas for TOML
       completion in editors (beyond `wayexpand schema`).
-- [ ] **Espanso Hub packages** (`wayexpand pack inspect|install
+- [x] **Espanso Hub packages** (`wayexpand pack inspect|install
       espanso:<name>`) through the existing strict Espanso importer and pack
-      validation.
+      validation. Of the 201 packages in the hub at the time, 124 convert
+      (93 without leaving anything out); the rest need scripts, shell
+      commands, the clipboard or forms with dynamic variables, or exceed the
+      10,000-snippet or size limits.
 - [ ] **Time zones in date variables** (`{{date:%H:%M|tz=UTC}}`, IANA
       names). Date variables use local time only today.
 - [ ] **Omarchy integration.** Diagnosis is in: when another input method
