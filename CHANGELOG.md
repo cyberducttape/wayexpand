@@ -6,11 +6,17 @@ All notable changes to WayExpand are documented here.
 
 - `wayexpand shortcut set` and the first-run guide can give the Quick Picker
   a shortcut on Sway, Hyprland and niri. The binding goes in a WayExpand-owned
-  file beside the main configuration, included once with a marked line; a
-  combination already bound there or in a directly included file is refused;
-  writes are atomic and keep a backup; Sway and niri validate the result and
-  restore the previous files on failure. Unit-tested only on these
-  compositors.
+  file beside the main configuration, included once with a marked line. A
+  combination already bound is refused: the check follows nested and
+  pattern includes with variables carried across files, and on Hyprland
+  also asks the running compositor. When a conflict cannot be ruled out
+  (an unreadable file, an unresolvable include, a keycode binding with the
+  same modifiers, malformed syntax), nothing is written and the binding is
+  given for manual setup. The edit is a transaction: any failed step or
+  failed validation (Sway and niri) restores every changed file, and the
+  error says whether that worked and where the backup is. A WayExpand-named
+  file WayExpand did not write is never overwritten or removed, and reload
+  failures are reported. Unit-tested only on these compositors.
 
 - The IBus engine now refuses replacements containing control characters
   other than line breaks and tabs, like every other output route. Before, an

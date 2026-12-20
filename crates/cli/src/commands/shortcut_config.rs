@@ -7,8 +7,18 @@
 //! time; nothing else in it is touched, and `remove` deletes only that line
 //! and the owned file.
 //!
-//! - A key combination already bound in the main configuration or in a file
-//!   it includes directly is refused, never overridden.
+//! - A key combination already bound is refused, never overridden. The scan
+//!   follows the main configuration and every file it includes, nested and
+//!   through filename patterns, in order and with variables carried across
+//!   files; on Hyprland it also asks the running compositor for the bindings
+//!   it has loaded. When a conflict cannot be ruled out (an unreadable file,
+//!   an include that cannot be resolved, a keycode binding with the same
+//!   modifiers, malformed syntax), nothing is written and the binding is
+//!   given for manual setup.
+//! - The edit is a transaction: every changed file is restored if any step
+//!   or the validation fails, and the error says whether restoring worked.
+//!   A WayExpand-named file WayExpand did not write is never overwritten or
+//!   removed.
 //! - The main configuration is never created: a compositor without one uses
 //!   its system default, which a new file would replace.
 //! - Every write is atomic (a temporary file renamed into place, keeping the
@@ -147,12 +157,20 @@ impl Compositor {
         }
     }
 
+    /// The first line of WayExpand's own file, by which it is recognized.
+    fn managed_header(self) -> String {
+        format!(
+            "{} Quick Picker shortcut, managed by `wayexpand shortcut`.\n",
+            self.comment()
+        )
+    }
+
     fn managed_contents(self, keys: &Keys) -> String {
         let comment = self.comment();
         format!(
-            "{comment} Quick Picker shortcut, managed by `wayexpand shortcut`.\n\
-             {comment} Change it with `wayexpand shortcut set KEYS`; remove it with\n\
+            "{}{comment} Change it with `wayexpand shortcut set KEYS`; remove it with\n\
              {comment} `wayexpand shortcut remove`. Edits here are overwritten.\n{}\n",
+            self.managed_header(),
             self.binding(keys)
         )
     }
@@ -214,8 +232,15 @@ impl Combo {
     }
 }
 
-/// Replace `$name` variables defined earlier in the file (Sway `set $mod
-/// Mod4`, Hyprland `$mainMod = SUPER`).
+impl Combo {
+    fn same_modifiers(&self, other: &Combo) -> bool {
+        (self.ctrl, self.alt, self.shift, self.super_key)
+            == (other.ctrl, other.alt, other.shift, other.super_key)
+    }
+}
+
+/// Replace `$name` variables defined so far (Sway `set $mod Mod4`, Hyprland
+/// `$mainMod = SUPER`), including those set in files included earlier.
 fn expand_variables(text: &str, variables: &HashMap<String, String>) -> String {
     let mut text = text.to_owned();
     // Longest first, so `$mod` does not clobber `$modifier`.
@@ -235,126 +260,499 @@ fn strip_comment(line: &str, comment: &str) -> String {
         .to_owned()
 }
 
-/// Every key combination bound in one configuration file.
-fn bound_combos(compositor: Compositor, text: &str) -> Vec<Combo> {
-    let mut variables = HashMap::new();
-    let mut combos = Vec::new();
-    let mut niri_depth = 0usize;
-    let mut in_niri_binds = false;
-    for raw in text.lines() {
-        let line = strip_comment(raw, compositor.comment());
-        match compositor {
-            Compositor::Sway => {
-                let words: Vec<&str> = line.split_whitespace().collect();
-                if let ["set", name, value, ..] = words.as_slice() {
-                    variables.insert((*name).to_owned(), (*value).to_owned());
-                    continue;
-                }
-                let line = expand_variables(&line, &variables);
-                let mut words = line.split_whitespace();
-                if !matches!(words.next(), Some("bindsym" | "bindcode")) {
-                    continue;
-                }
-                if let Some(combo) = words.find(|word| !word.starts_with("--")) {
-                    let mut parts: Vec<&str> = combo.split('+').collect();
-                    if let Some(key) = parts.pop() {
-                        combos.extend(Combo::parse(parts.into_iter(), key));
+fn split_combo(combo: &str) -> (Vec<&str>, &str) {
+    let mut parts: Vec<&str> = combo.split('+').collect();
+    let key = parts.pop().unwrap_or_default();
+    (parts, key)
+}
+
+/// Includes nested deeper than this, or more included files than
+/// `MAX_INCLUDED_FILES`, make a conflict impossible to rule out.
+const MAX_INCLUDE_DEPTH: usize = 8;
+const MAX_INCLUDED_FILES: usize = 256;
+
+/// A scan of the effective configuration: the main file and, in order,
+/// every file it includes, with variables carried across files the way the
+/// compositor reads them. `Err` means a conflict cannot be ruled out (an
+/// unreadable file, an include WayExpand cannot resolve, a keycode binding
+/// with the same modifiers, malformed syntax), so nothing may be written.
+struct Scan<'a> {
+    compositor: Compositor,
+    /// The combination looked for; `None` collects every one into `found`.
+    wanted: Option<Combo>,
+    found: Vec<Combo>,
+    /// WayExpand's own file, never a conflict.
+    managed: &'a Path,
+    home: Option<PathBuf>,
+    variables: HashMap<String, String>,
+    visited: std::collections::HashSet<PathBuf>,
+    files: usize,
+}
+
+type ScanResult = std::result::Result<Option<String>, String>;
+
+impl<'a> Scan<'a> {
+    fn new(compositor: Compositor, wanted: Option<Combo>, managed: &'a Path) -> Self {
+        Scan {
+            compositor,
+            wanted,
+            found: Vec::new(),
+            managed,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            variables: HashMap::new(),
+            visited: Default::default(),
+            files: 0,
+        }
+    }
+
+    /// Where `combos` (bound in `path`) holds the wanted combination.
+    fn bound(&mut self, path: &Path, combos: Vec<Combo>) -> Option<String> {
+        match &self.wanted {
+            None => {
+                self.found.extend(combos);
+                None
+            }
+            Some(wanted) => combos.contains(wanted).then(|| path.display().to_string()),
+        }
+    }
+
+    /// A keycode binding cannot be compared with a key name; with the same
+    /// modifiers it may be the same key.
+    fn keycode(&self, path: &Path, modifiers: Vec<&str>) -> std::result::Result<(), String> {
+        let Some(wanted) = &self.wanted else {
+            return Ok(());
+        };
+        if Combo::parse(modifiers.into_iter(), "")
+            .iter()
+            .any(|combo| combo.same_modifiers(wanted))
+        {
+            return Err(format!(
+                "{} binds a key by its keycode with the same modifiers, which WayExpand cannot compare with {}",
+                path.display(),
+                wanted.key
+            ));
+        }
+        Ok(())
+    }
+
+    fn file(&mut self, path: &Path, text: &str, depth: usize) -> ScanResult {
+        if self.compositor == Compositor::Niri {
+            return self.niri_file(path, text, depth);
+        }
+        for raw in text.lines() {
+            let line = strip_comment(raw, self.compositor.comment());
+            if line.is_empty() {
+                continue;
+            }
+            match self.compositor {
+                Compositor::Sway => {
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    if let ["set", name, value @ ..] = words.as_slice() {
+                        let value = expand_variables(&value.join(" "), &self.variables);
+                        self.variables.insert((*name).to_owned(), value);
+                        continue;
+                    }
+                    let line = expand_variables(&line, &self.variables);
+                    if let Some(spec) = line.strip_prefix("include ") {
+                        if let Some(owner) = self.include(path, spec, depth)? {
+                            return Ok(Some(owner));
+                        }
+                        continue;
+                    }
+                    let mut words = line.split_whitespace();
+                    let command = words.next().unwrap_or_default();
+                    if !matches!(command, "bindsym" | "bindcode") {
+                        continue;
+                    }
+                    let Some(combo) = words.find(|word| !word.starts_with("--")) else {
+                        continue;
+                    };
+                    let (modifiers, key) = split_combo(combo);
+                    if command == "bindcode" {
+                        self.keycode(path, modifiers)?;
+                    } else if let Some(owner) =
+                        self.bound(path, Combo::parse(modifiers.into_iter(), key))
+                    {
+                        return Ok(Some(owner));
                     }
                 }
-            }
-            Compositor::Hyprland => {
-                let Some((left, right)) = line.split_once('=') else {
-                    continue;
-                };
-                let left = left.trim();
-                if left.starts_with('$') {
-                    variables.insert(left.to_owned(), right.trim().to_owned());
-                    continue;
+                Compositor::Hyprland => {
+                    let Some((left, right)) = line.split_once('=') else {
+                        continue;
+                    };
+                    let left = left.trim();
+                    let right = expand_variables(right.trim(), &self.variables);
+                    if left.starts_with('$') {
+                        self.variables.insert(left.to_owned(), right);
+                        continue;
+                    }
+                    if left == "source" {
+                        if let Some(owner) = self.include(path, &right, depth)? {
+                            return Ok(Some(owner));
+                        }
+                        continue;
+                    }
+                    if !left.starts_with("bind") {
+                        continue;
+                    }
+                    let mut fields = right.split(',');
+                    let (Some(modifiers), Some(key)) = (fields.next(), fields.next()) else {
+                        continue;
+                    };
+                    let modifiers: Vec<&str> = modifiers
+                        .split(|c: char| c.is_whitespace() || c == '_')
+                        .collect();
+                    let key = key.trim();
+                    if key.starts_with("code:") {
+                        self.keycode(path, modifiers)?;
+                    } else if let Some(owner) =
+                        self.bound(path, Combo::parse(modifiers.into_iter(), key))
+                    {
+                        return Ok(Some(owner));
+                    }
                 }
-                if !left.starts_with("bind") {
-                    continue;
-                }
-                let right = expand_variables(right, &variables);
-                let mut fields = right.split(',');
-                let (Some(mods), Some(key)) = (fields.next(), fields.next()) else {
-                    continue;
-                };
-                combos.extend(Combo::parse(
-                    mods.split(|c: char| c.is_whitespace() || c == '_'),
-                    key.trim(),
-                ));
+                Compositor::Niri => unreachable!("handled above"),
             }
-            Compositor::Niri => {
-                if niri_depth == 0 && line.starts_with("binds") {
-                    in_niri_binds = true;
-                } else if in_niri_binds && niri_depth == 1 {
-                    if let Some(combo) = line.split_whitespace().next() {
-                        if line.contains('{') {
-                            let mut parts: Vec<&str> = combo.split('+').collect();
-                            if let Some(key) = parts.pop() {
-                                combos.extend(Combo::parse(parts.into_iter(), key));
-                            }
+        }
+        Ok(None)
+    }
+
+    /// niri's KDL: `binds` children anywhere in the block (one per line or
+    /// several on one line), and top-level `include` statements.
+    fn niri_file(&mut self, path: &Path, text: &str, depth: usize) -> ScanResult {
+        let tokens =
+            niri_tokens(text).map_err(|why| format!("cannot read {}: {why}", path.display()))?;
+        let mut open: Vec<String> = Vec::new();
+        let mut statement: Vec<NiriToken> = Vec::new();
+        for token in tokens.into_iter().chain([NiriToken::End]) {
+            match token {
+                NiriToken::Open => {
+                    let name = match statement.first() {
+                        Some(NiriToken::Word(name) | NiriToken::Text(name)) => name.clone(),
+                        _ => String::new(),
+                    };
+                    if open.len() == 1 && open[0] == "binds" {
+                        let (modifiers, key) = split_combo(&name);
+                        if let Some(owner) =
+                            self.bound(path, Combo::parse(modifiers.into_iter(), key))
+                        {
+                            return Ok(Some(owner));
                         }
                     }
+                    open.push(name);
+                    statement.clear();
                 }
-                for character in line.chars() {
-                    match character {
-                        '{' => niri_depth += 1,
-                        '}' => {
-                            niri_depth = niri_depth.saturating_sub(1);
-                            if niri_depth == 0 {
-                                in_niri_binds = false;
-                            }
+                NiriToken::Close => {
+                    if open.pop().is_none() {
+                        return Err(format!("{} has an unmatched `}}`", path.display()));
+                    }
+                    statement.clear();
+                }
+                NiriToken::End => {
+                    if open.is_empty()
+                        && matches!(statement.first(), Some(NiriToken::Word(word)) if word == "include")
+                    {
+                        let Some(NiriToken::Text(spec)) = statement.last() else {
+                            return Err(format!(
+                                "{} has an include WayExpand cannot read",
+                                path.display()
+                            ));
+                        };
+                        let spec = spec.clone();
+                        if let Some(owner) = self.include(path, &spec, depth)? {
+                            return Ok(Some(owner));
+                        }
+                    }
+                    statement.clear();
+                }
+                token => statement.push(token),
+            }
+        }
+        if !open.is_empty() {
+            return Err(format!("{} has an unclosed `{{`", path.display()));
+        }
+        Ok(None)
+    }
+
+    /// Scan the files an include names. A file that does not exist binds
+    /// nothing; one that cannot be read, or an include that cannot be
+    /// resolved, makes the result uncertain.
+    fn include(&mut self, from: &Path, spec: &str, depth: usize) -> ScanResult {
+        let spec = spec.trim().trim_matches(|c| c == '"' || c == '\'');
+        if spec.contains('$') {
+            return Err(format!(
+                "{} includes `{spec}`, whose variables WayExpand cannot resolve",
+                from.display()
+            ));
+        }
+        let path = match (spec.strip_prefix("~/"), &self.home) {
+            (Some(rest), Some(home)) => home.join(rest),
+            _ => PathBuf::from(spec),
+        };
+        let path = if path.is_absolute() {
+            path
+        } else {
+            from.parent().unwrap_or(Path::new("/")).join(path)
+        };
+        let managed = fs::canonicalize(self.managed).unwrap_or_else(|_| self.managed.into());
+        for path in expand_glob(&path)? {
+            let canonical = match fs::canonicalize(&path) {
+                Ok(canonical) => canonical,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+            };
+            if canonical == managed || path == self.managed {
+                continue;
+            }
+            if !self.visited.insert(canonical.clone()) {
+                continue;
+            }
+            self.files += 1;
+            if depth + 1 > MAX_INCLUDE_DEPTH || self.files > MAX_INCLUDED_FILES {
+                return Err(format!(
+                    "{} is nested too deep among the included files to check",
+                    path.display()
+                ));
+            }
+            let text = match fs::read_to_string(&canonical) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+            };
+            if let Some(owner) = self.file(&canonical, &text, depth + 1)? {
+                return Ok(Some(owner));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The files a path names, expanding `*` and `?` in its last component.
+/// Wildcards elsewhere, or character classes, cannot be checked.
+fn expand_glob(path: &Path) -> std::result::Result<Vec<PathBuf>, String> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parent = path.parent().unwrap_or(Path::new("/"));
+    let wild = |text: &str| text.contains(['*', '?', '[', ']', '{', '}']);
+    if wild(&parent.to_string_lossy()) || name.contains(['[', ']', '{', '}']) {
+        return Err(format!(
+            "the include `{}` uses a pattern WayExpand cannot expand",
+            path.display()
+        ));
+    }
+    if !wild(&name) {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("cannot list {}: {error}", parent.display())),
+    };
+    let mut matches = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot list {}: {error}", parent.display()))?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.starts_with('.') && !name.starts_with('.') {
+            continue;
+        }
+        if wildcard_matches(name.as_bytes(), file.as_bytes()) {
+            matches.push(entry.path());
+        }
+    }
+    matches.sort();
+    Ok(matches)
+}
+
+fn wildcard_matches(pattern: &[u8], text: &[u8]) -> bool {
+    match (pattern.first(), text.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) => {
+            wildcard_matches(&pattern[1..], text)
+                || (!text.is_empty() && wildcard_matches(pattern, &text[1..]))
+        }
+        (Some(b'?'), Some(_)) => wildcard_matches(&pattern[1..], &text[1..]),
+        (Some(p), Some(t)) if p == t => wildcard_matches(&pattern[1..], &text[1..]),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NiriToken {
+    Word(String),
+    Text(String),
+    Open,
+    Close,
+    /// `;` or the end of a line: the end of a node.
+    End,
+}
+
+/// Split KDL into the tokens the scan needs, dropping comments.
+fn niri_tokens(text: &str) -> std::result::Result<Vec<NiriToken>, String> {
+    let mut tokens = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                tokens.push(NiriToken::End);
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut depth = 1usize;
+                let mut previous = '\0';
+                while depth > 0 {
+                    let Some(c) = chars.next() else {
+                        return Err("an unclosed block comment".into());
+                    };
+                    match (previous, c) {
+                        ('/', '*') => {
+                            depth += 1;
+                            previous = '\0';
+                            continue;
+                        }
+                        ('*', '/') => {
+                            depth -= 1;
+                            previous = '\0';
+                            continue;
                         }
                         _ => {}
                     }
+                    previous = c;
                 }
+            }
+            // A slashdash comments out the next node; counting it anyway
+            // can only refuse more.
+            '/' if chars.peek() == Some(&'-') => {
+                chars.next();
+            }
+            '"' => {
+                let mut value = String::new();
+                loop {
+                    match chars.next() {
+                        None => return Err("an unclosed string".into()),
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(c) => value.push(c),
+                            None => return Err("an unclosed string".into()),
+                        },
+                        Some(c) => value.push(c),
+                    }
+                }
+                tokens.push(NiriToken::Text(value));
+            }
+            '{' => tokens.push(NiriToken::Open),
+            '}' => tokens.push(NiriToken::Close),
+            ';' | '\n' => tokens.push(NiriToken::End),
+            '\\' => {
+                // A line continuation: the node goes on.
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            }
+            c if c.is_whitespace() => {}
+            c => {
+                let mut word = String::from(c);
+                while let Some(&next) = chars.peek() {
+                    if next.is_whitespace() || matches!(next, '{' | '}' | ';' | '"') {
+                        break;
+                    }
+                    word.push(next);
+                    chars.next();
+                }
+                if (word == "r" || word.starts_with("r#")) && chars.peek() == Some(&'"') {
+                    return Err("a raw string".into());
+                }
+                tokens.push(NiriToken::Word(word));
             }
         }
     }
-    combos
+    Ok(tokens)
 }
 
-/// Files a configuration includes directly, resolved against its
-/// directory. Globs and unreadable entries are skipped.
-fn included_files(compositor: Compositor, text: &str, directory: &Path) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    text.lines()
-        .filter_map(|raw| {
-            let line = strip_comment(raw, compositor.comment());
-            let path = match compositor {
-                Compositor::Sway => line.strip_prefix("include ")?.trim(),
-                Compositor::Hyprland => {
-                    let (left, right) = line.split_once('=')?;
-                    (left.trim() == "source").then_some(right.trim())?
-                }
-                Compositor::Niri => {
-                    let rest = line.strip_prefix("include ")?.trim();
-                    let rest = rest.strip_prefix("optional=true").unwrap_or(rest).trim();
-                    rest.strip_prefix('"')?.strip_suffix('"')?
-                }
-            };
-            let path = path.trim_matches(|c| c == '"' || c == '\'');
-            if path.contains(['*', '?', '[', '$']) {
-                return None;
+/// Hyprland's modifier mask bits (`hyprctl binds`).
+const HYPR_SHIFT: u64 = 1;
+const HYPR_CTRL: u64 = 4;
+const HYPR_ALT: u64 = 8;
+const HYPR_SUPER: u64 = 64;
+
+/// The bindings a running Hyprland has loaded, which also covers sources
+/// and plugins the file scan cannot follow. `Ok(None)` when Hyprland is not
+/// reachable: the file scan still applies.
+fn hyprland_loaded_binding(wanted: &Combo, binds: &serde_json::Value) -> ScanResult {
+    let Some(binds) = binds.as_array() else {
+        return Ok(None);
+    };
+    for bind in binds {
+        let field = |name| bind.get(name).and_then(serde_json::Value::as_str);
+        if field("dispatcher") == Some("exec") && field("arg") == Some(PICKER_COMMAND) {
+            continue;
+        }
+        let mask = bind
+            .get("modmask")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default();
+        if mask & !(HYPR_SHIFT | HYPR_CTRL | HYPR_ALT | HYPR_SUPER) != 0 {
+            continue;
+        }
+        let combo = Combo {
+            ctrl: mask & HYPR_CTRL != 0,
+            alt: mask & HYPR_ALT != 0,
+            shift: mask & HYPR_SHIFT != 0,
+            super_key: mask & HYPR_SUPER != 0,
+            key: field("key").unwrap_or_default().to_ascii_lowercase(),
+        };
+        if !combo.same_modifiers(wanted) {
+            continue;
+        }
+        if combo.key.is_empty() {
+            if bind
+                .get("keycode")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or_default()
+                != 0
+            {
+                return Err(
+                    "Hyprland has a keycode binding with the same modifiers, which WayExpand cannot compare"
+                        .into(),
+                );
             }
-            let path = match (path.strip_prefix("~/"), &home) {
-                (Some(rest), Some(home)) => home.join(rest),
-                _ => PathBuf::from(path),
-            };
-            Some(if path.is_absolute() {
-                path
-            } else {
-                directory.join(path)
-            })
-        })
-        .collect()
+            continue;
+        }
+        if combo.key == wanted.key {
+            return Ok(Some("Hyprland's loaded configuration".into()));
+        }
+    }
+    Ok(None)
+}
+
+fn hyprland_runtime_conflict(wanted: &Combo) -> ScanResult {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return Ok(None);
+    }
+    let Ok(output) = Command::new("hyprctl").args(["-j", "binds"]).output() else {
+        return Ok(None);
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+    match serde_json::from_slice(&output.stdout) {
+        Ok(binds) => hyprland_loaded_binding(wanted, &binds),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Add the include line unless it is already present. `None` when the main
 /// configuration already has it.
 fn add_include(main: &str, include_line: &str) -> Option<String> {
-    if main.lines().any(|line| line.contains(MARKER)) {
+    if has_include(main) {
         return None;
     }
     let mut text = main.to_owned();
@@ -365,6 +763,10 @@ fn add_include(main: &str, include_line: &str) -> Option<String> {
     text.push_str(include_line);
     text.push('\n');
     Some(text)
+}
+
+fn has_include(main: &str) -> bool {
+    main.lines().any(|line| line.contains(MARKER))
 }
 
 fn remove_include(main: &str) -> String {
@@ -379,9 +781,17 @@ fn remove_include(main: &str) -> String {
     text
 }
 
+/// Whether WayExpand wrote this file: it starts with WayExpand's header.
+fn is_owned(compositor: Compositor, managed: &str) -> bool {
+    managed.starts_with(&compositor.managed_header())
+}
+
 /// The shortcut in WayExpand's own file, if it has one.
 fn shortcut_in(compositor: Compositor, managed: &str) -> Option<Keys> {
-    let combo = bound_combos(compositor, managed).into_iter().next()?;
+    let mut scan = Scan::new(compositor, None, Path::new(""));
+    scan.file(Path::new("managed"), managed, MAX_INCLUDE_DEPTH)
+        .ok()?;
+    let combo = scan.found.into_iter().next()?;
     let key = super::Key::from_keysym(&combo.key)?;
     Some(Keys {
         ctrl: combo.ctrl,
@@ -434,6 +844,133 @@ fn write_atomically(path: &Path, contents: &str, mode: u32) -> Result<()> {
     result
 }
 
+/// The file operations a configuration edit makes, so tests can make any
+/// of them fail.
+trait ConfigFs {
+    fn write(&self, path: &Path, contents: &str, mode: u32) -> Result<()>;
+    fn remove(&self, path: &Path) -> Result<()>;
+}
+
+struct RealFs;
+
+impl ConfigFs for RealFs {
+    fn write(&self, path: &Path, contents: &str, mode: u32) -> Result<()> {
+        write_atomically(path, contents, mode)
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("cannot remove {}", path.display())),
+        }
+    }
+}
+
+enum Undo {
+    Restore {
+        path: PathBuf,
+        contents: String,
+        mode: u32,
+    },
+    Remove(PathBuf),
+}
+
+/// A configuration edit: every change is recorded with how to undo it, so
+/// a failure at any step (or a failed validation) restores every file the
+/// edit changed, and reports whether that worked.
+struct Transaction<'a> {
+    fs: &'a dyn ConfigFs,
+    undo: Vec<Undo>,
+}
+
+impl<'a> Transaction<'a> {
+    fn new(fs: &'a dyn ConfigFs) -> Self {
+        Transaction {
+            fs,
+            undo: Vec::new(),
+        }
+    }
+
+    /// Write `path`, which held `previous` (contents and mode) or nothing.
+    fn write(
+        &mut self,
+        path: &Path,
+        contents: &str,
+        mode: u32,
+        previous: Option<(String, u32)>,
+    ) -> Result<()> {
+        self.fs.write(path, contents, mode)?;
+        self.undo.push(match previous {
+            Some((contents, mode)) => Undo::Restore {
+                path: path.into(),
+                contents,
+                mode,
+            },
+            None => Undo::Remove(path.into()),
+        });
+        Ok(())
+    }
+
+    fn remove(&mut self, path: &Path, previous: (String, u32)) -> Result<()> {
+        self.fs.remove(path)?;
+        self.undo.push(Undo::Restore {
+            path: path.into(),
+            contents: previous.0,
+            mode: previous.1,
+        });
+        Ok(())
+    }
+
+    /// Undo every recorded change, newest first, and turn `error` into one
+    /// that says truthfully what state the files are in.
+    fn fail(self, error: anyhow::Error, backup: Option<&Path>) -> anyhow::Error {
+        if self.undo.is_empty() {
+            return error.context("nothing was changed");
+        }
+        let mut failures = Vec::new();
+        for undo in self.undo.into_iter().rev() {
+            let result = match &undo {
+                Undo::Restore {
+                    path,
+                    contents,
+                    mode,
+                } => self.fs.write(path, contents, *mode),
+                Undo::Remove(path) => self.fs.remove(path),
+            };
+            if let Err(failure) = result {
+                failures.push(format!("{failure:#}"));
+            }
+        }
+        if failures.is_empty() {
+            return error.context("the previous configuration was restored");
+        }
+        let saved = backup
+            .map(|backup| {
+                format!(
+                    "; the original main configuration is saved at {}",
+                    backup.display()
+                )
+            })
+            .unwrap_or_default();
+        error.context(format!(
+            "restoring the previous configuration also failed ({}){saved}",
+            failures.join("; ")
+        ))
+    }
+}
+
+fn read_with_mode(path: &Path) -> Result<Option<(String, u32)>> {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let mode = fs::metadata(path)?.permissions().mode() & 0o7777;
+            Ok(Some((text, mode)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
 struct Files {
     compositor: Compositor,
     /// The main configuration, through any symlink.
@@ -470,30 +1007,46 @@ impl Files {
         })
     }
 
-    fn read_main(&self) -> Result<(String, u32)> {
-        let text = fs::read_to_string(&self.main)
-            .with_context(|| format!("cannot read {}", self.main.display()))?;
-        let mode = fs::metadata(&self.main)?.permissions().mode() & 0o7777;
-        Ok((text, mode))
+    fn backup(&self) -> PathBuf {
+        self.main.with_file_name(format!(
+            "{}.wayexpand-backup",
+            self.main
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ))
     }
 
-    /// Who already binds `keys`, outside WayExpand's own file.
-    fn conflict(&self, keys: &Keys, main: &str) -> Option<PathBuf> {
-        let wanted = Combo::of(keys);
-        let directory = self.main.parent().unwrap_or(Path::new("/"));
-        let mut sources = vec![(self.main.clone(), main.to_owned())];
-        for path in included_files(self.compositor, main, directory) {
-            if path == self.managed {
-                continue;
-            }
-            if let Ok(text) = fs::read_to_string(&path) {
-                sources.push((path, text));
+    /// WayExpand's own file, refusing one WayExpand did not write.
+    fn read_managed(&self) -> Result<Option<(String, u32)>> {
+        let managed = read_with_mode(&self.managed)?;
+        if let Some((text, _)) = &managed {
+            if !is_owned(self.compositor, text) {
+                bail!(
+                    "{} exists but was not written by WayExpand; move it away to let WayExpand manage the shortcut",
+                    self.managed.display()
+                );
             }
         }
-        sources
-            .into_iter()
-            .find(|(_, text)| bound_combos(self.compositor, text).contains(&wanted))
-            .map(|(path, _)| path)
+        Ok(managed)
+    }
+
+    /// Who already binds `keys` outside WayExpand's own file: the main
+    /// configuration, every file it includes, and (on Hyprland) the
+    /// bindings Hyprland has loaded. `Err` when that cannot be ruled out.
+    fn conflict(
+        &self,
+        keys: &Keys,
+        main: &str,
+        runtime: &dyn Fn(&Combo) -> ScanResult,
+    ) -> ScanResult {
+        let wanted = Combo::of(keys);
+        let mut scan = Scan::new(self.compositor, Some(wanted.clone()), &self.managed);
+        scan.visited.insert(self.main.clone());
+        if let Some(owner) = scan.file(&self.main, main, 0)? {
+            return Ok(Some(owner));
+        }
+        runtime(&wanted)
     }
 
     fn validate(&self) -> Result<()> {
@@ -520,97 +1073,173 @@ impl Files {
         Ok(())
     }
 
-    fn reload(&self) {
-        // niri reloads changed configuration files by itself. Sway needs to
-        // be asked, and so does Hyprland when its autoreload is off.
-        match self.compositor {
-            Compositor::Sway => {
-                let _ = Command::new("swaymsg").arg("reload").output();
-            }
-            Compositor::Hyprland => {
-                let _ = Command::new("hyprctl").arg("reload").output();
-            }
-            Compositor::Niri => {}
+    /// Ask the compositor to read the edited configuration. niri reloads
+    /// changed files by itself.
+    fn reload(&self) -> Result<()> {
+        let (program, arg) = match self.compositor {
+            Compositor::Sway => ("swaymsg", "reload"),
+            Compositor::Hyprland => ("hyprctl", "reload"),
+            Compositor::Niri => return Ok(()),
+        };
+        let output = Command::new(program)
+            .arg(arg)
+            .output()
+            .with_context(|| format!("cannot run `{program} {arg}`"))?;
+        if !output.status.success() {
+            bail!(
+                "`{program} {arg}` failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    fn reload_or_warn(&self) {
+        if let Err(error) = self.reload() {
+            eprintln!(
+                "warning: the configuration is saved, but {} did not reload it ({error:#}); reload {} yourself",
+                self.compositor.name(),
+                self.compositor.name()
+            );
         }
     }
 }
 
+/// The shortcut WayExpand set: its own file, and the include that makes the
+/// compositor read it.
 pub(super) fn current(compositor: Compositor) -> Result<Option<Keys>> {
-    let managed = compositor.managed_file(&config_home()?);
-    match fs::read_to_string(&managed) {
-        Ok(text) => Ok(shortcut_in(compositor, &text)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("cannot read {}", managed.display())),
+    let home = config_home()?;
+    let main = compositor.main_config(&home);
+    current_in(compositor, &main, &compositor.managed_file(&home))
+}
+
+fn current_in(compositor: Compositor, main: &Path, managed: &Path) -> Result<Option<Keys>> {
+    let Some((main, _)) = read_with_mode(main)? else {
+        return Ok(None);
+    };
+    if !has_include(&main) {
+        return Ok(None);
     }
+    let Some((text, _)) = read_with_mode(managed)? else {
+        return Ok(None);
+    };
+    if !is_owned(compositor, &text) {
+        return Ok(None);
+    }
+    Ok(shortcut_in(compositor, &text))
 }
 
 pub(super) fn set(compositor: Compositor, keys: &Keys) -> Result<()> {
     let files = Files::locate(compositor)?;
-    let (main, mode) = files.read_main()?;
-    if let Some(owner) = files.conflict(keys, &main) {
-        bail!(
-            "{} is already bound in {}. Choose another, for example `wayexpand shortcut set Ctrl+Alt+Period`.",
-            keys.display(),
-            owner.display()
-        );
-    }
-    let previous_managed = fs::read_to_string(&files.managed).ok();
-    write_atomically(&files.managed, &compositor.managed_contents(keys), 0o644)?;
-    let edited = add_include(&main, &compositor.include_line(&files.managed));
-    if let Some(edited) = &edited {
-        let backup = files.main.with_file_name(format!(
-            "{}.wayexpand-backup",
-            files
-                .main
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        ));
-        write_atomically(&backup, &main, mode)?;
-        write_atomically(&files.main, edited, mode)?;
-    }
-    if let Err(error) = files.validate() {
-        if edited.is_some() {
-            let _ = write_atomically(&files.main, &main, mode);
-        }
-        match previous_managed {
-            Some(previous) => {
-                let _ = write_atomically(&files.managed, &previous, 0o644);
-            }
-            None => {
-                let _ = fs::remove_file(&files.managed);
-            }
-        }
-        return Err(error.context("the previous configuration was restored"));
-    }
-    files.reload();
+    let runtime = |wanted: &Combo| match compositor {
+        Compositor::Hyprland => hyprland_runtime_conflict(wanted),
+        Compositor::Sway | Compositor::Niri => Ok(None),
+    };
+    set_with(&files, keys, &RealFs, &|files| files.validate(), &runtime)?;
+    files.reload_or_warn();
     Ok(())
+}
+
+fn set_with(
+    files: &Files,
+    keys: &Keys,
+    fs: &dyn ConfigFs,
+    validate: &dyn Fn(&Files) -> Result<()>,
+    runtime: &dyn Fn(&Combo) -> ScanResult,
+) -> Result<()> {
+    let compositor = files.compositor;
+    let (main, mode) = read_with_mode(&files.main)?
+        .with_context(|| format!("{} does not exist", files.main.display()))?;
+    let previous_managed = files.read_managed()?;
+    match files.conflict(keys, &main, runtime) {
+        Ok(None) => {}
+        Ok(Some(owner)) => bail!(
+            "{} is already bound in {owner}. Choose another, for example `wayexpand shortcut set Ctrl+Alt+Period`.",
+            keys.display()
+        ),
+        Err(why) => bail!(
+            "WayExpand cannot rule out that {} is already bound ({why}), so it changed nothing. Add `{}` to your {} configuration by hand if the key is free.",
+            keys.display(),
+            compositor.binding(keys).replace('\n', " "),
+            compositor.name()
+        ),
+    }
+    let backup = files.backup();
+    let edited = add_include(&main, &compositor.include_line(&files.managed));
+    if edited.is_some() {
+        // A copy, not part of the edit: it is the original either way.
+        fs.write(&backup, &main, mode)
+            .context("cannot save a backup of the configuration; nothing was changed")?;
+    }
+    let mut transaction = Transaction::new(fs);
+    let result = (|| -> Result<()> {
+        transaction.write(
+            &files.managed,
+            &compositor.managed_contents(keys),
+            0o644,
+            previous_managed,
+        )?;
+        if let Some(edited) = &edited {
+            transaction.write(&files.main, edited, mode, Some((main.clone(), mode)))?;
+        }
+        validate(files)
+    })();
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => Err(transaction.fail(error, edited.is_some().then_some(backup.as_path()))),
+    }
 }
 
 pub(super) fn remove(compositor: Compositor) -> Result<()> {
     let files = Files::locate(compositor)?;
-    let (main, mode) = files.read_main()?;
-    let edited = remove_include(&main);
-    if edited != main {
-        write_atomically(&files.main, &edited, mode)?;
-    }
-    match fs::remove_file(&files.managed) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot remove {}", files.managed.display()))
-        }
-    }
-    files.reload();
+    remove_with(&files, &RealFs)?;
+    files.reload_or_warn();
     Ok(())
+}
+
+fn remove_with(files: &Files, fs: &dyn ConfigFs) -> Result<()> {
+    let (main, mode) = read_with_mode(&files.main)?
+        .with_context(|| format!("{} does not exist", files.main.display()))?;
+    let managed = files.read_managed()?;
+    let edited = remove_include(&main);
+    let mut transaction = Transaction::new(fs);
+    let result = (|| -> Result<()> {
+        if edited != main {
+            transaction.write(&files.main, &edited, mode, Some((main.clone(), mode)))?;
+        }
+        if let Some(previous) = managed {
+            transaction.remove(&files.managed, previous)?;
+        }
+        Ok(())
+    })();
+    result.map_err(|error| transaction.fail(error, None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn keys(spec: &str) -> Keys {
         Keys::parse(spec).unwrap()
+    }
+
+    fn scratch(tag: u32) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("wx-shortcut-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        fs::canonicalize(directory).unwrap()
+    }
+
+    fn conflict_in(compositor: Compositor, main: &Path, spec: &str) -> ScanResult {
+        let files = Files {
+            compositor,
+            main: main.into(),
+            managed: main.with_file_name("wayexpand-shortcut.conf"),
+        };
+        let text = fs::read_to_string(main).unwrap();
+        files.conflict(&keys(spec), &text, &|_| Ok(None))
     }
 
     #[test]
@@ -635,6 +1264,7 @@ mod tests {
         for compositor in [Compositor::Sway, Compositor::Hyprland, Compositor::Niri] {
             for spec in ["Ctrl+Alt+Space", "Super+Period", "Ctrl+Shift+K", "Alt+F5"] {
                 let contents = compositor.managed_contents(&keys(spec));
+                assert!(is_owned(compositor, &contents));
                 assert_eq!(
                     shortcut_in(compositor, &contents),
                     Some(keys(spec)),
@@ -644,26 +1274,186 @@ mod tests {
         }
     }
 
+    fn combos(compositor: Compositor, text: &str) -> Vec<Combo> {
+        let mut scan = Scan::new(compositor, None, Path::new("/nonexistent"));
+        scan.file(Path::new("/nonexistent/config"), text, 0)
+            .unwrap();
+        scan.found
+    }
+
     #[test]
     fn existing_bindings_are_found_through_variables_and_aliases() {
         let sway = "set $mod Mod4\nset $alt Mod1\n# bindsym Ctrl+Mod1+space exec nothing\nbindsym $mod+t exec foot\nbindsym --release Ctrl+$alt+space exec other\n";
-        let found = bound_combos(Compositor::Sway, sway);
+        let found = combos(Compositor::Sway, sway);
         assert!(found.contains(&Combo::of(&keys("Super+T"))));
         assert!(found.contains(&Combo::of(&keys("Ctrl+Alt+Space"))));
 
         let hypr = "$mainMod = SUPER\nbind = $mainMod, period, exec, emoji\nbindl = CTRL_ALT, space, exec, other\n# bind = CTRL, k, exec, commented\n";
-        let found = bound_combos(Compositor::Hyprland, hypr);
+        let found = combos(Compositor::Hyprland, hypr);
         assert!(found.contains(&Combo::of(&keys("Super+Period"))));
         assert!(found.contains(&Combo::of(&keys("Ctrl+Alt+Space"))));
         assert!(!found.contains(&Combo::of(&keys("Ctrl+K"))));
 
-        let niri = "input {\n    keyboard { xkb { layout \"us\"; } }\n}\nbinds {\n    Mod+T hotkey-overlay-title=\"Terminal\" { spawn \"foot\"; }\n    Ctrl+Alt+Space { spawn \"other\"; }\n    // Ctrl+K { spawn \"x\"; }\n}\n";
-        let found = bound_combos(Compositor::Niri, niri);
+        let niri = "input {\n    keyboard { xkb { layout \"us\"; } }\n}\nbinds {\n    Mod+T hotkey-overlay-title=\"Terminal\" { spawn \"foot\"; }\n    Ctrl+Alt+Space { spawn \"other\"; }\n    // Ctrl+K { spawn \"x\"; }\n    /* Ctrl+J { spawn \"y\"; } */\n}\n";
+        let found = combos(Compositor::Niri, niri);
         // niri's Mod is Super or Alt depending on how niri runs.
         assert!(found.contains(&Combo::of(&keys("Super+T"))));
         assert!(found.contains(&Combo::of(&keys("Alt+T"))));
         assert!(found.contains(&Combo::of(&keys("Ctrl+Alt+Space"))));
         assert!(!found.contains(&Combo::of(&keys("Ctrl+K"))));
+        assert!(!found.contains(&Combo::of(&keys("Ctrl+J"))));
+    }
+
+    #[test]
+    fn compact_niri_binds_blocks_are_read() {
+        let niri = "binds { Mod+T { spawn \"foot\"; }; Ctrl+Alt+Space { spawn \"x\"; } }\nlayout { gaps 8; }";
+        let found = combos(Compositor::Niri, niri);
+        assert!(found.contains(&Combo::of(&keys("Super+T"))));
+        assert!(found.contains(&Combo::of(&keys("Ctrl+Alt+Space"))));
+        assert_eq!(found.len(), 3, "the layout block is no binding: {found:?}");
+    }
+
+    #[test]
+    fn hyprland_variables_reach_sourced_files() {
+        let directory = scratch(line!());
+        let main = directory.join("hyprland.conf");
+        fs::write(&main, "$mainMod = SUPER\nsource = keybinds.conf\n").unwrap();
+        fs::write(
+            directory.join("keybinds.conf"),
+            "bind = $mainMod, period, exec, other-app\n",
+        )
+        .unwrap();
+        assert_eq!(
+            conflict_in(Compositor::Hyprland, &main, "Super+Period"),
+            Ok(Some(directory.join("keybinds.conf").display().to_string()))
+        );
+        assert_eq!(
+            conflict_in(Compositor::Hyprland, &main, "Ctrl+Alt+Space"),
+            Ok(None)
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn nested_and_glob_includes_are_followed() {
+        let directory = scratch(line!());
+        fs::create_dir_all(directory.join("config.d")).unwrap();
+        let main = directory.join("config");
+        fs::write(
+            &main,
+            format!(
+                "set $mod Mod4\ninclude {}/config.d/*\n",
+                directory.display()
+            ),
+        )
+        .unwrap();
+        fs::write(directory.join("config.d/10-a"), "include ../nested.conf\n").unwrap();
+        fs::write(
+            directory.join("config.d/20-b"),
+            "bindsym $mod+Return exec foot\n",
+        )
+        .unwrap();
+        fs::write(
+            directory.join("config.d/nested.conf"),
+            "bindsym Ctrl+Mod1+k exec x\n",
+        )
+        .unwrap();
+        assert_eq!(
+            conflict_in(Compositor::Sway, &main, "Ctrl+Alt+K"),
+            Ok(Some(
+                directory.join("config.d/nested.conf").display().to_string()
+            ))
+        );
+        assert!(conflict_in(Compositor::Sway, &main, "Super+T")
+            .unwrap()
+            .is_none());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn nested_niri_includes_are_followed_and_cycles_end() {
+        let directory = scratch(line!());
+        let main = directory.join("config.kdl");
+        fs::write(&main, "include \"a.kdl\"\n").unwrap();
+        fs::write(
+            directory.join("a.kdl"),
+            "include \"b.kdl\"\ninclude \"config.kdl\"\n",
+        )
+        .unwrap();
+        fs::write(
+            directory.join("b.kdl"),
+            "binds { Super+Period { spawn \"x\"; } }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            conflict_in(Compositor::Niri, &main, "Super+Period"),
+            Ok(Some(directory.join("b.kdl").display().to_string()))
+        );
+        assert_eq!(
+            conflict_in(Compositor::Niri, &main, "Ctrl+Alt+Space"),
+            Ok(None)
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn what_cannot_be_checked_is_never_taken_as_free() {
+        let directory = scratch(line!());
+        let main = directory.join("config");
+        // A keycode binding with the same modifiers might be the same key.
+        fs::write(&main, "bindcode Ctrl+Mod1+65 exec other\n").unwrap();
+        assert!(conflict_in(Compositor::Sway, &main, "Ctrl+Alt+Space").is_err());
+        assert!(conflict_in(Compositor::Sway, &main, "Super+Period")
+            .unwrap()
+            .is_none());
+        // An include whose path is a variable WayExpand cannot resolve.
+        fs::write(&main, "include $unknown/keys\n").unwrap();
+        assert!(conflict_in(Compositor::Sway, &main, "Ctrl+Alt+Space").is_err());
+        // A pattern in a directory component.
+        fs::write(&main, format!("include {}/*/keys\n", directory.display())).unwrap();
+        assert!(conflict_in(Compositor::Sway, &main, "Ctrl+Alt+Space").is_err());
+        // Malformed niri syntax.
+        let kdl = directory.join("config.kdl");
+        fs::write(&kdl, "binds {\n    Ctrl+Alt+K { spawn \"x\"; }\n").unwrap();
+        assert!(conflict_in(Compositor::Niri, &kdl, "Ctrl+Alt+Space").is_err());
+        // An included file that cannot be read.
+        let locked = directory.join("locked.conf");
+        fs::write(&locked, "bindsym Ctrl+Mod1+space exec x\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_to_string(&locked).is_err() {
+            fs::write(&main, "include locked.conf\n").unwrap();
+            assert!(conflict_in(Compositor::Sway, &main, "Ctrl+Alt+Space").is_err());
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
+        // A missing include binds nothing.
+        fs::write(&main, "include missing.conf\n").unwrap();
+        assert_eq!(
+            conflict_in(Compositor::Sway, &main, "Ctrl+Alt+Space"),
+            Ok(None)
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn hyprlands_loaded_bindings_are_checked() {
+        let wanted = Combo::of(&keys("Super+Period"));
+        let binds = serde_json::json!([
+            {"modmask": 64, "key": "period", "keycode": 0, "dispatcher": "exec", "arg": "other"},
+        ]);
+        assert!(hyprland_loaded_binding(&wanted, &binds).unwrap().is_some());
+        // WayExpand's own binding is no conflict.
+        let ours = serde_json::json!([
+            {"modmask": 64, "key": "period", "keycode": 0, "dispatcher": "exec", "arg": PICKER_COMMAND},
+        ]);
+        assert_eq!(hyprland_loaded_binding(&wanted, &ours), Ok(None));
+        // Other modifiers are other combinations; a keycode cannot be compared.
+        let other = serde_json::json!([
+            {"modmask": 65, "key": "period", "keycode": 0},
+            {"modmask": 64, "key": "", "keycode": 60},
+        ]);
+        assert!(hyprland_loaded_binding(&wanted, &other).is_err());
+        let other = serde_json::json!([{"modmask": 65, "key": "period", "keycode": 0}]);
+        assert_eq!(hyprland_loaded_binding(&wanted, &other), Ok(None));
     }
 
     #[test]
@@ -678,71 +1468,215 @@ mod tests {
         assert_eq!(remove_include(original), original, "nothing else touched");
     }
 
-    #[test]
-    fn includes_resolve_against_the_configuration_directory() {
-        let directory = Path::new("/home/a/.config/niri");
-        let found = included_files(
-            Compositor::Niri,
-            "include \"binds.kdl\"\ninclude optional=true \"/etc/niri/extra.kdl\"\n// include \"off.kdl\"\n",
+    /// Real file operations, except that operation number `fail_at` fails
+    /// (and, with `rollback_fails`, every one after it).
+    struct FaultyFs {
+        operations: Cell<usize>,
+        fail_at: usize,
+        rollback_fails: bool,
+    }
+
+    impl FaultyFs {
+        fn new(fail_at: usize, rollback_fails: bool) -> Self {
+            FaultyFs {
+                operations: Cell::new(0),
+                fail_at,
+                rollback_fails,
+            }
+        }
+
+        fn step(&self) -> Result<()> {
+            let index = self.operations.get();
+            self.operations.set(index + 1);
+            if index == self.fail_at || (self.rollback_fails && index > self.fail_at) {
+                bail!("injected failure (no space left on device)");
+            }
+            Ok(())
+        }
+    }
+
+    impl ConfigFs for FaultyFs {
+        fn write(&self, path: &Path, contents: &str, mode: u32) -> Result<()> {
+            self.step()?;
+            RealFs.write(path, contents, mode)
+        }
+
+        fn remove(&self, path: &Path) -> Result<()> {
+            self.step()?;
+            RealFs.remove(path)
+        }
+    }
+
+    struct Setup {
+        directory: PathBuf,
+        files: Files,
+        original: &'static str,
+    }
+
+    fn hyprland_setup(tag: u32) -> Setup {
+        let directory = scratch(tag);
+        let main = directory.join("hyprland.conf");
+        let original = "$mainMod = SUPER\nbind = $mainMod, period, exec, emoji\n";
+        fs::write(&main, original).unwrap();
+        fs::set_permissions(&main, fs::Permissions::from_mode(0o600)).unwrap();
+        Setup {
+            files: Files {
+                compositor: Compositor::Hyprland,
+                main,
+                managed: directory.join("wayexpand-shortcut.conf"),
+            },
             directory,
-        );
-        assert_eq!(
-            found,
-            vec![
-                directory.join("binds.kdl"),
-                PathBuf::from("/etc/niri/extra.kdl")
-            ]
-        );
-        let found = included_files(
-            Compositor::Hyprland,
-            "source = ./keys.conf\nsource = ~/x/*.conf\n",
-            Path::new("/c/hypr"),
-        );
-        assert_eq!(found, vec![PathBuf::from("/c/hypr/./keys.conf")]);
+            original,
+        }
+    }
+
+    fn no_runtime(_: &Combo) -> ScanResult {
+        Ok(None)
+    }
+
+    fn valid(_: &Files) -> Result<()> {
+        Ok(())
     }
 
     #[test]
     fn set_and_remove_edit_only_wayexpands_lines_and_refuse_conflicts() {
-        let directory =
-            std::env::temp_dir().join(format!("wx-shortcut-{}-{}", std::process::id(), line!()));
-        let config = directory.join("hypr");
-        fs::create_dir_all(&config).unwrap();
-        let main = config.join("hyprland.conf");
-        let original = "$mainMod = SUPER\nbind = $mainMod, period, exec, emoji\n";
-        fs::write(&main, original).unwrap();
-        fs::set_permissions(&main, fs::Permissions::from_mode(0o600)).unwrap();
-        let files = Files {
-            compositor: Compositor::Hyprland,
-            main: main.clone(),
-            managed: config.join("wayexpand-shortcut.conf"),
-        };
-        // Super+Period is taken in the main configuration.
-        assert_eq!(
-            files.conflict(&keys("Super+Period"), original),
-            Some(main.clone())
-        );
-        assert_eq!(files.conflict(&keys("Ctrl+Alt+Space"), original), None);
+        let setup = hyprland_setup(line!());
+        let files = &setup.files;
+        let taken = set_with(files, &keys("Super+Period"), &RealFs, &valid, &no_runtime);
+        assert!(format!("{:#}", taken.unwrap_err()).contains("already bound"));
+        assert!(!files.managed.exists());
 
-        write_atomically(
-            &files.managed,
-            &Compositor::Hyprland.managed_contents(&keys("Ctrl+Alt+Space")),
-            0o644,
-        )
-        .unwrap();
-        let edited =
-            add_include(original, &Compositor::Hyprland.include_line(&files.managed)).unwrap();
-        write_atomically(&main, &edited, 0o600).unwrap();
+        set_with(files, &keys("Ctrl+Alt+Space"), &RealFs, &valid, &no_runtime).unwrap();
+        let main = fs::read_to_string(&files.main).unwrap();
+        assert!(main.starts_with(setup.original) && has_include(&main));
         assert_eq!(
-            fs::metadata(&main).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&files.main).unwrap().permissions().mode() & 0o777,
             0o600,
             "permissions are kept"
         );
-        // WayExpand's own file is not a conflict for a later `set`.
-        assert_eq!(files.conflict(&keys("Ctrl+Alt+Space"), &edited), None);
+        assert_eq!(fs::read_to_string(files.backup()).unwrap(), setup.original);
+        assert_eq!(
+            current_in(Compositor::Hyprland, &files.main, &files.managed).unwrap(),
+            Some(keys("Ctrl+Alt+Space"))
+        );
+        // WayExpand's own file is no conflict for a later `set`.
+        set_with(files, &keys("Ctrl+Alt+Space"), &RealFs, &valid, &no_runtime).unwrap();
 
-        let text = fs::read_to_string(&main).unwrap();
-        write_atomically(&main, &remove_include(&text), 0o600).unwrap();
-        assert_eq!(fs::read_to_string(&main).unwrap(), original);
-        fs::remove_dir_all(&directory).unwrap();
+        remove_with(files, &RealFs).unwrap();
+        assert_eq!(fs::read_to_string(&files.main).unwrap(), setup.original);
+        assert!(!files.managed.exists());
+        fs::remove_dir_all(&setup.directory).unwrap();
+    }
+
+    #[test]
+    fn current_needs_the_include_as_well_as_the_file() {
+        let setup = hyprland_setup(line!());
+        let files = &setup.files;
+        fs::write(
+            &files.managed,
+            Compositor::Hyprland.managed_contents(&keys("Ctrl+Alt+Space")),
+        )
+        .unwrap();
+        // The file is there, but the main configuration does not read it.
+        assert_eq!(
+            current_in(Compositor::Hyprland, &files.main, &files.managed).unwrap(),
+            None
+        );
+        fs::remove_dir_all(&setup.directory).unwrap();
+    }
+
+    #[test]
+    fn a_file_wayexpand_did_not_write_is_never_overwritten_or_removed() {
+        let setup = hyprland_setup(line!());
+        let files = &setup.files;
+        let foreign = "bind = SUPER, k, exec, mine\n";
+        fs::write(&files.managed, foreign).unwrap();
+        assert!(set_with(files, &keys("Ctrl+Alt+Space"), &RealFs, &valid, &no_runtime).is_err());
+        assert!(remove_with(files, &RealFs).is_err());
+        assert_eq!(fs::read_to_string(&files.managed).unwrap(), foreign);
+        assert_eq!(fs::read_to_string(&files.main).unwrap(), setup.original);
+        assert_eq!(
+            current_in(Compositor::Hyprland, &files.main, &files.managed).unwrap(),
+            None
+        );
+        fs::remove_dir_all(&setup.directory).unwrap();
+    }
+
+    #[test]
+    fn any_failed_step_restores_every_file_and_says_so() {
+        // Operations of a first `set`: backup, managed file, main file.
+        for fail_at in 0..3 {
+            let setup = hyprland_setup(line!() * 10 + fail_at as u32);
+            let files = &setup.files;
+            let error = set_with(
+                files,
+                &keys("Ctrl+Alt+Space"),
+                &FaultyFs::new(fail_at, false),
+                &valid,
+                &no_runtime,
+            )
+            .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("nothing was changed")
+                    || message.contains("the previous configuration was restored"),
+                "step {fail_at}: {message}"
+            );
+            assert_eq!(fs::read_to_string(&files.main).unwrap(), setup.original);
+            assert!(!files.managed.exists(), "step {fail_at}");
+            fs::remove_dir_all(&setup.directory).unwrap();
+        }
+        // A failed validation is undone the same way.
+        let setup = hyprland_setup(line!());
+        let error = set_with(
+            &setup.files,
+            &keys("Ctrl+Alt+Space"),
+            &RealFs,
+            &|_| bail!("validator rejected it"),
+            &no_runtime,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("the previous configuration was restored"));
+        assert_eq!(
+            fs::read_to_string(&setup.files.main).unwrap(),
+            setup.original
+        );
+        assert!(!setup.files.managed.exists());
+        fs::remove_dir_all(&setup.directory).unwrap();
+    }
+
+    #[test]
+    fn a_failed_restore_is_reported_with_the_backup() {
+        let setup = hyprland_setup(line!());
+        let files = &setup.files;
+        // The main file write succeeds; validation fails; every restore fails.
+        let error = set_with(
+            files,
+            &keys("Ctrl+Alt+Space"),
+            &FaultyFs::new(3, true),
+            &|_| bail!("validator rejected it"),
+            &no_runtime,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("restoring the previous configuration also failed"));
+        assert!(message.contains(&files.backup().display().to_string()));
+        assert!(!message.contains("was restored"));
+        assert_eq!(fs::read_to_string(files.backup()).unwrap(), setup.original);
+        fs::remove_dir_all(&setup.directory).unwrap();
+    }
+
+    #[test]
+    fn a_failed_remove_step_restores_the_include() {
+        let setup = hyprland_setup(line!());
+        let files = &setup.files;
+        set_with(files, &keys("Ctrl+Alt+Space"), &RealFs, &valid, &no_runtime).unwrap();
+        let edited = fs::read_to_string(&files.main).unwrap();
+        // Operations of `remove`: main file, then the managed file.
+        let error = remove_with(files, &FaultyFs::new(1, false)).unwrap_err();
+        assert!(format!("{error:#}").contains("the previous configuration was restored"));
+        assert_eq!(fs::read_to_string(&files.main).unwrap(), edited);
+        assert!(files.managed.exists());
+        fs::remove_dir_all(&setup.directory).unwrap();
     }
 }

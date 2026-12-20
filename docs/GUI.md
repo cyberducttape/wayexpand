@@ -248,11 +248,18 @@ first-run guide. On Sway, Hyprland and niri the binding goes in a
 WayExpand-owned file (`wayexpand-shortcut.conf`, or `wayexpand-shortcut.kdl`
 for niri) beside the main configuration, which gains one marked include line;
 `wayexpand shortcut remove` takes out exactly those. A combination already
-bound in the main configuration or a file it includes directly is refused.
-Sway and niri check the edited configuration with `sway --validate` and
-`niri validate` and restore the previous files if it fails; niri needs
-`include` support (25.11 or newer). The main configuration is never created,
-and the original is kept as `<config>.wayexpand-backup`. The
+bound in the main configuration or any file it includes (nested, through
+filename patterns, with variables carried across files) is refused; on
+Hyprland the bindings the running compositor has loaded are checked too.
+If a conflict cannot be ruled out, for example because an included file is
+unreadable or a keycode binding uses the same modifiers, nothing is written
+and the binding is shown for you to add by hand. Sway and niri check the
+edited configuration with `sway --validate` and `niri validate`; a failed
+step or check restores every changed file, and the error says whether that
+worked. niri needs `include` support (25.11 or newer). The main
+configuration is never created, a `wayexpand-shortcut` file WayExpand did not
+write is left alone, and the original is kept as
+`<config>.wayexpand-backup`. The
 `.desktop` entry also provides a *Quick Insert Snippet* action for any
 desktop's shortcut settings.
 
