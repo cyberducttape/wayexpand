@@ -56,7 +56,8 @@ route_ready() {
 # Here wx-e2e-x11-clip owns the X11 CLIPBOARD selection instead, and the
 # daemon reads it at render time.
 x11_clipboard_case() {
-    expected=$1
+    # Not `expected`: user_types (through expand_in) sets that global.
+    clip_expected=$1
     shift
     clipboard_config
     start_input_method_case start_sink || return 2
@@ -72,12 +73,12 @@ x11_clipboard_case() {
     fi
     result=2
     if activate e2e-a && expand_in e2e-a "" ";q"; then
-        if [ "$expected" = ";q" ]; then
+        if [ "$clip_expected" = ";q" ]; then
             # Fails closed: give a read time to finish, then nothing changed.
             sleep 1.5
             sink_text_is e2e-a ";q"
         else
-            wait_until 50 sink_text_is e2e-a "$expected"
+            wait_until 50 sink_text_is e2e-a "$clip_expected"
         fi
         result=$?
     fi
