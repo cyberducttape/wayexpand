@@ -12,6 +12,26 @@ All notable changes to WayExpand are documented here.
 - A `regex_keystroke` benchmark measures the per-keystroke cost of regex
   triggers (about 1 µs at the default buffer with 64 regex triggers); results
   are in docs/BENCHMARKS.md.
+- uinput output checks a replacement against the character map for the
+  current Caps Lock state. Preflight checked the normal map while typing
+  used the Caps Lock map, so with Caps Lock on, a layout whose two maps
+  differ could erase the trigger and then stop at a character it could not
+  type. The layout, Caps Lock and every character are now checked again
+  immediately before the trigger is erased, which turns the text into the
+  exact keystrokes for that layout and lock state. Typing stops if the
+  layout changes before any keystroke, or Caps Lock does (checked before the
+  first keystroke after the erase and every eighth one after). Raw key
+  events cannot be atomic: a stop leaves the erased trigger and any typed
+  text in place, and the error says so.
+- On GNOME with IBus, the settings app no longer says it cannot verify the
+  active input source: the GNOME Shell extension now answers
+  `wayexpand-gui`, which it refused before, so the app's check always came
+  back unknown while `wayexpand doctor --gnome` passed. Takes effect after
+  the updated extension is installed and you log out and back in.
+- The settings app no longer judges snippets by the control service's
+  8-character keystroke limit. That service only types quick insert and
+  hotkey output; automatic expansions go through IBus, which inserts whole
+  text.
 
 - Espanso Hub search results show how each package converts (snippets kept
   and left out, and the main reasons), worked out once when the hub copy is
