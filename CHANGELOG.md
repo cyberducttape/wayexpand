@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand shortcut set` and the first-run guide can give the Quick Picker
+  a shortcut on Sway, Hyprland and niri. The binding goes in a WayExpand-owned
+  file beside the main configuration, included once with a marked line; a
+  combination already bound there or in a directly included file is refused;
+  writes are atomic and keep a backup; Sway and niri validate the result and
+  restore the previous files on failure. Unit-tested only on these
+  compositors.
+
 - The IBus engine now refuses replacements containing control characters
   other than line breaks and tabs, like every other output route. Before, an
   Escape in a replacement was committed as text, and in terminal preedit
