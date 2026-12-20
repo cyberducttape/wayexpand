@@ -68,6 +68,11 @@ struct GnomeDemandState {
     last_request: Option<Instant>,
     reads_completed: u64,
     worker_idle: bool,
+    /// Set when a request wakes the idle poll: the cached layout may be
+    /// stale until read number `fresh_target` completes. Every request
+    /// before then gets no layout, including requests made after an
+    /// earlier one gave up waiting.
+    fresh_target: Option<u64>,
 }
 
 #[derive(Default)]
@@ -474,12 +479,14 @@ impl KeyboardLayoutProvider for GnomeKeyboardLayoutProvider {
             return None;
         };
         state.last_request = Some(Instant::now());
-        if state.worker_idle {
+        if state.worker_idle && state.fresh_target.is_none() {
             // The cached layout may be stale: the user can switch input
             // sources while nothing is polling. Wake the poll and use only
-            // a read that started after this request.
-            let target = state.reads_completed + 1;
+            // a read that starts after this request.
+            state.fresh_target = Some(state.reads_completed + 1);
             self.demand.changed.notify_all();
+        }
+        if let Some(target) = state.fresh_target {
             let (state, timeout) = match self.demand.changed.wait_timeout_while(
                 state,
                 self.timings.fresh_wait,
@@ -595,6 +602,12 @@ fn gnome_layout_worker(
         }
         if let Ok(mut state) = demand.state.lock() {
             state.reads_completed += 1;
+            if state
+                .fresh_target
+                .is_some_and(|target| state.reads_completed >= target)
+            {
+                state.fresh_target = None;
+            }
             demand.changed.notify_all();
         }
         if !wait_for_next_gnome_read(&demand, &stopping, timings) {
@@ -1760,6 +1773,28 @@ mod tests {
         let started = Instant::now();
         assert!(provider.snapshot().is_none());
         assert!(started.elapsed() < Duration::from_millis(140));
+    }
+
+    #[test]
+    fn no_request_gets_the_stale_layout_while_the_fresh_read_is_slow() {
+        let timings = GnomePollTimings {
+            idle_after: Duration::from_millis(400),
+            fresh_wait: Duration::from_millis(40),
+            ..FAST_POLL
+        };
+        let (mut provider, _, layout) =
+            counting_gnome_provider(timings, Duration::from_millis(200));
+        // Idle with US cached; the user switches to German.
+        thread::sleep(Duration::from_millis(900));
+        *layout.lock().unwrap() = "de";
+        // The waking request gives up before the slow read finishes, and
+        // so does the next one: neither may fall back to the cached US.
+        assert!(provider.snapshot().is_none());
+        assert!(provider.snapshot().is_none());
+        // Once the fresh read lands, requests see German.
+        thread::sleep(Duration::from_millis(250));
+        let snapshot = provider.snapshot().expect("the fresh layout");
+        assert_eq!(snapshot.layout.as_deref(), Some("de"));
     }
 
     #[test]
