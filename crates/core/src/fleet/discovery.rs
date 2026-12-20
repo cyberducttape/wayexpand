@@ -82,7 +82,7 @@ pub(super) fn discover_layer_files(
                 source,
             })
         })?;
-        budget.record_entry()?;
+        budget.record_entry(&entry.file_name())?;
         // Only regular files (directly or through a symlink, as the loader
         // follows them) are snippet layers; a FIFO or device named `*.toml`
         // must never reach a reader.
@@ -150,7 +150,7 @@ fn collect_regular_files(
                 source,
             })
         })?;
-        budget.record_entry()?;
+        budget.record_entry(&entry.file_name())?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path).map_err(|source| {
             FleetError::Config(ConfigError::Read {
@@ -185,7 +185,7 @@ pub(super) fn discover_pack_dirs(
                 source,
             })
         })?;
-        budget.record_entry()?;
+        budget.record_entry(&entry.file_name())?;
         if entry
             .file_type()
             .map_err(|source| {
@@ -209,7 +209,20 @@ pub(super) fn discover_pack_dirs(
 pub(super) struct DiscoveryBudget {
     files: usize,
     entries: usize,
+    /// Loading a file creates `.<name>.wayexpand.lock` beside it, so these
+    /// would otherwise halve the entry budget after the first load. They have
+    /// their own budget of the same size, which still bounds the walk.
+    lock_entries: usize,
     packs: usize,
+}
+
+/// The lock file `ConfigWriteLock` creates beside a loaded file.
+fn is_config_lock_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.len() > ".wayexpand.lock".len() + 1
+            && name.starts_with('.')
+            && name.ends_with(".wayexpand.lock")
+    })
 }
 
 impl DiscoveryBudget {
@@ -220,7 +233,17 @@ impl DiscoveryBudget {
         }
     }
 
-    fn record_entry(&mut self) -> Result<(), FleetError> {
+    fn record_entry(&mut self, name: &std::ffi::OsStr) -> Result<(), FleetError> {
+        if is_config_lock_name(name) {
+            self.lock_entries = self.lock_entries.saturating_add(1);
+            if self.lock_entries > MAX_FLEET_FILES {
+                return Err(FleetError::LimitExceeded {
+                    resource: "aggregate fleet lock file count",
+                    maximum: MAX_FLEET_FILES,
+                });
+            }
+            return Ok(());
+        }
         self.entries = self.entries.saturating_add(1);
         if self.entries > MAX_FLEET_FILES {
             return Err(FleetError::LimitExceeded {
@@ -293,6 +316,38 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn config_lock_files_do_not_use_up_the_entry_budget() {
+        let root = temp_root();
+        // More snippet files than half the limit: with a lock file beside
+        // each (as after the first load), the entries exceed the limit.
+        let count = MAX_FLEET_FILES / 2 + 8;
+        for index in 0..count {
+            fs::write(root.join(format!("f{index:05}.toml")), "").unwrap();
+            fs::write(root.join(format!(".f{index:05}.toml.wayexpand.lock")), "").unwrap();
+        }
+        let files = discover_layer_files(&root, false, &mut DiscoveryBudget::default()).unwrap();
+        assert_eq!(files.len(), count);
+
+        // Lock-like names still have a bound of their own.
+        let mut budget = DiscoveryBudget {
+            lock_entries: MAX_FLEET_FILES,
+            ..DiscoveryBudget::default()
+        };
+        assert!(matches!(
+            discover_layer_files(&root, false, &mut budget),
+            Err(FleetError::LimitExceeded {
+                resource: "aggregate fleet lock file count",
+                ..
+            })
+        ));
+        assert!(!is_config_lock_name(std::ffi::OsStr::new(
+            ".wayexpand.lock"
+        )));
+        assert!(!is_config_lock_name(std::ffi::OsStr::new("a.toml")));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

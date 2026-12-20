@@ -7,6 +7,23 @@ All notable changes to WayExpand are documented here.
 - `wayexpand doctor` reports the optional Fcitx5 direct-commit bridge:
   whether Fcitx5 runs, whether a compatible bridge answers, and whether the
   setting and the current output route use it (JSON: `fcitx5`).
+- Fleet layers with more than about 2,000 snippet files failed to reload:
+  loading creates a `.<file>.wayexpand.lock` beside each file, and those
+  counted against the 4,096-entry directory limit. Lock files now have
+  their own limit, so the documented 4,096 files load and reload.
+- Espanso Hub packages: add an offline copy of the hub with `wayexpand
+  library add https://github.com/espanso/hub --name espanso-hub`, then
+  `wayexpand pack search`, `pack inspect espanso:<package>` and `pack install
+  espanso:<package>[@<version>]`. Only each package's manifest and match file
+  are checked out; matches go through the strict importer, so anything that
+  would run a command or needs a feature WayExpand lacks is left out and
+  listed. Converted packs are ordinary unsigned packs (`espanso.<package>`)
+  that keep every install check, and converting a package twice gives the
+  same fingerprint.
+- Espanso import: `word: true` now converts to the word-boundary match mode
+  instead of being reported as unmapped (and dropped under `--strict`);
+  `search_terms`, and the `name` and `parent` labels of older hub packages,
+  are accepted as metadata.
 
 - libei: when an output request times out, the abandoned session worker
   now stops at its next key instead of finishing the expansion, which could
