@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- On GNOME, the daemon no longer polls the Shell extension for the keyboard
+  layout twice a second while nothing needs it: the poll stops after 30 s
+  without a layout request, and the first request after that waits for a
+  fresh read. The control service, which only types for quick insert and
+  hotkeys, measured 0.65% idle CPU with the old poll.
+- A `regex_keystroke` benchmark measures the per-keystroke cost of regex
+  triggers (about 1 µs at the default buffer with 64 regex triggers); results
+  are in docs/BENCHMARKS.md.
 - uinput output checks a replacement against the character map for the
   current Caps Lock state. Preflight checked the normal map while typing
   used the Caps Lock map, so with Caps Lock on, a layout whose two maps

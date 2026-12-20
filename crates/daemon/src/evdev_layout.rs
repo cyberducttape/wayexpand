@@ -40,6 +40,46 @@ const HYPRLAND_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const HYPRLAND_EVENT_BUFFER_LIMIT: usize = 64 * 1024;
 const HYPRLAND_RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 const GNOME_LAYOUT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Stop polling GNOME Shell after this long without a layout request. Evdev
+/// capture asks on every key and libei before it types, so an idle desktop
+/// (and the control service, which only types for quick insert) stops
+/// waking GNOME Shell twice a second.
+const GNOME_LAYOUT_IDLE_AFTER: Duration = Duration::from_secs(30);
+
+/// When the GNOME layout poll runs: continuously while layouts are being
+/// requested, not at all after `idle_after` without a request.
+#[derive(Clone, Copy)]
+struct GnomePollTimings {
+    poll: Duration,
+    idle_after: Duration,
+    /// How long the first request after an idle period waits for a fresh
+    /// read before reporting the layout unavailable.
+    fresh_wait: Duration,
+}
+
+const GNOME_POLL_TIMINGS: GnomePollTimings = GnomePollTimings {
+    poll: GNOME_LAYOUT_POLL_INTERVAL,
+    idle_after: GNOME_LAYOUT_IDLE_AFTER,
+    fresh_wait: INITIAL_SNAPSHOT_WAIT,
+};
+
+#[derive(Default)]
+struct GnomeDemandState {
+    last_request: Option<Instant>,
+    reads_completed: u64,
+    worker_idle: bool,
+    /// Set when a request wakes the idle poll: the cached layout may be
+    /// stale until read number `fresh_target` completes. Every request
+    /// before then gets no layout, including requests made after an
+    /// earlier one gave up waiting.
+    fresh_target: Option<u64>,
+}
+
+#[derive(Default)]
+struct GnomeDemand {
+    state: Mutex<GnomeDemandState>,
+    changed: Condvar,
+}
 
 static SHARED_PROVIDER: std::sync::OnceLock<Arc<Mutex<Box<dyn KeyboardLayoutProvider>>>> =
     std::sync::OnceLock::new();
@@ -377,12 +417,26 @@ impl Drop for HyprlandKeyboardLayoutProvider {
 /// observed independently of the deprecated gsettings `current` key.
 pub(crate) struct GnomeKeyboardLayoutProvider {
     shared: Arc<SharedSnapshot>,
+    demand: Arc<GnomeDemand>,
+    timings: GnomePollTimings,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
+type GnomeLayoutRead =
+    Box<dyn FnMut() -> anyhow::Result<(String, String, String, String, Vec<String>)> + Send>;
+
 impl GnomeKeyboardLayoutProvider {
     pub(crate) fn new() -> Self {
+        // One bus connection for the whole poll, not a new one per read.
+        let mut reader = wayexpand_backend_gnome_window::KeyboardLayoutReader::new();
+        Self::with_reader(
+            Box::new(move || reader.read().map_err(Into::into)),
+            GNOME_POLL_TIMINGS,
+        )
+    }
+
+    fn with_reader(read: GnomeLayoutRead, timings: GnomePollTimings) -> Self {
         let shared = Arc::new(SharedSnapshot {
             value: Mutex::new(None),
             device_values: Mutex::new(HyprlandDeviceLayouts::default()),
@@ -390,11 +444,15 @@ impl GnomeKeyboardLayoutProvider {
             ready: Condvar::new(),
         });
         let stopping = Arc::new(AtomicBool::new(false));
+        let demand = Arc::new(GnomeDemand::default());
         let worker_shared = Arc::clone(&shared);
+        let worker_demand = Arc::clone(&demand);
         let worker_stopping = Arc::clone(&stopping);
         let worker = thread::Builder::new()
             .name("wayexpand-gnome-layout".into())
-            .spawn(move || gnome_layout_worker(worker_shared, worker_stopping))
+            .spawn(move || {
+                gnome_layout_worker(worker_shared, worker_demand, worker_stopping, read, timings)
+            })
             .ok();
         if let Ok(attempted) = shared.first_attempt.lock() {
             if !*attempted {
@@ -407,6 +465,8 @@ impl GnomeKeyboardLayoutProvider {
         }
         Self {
             shared,
+            demand,
+            timings,
             stopping,
             worker,
         }
@@ -415,6 +475,33 @@ impl GnomeKeyboardLayoutProvider {
 
 impl KeyboardLayoutProvider for GnomeKeyboardLayoutProvider {
     fn snapshot(&mut self) -> Option<KeyboardLayoutSnapshot> {
+        let Ok(mut state) = self.demand.state.lock() else {
+            return None;
+        };
+        state.last_request = Some(Instant::now());
+        if state.worker_idle && state.fresh_target.is_none() {
+            // The cached layout may be stale: the user can switch input
+            // sources while nothing is polling. Wake the poll and use only
+            // a read that starts after this request.
+            state.fresh_target = Some(state.reads_completed + 1);
+            self.demand.changed.notify_all();
+        }
+        if let Some(target) = state.fresh_target {
+            let (state, timeout) = match self.demand.changed.wait_timeout_while(
+                state,
+                self.timings.fresh_wait,
+                |state| state.reads_completed < target,
+            ) {
+                Ok(result) => result,
+                Err(_) => return None,
+            };
+            if timeout.timed_out() && state.reads_completed < target {
+                // As if the read had failed: no layout rather than a stale one.
+                return None;
+            }
+        } else {
+            drop(state);
+        }
         self.shared
             .value
             .lock()
@@ -426,18 +513,65 @@ impl KeyboardLayoutProvider for GnomeKeyboardLayoutProvider {
 impl Drop for GnomeKeyboardLayoutProvider {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        if let Ok(_state) = self.demand.state.lock() {
+            self.demand.changed.notify_all();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
 }
 
-fn gnome_layout_worker(shared: Arc<SharedSnapshot>, stopping: Arc<AtomicBool>) {
-    let mut last_layout: Option<(String, String, String, String, Vec<String>)> = None;
-    // One bus connection for the whole poll, not a new one twice a second.
-    let mut reader = wayexpand_backend_gnome_window::KeyboardLayoutReader::new();
+/// After a read, wait for the next one: a poll interval while layouts are
+/// being requested, or until the next request once they have not been for
+/// `idle_after`. Returns false when stopping.
+fn wait_for_next_gnome_read(
+    demand: &GnomeDemand,
+    stopping: &AtomicBool,
+    timings: GnomePollTimings,
+) -> bool {
+    let Ok(mut state) = demand.state.lock() else {
+        return false;
+    };
+    let hot = state
+        .last_request
+        .is_some_and(|request| request.elapsed() < timings.idle_after);
+    if hot {
+        drop(state);
+        sleep_or_stop(stopping, timings.poll);
+        return !stopping.load(Ordering::Acquire);
+    }
+    state.worker_idle = true;
+    let idle_since = Instant::now();
     while !stopping.load(Ordering::Acquire) {
-        match reader.read() {
+        if state
+            .last_request
+            .is_some_and(|request| request >= idle_since)
+        {
+            state.worker_idle = false;
+            return true;
+        }
+        state = match demand
+            .changed
+            .wait_timeout(state, LAYOUT_STOP_CHECK_INTERVAL)
+        {
+            Ok((state, _)) => state,
+            Err(_) => return false,
+        };
+    }
+    false
+}
+
+fn gnome_layout_worker(
+    shared: Arc<SharedSnapshot>,
+    demand: Arc<GnomeDemand>,
+    stopping: Arc<AtomicBool>,
+    mut read: GnomeLayoutRead,
+    timings: GnomePollTimings,
+) {
+    let mut last_layout: Option<(String, String, String, String, Vec<String>)> = None;
+    while !stopping.load(Ordering::Acquire) {
+        match read() {
             Ok((kind, id, xkb_id, model, options)) => {
                 let layout = (
                     kind.clone(),
@@ -466,7 +600,19 @@ fn gnome_layout_worker(shared: Arc<SharedSnapshot>, stopping: Arc<AtomicBool>) {
                 last_layout = None;
             }
         }
-        sleep_or_stop(&stopping, GNOME_LAYOUT_POLL_INTERVAL);
+        if let Ok(mut state) = demand.state.lock() {
+            state.reads_completed += 1;
+            if state
+                .fresh_target
+                .is_some_and(|target| state.reads_completed >= target)
+            {
+                state.fresh_target = None;
+            }
+            demand.changed.notify_all();
+        }
+        if !wait_for_next_gnome_read(&demand, &stopping, timings) {
+            return;
+        }
     }
 }
 
@@ -1546,6 +1692,109 @@ mod tests {
         )
         .unwrap();
         assert_ne!(de.generation, different_model.generation);
+    }
+
+    /// A GNOME layout provider over a fake reader that counts its reads and
+    /// reports whatever layout `layout` holds.
+    fn counting_gnome_provider(
+        timings: GnomePollTimings,
+        read_delay: Duration,
+    ) -> (
+        GnomeKeyboardLayoutProvider,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<&'static str>>,
+    ) {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let layout = Arc::new(Mutex::new("us"));
+        let (counter, current) = (Arc::clone(&reads), Arc::clone(&layout));
+        let provider = GnomeKeyboardLayoutProvider::with_reader(
+            Box::new(move || {
+                thread::sleep(read_delay);
+                counter.fetch_add(1, Ordering::SeqCst);
+                let layout = *current.lock().unwrap();
+                Ok((
+                    "xkb".into(),
+                    layout.into(),
+                    layout.into(),
+                    "pc105".into(),
+                    Vec::new(),
+                ))
+            }),
+            timings,
+        );
+        (provider, reads, layout)
+    }
+
+    const FAST_POLL: GnomePollTimings = GnomePollTimings {
+        poll: Duration::from_millis(10),
+        idle_after: Duration::from_millis(80),
+        fresh_wait: Duration::from_secs(2),
+    };
+
+    #[test]
+    fn gnome_layout_poll_stops_while_nothing_asks_and_resumes_on_request() {
+        let (mut provider, reads, layout) = counting_gnome_provider(FAST_POLL, Duration::ZERO);
+        // The startup read, then nothing: no request has been made.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // The layout changed while idle; the first request sees the change
+        // because it waits for a fresh read.
+        *layout.lock().unwrap() = "de";
+        let snapshot = provider.snapshot().expect("a fresh layout");
+        assert_eq!(snapshot.layout.as_deref(), Some("de"));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        // Requests keep it polling.
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(150) {
+            assert!(provider.snapshot().is_some());
+            thread::sleep(Duration::from_millis(5));
+        }
+        let hot = reads.load(Ordering::SeqCst);
+        assert!(hot >= 6, "only {hot} reads while layouts were requested");
+
+        // And it stops again once they stop.
+        thread::sleep(Duration::from_millis(250));
+        let idle = reads.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(reads.load(Ordering::SeqCst), idle);
+    }
+
+    #[test]
+    fn a_request_after_idle_reports_no_layout_rather_than_a_stale_one() {
+        let timings = GnomePollTimings {
+            fresh_wait: Duration::from_millis(50),
+            ..FAST_POLL
+        };
+        // Reads take longer than the request is willing to wait.
+        let (mut provider, _, _) = counting_gnome_provider(timings, Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        assert!(provider.snapshot().is_none());
+        assert!(started.elapsed() < Duration::from_millis(140));
+    }
+
+    #[test]
+    fn no_request_gets_the_stale_layout_while_the_fresh_read_is_slow() {
+        let timings = GnomePollTimings {
+            idle_after: Duration::from_millis(400),
+            fresh_wait: Duration::from_millis(40),
+            ..FAST_POLL
+        };
+        let (mut provider, _, layout) =
+            counting_gnome_provider(timings, Duration::from_millis(200));
+        // Idle with US cached; the user switches to German.
+        thread::sleep(Duration::from_millis(900));
+        *layout.lock().unwrap() = "de";
+        // The waking request gives up before the slow read finishes, and
+        // so does the next one: neither may fall back to the cached US.
+        assert!(provider.snapshot().is_none());
+        assert!(provider.snapshot().is_none());
+        // Once the fresh read lands, requests see German.
+        thread::sleep(Duration::from_millis(250));
+        let snapshot = provider.snapshot().expect("the fresh layout");
+        assert_eq!(snapshot.layout.as_deref(), Some("de"));
     }
 
     #[test]
