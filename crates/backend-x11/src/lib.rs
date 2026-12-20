@@ -28,7 +28,7 @@ use x11rb::{
 
 pub use clipboard::read_clipboard;
 #[doc(hidden)]
-pub use clipboard::serve_clipboard_for_tests;
+pub use clipboard::{serve_clipboard_for_tests, TestClipboardOwner};
 pub use layout::{X11KeyboardLayout, X11LayoutSnapshot};
 pub use tracker::{X11WindowTracker, BACKEND_NAME as WINDOW_TRACKER_NAME};
 pub use xtest::{LayoutSource, XTestInjector, BACKEND_NAME as XTEST_BACKEND_NAME};

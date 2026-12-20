@@ -7,7 +7,15 @@
 //! an empty clipboard, an owner that refuses `UTF8_STRING`, invalid UTF-8,
 //! oversized text or a timeout all give no text, so the snippet fails
 //! closed.
+//!
+//! The X11 calls themselves (connecting, and the replies to requests) can
+//! block if the X server stops answering, so the read runs on its own
+//! thread and the caller stops waiting at the deadline. At most
+//! `MAX_READS_IN_FLIGHT` such threads exist; while that many are stuck, a
+//! new read gives no text at once instead of starting another.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use x11rb::{
@@ -30,6 +38,53 @@ use crate::{connect, intern, next_event, X11Error};
 /// text: no owner, a refused conversion, invalid UTF-8, more than
 /// `max_bytes`, or no answer before `deadline`.
 pub fn read_clipboard(deadline: Instant, max_bytes: usize) -> Result<Option<String>, X11Error> {
+    if READS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel) >= MAX_READS_IN_FLIGHT {
+        READS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        return Ok(None);
+    }
+    let in_flight = InFlight;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("wayexpand-x11-clipboard".into())
+        .spawn(move || {
+            let _in_flight = in_flight;
+            let _ = sender.send(read_clipboard_now(deadline, max_bytes));
+        })
+        .map_err(|error| {
+            X11Error::Protocol(format!("cannot start the clipboard reader: {error}"))
+        })?;
+    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        // No answer in time, or the reader died: no text.
+        Err(_) => Ok(None),
+    }
+}
+
+/// Reader threads that have not finished, including ones the X server
+/// left blocked after their caller gave up.
+static READS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+const MAX_READS_IN_FLIGHT: usize = 2;
+
+/// Counts one reader thread in `READS_IN_FLIGHT` until it ends, however
+/// it ends.
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        READS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The next event, or `None` once `deadline` has passed, checked before
+/// each event so a steady stream of unrelated events cannot outlast it.
+fn event_before(conn: &RustConnection, deadline: Instant) -> Result<Option<Event>, X11Error> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
+    next_event(conn, deadline)
+}
+
+fn read_clipboard_now(deadline: Instant, max_bytes: usize) -> Result<Option<String>, X11Error> {
     let (conn, screen) = connect(None)?;
     let reader = Reader::new(&conn, screen)?;
     let result = reader.read(deadline, max_bytes);
@@ -95,12 +150,14 @@ impl<'a> Reader<'a> {
         )?;
         self.conn.flush()?;
         loop {
-            match next_event(self.conn, deadline)? {
+            match event_before(self.conn, deadline)? {
                 None => return Ok(None),
                 Some(Event::SelectionNotify(notify))
                     if notify.requestor == self.window && notify.selection == self.clipboard =>
                 {
-                    if notify.property == NONE {
+                    // A refusal, or an answer to some other request: the
+                    // text must be UTF8_STRING in the property asked for.
+                    if notify.property != self.property || notify.target != self.utf8 {
                         return Ok(None);
                     }
                     break;
@@ -108,7 +165,7 @@ impl<'a> Reader<'a> {
                 Some(_) => {}
             }
         }
-        let bytes = match self.take_property(max_bytes)? {
+        let bytes = match self.take_property(max_bytes, true)? {
             Taken::Value(bytes) => bytes,
             Taken::Incr => match self.read_incr(deadline, max_bytes)? {
                 Some(bytes) => bytes,
@@ -119,8 +176,10 @@ impl<'a> Reader<'a> {
         Ok(String::from_utf8(bytes).ok())
     }
 
-    /// Read and delete the transfer property.
-    fn take_property(&self, max_bytes: usize) -> Result<Taken, X11Error> {
+    /// Read and delete the transfer property. `INCR` is accepted only when
+    /// `incr_allowed` (the first reply, not a chunk), and only with a valid
+    /// size that fits `max_bytes`: the size is a lower bound on the text.
+    fn take_property(&self, max_bytes: usize, incr_allowed: bool) -> Result<Taken, X11Error> {
         // Lengths are in 32-bit units; one more than the limit tells an
         // oversized value from one exactly at it.
         let long_length = u32::try_from(max_bytes / 4 + 1).unwrap_or(u32::MAX);
@@ -136,7 +195,12 @@ impl<'a> Reader<'a> {
             )?
             .reply()?;
         if reply.type_ == self.incr {
-            return Ok(Taken::Incr);
+            let size = reply.value32().and_then(|mut values| values.next());
+            let valid = incr_allowed
+                && reply.value.len() == 4
+                && size
+                    .is_some_and(|size| usize::try_from(size).is_ok_and(|size| size <= max_bytes));
+            return Ok(if valid { Taken::Incr } else { Taken::Unusable });
         }
         if reply.type_ != self.utf8
             || reply.format != 8
@@ -155,7 +219,7 @@ impl<'a> Reader<'a> {
     fn read_incr(&self, deadline: Instant, max_bytes: usize) -> Result<Option<Vec<u8>>, X11Error> {
         let mut text = Vec::new();
         loop {
-            let event = match next_event(self.conn, deadline)? {
+            let event = match event_before(self.conn, deadline)? {
                 None => return Ok(None),
                 Some(event) => event,
             };
@@ -168,7 +232,7 @@ impl<'a> Reader<'a> {
             {
                 continue;
             }
-            match self.take_property(max_bytes - text.len())? {
+            match self.take_property(max_bytes - text.len(), false)? {
                 Taken::Value(chunk) if chunk.is_empty() => return Ok(Some(text)),
                 Taken::Value(chunk) => text.extend_from_slice(&chunk),
                 Taken::Incr | Taken::Unusable => return Ok(None),
@@ -183,17 +247,35 @@ enum Taken {
     Unusable,
 }
 
-/// Own `CLIPBOARD` with `text` and serve it until `deadline` or until
-/// another client takes the selection. With `incr_chunk`, `UTF8_STRING`
-/// requests are answered with the ICCCM `INCR` protocol in chunks of that
-/// many bytes. For tests and the X11 end-to-end harness; production code
-/// never owns the clipboard.
+/// How the test clipboard owner behaves, including the ways a real owner
+/// can fail a paste.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct TestClipboardOwner {
+    /// Answer `UTF8_STRING` with the ICCCM `INCR` protocol in chunks of
+    /// this many bytes.
+    pub incr_chunk: Option<usize>,
+    /// Refuse the conversion.
+    pub refuse: bool,
+    /// Never answer a request.
+    pub silent: bool,
+    /// Stop sending `INCR` chunks after this many, and keep the selection.
+    pub stall_after_chunks: Option<usize>,
+    /// Disconnect from the X server after this many `INCR` chunks.
+    pub exit_after_chunks: Option<usize>,
+}
+
+/// Own `CLIPBOARD` with `text` (any bytes, so invalid UTF-8 can be served)
+/// and serve it as `owner` says until `deadline` or until another client
+/// takes the selection. For tests and the X11 end-to-end harness;
+/// production code never owns the clipboard.
 #[doc(hidden)]
 pub fn serve_clipboard_for_tests(
-    text: &str,
+    text: &[u8],
     deadline: Instant,
-    incr_chunk: Option<usize>,
+    owner: &TestClipboardOwner,
 ) -> Result<(), X11Error> {
+    let incr_chunk = owner.incr_chunk;
     let (conn, screen) = connect(None)?;
     let root = conn.setup().roots[screen].root;
     let window = conn
@@ -226,13 +308,16 @@ pub fn serve_clipboard_for_tests(
         match next_event(&conn, deadline)? {
             None => return Ok(()),
             Some(Event::SelectionClear(_)) => return Ok(()),
+            Some(Event::SelectionRequest(_)) if owner.silent => {}
             Some(Event::SelectionRequest(request)) => {
                 let property = if request.property == NONE {
                     request.target
                 } else {
                     request.property
                 };
-                let answered = if request.target == utf8 && incr_chunk.is_some() {
+                let answered = if request.target == utf8 && owner.refuse {
+                    NONE
+                } else if request.target == utf8 && incr_chunk.is_some() {
                     // Announce the size, then send chunks as the requestor
                     // deletes each one.
                     conn.change_window_attributes(
@@ -254,7 +339,7 @@ pub fn serve_clipboard_for_tests(
                         request.requestor,
                         property,
                         utf8,
-                        text.as_bytes(),
+                        text,
                     )?;
                     property
                 } else if request.target == targets {
@@ -280,16 +365,24 @@ pub fn serve_clipboard_for_tests(
                 };
                 conn.send_event(false, request.requestor, EventMask::NO_EVENT, notify)?;
                 conn.flush()?;
-                if let (Some(chunk), true) = (incr_chunk, request.target == utf8) {
-                    send_incr(
+                if answered != NONE && request.target == utf8 && incr_chunk.is_some() {
+                    match send_incr(
                         &conn,
                         request.requestor,
                         property,
                         utf8,
                         text,
-                        chunk,
+                        owner,
                         deadline,
-                    )?;
+                    )? {
+                        IncrEnd::Finished => {}
+                        IncrEnd::Exit => return Ok(()),
+                        IncrEnd::Stall => {
+                            // Keep the selection without sending more.
+                            while next_event(&conn, deadline)?.is_some() {}
+                            return Ok(());
+                        }
+                    }
                 }
             }
             Some(_) => {}
@@ -297,20 +390,33 @@ pub fn serve_clipboard_for_tests(
     }
 }
 
+enum IncrEnd {
+    Finished,
+    Stall,
+    Exit,
+}
+
 fn send_incr(
     conn: &RustConnection,
     requestor: u32,
     property: u32,
     utf8: u32,
-    text: &str,
-    chunk: usize,
+    text: &[u8],
+    owner: &TestClipboardOwner,
     deadline: Instant,
-) -> Result<(), X11Error> {
-    let mut chunks = text.as_bytes().chunks(chunk.max(1));
+) -> Result<IncrEnd, X11Error> {
+    let mut chunks = text.chunks(owner.incr_chunk.unwrap_or(4096).max(1));
+    let mut sent = 0usize;
     let mut finished = false;
     while !finished {
+        if owner.stall_after_chunks == Some(sent) {
+            return Ok(IncrEnd::Stall);
+        }
+        if owner.exit_after_chunks == Some(sent) {
+            return Ok(IncrEnd::Exit);
+        }
         match next_event(conn, deadline)? {
-            None => return Ok(()),
+            None => return Ok(IncrEnd::Finished),
             Some(Event::PropertyNotify(notify))
                 if notify.window == requestor
                     && notify.atom == property
@@ -320,9 +426,27 @@ fn send_incr(
                 finished = next.is_empty();
                 conn.change_property8(PropMode::REPLACE, requestor, property, utf8, next)?;
                 conn.flush()?;
+                sent += 1;
             }
             Some(_) => {}
         }
     }
-    Ok(())
+    Ok(IncrEnd::Finished)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn reads_beyond_the_in_flight_limit_give_no_text_at_once() {
+        // As if the X server had left the maximum number of readers blocked.
+        READS_IN_FLIGHT.fetch_add(MAX_READS_IN_FLIGHT, Ordering::AcqRel);
+        let started = Instant::now();
+        let result = read_clipboard(started + Duration::from_secs(5), 1024);
+        READS_IN_FLIGHT.fetch_sub(MAX_READS_IN_FLIGHT, Ordering::AcqRel);
+        assert!(matches!(result, Ok(None)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }

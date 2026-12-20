@@ -6,8 +6,13 @@ All notable changes to WayExpand are documented here.
 
 - `{clipboard}` works on X11: the daemon reads the `CLIPBOARD` selection as
   UTF-8 text, including large ICCCM `INCR` transfers, and fails closed on an
-  empty clipboard, a refused conversion, invalid UTF-8 or a timeout. The X11
-  end-to-end harness gains clipboard scenarios.
+  empty clipboard, a refused conversion, invalid UTF-8 or a timeout. The
+  read runs on its own thread, so an X server that stops answering cannot
+  hold it past its deadline, and at most two such threads exist at once.
+  Answers to other requests and `INCR` transfers announcing more than the
+  limit are refused. The X11 end-to-end harness gains clipboard scenarios,
+  including owners that refuse, never answer, stall or disconnect partway
+  through a transfer, serve invalid UTF-8, or exceed the limit.
 
 - Espanso Hub packages: add an offline copy of the hub with `wayexpand
   library add https://github.com/espanso/hub --name espanso-hub`, then

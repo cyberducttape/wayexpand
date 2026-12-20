@@ -103,10 +103,39 @@ scenario_x11_clipboard_empty_fails_closed() {
     x11_clipboard_case ";q"
 }
 
+# Owners that fail the paste: each must leave the trigger untouched.
+scenario_x11_clipboard_refused_fails_closed() {
+    x11_clipboard_case ";q" hello 60 --refuse
+}
+
+scenario_x11_clipboard_silent_owner_fails_closed() {
+    x11_clipboard_case ";q" hello 60 --silent
+}
+
+scenario_x11_clipboard_stalled_transfer_fails_closed() {
+    x11_clipboard_case ";q" '@repeat:x:200' 60 --incr 64 --stall-after 1
+}
+
+scenario_x11_clipboard_owner_exit_fails_closed() {
+    x11_clipboard_case ";q" '@repeat:x:200' 60 --incr 64 --exit-after 1
+}
+
+scenario_x11_clipboard_invalid_utf8_fails_closed() {
+    x11_clipboard_case ";q" '@hex:68ff69' 60
+}
+
+scenario_x11_clipboard_oversized_fails_closed() {
+    # More than the 1 MiB clipboard limit, announced by INCR.
+    x11_clipboard_case ";q" '@repeat:x:1100000' 60 --incr 65536
+}
+
 # --- runner -------------------------------------------------------------
 
 trap end_case EXIT
 trap 'exit 1' INT TERM
 
 run_backend_conformance_suite output-x11 app-filter-follows-focus unicode-spare-keys-are-reused \
-    x11-clipboard-variable x11-clipboard-incremental-transfer x11-clipboard-empty-fails-closed
+    x11-clipboard-variable x11-clipboard-incremental-transfer x11-clipboard-empty-fails-closed \
+    x11-clipboard-refused-fails-closed x11-clipboard-silent-owner-fails-closed \
+    x11-clipboard-stalled-transfer-fails-closed x11-clipboard-owner-exit-fails-closed \
+    x11-clipboard-invalid-utf8-fails-closed x11-clipboard-oversized-fails-closed
