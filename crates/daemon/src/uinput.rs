@@ -490,6 +490,13 @@ impl UinputInjector {
         .map_err(|message| refuse(error(message)))
     }
 
+    /// The character map for the Caps Lock state last read. Preflight and
+    /// typing must use the same one: a layout can make different characters
+    /// typable while Caps Lock is on.
+    fn active_chars(&self) -> &HashMap<char, Stroke> {
+        active_character_map(self.caps_lock_active, &self.chars, &self.caps_lock_chars)
+    }
+
     fn ensure_physical_modifiers_clear(&mut self) -> Result<(), PreflightFailure> {
         self.caps_lock_active = self.physical_caps_lock_state()?;
         Ok(())
@@ -540,6 +547,15 @@ impl UinputInjector {
         if text.chars().count() > MAX_TEXT_CHARS {
             return Err(error("text exceeds the uinput output limit"));
         }
+        // Check the whole text against the map for the lock state just read,
+        // so a Caps Lock change since preflight stops output before the
+        // first character rather than partway through.
+        if let Some(missing) = first_unrepresentable(text, self.active_chars()) {
+            return Err(error(format!(
+                "current layout cannot type U+{:04X}",
+                missing as u32
+            )));
+        }
         let transaction_layout = self.generation;
         for ch in text.chars() {
             let current_generation = self.layout.snapshot().map(|snapshot| snapshot.generation);
@@ -558,19 +574,30 @@ impl UinputInjector {
                     "control characters are not supported by uinput typing",
                 ));
             }
-            let map = if self.caps_lock_active {
-                &self.caps_lock_chars
-            } else {
-                &self.chars
-            };
-            let stroke = map
-                .get(&ch)
-                .copied()
-                .ok_or_else(|| error(format!("current layout cannot type U+{:04X}", ch as u32)))?;
+            let stroke =
+                self.active_chars().get(&ch).copied().ok_or_else(|| {
+                    error(format!("current layout cannot type U+{:04X}", ch as u32))
+                })?;
             self.tap(stroke)?;
         }
         Ok(())
     }
+}
+
+fn active_character_map<'a>(
+    caps_lock_active: bool,
+    chars: &'a HashMap<char, Stroke>,
+    caps_lock_chars: &'a HashMap<char, Stroke>,
+) -> &'a HashMap<char, Stroke> {
+    if caps_lock_active {
+        caps_lock_chars
+    } else {
+        chars
+    }
+}
+
+fn first_unrepresentable(text: &str, map: &HashMap<char, Stroke>) -> Option<char> {
+    text.chars().find(|ch| !map.contains_key(ch))
 }
 
 fn error(message: impl Into<String>) -> InjectorError {
@@ -704,7 +731,7 @@ impl TextInjector for UinputInjector {
         if text.chars().any(char::is_control) {
             return Err(solvable(REFUSAL_CONTROL_CHARACTERS));
         }
-        if text.chars().any(|ch| !self.chars.contains_key(&ch)) {
+        if first_unrepresentable(text, self.active_chars()).is_some() {
             return Err(solvable(REFUSAL_LAYOUT_CHARACTER));
         }
         Ok(())
@@ -739,6 +766,14 @@ impl TextInjector for UinputInjector {
     }
     fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
         self.type_text(text)
+    }
+    fn replace(&mut self, trigger: &str, text: &str) -> Result<(), InjectorError> {
+        // Re-read the layout and Caps Lock and check every character
+        // immediately before the first destructive keystroke: the state may
+        // have changed since the transaction's preflight.
+        self.preflight_route(text).map_err(InjectorError::from)?;
+        self.erase(trigger)?;
+        self.insert(text)
     }
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {
         let checkpoint = self.checkpoint.clone();
@@ -794,6 +829,26 @@ fn shortcut_modifier_keys(modifiers: wayexpand_core::Modifiers) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_and_typing_judge_text_by_the_map_for_the_current_lock_state() {
+        let stroke = Stroke {
+            key: 30,
+            modifiers: 0,
+        };
+        let normal = HashMap::from([('a', stroke), ('x', stroke)]);
+        let caps = HashMap::from([('A', stroke)]);
+        // Caps Lock off: the normal map decides.
+        let map = active_character_map(false, &normal, &caps);
+        assert_eq!(first_unrepresentable("ax", map), None);
+        assert_eq!(first_unrepresentable("A", map), Some('A'));
+        // Caps Lock on: a character only the normal map has is refused
+        // before anything is erased, and one only the Caps Lock map has is
+        // admitted.
+        let map = active_character_map(true, &normal, &caps);
+        assert_eq!(first_unrepresentable("ax", map), Some('a'));
+        assert_eq!(first_unrepresentable("A", map), None);
+    }
 
     #[test]
     fn paste_chords_press_physical_modifiers_in_order() {

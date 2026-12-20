@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- uinput output checks a replacement against the character map for the
+  current Caps Lock state. Preflight checked the normal map while typing
+  used the Caps Lock map, so with Caps Lock on, a layout whose two maps
+  differ could erase the trigger and then stop at a character it could not
+  type. The layout, Caps Lock and every character are now checked again
+  immediately before the trigger is erased, and typing checks the whole
+  text before its first keystroke.
+
 - The IBus engine now refuses replacements containing control characters
   other than line breaks and tabs, like every other output route. Before, an
   Escape in a replacement was committed as text, and in terminal preedit
