@@ -9,8 +9,12 @@ All notable changes to WayExpand are documented here.
   used the Caps Lock map, so with Caps Lock on, a layout whose two maps
   differ could erase the trigger and then stop at a character it could not
   type. The layout, Caps Lock and every character are now checked again
-  immediately before the trigger is erased, and typing checks the whole
-  text before its first keystroke.
+  immediately before the trigger is erased, which turns the text into the
+  exact keystrokes for that layout and lock state. Typing stops if the
+  layout changes before any keystroke, or Caps Lock does (checked before the
+  first keystroke after the erase and every eighth one after). Raw key
+  events cannot be atomic: a stop leaves the erased trigger and any typed
+  text in place, and the error says so.
 
 - The IBus engine now refuses replacements containing control characters
   other than line breaks and tabs, like every other output route. Before, an

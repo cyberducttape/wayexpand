@@ -541,47 +541,97 @@ impl UinputInjector {
         Ok(())
     }
 
-    fn type_text(&mut self, text: &str) -> Result<(), InjectorError> {
+    /// Read the layout and Caps Lock now and turn `text` into the exact
+    /// keystrokes for them, or refuse before anything is typed.
+    fn plan_text(&mut self, text: &str) -> Result<TextPlan, InjectorError> {
         self.ensure_layout()?;
         self.ensure_physical_modifiers_clear()?;
+        self.plan_for_state_read(text)
+    }
+
+    /// `plan_text` for the layout and Caps Lock state read last.
+    fn plan_for_state_read(&self, text: &str) -> Result<TextPlan, InjectorError> {
         if text.chars().count() > MAX_TEXT_CHARS {
             return Err(error("text exceeds the uinput output limit"));
         }
-        // Check the whole text against the map for the lock state just read,
-        // so a Caps Lock change since preflight stops output before the
-        // first character rather than partway through.
-        if let Some(missing) = first_unrepresentable(text, self.active_chars()) {
-            return Err(error(format!(
-                "current layout cannot type U+{:04X}",
-                missing as u32
-            )));
-        }
-        let transaction_layout = self.generation;
-        for ch in text.chars() {
+        let map = self.active_chars();
+        let strokes = text
+            .chars()
+            .map(|ch| {
+                if ch.is_control() {
+                    return Err(error(
+                        "control characters are not supported by uinput typing",
+                    ));
+                }
+                map.get(&ch)
+                    .copied()
+                    .ok_or_else(|| error(format!("current layout cannot type U+{:04X}", ch as u32)))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(TextPlan {
+            generation: self.generation,
+            caps_lock_active: self.caps_lock_active,
+            strokes,
+        })
+    }
+
+    /// Type a plan, stopping as soon as the layout or Caps Lock is no longer
+    /// the one it was made for. Raw key events cannot be atomic: a stop
+    /// leaves whatever was already typed (and, in a replacement, the erased
+    /// trigger) as it is, and the checkpoint records how far output got.
+    fn type_plan(&mut self, plan: &TextPlan, after_erase: bool) -> Result<(), InjectorError> {
+        let stopped = |what: &str| {
+            let erased = if after_erase {
+                "; the trigger was already erased"
+            } else {
+                ""
+            };
+            error(format!(
+                "{what} changed during output; remaining text was stopped{erased}"
+            ))
+        };
+        for (index, stroke) in plan.strokes.iter().enumerate() {
             let current_generation = self.layout.snapshot().map(|snapshot| snapshot.generation);
-            if current_generation != transaction_layout {
-                return Err(error(
-                    "keyboard layout changed during output; remaining text was stopped",
-                ));
+            if current_generation != plan.generation {
+                return Err(stopped("keyboard layout"));
+            }
+            if caps_lock_recheck_due(index) {
+                let caps = self
+                    .physical_caps_lock_state()
+                    .map_err(InjectorError::from)?;
+                if caps != plan.caps_lock_active {
+                    return Err(stopped("Caps Lock"));
+                }
             }
             if let Some(checkpoint) = &self.checkpoint {
                 checkpoint
                     .check()
                     .map_err(|message| error(format!("output interrupted: {message}")))?;
             }
-            if ch.is_control() {
-                return Err(error(
-                    "control characters are not supported by uinput typing",
-                ));
-            }
-            let stroke =
-                self.active_chars().get(&ch).copied().ok_or_else(|| {
-                    error(format!("current layout cannot type U+{:04X}", ch as u32))
-                })?;
-            self.tap(stroke)?;
+            self.tap(*stroke)?;
         }
         Ok(())
     }
+
+    fn type_text(&mut self, text: &str) -> Result<(), InjectorError> {
+        let plan = self.plan_text(text)?;
+        self.type_plan(&plan, false)
+    }
+}
+
+/// Keystrokes prepared for one layout generation and Caps Lock state.
+struct TextPlan {
+    generation: Option<u64>,
+    caps_lock_active: bool,
+    strokes: Vec<Stroke>,
+}
+
+/// Caps Lock is read from every input device, so it is re-read before the
+/// first keystroke and then every few rather than before each one.
+const CAPS_LOCK_RECHECK_EVERY: usize = 8;
+
+fn caps_lock_recheck_due(index: usize) -> bool {
+    index.is_multiple_of(CAPS_LOCK_RECHECK_EVERY)
 }
 
 fn active_character_map<'a>(
@@ -772,8 +822,11 @@ impl TextInjector for UinputInjector {
         // immediately before the first destructive keystroke: the state may
         // have changed since the transaction's preflight.
         self.preflight_route(text).map_err(InjectorError::from)?;
+        let plan = self.plan_for_state_read(text)?;
         self.erase(trigger)?;
-        self.insert(text)
+        // The plan's layout and Caps Lock are checked again before the
+        // first keystroke, so a change during the erase stops output here.
+        self.type_plan(&plan, true)
     }
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {
         let checkpoint = self.checkpoint.clone();
@@ -848,6 +901,15 @@ mod tests {
         let map = active_character_map(true, &normal, &caps);
         assert_eq!(first_unrepresentable("ax", map), Some('a'));
         assert_eq!(first_unrepresentable("A", map), None);
+    }
+
+    #[test]
+    fn caps_lock_is_rechecked_before_the_first_keystroke_and_periodically() {
+        assert!(caps_lock_recheck_due(0));
+        assert!(!caps_lock_recheck_due(1));
+        assert!(caps_lock_recheck_due(CAPS_LOCK_RECHECK_EVERY));
+        let checks = (0..100).filter(|&i| caps_lock_recheck_due(i)).count();
+        assert_eq!(checks, 100usize.div_ceil(CAPS_LOCK_RECHECK_EVERY));
     }
 
     #[test]
