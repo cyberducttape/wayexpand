@@ -87,12 +87,11 @@ sed "s|<exec>wayexpand-ibus</exec>|<exec>$bin_dir/wayexpand-ibus</exec>|" \
     "$project_dir/desktop/wayexpand-ibus.xml" >"$work/component/wayexpand.xml"
 # IBus's own keyboard-layout engines, to switch input sources mid-trigger.
 engine_switch=
-for simple in /usr/share/ibus/component/simple.xml; do
-    if [ -f "$simple" ]; then
-        cp "$simple" "$work/component/simple.xml"
-        engine_switch=--engine-switch
-    fi
-done
+simple=/usr/share/ibus/component/simple.xml
+if [ -f "$simple" ]; then
+    cp "$simple" "$work/component/simple.xml"
+    engine_switch=--engine-switch
+fi
 
 cat >"$work/session.sh" <<'EOF'
 #!/bin/sh
