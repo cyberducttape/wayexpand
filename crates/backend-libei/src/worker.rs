@@ -374,6 +374,11 @@ fn session_loop(
     retired: &Arc<AtomicBool>,
 ) {
     session.set_output_checkpoint(retirable(OutputCheckpoint::default(), retired));
+    // Pass-through keys this session pressed and has not released. Their
+    // releases arrive as separate commands; if the handle times out or is
+    // dropped in between, no release can reach this worker, so it releases
+    // them itself before the session closes.
+    let mut held: Vec<u32> = Vec::new();
     while let Ok(command) = receiver.recv() {
         let (reply, result) = match command {
             SessionCommand::Checkpoint(checkpoint) => {
@@ -396,11 +401,27 @@ fn session_loop(
                 (reply, session.inject_key_with_modifiers(keycode, modifiers))
             }
             SessionCommand::InjectKeyEvent(keycode, modifiers, state, reply) => {
-                (reply, session.inject_key_event(keycode, modifiers, state))
+                let result = session.inject_key_event(keycode, modifiers, state);
+                match state {
+                    // A failed press may still have reached the compositor.
+                    KeyEventState::Pressed => {
+                        if !held.contains(&keycode) {
+                            held.push(keycode);
+                        }
+                    }
+                    KeyEventState::Released if result.is_ok() => {
+                        held.retain(|key| *key != keycode);
+                    }
+                    KeyEventState::Released => {}
+                }
+                (reply, result)
             }
             SessionCommand::Shutdown => break,
         };
         let _ = reply.send(result);
+    }
+    for keycode in held.into_iter().rev() {
+        let _ = session.inject_key_event(keycode, Modifiers::default(), KeyEventState::Released);
     }
 }
 
@@ -565,6 +586,85 @@ mod tests {
             "kept typing {stopped_at} keys after the timeout"
         );
         worker.join().unwrap();
+    }
+
+    /// Records pass-through key events.
+    #[derive(Default)]
+    struct KeyLog(Arc<std::sync::Mutex<Vec<(u32, KeyEventState)>>>);
+
+    impl SessionOperations for KeyLog {
+        fn set_output_checkpoint(&mut self, _: OutputCheckpoint) {}
+        fn preflight_route(&mut self, _: &str) -> Result<(), PreflightFailure> {
+            Ok(())
+        }
+        fn erase(&mut self, _: &str) -> Result<(), InjectorError> {
+            Ok(())
+        }
+        fn insert(&mut self, _: &str) -> Result<(), InjectorError> {
+            Ok(())
+        }
+        fn replace(&mut self, _: &str, _: &str) -> Result<(), InjectorError> {
+            Ok(())
+        }
+        fn move_cursor_left(&mut self, _: usize) -> Result<(), InjectorError> {
+            Ok(())
+        }
+        fn inject_key(&mut self, _: u32) -> Result<(), InjectorError> {
+            Ok(())
+        }
+        fn inject_key_with_modifiers(&mut self, _: u32, _: Modifiers) -> Result<(), InjectorError> {
+            Ok(())
+        }
+        fn inject_key_event(
+            &mut self,
+            keycode: u32,
+            _: Modifiers,
+            state: KeyEventState,
+        ) -> Result<(), InjectorError> {
+            self.0.lock().unwrap().push((keycode, state));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closing_worker_releases_pass_through_keys_it_still_holds() {
+        const SHIFT: u32 = 42;
+        const CTRL: u32 = 29;
+        const A: u32 = 30;
+        let log = KeyLog::default();
+        let events = Arc::clone(&log.0);
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let worker = thread::spawn(move || {
+            let mut session = log;
+            session_loop(&mut session, receiver, &Arc::new(AtomicBool::new(false)));
+        });
+        let send = |keycode, state| {
+            let (reply, response) = mpsc::sync_channel(1);
+            sender
+                .send(SessionCommand::InjectKeyEvent(
+                    keycode,
+                    Modifiers::default(),
+                    state,
+                    reply,
+                ))
+                .unwrap();
+            response.recv().unwrap().unwrap();
+        };
+        send(SHIFT, KeyEventState::Pressed);
+        send(CTRL, KeyEventState::Pressed);
+        send(A, KeyEventState::Pressed);
+        send(A, KeyEventState::Released);
+        // The handle goes away between Ctrl's and Shift's press and release.
+        drop(sender);
+        worker.join().unwrap();
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events[4..],
+            [
+                (CTRL, KeyEventState::Released),
+                (SHIFT, KeyEventState::Released)
+            ]
+        );
     }
 
     #[test]

@@ -1,9 +1,10 @@
 // Bounded latest-only delivery for window tracker notifications. Kept free of
 // GNOME imports so the queue behavior can be stress-tested with Node.js.
 const SYSTEM_WAYEXPAND_CLIENTS = new Set([
-    '/usr/bin/wayexpand', '/usr/bin/wayexpand-daemon', '/usr/bin/wayexpand-ibus',
+    '/usr/bin/wayexpand', '/usr/bin/wayexpand-daemon', '/usr/bin/wayexpand-gui',
+    '/usr/bin/wayexpand-ibus',
     '/usr/local/bin/wayexpand', '/usr/local/bin/wayexpand-daemon',
-    '/usr/local/bin/wayexpand-ibus',
+    '/usr/local/bin/wayexpand-gui', '/usr/local/bin/wayexpand-ibus',
     '/usr/libexec/wayexpand/wayexpand-ibus',
     '/usr/local/libexec/wayexpand/wayexpand-ibus',
 ]);
@@ -36,7 +37,7 @@ export function isAuthorizedTrackerClient(peerUid, currentUid, executablePath, h
     if (typeof homeDirectory === 'string' && homeDirectory.startsWith('/')
         && executable.startsWith(`${homeDirectory}/.local/lib/wayexpand/`)) {
         const relative = executable.slice(`${homeDirectory}/.local/lib/wayexpand/`.length);
-        return /^[^/]+\/bin\/(wayexpand|wayexpand-daemon|wayexpand-ibus)$/.test(relative);
+        return /^[^/]+\/bin\/(wayexpand|wayexpand-daemon|wayexpand-gui|wayexpand-ibus)$/.test(relative);
     }
     // Only the isolated CI session sets this exact-path exception. No test
     // executable name or basename is trusted by normal desktop sessions.

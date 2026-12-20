@@ -14,6 +14,71 @@ All notable changes to WayExpand are documented here.
   including owners that refuse, never answer, stall or disconnect partway
   through a transfer, serve invalid UTF-8, or exceed the limit.
 
+- On GNOME, the daemon no longer polls the Shell extension for the keyboard
+  layout twice a second while nothing needs it: the poll stops after 30 s
+  without a layout request, and the first request after that waits for a
+  fresh read. The control service, which only types for quick insert and
+  hotkeys, measured 0.65% idle CPU with the old poll.
+- A `regex_keystroke` benchmark measures the per-keystroke cost of regex
+  triggers (about 1 µs at the default buffer with 64 regex triggers); results
+  are in docs/BENCHMARKS.md.
+- uinput output checks a replacement against the character map for the
+  current Caps Lock state. Preflight checked the normal map while typing
+  used the Caps Lock map, so with Caps Lock on, a layout whose two maps
+  differ could erase the trigger and then stop at a character it could not
+  type. The layout, Caps Lock and every character are now checked again
+  immediately before the trigger is erased, which turns the text into the
+  exact keystrokes for that layout and lock state. Typing stops if the
+  layout changes before any keystroke, or Caps Lock does (checked before the
+  first keystroke after the erase and every eighth one after). Raw key
+  events cannot be atomic: a stop leaves the erased trigger and any typed
+  text in place, and the error says so.
+- On GNOME with IBus, the settings app no longer says it cannot verify the
+  active input source: the GNOME Shell extension now answers
+  `wayexpand-gui`, which it refused before, so the app's check always came
+  back unknown while `wayexpand doctor --gnome` passed. Takes effect after
+  the updated extension is installed and you log out and back in.
+- The settings app no longer judges snippets by the control service's
+  8-character keystroke limit. That service only types quick insert and
+  hotkey output; automatic expansions go through IBus, which inserts whole
+  text.
+
+- Espanso Hub search results show how each package converts (snippets kept
+  and left out, and the main reasons), worked out once when the hub copy is
+  added. Hub import now drops all duplicate triggers in one pass, so packages
+  with hundreds of duplicates (such as `air-codes`) convert, and adding a hub
+  copy no longer spends minutes revalidating one package per duplicate.
+- `scripts/test-ibus-e2e.sh` also switches input sources while a terminal
+  trigger is held and checks that ibus-daemon commits the held text; unit
+  tests cover configuration reloads and fields turning sensitive while text
+  is held.
+
+- The IBus engine now refuses replacements containing control characters
+  other than line breaks and tabs, like every other output route. Before, an
+  Escape in a replacement was committed as text, and in terminal preedit
+  `terminal_paste_allow_multiline_typing` let it through.
+- A libei worker that closes while a passed-through key is still pressed
+  (for example after a timeout between a modifier's press and release) now
+  releases it, instead of leaving it held until the compositor drops the
+  device.
+- The Espanso Hub conversion cleanup guard is disarmed instead of leaked
+  with `mem::forget`.
+- `scripts/test-ibus-e2e.sh` checks terminal preedit against a real
+  ibus-daemon: a trigger expands, and held text is committed at FocusOut and
+  Reset without the client's help.
+
+- When the compositor withdraws the input method because another one (such as
+  Fcitx5 on Omarchy) holds the seat, the daemon now records
+  `input_method_unavailable` instead of `transport_lost`, and `wayexpand why`
+  reports `WX-IM-TAKEN-001` with how to resolve it.
+
+- `wayexpand doctor` reports the optional Fcitx5 direct-commit bridge:
+  whether Fcitx5 runs, whether a compatible bridge answers, and whether the
+  setting and the current output route use it (JSON: `fcitx5`).
+- Fleet layers with more than about 2,000 snippet files failed to reload:
+  loading creates a `.<file>.wayexpand.lock` beside each file, and those
+  counted against the 4,096-entry directory limit. Lock files now have
+  their own limit, so the documented 4,096 files load and reload.
 - Espanso Hub packages: add an offline copy of the hub with `wayexpand
   library add https://github.com/espanso/hub --name espanso-hub`, then
   `wayexpand pack search`, `pack inspect espanso:<package>` and `pack install

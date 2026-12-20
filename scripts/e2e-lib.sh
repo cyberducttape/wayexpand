@@ -2339,7 +2339,9 @@ EOF
 #
 # Every round fails at once on output in the other sink (wrong target),
 # text that is neither the replacement nor the trigger (partial output),
-# or an acknowledged expansion that left the trigger unchanged.
+# or an acknowledged expansion that left the trigger unchanged. The one
+# exception: in a transition round, the input method may drop the end of
+# the trigger at the focus boundary, which the daemon must have counted.
 # E2E_FOCUS_STRESS_ROUNDS sets the number of rounds (default 12).
 scenario_focus_transition_stress() {
     focus_transition_stress follows
@@ -2386,6 +2388,10 @@ EOF
         printf 'daemon status reports no expansion_output_acknowledgements_total; '
         return 2
     }
+    fs_discards_before=$(status_counter input_method_boundary_discarded_key_presses_total) || {
+        printf 'daemon status reports no input_method_boundary_discarded_key_presses_total; '
+        return 2
+    }
     fs_text_a=
     fs_text_b=
     fs_round=0
@@ -2393,6 +2399,7 @@ EOF
     fs_stable=0
     fs_transition_expanded=0
     fs_transition_closed=0
+    fs_transition_dropped=0
     while [ "$fs_round" -lt "$fs_rounds" ]; do
         fs_round=$((fs_round + 1))
         fs_next
@@ -2468,16 +2475,39 @@ EOF
         }
         fs_acks=$((fs_acks_after - fs_acks_before))
         fs_acks_before=$fs_acks_after
+        fs_discards_after=$(status_counter input_method_boundary_discarded_key_presses_total) || {
+            printf 'daemon status reports no input_method_boundary_discarded_key_presses_total; '
+            return 2
+        }
+        fs_discards=$((fs_discards_after - fs_discards_before))
+        fs_discards_before=$fs_discards_after
         if sink_text_is "$fs_sink" "$fs_before$fs_replacement"; then
             fs_outcome=expanded
         elif sink_text_is "$fs_sink" "$fs_before$fs_trigger"; then
             fs_outcome=unchanged
+        elif [ "$fs_phase" = transition ] && [ "$fs_discards" -gt 0 ] &&
+            { sink_text_is "$fs_sink" "$fs_before" ||
+                sink_text_is "$fs_sink" "$fs_before${fs_trigger%?}"; }; then
+            # The input method drops keys it still holds when the field
+            # changes, so text typed for one field never reaches another; the
+            # daemon counts each drop. Typing right after a focus change can
+            # lose the end of the trigger that way. That fails closed, and is
+            # accepted only when the counter moved in this round.
+            fs_outcome=dropped
         else
             fs_outcome=partial
         fi
-        printf '%s expect=%s outcome=%s acks=%s\n' "$fs_label" "$fs_expect" "$fs_outcome" \
-            "$fs_acks" >>"$case_dir/rounds.log"
+        printf '%s expect=%s outcome=%s acks=%s discards=%s\n' "$fs_label" "$fs_expect" \
+            "$fs_outcome" "$fs_acks" "$fs_discards" >>"$case_dir/rounds.log"
         case $fs_outcome:$fs_expect in
+            dropped:*)
+                if [ "$fs_acks" -gt 0 ]; then
+                    printf '%s: output acknowledged but typed keys were dropped; ' "$fs_label"
+                    describe "$fs_sink"
+                    return 1
+                fi
+                fs_after=$(sink_field "$fs_sink" text)
+                ;;
             partial:*)
                 printf '%s: partial output, neither replaced nor left intact; ' "$fs_label"
                 describe "$fs_sink"
@@ -2509,6 +2539,8 @@ EOF
             fs_stable=$((fs_stable + 1))
         elif [ "$fs_outcome" = expanded ]; then
             fs_transition_expanded=$((fs_transition_expanded + 1))
+        elif [ "$fs_outcome" = dropped ]; then
+            fs_transition_dropped=$((fs_transition_dropped + 1))
         else
             fs_transition_closed=$((fs_transition_closed + 1))
         fi
@@ -2520,6 +2552,9 @@ EOF
     done
     printf '%s rounds: %s stable as required; transition: %s expanded, %s failed closed' \
         "$fs_rounds" "$fs_stable" "$fs_transition_expanded" "$fs_transition_closed"
+    if [ "$fs_transition_dropped" -gt 0 ]; then
+        printf ', %s dropped keys at the focus boundary' "$fs_transition_dropped"
+    fi
     # A run with no stable round proves nothing about required outcomes.
     if [ "$fs_stable" -eq 0 ]; then
         printf '; no stable round drawn (choose another seed or more rounds)'
