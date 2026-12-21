@@ -241,6 +241,13 @@ enum OutputCommand {
         class: wayexpand_core::ClipboardContentClass,
         completion: Completion,
     },
+    ReplaceRich {
+        trigger: wayexpand_core::SensitiveText,
+        text: wayexpand_core::SensitiveText,
+        html: wayexpand_core::SensitiveText,
+        class: wayexpand_core::ClipboardContentClass,
+        completion: Completion,
+    },
     Erase(wayexpand_core::SensitiveText, Completion),
     Insert(wayexpand_core::SensitiveText, Completion),
     MoveCursor(usize, Completion),
@@ -512,6 +519,16 @@ pub(crate) fn spawn_async_injector_with_stdin_monitor(
                         backend.replace_classified(trigger.as_str(), text.as_str(), class),
                         completion,
                     ),
+                    OutputCommand::ReplaceRich {
+                        trigger,
+                        text,
+                        html,
+                        class,
+                        completion,
+                    } => (
+                        backend.replace_rich(trigger.as_str(), text.as_str(), html.as_str(), class),
+                        completion,
+                    ),
                     OutputCommand::Erase(text, completion) => {
                         (backend.erase(text.as_str()), completion)
                     }
@@ -705,6 +722,23 @@ impl TextInjector for AsyncInjector {
         self.submit(chars, |completion| OutputCommand::ReplaceClassified {
             trigger: trigger.into(),
             text: text.into(),
+            class,
+            completion,
+        })
+    }
+
+    fn replace_rich(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        html: &str,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        let chars = trigger.chars().count() + text.chars().count();
+        self.submit(chars, |completion| OutputCommand::ReplaceRich {
+            trigger: trigger.into(),
+            text: text.into(),
+            html: html.into(),
             class,
             completion,
         })

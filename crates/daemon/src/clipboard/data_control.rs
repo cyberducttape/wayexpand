@@ -432,6 +432,7 @@ pub(super) fn read(deadline: Instant, max_bytes: usize) -> NativeRead {
 /// Asks KDE's Klipper (and compatible clipboard managers) not to record the
 /// offered text in clipboard history: snippets can be private.
 const SECRET_HINT_TYPE: &str = "x-kde-passwordManagerHint";
+const HTML_TYPE: &str = "text/html";
 
 /// Content-free clipboard representation category for trace diagnostics.
 /// Never include arbitrary MIME names or payload data in logs.
@@ -880,6 +881,7 @@ fn bounded_copy_request_deadline(now: Instant, batch_deadline: Instant) -> Insta
 /// protocol has no atomic ownership-conditional selection request.
 pub(super) fn paste_session(
     text: zeroize::Zeroizing<String>,
+    html: Option<zeroize::Zeroizing<String>>,
     events: std::sync::mpsc::Sender<PasteEvent>,
     commands: std::sync::mpsc::Receiver<PasteCommand>,
     paste_dispatch_phase: Arc<AtomicU8>,
@@ -1004,6 +1006,11 @@ pub(super) fn paste_session(
     }
 
     let paste_source = manager.create_data_source(&handle, SourceTag::Paste);
+    // A formatted replacement is offered first, so applications that read
+    // HTML choose it; plain text stays available to every other reader.
+    if html.is_some() {
+        paste_source.offer(HTML_TYPE.to_owned());
+    }
     for mime_type in TEXT_TYPES {
         paste_source.offer(mime_type.to_owned());
     }
@@ -1161,10 +1168,10 @@ pub(super) fn paste_session(
                         }
                         break;
                     }
-                    let payload: &[u8] = if mime_type == SECRET_HINT_TYPE {
-                        b"secret"
-                    } else {
-                        text.as_bytes()
+                    let payload: &[u8] = match (&html, mime_type.as_str()) {
+                        (_, SECRET_HINT_TYPE) => b"secret",
+                        (Some(html), HTML_TYPE) => html.as_bytes(),
+                        _ => text.as_bytes(),
                     };
                     let mime_class = clipboard_mime_class(&mime_type);
                     tracing::trace!(

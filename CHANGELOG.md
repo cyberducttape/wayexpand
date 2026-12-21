@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Formatted (rich-text) snippets: a snippet's new `html` field holds a
+  formatted version of its `replacement`. Where the daemon can paste (a
+  compositor with `ext-data-control-v1`: KDE Plasma, Sway, Hyprland, niri,
+  COSMIC, labwc, Wayfire), apps that are not listed terminals receive it
+  through the clipboard and Ctrl+V, with the plain text offered beside it,
+  and the previous clipboard is restored. Elsewhere, including GNOME and the
+  IBus engine, the plain `replacement` is typed as before. Formatted snippets
+  must be static text.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those

@@ -1422,6 +1422,13 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   saved TOML and JSON when empty) — additional triggers for the same
   replacement. Older readers that reject unknown fields will not load a
   config that uses it.
+- `ExpansionConfig::html` (string or absent, omitted when absent) — a
+  formatted (HTML) version of a static `replacement`. Where the daemon can
+  paste, apps that are not listed terminals receive it through the clipboard
+  and Ctrl+V beside the plain text; elsewhere `replacement` is delivered.
+  Validation rejects it with templates, commands, case propagation or a regex
+  trigger (`ConfigError::InvalidHtml`). Older readers that reject unknown
+  fields will not load a config that uses it.
 - `ExpansionConfig::propagate_case` (bool, default `false`) — when enabled,
   typing the trigger in `UPPERCASE` or `Capitalized` form applies the same
   casing to the replacement (e.g. trigger `:sig` typed as `:SIG` yields an

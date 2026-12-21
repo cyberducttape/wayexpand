@@ -466,6 +466,10 @@ impl TextInjector for AssuredInjector {
         self.inner.preflight_text(text)
     }
 
+    fn preflight_rich(&mut self, text: &str, html: &str) -> Result<bool, InjectorError> {
+        self.inner.preflight_rich(text, html)
+    }
+
     fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {
         self.admit_erase()?;
         self.inner.erase(trigger)
@@ -492,6 +496,19 @@ impl TextInjector for AssuredInjector {
             self.admit_erase()?;
         }
         self.inner.replace_classified(trigger, text, class)
+    }
+
+    fn replace_rich(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        html: &str,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        if !trigger.is_empty() {
+            self.admit_erase()?;
+        }
+        self.inner.replace_rich(trigger, text, html, class)
     }
 
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {

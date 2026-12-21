@@ -155,7 +155,7 @@ impl GuiApp {
             path: self.path.clone(),
             candidate: Box::new(pending.candidate.clone()),
             expected_revision: self.config_revision.clone(),
-            setting_mutation: pending.setting_mutation.clone(),
+            setting_mutation: pending.setting_mutation.clone().map(Box::new),
         };
         match sender.try_send(request) {
             Ok(()) => {}

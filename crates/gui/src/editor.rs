@@ -148,6 +148,7 @@ impl Draft {
             id,
             trigger: self.trigger.clone(),
             replacement: self.replacement.clone(),
+            html: None,
             delivery: self.delivery,
             description: self.description.clone(),
             tags: self.committed_tags(),

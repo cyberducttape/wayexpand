@@ -2573,6 +2573,7 @@ mod tests {
             trigger: ";hello".into(),
             aliases: Vec::new(),
             replacement: "WayExpand is working!".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: String::new(),
             tags: vec!["tutorial".into()],

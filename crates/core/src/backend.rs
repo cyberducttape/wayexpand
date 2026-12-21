@@ -939,6 +939,28 @@ pub trait TextInjector: Send {
     ) -> Result<(), InjectorError> {
         self.replace(trigger, text)
     }
+
+    /// Preflight output that also has a formatted (HTML) version. Returns
+    /// whether it will be pasted, so typing limits do not apply. The default
+    /// preflights `text` for ordinary delivery and returns `false`.
+    fn preflight_rich(&mut self, text: &str, _html: &str) -> Result<bool, InjectorError> {
+        self.preflight_text(text)?;
+        Ok(false)
+    }
+
+    /// Replace output that also has a formatted (HTML) version. `text` is
+    /// the plain version, which every injector can deliver; one that can
+    /// paste formatted text overrides this. The default, and every wrapper
+    /// that does not forward it, delivers `text` alone.
+    fn replace_rich(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        _html: &str,
+        class: crate::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        self.replace_classified(trigger, text, class)
+    }
     /// Move the text-insertion cursor left by `count` grapheme clusters, for
     /// a `{{cursor}}` placement marker. Backends synthesize one Left key per
     /// cluster; toolkit cursor behavior may vary. A failure is reported as an
@@ -1067,6 +1089,20 @@ impl<T: TextInjector + ?Sized> TextInjector for Box<T> {
         class: crate::ClipboardContentClass,
     ) -> Result<(), InjectorError> {
         (**self).replace_classified(trigger, text, class)
+    }
+
+    fn replace_rich(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        html: &str,
+        class: crate::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        (**self).replace_rich(trigger, text, html, class)
+    }
+
+    fn preflight_rich(&mut self, text: &str, html: &str) -> Result<bool, InjectorError> {
+        (**self).preflight_rich(text, html)
     }
 
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {

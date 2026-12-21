@@ -1527,6 +1527,7 @@ fn engine_rejects_manually_constructed_invalid_config() {
             id: crate::ExpansionConfig::new_id(),
             trigger: String::new(),
             replacement: "value".into(),
+            html: None,
             delivery: crate::ExpansionDelivery::Insert,
             description: String::new(),
             tags: Vec::new(),
@@ -8410,4 +8411,161 @@ fn regex_triggers_in_switched_off_groups_do_not_expand() {
     assert!(type_text(&mut engine, ":n1").is_empty());
     let mut engine = ExpansionEngine::new(library("")).unwrap();
     assert_eq!(type_text(&mut engine, ":n2")[0].insert, "#2");
+}
+
+struct RichInjector {
+    calls: Vec<String>,
+    pastes: bool,
+}
+
+impl crate::TextInjector for RichInjector {
+    fn name(&self) -> &'static str {
+        "rich-test"
+    }
+
+    fn capabilities(&self) -> crate::InjectorCapabilities {
+        crate::InjectorCapabilities {
+            insertion_mode: "test",
+            full_unicode: true,
+            max_text_chars: 8,
+            ..crate::InjectorCapabilities::default()
+        }
+    }
+
+    fn preflight_rich(&mut self, text: &str, html: &str) -> Result<bool, crate::InjectorError> {
+        self.calls.push(format!("preflight_rich:{text}|{html}"));
+        Ok(self.pastes)
+    }
+
+    fn replace_rich(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        html: &str,
+        _class: crate::ClipboardContentClass,
+    ) -> Result<(), crate::InjectorError> {
+        self.calls.push(format!("rich:{trigger}|{text}|{html}"));
+        Ok(())
+    }
+
+    fn erase(&mut self, trigger: &str) -> Result<(), crate::InjectorError> {
+        self.calls.push(format!("erase:{trigger}"));
+        Ok(())
+    }
+
+    fn insert(&mut self, text: &str) -> Result<(), crate::InjectorError> {
+        self.calls.push(format!("insert:{text}"));
+        Ok(())
+    }
+}
+
+const RICH_CONFIG: &str = r#"[[expansion]]
+trigger = ";sig"
+replacement = "Best regards, Sam"
+html = "<p>Best <b>regards</b>, Sam</p>"
+match_mode = "word-boundary"
+"#;
+
+#[test]
+fn formatted_snippets_hand_both_versions_to_the_injector() {
+    let mut engine = ExpansionEngine::new(Config::parse(RICH_CONFIG).unwrap()).unwrap();
+    let result = engine
+        .process(InputEvent::Text(";sig.".into()))
+        .pop()
+        .unwrap();
+    assert_eq!(result.insert.as_str(), "Best regards, Sam");
+    assert_eq!(
+        result.insert.html(),
+        Some("<p>Best <b>regards</b>, Sam</p>")
+    );
+    // The paste route takes it whole: longer than the typing limit of 8,
+    // and the carried terminator follows in both versions.
+    let mut injector = RichInjector {
+        calls: Vec::new(),
+        pastes: true,
+    };
+    assert!(ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
+    assert_eq!(
+        injector.calls,
+        [
+            "preflight_rich:Best regards, Sam.|<p>Best <b>regards</b>, Sam</p>",
+            "rich:;sig.|Best regards, Sam.|<p>Best <b>regards</b>, Sam</p>.",
+        ]
+    );
+    // An injector that will not paste is held to its typing limits.
+    let mut injector = RichInjector {
+        calls: Vec::new(),
+        pastes: false,
+    };
+    assert!(!ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
+    // One that knows nothing of formatting delivers the plain text, under
+    // the same limits as a plain snippet (8 characters by default).
+    let mut injector = RecordingInjector { calls: Vec::new() };
+    assert!(!ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
+    assert!(injector.calls.is_empty());
+    let short = "[[expansion]]\ntrigger = \";b\"\nreplacement = \"bold\"\nhtml = \"<b>bold</b>\"\n";
+    let mut engine = ExpansionEngine::new(Config::parse(short).unwrap()).unwrap();
+    let result = engine.process(InputEvent::Text(";b".into())).pop().unwrap();
+    let mut injector = RecordingInjector { calls: Vec::new() };
+    let outcome = ExpansionEngine::apply(&mut injector, &result);
+    assert!(outcome.is_output_acknowledged(), "{outcome:?}");
+    assert_eq!(injector.calls, ["erase:;b", "insert:bold"]);
+}
+
+#[test]
+fn characters_after_a_formatted_snippet_are_escaped_into_its_html() {
+    let mut engine = ExpansionEngine::new(Config::parse(RICH_CONFIG).unwrap()).unwrap();
+    let mut result = engine.process(InputEvent::Text(";sig\n".into())).pop();
+    // Enter never completes a trigger on main after #412; use '<' instead
+    // when it is not returned.
+    if result.is_none() {
+        result = engine.process(InputEvent::Text(";sig<".into())).pop();
+    }
+    let mut result = result.unwrap();
+    result.fold_typed_suffix('&');
+    let mut injector = RichInjector {
+        calls: Vec::new(),
+        pastes: true,
+    };
+    assert!(ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
+    let rich = injector.calls.last().unwrap();
+    let html = rich.rsplit('|').next().unwrap();
+    assert!(
+        html == "<p>Best <b>regards</b>, Sam</p>&amp;<br>"
+            || html == "<p>Best <b>regards</b>, Sam</p>&amp;&lt;",
+        "{html}"
+    );
+}
+
+#[test]
+fn formatted_snippets_must_be_static() {
+    for (extra, reason) in [
+        ("html = \"\"", "it is empty"),
+        (
+            "html = \"<b>{{date}}</b>\"",
+            "formatted snippets cannot use templates in html or replacement",
+        ),
+        (
+            "html = \"<b>x</b>\"\npropagate_case = true",
+            "formatted snippets do not support propagate_case",
+        ),
+        (
+            "html = \"<b>x</b>\"\n[expansion.command]\nprogram = \"/bin/true\"",
+            "formatted snippets cannot run commands",
+        ),
+    ] {
+        let source = format!("[[expansion]]\ntrigger = \";x\"\nreplacement = \"x\"\n{extra}\n");
+        match Config::parse(&source).and_then(|config| config.validate()) {
+            Err(ConfigError::InvalidHtml { reason: got, .. }) => {
+                assert_eq!(got, reason, "{source}")
+            }
+            other => panic!("{source}: {other:?}"),
+        }
+    }
+    let templated =
+        "[[expansion]]\ntrigger = \";x\"\nreplacement = \"{{date}}\"\nhtml = \"<b>x</b>\"\n";
+    assert!(matches!(
+        Config::parse(templated).and_then(|config| config.validate()),
+        Err(ConfigError::InvalidHtml { .. })
+    ));
 }

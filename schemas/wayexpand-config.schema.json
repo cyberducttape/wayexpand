@@ -154,6 +154,10 @@
           "maxLength": 64,
           "type": "string"
         },
+        "html": {
+          "description": "Formatted version of `replacement`, as HTML, pasted into apps that are not terminals where WayExpand can paste. Both must be static text.",
+          "type": "string"
+        },
         "id": {
           "description": "Stable identity, independent of the trigger. Assigned automatically when missing.",
           "format": "uuid",

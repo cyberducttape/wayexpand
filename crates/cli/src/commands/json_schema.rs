@@ -160,6 +160,10 @@ fn expansion() -> Value {
                 string("Text to insert. A template: see docs/TEMPLATES.md for `{{...}}` variables."),
             ),
             (
+                "html",
+                string("Formatted version of `replacement`, as HTML, pasted into apps that are not terminals where WayExpand can paste. Both must be static text."),
+            ),
+            (
                 "delivery",
                 one_of(
                     "`generate_only` keeps the snippet out of typing; render it with `wayexpand new`.",

@@ -468,6 +468,7 @@ impl App {
                     id: wayexpand_core::ExpansionConfig::new_id(),
                     trigger,
                     replacement: input,
+                    html: None,
                     delivery: wayexpand_core::ExpansionDelivery::Insert,
                     description: String::new(),
                     tags: Vec::new(),

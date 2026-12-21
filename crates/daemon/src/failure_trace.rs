@@ -544,6 +544,9 @@ impl TextInjector for TracedInjector<'_> {
     fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
         self.inner.preflight_text(text)
     }
+    fn preflight_rich(&mut self, text: &str, html: &str) -> Result<bool, InjectorError> {
+        self.inner.preflight_rich(text, html)
+    }
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
         self.inner.set_output_checkpoint(checkpoint)
     }
@@ -593,6 +596,27 @@ impl TextInjector for TracedInjector<'_> {
         self.stages.insertion_attempted = true;
         let atomic = self.inner.capabilities().has_atomic_replacement_contract();
         match self.inner.replace_classified(trigger, text, class) {
+            Ok(()) => {
+                self.stages.erase = if atomic {
+                    "atomic replacement acknowledged"
+                } else {
+                    "transaction acknowledged; substeps not exposed"
+                };
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+    fn replace_rich(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        html: &str,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        self.stages.insertion_attempted = true;
+        let atomic = self.inner.capabilities().has_atomic_replacement_contract();
+        match self.inner.replace_rich(trigger, text, html, class) {
             Ok(()) => {
                 self.stages.erase = if atomic {
                     "atomic replacement acknowledged"

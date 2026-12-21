@@ -393,6 +393,7 @@ impl PasteInjector {
     fn paste(
         &mut self,
         text: &str,
+        html: Option<&str>,
         planned: PlannedDelivery,
         before_press: impl FnOnce(&mut dyn TextInjector) -> Result<(), InjectorError>,
         restore_trigger: impl FnOnce(&mut dyn TextInjector) -> Result<(), InjectorError>,
@@ -414,6 +415,7 @@ impl PasteInjector {
         LAST_STAGE.store(0, Ordering::Relaxed);
         let outcome = paste_text(
             text,
+            html,
             policy.allow_clipboard_loss,
             |action, dispatch_phase| {
                 match action {
@@ -746,6 +748,54 @@ fn allows_typing_fallback(text: &str, terminal: bool, allow_multiline_typing: bo
 }
 
 impl PasteInjector {
+    /// Organization policy for putting a replacement of origin `class` on
+    /// the clipboard for a moment.
+    fn check_clipboard_policy(
+        &self,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        let policy =
+            wayexpand_core::load_organization_policy().map_err(|message| InjectorError {
+                backend: self.inner.name(),
+                message: format!("clipboard delivery refused: {message}"),
+                retryable: false,
+            })?;
+        if !wayexpand_core::clipboard_action_allowed(
+            &policy,
+            class,
+            wayexpand_core::ClipboardAction::TemporaryDelivery {
+                // The output transaction's focus and cancellation
+                // checkpoints run immediately before erasing the trigger
+                // and again before the paste key.
+                verified_focus: true,
+            },
+        ) {
+            return Err(InjectorError {
+                backend: self.inner.name(),
+                message: "clipboard delivery is blocked by organization policy".into(),
+                retryable: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// The paste plan for a formatted snippet: in a window that is not a
+    /// listed terminal it is pasted with Ctrl+V, whatever `terminal_paste`
+    /// says, because typing cannot carry formatting. `None` in a listed
+    /// terminal, where the plain text is delivered as usual.
+    fn rich_plan(&self, text: &str) -> Result<Option<PlannedDelivery>, InjectorError> {
+        wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
+            backend: self.inner.name(),
+            message: error.to_string(),
+            retryable: false,
+        })?;
+        let policy = focused_policy();
+        Ok((!policy.terminal).then_some(PlannedDelivery {
+            route: DeliveryRoute::ClipboardPaste,
+            policy,
+        }))
+    }
+
     fn refuse_terminal_control_typing(
         &self,
         text: &str,
@@ -804,6 +854,65 @@ impl TextInjector for PasteInjector {
         Ok(())
     }
 
+    fn preflight_rich(&mut self, text: &str, _html: &str) -> Result<bool, InjectorError> {
+        match self.rich_plan(text)? {
+            Some(planned) => {
+                self.pending_plan = Some(planned);
+                Ok(true)
+            }
+            None => {
+                self.preflight_text(text)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn replace_rich(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        html: &str,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        let planned = match self.pending_plan.take() {
+            Some(planned) => Some(planned),
+            None => self.rich_plan(text)?,
+        };
+        let Some(planned) = planned.filter(|planned| {
+            planned.route == DeliveryRoute::ClipboardPaste && !planned.policy.terminal
+        }) else {
+            // A listed terminal: the plain text, exactly as for a plain
+            // snippet.
+            self.pending_plan = None;
+            return self.replace_classified(trigger, text, class);
+        };
+        if planned.policy != focused_policy() {
+            return Err(InjectorError {
+                backend: self.inner.name(),
+                message: "terminal delivery mode changed after output preflight".into(),
+                retryable: false,
+            });
+        }
+        LAST_FAILURE.store(0, Ordering::Relaxed);
+        self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
+        self.check_clipboard_policy(class)?;
+        self.inner.preflight_text(trigger)?;
+        if self.paste(
+            text,
+            Some(html),
+            planned,
+            |inner| inner.erase(trigger),
+            |inner| inner.insert(trigger),
+        )? {
+            return Ok(());
+        }
+        // Paste is unavailable (no data control here); nothing was erased.
+        // Deliver the plain text as a plain snippet would be, which may
+        // still refuse it before erasing anything.
+        tracing::debug!("formatted snippet could not be pasted; delivering its plain text");
+        self.replace_classified(trigger, text, class)
+    }
+
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
         self.checkpoint = checkpoint.clone();
         self.inner.set_output_checkpoint(checkpoint);
@@ -836,7 +945,7 @@ impl TextInjector for PasteInjector {
         let planned = self.take_or_plan_delivery(text)?;
         match planned.route {
             DeliveryRoute::ClipboardPaste => {
-                if self.paste(text, planned, |_| Ok(()), |_| Ok(()))? {
+                if self.paste(text, None, planned, |_| Ok(()), |_| Ok(()))? {
                     return Ok(());
                 }
                 // Clipboard setup made no mutation; recheck the key route
@@ -868,28 +977,7 @@ impl TextInjector for PasteInjector {
         self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
         let planned = self.take_or_plan_delivery(text)?;
         if planned.route == DeliveryRoute::ClipboardPaste {
-            let policy =
-                wayexpand_core::load_organization_policy().map_err(|message| InjectorError {
-                    backend: self.inner.name(),
-                    message: format!("clipboard delivery refused: {message}"),
-                    retryable: false,
-                })?;
-            if !wayexpand_core::clipboard_action_allowed(
-                &policy,
-                class,
-                wayexpand_core::ClipboardAction::TemporaryDelivery {
-                    // The output transaction's focus and cancellation
-                    // checkpoints run immediately before erasing the trigger
-                    // and again before the paste key.
-                    verified_focus: true,
-                },
-            ) {
-                return Err(InjectorError {
-                    backend: self.inner.name(),
-                    message: "clipboard delivery is blocked by organization policy".into(),
-                    retryable: false,
-                });
-            }
+            self.check_clipboard_policy(class)?;
             // If clipboard ownership changes after trigger deletion, recovery
             // uses the same key sequence to restore the trigger. Validate
             // that sequence before making the destructive edit so a layout
@@ -897,6 +985,7 @@ impl TextInjector for PasteInjector {
             self.inner.preflight_text(trigger)?;
             if self.paste(
                 text,
+                None,
                 planned,
                 |inner| inner.erase(trigger),
                 |inner| inner.insert(trigger),
@@ -1038,6 +1127,47 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(paste.pending_plan.is_none());
+    }
+
+    #[test]
+    fn formatted_snippets_are_pasted_with_ctrl_v_outside_listed_terminals() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut paste = PasteInjector {
+            inner: Box::new(PreflightCounter {
+                calls: calls.clone(),
+            }),
+            checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
+        };
+        // An ordinary app with terminal paste off: still pasted, with
+        // Ctrl+V, and the typing route is not consulted.
+        set_active_mode(TerminalPaste::Off, false, false, false);
+        assert!(paste
+            .preflight_rich("Best regards", "<b>Best</b> regards")
+            .unwrap());
+        let planned = paste.pending_plan.unwrap();
+        assert_eq!(planned.route, DeliveryRoute::ClipboardPaste);
+        let modifiers = paste_shortcut_modifiers(planned);
+        assert!(modifiers.ctrl && !modifiers.shift);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        // A listed terminal gets the plain text the usual way.
+        paste.pending_plan = None;
+        set_active_mode(TerminalPaste::Off, true, false, false);
+        assert!(!paste
+            .preflight_rich("Best regards", "<b>Best</b> regards")
+            .unwrap());
+        assert_eq!(
+            paste.pending_plan.map(|planned| planned.route),
+            Some(DeliveryRoute::KeySequence)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // Control characters are refused before anything else.
+        assert!(paste.preflight_rich("a\u{1b}[2J", "<b>a</b>").is_err());
+        set_active_mode(TerminalPaste::Off, false, false, false);
     }
 
     #[test]

@@ -814,6 +814,14 @@ pub struct ExpansionConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     pub replacement: String,
+    /// Formatted version of `replacement`, as HTML. Where WayExpand can
+    /// paste (a compositor with `ext-data-control-v1`, through the daemon's
+    /// output route), an application that is not a terminal receives this
+    /// through the clipboard and Ctrl+V, with `replacement` offered beside it
+    /// as plain text; everywhere else `replacement` is typed. Both must be
+    /// static text: no templates, commands, forms or case propagation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
     /// How this entry is delivered. `generate_only` entries are available to
     /// `wayexpand new` for reviewed file/stdout generation, but are never
     /// considered by the passive keyboard matcher.
@@ -1118,6 +1126,8 @@ pub(crate) struct CompiledExpansionMetadata {
     pub(crate) replacement: Arc<str>,
     pub(crate) command: Option<Arc<CommandConfig>>,
     pub(crate) template_dependencies: crate::TemplateDependencyMetadata,
+    /// The snippet's formatted version, shared with every result it yields.
+    pub(crate) html: Option<Arc<zeroize::Zeroizing<String>>>,
 }
 
 pub(crate) struct ValidatedMetadata {
