@@ -11,8 +11,11 @@ All notable changes to WayExpand are documented here.
   table gives exactly that character and it is what the dead key means
   (the letter with that accent, or the accent itself). Without a Compose
   table these characters are still refused before anything is erased.
-  Output never stops between a dead key and the key after it, so no dead
-  key is left pending in the application. Unit-tested only.
+  Focus, cancellation and the layout are checked again between the dead key
+  and the key after it, so the second key never reaches another
+  application; a stop there is reported as possibly leaving the dead key
+  pending. The Compose table is the session locale's, which the receiving
+  application may not share. Unit-tested only.
 - `wayexpand shortcut set` and the first-run guide can give the Quick Picker
   a shortcut on Sway, Hyprland and niri. The binding goes in a WayExpand-owned
   file beside the main configuration, included once with a marked line. A

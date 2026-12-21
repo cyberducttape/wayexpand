@@ -725,16 +725,22 @@ impl UinputInjector {
         checked_key_tap(key, |key, value| self.key(key, value))
     }
 
-    /// Type one character. A dead key and the key after it are typed
-    /// together: nothing checked between them could stop output with the
-    /// dead key left pending in the application.
-    fn type_char(&mut self, typed: Typed) -> Result<(), InjectorError> {
+    /// Type one character. Between a dead key and the key after it the
+    /// layout and the output checkpoint (focus, cancellation) are checked
+    /// again, so the second key never reaches a different application or
+    /// layout; a stop there can leave the dead key pending (see
+    /// [`type_dead_key`]).
+    fn type_char(&mut self, typed: Typed, generation: Option<u64>) -> Result<(), InjectorError> {
         match typed {
             Typed::Key(stroke) => self.tap(stroke, true),
-            Typed::DeadKey(dead, then) => {
-                self.tap(dead, false)?;
-                self.tap(then, true)
-            }
+            Typed::DeadKey(dead, then) => type_dead_key(
+                &mut PlanTarget {
+                    injector: self,
+                    generation,
+                },
+                dead,
+                then,
+            ),
         }
     }
 
@@ -838,7 +844,7 @@ impl UinputInjector {
                     .check()
                     .map_err(|message| error(format!("output interrupted: {message}")))?;
             }
-            self.type_char(*typed)?;
+            self.type_char(*typed, plan.generation)?;
         }
         Ok(())
     }
@@ -1110,9 +1116,129 @@ fn shortcut_modifier_keys(modifiers: wayexpand_core::Modifiers) -> Vec<u32> {
     .collect()
 }
 
+/// Where a dead-key sequence is typed: strokes, and the checks that must
+/// still pass before the second one.
+trait StrokeTarget {
+    fn tap(&mut self, stroke: Stroke, inserts: bool) -> Result<(), InjectorError>;
+    fn still_safe(&mut self) -> Result<(), String>;
+}
+
+/// A plan being typed by the uinput injector.
+struct PlanTarget<'a> {
+    injector: &'a mut UinputInjector,
+    generation: Option<u64>,
+}
+
+impl StrokeTarget for PlanTarget<'_> {
+    fn tap(&mut self, stroke: Stroke, inserts: bool) -> Result<(), InjectorError> {
+        self.injector.tap(stroke, inserts)
+    }
+
+    fn still_safe(&mut self) -> Result<(), String> {
+        let current = self
+            .injector
+            .layout
+            .snapshot()
+            .map(|snapshot| snapshot.generation);
+        if current != self.generation {
+            return Err("the keyboard layout changed".to_owned());
+        }
+        match &self.injector.checkpoint {
+            Some(checkpoint) => checkpoint.check(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Type a dead key and the key it composes with. The second key is sent
+/// only if the target's checks pass after the first, so it cannot reach
+/// another application or layout. A stop or failure after the first is
+/// reported as possibly leaving the dead key pending in the application:
+/// raw key output cannot take it back, and the receiving application's
+/// own Compose rules decide what it does with it.
+fn type_dead_key(
+    target: &mut impl StrokeTarget,
+    dead: Stroke,
+    then: Stroke,
+) -> Result<(), InjectorError> {
+    target.tap(dead, false)?;
+    let pending = |reason: String| {
+        error(format!(
+            "output stopped after a dead key ({reason}); the dead key may still be pending in the application"
+        ))
+    };
+    target.still_safe().map_err(pending)?;
+    target
+        .tap(then, true)
+        .map_err(|failure| pending(failure.message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct RecordingTarget {
+        taps: Vec<(u32, bool)>,
+        fail_tap: Option<usize>,
+        safe: Result<(), String>,
+    }
+
+    impl StrokeTarget for RecordingTarget {
+        fn tap(&mut self, stroke: Stroke, inserts: bool) -> Result<(), InjectorError> {
+            if self.fail_tap == Some(self.taps.len()) {
+                return Err(error("uinput key delivery failed: test".to_owned()));
+            }
+            self.taps.push((stroke.key, inserts));
+            Ok(())
+        }
+
+        fn still_safe(&mut self) -> Result<(), String> {
+            self.safe.clone()
+        }
+    }
+
+    #[test]
+    fn a_dead_key_sequence_rechecks_before_its_second_key_and_reports_a_pending_dead_key() {
+        let dead = Stroke {
+            key: 13,
+            modifiers: 0,
+        };
+        let then = Stroke {
+            key: 18,
+            modifiers: 0,
+        };
+        let target = |fail_tap, safe| RecordingTarget {
+            taps: Vec::new(),
+            fail_tap,
+            safe,
+        };
+        // Both keys when everything holds; only the second inserts.
+        let mut ok = target(None, Ok(()));
+        type_dead_key(&mut ok, dead, then).unwrap();
+        assert_eq!(ok.taps, [(13, false), (18, true)]);
+
+        // Focus or layout changed after the dead key: the second key is
+        // not sent, and the error says the dead key may be pending.
+        for reason in ["focus changed", "the keyboard layout changed"] {
+            let mut moved = target(None, Err(reason.to_owned()));
+            let failure = type_dead_key(&mut moved, dead, then).unwrap_err();
+            assert_eq!(moved.taps, [(13, false)]);
+            assert!(failure.message.contains(reason), "{}", failure.message);
+            assert!(failure.message.contains("may still be pending"));
+        }
+
+        // The second key fails: reported the same way.
+        let mut broken = target(Some(1), Ok(()));
+        let failure = type_dead_key(&mut broken, dead, then).unwrap_err();
+        assert_eq!(broken.taps, [(13, false)]);
+        assert!(failure.message.contains("may still be pending"));
+
+        // The dead key itself fails: nothing is pending, plain failure.
+        let mut first = target(Some(0), Ok(()));
+        let failure = type_dead_key(&mut first, dead, then).unwrap_err();
+        assert!(first.taps.is_empty());
+        assert!(!failure.message.contains("pending"));
+    }
 
     fn layout_map(
         layout: &str,
