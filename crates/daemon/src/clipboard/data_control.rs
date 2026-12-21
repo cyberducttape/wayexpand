@@ -455,9 +455,6 @@ const FILE_LIST_TYPES: [&str; 3] = [
     "x-special/gnome-copied-files",
     "application/x-kde-cutselection",
 ];
-/// The image format saved when an image offers several: every image
-/// consumer reads PNG, and the owner converts each format on request.
-const PREFERRED_IMAGE_TYPE: &str = "image/png";
 /// Keep serving after a complete clipboard read because clipboard managers
 /// can prefetch the temporary offer before the focused application asks for
 /// it. Wayland does not identify the requesting client, so the offer must
@@ -1583,17 +1580,14 @@ fn is_image_type(mime_type: &str) -> bool {
 }
 
 /// The representations a snapshot of an offer with `mime_types` saves, in
-/// offer order: text, HTML and file lists, and one image format (PNG when
-/// offered, else the first). Other image formats are not saved; the
-/// restored selection offers the saved one.
+/// offer order: text, HTML, file lists and every image format. Image
+/// formats are not interchangeable (an animated GIF or an SVG is more than
+/// its PNG rendering), so all of them are saved, or the snapshot fails and
+/// paste is refused unless clipboard loss is allowed.
 fn representations_to_save(mime_types: &[String]) -> Vec<&str> {
-    let image = mime_types
-        .iter()
-        .find(|mime| *mime == PREFERRED_IMAGE_TYPE)
-        .or_else(|| mime_types.iter().find(|mime| is_image_type(mime)));
     let mut saved: Vec<&str> = Vec::new();
     for mime in mime_types {
-        let wanted = is_restorable_mime_type(mime) || Some(mime) == image;
+        let wanted = is_restorable_mime_type(mime) || is_image_type(mime);
         if wanted && !saved.contains(&mime.as_str()) {
             saved.push(mime);
         }
@@ -2274,15 +2268,14 @@ mod tests {
     #[test]
     fn images_and_copied_files_are_saved_and_restored() {
         let owned = |types: &[&str]| types.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
-        // A screenshot tool or browser image copy: PNG is saved and the
-        // other formats, converted by the owner on request, are not.
-        let image = owned(&["image/bmp", "image/png", "image/jpeg", "text/plain"]);
+        // Every image format is saved: a GIF's animation or an SVG's
+        // vectors are not in its PNG rendering.
+        let image = owned(&["image/png", "image/gif", "image/svg+xml", "text/plain"]);
         assert!(!has_unsupported_representation(&image));
-        assert_eq!(representations_to_save(&image), ["image/png", "text/plain"]);
-        // Without PNG, the first image format offered is saved.
-        let webp = owned(&["image/webp", "image/avif"]);
-        assert!(!has_unsupported_representation(&webp));
-        assert_eq!(representations_to_save(&webp), ["image/webp"]);
+        assert_eq!(
+            representations_to_save(&image),
+            ["image/png", "image/gif", "image/svg+xml", "text/plain"]
+        );
         // Files copied in a file manager.
         let files = owned(&[
             "x-special/gnome-copied-files",
