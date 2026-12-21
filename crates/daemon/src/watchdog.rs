@@ -28,7 +28,19 @@ pub(crate) const BEAT_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) struct Watchdog {
     socket: Option<(UnixDatagram, SocketAddr)>,
+    /// When the last heartbeat was attempted, sent or not: a failing socket
+    /// is retried at the heartbeat rate, not on every loop pass.
     last_beat: Option<Instant>,
+    /// Whether systemd has received `WATCHDOG_USEC=`. Until it has, each
+    /// heartbeat attempt sends it again.
+    armed: bool,
+}
+
+fn notify_socket() -> Option<UnixDatagram> {
+    let socket = UnixDatagram::unbound().ok()?;
+    // A full or stalled socket must never block the main loop.
+    socket.set_nonblocking(true).ok()?;
+    Some(socket)
 }
 
 impl Watchdog {
@@ -38,40 +50,48 @@ impl Watchdog {
         let socket = std::env::var_os("NOTIFY_SOCKET")
             .filter(|_| watchdog_pid_is_ours(std::env::var("WATCHDOG_PID").ok().as_deref()))
             .and_then(|path| notify_address(path.to_str()?))
-            .and_then(|address| Some((UnixDatagram::unbound().ok()?, address)));
+            .and_then(|address| Some((notify_socket()?, address)));
         Self {
             socket,
             last_beat: None,
+            armed: false,
         }
     }
 
     #[cfg(test)]
     fn to(address: SocketAddr) -> Self {
         Self {
-            socket: Some((UnixDatagram::unbound().unwrap(), address)),
+            socket: Some((notify_socket().unwrap(), address)),
             last_beat: None,
+            armed: false,
         }
     }
 
     /// Turn the watchdog on with [`TIMEOUT`] and send the first heartbeat.
     pub(crate) fn arm(&mut self, now: Instant) {
-        if self.send(&format!("WATCHDOG_USEC={}", TIMEOUT.as_micros())) {
-            tracing::debug!(timeout_s = TIMEOUT.as_secs(), "systemd watchdog armed");
-        }
+        self.last_beat = None;
         self.beat(now);
     }
 
-    /// Report main-loop progress, at most every [`BEAT_INTERVAL`].
+    /// Report main-loop progress, at most every [`BEAT_INTERVAL`]. Until the
+    /// watchdog is armed, each attempt arms it first.
     pub(crate) fn beat(&mut self, now: Instant) {
-        if self
-            .last_beat
-            .is_some_and(|last| now.saturating_duration_since(last) < BEAT_INTERVAL)
+        if self.socket.is_none()
+            || self
+                .last_beat
+                .is_some_and(|last| now.saturating_duration_since(last) < BEAT_INTERVAL)
         {
             return;
         }
-        if self.send("WATCHDOG=1") {
-            self.last_beat = Some(now);
+        self.last_beat = Some(now);
+        if !self.armed {
+            self.armed = self.send(&format!("WATCHDOG_USEC={}", TIMEOUT.as_micros()));
+            if !self.armed {
+                return;
+            }
+            tracing::debug!(timeout_s = TIMEOUT.as_secs(), "systemd watchdog armed");
         }
+        self.send("WATCHDOG=1");
     }
 
     fn send(&self, message: &str) -> bool {
@@ -168,9 +188,38 @@ mod tests {
         let mut watchdog = Watchdog {
             socket: None,
             last_beat: None,
+            armed: false,
         };
         watchdog.arm(Instant::now());
         watchdog.beat(Instant::now() + TIMEOUT);
         assert!(watchdog.last_beat.is_none());
+    }
+
+    #[test]
+    fn a_failed_arming_is_retried_at_the_heartbeat_rate() {
+        // Nobody listens yet: sends fail without blocking.
+        let name = format!("wayexpand-watchdog-test-{}-late", std::process::id());
+        let address = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let mut watchdog = Watchdog::to(address);
+        let start = Instant::now();
+        watchdog.arm(start);
+        assert!(!watchdog.armed);
+        // Failures are rate-limited like successes.
+        watchdog.beat(start + Duration::from_millis(250));
+        assert_eq!(watchdog.last_beat, Some(start));
+        // Once systemd's socket answers, the next attempt arms and beats.
+        let socket =
+            UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap())
+                .unwrap();
+        socket.set_nonblocking(true).unwrap();
+        watchdog.beat(start + BEAT_INTERVAL);
+        assert!(watchdog.armed);
+        assert_eq!(
+            received(&socket),
+            [
+                format!("WATCHDOG_USEC={}", TIMEOUT.as_micros()),
+                "WATCHDOG=1".to_owned()
+            ]
+        );
     }
 }
