@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Quick Picker shortcut setup on Sway, Hyprland and niri reports saved
+  apart from working. `wayexpand shortcut set --json` gives a `state`
+  (`active`, `registered`, `saved_pending_reload`, `saved_unverified`), and
+  the first-run guide warns instead of claiming success when the compositor
+  did not reload or nothing confirmed the shortcut. A Hyprland whose loaded
+  bindings cannot be read now counts as a possible conflict, and Sway
+  includes separated by a tab are followed. Edits are serialized with a
+  lock, a file another program changed meanwhile is never overwritten, and
+  a rollback leaves alone any file changed after WayExpand wrote it.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those
