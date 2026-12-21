@@ -811,8 +811,17 @@ layout names equal its own, in its reported active group. Virtual keyboards,
 including WayExpand's output keyboard, upload unnamed generated keymaps and are
 never used. A keyboard whose keymap has not been received yet (for example,
 one not typed on since the daemon started) fails closed until the compositor
-sends it, and a keymap change that keeps the same layout names applies once
-the compositor re-sends that keyboard's keymap.
+sends it. Layout names do not identify a keymap: keyboards can share them
+while their XKB options differ. When two different keymaps arrive under the
+same names, nothing says which keyboard uses which, so every keyboard with
+those names fails closed until Sway reports an `xkb_keymap` change (the most
+recent keymap is then trusted again) or the Wayland connection is
+re-established. Until the second keymap has been received, keyboards sharing
+layout names are assumed to share the keymap. Keymaps and the device list
+(`GET_SEATS`) come from the one Wayland seat chosen by the shared seat
+selection (`WAYEXPAND_SEAT`, as for capture and output); with several seats
+and none identifiable there is no snapshot. While the IPC input subscription
+is down there is no snapshot either, since a layout switch could go unseen.
 
 niri works the same way with one keymap for the seat: its event stream
 reports the layout names and active index (`KeyboardLayoutsChanged`,
