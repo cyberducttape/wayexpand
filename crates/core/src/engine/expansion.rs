@@ -486,13 +486,6 @@ impl ExpansionEngine {
         {
             return None;
         }
-        if self.reinsert_terminators && acts_when_delivered(character) {
-            // The application already received this key: a terminal ran
-            // the line, a chat sent the message, Tab completed a word or
-            // moved focus. Erasing now would act on whatever that left, so
-            // the trigger stays as typed.
-            return None;
-        }
         Some((config_index, suffix.raw_length))
     }
 
@@ -818,6 +811,16 @@ impl ExpansionEngine {
                 P::invalidate_outputs(self, results);
             }
             self.bump_generation();
+            if self.reinsert_terminators && acts_when_delivered(character) {
+                // The application already received this key: a terminal
+                // ran the line, a chat sent the message, Tab completed a
+                // word or moved focus. Erasing now would act on whatever
+                // that left, so nothing matches on it in any match mode
+                // (literal or regex). It stays in the buffer as the
+                // boundary it is.
+                self.push_buffered(character);
+                continue;
+            }
             if let Some((config_index, length)) = self.match_completed_by(character) {
                 if let Some(output) = P::take(self, config_index, length, Some(character)) {
                     let bytes = P::output_bytes(&output);

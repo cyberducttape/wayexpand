@@ -8459,3 +8459,56 @@ fn delivered_enter_and_tab_never_complete_a_trigger() {
         .unwrap();
     assert_eq!(result.insert, "signature");
 }
+
+#[test]
+fn delivered_enter_and_tab_complete_no_trigger_in_any_match_mode() {
+    let config = Config::parse(
+        r#"[[expansion]]
+trigger = ':test\s'
+match_mode = "regex"
+replacement = "expanded"
+
+[[expansion]]
+trigger = ':nl\n'
+match_mode = "regex"
+replacement = "newline"
+
+[[expansion]]
+trigger = ":sig"
+replacement = "signature"
+match_mode = "word-boundary"
+"#,
+    )
+    .unwrap();
+    for key in ['\n', '\r', '\t'] {
+        // Immediate processing.
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        for typed in [":test", ":nl", ":sig"] {
+            assert!(engine.process(InputEvent::Text(typed.into())).is_empty());
+            assert!(
+                engine.process(InputEvent::Delimiter(key)).is_empty(),
+                "{key:?} completed {typed}"
+            );
+        }
+        // Deferred processing, and the key inside a longer text event.
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        for typed in [":test", ":nl", ":sig"] {
+            assert!(engine
+                .process_deferred(InputEvent::Text(format!("{typed}{key}")))
+                .is_empty());
+        }
+        // A space still completes the regex, and typing continues.
+        let result = engine
+            .process(InputEvent::Text(":test ".into()))
+            .pop()
+            .unwrap();
+        assert_eq!(result.insert, "expanded");
+        // A source that withholds the key lets the same regex fire, so the
+        // refusals above are the delivery rule, not a pattern mismatch.
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        engine.set_reinsert_terminators(false);
+        let fired = engine.process(InputEvent::Text(format!(":test{key}")));
+        assert_eq!(fired.len(), 1, "{key:?}");
+        assert_eq!(fired[0].insert, "expanded");
+    }
+}
