@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Paste mode now keeps an image or copied files on the clipboard. Previously
+  it refused to paste, and typed or refused the replacement instead, whenever
+  the clipboard held anything but text or HTML. Images (one format, PNG when
+  offered) and file-manager file lists are now saved and restored like text,
+  up to 16 MiB in all. Other rich formats are still refused unless
+  `terminal_paste_allow_clipboard_loss` is set.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those

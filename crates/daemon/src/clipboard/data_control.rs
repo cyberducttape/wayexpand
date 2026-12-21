@@ -445,8 +445,19 @@ fn clipboard_mime_class(mime_type: &str) -> &'static str {
     }
 }
 
-/// Largest previous clipboard text that is saved and restored after a paste.
-const MAX_RESTORE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest previous clipboard selection, all saved representations
+/// together, that is saved and restored after a paste. Room for a large
+/// screenshot.
+const MAX_RESTORE_BYTES: usize = 16 * 1024 * 1024;
+/// Copied files, as file managers offer them (Nautilus, Dolphin, Thunar).
+const FILE_LIST_TYPES: [&str; 3] = [
+    "text/uri-list",
+    "x-special/gnome-copied-files",
+    "application/x-kde-cutselection",
+];
+/// The image format saved when an image offers several: every image
+/// consumer reads PNG, and the owner converts each format on request.
+const PREFERRED_IMAGE_TYPE: &str = "image/png";
 /// Keep serving after a complete clipboard read because clipboard managers
 /// can prefetch the temporary offer before the focused application asks for
 /// it. Wayland does not identify the requesting client, so the offer must
@@ -1562,20 +1573,48 @@ fn selected_offer_has_unsupported_representation(state: &State) -> bool {
 /// (HTML context, private URLs, SAVE_TARGETS, COMPOUND_TEXT) are dropped:
 /// they add no content beyond the text and HTML kept here.
 fn is_restorable_mime_type(mime_type: &str) -> bool {
-    mime_type == "text/html" || TEXT_TYPES.contains(&mime_type)
+    mime_type == "text/html"
+        || TEXT_TYPES.contains(&mime_type)
+        || FILE_LIST_TYPES.contains(&mime_type)
+}
+
+fn is_image_type(mime_type: &str) -> bool {
+    mime_type.starts_with("image/")
+}
+
+/// The representations a snapshot of an offer with `mime_types` saves, in
+/// offer order: text, HTML and file lists, and one image format (PNG when
+/// offered, else the first). Other image formats are not saved; the
+/// restored selection offers the saved one.
+fn representations_to_save(mime_types: &[String]) -> Vec<&str> {
+    let image = mime_types
+        .iter()
+        .find(|mime| *mime == PREFERRED_IMAGE_TYPE)
+        .or_else(|| mime_types.iter().find(|mime| is_image_type(mime)));
+    let mut saved: Vec<&str> = Vec::new();
+    for mime in mime_types {
+        let wanted = is_restorable_mime_type(mime) || Some(mime) == image;
+        if wanted && !saved.contains(&mime.as_str()) {
+            saved.push(mime);
+        }
+    }
+    saved
 }
 
 fn has_unsupported_representation(mime_types: &[String]) -> bool {
     mime_types.iter().any(|mime_type| {
-        !matches!(
-            mime_type.as_str(),
-            "text/html"
-                | "text/_moz_htmlcontext"
-                | "text/_moz_htmlinfo"
-                | "COMPOUND_TEXT"
-                | "text/x-moz-url-priv"
-                | "SAVE_TARGETS"
-        ) && !TEXT_TYPES.contains(&mime_type.as_str())
+        !is_image_type(mime_type)
+            && !FILE_LIST_TYPES.contains(&mime_type.as_str())
+            && !matches!(
+                mime_type.as_str(),
+                "text/html"
+                    | "text/_moz_htmlcontext"
+                    | "text/_moz_htmlinfo"
+                    | "COMPOUND_TEXT"
+                    | "text/x-moz-url-priv"
+                    | "SAVE_TARGETS"
+            )
+            && !TEXT_TYPES.contains(&mime_type.as_str())
     })
 }
 
@@ -1661,7 +1700,7 @@ fn restore(
                     };
                     let transfer = write_all_with_deadline(
                         fd,
-                        data.as_bytes(),
+                        &data[..],
                         Instant::now() + PASTE_WRITE_TIMEOUT,
                     );
                     if !matches!(transfer, ClipboardTransfer::Complete { .. }) {
@@ -1839,7 +1878,7 @@ fn receive_text(
     receive_representation(connection, offer, mime_type, deadline, max_bytes)
 }
 
-type ClipboardSnapshot = Vec<(String, zeroize::Zeroizing<String>)>;
+type ClipboardSnapshot = Vec<(String, zeroize::Zeroizing<Vec<u8>>)>;
 
 fn snapshot_selection(
     connection: &Connection,
@@ -1850,13 +1889,10 @@ fn snapshot_selection(
     let (_, metadata) = state.offers.iter().find(|(offer, _)| offer == selected)?;
     let mut snapshot = Vec::new();
     let mut remaining = MAX_RESTORE_BYTES;
-    for mime in &metadata.mime_types {
-        if !is_restorable_mime_type(mime) || snapshot.iter().any(|(name, _)| name == mime) {
-            continue;
-        }
-        let data = receive_representation(connection, selected, mime, deadline, remaining)?;
+    for mime in representations_to_save(&metadata.mime_types) {
+        let data = receive_bytes(connection, selected, mime, deadline, remaining)?;
         remaining -= data.len();
-        snapshot.push((mime.clone(), zeroize::Zeroizing::new(data)));
+        snapshot.push((mime.to_owned(), data));
     }
     (!snapshot.is_empty()).then_some(snapshot)
 }
@@ -1868,18 +1904,41 @@ fn receive_representation(
     deadline: Instant,
     max_bytes: usize,
 ) -> Option<String> {
+    let mut bytes = receive_bytes(connection, offer, mime_type, deadline, max_bytes)?;
+    String::from_utf8(std::mem::take(&mut *bytes)).ok()
+}
+
+fn receive_bytes(
+    connection: &Connection,
+    offer: &ExtDataControlOfferV1,
+    mime_type: &str,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     let (reader, writer) = std::io::pipe().ok()?;
     offer.receive(mime_type.to_owned(), std::os::fd::AsFd::as_fd(&writer));
     connection.flush().ok()?;
     // Only the clipboard owner may hold the write end, or EOF never comes.
     drop(writer);
-    read_until_eof(OwnedFd::from(reader), deadline, max_bytes)
+    read_bytes_until_eof(OwnedFd::from(reader), deadline, max_bytes)
 }
 
+#[cfg(test)]
 fn read_until_eof(fd: OwnedFd, deadline: Instant, max_bytes: usize) -> Option<String> {
+    let mut bytes = read_bytes_until_eof(fd, deadline, max_bytes)?;
+    String::from_utf8(std::mem::take(&mut *bytes)).ok()
+}
+
+/// Read a representation, never more than `max_bytes`. The bytes are
+/// wiped when dropped, including after a read that fails part-way.
+fn read_bytes_until_eof(
+    fd: OwnedFd,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK).ok()?;
     let mut file = std::fs::File::from(fd);
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     let mut buffer = [0_u8; 8192];
     loop {
         if Instant::now() >= deadline {
@@ -1919,7 +1978,7 @@ fn read_until_eof(fd: OwnedFd, deadline: Instant, max_bytes: usize) -> Option<St
             Err(_) => return None,
         }
     }
-    String::from_utf8(bytes).ok()
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -2197,14 +2256,11 @@ mod tests {
     fn rich_and_non_text_clipboard_representations_block_temporary_replacement() {
         for types in [
             vec![
-                "text/plain;charset=utf-8".to_owned(),
-                "text/uri-list".to_owned(),
-            ],
-            vec!["image/png".to_owned()],
-            vec![
                 "text/plain".to_owned(),
                 "application/x-office-selection".to_owned(),
             ],
+            vec!["application/x-qt-image".to_owned()],
+            vec!["application/vnd.oasis.opendocument.text".to_owned()],
         ] {
             assert!(has_unsupported_representation(&types), "{types:?}");
         }
@@ -2213,6 +2269,61 @@ mod tests {
             "text/plain;charset=utf-8".to_owned(),
             "UTF8_STRING".to_owned(),
         ]));
+    }
+
+    #[test]
+    fn images_and_copied_files_are_saved_and_restored() {
+        let owned = |types: &[&str]| types.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        // A screenshot tool or browser image copy: PNG is saved and the
+        // other formats, converted by the owner on request, are not.
+        let image = owned(&["image/bmp", "image/png", "image/jpeg", "text/plain"]);
+        assert!(!has_unsupported_representation(&image));
+        assert_eq!(representations_to_save(&image), ["image/png", "text/plain"]);
+        // Without PNG, the first image format offered is saved.
+        let webp = owned(&["image/webp", "image/avif"]);
+        assert!(!has_unsupported_representation(&webp));
+        assert_eq!(representations_to_save(&webp), ["image/webp"]);
+        // Files copied in a file manager.
+        let files = owned(&[
+            "x-special/gnome-copied-files",
+            "text/uri-list",
+            "text/plain;charset=utf-8",
+            "text/plain;charset=utf-8",
+        ]);
+        assert!(!has_unsupported_representation(&files));
+        assert_eq!(
+            representations_to_save(&files),
+            [
+                "x-special/gnome-copied-files",
+                "text/uri-list",
+                "text/plain;charset=utf-8"
+            ]
+        );
+        // Unknown rich formats still block a restore-or-refuse paste.
+        assert!(has_unsupported_representation(&owned(&[
+            "image/png",
+            "application/x-office-drawing"
+        ])));
+    }
+
+    #[test]
+    fn representations_are_read_as_bytes_within_the_limit() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let png_header = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00];
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&png_header).unwrap();
+        drop(writer);
+        let read = read_bytes_until_eof(reader.into(), deadline, 64).unwrap();
+        assert_eq!(&read[..], &png_header);
+        // Not UTF-8: the text reader refuses what the byte reader keeps.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&png_header).unwrap();
+        drop(writer);
+        assert_eq!(read_until_eof(reader.into(), deadline, 64), None);
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&png_header).unwrap();
+        drop(writer);
+        assert!(read_bytes_until_eof(reader.into(), deadline, 9).is_none());
     }
 
     #[test]
