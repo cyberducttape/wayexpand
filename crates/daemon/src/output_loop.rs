@@ -727,6 +727,17 @@ impl TextInjector for AsyncInjector {
         })
     }
 
+    fn preflight_rich(&mut self, text: &str, html: &str) -> Result<bool, InjectorError> {
+        // The worker's backend for these routes is a PasteInjector, which
+        // pastes formatted snippets; plan as it will.
+        if matches!(self.name, "libei" | "uinput") {
+            return crate::paste::rich_paste_planned(self.name, text);
+        }
+        let _ = html;
+        self.preflight_text(text)?;
+        Ok(false)
+    }
+
     fn replace_rich(
         &mut self,
         trigger: &str,
@@ -1142,6 +1153,98 @@ mod tests {
             undoable: false,
             folded_suffix_chars: 0,
         }
+    }
+
+    struct RichRecorder {
+        name: &'static str,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TextInjector for RichRecorder {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn capabilities(&self) -> InjectorCapabilities {
+            InjectorCapabilities {
+                insertion_mode: "test",
+                full_unicode: true,
+                max_text_chars: 8,
+                ..InjectorCapabilities::default()
+            }
+        }
+
+        fn uses_paced_synthetic_output(&self) -> bool {
+            true
+        }
+
+        fn replace_rich(
+            &mut self,
+            trigger: &str,
+            text: &str,
+            html: &str,
+            _class: wayexpand_core::ClipboardContentClass,
+        ) -> Result<(), InjectorError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("rich:{trigger}|{text}|{html}"));
+            Ok(())
+        }
+
+        fn erase(&mut self, trigger: &str) -> Result<(), InjectorError> {
+            self.calls.lock().unwrap().push(format!("erase:{trigger}"));
+            Ok(())
+        }
+
+        fn insert(&mut self, text: &str) -> Result<(), InjectorError> {
+            self.calls.lock().unwrap().push(format!("insert:{text}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_output_proxy_plans_and_forwards_formatted_snippets_like_its_paste_worker() {
+        let _guard = crate::paste::PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config = wayexpand_core::Config::parse(
+            "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Best regards, Sam\"\nhtml = \"<b>Best</b> regards, Sam\"\n",
+        )
+        .unwrap();
+        let mut engine = wayexpand_core::ExpansionEngine::new(config).unwrap();
+        let result = engine
+            .process(wayexpand_core::InputEvent::Text(";sig".into()))
+            .pop()
+            .unwrap();
+
+        // A known app that is not a listed terminal: the proxy lifts the
+        // typing limit (8) and the worker receives both versions.
+        crate::paste::publish_test_policy(false, true);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (mut proxy, _failures, _worker) = spawn_async_injector(
+            Box::new(RichRecorder {
+                name: "uinput",
+                calls: Arc::clone(&calls),
+            }),
+            None,
+        )
+        .unwrap();
+        let outcome = wayexpand_core::ExpansionEngine::apply(proxy.as_mut(), &result);
+        assert!(outcome.is_output_acknowledged(), "{outcome:?}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["rich:;sig|Best regards, Sam|<b>Best</b> regards, Sam"]
+        );
+
+        // An unknown app: planned as plain text, so the typing limit
+        // refuses it before anything reaches the worker.
+        crate::paste::publish_test_policy(false, false);
+        calls.lock().unwrap().clear();
+        let outcome = wayexpand_core::ExpansionEngine::apply(proxy.as_mut(), &result);
+        assert!(!outcome.is_output_acknowledged());
+        assert!(calls.lock().unwrap().is_empty());
+        crate::paste::publish_test_policy(false, false);
     }
 
     #[test]

@@ -1833,3 +1833,52 @@ enabled = false
     assert_eq!(fs::read_to_string(&path).unwrap(), source);
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn format_preserving_edits_add_change_keep_and_remove_snippet_html() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let root = std::env::temp_dir().join(format!(
+        "wayexpand-config-html-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = root.join("config.toml");
+    let source = r#"# Signatures
+[[expansion]]
+id = "c7a21bf3-4860-4985-b4e2-841b245d4a12"
+trigger = ";sig"
+replacement = "Best regards"
+"#;
+    Config::save_atomic_text(&path, source).unwrap();
+    let edit = |change: &dyn Fn(&mut ExpansionConfig)| {
+        let loaded = Config::load_versioned(&path).unwrap();
+        let mut updated = loaded.config.clone();
+        change(&mut updated.expansion[0]);
+        updated
+            .save_preserving_source_if_revision_matches(&path, &loaded.revision)
+            .unwrap();
+        Config::load_versioned(&path).unwrap().config.expansion[0].clone()
+    };
+    let added = edit(&|snippet| snippet.html = Some("<b>Best</b> regards".into()));
+    assert_eq!(added.html.as_deref(), Some("<b>Best</b> regards"));
+    let changed = edit(&|snippet| snippet.html = Some("<i>Best</i> regards".into()));
+    assert_eq!(changed.html.as_deref(), Some("<i>Best</i> regards"));
+    let described = edit(&|snippet| {
+        snippet.description = "Email signature".into();
+        snippet.tags = vec!["email".into()];
+    });
+    assert_eq!(described.html.as_deref(), Some("<i>Best</i> regards"));
+    assert_eq!(described.description, "Email signature");
+    let removed = edit(&|snippet| snippet.html = None);
+    assert_eq!(removed.html, None);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# Signatures"));
+    assert!(!text.contains("html"));
+    let _ = std::fs::remove_dir_all(&root);
+}

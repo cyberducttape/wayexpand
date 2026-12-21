@@ -45,6 +45,10 @@ struct FocusedPastePolicy {
     terminal: bool,
     allow_clipboard_loss: bool,
     allow_multiline_typing: bool,
+    /// The focused window's application is known. Formatted snippets are
+    /// pasted with Ctrl+V only then: in an unknown window, perhaps an
+    /// unlisted terminal, Ctrl+V may not paste.
+    known_app: bool,
 }
 
 static ACTIVE_POLICY: AtomicU8 = AtomicU8::new(0);
@@ -70,6 +74,7 @@ fn encode_policy(policy: FocusedPastePolicy) -> u8 {
         | (u8::from(policy.terminal) << 2)
         | (u8::from(policy.allow_clipboard_loss) << 3)
         | (u8::from(policy.allow_multiline_typing) << 4)
+        | (u8::from(policy.known_app) << 6)
 }
 
 fn decode_policy(code: u8) -> FocusedPastePolicy {
@@ -78,6 +83,7 @@ fn decode_policy(code: u8) -> FocusedPastePolicy {
         terminal: code & (1 << 2) != 0,
         allow_clipboard_loss: code & (1 << 3) != 0,
         allow_multiline_typing: code & (1 << 4) != 0,
+        known_app: code & (1 << 6) != 0,
     }
 }
 
@@ -99,6 +105,10 @@ pub(crate) fn update_focused_mode(engine: &wayexpand_core::ExpansionEngine) {
         terminal,
         (terminal || gui_paste) && engine.terminal_paste_allow_clipboard_loss(),
         terminal && engine.terminal_paste_allow_multiline_typing(),
+        engine
+            .current_window()
+            .and_then(|window| window.app_id.as_deref())
+            .is_some_and(|app_id| !app_id.trim().is_empty()),
     );
 }
 
@@ -141,6 +151,7 @@ fn set_active_mode(
         focused_terminal,
         allow_clipboard_loss,
         allow_multiline_typing,
+        true,
     );
 }
 
@@ -149,6 +160,7 @@ fn publish_mode(
     focused_terminal: bool,
     allow_clipboard_loss: bool,
     allow_multiline_typing: bool,
+    known_app: bool,
 ) {
     ACTIVE_POLICY.store(
         encode_policy(FocusedPastePolicy {
@@ -156,6 +168,7 @@ fn publish_mode(
             terminal: focused_terminal,
             allow_clipboard_loss,
             allow_multiline_typing,
+            known_app,
         }),
         Ordering::Release,
     );
@@ -288,6 +301,38 @@ pub(crate) fn adjust_capabilities(mut capabilities: InjectorCapabilities) -> Inj
         capabilities.clipboard_assisted_replace = true;
     }
     capabilities
+}
+
+/// Serializes tests that publish the process-wide paste policy.
+#[cfg(test)]
+pub(crate) static PASTE_MODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Publish a focused-window policy for a test elsewhere in the daemon.
+#[cfg(test)]
+pub(crate) fn publish_test_policy(listed_terminal: bool, known_app: bool) {
+    publish_mode(TerminalPaste::Off, listed_terminal, false, false, known_app);
+}
+
+/// Whether a formatted snippet is pasted (with Ctrl+V) under `policy`:
+/// only into a window whose application is known and is not a listed
+/// terminal. Anywhere else its plain text goes through the normal planner.
+fn rich_paste_policy(
+    backend: &'static str,
+    text: &str,
+    policy: FocusedPastePolicy,
+) -> Result<bool, InjectorError> {
+    wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
+        backend,
+        message: error.to_string(),
+        retryable: false,
+    })?;
+    Ok(policy.known_app && !policy.terminal)
+}
+
+/// The rich-paste decision for the focused window, for an output proxy
+/// whose worker runs a [`PasteInjector`].
+pub(crate) fn rich_paste_planned(backend: &'static str, text: &str) -> Result<bool, InjectorError> {
+    rich_paste_policy(backend, text, focused_policy())
 }
 
 /// Wraps a keystroke injector and pastes replacements when paste mode is
@@ -784,16 +829,13 @@ impl PasteInjector {
     /// says, because typing cannot carry formatting. `None` in a listed
     /// terminal, where the plain text is delivered as usual.
     fn rich_plan(&self, text: &str) -> Result<Option<PlannedDelivery>, InjectorError> {
-        wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
-            backend: self.inner.name(),
-            message: error.to_string(),
-            retryable: false,
-        })?;
         let policy = focused_policy();
-        Ok((!policy.terminal).then_some(PlannedDelivery {
-            route: DeliveryRoute::ClipboardPaste,
-            policy,
-        }))
+        Ok(
+            rich_paste_policy(self.inner.name(), text, policy)?.then_some(PlannedDelivery {
+                route: DeliveryRoute::ClipboardPaste,
+                policy,
+            }),
+        )
     }
 
     fn refuse_terminal_control_typing(
@@ -1027,9 +1069,8 @@ impl TextInjector for PasteInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    static PASTE_MODE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use super::PASTE_MODE_TEST_LOCK;
 
     struct PreflightCounter {
         calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1122,6 +1163,7 @@ mod tests {
                     terminal: false,
                     allow_clipboard_loss: false,
                     allow_multiline_typing: false,
+                    known_app: true,
                 },
             }
         );
@@ -1165,6 +1207,18 @@ mod tests {
             Some(DeliveryRoute::KeySequence)
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // A window whose application is unknown (perhaps an unlisted
+        // terminal) is not assumed to paste on Ctrl+V: plain text.
+        paste.pending_plan = None;
+        publish_mode(TerminalPaste::Off, false, false, false, false);
+        assert!(!paste
+            .preflight_rich("Best regards", "<b>Best</b> regards")
+            .unwrap());
+        assert_eq!(
+            paste.pending_plan.map(|planned| planned.route),
+            Some(DeliveryRoute::KeySequence)
+        );
+        assert!(!rich_paste_planned("test", "Best regards").unwrap());
         // Control characters are refused before anything else.
         assert!(paste.preflight_rich("a\u{1b}[2J", "<b>a</b>").is_err());
         set_active_mode(TerminalPaste::Off, false, false, false);
@@ -1213,6 +1267,7 @@ mod tests {
                 terminal: true,
                 allow_clipboard_loss: false,
                 allow_multiline_typing: false,
+                known_app: true,
             },
         };
         let gui_plan = PlannedDelivery {
@@ -1222,6 +1277,7 @@ mod tests {
                 terminal: false,
                 allow_clipboard_loss: false,
                 allow_multiline_typing: false,
+                known_app: true,
             },
         };
         // Simulate a status publication after route planning. The actual key
@@ -1261,6 +1317,7 @@ mod tests {
                             terminal,
                             allow_clipboard_loss,
                             allow_multiline_typing,
+                            known_app: !terminal,
                         };
                         assert_eq!(decode_policy(encode_policy(policy)), policy);
                     }
@@ -1273,7 +1330,7 @@ mod tests {
         set_active_mode(TerminalPaste::Multiline, true, false, false);
         assert_eq!(active_mode(), TerminalPaste::Multiline);
         assert_eq!(active_destination(), "listed_terminal");
-        publish_mode(TerminalPaste::Multiline, false, false, false);
+        publish_mode(TerminalPaste::Multiline, false, false, false, true);
         assert_eq!(active_destination(), "scoped_application");
         let adjusted = adjust_capabilities(InjectorCapabilities {
             max_text_chars: 8,
@@ -1331,7 +1388,7 @@ mod tests {
         let _guard = PASTE_MODE_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        publish_mode(TerminalPaste::Always, false, false, false);
+        publish_mode(TerminalPaste::Always, false, false, false, true);
         let limit = wayexpand_core::keystroke_max_chars();
         assert!(allows_typing_fallback(&"x".repeat(limit), false, false));
         assert!(!allows_typing_fallback(
@@ -1340,7 +1397,7 @@ mod tests {
             false
         ));
         assert!(allows_typing_fallback("a\tb", false, false));
-        publish_mode(TerminalPaste::Off, false, false, false);
+        publish_mode(TerminalPaste::Off, false, false, false, true);
     }
 
     #[test]

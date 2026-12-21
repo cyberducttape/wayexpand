@@ -18,6 +18,8 @@ pub(crate) struct Draft {
     pub(crate) group: String,
     pub(crate) app_filter: Vec<String>,
     pub(crate) replacement: String,
+    /// The snippet's formatted (HTML) version; empty means none.
+    pub(crate) html: String,
     pub(crate) enabled: bool,
     pub(crate) match_mode: MatchMode,
     pub(crate) propagate_case: bool,
@@ -58,6 +60,7 @@ impl Draft {
             || self.propagate_case
             || self.command_enabled
             || self.replacement.contains("{{")
+            || !self.html.trim().is_empty()
     }
 
     pub(crate) fn from_expansion(expansion: &ExpansionConfig) -> Self {
@@ -104,6 +107,7 @@ impl Draft {
             group: expansion.group.clone(),
             app_filter: expansion.app_filter.clone(),
             replacement: expansion.replacement.clone(),
+            html: expansion.html.clone().unwrap_or_default(),
             enabled: expansion.enabled,
             match_mode: expansion.match_mode,
             propagate_case: expansion.propagate_case,
@@ -148,7 +152,7 @@ impl Draft {
             id,
             trigger: self.trigger.clone(),
             replacement: self.replacement.clone(),
-            html: None,
+            html: (!self.html.trim().is_empty()).then(|| self.html.clone()),
             delivery: self.delivery,
             description: self.description.clone(),
             tags: self.committed_tags(),

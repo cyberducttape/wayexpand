@@ -344,17 +344,18 @@ replacement = "Best regards,\nSam Example"
 html = "<p>Best regards,<br><b>Sam Example</b></p>"
 ```
 
-Typing cannot carry formatting, so where WayExpand can paste, an app that is
-not one of your `terminal_apps` gets the snippet through the clipboard and
-Ctrl+V, with `html` and `replacement` offered together; the app picks the
+Typing cannot carry formatting, so where WayExpand can paste, an app that
+WayExpand can identify and that is not one of your `terminal_apps` gets the
+snippet through the clipboard and Ctrl+V, with `html` and `replacement` offered together; the app picks the
 one it understands. The previous clipboard is restored afterwards, under the
 same rules as terminal paste. This happens whatever `terminal_paste` says.
 
 Pasting needs the daemon's own output route on a compositor with
 `ext-data-control-v1` (KDE Plasma, Sway, Hyprland, niri, COSMIC, labwc,
 Wayfire). Everywhere else, including GNOME and the IBus engine, the plain
-`replacement` is typed exactly as for any other snippet. Listed terminals
-always get `replacement`.
+`replacement` is typed exactly as for any other snippet. Listed terminals,
+and windows whose application is unknown, always get `replacement`. The GUI
+editor shows the formatted version under the advanced options.
 
 Both versions are fixed text: a formatted snippet cannot use `{{...}}`
 templates (in either field), commands, forms, case propagation or a regex

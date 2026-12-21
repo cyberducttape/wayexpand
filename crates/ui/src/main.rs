@@ -505,7 +505,14 @@ impl App {
                         format!("Edit failed: {}", error.safe_summary()),
                     );
                 } else {
-                    self.say(Tone::Success, format!("Updated {trigger}"));
+                    let message = if self.config.expansion[index].html.is_some() {
+                        format!(
+                            "Updated {trigger}; its formatted (HTML) version was not changed, edit it in the GUI or config file"
+                        )
+                    } else {
+                        format!("Updated {trigger}")
+                    };
+                    self.say(Tone::Success, message);
                     self.undo = Some(previous);
                     self.visible_cache = None;
                     self.preview_cache = None;

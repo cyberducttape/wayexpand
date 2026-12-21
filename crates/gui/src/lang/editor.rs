@@ -1,6 +1,44 @@
 use super::{Language, Strings};
 
 impl Strings {
+    pub fn formatted_html(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Formatted version (HTML)",
+            Language::Indonesian => "Versi berformat (HTML)",
+            Language::German => "Formatierte Fassung (HTML)",
+        }
+    }
+
+    pub fn formatted_html_hint(&self) -> &'static str {
+        match self.lang {
+            Language::English => "<b>Best</b> regards (optional)",
+            Language::Indonesian => "<b>Salam</b> hangat (opsional)",
+            Language::German => "<b>Viele</b> Grüße (optional)",
+        }
+    }
+
+    pub fn formatted_html_tooltip(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "Pasted with Ctrl+V into apps that accept formatting, where WayExpand can paste; everywhere else the replacement above is typed. Both must be plain text without {{…}} variables."
+            }
+            Language::Indonesian => {
+                "Ditempel dengan Ctrl+V ke aplikasi yang menerima format, bila WayExpand dapat menempel; di tempat lain teks pengganti di atas diketik. Keduanya harus teks biasa tanpa variabel {{…}}."
+            }
+            Language::German => {
+                "Wird mit Strg+V in Apps eingefügt, die Formatierung annehmen, wo WayExpand einfügen kann; sonst wird der Ersetzungstext oben getippt. Beide müssen fester Text ohne {{…}}-Variablen sein."
+            }
+        }
+    }
+
+    pub fn formatted_html_remove(&self) -> &'static str {
+        match self.lang {
+            Language::English => "Remove formatting",
+            Language::Indonesian => "Hapus format",
+            Language::German => "Formatierung entfernen",
+        }
+    }
+
     pub fn generate_only_hint(&self) -> &'static str {
         match self.lang {
             Language::English => {

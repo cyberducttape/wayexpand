@@ -320,6 +320,7 @@ fn draft() -> Draft {
         category: String::new(),
         app_filter: Vec::new(),
         replacement: "fallback".into(),
+        html: String::new(),
         enabled: true,
         match_mode: MatchMode::Immediate,
         propagate_case: false,
@@ -6900,4 +6901,24 @@ fn a_login_launch_never_continues_a_pause_that_replaced_its_own() {
     CLI_TASKS_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
     PENDING_TRANSACTION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn a_formatted_snippet_keeps_its_html_through_the_editor() {
+    let mut expansion = draft().to_expansion("id".into()).unwrap();
+    expansion.command = None;
+    expansion.replacement = "Best regards".into();
+    expansion.html = Some("<b>Best</b> regards".into());
+    let mut edited = Draft::from_expansion(&expansion);
+    assert_eq!(edited.html, "<b>Best</b> regards");
+    assert!(edited.uses_advanced_fields());
+    // An unrelated edit keeps the formatted version.
+    edited.description = "Signature".into();
+    assert_eq!(
+        edited.to_expansion("id".into()).unwrap().html.as_deref(),
+        Some("<b>Best</b> regards")
+    );
+    // Clearing the field removes it.
+    edited.html.clear();
+    assert_eq!(edited.to_expansion("id".into()).unwrap().html, None);
 }

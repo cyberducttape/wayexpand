@@ -281,9 +281,11 @@ Ctrl+V into any focused app that is not a listed terminal, offering
 terminal paste: the trigger is erased only once the clipboard is known to be
 usable, focus is rechecked before the paste key, and the previous selection
 is restored. If the compositor has no `ext-data-control-v1`, nothing is
-erased and the plain text is delivered as for any snippet. A window whose
-app is unknown is treated as an ordinary app, so in an unlisted terminal
-Ctrl+V may not paste; list your terminals in `terminal_apps`.
+erased and the plain text is delivered as for any snippet. Only a window
+whose application WayExpand knows is pasted into: in an unknown window,
+perhaps an unlisted terminal, Ctrl+V may not paste, so the plain text is
+typed there. List your terminals in `terminal_apps` as well, since a known
+but unlisted terminal is treated as an ordinary app.
 
 **Terminal paste mode.** In terminals, typing a multi-line replacement runs
 each line in the shell as its Enter arrives. With `terminal_paste` set, the
