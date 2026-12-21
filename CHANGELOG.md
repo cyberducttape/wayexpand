@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Sway: a keymap change reported for one keyboard no longer makes WayExpand
+  trust keymaps that two other keyboards disagree about. Only the entry for
+  the changed keyboard's layout names is reconsidered, it is withheld until
+  its new keymap arrives, and an existing disagreement between keyboards is
+  kept.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those
