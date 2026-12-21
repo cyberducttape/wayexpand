@@ -162,7 +162,9 @@ safe to recommend for everyday desktop use.
       Cinnamon, MATE) and record the result.
 - [ ] Exercise real evdev capture with XTest output on a physical X11
       desktop.
-- [ ] An X11 clipboard source for `{clipboard}`, which now fails closed.
+- [x] An X11 clipboard source for `{clipboard}`: the daemon reads the
+      `CLIPBOARD` selection (with `INCR`); headless Xvfb scenarios cover a
+      read, an incremental transfer and an empty clipboard.
 
 ### 4. Keyboard-layout and input correctness
 

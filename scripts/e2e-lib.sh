@@ -3224,8 +3224,8 @@ config-reload daemon-restart clipboard-variable clipboard-empty-fails-closed
 keystroke-route-refuses-without-consent'
             ;;
         output-x11)
-            # X11 has no Wayland data-control clipboard for these template
-            # scenarios; all other shared output checks still apply.
+            # The shared clipboard scenarios seed the Wayland clipboard; the
+            # X11 session runs its own CLIPBOARD-selection variants.
             suite='expansion-replaces-trigger consecutive-expansions long-replacement
 synthetic-output-is-not-rematched word-boundary-reinserts-delimiter
 cursor-placement multiline-replacement unicode-insertion unicode-exact-or-refused

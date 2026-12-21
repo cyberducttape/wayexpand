@@ -1269,6 +1269,18 @@ pub fn wl_paste_clipboard() -> (ClipboardReader, ClipboardPrefetch) {
     prefetching_clipboard(
         Arc::new(move || {
             let deadline = Instant::now() + Duration::from_millis(CLIPBOARD_TIMEOUT_MS);
+            if wayexpand_backend_x11::is_x11_session() {
+                // An X11 session has no Wayland clipboard; read the
+                // CLIPBOARD selection. Any failure fails the snippet closed.
+                return wayexpand_backend_x11::read_clipboard(
+                    deadline,
+                    wayexpand_core::limits::MAX_COMMAND_OUTPUT_BYTES,
+                )
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error, "X11 clipboard could not be read");
+                    None
+                });
+            }
             match data_control::read(deadline, wayexpand_core::limits::MAX_COMMAND_OUTPUT_BYTES) {
                 data_control::NativeRead::Done(text) => text,
                 data_control::NativeRead::Unsupported => run_command(&command).ok(),
