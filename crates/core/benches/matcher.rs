@@ -221,8 +221,75 @@ fn bench_reload_at_scale(c: &mut Criterion) {
     group.finish();
 }
 
+/// A library at the snippet cap plus the maximum number of regex triggers,
+/// with a buffer of the given size already full of prose. Regex triggers
+/// are evaluated on every keystroke that completes no literal trigger, so
+/// this is the per-keystroke cost a regex user pays.
+fn regex_engine(buffer_chars: usize) -> ExpansionEngine {
+    let mut text = format!("[settings]\nmax_buffer_chars = {buffer_chars}\n\n");
+    for index in 0..(10_000 - 64) {
+        text.push_str(&format!(
+            "[[expansion]]\ntrigger = \":snippet{index:05}\"\nreplacement = \"value\"\n\n"
+        ));
+    }
+    for index in 0..64 {
+        // Realistic shapes: a literal prefix, captures, and a terminator.
+        text.push_str(&format!(
+            "[[expansion]]\ntrigger = ':r{index:02}(?P<n>[0-9]{{1,6}})(?P<u>kg|lb|km|mi)='\nmatch_mode = \"regex\"\nreplacement = \"{{{{capture:n}}}} {{{{capture:u}}}}\"\n\n"
+        ));
+    }
+    let mut engine = ExpansionEngine::new(
+        Config::parse(&text).expect("regex benchmark configuration should validate"),
+    )
+    .expect("benchmark engine should initialize");
+    let filler = "lorem ipsum dolor sit amet ".repeat(buffer_chars / 27 + 1);
+    engine.process(InputEvent::Text(filler));
+    engine
+}
+
+fn bench_regex_keystroke(c: &mut Criterion) {
+    let mut group = c.benchmark_group("regex_keystroke");
+    for buffer_chars in [128, 4_096] {
+        let mut engine = regex_engine(buffer_chars);
+        group.bench_function(
+            BenchmarkId::new("ordinary_type_and_backspace", buffer_chars),
+            |bench| {
+                bench.iter(|| {
+                    black_box(engine.process(InputEvent::Text("a".into())));
+                    black_box(engine.process(InputEvent::Backspace));
+                });
+            },
+        );
+        // The keystroke that completes a regex trigger, including capture
+        // extraction and rendering. A fresh engine per sample keeps the
+        // buffer state identical.
+        group.bench_function(
+            BenchmarkId::new("completing_keystroke", buffer_chars),
+            |bench| {
+                // `iter_batched_ref` keeps dropping the 10,000-snippet engine
+                // out of the timed section.
+                bench.iter_batched_ref(
+                    || {
+                        let mut engine = regex_engine(buffer_chars);
+                        engine.process(InputEvent::Text(" :r63123kg".into()));
+                        engine
+                    },
+                    |engine| {
+                        let results = engine.process(InputEvent::Text("=".into()));
+                        assert_eq!(results.len(), 1, "the regex trigger should match");
+                        black_box(results)
+                    },
+                    BatchSize::LargeInput,
+                );
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_regex_keystroke,
     bench_matcher,
     bench_long_buffer_keystroke,
     bench_matcher_construction,

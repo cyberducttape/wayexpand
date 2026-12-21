@@ -1958,18 +1958,28 @@ replacement = "sigtext"
 
     #[test]
     fn control_characters_other_than_line_breaks_and_tabs_are_never_committed() {
-        let config = Config::parse(
-            "[settings]\ncompatibility_mode = \"tracked-focus\"\n[[expansion]]\ntrigger = \":esc\"\nreplacement = \"a\\u001bb\"\n",
-        )
-        .unwrap();
-        let mut adapter = focused(IbusEngineAdapter::new(
-            ExpansionEngine::new(config).unwrap(),
-        ));
-        adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
-        adapter.set_content_type(0, 0);
-        let mut client = Client::default();
-        client.type_text(&mut adapter, ":esc");
-        assert_eq!(client.text(), ":esc");
+        // C0 (ESC, BEL), DEL and C1 (NEL, CSI): none may reach a field,
+        // and a refusal leaves the trigger untouched.
+        for escaped in ["\\u001b", "\\u0007", "\\u007f", "\\u0085", "\\u009b"] {
+            let config = Config::parse(&format!(
+                "[settings]\ncompatibility_mode = \"tracked-focus\"\n[[expansion]]\ntrigger = \":esc\"\nreplacement = \"a{escaped}b\"\n",
+            ))
+            .unwrap();
+            let mut adapter = focused(IbusEngineAdapter::new(
+                ExpansionEngine::new(config).unwrap(),
+            ));
+            adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+            adapter.set_content_type(0, 0);
+            let mut client = Client::default();
+            let actions = client.type_text(&mut adapter, ":esc");
+            assert_eq!(client.text(), ":esc", "{escaped}");
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, IbusAction::DeleteSurroundingText { .. })),
+                "{escaped} deleted the trigger"
+            );
+        }
     }
 
     #[test]
@@ -3355,6 +3365,67 @@ replacement = "Hello there"
         assert_eq!(terminal.sent, "a Sam ");
         terminal.type_text(&mut adapter, "sigs ");
         assert_eq!(terminal.sent, "a Sam sigs ");
+    }
+
+    #[test]
+    fn a_reload_while_text_is_held_never_loses_or_reorders_it() {
+        // Same configuration: the new matcher starts empty, so the trigger
+        // in progress cannot complete, but every typed character arrives.
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "a:s");
+        assert_eq!(terminal.preedit, ":s");
+        // The helper sets the compatibility mode in code; a real
+        // configuration carries it.
+        let reloaded = ENABLED.replace(
+            "[settings]\n",
+            "[settings]\ncompatibility_mode = \"tracked-focus\"\n",
+        );
+        adapter
+            .replace_config(Config::parse(&reloaded).unwrap())
+            .unwrap();
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(format!("{}{}", terminal.sent, terminal.preedit), "a:sig");
+        // Matching works again for the next trigger.
+        terminal.type_text(&mut adapter, " :sig");
+        assert!(
+            terminal.sent.ends_with(" Best, Sam!"),
+            "{:?}",
+            terminal.sent
+        );
+
+        // Terminal preedit turned off: the held text is committed before
+        // the next key, which then reaches the terminal as usual.
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, "a:s");
+        adapter
+            .replace_config(
+                Config::parse(&ENABLED.replace("ibus_terminal_preedit = true", "")).unwrap(),
+            )
+            .unwrap();
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(terminal.sent, "a:sig");
+        assert!(terminal.preedit.is_empty());
+    }
+
+    #[test]
+    fn a_field_that_turns_sensitive_releases_held_text_and_holds_nothing_more() {
+        let mut adapter = terminal_adapter(ENABLED, GNOME_TERMINAL_CAPS);
+        let mut terminal = Terminal::default();
+        terminal.type_text(&mut adapter, ":s");
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_PASSWORD, 0);
+        terminal.type_text(&mut adapter, "ig");
+        assert_eq!(terminal.sent, ":sig");
+        assert!(terminal.preedit.is_empty());
+        // Back to a terminal: holding resumes.
+        adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+        terminal.type_text(&mut adapter, " :sig");
+        assert!(
+            terminal.sent.ends_with(" Best, Sam!"),
+            "{:?}",
+            terminal.sent
+        );
     }
 
     #[test]
