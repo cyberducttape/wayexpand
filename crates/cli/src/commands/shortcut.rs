@@ -8,6 +8,9 @@
 //!   `org.gnome.settings-daemon.plugins.media-keys`, the list Settings ›
 //!   Keyboard › Custom Shortcuts edits.
 //!
+//! - Sway, Hyprland and niri: a WayExpand-owned file beside the main
+//!   configuration, included from it (see `shortcut_config.rs`).
+//!
 //! A key combination another action already uses is refused, never taken
 //! over. Other desktops get the command to bind by hand.
 
@@ -385,9 +388,13 @@ impl Keys {
     }
 }
 
+#[path = "shortcut_config.rs"]
+mod config_file;
+
 enum Desktop {
     Kde,
     Gnome,
+    ConfigFile(config_file::Compositor),
     Other(String),
 }
 
@@ -402,6 +409,12 @@ impl Desktop {
             Desktop::Kde
         } else if names.iter().any(|name| name == "gnome") {
             Desktop::Gnome
+        } else if names.iter().any(|name| name == "sway") {
+            Desktop::ConfigFile(config_file::Compositor::Sway)
+        } else if names.iter().any(|name| name == "hyprland") {
+            Desktop::ConfigFile(config_file::Compositor::Hyprland)
+        } else if names.iter().any(|name| name == "niri") {
+            Desktop::ConfigFile(config_file::Compositor::Niri)
         } else {
             Desktop::Other(desktop)
         }
@@ -411,6 +424,7 @@ impl Desktop {
         match self {
             Desktop::Kde => "KDE Plasma",
             Desktop::Gnome => "GNOME",
+            Desktop::ConfigFile(compositor) => compositor.name(),
             Desktop::Other(name) if !name.is_empty() => name,
             Desktop::Other(_) => "this desktop",
         }
@@ -431,6 +445,7 @@ impl Desktop {
         match self {
             Desktop::Kde => kde::current(),
             Desktop::Gnome => gnome::current(),
+            Desktop::ConfigFile(compositor) => config_file::current(*compositor),
             Desktop::Other(_) => Ok(None),
         }
     }
@@ -439,6 +454,7 @@ impl Desktop {
         match self {
             Desktop::Kde => kde::set(keys),
             Desktop::Gnome => gnome::set(keys),
+            Desktop::ConfigFile(compositor) => config_file::set(*compositor, keys),
             Desktop::Other(_) => unreachable!("checked by supported()"),
         }
     }
@@ -447,6 +463,7 @@ impl Desktop {
         match self {
             Desktop::Kde => kde::remove(),
             Desktop::Gnome => gnome::remove(),
+            Desktop::ConfigFile(compositor) => config_file::remove(*compositor),
             Desktop::Other(_) => unreachable!("checked by supported()"),
         }
     }

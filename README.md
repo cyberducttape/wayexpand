@@ -21,7 +21,7 @@ local, offline, no account, no telemetry.
   *Test in a real application* step is what checks typing into your apps.
 - **Quick-insert picker.** Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd> +
   <kbd>Space</kbd> (set up by the first-run guide or `wayexpand shortcut set`
-  on KDE Plasma and GNOME), type a few letters, and press Enter. No trigger to
+  on KDE Plasma, GNOME, Sway, Hyprland and niri), type a few letters, and press Enter. No trigger to
   remember. Today Enter usually copies the snippet for you to paste: the
   picker types it directly only on a route that can guarantee the right
   window, and none of the standard routes can yet. The footer always says which.
@@ -222,7 +222,7 @@ organization policy allows copying.
 4. **Open snippets from any app** (optional) — the guide's collapsed
    *Open snippets from any app* section gives the Quick Picker a shortcut, <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd> unless
    that is taken. From a terminal: `wayexpand shortcut set [KEYS]`. On desktops
-   other than KDE Plasma and GNOME, bind `wayexpand-gui --picker` in the
+   other than KDE Plasma, GNOME, Sway, Hyprland and niri, bind `wayexpand-gui --picker` in the
    keyboard settings. Scripts can insert directly with `wayexpand insert ';sig'`.
 
 *Troubleshooting details* under the steps holds the route, permission and
