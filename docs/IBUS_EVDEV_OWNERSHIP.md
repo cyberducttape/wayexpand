@@ -57,6 +57,17 @@ re-acquired the lock. Resets now carry a single-use challenge, issued by
 the daemon to the verified holder. Issuing a new challenge invalidates
 every earlier one, so a reset can never be replayed across acquisitions.
 
+Revision 11 (WE-1217-05, still open): GNOME's key path was read from
+GNOME Shell 50's own `InputMethod` (shipped inside `libshell-51.so`). The
+shell creates one IBus input context for every application and forwards
+each key to it from `vfunc_filter_key_event`, in event order, with the
+compositor's timestamp available on the event. That makes a GNOME-only
+boundary possible: the WayExpand Shell extension puts a marker into that
+one ordered stream just before the first key stamped after the release.
+"Candidate: shell-side boundary marker (GNOME)" lists what it rests on and
+the experiments that must pass before it is accepted. Nothing is
+implemented; the handoff stays off.
+
 Revision 10 (WE-1217-05): the production state machines exist
 (`wayexpand_core::ownership`, not connected), and they show a gap no
 revision closed. IBus receives keys over D-Bus and the release over the
@@ -774,6 +785,77 @@ examined:
 | A round trip through the application (for example a surrounding-text request) | The application reads keys from its Wayland connection and the request from D-Bus; nothing orders the two. |
 | The next focus change after the release | Focus events and keys share the engine's connection, and ibus-daemon forwards only the focused context's keys, so this looked sound. But a focus event already queued before the release (a tab switch inside the leased window, which keeps the lease) can be handled after it, and re-arms IBus just before lease keys queued behind it. It also leaves IBus idle after the common "leave the terminal" path until a second focus change. |
 | The keys the daemon matched, sent with the release, aligned against what IBus receives | IBus receives a subsequence of the physical keys (compositor shortcuts never reach it), and keys pressed before the offer can arrive after it, so no start point is shared; the list is unbounded while renewals continue and is itself sensitive. |
+
+#### Candidate: shell-side boundary marker (GNOME)
+
+What GNOME Shell 50 does (read from the `InputMethod` class compiled into
+`/usr/lib64/gnome-shell/libshell-51.so` on Fedora 45, GNOME 50):
+
+- The shell creates **one** IBus input context
+  (`this._ibus.create_input_context_async(...)`) and uses it for every
+  focused text field. Applications speak text-input-v3 to Mutter; they
+  never send keys to ibus-daemon.
+- Mutter hands each key for a focused text field to
+  `vfunc_filter_key_event(event)` **before** the application sees it, and
+  the shell forwards it with `this._context.process_key_event_async(keysym,
+  keycode, state, ...)`. Keys reach IBus in the order Mutter dispatches
+  them, over one D-Bus connection.
+- The event carries its compositor timestamp (`event.get_time_us()`,
+  `CLOCK_MONOTONIC` from libinput); the shell does not pass it on to IBus.
+
+So on GNOME the key stream into IBus has a single producer, and that
+producer sees each key's time. The boundary IBus lacks can be made there:
+
+1. The release from the daemon carries the end of the held interval `E`
+   (already in the protocol for rule 4), converted from the daemon's
+   evdev clock to `CLOCK_MONOTONIC` by the daemon (it can read both clocks
+   at once).
+2. The WayExpand Shell extension wraps the forwarding step. After a
+   release, before forwarding the **first key whose timestamp is after
+   `E`**, it sends a boundary marker for the epoch on the same context
+   (for example a `ProcessKeyEvent` with a reserved keysym the engine
+   consumes and never passes on).
+3. The engine leaves Revoking only on that marker (with the release, as
+   now). Every key forwarded before the marker is passed through
+   unmatched.
+
+Because Mutter dispatches keys in order and the marker goes through the
+same context and connection, every key stamped up to `E` is ahead of the
+marker in the engine's queue, however long the shell, ibus-daemon or the
+engine stalls. No timer is involved: if the user types nothing after the
+release, no marker is needed yet, and IBus matches from the first new key
+on. Keys stamped inside the lease are never matched by IBus, which is G1;
+a key pressed after `E` but dispatched before the marker is only passed
+through, which loses at most a match, never doubles one.
+
+What it rests on, each to be confirmed before acceptance:
+
+- **Mutter's order.** Keys from different keyboards are merged by libinput
+  and Mutter; the rule needs them dispatched in timestamp order, or the
+  marker must wait for a key later than `E` from every keyboard that had
+  lease keys. Check Mutter's libinput dispatch.
+- **Hooking the shell.** `vfunc_filter_key_event` is a GObject virtual
+  method of the shell's own instance (`Main.inputMethod`); an extension
+  cannot override a vfunc on an existing instance, but it can shadow the
+  context's `process_key_event_async` in JavaScript. The context is
+  recreated when ibus-daemon restarts, so the wrapper must be reapplied,
+  and the engine must refuse to resume while it is missing (fail closed).
+  Confirm in a nested GNOME Shell (`scripts/test-gnome-e2e.sh`).
+- **ibus-daemon's order.** ibus-daemon must forward one context's
+  `ProcessKeyEvent` calls to the engine in the order received, and the
+  WayExpand engine handles them one at a time in arrival order (it does so
+  under `&mut self` today; confirm zbus dispatch does not reorder).
+- **Other front ends.** KDE and wlroots desktops run IBus behind other
+  front ends; this candidate covers GNOME only, which fits "start with
+  explicitly selected terminals on one desktop".
+
+Experiments, in a private nested session: stop the engine (`SIGSTOP`)
+during a lease, type a trigger, release, resume, and check that IBus does
+not match it; the same with gnome-shell stopped instead; two keyboards
+typing across `E`; ibus-daemon restarted during a lease. The simulation
+must model the marker (and a missing wrapper) and turn
+`a_delayed_ibus_key_can_still_be_matched_twice` into a passing
+"never matched twice" test before any rule is accepted.
 
 Directions still open:
 
