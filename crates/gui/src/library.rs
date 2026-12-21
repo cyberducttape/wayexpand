@@ -216,6 +216,7 @@ mod tests {
         tags: &[&str],
     ) -> ExpansionConfig {
         ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: trigger.into(),
             replacement: "never searched".into(),

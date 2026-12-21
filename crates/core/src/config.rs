@@ -232,6 +232,8 @@ pub enum SettingKey {
     TerminalPasteAllowClipboardLoss,
     TerminalPasteAllowMultilineTyping,
     RefusalNotifications,
+    IbusTerminalPreedit,
+    DisabledGroups,
 }
 
 impl SettingKey {
@@ -256,6 +258,8 @@ impl SettingKey {
             Self::TerminalPasteAllowClipboardLoss => "terminal_paste_allow_clipboard_loss",
             Self::TerminalPasteAllowMultilineTyping => "terminal_paste_allow_multiline_typing",
             Self::RefusalNotifications => "refusal_notifications",
+            Self::IbusTerminalPreedit => "ibus_terminal_preedit",
+            Self::DisabledGroups => "disabled_groups",
         }
     }
 }
@@ -467,6 +471,19 @@ pub struct Settings {
     /// when on.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub refusal_notifications: bool,
+    /// Let the IBus engine expand in terminal fields, which report no
+    /// surrounding text. A possible trigger is held as preedit (shown at the
+    /// cursor but not yet sent to the terminal) and then committed either as
+    /// the replacement or unchanged, so nothing is ever deleted. Experimental
+    /// and off by default: held characters are drawn even at a password
+    /// prompt that does not echo. Replacements with line breaks or tabs also
+    /// need `terminal_paste_allow_multiline_typing`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ibus_terminal_preedit: bool,
+    /// Snippet groups that are switched off: their snippets keep their own
+    /// `enabled` state but do not expand. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disabled_groups: Vec<String>,
 }
 
 /// When replacements in terminal apps are pasted rather than typed.
@@ -617,6 +634,11 @@ pub enum MatchMode {
     #[default]
     Immediate,
     WordBoundary,
+    /// `trigger` is a regular expression matched against the end of what
+    /// was typed; its named groups are available as `{{capture:NAME}}`.
+    /// Fires as soon as it matches, when no literal trigger completes on
+    /// the same keystroke.
+    Regex,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -664,6 +686,8 @@ impl Default for Settings {
             terminal_paste_allow_clipboard_loss: false,
             terminal_paste_allow_multiline_typing: false,
             refusal_notifications: true,
+            ibus_terminal_preedit: false,
+            disabled_groups: Vec::new(),
         }
     }
 }
@@ -801,6 +825,11 @@ pub struct ExpansionConfig {
     pub tags: Vec<String>,
     #[serde(default)]
     pub category: String,
+    /// Snippet group, switched on and off as a whole with
+    /// `settings.disabled_groups` (`wayexpand group`). Empty means no group:
+    /// always on.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     /// App filters. Bare values are exact normalized desktop app IDs.
     /// Explicit operators are `app_id_exact:...`, `app_id_glob:...`, and
     /// `title_contains:...`; only the first is a security-strength match.
@@ -848,6 +877,11 @@ impl ExpansionDelivery {
 }
 
 impl ExpansionConfig {
+    /// Whether `trigger` is a regular expression rather than literal text.
+    pub fn is_regex(&self) -> bool {
+        self.match_mode == MatchMode::Regex
+    }
+
     /// Whether this entry is enabled for passive keyboard matching.
     pub fn is_keyboard_matchable(&self) -> bool {
         self.enabled && self.delivery == ExpansionDelivery::Insert
@@ -1073,6 +1107,8 @@ pub struct ValidatedConfig {
     pub(crate) snippets: Arc<crate::SnippetLibrary>,
     pub(crate) undo_chord: Option<KeyChord>,
     pub(crate) hotkeys: HashMap<KeyChord, usize>,
+    /// Compiled regex triggers; `None` when the configuration has none.
+    pub(crate) regex_triggers: Option<Arc<crate::regex_trigger::RegexTriggers>>,
 }
 
 #[derive(Clone)]
@@ -1094,6 +1130,7 @@ pub(crate) struct ValidatedMetadata {
     pub(crate) template_dependencies: Vec<crate::TemplateDependencyMetadata>,
     pub(crate) undo_chord: Option<KeyChord>,
     pub(crate) hotkeys: HashMap<KeyChord, usize>,
+    pub(crate) regex_triggers: Vec<(usize, regex::Regex)>,
 }
 
 impl ValidatedConfig {
@@ -1195,12 +1232,47 @@ impl Config {
     /// `{{snippet:TRIGGER}}`. Command-backed and disabled snippets are not
     /// includable. Each snippet's replacement is stored once and shared by
     /// its trigger and every alias.
+    /// Whether snippets in `group` may expand: the empty group always may,
+    /// a named one unless `settings.disabled_groups` lists it.
+    pub fn group_enabled(&self, group: &str) -> bool {
+        group.is_empty()
+            || !self
+                .settings
+                .disabled_groups
+                .iter()
+                .any(|name| name == group)
+    }
+
+    /// Whether the passive matcher considers `expansion`: enabled, inserted
+    /// rather than generate-only, and in a group that is switched on.
+    pub fn expansion_is_active(&self, expansion: &ExpansionConfig) -> bool {
+        expansion.is_keyboard_matchable() && self.group_enabled(&expansion.group)
+    }
+
+    /// Named groups in first-use order, with their snippet count.
+    pub fn groups(&self) -> Vec<(String, usize)> {
+        let mut groups: Vec<(String, usize)> = Vec::new();
+        for expansion in &self.expansion {
+            if expansion.group.is_empty() {
+                continue;
+            }
+            match groups.iter_mut().find(|(name, _)| *name == expansion.group) {
+                Some((_, count)) => *count += 1,
+                None => groups.push((expansion.group.clone(), 1)),
+            }
+        }
+        groups
+    }
+
     pub fn includable_snippets(&self) -> std::sync::Arc<crate::SnippetLibrary> {
         let mut snippets = HashMap::new();
         for expansion in self.expansion.iter().filter(|expansion| {
             // Form snippets are not includable: their fields could
             // only be filled by the form of the snippet that owns them.
-            expansion.is_keyboard_matchable()
+            // A regex trigger has no literal name to include it by, and
+            // its captures exist only when it matched.
+            self.expansion_is_active(expansion)
+                && !expansion.is_regex()
                 && expansion.command.is_none()
                 && crate::form_fields(&expansion.replacement).is_ok_and(|fields| fields.is_empty())
         }) {

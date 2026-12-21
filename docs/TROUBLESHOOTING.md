@@ -739,8 +739,10 @@ river has no window tracking; app filters fail closed (never match) there.
 #### WX-WAYFIRE-IM-001
 
 Wayfire turns input-method-v2 off by default, so the recommended route is
-unavailable. Add this to `wayfire.ini` and restart Wayfire (the protocol is
-set up only at startup), then run `wayexpand setup --check`:
+unavailable. Run `wayexpand setup` in a terminal and accept its offer to
+add the setting (it backs up `wayfire.ini` first, and refuses a symlinked
+file), or add it yourself. Restart Wayfire (the protocol is set up only at
+startup), then run `wayexpand setup` again:
 
 ```ini
 [workarounds]
@@ -753,7 +755,8 @@ With `keep_last_toplevel_activated` on, Wayfire's default, a launcher or
 other layer-shell surface with keyboard focus leaves the window under it
 activated. WayExpand cannot tell that you are typing in the launcher, so
 snippets filtered to that window can expand there. Turn it off in
-`wayfire.ini`; Wayfire applies the change without a restart:
+`wayfire.ini` (`wayexpand setup` offers to); Wayfire applies the change
+without a restart:
 
 ```ini
 [workarounds]
@@ -768,6 +771,29 @@ input-method service starts or restarts, the field that already had focus
 is not connected, so typing there is not seen. Click another window and
 back (or another field), and expansion works again. Logging in starts the
 service before any field has focus, so this does not happen at login.
+
+### Another input method holds the seat (Fcitx5, Omarchy)
+
+On wlroots compositors and niri, only one client can hold the
+input-method interface for a seat. If Fcitx5, IBus, or an on-screen keyboard
+already holds it, the compositor withdraws WayExpand's grab: the daemon keeps
+retrying, `wayexpand status` shows `input_last_disconnect_reason=input_method_unavailable`,
+and `wayexpand why` reports `WX-IM-TAKEN-001`.
+
+Omarchy (Hyprland under uwsm) sets Fcitx5's environment variables in
+`~/.config/environment.d/fcitx.conf`. If Fcitx5 is running there, choose one:
+
+- Stop Fcitx5 and keep it from starting, if you do not use it, then
+  `systemctl --user restart wayexpand.service`.
+- Keep Fcitx5 and use the evdev route instead:
+  `wayexpand setup --mode maximum` (read
+  [BACKENDS_SENSITIVE_FIELDS.md](BACKENDS_SENSITIVE_FIELDS.md) first).
+
+Omarchy expects your own autostart entries in `~/.config/hypr/autostart.conf`,
+in the form `exec-once = uwsm-app -- <command>`. WayExpand itself runs as a
+systemd user service, so it does not need an entry there. Omarchy has not been
+tested with WayExpand; this section is based on Omarchy's shipped
+configuration.
 
 ### GNOME
 

@@ -140,11 +140,11 @@ done
 
 # Package managers should surface the normal GNOME integration dependencies,
 # while retaining them as recommendations so non-IBus routes remain usable.
-grep -q -E '^Recommends:.*ibus|^    ibus,$' "$project_dir/debian/control" || {
+grep -q -E '^Recommends:.*ibus|^    ibus,?$' "$project_dir/debian/control" || {
     printf '%s\n' 'Debian package should recommend IBus for GNOME integration' >&2
     exit 1
 }
-grep -q -E '^Recommends:.*pkexec|^    pkexec$' "$project_dir/debian/control" || {
+grep -q -E '^Recommends:.*pkexec|^    pkexec,?$' "$project_dir/debian/control" || {
     printf '%s\n' 'Debian package should recommend PolicyKit authorization support' >&2
     exit 1
 }

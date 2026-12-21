@@ -53,6 +53,27 @@ safe to recommend for everyday desktop use.
 - [ ] Test GTK, Electron, Firefox, Chromium, terminals, password fields, focus
       changes, and compositor/session restart.
 - [ ] Document whether the result is certified, experimental, or unsupported.
+- [x] Terminal expansion through IBus alone, instead of the refused
+      IBus+evdev handoff: opt-in `ibus_terminal_preedit` holds a possible
+      trigger as preedit in terminal-purpose fields and commits the
+      replacement, so nothing is deleted (see BACKENDS.md, "IBus in
+      terminals"). The `gnome-e2e` VTE cases check it through GTK's IBus
+      module and GNOME's input method. The stand-in probe engine showed why
+      deleting does not work there: forwarded BackSpaces were lost through
+      GTK's IBus module, reordered with `CommitText` through GNOME's input
+      method, and forwarded keys ignore the Shift state, so a replacement
+      cannot be typed as keys either.
+- [x] Held preedit is committed, not dropped, when focus moves, the client
+      resets, or the user switches input source: `scripts/test-ibus-e2e.sh`
+      checks each against a real ibus-daemon. Unit tests cover a config
+      reload and a field turning sensitive while text is held.
+- [ ] Confirm terminal preedit on other GNOME Shell versions (CI's Ubuntu
+      jobs lack the VTE introspection data), in non-VTE terminals, and in a
+      physical session. Not covered: ibus-daemon exiting while text is held.
+- [ ] The IBus+evdev ownership handoff (draft #339) stays disabled
+      (`EVDEV_FALLBACK_HANDOFF_ENABLED = false`); terminal preedit closes the
+      gap it was meant to fill. Revisit only for a front end where preedit
+      cannot work, after the draft's open questions are decided.
 
 ### 3. Sway and Hyprland certification
 
@@ -96,9 +117,12 @@ safe to recommend for everyday desktop use.
       `E2E_HEADLESS=1` needs no GPU or Wayland session, so it could run in CI.
 - [x] input-method-v2 with key pass-through on its own virtual keyboard,
       recommended by setup.
-- [ ] Keyboard layout source for raw evdev capture. niri's IPC reports only
-      layout names and the active index, so this needs the Sway approach:
-      the compositor's `wl_keyboard` keymap, matched by layout names.
+- [x] Keyboard layout source for raw evdev capture: niri's IPC layout names
+      and active index, paired with the compositor's `wl_keyboard` keymap
+      whose layout names match (the Sway approach). Unit-tested only.
+- [ ] Run evdev capture on niri with US and German layouts and a runtime
+      layout switch (nested `scripts/test-niri-e2e.sh` or a physical
+      session).
 - [ ] Certify on a physical niri desktop with real applications.
 
 ### 3c. labwc and Wayfire support
@@ -141,7 +165,9 @@ safe to recommend for everyday desktop use.
       Cinnamon, MATE) and record the result.
 - [ ] Exercise real evdev capture with XTest output on a physical X11
       desktop.
-- [ ] An X11 clipboard source for `{clipboard}`, which now fails closed.
+- [x] An X11 clipboard source for `{clipboard}`: the daemon reads the
+      `CLIPBOARD` selection (with `INCR`); headless Xvfb scenarios cover a
+      read, an incremental transfer and an empty clipboard.
 
 ### 4. Keyboard-layout and input correctness
 
@@ -491,6 +517,74 @@ Still open:
 - [ ] Extend evdev keyboard-layout providers beyond KDE/KWin and certify layout
       switching, modifiers, Unicode, and active-application policy on real desktops.
 - [ ] Real external IME/preedit cooperation (see section 6).
+
+Ideas from a comparison with SnipExpand (2026-12-18). Each is checked
+against the current code; design them independently rather than porting.
+
+- [ ] **Application tests in disposable VMs.** QEMU/KVM images (Ubuntu and
+      Fedora GNOME, KDE Plasma, Hyprland, Sway, COSMIC) that install the real
+      packages and check exact UTF-8 output, multiline text, cursor placement,
+      undo, reloads and repeated expansions in Firefox, Chromium, an editor
+      and a terminal editor. The current harnesses test protocols with test
+      clients, not the applications people use. A release could require a
+      passing run for its exact commit.
+- [ ] **Fcitx5 bridge lifecycle.** WayExpand already talks to a Fcitx5
+      direct-commit bridge (`crates/backend-libei/src/fcitx5.rs`), but the
+      user must install the bridge separately, and only the libei route uses
+      it. Detect Fcitx5, check that a compatible bridge is loaded, report it
+      in setup, and make it usable from every output route under the same
+      focus and replacement checks. This does not change GNOME's IBus limits.
+      Detection and reporting are done (`wayexpand doctor`, text and JSON);
+      using the bridge from the other output routes remains.
+- [ ] **Persistent Unicode keymaps.** Build the virtual-keyboard keymaps for
+      the library's characters when a configuration loads, instead of
+      checking or uploading one during an expansion. Benchmarked on
+      2026-12-19 and deferred: building a generated keymap takes under
+      0.1 ms, and libxkbcommon compiles one in about 1 ms whatever its size
+      (0.97 ms for 10 characters, 1.23 ms for 230), so an upload costs
+      about 2 ms (compositor and client), less than one paced keystroke
+      (12 ms). Revisit only if a client is shown to mishandle keymap
+      changes during output.
+- [ ] **Keys typed during an expansion (evdev only).** Holding back and
+      replaying physical keys with `EVIOCGRAB` while text is inserted. Only
+      as an explicit opt-in, with bounded queues, focus fencing, timeout
+      recovery and fault-injection tests: a grab can leave a keyboard
+      unresponsive, modifiers stuck, or replay keys into the wrong window.
+      The input-method routes stay preferred.
+- [ ] **Regex triggers with named captures** (for example
+      `;ssh:(?P<host>...)` → `ssh {{capture:host}}`). `MatchMode` has only
+      `Immediate` and `WordBoundary`. Keep the trie for literal triggers and
+      add a separate, bounded regex path with explicit precedence, capture
+      validation and refusal of ambiguous matches.
+- [ ] **Snippet groups** that can be switched on and off independently of
+      the active profile (`wayexpand group list/enable/disable/toggle`),
+      fitting the pack catalog.
+- [ ] **Coding-agent skill and editor schemas.** An installed `SKILL.md`
+      that teaches agents to create, validate, import and diagnose snippets
+      without injecting text or running commands, and JSON schemas for TOML
+      completion in editors (beyond `wayexpand schema`).
+- [x] **Espanso Hub packages** (`wayexpand pack inspect|install
+      espanso:<name>`) through the existing strict Espanso importer and pack
+      validation. Of the 201 packages in the hub at the time, 124 convert
+      (93 without leaving anything out); the rest need scripts, shell
+      commands, the clipboard or forms with dynamic variables, or exceed the
+      10,000-snippet or size limits.
+- [x] **Espanso Hub compatibility in search results.** Search shows kept
+      and left-out counts and the main reasons, computed once per hub copy.
+      Of the 192 packages a hub copy holds (9 of 201 exceed the download
+      limits), 128 convert, 93 fully.
+- [ ] **Time zones in date variables** (`{{date:%H:%M|tz=UTC}}`, IANA
+      names). Date variables use local time only today.
+- [ ] **Omarchy integration.** Diagnosis is in: when another input method
+      such as Omarchy's Fcitx5 holds the seat, the daemon records
+      `input_method_unavailable` and `wayexpand why` reports
+      `WX-IM-TAKEN-001`, and TROUBLESHOOTING.md covers Omarchy. Still to do:
+      a test on a real Omarchy install.
+
+Keep, where SnipExpand differs: app exclusions fail closed when the focused
+application is unknown (SnipExpand allows the expansion), capture stays
+multi-backend rather than global evdev, and organization policy, signed
+packs, the action broker and output-uncertainty recovery stay.
 
 ## Maintainability
 

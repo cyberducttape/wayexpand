@@ -402,8 +402,10 @@ and PIN fields are refused.
   NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"` to its config. A
   launcher or other layer surface with keyboard focus, and the overview,
   report no window, so app filters fail closed there.
-- ⏳ evdev capture is not offered: WayExpand has no niri keyboard layout
-  source yet, so raw keys could not be translated
+- ⏳ evdev capture is available as an explicit fallback (`wayexpand setup
+  --backend evdev`), with the layout read from niri's IPC and the keymap
+  niri sends over Wayland. It has not been tested on a real niri session;
+  keys fail closed when the two do not agree.
 
 ---
 
@@ -430,9 +432,11 @@ and PIN fields are refused.
 
 ### Wayfire — experimental
 
-Wayfire turns input-method-v2 off by default. Turn it on, and have
-launchers take focus away from the window underneath, in `wayfire.ini`,
-then restart Wayfire:
+Wayfire turns input-method-v2 off by default. Run `wayexpand setup` in a
+terminal: it shows the two settings below and, if you agree, adds them to
+the `wayfire.ini` Wayfire loaded (after backing it up to `wayfire.ini.bak`).
+Then restart Wayfire and run `wayexpand setup` again. To make the change
+yourself, put this in `wayfire.ini` and restart Wayfire:
 
 ```ini
 [workarounds]
@@ -492,7 +496,8 @@ sure your display manager exports those values or run
 `systemctl --user import-environment DISPLAY XAUTHORITY` from your session
 startup. Setup only offers the XTest route after it can reach the X server,
 verify XTEST/XKEYBOARD and the complete active XKB symbol map, and find the
-EWMH active-window property. `{clipboard}` is not available on X11.
+EWMH active-window property. `{clipboard}` reads the X11 `CLIPBOARD`
+selection.
 Neither route has been tested on a physical X11 desktop yet.
 
 ---

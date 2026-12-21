@@ -68,6 +68,54 @@ daemon's assurance gate when they connect: they erase only with the user's
 a refusal leaves the text untouched. See "Insertion guarantees" in
 [SECURITY.md](../SECURITY.md#insertion-guarantees).
 
+### IBus in terminals (experimental)
+
+Terminals such as Ptyxis and GNOME Terminal (VTE) give IBus no text before
+the cursor, so the IBus engine normally refuses to replace there. With
+
+```toml
+[settings]
+ibus_terminal_preedit = true
+```
+
+the engine expands in fields that report the terminal input purpose. A
+possible trigger is held as preedit, drawn at the cursor but not yet sent to
+the terminal, and then committed either as the replacement or unchanged. The
+trigger never reaches the terminal, so nothing has to be deleted. Any key the
+engine cannot account for (Enter, Tab, arrows, shortcuts) first releases the
+held text unchanged, and BackSpace edits the held text. At a reset or focus
+change the engine forgets the held text, and ibus-daemon commits it, because
+it was sent as commit-on-focus-out preedit. `scripts/test-ibus-e2e.sh` checks
+this against a real ibus-daemon with a client that never commits preedit
+itself, at FocusOut, at Reset, and when the input source is switched to
+another IBus engine mid-trigger (verified with IBus 1.5.35 and CI's Ubuntu
+IBus). Unit tests cover a configuration reload and a field turning into a
+password field while text is held: the held text is committed before the
+next key, in order. Not covered: ibus-daemon exiting while text is held,
+where what happens to the client's preedit depends on the toolkit.
+
+Limits:
+
+- Held characters are drawn even at a password prompt that does not echo
+  (for example `sudo`), at most the length of your longest trigger.
+- Command snippets and snippets that place the cursor are refused in
+  terminals. Replacements containing line breaks or tabs are refused unless
+  `terminal_paste_allow_multiline_typing = true`, because Enter can run a
+  shell line. That setting covers only line breaks and tabs: a replacement
+  with any other control character (such as Escape) is refused on every
+  route, IBus included.
+- Regex triggers never expand in terminal fields. Only literal-trigger
+  prefixes are held, so the text a regex matches has already reached the
+  terminal and cannot be replaced; it is left as typed.
+- Only fields that report the terminal purpose are affected; other fields
+  keep the surrounding-text check.
+
+The GNOME acceptance test (`scripts/test-gnome-e2e.sh`, VTE cases) checks it
+through GTK's IBus module and through GNOME's own input method. An engine
+that instead deleted the trigger with forwarded BackSpace keys lost the keys
+through GTK's IBus module and had them reordered with the commit through
+GNOME's input method, which is why this mode holds text instead.
+
 ## libei and the RemoteDesktop portal
 
 This is the preferred cross-desktop direction. The portal creates a user-
@@ -129,7 +177,9 @@ verifies the exact UTF-8 suffix at the input context cursor and performs the
 delete/commit through Fcitx5; when surrounding text is unavailable it may use
 only its short-lived, input-context-bound fallback permit. WayExpand does not
 start, install, or compile the bridge, and silently keeps the ordinary libei
-route when no bridge is present.
+route when no bridge is present. `wayexpand doctor` reports whether Fcitx5 is
+running, whether a compatible bridge answers, and whether the current setting
+and output route actually use it.
 
 Bridge refusals for selections, mismatches, password fields, sensitive hints,
 unknown statuses, and transport failures are fail-closed. In particular,
@@ -761,8 +811,26 @@ layout names equal its own, in its reported active group. Virtual keyboards,
 including WayExpand's output keyboard, upload unnamed generated keymaps and are
 never used. A keyboard whose keymap has not been received yet (for example,
 one not typed on since the daemon started) fails closed until the compositor
-sends it, and a keymap change that keeps the same layout names applies once
-the compositor re-sends that keyboard's keymap.
+sends it. Layout names do not identify a keymap: keyboards can share them
+while their XKB options differ. When two different keymaps arrive under the
+same names, nothing says which keyboard uses which, so every keyboard with
+those names fails closed until Sway reports an `xkb_keymap` change (the most
+recent keymap is then trusted again) or the Wayland connection is
+re-established. Until the second keymap has been received, keyboards sharing
+layout names are assumed to share the keymap. Keymaps and the device list
+(`GET_SEATS`) come from the one Wayland seat chosen by the shared seat
+selection (`WAYEXPAND_SEAT`, as for capture and output); with several seats
+and none identifiable there is no snapshot. While the IPC input subscription
+is down there is no snapshot either, since a layout switch could go unseen.
+
+niri works the same way with one keymap for the seat: its event stream
+reports the layout names and active index (`KeyboardLayoutsChanged`,
+`KeyboardLayoutSwitched`), and the keymap niri sends to `wl_keyboard` whose
+layout names are exactly those is used at that index. Until niri reports its
+layouts, after a malformed report or an index outside the names, while the
+IPC connection is down, and when no received keymap has niri's names, there
+is no snapshot and keys fail closed. This is unit-tested only; it has not
+been run against a real niri session.
 
 Other Wayland compositors do not yet have a live layout provider. Their evdev
 route remains unavailable by default. An operator who has verified that every

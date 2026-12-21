@@ -9,7 +9,11 @@
 mod display;
 
 pub use display::wayland_display_server_pid;
-use std::{cell::OnceCell, env, fs, path::PathBuf};
+use std::{
+    cell::OnceCell,
+    env, fs,
+    path::{Path, PathBuf},
+};
 use wayexpand_backend_cosmic_window::CosmicWindowTracker;
 use wayexpand_backend_gnome_window::GnomeWindowTracker;
 use wayexpand_backend_ipc_window::{HyprlandWindowTracker, NiriWindowTracker, SwayWindowTracker};
@@ -183,7 +187,7 @@ impl Compositor {
     pub fn has_keyboard_layout_provider(self) -> bool {
         matches!(
             self,
-            Self::KdePlasma | Self::Sway | Self::Hyprland | Self::Gnome | Self::X11
+            Self::KdePlasma | Self::Sway | Self::Hyprland | Self::Niri | Self::Gnome | Self::X11
         )
     }
 
@@ -205,12 +209,20 @@ impl Compositor {
             display_pid,
         );
         let labwc_valid = labwc == LabwcEndpoint::OwnsDisplay;
+        // A reachable IPC socket proves a compositor runs, not that it serves
+        // this display: a nested session can inherit its parent's. Refuse an
+        // endpoint whose server is known to differ from the display's.
+        let foreign = |socket: Option<&Path>| {
+            endpoint_is_foreign(display_pid(), socket.and_then(display::socket_server_pid))
+        };
         let miracle_socket = env::var_os("MIRACLESOCK").map(PathBuf::from);
         let miracle_valid = miracle_socket
             .as_deref()
-            .is_some_and(|socket| SwayWindowTracker::probe_at(socket).is_ok());
+            .is_some_and(|socket| SwayWindowTracker::probe_at(socket).is_ok())
+            && !foreign(miracle_socket.as_deref());
         let hyprland_valid = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-            && WindowTrackerKind::Hyprland.probe().is_ok();
+            && WindowTrackerKind::Hyprland.probe().is_ok()
+            && !foreign(HyprlandWindowTracker::request_socket().as_deref());
         let sway_socket = env::var_os("SWAYSOCK").map(PathBuf::from);
         let sway_is_miracle_alias = match (&sway_socket, &miracle_socket) {
             (Some(sway), Some(miracle)) => sway == miracle,
@@ -218,9 +230,12 @@ impl Compositor {
         };
         let sway_valid = !sway_is_miracle_alias
             && sway_socket.is_some()
-            && WindowTrackerKind::Sway.probe().is_ok();
-        let niri_valid =
-            env::var_os("NIRI_SOCKET").is_some() && WindowTrackerKind::Niri.probe().is_ok();
+            && WindowTrackerKind::Sway.probe().is_ok()
+            && !foreign(sway_socket.as_deref());
+        let niri_socket = env::var_os("NIRI_SOCKET").map(PathBuf::from);
+        let niri_valid = niri_socket.is_some()
+            && WindowTrackerKind::Niri.probe().is_ok()
+            && !foreign(niri_socket.as_deref());
         let desktop = Self::detect_from(|name| match name {
             // Resolve desktop metadata separately from IPC variables. A
             // nested compositor can inherit a live, reachable socket from
@@ -269,6 +284,24 @@ impl Compositor {
                 )
             }
             Self::Unknown => SessionResolution::Unverified,
+            // A desktop label can be inherited too. Where the compositor's
+            // bus name and the display both name a process, they must agree.
+            Self::Gnome
+                if endpoint_is_foreign(
+                    display_pid(),
+                    display::bus_name_owner_pid("org.gnome.Shell"),
+                ) =>
+            {
+                SessionResolution::Unverified
+            }
+            Self::KdePlasma
+                if endpoint_is_foreign(
+                    display_pid(),
+                    display::bus_name_owner_pid("org.kde.KWin"),
+                ) =>
+            {
+                SessionResolution::Unverified
+            }
             compositor => SessionResolution::Resolved(compositor),
         }
     }
@@ -420,6 +453,16 @@ pub fn names_no_compositor(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> 
 
 /// The session-bus compositor that serves `display`, if exactly one does.
 /// The bus is asked only once the display's owner is known.
+/// Whether an endpoint is known to belong to another compositor than the one
+/// serving this display. Unknown on either side is not evidence either way,
+/// so the caller's other checks decide.
+fn endpoint_is_foreign(display: Option<u32>, owner: Option<u32>) -> bool {
+    match (display, owner) {
+        (Some(display), Some(owner)) => !display::served_by(display, owner, display::parent_pid),
+        _ => false,
+    }
+}
+
 fn resolve_from_bus_owners(
     display: Option<u32>,
     kwin: impl FnOnce() -> Option<u32>,
@@ -428,7 +471,10 @@ fn resolve_from_bus_owners(
     let Some(display) = display else {
         return SessionResolution::Unverified;
     };
-    match (kwin() == Some(display), shell() == Some(display)) {
+    let serves = |owner: Option<u32>| {
+        owner.is_some_and(|owner| display::served_by(display, owner, display::parent_pid))
+    };
+    match (serves(kwin()), serves(shell())) {
         (true, false) => SessionResolution::Resolved(Compositor::KdePlasma),
         (false, true) => SessionResolution::Resolved(Compositor::Gnome),
         (false, false) => SessionResolution::MissingMetadata,
@@ -556,7 +602,7 @@ mod tests {
             );
         }
         assert!(Compositor::Sway.has_keyboard_layout_provider());
-        assert!(!Compositor::Niri.has_keyboard_layout_provider());
+        assert!(Compositor::Niri.has_keyboard_layout_provider());
         assert_eq!(
             Compositor::unique_endpoint([Compositor::Hyprland]),
             Some(Compositor::Hyprland)
@@ -658,6 +704,25 @@ mod tests {
         assert_eq!(
             resolve_from_bus_owners(None, || panic!("not asked"), || panic!("not asked")),
             Unverified
+        );
+    }
+
+    #[test]
+    fn an_endpoint_is_refused_only_on_contrary_evidence() {
+        let me = std::process::id();
+        let parent = display::parent_pid(me).expect("a parent");
+        // Served by the display's process, or by its child (KWin's wrapper).
+        assert!(!endpoint_is_foreign(Some(me), Some(me)));
+        assert!(!endpoint_is_foreign(Some(parent), Some(me)));
+        // Another process: an inherited parent session's endpoint.
+        assert!(endpoint_is_foreign(Some(me), Some(parent)));
+        // Unknown on either side is no evidence.
+        assert!(!endpoint_is_foreign(None, Some(me)));
+        assert!(!endpoint_is_foreign(Some(me), None));
+        // The bus fallback accepts KWin as the display server's child.
+        assert_eq!(
+            resolve_from_bus_owners(Some(parent), || Some(me), || None),
+            SessionResolution::Resolved(Compositor::KdePlasma)
         );
     }
 

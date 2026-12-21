@@ -33,6 +33,7 @@ fn current_daemon_status(fields: &str) -> String {
 
 fn import_expansion(trigger: &str, replacement: &str) -> wayexpand_core::ExpansionConfig {
     wayexpand_core::ExpansionConfig {
+        group: String::new(),
         id: wayexpand_core::ExpansionConfig::new_id(),
         trigger: trigger.into(),
         replacement: replacement.into(),
@@ -310,6 +311,7 @@ fn import_merge_deduplicates_and_keeps_existing_trigger_conflicts() {
 
 fn draft() -> Draft {
     Draft {
+        group: String::new(),
         trigger: ":cmd".into(),
         description: String::new(),
         tags: Vec::new(),
@@ -401,6 +403,7 @@ fn command_editor_builds_direct_program_configuration() {
 #[test]
 fn command_editor_round_trips_managed_action_configuration() {
     let source = wayexpand_core::ExpansionConfig {
+        group: String::new(),
         id: wayexpand_core::ExpansionConfig::new_id(),
         trigger: ":cluster".into(),
         replacement: String::new(),
@@ -433,6 +436,7 @@ fn command_editor_round_trips_managed_action_configuration() {
 #[test]
 fn command_editor_preserves_advanced_environment_settings() {
     let mut source = wayexpand_core::ExpansionConfig {
+        group: String::new(),
         id: wayexpand_core::ExpansionConfig::new_id(),
         trigger: ":foo".into(),
         replacement: String::new(),
@@ -837,6 +841,7 @@ fn discarding_a_new_snippet_restores_the_previous_selection_without_writing() {
 #[test]
 fn invalid_command_draft_is_not_mistaken_for_clean_none() {
     let source = wayexpand_core::ExpansionConfig {
+        group: String::new(),
         id: wayexpand_core::ExpansionConfig::new_id(),
         trigger: ":foo".into(),
         replacement: String::new(),
@@ -861,6 +866,7 @@ fn invalid_command_draft_is_not_mistaken_for_clean_none() {
 #[test]
 fn editor_draft_preserves_tag_and_app_filter_tokens_verbatim() {
     let source = wayexpand_core::ExpansionConfig {
+        group: String::new(),
         id: wayexpand_core::ExpansionConfig::new_id(),
         trigger: ":foo".into(),
         replacement: String::new(),
@@ -954,6 +960,7 @@ fn switching_snippets_preserves_unsaved_draft_until_decision() {
     let config = Config {
         expansion: vec![
             ExpansionConfig {
+                group: String::new(),
                 id: ExpansionConfig::new_id(),
                 trigger: ":one".into(),
                 replacement: "one".into(),
@@ -970,6 +977,7 @@ fn switching_snippets_preserves_unsaved_draft_until_decision() {
                 output_file: None,
             },
             ExpansionConfig {
+                group: String::new(),
                 id: ExpansionConfig::new_id(),
                 trigger: ":two".into(),
                 replacement: "two".into(),
@@ -1014,6 +1022,7 @@ fn gui_refuses_to_overwrite_an_external_config_change() {
     ));
     let config = Config {
         expansion: vec![ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":one".into(),
             replacement: "one".into(),
@@ -1071,6 +1080,7 @@ fn a_conflicting_save_merges_with_an_external_edit_of_another_snippet() {
     let path =
         std::env::temp_dir().join(format!("wayexpand-gui-merge-{}.toml", std::process::id()));
     let snippet = |trigger: &str| ExpansionConfig {
+        group: String::new(),
         id: ExpansionConfig::new_id(),
         trigger: trigger.into(),
         replacement: "original".into(),
@@ -1117,6 +1127,7 @@ fn save_completion_then_external_edit_is_preserved_by_the_next_gui_save() {
         std::process::id()
     ));
     let snippet = ExpansionConfig {
+        group: String::new(),
         id: ExpansionConfig::new_id(),
         trigger: ":race".into(),
         replacement: "initial".into(),
@@ -1184,6 +1195,7 @@ fn changes_queued_behind_a_save_in_flight_are_all_kept() {
     let path =
         std::env::temp_dir().join(format!("wayexpand-gui-queue-{}.toml", std::process::id()));
     let snippet = |trigger: &str| ExpansionConfig {
+        group: String::new(),
         id: ExpansionConfig::new_id(),
         trigger: trigger.into(),
         replacement: "original".into(),
@@ -1264,6 +1276,7 @@ fn failed_reload_leaves_the_loaded_editor_snapshot_untouched() {
     ));
     let config = Config {
         expansion: vec![ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":before".into(),
             replacement: "original text".into(),
@@ -1339,6 +1352,7 @@ fn reload_completion_cannot_overwrite_edits_made_while_loading() {
     let _ = fs::remove_file(&path);
     let config = Config {
         expansion: vec![ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":before".into(),
             replacement: "original".into(),
@@ -1401,6 +1415,7 @@ fn gui_core_revision_guard_catches_a_write_after_the_early_check() {
     ));
     let config = Config {
         expansion: vec![ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":one".into(),
             replacement: "initial".into(),
@@ -1504,6 +1519,7 @@ fn undo_history_is_bounded() {
     for _ in 0..(MAX_UNDO_HISTORY + 8) {
         app.remember_undo(Config {
             expansion: vec![ExpansionConfig {
+                group: String::new(),
                 id: ExpansionConfig::new_id(),
                 trigger: ":undo-test".into(),
                 replacement: "previous value".into(),
@@ -1547,6 +1563,7 @@ fn undo_history_respects_its_byte_budget() {
     for _ in 0..=MAX_UNDO_HISTORY {
         app.remember_undo(Config {
             expansion: vec![ExpansionConfig {
+                group: String::new(),
                 id: ExpansionConfig::new_id(),
                 trigger: ":large-undo".into(),
                 replacement: "x".repeat(300_000),
@@ -1581,6 +1598,7 @@ fn saved_snippet_edit_can_be_undone_back_to_disk() {
     let _ = fs::remove_file(&path);
     let config = Config {
         expansion: vec![ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":undo-save".into(),
             replacement: "before".into(),
@@ -1625,6 +1643,7 @@ fn undo_is_refused_while_a_save_is_in_flight() {
     let _ = fs::remove_file(&path);
     let config = Config {
         expansion: vec![ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":undo-flight".into(),
             replacement: "before".into(),
@@ -1689,6 +1708,7 @@ fn a_save_that_finishes_after_newer_edits_still_updates_the_loaded_config() {
     let _ = fs::remove_file(&path);
     let config = Config {
         expansion: vec![ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":race".into(),
             replacement: "before".into(),
@@ -1767,6 +1787,7 @@ fn a_save_that_finishes_after_newer_edits_still_updates_the_loaded_config() {
 #[test]
 fn undo_delta_restores_modified_deleted_inserted_and_reordered_snippets() {
     let existing = ExpansionConfig {
+        group: String::new(),
         id: "stable-a".into(),
         trigger: ":before".into(),
         replacement: "old text".into(),
@@ -2604,6 +2625,7 @@ fn the_window_title_names_the_open_file_and_marks_unsaved_edits() {
         std::env::temp_dir().join(format!("wayexpand-gui-title-{}.toml", std::process::id()));
     let config = Config {
         expansion: vec![ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":one".into(),
             replacement: "one".into(),
@@ -2669,6 +2691,7 @@ fn every_panel_and_dialog_renders_for_supported_languages_and_settings_tabs() {
     let config = Config {
         expansion: vec![
             ExpansionConfig {
+                group: String::new(),
                 id: ExpansionConfig::new_id(),
                 trigger: ":plain".into(),
                 replacement: "plain text".into(),
@@ -2685,6 +2708,7 @@ fn every_panel_and_dialog_renders_for_supported_languages_and_settings_tabs() {
                 output_file: None,
             },
             ExpansionConfig {
+                group: String::new(),
                 id: ExpansionConfig::new_id(),
                 trigger: ":cmd".into(),
                 replacement: "fallback".into(),
@@ -3897,6 +3921,7 @@ fn format_preserving_saves_keep_manual_comments() {
     let _ = fs::remove_file(&path);
     let config = Config {
         expansion: vec![ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":sig".into(),
             replacement: "Regards".into(),
@@ -4106,6 +4131,7 @@ fn duplicating_a_snippet_with_aliases_saves_a_copy_without_them() {
     ));
     let config = Config {
         expansion: vec![ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ";sig".into(),
             replacement: "Best, Sam".into(),
@@ -4143,6 +4169,7 @@ fn save_rejects_an_alias_that_collides_with_another_snippet() {
         std::process::id()
     ));
     let snippet = |trigger: &str| ExpansionConfig {
+        group: String::new(),
         id: ExpansionConfig::new_id(),
         trigger: trigger.into(),
         replacement: "value".into(),
@@ -6528,6 +6555,13 @@ fn snippet_list_route_verdicts_follow_the_daemons_output_route() {
         !hint.contains("Best regards"),
         "hints never repeat snippet text"
     );
+
+    // The control service beside IBus types only quick insert and hotkeys;
+    // its keystroke limit never judges snippets.
+    app.daemon_status = "status_schema=38\nsource=stdin\n".into();
+    assert!(app.route_fits().is_none());
+    app.daemon_status.clear();
+    assert!(app.route_fits().is_some());
 
     // A daemon that does not report layout checking is ASCII-only.
     app.daemon_capabilities = Some(runtime::DaemonCapabilities {

@@ -143,6 +143,7 @@ mod tests {
     fn config(app_filter: Vec<&str>) -> Config {
         Config {
             expansion: vec![ExpansionConfig {
+                group: String::new(),
                 id: ExpansionConfig::new_id(),
                 trigger: ":hi".into(),
                 replacement: "Hello".into(),
@@ -312,6 +313,7 @@ mod tests {
     #[test]
     fn invalid_command_draft_does_not_preview_static_replacement() {
         let expansion = ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":hi".into(),
             replacement: "Hello".into(),
@@ -345,6 +347,7 @@ mod tests {
     #[test]
     fn command_preview_requires_explicit_enablement() {
         let expansion = ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ":hi".into(),
             replacement: "Hello".into(),

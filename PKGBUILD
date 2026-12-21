@@ -23,7 +23,10 @@ optdepends=(
     'jq: for the isolated certification harness'
     'wl-clipboard: for the certification harness clipboard scenarios'
     'polkit: for action-specific authorization of broker actions'
+    'tzdata: time zones in date variables'
 )
+# The tests read the system tz database.
+checkdepends=('tzdata')
 source=("https://github.com/cyberducttape/wayexpand/releases/download/1.3.7/wayexpand-1.3.7.tar.gz")
 sha256sums=('bb8ccf2ff063b794a5d32278784c10114b5ae24a98bfa636c8bbb7c7642911c9')
 conflicts=('wayexpand-git')
@@ -66,6 +69,8 @@ package() {
     # Install desktop entry
     install -Dm644 desktop/wayexpand.desktop "${pkgdir}/usr/share/applications/wayexpand.desktop"
     install -Dm644 installer-components.toml "${pkgdir}/usr/share/wayexpand/installer-components.toml"
+    install -Dm644 schemas/wayexpand-config.schema.json "${pkgdir}/usr/share/wayexpand/schemas/wayexpand-config.schema.json"
+    install -Dm644 skills/wayexpand/SKILL.md "${pkgdir}/usr/share/wayexpand/skills/wayexpand/SKILL.md"
     install -Dm644 polkit/org.wayexpand.action.policy \
         "${pkgdir}/usr/share/polkit-1/actions/org.wayexpand.action.policy"
     install -Dm644 desktop/wayexpand-ibus.xml "${pkgdir}/usr/share/ibus/component/wayexpand-ibus.xml"

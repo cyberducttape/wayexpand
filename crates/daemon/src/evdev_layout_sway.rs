@@ -8,6 +8,19 @@
 //! keymap it receives, keyed by its layout names, and pairs each physical
 //! keyboard reported by IPC with the keymap whose names match.
 //!
+//! Layout names do not identify a keymap: two keyboards can share them while
+//! their XKB options differ (Caps Lock as Escape, another AltGr, a Compose
+//! key). When two different keymaps arrive under the same names, nothing
+//! says which keyboard uses which, so every keyboard with those names fails
+//! closed until Sway reports a keymap change (after which the most recent
+//! keymap is trusted again) or the Wayland connection is re-established.
+//! Until the second keymap has been seen, keyboards sharing layout names are
+//! assumed to share the keymap.
+//!
+//! Only the Wayland seat chosen by the shared seat selection (honouring
+//! `WAYEXPAND_SEAT`) is used, both for keymaps and for Sway's device list.
+//! Without an identifiable seat there is no snapshot.
+//!
 //! Virtual keyboards (including WayExpand's own output keyboard) have no
 //! `libinput` section in `GET_INPUTS` and upload generated keymaps whose
 //! layouts are unnamed, so they never stand in for a physical keyboard.
@@ -23,10 +36,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use wayexpand_core::{select_wayland_seat, WaylandSeatCandidate};
 
 use serde_json::Value;
 use wayexpand_backend_evdev::{KeyboardLayoutProvider, KeyboardLayoutSnapshot};
-use wayexpand_backend_ipc_window::sway::{query_inputs, SwayInputEvent, SwayInputEvents};
+use wayexpand_backend_ipc_window::sway::{query_seats, SwayInputEvent, SwayInputEvents};
 use wayland_client::{
     protocol::{wl_keyboard, wl_registry, wl_seat},
     Connection, Dispatch, QueueHandle, WEnum,
@@ -42,9 +56,96 @@ const MAX_KEYMAP_BYTES: u32 = 4 * 1024 * 1024;
 const MAX_CACHED_KEYMAPS: usize = 16;
 
 /// Keymaps received from the compositor, keyed by their layout names.
-#[derive(Default)]
-struct KeymapCache {
-    by_names: HashMap<Vec<String>, Arc<str>>,
+pub(super) struct KeymapCache {
+    by_names: HashMap<Vec<String>, KeymapEntry>,
+    /// Whether one keymap applies to every keyboard, so the most recent one
+    /// for a set of names is authoritative. Otherwise keyboards can differ
+    /// under the same names and a second, different keymap is a conflict.
+    seat_wide: bool,
+    /// `wl_seat.name` of the seat the keymaps came from, when it has one.
+    pub(super) seat: Option<String>,
+}
+
+struct KeymapEntry {
+    latest: Arc<str>,
+    /// Different keymaps arrived under these names: no keyboard with them
+    /// can be translated.
+    conflicting: bool,
+    /// The compositor reported a keymap change, so the next different
+    /// keymap replaces this one instead of conflicting with it.
+    replaceable: bool,
+}
+
+impl KeymapCache {
+    /// A cache for a compositor that applies one keymap to every keyboard.
+    pub(super) fn seat_wide() -> Self {
+        Self {
+            by_names: HashMap::new(),
+            seat_wide: true,
+            seat: None,
+        }
+    }
+
+    /// A cache for a compositor whose keyboards can each have a keymap.
+    pub(super) fn per_device() -> Self {
+        Self {
+            seat_wide: false,
+            ..Self::seat_wide()
+        }
+    }
+
+    /// The keymap for these layout names, unless none was received or
+    /// different ones were.
+    pub(super) fn get(&self, names: &[String]) -> Option<&Arc<str>> {
+        self.by_names
+            .get(names)
+            .filter(|entry| !entry.conflicting)
+            .map(|entry| &entry.latest)
+    }
+
+    pub(super) fn insert(&mut self, names: Vec<String>, text: Arc<str>) {
+        let seat_wide = self.seat_wide;
+        if let Some(entry) = self.by_names.get_mut(&names) {
+            if entry.latest != text {
+                if !seat_wide && !entry.replaceable {
+                    entry.conflicting = true;
+                }
+                entry.replaceable = false;
+                entry.latest = text;
+            }
+            return;
+        }
+        if self.by_names.len() >= MAX_CACHED_KEYMAPS {
+            return;
+        }
+        self.by_names.insert(
+            names,
+            KeymapEntry {
+                latest: text,
+                conflicting: false,
+                replaceable: false,
+            },
+        );
+    }
+
+    /// The compositor changed a keymap: trust the most recent keymap for
+    /// each set of names again, and let the next different one replace it.
+    pub(super) fn keymap_changed(&mut self) {
+        for entry in self.by_names.values_mut() {
+            entry.conflicting = false;
+            entry.replaceable = true;
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.by_names.clear();
+        self.seat = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_names.is_empty()
+    }
 }
 
 #[derive(Default)]
@@ -57,8 +158,12 @@ struct Published {
 struct Shared {
     keymaps: Mutex<KeymapCache>,
     published: Mutex<Published>,
-    /// Serializes refreshes from the IPC and Wayland threads.
-    refresh: Mutex<()>,
+    /// Serializes refreshes from the IPC and Wayland threads, and holds
+    /// whether the IPC input subscription is live. Without it a layout
+    /// switch could go unseen, so no snapshot is published; a refresh that
+    /// started before a disconnect finishes before the disconnect withdraws
+    /// its result.
+    refresh: Mutex<bool>,
     first_attempt: Mutex<bool>,
     ready: Condvar,
 }
@@ -72,9 +177,9 @@ pub(crate) struct SwayKeyboardLayoutProvider {
 impl SwayKeyboardLayoutProvider {
     pub(crate) fn new() -> Self {
         let shared = Arc::new(Shared {
-            keymaps: Mutex::new(KeymapCache::default()),
+            keymaps: Mutex::new(KeymapCache::per_device()),
             published: Mutex::new(Published::default()),
-            refresh: Mutex::new(()),
+            refresh: Mutex::new(false),
             first_attempt: Mutex::new(false),
             ready: Condvar::new(),
         });
@@ -148,30 +253,82 @@ fn mark_attempted(shared: &Shared) {
     }
 }
 
-fn publish(shared: &Shared, published: Published) {
+fn store(shared: &Shared, published: Published) {
     if let Ok(mut current) = shared.published.lock() {
         *current = published;
     }
-    mark_attempted(shared);
 }
 
 /// Re-read Sway's input devices and pair each physical keyboard with a
 /// cached keymap.
 fn refresh(shared: &Shared) {
-    let Ok(_serialized) = shared.refresh.lock() else {
+    refresh_with(shared, &query_seats);
+}
+
+type SeatsQuery = dyn Fn(Duration) -> Result<Value, wayexpand_backend_ipc_window::IpcWindowError>;
+
+fn refresh_with(shared: &Shared, query: &SeatsQuery) {
+    if let Ok(subscribed) = shared.refresh.lock() {
+        refresh_locked(shared, *subscribed, query);
+    }
+}
+
+/// Record whether the IPC input subscription is live and republish
+/// accordingly.
+fn set_subscribed(shared: &Shared, live: bool) {
+    set_subscribed_with(shared, live, &query_seats);
+}
+
+fn set_subscribed_with(shared: &Shared, live: bool, query: &SeatsQuery) {
+    if let Ok(mut subscribed) = shared.refresh.lock() {
+        *subscribed = live;
+        refresh_locked(shared, live, query);
+    }
+    mark_attempted(shared);
+}
+
+/// Must be called with `shared.refresh` held.
+fn refresh_locked(shared: &Shared, subscribed: bool, query: &SeatsQuery) {
+    if !subscribed {
+        store(shared, Published::default());
         return;
-    };
-    let published = match query_inputs(IPC_TIMEOUT) {
-        Ok(inputs) => match shared.keymaps.lock() {
-            Ok(keymaps) => snapshots_for_inputs(&inputs, &keymaps),
+    }
+    let published = match query(IPC_TIMEOUT) {
+        Ok(seats) => match shared.keymaps.lock() {
+            Ok(keymaps) => snapshots_for_seats(&seats, &keymaps),
             Err(_) => Published::default(),
         },
         Err(error) => {
-            tracing::debug!(%error, "Sway input devices could not be read");
+            tracing::debug!(%error, "Sway seats could not be read");
             Published::default()
         }
     };
-    publish(shared, published);
+    store(shared, published);
+}
+
+/// The input devices of the seat the keymaps came from, from a `GET_SEATS`
+/// reply. A seat without a name is accepted only when it is Sway's only one.
+fn seat_devices<'a>(seats: &'a Value, keymaps: &KeymapCache) -> Option<&'a Value> {
+    let seats = seats.as_array()?;
+    let seat = match keymaps.seat.as_deref() {
+        Some(name) => {
+            let mut matching = seats
+                .iter()
+                .filter(|seat| seat.get("name").and_then(Value::as_str) == Some(name));
+            let seat = matching.next()?;
+            matching.next().is_none().then_some(seat)?
+        }
+        None if seats.len() == 1 => &seats[0],
+        None => return None,
+    };
+    seat.get("devices")
+}
+
+fn snapshots_for_seats(seats: &Value, keymaps: &KeymapCache) -> Published {
+    match seat_devices(seats, keymaps) {
+        Some(devices) => snapshots_for_inputs(devices, keymaps),
+        None => Published::default(),
+    }
 }
 
 /// A physical keyboard as reported by `GET_INPUTS`.
@@ -237,7 +394,6 @@ fn snapshots_for_inputs(inputs: &Value, keymaps: &KeymapCache) -> Published {
     for keyboard in physical_keyboards(inputs) {
         let name = normalize_keyboard_name(&keyboard.name);
         let snapshot = keymaps
-            .by_names
             .get(&keyboard.layout_names)
             .map(|keymap| snapshot_for(&keyboard, keymap));
         // The seat-wide snapshot exists only while every physical keyboard
@@ -276,12 +432,19 @@ fn layout_worker(shared: Arc<Shared>, stopping: Arc<AtomicBool>) {
             Ok(mut events) => {
                 // Subscribe first so a change racing this query is delivered
                 // as an event instead of being lost.
-                refresh(&shared);
+                set_subscribed(&shared, true);
                 let mut reconcile_at = Instant::now() + RECONCILE_INTERVAL;
                 while !stopping.load(Ordering::Acquire) {
                     let deadline =
                         reconcile_at.min(Instant::now() + super::LAYOUT_STOP_CHECK_INTERVAL);
                     match events.next(deadline) {
+                        Ok(SwayInputEvent::KeymapChanged) => {
+                            if let Ok(mut keymaps) = shared.keymaps.lock() {
+                                keymaps.keymap_changed();
+                            }
+                            refresh(&shared);
+                            reconcile_at = Instant::now() + RECONCILE_INTERVAL;
+                        }
                         Ok(SwayInputEvent::Changed) => {
                             refresh(&shared);
                             reconcile_at = Instant::now() + RECONCILE_INTERVAL;
@@ -294,6 +457,7 @@ fn layout_worker(shared: Arc<Shared>, stopping: Arc<AtomicBool>) {
                         }
                         Err(error) => {
                             tracing::debug!(%error, "Sway input event subscription ended");
+                            set_subscribed(&shared, false);
                             break;
                         }
                     }
@@ -301,7 +465,7 @@ fn layout_worker(shared: Arc<Shared>, stopping: Arc<AtomicBool>) {
             }
             Err(error) => {
                 tracing::debug!(%error, "Sway input events are unavailable");
-                publish(&shared, Published::default());
+                set_subscribed(&shared, false);
             }
         }
         sleep_or_stop(&stopping, RECONNECT_INTERVAL);
@@ -327,7 +491,7 @@ fn decode_keymap(fd: OwnedFd, size: u32) -> Option<(Vec<String>, Arc<str>)> {
     Some((names, Arc::from(text)))
 }
 
-fn keymap_layout_names(text: &str) -> Option<Vec<String>> {
+pub(super) fn keymap_layout_names(text: &str) -> Option<Vec<String>> {
     let keymap =
         Keymap::new_from_string(Context::new(0).ok()?, text, KeymapFormat::TextV1, 0).ok()?;
     let names = (0..keymap.num_layouts())
@@ -338,8 +502,18 @@ fn keymap_layout_names(text: &str) -> Option<Vec<String>> {
 
 #[derive(Default)]
 struct WaylandState {
-    seat: Option<wl_seat::WlSeat>,
+    seats: Vec<SeatCandidate>,
+    /// Global name of the selected seat, once chosen.
+    selected: Option<u32>,
+    selected_lost: bool,
     received: Vec<(Vec<String>, Arc<str>)>,
+}
+
+struct SeatCandidate {
+    global_name: u32,
+    proxy: wl_seat::WlSeat,
+    name: Option<String>,
+    has_keyboard: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
@@ -351,28 +525,57 @@ impl Dispatch<wl_registry::WlRegistry, ()> for WaylandState {
         _: &Connection,
         queue: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            if interface == "wl_seat" && state.seat.is_none() {
-                state.seat = Some(registry.bind(name, version.min(7), queue, ()));
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } if interface == "wl_seat" => {
+                let proxy = registry.bind(name, version.min(7), queue, name);
+                state.seats.push(SeatCandidate {
+                    global_name: name,
+                    proxy,
+                    name: None,
+                    has_keyboard: false,
+                });
             }
+            wl_registry::Event::GlobalRemove { name } => {
+                if state.selected == Some(name) {
+                    state.selected_lost = true;
+                }
+                state.seats.retain(|seat| seat.global_name != name);
+            }
+            _ => {}
         }
     }
 }
 
-impl Dispatch<wl_seat::WlSeat, ()> for WaylandState {
+impl Dispatch<wl_seat::WlSeat, u32> for WaylandState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_seat::WlSeat,
-        _: wl_seat::Event,
-        _: &(),
+        event: wl_seat::Event,
+        global_name: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(seat) = state
+            .seats
+            .iter_mut()
+            .find(|seat| seat.global_name == *global_name)
+        else {
+            return;
+        };
+        match event {
+            wl_seat::Event::Name { name } => seat.name = Some(name),
+            wl_seat::Event::Capabilities { capabilities } => {
+                seat.has_keyboard = matches!(
+                    capabilities,
+                    WEnum::Value(value) if value.contains(wl_seat::Capability::Keyboard)
+                );
+            }
+            _ => {}
+        }
     }
 }
 
@@ -398,42 +601,87 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
 }
 
 fn keymap_worker(shared: Arc<Shared>, stopping: Arc<AtomicBool>) {
+    let worker_shared = Arc::clone(&shared);
+    keymap_loop(
+        "Sway",
+        &shared.keymaps,
+        &move || refresh(&worker_shared),
+        &stopping,
+    );
+}
+
+/// Collect the compositor's named keymaps into `keymaps` until `stopping`,
+/// reconnecting after errors, and call `changed` after each batch. Shared by
+/// the compositors whose IPC names layouts but does not send the keymap.
+pub(super) fn keymap_loop(
+    compositor: &str,
+    keymaps: &Mutex<KeymapCache>,
+    changed: &dyn Fn(),
+    stopping: &AtomicBool,
+) {
     while !stopping.load(Ordering::Acquire) {
-        if let Err(error) = run_keymap_connection(&shared, &stopping) {
-            tracing::debug!(%error, "Sway keymap connection ended");
+        if let Err(error) = run_keymap_connection(keymaps, changed, stopping) {
+            tracing::debug!(%error, compositor, "keymap connection ended");
         }
-        sleep_or_stop(&stopping, RECONNECT_INTERVAL);
+        // Keymap changes are unseen until the next connection, which gets
+        // the current keymap when it creates its keyboard. Until then no
+        // cached keymap may be trusted, even under the same layout names:
+        // XKB options can change without changing them.
+        forget_keymaps(keymaps, changed);
+        sleep_or_stop(stopping, RECONNECT_INTERVAL);
     }
 }
 
-fn run_keymap_connection(shared: &Shared, stopping: &AtomicBool) -> anyhow::Result<()> {
+pub(super) fn forget_keymaps(keymaps: &Mutex<KeymapCache>, changed: &dyn Fn()) {
+    if let Ok(mut keymaps) = keymaps.lock() {
+        keymaps.clear();
+    }
+    changed();
+}
+
+fn run_keymap_connection(
+    cache: &Mutex<KeymapCache>,
+    changed: &dyn Fn(),
+    stopping: &AtomicBool,
+) -> anyhow::Result<()> {
     let connection = Connection::connect_to_env()?;
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
     connection.display().get_registry(&handle, ());
     let mut state = WaylandState::default();
+    // The first roundtrip announces the seats, the second their names and
+    // capabilities.
     queue.roundtrip(&mut state)?;
-    let seat = state
-        .seat
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("the compositor offers no wl_seat"))?;
-    let keyboard = seat.get_keyboard(&handle, ());
+    queue.roundtrip(&mut state)?;
+    let candidates = state
+        .seats
+        .iter()
+        .map(|seat| WaylandSeatCandidate {
+            name: seat.name.as_deref(),
+            has_keyboard: seat.has_keyboard,
+        })
+        .collect::<Vec<_>>();
+    let preferred = std::env::var("WAYEXPAND_SEAT").ok();
+    let selected = select_wayland_seat(&candidates, preferred.as_deref())?;
+    let seat = &state.seats[selected];
+    let (seat_proxy, seat_name) = (seat.proxy.clone(), seat.name.clone());
+    state.selected = Some(seat.global_name);
+    if let Ok(mut keymaps) = cache.lock() {
+        keymaps.seat = seat_name;
+    }
+    let keyboard = seat_proxy.get_keyboard(&handle, ());
     queue.roundtrip(&mut state)?;
     while !stopping.load(Ordering::Acquire) {
+        if state.selected_lost {
+            anyhow::bail!("the selected Wayland seat was removed");
+        }
         if !state.received.is_empty() {
-            if let Ok(mut keymaps) = shared.keymaps.lock() {
+            if let Ok(mut keymaps) = cache.lock() {
                 for (names, text) in state.received.drain(..) {
-                    if !keymaps.by_names.contains_key(&names)
-                        && keymaps.by_names.len() >= MAX_CACHED_KEYMAPS
-                    {
-                        continue;
-                    }
-                    // The most recent keymap for a set of names wins: it is
-                    // what the compositor applies to that keyboard now.
-                    keymaps.by_names.insert(names, text);
+                    keymaps.insert(names, text);
                 }
             }
-            refresh(shared);
+            changed();
         }
         queue.dispatch_pending(&mut state)?;
         connection.flush()?;
@@ -510,8 +758,8 @@ mod tests {
     fn physical_keyboards_get_the_keymap_with_matching_names_and_group() {
         let text = us_de_keymap();
         let names = keymap_layout_names(&text).unwrap();
-        let mut cache = KeymapCache::default();
-        cache.by_names.insert(names.clone(), Arc::from(text));
+        let mut cache = KeymapCache::per_device();
+        cache.insert(names.clone(), Arc::from(text));
         let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
         let inputs = json!([
             keyboard("AT Translated Set 2 keyboard", &name_refs, 1, true),
@@ -539,8 +787,8 @@ mod tests {
     fn keyboards_without_a_seen_keymap_or_with_conflicts_fail_closed() {
         let text = us_de_keymap();
         let names = keymap_layout_names(&text).unwrap();
-        let mut cache = KeymapCache::default();
-        cache.by_names.insert(names.clone(), Arc::from(text));
+        let mut cache = KeymapCache::per_device();
+        cache.insert(names.clone(), Arc::from(text));
         let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
         let inputs = json!([
             keyboard("Main keyboard", &name_refs, 0, true),
@@ -563,6 +811,198 @@ mod tests {
             .contains(&normalize_keyboard_name("Twin")));
         // Keyboards disagree, so there is no seat-wide snapshot.
         assert!(published.main.is_none());
+    }
+
+    fn keymap_with_options(layout: &str, options: Option<&str>) -> String {
+        Keymap::new_from_names(
+            Context::new(0).unwrap(),
+            Some(xkbcommon_rs::xkb_keymap::RuleNames {
+                rules: Some("evdev".into()),
+                model: Some("pc105".into()),
+                layout: Some(layout.into()),
+                variant: None,
+                options: options.map(Into::into),
+            }),
+            0,
+        )
+        .unwrap()
+        .get_as_string(KeymapFormat::TextV1)
+        .unwrap()
+    }
+
+    #[test]
+    fn keymaps_differing_only_in_options_under_the_same_names_fail_closed() {
+        let plain = keymap_with_options("us", None);
+        let caps_escape = keymap_with_options("us", Some("caps:escape"));
+        assert_ne!(plain, caps_escape);
+        let names = keymap_layout_names(&plain).unwrap();
+        assert_eq!(keymap_layout_names(&caps_escape).unwrap(), names);
+        let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let inputs = json!([
+            keyboard("Laptop keyboard", &name_refs, 0, true),
+            keyboard("Desk keyboard", &name_refs, 0, true),
+        ]);
+
+        let mut cache = KeymapCache::per_device();
+        cache.insert(names.clone(), Arc::from(plain.as_str()));
+        // Typing on the other keyboard makes the compositor send its keymap.
+        cache.insert(names.clone(), Arc::from(caps_escape.as_str()));
+        assert!(cache.get(&names).is_none());
+        // Switching back does not settle which keyboard has which keymap.
+        cache.insert(names.clone(), Arc::from(plain.as_str()));
+        let published = snapshots_for_inputs(&inputs, &cache);
+        assert!(published.main.is_none());
+        assert!(published.by_name.is_empty());
+        for name in ["Laptop keyboard", "Desk keyboard"] {
+            assert!(published.ambiguous.contains(&normalize_keyboard_name(name)));
+        }
+
+        // The same keymap sent again is no conflict.
+        let mut repeated = KeymapCache::per_device();
+        repeated.insert(names.clone(), Arc::from(plain.as_str()));
+        repeated.insert(names.clone(), Arc::from(plain.as_str()));
+        assert_eq!(
+            repeated.get(&names).map(|text| &**text),
+            Some(plain.as_str())
+        );
+
+        // niri applies one keymap to every keyboard: the latest one wins.
+        let mut seat_wide = KeymapCache::seat_wide();
+        seat_wide.insert(names.clone(), Arc::from(plain.as_str()));
+        seat_wide.insert(names.clone(), Arc::from(caps_escape.as_str()));
+        assert_eq!(
+            seat_wide.get(&names).map(|text| &**text),
+            Some(caps_escape.as_str())
+        );
+    }
+
+    #[test]
+    fn a_reported_keymap_change_lets_the_new_keymap_replace_the_old_once() {
+        let plain = keymap_with_options("us", None);
+        let caps_escape = keymap_with_options("us", Some("caps:escape"));
+        let swapped = keymap_with_options("us", Some("ctrl:swapcaps"));
+        let names = keymap_layout_names(&plain).unwrap();
+
+        // The IPC event arrives before the new keymap.
+        let mut cache = KeymapCache::per_device();
+        cache.insert(names.clone(), Arc::from(plain.as_str()));
+        cache.keymap_changed();
+        cache.insert(names.clone(), Arc::from(caps_escape.as_str()));
+        assert_eq!(
+            cache.get(&names).map(|text| &**text),
+            Some(caps_escape.as_str())
+        );
+        // Only once: a further different keymap is a conflict again.
+        cache.insert(names.clone(), Arc::from(swapped.as_str()));
+        assert!(cache.get(&names).is_none());
+
+        // The new keymap arrives before the IPC event.
+        let mut cache = KeymapCache::per_device();
+        cache.insert(names.clone(), Arc::from(plain.as_str()));
+        cache.insert(names.clone(), Arc::from(caps_escape.as_str()));
+        assert!(cache.get(&names).is_none());
+        cache.keymap_changed();
+        assert_eq!(
+            cache.get(&names).map(|text| &**text),
+            Some(caps_escape.as_str())
+        );
+    }
+
+    fn seat(name: &str, devices: Value) -> Value {
+        json!({"name": name, "capabilities": 3, "devices": devices})
+    }
+
+    #[test]
+    fn only_the_selected_seats_keyboards_are_paired_with_its_keymaps() {
+        let text = us_de_keymap();
+        let names = keymap_layout_names(&text).unwrap();
+        let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let seats = json!([
+            seat(
+                "seat0",
+                json!([keyboard("Seat zero keyboard", &name_refs, 0, true)])
+            ),
+            seat(
+                "desk",
+                json!([keyboard("Desk keyboard", &name_refs, 1, true)])
+            ),
+        ]);
+        let mut cache = KeymapCache::per_device();
+        cache.insert(names.clone(), Arc::from(text));
+
+        cache.seat = Some("desk".into());
+        let published = snapshots_for_seats(&seats, &cache);
+        assert!(published
+            .by_name
+            .contains_key(&normalize_keyboard_name("Desk keyboard")));
+        assert!(!published
+            .by_name
+            .contains_key(&normalize_keyboard_name("Seat zero keyboard")));
+        assert_eq!(
+            published.main.as_ref().map(|snapshot| snapshot.group),
+            Some(1)
+        );
+
+        // A seat Sway does not report, or no identifiable seat among several,
+        // gives nothing.
+        cache.seat = Some("elsewhere".into());
+        assert_eq!(snapshots_for_seats(&seats, &cache).main, None);
+        cache.seat = None;
+        let published = snapshots_for_seats(&seats, &cache);
+        assert!(published.main.is_none() && published.by_name.is_empty());
+
+        // An unnamed seat is accepted when it is the only one.
+        let only = json!([seat(
+            "seat0",
+            json!([keyboard("Solo", &name_refs, 0, true)])
+        )]);
+        assert!(snapshots_for_seats(&only, &cache).main.is_some());
+    }
+
+    fn shared_with(cache: KeymapCache) -> Shared {
+        Shared {
+            keymaps: Mutex::new(cache),
+            published: Mutex::new(Published::default()),
+            refresh: Mutex::new(false),
+            first_attempt: Mutex::new(false),
+            ready: Condvar::new(),
+        }
+    }
+
+    #[test]
+    fn a_lost_ipc_subscription_withdraws_the_snapshot_even_against_racing_refreshes() {
+        let text = us_de_keymap();
+        let names = keymap_layout_names(&text).unwrap();
+        let name_refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let seats = json!([seat(
+            "seat0",
+            json!([keyboard("Main keyboard", &name_refs, 0, true)])
+        )]);
+        let query = move |_: Duration| Ok(seats.clone());
+        for _ in 0..50 {
+            let mut cache = KeymapCache::per_device();
+            cache.insert(names.clone(), Arc::from(text.as_str()));
+            cache.seat = Some("seat0".into());
+            let shared = shared_with(cache);
+            set_subscribed_with(&shared, true, &query);
+            assert!(shared.published.lock().unwrap().main.is_some());
+
+            let stop = AtomicBool::new(false);
+            thread::scope(|scope| {
+                // The keymap worker refreshing as keymaps arrive.
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Acquire) {
+                        refresh_with(&shared, &query);
+                    }
+                });
+                set_subscribed_with(&shared, false, &query);
+                assert!(shared.published.lock().unwrap().main.is_none());
+                thread::sleep(Duration::from_millis(1));
+                stop.store(true, Ordering::Release);
+            });
+            let published = shared.published.lock().unwrap();
+            assert!(published.main.is_none() && published.by_name.is_empty());
+        }
     }
 
     #[test]

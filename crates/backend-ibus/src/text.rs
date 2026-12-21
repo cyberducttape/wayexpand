@@ -122,6 +122,8 @@ impl SurroundingText {
                 self.text.drain(start..self.cursor);
                 self.cursor = start;
             }
+            // Preedit is not part of the document.
+            IbusAction::UpdatePreedit(_) => {}
             IbusAction::CommitText(text) => {
                 let mut inserted: Vec<char> =
                     text.chars().rev().take(SURROUNDING_WINDOW_CHARS).collect();

@@ -466,7 +466,7 @@ impl ExpansionEngine {
         })
     }
 
-    fn match_allowed(&self, config_index: usize, length: usize) -> bool {
+    pub(super) fn match_allowed(&self, config_index: usize, length: usize) -> bool {
         let expansion = &self.config.expansion[config_index];
         if self.terminal_apps_only && !self.focused_app_is_terminal() {
             return false;

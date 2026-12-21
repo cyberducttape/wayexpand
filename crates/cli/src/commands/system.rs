@@ -653,6 +653,17 @@ pub(crate) fn setup_command(mut args: Args) -> Result<()> {
     }
     let capabilities = probe_capabilities();
     let policy = load_policy()?;
+    if crate::wayfire_config::offer_repair(
+        &capabilities,
+        std::io::stdin().is_terminal() && !apply_requested && !assume_yes,
+        requested_mode.as_deref() != Some("maximum")
+            && requested_backend
+                .as_deref()
+                .is_none_or(|backend| backend == "input-method"),
+    )? {
+        eprintln!("SETUP RESULT: ACTION REQUIRED");
+        bail!("WX-WAYFIRE-IM-001: restart Wayfire so it turns on input-method-v2, then run `wayexpand setup` again");
+    }
     // A packaged IBus component can be installed but absent from the running
     // registry until setup refreshes IBus. Treat that as an available setup
     // route so the one-command first-run flow can register/activate it.
@@ -1130,6 +1141,18 @@ pub(crate) fn doctor_command(args: Args) -> Result<()> {
     let evdev_consent_ok = crate::doctor::backends::print_evdev_consent_diagnostics();
     let capture_ready = print_backend_diagnostics(true);
     print_capabilities_diagnostics();
+    crate::doctor::backends::print_fcitx5_diagnostics(
+        Config::load_read_only(&config_path)
+            .is_ok_and(|loaded| loaded.config.settings.fcitx5_direct_commit),
+        crate::doctor::status::read_daemon_status()
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("backend=").map(str::to_owned))
+            })
+            .as_deref(),
+    );
     if !config_ok
         || !control_socket_ok
         || !output_ok

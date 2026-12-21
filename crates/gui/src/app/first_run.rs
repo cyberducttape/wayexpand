@@ -2568,6 +2568,7 @@ mod tests {
 
         let mut config = Config::parse("").unwrap();
         let mut tutorial = ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ";hello".into(),
             aliases: Vec::new(),

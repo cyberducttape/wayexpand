@@ -85,6 +85,8 @@ override_dh_install:
 	dh_install --package=wayexpand gnome-extension/wayexpand-window-tracker@cyberducttape.github.io/metadata.json gnome-extension/wayexpand-window-tracker@cyberducttape.github.io/extension.js gnome-extension/wayexpand-window-tracker@cyberducttape.github.io/notification-queue.js gnome-extension/wayexpand-window-tracker@cyberducttape.github.io/keyboard-compat.js usr/share/gnome-shell/extensions/wayexpand-window-tracker@cyberducttape.github.io/
 	dh_install --package=wayexpand desktop/wayexpand.desktop usr/share/applications/
 	dh_install --package=wayexpand installer-components.toml usr/share/wayexpand/
+	dh_install --package=wayexpand schemas/wayexpand-config.schema.json usr/share/wayexpand/schemas/
+	dh_install --package=wayexpand skills/wayexpand/SKILL.md usr/share/wayexpand/skills/wayexpand/
 	install -Dm644 polkit/org.wayexpand.action.policy \
 		debian/wayexpand/usr/share/polkit-1/actions/org.wayexpand.action.policy
 	dh_install --package=wayexpand io.github.cyberducttape.WayExpand.metainfo.xml usr/share/metainfo/

@@ -140,7 +140,7 @@
       "known_limitations": [
         "Input-method-v2 application behavior is not certified",
         "app_filter and focus checks need NIRI_SOCKET in the daemon's environment (niri-session exports it)",
-        "evdev capture is unavailable: WayExpand has no niri keyboard layout source yet"
+        "evdev capture's layout source (niri IPC plus the compositor's wl_keyboard keymap) is unit-tested only; keys fail closed when they disagree"
       ],
       "verified_applications": [],
       "last_certification_result": "Not certified; nested niri e2e only, no physical-desktop evidence"

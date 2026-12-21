@@ -551,6 +551,11 @@ begun, resetting a trigger across Backspace. The harness now waits for the
 focused-window update before typing. This is a test of the nested session,
 not physical keyboard certification.
 
+On 2026-12-18, cosmic-comp 1.12.0 (Fedora 44) nested in a private headless
+Weston (`E2E_HEADLESS=1`) passed the 15 input-method-v2 scenarios. Since
+keystroke output is blocked on COSMIC (below), the simulated-capture run now
+checks only that a typed trigger is refused and left untouched; it passed.
+
 Focused-window tracking binds `ext_foreign_toplevel_list_v1` for app IDs,
 titles and stable identifiers, and `zcosmic_toplevel_info_v1` (version 2 or
 later) for each window's state. These protocols do not identify the surface
@@ -613,7 +618,8 @@ been tested.
 - `app_filter` requires `NIRI_SOCKET` in the WayExpand service environment
   (`niri-session` exports it) and fails closed when focus cannot be
   established.
-- No raw evdev route: WayExpand has no niri keyboard layout source.
+- The raw evdev fallback's layout source (niri IPC layout names and index
+  plus the compositor's `wl_keyboard` keymap) is unit-tested only.
 - No physical keyboard, application matrix, lock/unlock, hotplug, or
   multi-seat session has been certified.
 
@@ -648,7 +654,9 @@ the 16 simulated-capture scenarios with wlroots virtual-keyboard output,
 including layer-surface focus handling, and the 5 input-method-v2
 scenarios (expansion, key pass-through, password and PIN refusal, layer
 focus). With Wayfire's default `keep_last_toplevel_activated = true`,
-`layer-shell-focus-identity` fails, as expected. It uses simulated keyboards
+`layer-shell-focus-identity` fails, as expected. On 2026-12-18 the headless
+mode (`E2E_HEADLESS=1`) passed on Wayfire 0.10.1 (wlroots 0.19.2, Fedora 44):
+the 20 simulated-capture scenarios and the 16 input-method-v2 scenarios. It uses simulated keyboards
 and does not certify physical keyboards, real applications or a full
 Wayfire session. Wayfire has no CI job.
 
@@ -705,7 +713,10 @@ simulated on stdin. No physical X11 session has been tested.
 **Limitations:**
 - X11 does not isolate clients: any X client can read keys and inject them,
   so the route offers none of the protections a Wayland input method has.
-- `{clipboard}` reads the Wayland clipboard and fails closed on X11.
+- `{clipboard}` reads the X11 `CLIPBOARD` selection as `UTF8_STRING`
+  (including ICCCM `INCR` transfers); an empty clipboard, a refused
+  conversion, invalid UTF-8 or a timeout fails closed. Tested headlessly in
+  Xvfb only.
 - XTest output is not atomic (`best_effort` replacement). Characters missing
   from the layout are typed through spare keycodes, which other X clients
   briefly see in the key mapping. WayExpand verifies spare mappings under a

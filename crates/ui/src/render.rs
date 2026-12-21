@@ -460,6 +460,7 @@ fn details(view: &View<'_>, width: usize, rows: usize) -> Vec<Line> {
     let mode = match expansion.match_mode {
         MatchMode::Immediate => "expands immediately",
         MatchMode::WordBoundary => "waits for a word boundary",
+        MatchMode::Regex => "expands when its regex matches",
     };
     field(
         "Status",

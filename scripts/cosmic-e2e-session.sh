@@ -69,6 +69,53 @@ route_ready() {
     return 1
 }
 
+# No protocol tells clients which surface owns keyboard focus on COSMIC, so
+# keystroke output (wlroots virtual keyboard) cannot confirm its target and
+# the daemon blocks it. Typing a trigger must leave it untouched and be
+# reported as a refusal, never typed blind.
+cosmic_refusal_is_reported() {
+    status=$(daemon_status) || return 1
+    case "$status" in
+        *"output_uncertain_total=0"*"output_refused_total="[1-9]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+scenario_keystroke_route_blocked_without_focus_identity() {
+    # Read by route_ready above.
+    # shellcheck disable=SC2034
+    e2e_expect_blocked_route=1
+    write_config <<'EOF'
+[[expansion]]
+trigger = ";s"
+replacement = "no"
+EOF
+    result=2
+    if start_input_method_case start_sink && expand_in e2e-a "" ";s"; then
+        if wait_until 30 cosmic_refusal_is_reported; then
+            status=$(daemon_status)
+            refusal=$(printf '%s\n' "$status" | sed -n 's/^output_last_refusal=//p')
+            case "$status" in
+                *"window_tracker_identity_source=toplevel-may-not-own-keyboard-focus"*"insertion_assurance=blocked"*)
+                    if sink_text_is e2e-a ";s"; then
+                        result=0
+                    else
+                        result=1
+                    fi
+                    ;;
+                *) result=1 ;;
+            esac
+            printf 'refusal=%s ' "$refusal"
+        else
+            daemon_status >"$case_dir/status-after-refusal.txt" 2>&1 || true
+            result=1
+        fi
+    fi
+    unset e2e_expect_blocked_route
+    describe e2e-a
+    return "$result"
+}
+
 # --- runner -------------------------------------------------------------
 
 # layer-shell-focus-identity is not run here: cosmic-comp keeps the window
@@ -88,5 +135,7 @@ if [ "$e2e_input_source" = input-method ]; then
     exit 0
 fi
 
-run_backend_conformance_suite output app-filter-withheld-identity \
-    focus-transition-stress-withheld-identity
+# Keystroke output is blocked on COSMIC (see above), so the output suite
+# cannot run; check the block instead. Expansion works through the input
+# method (E2E_INPUT_SOURCE=input-method).
+run_scenarios keystroke-route-blocked-without-focus-identity
