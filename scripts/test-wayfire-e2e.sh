@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Nested Wayfire end-to-end tests.
+# Nested or headless Wayfire end-to-end tests.
 #
 #   scripts/test-wayfire-e2e.sh [--keep] [SCENARIO...]
 #   E2E_INPUT_SOURCE=input-method scripts/test-wayfire-e2e.sh [--keep]
+#   E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-wayfire-e2e.sh [--keep]
 #
-# Wayfire needs a DRM device or a parent compositor, so this harness runs a
-# private Wayfire *nested* in the current Wayland session (it opens one
-# window there) with its own runtime directory, home and configuration, then
-# runs the scenarios in scripts/wayfire-e2e-session.sh against WayExpand's
-# production daemon. Nothing touches the running desktop's settings, its
-# WayExpand daemon, or the user's configuration. CI runners have neither a
-# GPU nor a parent compositor, so this runs on developer machines only.
+# By default this harness runs a private Wayfire *nested* in the current
+# Wayland session (it opens one window there) with its own runtime
+# directory, home and configuration, then runs the scenarios in
+# scripts/wayfire-e2e-session.sh against WayExpand's production daemon.
+# Nothing touches the running desktop's settings, its WayExpand daemon, or
+# the user's configuration. E2E_HEADLESS=1 instead uses wlroots' headless
+# backend and pixman renderer, requiring no GPU or parent compositor.
 #
 # WAYFIRE may name a Wayfire binary (for example one unpacked from a package
 # without installing it); set LD_LIBRARY_PATH for its libraries and
@@ -64,18 +65,26 @@ for tool in mkfifo timeout; do
     }
 done
 parent_display=${WAYLAND_DISPLAY:-}
-if [ -z "$parent_display" ] || [ -z "${XDG_RUNTIME_DIR:-}" ]; then
-    printf '%s\n' 'error: run this from a Wayland session; Wayfire runs nested in it' >&2
-    exit 2
+compositor_env=()
+session_mode=nested
+if [ "${E2E_HEADLESS:-0}" = 1 ]; then
+    session_mode=headless
+    compositor_env=(WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1)
+else
+    if [ -z "$parent_display" ] || [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+        printf '%s\n' 'error: run this from a Wayland session; Wayfire runs nested in it (or set E2E_HEADLESS=1)' >&2
+        exit 2
+    fi
+    case "$parent_display" in
+        /*) parent_socket=$parent_display ;;
+        *) parent_socket="$XDG_RUNTIME_DIR/$parent_display" ;;
+    esac
+    [ -S "$parent_socket" ] || {
+        printf 'error: parent Wayland socket %s not found\n' "$parent_socket" >&2
+        exit 2
+    }
+    compositor_env=(WAYLAND_DISPLAY="$parent_socket")
 fi
-case "$parent_display" in
-    /*) parent_socket=$parent_display ;;
-    *) parent_socket="$XDG_RUNTIME_DIR/$parent_display" ;;
-esac
-[ -S "$parent_socket" ] || {
-    printf 'error: parent Wayland socket %s not found\n' "$parent_socket" >&2
-    exit 2
-}
 
 cd "$project_dir"
 target_dir=${CARGO_TARGET_DIR:-"$project_dir/target"}
@@ -204,9 +213,9 @@ for variable in LD_LIBRARY_PATH WAYFIRE_PLUGIN_PATH WAYFIRE_PLUGIN_XML_PATH \
     fi
 done
 
-# The nested compositor connects to the parent through an absolute socket
+# A nested compositor connects to the parent through an absolute socket
 # path, so its own clients get a private runtime directory.
-setsid env -i "${session_env[@]}" WAYLAND_DISPLAY="$parent_socket" \
+setsid env -i "${session_env[@]}" "${compositor_env[@]}" \
     "$wayfire" -c "$work/home/.config/wayfire.ini" >"$work/wayfire.log" 2>&1 &
 wayfire_pid=$!
 
@@ -270,7 +279,7 @@ case "${E2E_INPUT_SOURCE:-stdin}" in
     input-method) capture_label='input-method-v2 capture' ;;
     *) capture_label='capture simulated' ;;
 esac
-printf '\n%s passed, %s failed, %s unverified (Wayfire %s, nested, %s, focus from wlr-foreign-toplevel)\n' \
+printf '\n%s passed, %s failed, %s unverified (Wayfire %s, %s, %s, focus from wlr-foreign-toplevel)\n' \
     "$pass" "$fail" "$unverified" \
-    "$("$wayfire" --version 2>/dev/null | awk 'NR == 1 {print $1}')" "$capture_label"
+    "$("$wayfire" --version 2>/dev/null | awk 'NR == 1 {print $1}')" "$session_mode" "$capture_label"
 [ "$fail" -eq 0 ] && [ "$unverified" -eq 0 ]

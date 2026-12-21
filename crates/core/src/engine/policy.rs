@@ -75,6 +75,12 @@ impl ExpansionEngine {
     }
 
     /// Whether refused snippets are announced with a desktop notification.
+    /// Whether the IBus engine may hold triggers as preedit in terminal
+    /// fields (`ibus_terminal_preedit`).
+    pub fn ibus_terminal_preedit(&self) -> bool {
+        self.config.settings.ibus_terminal_preedit
+    }
+
     pub fn refusal_notifications(&self) -> bool {
         self.config.settings.refusal_notifications
     }

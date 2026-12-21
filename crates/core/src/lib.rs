@@ -2,7 +2,7 @@
 
 /// Version of the daemon's stable key/value control-socket status contract.
 /// Increment when a consumer must distinguish a newer required field set.
-pub const CONTROL_STATUS_SCHEMA: u32 = 45;
+pub const CONTROL_STATUS_SCHEMA: u32 = 46;
 /// Stable problem ID in GNOME rollback messages that ask the user to finish
 /// restoring input sources by hand; front ends offer to open the keyboard
 /// settings when they see it, without parsing the instructions.
@@ -25,6 +25,7 @@ mod daemon_client;
 mod daemon_status;
 mod desktop_name;
 mod engine;
+mod espanso_hub;
 mod executables;
 mod expansion_diagnosis;
 mod fleet;
@@ -44,6 +45,7 @@ mod pack;
 mod paths;
 mod policy;
 mod profiles;
+mod regex_trigger;
 mod session_context;
 mod setup_resume;
 mod store;
@@ -99,6 +101,12 @@ pub use engine::{
     TransactionOutcome, TransactionPhase, TransactionReport, WindowContext,
     MAX_WINDOW_INSTANCE_ID_BYTES,
 };
+pub use espanso_hub::{
+    convert_espanso_hub_package, espanso_hub_pack_id, find_espanso_hub_package, is_espanso_hub,
+    is_valid_espanso_hub_name, list_espanso_hub, EspansoHubConversion, EspansoHubError,
+    EspansoHubPackage, EspansoHubSummary, ESPANSO_HUB_MANIFEST_FILE, ESPANSO_HUB_PACKAGES_DIR,
+    ESPANSO_HUB_PACKAGE_FILE, ESPANSO_HUB_PACK_ID_PREFIX, MAX_HUB_PACKAGE_BYTES,
+};
 pub use executables::{
     find_wayexpand_executable, in_system_bin_dir, user_installation_bin_dir,
     wayexpand_executable_candidates, SYSTEM_BIN_DIRS,
@@ -146,10 +154,10 @@ pub use setup_resume::{
 };
 pub use store::{ConfigSnapshot, ConfigStore, ConfigStoreStatus};
 pub use template::{
-    form_fields, render_template, render_template_preview, render_template_with_cursor,
-    template_variables, today_local_date, ClipboardPrefetch, ClipboardReader, CompiledTemplate,
-    DateError, FormField, FormFieldKind, FormFieldValidation, FormValueError, FormValues,
-    SnippetLibrary, TemplateContext, TemplateError,
+    capture_variables, form_fields, render_template, render_template_preview,
+    render_template_with_cursor, template_variables, today_local_date, ClipboardPrefetch,
+    ClipboardReader, CompiledTemplate, DateError, FormField, FormFieldKind, FormFieldValidation,
+    FormValueError, FormValues, SnippetLibrary, TemplateContext, TemplateError,
 };
 pub use usage::{
     latest_usage_event_sequence, trigger_risks, usage_stats_path, SnippetUsage, TriggerRisk,

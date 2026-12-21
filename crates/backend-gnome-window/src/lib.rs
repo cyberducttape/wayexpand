@@ -310,10 +310,44 @@ pub fn active_input_source() -> Result<(String, String), GnomeWindowError> {
 /// Read GNOME Shell's live keyboard source and the model/options its active
 /// InputSourceManager settings object applies. An IBus source is returned as
 /// such so callers fail closed rather than substituting stale settings.
-pub fn active_keyboard_layout(
-) -> Result<(String, String, String, String, Vec<String>), GnomeWindowError> {
-    let connection = plain_connection()?;
-    let owner = shell_owner(&connection)?;
+pub fn active_keyboard_layout() -> Result<KeyboardLayout, GnomeWindowError> {
+    read_active_keyboard_layout(&plain_connection()?)
+}
+
+/// GNOME's active source kind and ID, its XKB layout ID, model and options.
+pub type KeyboardLayout = (String, String, String, String, Vec<String>);
+
+/// Reads the active keyboard layout repeatedly over one session-bus
+/// connection. Opening a connection authenticates and starts a bus thread,
+/// which a poller would otherwise repeat on every read. Each read still
+/// resolves the Shell's owner, checks the protocol version and that replies
+/// come from that owner; after any failure the connection is dropped and the
+/// next read opens a fresh one.
+#[derive(Default)]
+pub struct KeyboardLayoutReader {
+    connection: Option<Connection>,
+}
+
+impl KeyboardLayoutReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn read(&mut self) -> Result<KeyboardLayout, GnomeWindowError> {
+        let connection = match self.connection.take() {
+            Some(connection) => connection,
+            None => plain_connection()?,
+        };
+        let layout = read_active_keyboard_layout(&connection)?;
+        self.connection = Some(connection);
+        Ok(layout)
+    }
+}
+
+fn read_active_keyboard_layout(
+    connection: &Connection,
+) -> Result<KeyboardLayout, GnomeWindowError> {
+    let owner = shell_owner(connection)?;
     let reply = connection.call_method(
         Some(owner.as_str()),
         TRACKER_PATH,

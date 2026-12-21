@@ -18,7 +18,7 @@ use wayexpand_core::{
     default_config_path, Config, ConfigError, ConfigSnapshot, ConfigStore, FleetConfig,
     OrganizationPolicy, ValidatedConfig, WindowContext, WindowTracker,
 };
-use wayexpand_session::WindowTrackerKind;
+use wayexpand_session::{Compositor, SessionResolution, WindowTrackerKind};
 use zbus::{
     blocking::{connection::Builder, Connection},
     interface,
@@ -175,34 +175,24 @@ fn evdev_fallback_status_is_healthy(
 }
 
 /// Connect the focused-window bridge of this session's compositor, resolved
-/// exactly as the daemon resolves it. Conflicting compositor endpoints (a
-/// nested session that inherited its parent's) select no bridge.
+/// exactly as the daemon resolves it. When the evidence does not identify
+/// the session (conflicting endpoints in a nested session, or a compositor
+/// that does not own this display), no bridge is selected.
 fn connect_session_window_tracker() -> Result<Box<dyn WindowTracker>, String> {
-    if let Some(kind) = WindowTrackerKind::for_session() {
-        return kind.connect();
+    match Compositor::resolve() {
+        SessionResolution::Resolved(compositor) => WindowTrackerKind::for_compositor(compositor)
+            .ok_or_else(|| format!("{} has no window tracker", compositor.name()))?
+            .connect(),
+        SessionResolution::MissingMetadata => {
+            Err("nothing identifies this session's compositor yet".into())
+        }
+        SessionResolution::ConflictingEndpoints => {
+            Err("endpoints of more than one compositor reached this session".into())
+        }
+        SessionResolution::Unverified => {
+            Err("this session's compositor could not be confirmed".into())
+        }
     }
-    if !names_no_compositor(|name| std::env::var_os(name)) {
-        return Err("this session's compositor is ambiguous or has no window tracker".into());
-    }
-    // ibus-daemon can start this service before the session exports its
-    // desktop name. KWin and GNOME Shell are then found on the session bus.
-    WindowTrackerKind::Kwin
-        .connect()
-        .or_else(|_| WindowTrackerKind::GnomeShell.connect())
-}
-
-/// Whether the environment says nothing about which compositor this is.
-fn names_no_compositor(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
-    [
-        "XDG_CURRENT_DESKTOP",
-        "HYPRLAND_INSTANCE_SIGNATURE",
-        "NIRI_SOCKET",
-        "MIRACLESOCK",
-        "SWAYSOCK",
-        "LABWC_PID",
-    ]
-    .iter()
-    .all(|name| var(name).is_none_or(|value| value.is_empty()))
 }
 
 /// IBus factory state. Each CreateEngine call gets its own adapter and object
@@ -599,6 +589,17 @@ impl EngineObject {
                         )
                         .await
                 }
+                IbusAction::UpdatePreedit(text) => {
+                    connection
+                        .emit_signal(
+                            None::<&str>,
+                            self.path.as_str(),
+                            "org.freedesktop.IBus.Engine",
+                            "UpdatePreeditText",
+                            &preedit_signal_body(text.as_str()),
+                        )
+                        .await
+                }
             };
             result.map_err(zbus::fdo::Error::ZBus)?;
         }
@@ -623,6 +624,22 @@ impl EngineObject {
     }
 }
 
+/// `IBUS_ENGINE_PREEDIT_COMMIT`: a client that resets or loses focus
+/// commits the preedit instead of discarding it.
+const IBUS_ENGINE_PREEDIT_COMMIT: u32 = 1;
+
+/// `UpdatePreeditText(v text, u cursor_pos, b visible, u mode)`. The cursor
+/// sits after the held text; empty text hides the preedit.
+fn preedit_signal_body(text: &str) -> (Value<'static>, u32, bool, u32) {
+    let cursor = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+    (
+        Value::from(ibus_text_value(text)),
+        cursor,
+        !text.is_empty(),
+        IBUS_ENGINE_PREEDIT_COMMIT,
+    )
+}
+
 /// Emit replacement actions as IBus engine signals from a plain thread (the
 /// completion pump). D-Bus handlers use [`EngineObject::emit_actions`].
 fn emit_actions(
@@ -645,6 +662,13 @@ fn emit_actions(
                 "org.freedesktop.IBus.Engine",
                 "CommitText",
                 &(Value::from(ibus_text_value(text.as_str())),),
+            ),
+            IbusAction::UpdatePreedit(text) => connection.emit_signal(
+                None::<&str>,
+                path.as_str(),
+                "org.freedesktop.IBus.Engine",
+                "UpdatePreeditText",
+                &preedit_signal_body(text.as_str()),
             ),
         };
         result.map_err(zbus::fdo::Error::ZBus)?;
@@ -1460,22 +1484,6 @@ fn ibus_text_value(text: &str) -> zbus::zvariant::Structure<'static> {
 mod tests {
     use super::*;
     use wayexpand_core::ExpansionEngine;
-
-    #[test]
-    fn session_bus_trackers_are_tried_only_when_nothing_names_a_compositor() {
-        assert!(names_no_compositor(|_| None));
-        assert!(names_no_compositor(|_| Some("".into())));
-        for set in [
-            "XDG_CURRENT_DESKTOP",
-            "NIRI_SOCKET",
-            "HYPRLAND_INSTANCE_SIGNATURE",
-        ] {
-            assert!(
-                !names_no_compositor(|name| (name == set).then(|| "x".into())),
-                "{set}"
-            );
-        }
-    }
 
     #[test]
     fn evdev_handoff_requires_live_matching_output_and_raw_scope() {

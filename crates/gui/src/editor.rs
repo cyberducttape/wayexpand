@@ -14,6 +14,8 @@ pub(crate) struct Draft {
     pub(crate) description: String,
     pub(crate) tags: Vec<String>,
     pub(crate) category: String,
+    /// Snippet group (`wayexpand group`); empty means none.
+    pub(crate) group: String,
     pub(crate) app_filter: Vec<String>,
     pub(crate) replacement: String,
     pub(crate) enabled: bool,
@@ -44,9 +46,11 @@ impl Draft {
     /// Whether this snippet uses a setting that changes how it behaves and
     /// that the editor's basic mode hides, so opening it shows the advanced
     /// options. Tags and category only organize the library (the category is
-    /// shown in the list), so they alone do not open it.
+    /// shown in the list), so they alone do not open it; a group can switch
+    /// the snippet off, so it does.
     pub(crate) fn uses_advanced_fields(&self) -> bool {
         !self.aliases.is_empty()
+            || !self.group.trim().is_empty()
             || !self.app_filter.is_empty()
             || !self.output_file.trim().is_empty()
             || self.delivery != ExpansionDelivery::Insert
@@ -97,6 +101,7 @@ impl Draft {
             description: expansion.description.clone(),
             tags: expansion.tags.clone(),
             category: expansion.category.clone(),
+            group: expansion.group.clone(),
             app_filter: expansion.app_filter.clone(),
             replacement: expansion.replacement.clone(),
             enabled: expansion.enabled,
@@ -139,6 +144,7 @@ impl Draft {
     /// use this one conversion so a field cannot be forgotten in one of them.
     pub(crate) fn to_expansion(&self, id: String) -> Result<ExpansionConfig> {
         Ok(ExpansionConfig {
+            group: self.group.trim().to_owned(),
             id,
             trigger: self.trigger.clone(),
             replacement: self.replacement.clone(),

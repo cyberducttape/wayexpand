@@ -160,8 +160,9 @@ authorized standalone browser-scoped evdev route. It does not run beside IBus;
 runtime ownership coordination is required before that fallback is offered. Browser and embedded-editor support
 must be verified per client; success in one text field does not establish it.
 
-Active IME/preedit, dead-key, and Compose composition is not handled: triggers
-are matched against committed text. App-filtered snippets depend on the
+Active IME/preedit composition is not handled: triggers are matched against
+committed text. Triggers containing a dead-key or Compose character work on the
+input-method route only. App-filtered snippets depend on the
 specific route's focus tracker and fail closed when app identity is missing,
 stale, or unbound to the active input context. The GNOME Shell extension
 provides authenticated focus updates to subscribing WayExpand services; the
@@ -401,8 +402,10 @@ and PIN fields are refused.
   NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"` to its config. A
   launcher or other layer surface with keyboard focus, and the overview,
   report no window, so app filters fail closed there.
-- ⏳ evdev capture is not offered: WayExpand has no niri keyboard layout
-  source yet, so raw keys could not be translated
+- ⏳ evdev capture is available as an explicit fallback (`wayexpand setup
+  --backend evdev`), with the layout read from niri's IPC and the keymap
+  niri sends over Wayland. It has not been tested on a real niri session;
+  keys fail closed when the two do not agree.
 
 ---
 
@@ -417,7 +420,8 @@ and PIN fields are refused.
   (`scripts/test-labwc-e2e.sh`); not certified on a physical labwc desktop
 - ✅ Window tracking (app_filter) over `wlr-foreign-toplevel-management`.
   The service recognizes labwc by `LABWC_PID` or `XDG_CURRENT_DESKTOP`,
-  which labwc exports to user services when it runs on a real display.
+  which labwc exports to user services when it runs on a real display;
+  `LABWC_PID` counts only if that labwc serves `WAYLAND_DISPLAY`.
 - ⚠️ labwc keeps the window under a launcher or panel menu activated, so
   app-filtered snippets for that window can still expand while you type in
   the launcher
@@ -428,9 +432,11 @@ and PIN fields are refused.
 
 ### Wayfire — experimental
 
-Wayfire turns input-method-v2 off by default. Turn it on, and have
-launchers take focus away from the window underneath, in `wayfire.ini`,
-then restart Wayfire:
+Wayfire turns input-method-v2 off by default. Run `wayexpand setup` in a
+terminal: it shows the two settings below and, if you agree, adds them to
+the `wayfire.ini` Wayfire loaded (after backing it up to `wayfire.ini.bak`).
+Then restart Wayfire and run `wayexpand setup` again. To make the change
+yourself, put this in `wayfire.ini` and restart Wayfire:
 
 ```ini
 [workarounds]
@@ -490,7 +496,8 @@ sure your display manager exports those values or run
 `systemctl --user import-environment DISPLAY XAUTHORITY` from your session
 startup. Setup only offers the XTest route after it can reach the X server,
 verify XTEST/XKEYBOARD and the complete active XKB symbol map, and find the
-EWMH active-window property. `{clipboard}` is not available on X11.
+EWMH active-window property. `{clipboard}` reads the X11 `CLIPBOARD`
+selection.
 Neither route has been tested on a physical X11 desktop yet.
 
 ---

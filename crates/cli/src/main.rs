@@ -15,6 +15,7 @@ mod setup_ibus;
 mod setup_service;
 mod setup_transaction;
 mod sync;
+mod wayfire_config;
 
 use anyhow::{bail, Context, Error, Result};
 use backup::{create_backup, default_backup_destination};
@@ -163,6 +164,8 @@ fn run() -> Result<()> {
         Some("list") => list_command(args)?,
         Some("search") => search_command(args)?,
         Some("schema") => schema_command(args)?,
+        Some("agent-skill") => commands::json_schema::agent_skill_command(args)?,
+        Some("group") => commands::config::group_command(args)?,
         Some("validate") => validate_command(args)?,
         Some("import") => import_command(args)?,
         Some("pack") => pack_command(args)?,

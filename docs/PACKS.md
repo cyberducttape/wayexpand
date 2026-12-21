@@ -10,6 +10,11 @@ The fixtures are exercised by `wayexpand pack test`, run alongside
 validation. The catalog is local and works offline. Install only the libraries
 you want.
 
+A pack may put its snippets in a `group` (for example the pack's name), so
+users can switch them off with `wayexpand group disable NAME` without
+uninstalling the pack. A pack cannot switch groups off itself:
+`settings.disabled_groups` from a pack layer is ignored.
+
 ## Authoring and CI checks
 
 Run the same checks locally and in a Git hook or CI job:
@@ -370,6 +375,57 @@ calendar date, and a summary. Manifest text (name, publisher, description,
 review fields, capabilities, and allowed actions) cannot contain control
 characters, including newlines, because it is displayed before any trust
 decision.
+
+## Espanso Hub packages
+
+An offline copy of the [Espanso Hub](https://github.com/espanso/hub) can be
+added like any other Git catalog. Its packages are then searched, inspected
+and installed by name with an `espanso:` reference:
+
+```bash
+wayexpand library add https://github.com/espanso/hub --name espanso-hub
+wayexpand pack search greek
+wayexpand pack inspect espanso:greek-letters
+wayexpand pack install espanso:greek-letters
+wayexpand pack install espanso:greek-letters@0.1.0 --replace
+```
+
+Use `espanso:<library>/<package>` when more than one hub copy is registered.
+Without `@<version>` the highest version available offline is used.
+
+Hub packages are unreviewed third-party content, so they are handled
+conservatively:
+
+- Library intake checks out only each package's `_manifest.yml` and
+  `package.yml`. Scripts, images and other files in the hub are never written
+  to disk. A package version whose files exceed the per-blob limit is left out
+  instead of failing the whole hub.
+- Each package is converted with the strict Espanso importer (see
+  [Migrating from Espanso](MIGRATION_FROM_ESPANSO.md)). A match is kept only
+  if it converts exactly. Shell and script variables, clipboard access, and
+  options without a WayExpand equivalent are left out, as is every
+  definition of a trigger that the package defines more than once. `pack
+  inspect` and `pack install` list what was left out, naming each match by
+  its trigger only. A package with nothing convertible is refused.
+- The result is an ordinary unsigned pack with the ID `espanso.<package>`,
+  no review record, and an attribution naming the hub package and version.
+  Installation applies the usual signature policy, organization policy,
+  version ordering and fingerprint checks. Organizations that require
+  signed packs therefore refuse hub packages unless they review and sign a
+  converted copy themselves.
+- Conversion is deterministic: converting the same package version again
+  gives the same fingerprint, so `--expected-fingerprint` and pack locks work.
+- `pack search` and `library search` show how each package converts: how
+  many snippets are kept and left out, and the main reasons (for example
+  "runs scripts or shell commands"), or why the package cannot be converted
+  at all. JSON results carry this as `compatibility`. It is worked out once,
+  by converting every package, when the hub copy is added (or on the first
+  search of an older copy), and cached in the copy's
+  `.wayexpand-hub-compatibility.json`. A different commit or WayExpand build
+  recomputes it.
+
+Hub packages do not carry a machine-readable license; check the package's
+page before redistributing a converted copy.
 
 ## Inspect and import
 

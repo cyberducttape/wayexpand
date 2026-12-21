@@ -56,6 +56,7 @@ use xkbcommon_rs::{Context, Keymap as XkbKeymap};
 mod connection;
 mod events;
 mod fcitx5;
+pub use fcitx5::{probe as probe_fcitx5_bridge, BridgeProbe as Fcitx5BridgeProbe};
 mod injection;
 mod keymap;
 mod lifecycle;

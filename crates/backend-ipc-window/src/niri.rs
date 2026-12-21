@@ -127,15 +127,36 @@ struct Window {
     is_focused: bool,
 }
 
-fn parse_window(value: &Value, include_titles: bool) -> Option<(u64, Window)> {
-    let id = value.get("id")?.as_u64()?;
-    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
-    Some((
+fn malformed(what: &str) -> IpcWindowError {
+    IpcWindowError::Protocol(format!("{what} is missing or malformed"))
+}
+
+/// Parse one window strictly. Focus decided from a partly understood window
+/// list could authorize the wrong window, so a record without a usable ID or
+/// focus flag is an error, never "not focused". Values are left out of
+/// errors: they may be private.
+fn parse_window(value: &Value, include_titles: bool) -> Result<(u64, Window), IpcWindowError> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| malformed("window ID"))?;
+    let is_focused = value
+        .get("is_focused")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| malformed("window focus flag"))?;
+    // niri sends null for a window that has not set one.
+    let text = |key: &str| match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(malformed(key)),
+    };
+    let title = text("title")?;
+    Ok((
         id,
         Window {
-            app_id: text("app_id"),
-            title: include_titles.then(|| text("title")).flatten(),
-            is_focused: value.get("is_focused").and_then(Value::as_bool) == Some(true),
+            app_id: text("app_id")?,
+            title: title.filter(|_| include_titles),
+            is_focused,
         },
     ))
 }
@@ -190,8 +211,17 @@ struct State {
 
 impl State {
     fn apply(&mut self, event: &Value, include_titles: bool) -> Result<(), IpcWindowError> {
-        let Some((kind, body)) = event.as_object().and_then(|object| object.iter().next()) else {
+        // niri sends each event as an object with exactly one member, named
+        // after the event. More than one is malformed: acting on any member
+        // would apply part of an event.
+        let Some(object) = event.as_object() else {
             return Err(IpcWindowError::Protocol("event is not an object".into()));
+        };
+        let mut members = object.iter();
+        let (Some((kind, body)), None) = (members.next(), members.next()) else {
+            return Err(IpcWindowError::Protocol(
+                "event does not have exactly one variant".into(),
+            ));
         };
         match kind.as_str() {
             "WindowsChanged" => {
@@ -199,32 +229,27 @@ impl State {
                     .get("windows")
                     .and_then(Value::as_array)
                     .ok_or_else(|| IpcWindowError::Protocol("WindowsChanged has no list".into()))?;
-                self.windows = windows
-                    .iter()
-                    .filter_map(|window| parse_window(window, include_titles))
-                    .collect();
-                self.focused = self
-                    .windows
-                    .iter()
-                    .find_map(|(id, window)| window.is_focused.then_some(*id));
-                if self
-                    .windows
-                    .values()
-                    .filter(|window| window.is_focused)
-                    .count()
-                    > 1
-                {
-                    self.focused = None;
+                let mut parsed = HashMap::with_capacity(windows.len());
+                for window in windows {
+                    let (id, window) = parse_window(window, include_titles)?;
+                    if parsed.insert(id, window).is_some() {
+                        return Err(IpcWindowError::Protocol("duplicate window ID".into()));
+                    }
                 }
+                self.windows = parsed;
+                let mut focused = self
+                    .windows
+                    .iter()
+                    .filter_map(|(id, window)| window.is_focused.then_some(*id));
+                self.focused = match (focused.next(), focused.next()) {
+                    (Some(id), None) => Some(id),
+                    _ => None,
+                };
                 self.windows_received = true;
             }
             "WindowOpenedOrChanged" => {
-                let (id, window) = body
-                    .get("window")
-                    .and_then(|window| parse_window(window, include_titles))
-                    .ok_or_else(|| {
-                        IpcWindowError::Protocol("WindowOpenedOrChanged has no window".into())
-                    })?;
+                let window = body.get("window").ok_or_else(|| malformed("window"))?;
+                let (id, window) = parse_window(window, include_titles)?;
                 if window.is_focused {
                     self.focused = Some(id);
                 } else if self.focused == Some(id) {
@@ -233,15 +258,22 @@ impl State {
                 self.windows.insert(id, window);
             }
             "WindowClosed" => {
-                if let Some(id) = body.get("id").and_then(Value::as_u64) {
-                    self.windows.remove(&id);
-                    if self.focused == Some(id) {
-                        self.focused = None;
-                    }
+                let id = body
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| malformed("closed window ID"))?;
+                self.windows.remove(&id);
+                if self.focused == Some(id) {
+                    self.focused = None;
                 }
             }
             "WindowFocusChanged" => {
-                self.focused = body.get("id").and_then(Value::as_u64);
+                // null: no window has focus.
+                self.focused = match body.get("id") {
+                    Some(Value::Null) => None,
+                    Some(id) => Some(id.as_u64().ok_or_else(|| malformed("focused window ID"))?),
+                    None => return Err(malformed("focused window ID")),
+                };
             }
             "OverviewOpenedOrClosed" => {
                 self.overview_open =
@@ -434,6 +466,145 @@ impl WindowTracker for NiriWindowTracker {
     }
 }
 
+/// niri's keyboard layouts: the XKB layout names of its keymap, in group
+/// order, and the active group. niri applies one keymap to every keyboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NiriKeyboardLayouts {
+    pub names: Vec<String>,
+    pub current_idx: u32,
+}
+
+/// Parse `{"names": [...], "current_idx": n}`. Anything unusable (no names,
+/// an empty name, an index outside the list) is `None`: a layout guessed
+/// from partial data would decode keys wrongly.
+fn parse_keyboard_layouts(value: &Value) -> Option<NiriKeyboardLayouts> {
+    let names = value
+        .get("names")?
+        .as_array()?
+        .iter()
+        .map(|name| name.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let current_idx = u32::try_from(value.get("current_idx")?.as_u64()?).ok()?;
+    (!names.is_empty()
+        && names.iter().all(|name| !name.is_empty())
+        && (current_idx as usize) < names.len())
+    .then_some(NiriKeyboardLayouts { names, current_idx })
+}
+
+/// What one event did to the keyboard layouts.
+#[derive(Debug, PartialEq, Eq)]
+enum LayoutUpdate {
+    Unchanged,
+    Changed,
+}
+
+fn apply_layout_event(
+    layouts: &mut Option<NiriKeyboardLayouts>,
+    event: &Value,
+) -> Result<LayoutUpdate, IpcWindowError> {
+    let Some(object) = event.as_object() else {
+        return Err(IpcWindowError::Protocol("event is not an object".into()));
+    };
+    let mut members = object.iter();
+    let (Some((kind, body)), None) = (members.next(), members.next()) else {
+        return Err(IpcWindowError::Protocol(
+            "event does not have exactly one variant".into(),
+        ));
+    };
+    let next = match kind.as_str() {
+        "KeyboardLayoutsChanged" => body
+            .get("keyboard_layouts")
+            .and_then(parse_keyboard_layouts),
+        "KeyboardLayoutSwitched" => {
+            let index = body
+                .get("idx")
+                .and_then(Value::as_u64)
+                .and_then(|index| u32::try_from(index).ok());
+            // A switch only makes sense against known names; an index
+            // outside them invalidates the layout until niri resends it.
+            layouts.as_ref().and_then(|known| {
+                index
+                    .filter(|index| (*index as usize) < known.names.len())
+                    .map(|current_idx| NiriKeyboardLayouts {
+                        names: known.names.clone(),
+                        current_idx,
+                    })
+            })
+        }
+        _ => return Ok(LayoutUpdate::Unchanged),
+    };
+    if *layouts == next {
+        return Ok(LayoutUpdate::Unchanged);
+    }
+    *layouts = next;
+    Ok(LayoutUpdate::Changed)
+}
+
+/// A subscription to niri's keyboard layout changes over its event stream.
+/// The stream starts with a replay of the current state; the layouts are
+/// `None` until niri reports them, and after any malformed or contradictory
+/// report.
+pub struct NiriKeyboardLayoutEvents {
+    stream: UnixStream,
+    buffer: Vec<u8>,
+    layouts: Option<NiriKeyboardLayouts>,
+}
+
+impl NiriKeyboardLayoutEvents {
+    pub fn subscribe(timeout: Duration) -> Result<Self, IpcWindowError> {
+        Self::subscribe_at(&socket_path()?, timeout)
+    }
+
+    fn subscribe_at(socket: &Path, timeout: Duration) -> Result<Self, IpcWindowError> {
+        let deadline = Instant::now() + timeout;
+        let mut stream = connect_until(socket, deadline)?;
+        let mut buffer = Vec::new();
+        exchange(&mut stream, &mut buffer, "EventStream", "Handled", deadline)
+            .map_err(|_| IpcWindowError::SubscriptionRefused)?;
+        let mut events = Self {
+            stream,
+            buffer,
+            layouts: None,
+        };
+        // Read the replay up to its end marker so the first `layouts()`
+        // reflects niri's current state rather than nothing.
+        loop {
+            let line = read_line_until(&mut events.stream, &mut events.buffer, deadline)?;
+            let event = parse_event(&line)?;
+            apply_layout_event(&mut events.layouts, &event)?;
+            if event.get("ConfigLoaded").is_some() {
+                break;
+            }
+        }
+        Ok(events)
+    }
+
+    pub fn layouts(&self) -> Option<&NiriKeyboardLayouts> {
+        self.layouts.as_ref()
+    }
+
+    /// Wait until `deadline` for the next event. `Ok(true)` means the
+    /// layouts changed; `Ok(false)` that the deadline passed or an
+    /// unrelated event arrived. An error means the stream ended.
+    pub fn next(&mut self, deadline: Instant) -> Result<bool, IpcWindowError> {
+        loop {
+            if let Some(line) = take_line(&mut self.buffer) {
+                let event = parse_event(&line)?;
+                return Ok(apply_layout_event(&mut self.layouts, &event)? == LayoutUpdate::Changed);
+            }
+            match fill_until(&mut self.stream, &mut self.buffer, deadline, LINE_LIMIT)? {
+                Filled::Data => {}
+                Filled::TimedOut => return Ok(false),
+            }
+        }
+    }
+}
+
+fn parse_event(line: &[u8]) -> Result<Value, IpcWindowError> {
+    serde_json::from_slice(line)
+        .map_err(|error| IpcWindowError::Protocol(format!("event is not JSON: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,6 +689,73 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_layouts_follow_changes_and_switches() {
+        let dir = TempDir::new();
+        let mut events = initial(vec![]);
+        events.insert(
+            2,
+            json!({"KeyboardLayoutsChanged": {"keyboard_layouts": {
+                "names": ["English (US)", "German"], "current_idx": 0}}}),
+        );
+        let socket = fake_niri(
+            &dir,
+            events,
+            vec![
+                json!({"KeyboardLayoutSwitched": {"idx": 1}}),
+                // Outside the known names: invalid until niri resends.
+                json!({"KeyboardLayoutSwitched": {"idx": 5}}),
+                json!({"KeyboardLayoutsChanged": {"keyboard_layouts": {
+                    "names": ["French"], "current_idx": 0}}}),
+            ],
+        );
+        let mut layouts =
+            NiriKeyboardLayoutEvents::subscribe_at(&socket, Duration::from_secs(2)).unwrap();
+        let expect = |names: &[&str], current_idx| NiriKeyboardLayouts {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            current_idx,
+        };
+        assert_eq!(
+            layouts.layouts(),
+            Some(&expect(&["English (US)", "German"], 0))
+        );
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        assert!(layouts.next(deadline()).unwrap());
+        assert_eq!(
+            layouts.layouts(),
+            Some(&expect(&["English (US)", "German"], 1))
+        );
+        assert!(layouts.next(deadline()).unwrap());
+        assert_eq!(layouts.layouts(), None);
+        assert!(layouts.next(deadline()).unwrap());
+        assert_eq!(layouts.layouts(), Some(&expect(&["French"], 0)));
+    }
+
+    #[test]
+    fn unusable_keyboard_layouts_are_rejected() {
+        for body in [
+            json!({"names": [], "current_idx": 0}),
+            json!({"names": ["English (US)"], "current_idx": 1}),
+            json!({"names": [""], "current_idx": 0}),
+            json!({"names": ["English (US)", 3], "current_idx": 0}),
+            json!({"names": ["English (US)"]}),
+        ] {
+            assert_eq!(parse_keyboard_layouts(&body), None, "{body}");
+        }
+        // A switch with no known names stays unknown.
+        let mut layouts = None;
+        apply_layout_event(&mut layouts, &json!({"KeyboardLayoutSwitched": {"idx": 0}})).unwrap();
+        assert_eq!(layouts, None);
+    }
+
+    #[test]
+    fn unknown_well_formed_events_are_still_tolerated() {
+        let mut state = State::default();
+        state
+            .apply(&json!({"SomeFutureEvent": {"anything": [1, 2]}}), false)
+            .unwrap();
+    }
+
+    #[test]
     fn incomplete_or_ambiguous_snapshots_never_authorize_a_window() {
         let mut state = State::default();
         state
@@ -535,6 +773,70 @@ mod tests {
         assert!(state
             .apply(&json!({"OverviewOpenedOrClosed": {}}), false)
             .is_err());
+    }
+
+    #[test]
+    fn malformed_windows_never_authorize_another_one() {
+        let without = |key: &str| {
+            let mut record = window(2, "firefox", "secret", false);
+            record.as_object_mut().unwrap().remove(key);
+            record
+        };
+        let with = |key: &str, value: Value| {
+            let mut record = window(2, "firefox", "secret", false);
+            record[key] = value;
+            record
+        };
+        for bad in [
+            without("id"),
+            with("id", json!("2")),
+            without("is_focused"),
+            with("is_focused", json!(null)),
+            with("is_focused", json!("true")),
+            with("app_id", json!(7)),
+            with("title", json!([])),
+            json!(null),
+            // The same ID as the focused window.
+            window(1, "firefox", "secret", false),
+        ] {
+            let dir = TempDir::new();
+            let events = initial(vec![window(1, "foot", "", true), bad.clone()]);
+            let socket = fake_niri(&dir, events, vec![]);
+            let error = NiriWindowTracker::query_focused_window_at(&socket, false)
+                .expect_err(&bad.to_string())
+                .to_string();
+            assert!(!error.contains("secret") && !error.contains("firefox"));
+        }
+        // niri reports null for a window without an app ID or title.
+        let mut state = State::default();
+        let unnamed = json!({"id": 3, "app_id": null, "title": null, "is_focused": true});
+        state
+            .apply(&json!({"WindowsChanged": {"windows": [unnamed]}}), false)
+            .unwrap();
+        assert_eq!(state.focused().context.and_then(|c| c.app_id), None);
+    }
+
+    #[test]
+    fn a_malformed_later_event_loses_the_tracker_instead_of_keeping_focus() {
+        for bad in [
+            json!({"WindowFocusChanged": {}}),
+            json!({"WindowFocusChanged": {"id": "2"}}),
+            json!({"WindowClosed": {}}),
+            json!({"WindowOpenedOrChanged": {"window": {"id": 1, "app_id": "foot"}}}),
+            // Two variants in one event, even if each would be valid alone.
+            json!({"WindowFocusChanged": {"id": 1}, "WindowClosed": {"id": 1}}),
+            json!({}),
+        ] {
+            let dir = TempDir::new();
+            let events = initial(vec![window(1, "foot", "", true)]);
+            let socket = fake_niri(&dir, events, vec![bad.clone()]);
+            let mut tracker = NiriWindowTracker::connect(&socket, None, false).unwrap();
+            assert_eq!(app(next(&mut tracker)).as_deref(), Some("foot"));
+            let error = tracker
+                .next_window_timeout(Duration::from_secs(2))
+                .expect_err(&bad.to_string());
+            assert!(error.retryable);
+        }
     }
 
     #[test]

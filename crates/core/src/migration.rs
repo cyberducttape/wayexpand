@@ -17,6 +17,13 @@ struct EspansoDocument {
     matches: Vec<EspansoMatch>,
     #[serde(default)]
     global_vars: EspansoGlobalVars,
+    /// Older hub packages repeat their name here. It is only a label.
+    #[serde(default, rename = "name")]
+    _name: Option<serde::de::IgnoredAny>,
+    /// Older hub packages name the Espanso configuration they merge into
+    /// (`parent: default`). WayExpand has one, so it is ignored.
+    #[serde(default, rename = "parent")]
+    _parent: Option<serde::de::IgnoredAny>,
     /// Unmapped options. Only their names are reported, so the values are
     /// skipped unparsed: any YAML value (integer keys, `.nan`) is accepted.
     #[serde(flatten)]
@@ -63,6 +70,14 @@ struct EspansoMatch {
     label: Option<String>,
     #[serde(default)]
     propagate_case: bool,
+    /// Espanso's `word: true` fires only between word separators and keeps
+    /// the separator, which is WayExpand's word-boundary match mode.
+    #[serde(default)]
+    word: bool,
+    /// Espanso search-bar keywords. They never change what is typed, so they
+    /// are accepted and dropped.
+    #[serde(default, rename = "search_terms")]
+    _search_terms: Option<serde::de::IgnoredAny>,
     /// Unmapped options. Only their names are reported, so the values are
     /// skipped unparsed: any YAML value (integer keys, `.nan`) is accepted.
     #[serde(flatten)]
@@ -269,14 +284,40 @@ fn import_espanso_file_with_mode(
     path: &Path,
     mode: EspansoImportMode,
 ) -> Result<EspansoImport, MigrationError> {
-    import_espanso_file_with_limit(path, mode, MAX_CONFIG_BYTES, true).map(|(imported, _)| imported)
+    import_espanso_file_with_limit(path, mode, MAX_CONFIG_BYTES, Validation::Fail)
+        .map(|(imported, _)| imported)
+}
+
+/// How a single-file import treats a configuration that does not validate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Validation {
+    /// Leave validation to the caller (directory imports validate the merge).
+    Deferred,
+    /// Fail the import, so users can fix their own files.
+    Fail,
+    /// Drop the offending matches and report them; for third-party packages.
+    DropInvalidMatches,
+}
+
+/// Import one Espanso Hub `package.yml` strictly. Unlike a user's own files,
+/// a third-party package that defines a trigger twice or uses template
+/// syntax WayExpand cannot parse loses only those matches, which are
+/// reported, instead of failing as a whole.
+pub(crate) fn import_espanso_package_file(path: &Path) -> Result<EspansoImport, MigrationError> {
+    import_espanso_file_with_limit(
+        path,
+        EspansoImportMode::Strict,
+        MAX_CONFIG_BYTES,
+        Validation::DropInvalidMatches,
+    )
+    .map(|(imported, _)| imported)
 }
 
 fn import_espanso_file_with_limit(
     path: &Path,
     mode: EspansoImportMode,
     maximum_bytes: usize,
-    validate: bool,
+    validation: Validation,
 ) -> Result<(EspansoImport, usize), MigrationError> {
     let read_error = |source: std::io::Error| MigrationError::Read {
         path: path.display().to_string(),
@@ -501,6 +542,7 @@ fn import_espanso_file_with_limit(
             });
         }
         expansion.push(ExpansionConfig {
+            group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger,
             replacement,
@@ -509,7 +551,11 @@ fn import_espanso_file_with_limit(
             tags: vec!["imported".into()],
             category: String::new(),
             app_filter: Vec::new(),
-            match_mode: MatchMode::Immediate,
+            match_mode: if item.word {
+                MatchMode::WordBoundary
+            } else {
+                MatchMode::Immediate
+            },
             command: None,
             enabled: true,
             propagate_case: item.propagate_case,
@@ -523,9 +569,13 @@ fn import_espanso_file_with_limit(
         settings: Settings::default(),
         organization: OrganizationPolicy::default(),
     };
-    if validate {
+    if validation != Validation::Deferred {
         remove_unresolved_nested_matches(&mut config, &mut report);
-        config.validate()?;
+        if validation == Validation::DropInvalidMatches {
+            validate_dropping_invalid_matches(&mut config, &mut report)?;
+        } else {
+            config.validate()?;
+        }
     }
     let skipped = report.unsupported;
     Ok((
@@ -616,7 +666,8 @@ fn import_espanso_directory(
     let mut bytes_consumed = 0usize;
     for file in files {
         let remaining = MAX_CONFIG_BYTES.saturating_sub(bytes_consumed);
-        let (imported, bytes_read) = import_espanso_file_with_limit(&file, mode, remaining, false)?;
+        let (imported, bytes_read) =
+            import_espanso_file_with_limit(&file, mode, remaining, Validation::Deferred)?;
         bytes_consumed = bytes_consumed.saturating_add(bytes_read);
         combined.report.fully_migrated += imported.report.fully_migrated;
         combined.report.migrated_with_warnings += imported.report.migrated_with_warnings;
@@ -644,6 +695,97 @@ fn import_espanso_directory(
     combined.config.validate()?;
     combined.skipped = combined.report.unsupported;
     Ok(combined)
+}
+
+/// Most removals one import makes before the remaining error is returned.
+/// Each removal revalidates the whole configuration, so this bounds the work
+/// a hostile file can cause.
+const MAX_DROPPED_INVALID_MATCHES: usize = 256;
+
+/// Validate, dropping individual matches whose replacement WayExpand cannot
+/// parse, and every match of a trigger that is defined more than once
+/// (Espanso asks which one to use; WayExpand cannot, so it keeps neither).
+/// Other errors fail the import. The reasons never quote snippet content.
+fn validate_dropping_invalid_matches(
+    config: &mut Config,
+    report: &mut EspansoImportReport,
+) -> Result<(), MigrationError> {
+    let warned: std::collections::HashSet<_> = report
+        .warnings
+        .iter()
+        .map(|warning| warning.trigger.clone())
+        .collect();
+    // Every duplicate at once, with the check validation uses (effective
+    // triggers of keyboard-matchable literal snippets). Removing them one
+    // validation at a time cost a full revalidation per duplicate.
+    let mut owners: std::collections::HashMap<String, Vec<usize>> = Default::default();
+    for (index, expansion) in config.expansion.iter().enumerate() {
+        if expansion.is_keyboard_matchable() && !expansion.is_regex() {
+            for trigger in expansion.effective_triggers() {
+                owners.entry(trigger).or_default().push(index);
+            }
+        }
+    }
+    let mut duplicated: Vec<usize> = owners
+        .into_values()
+        .filter(|indices| indices.len() > 1)
+        .flatten()
+        .collect();
+    duplicated.sort_unstable();
+    duplicated.dedup();
+    drop_matches(
+        config,
+        report,
+        &warned,
+        duplicated,
+        "the trigger is defined more than once, so neither definition was imported",
+    );
+    for _ in 0..MAX_DROPPED_INVALID_MATCHES {
+        let (drop, reason): (Vec<usize>, &str) = match config.validate() {
+            Ok(()) => return Ok(()),
+            Err(ConfigError::InvalidTemplate { index, .. }) => (
+                vec![index],
+                "the replacement uses template syntax WayExpand cannot parse",
+            ),
+            Err(ConfigError::DuplicateTrigger { trigger, .. }) => (
+                config
+                    .expansion
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, expansion)| expansion.effective_triggers().contains(&trigger))
+                    .map(|(index, _)| index)
+                    .collect(),
+                "the trigger is defined more than once, so neither definition was imported",
+            ),
+            Err(error) => return Err(error.into()),
+        };
+        drop_matches(config, report, &warned, drop, reason);
+    }
+    config.validate().map_err(Into::into)
+}
+
+/// Remove the expansions at `indices` (ascending, unique) and record each
+/// as left out for `reason`.
+fn drop_matches(
+    config: &mut Config,
+    report: &mut EspansoImportReport,
+    warned: &std::collections::HashSet<String>,
+    indices: Vec<usize>,
+    reason: &str,
+) {
+    for index in indices.into_iter().rev() {
+        let expansion = config.expansion.remove(index);
+        if warned.contains(&expansion.trigger) {
+            report.migrated_with_warnings = report.migrated_with_warnings.saturating_sub(1);
+        } else {
+            report.fully_migrated = report.fully_migrated.saturating_sub(1);
+        }
+        report.unsupported += 1;
+        report.unsupported_matches.push(EspansoUnsupportedMatch {
+            trigger: expansion.trigger,
+            reason: reason.into(),
+        });
+    }
 }
 
 fn remove_unresolved_nested_matches(config: &mut Config, report: &mut EspansoImportReport) {
@@ -818,7 +960,7 @@ mod tests {
         ));
         fs::write(
             &path,
-            "global_vars:\n  name: Example\nmatches:\n  - trigger: ':plain'\n    replace: Hello\n  - trigger: ':case'\n    replace: Hello\n    propagate_case: true\n  - trigger: ':word'\n    replace: Hello\n    word: true\n  - trigger: ':dynamic'\n    vars:\n      - name: output\n        type: shell\n",
+            "global_vars:\n  name: Example\nmatches:\n  - trigger: ':plain'\n    replace: Hello\n  - trigger: ':case'\n    replace: Hello\n    propagate_case: true\n  - trigger: ':word'\n    replace: Hello\n    left_word: true\n  - trigger: ':dynamic'\n    vars:\n      - name: output\n        type: shell\n",
         )
         .unwrap();
 
@@ -835,7 +977,10 @@ mod tests {
             .any(|warning| warning.trigger == ":case"));
         assert!(imported.report.warnings.iter().any(|warning| {
             warning.trigger == ":word"
-                && warning.details.iter().any(|detail| detail.contains("word"))
+                && warning
+                    .details
+                    .iter()
+                    .any(|detail| detail.contains("left_word"))
         }));
         assert_eq!(imported.report.unsupported_matches[0].trigger, ":dynamic");
         fs::remove_file(path).unwrap();
@@ -849,7 +994,7 @@ mod tests {
         ));
         fs::write(
             &path,
-            "matches:\n  - trigger: ':plain'\n    replace: Hello\n  - trigger: ':word'\n    replace: Hello\n    word: true\n",
+            "matches:\n  - trigger: ':plain'\n    replace: Hello\n  - trigger: ':word'\n    replace: Hello\n    left_word: true\n",
         )
         .unwrap();
 
@@ -860,8 +1005,89 @@ mod tests {
         assert_eq!(imported.report.unsupported_matches[0].trigger, ":word");
         assert!(imported.report.unsupported_matches[0]
             .reason
-            .contains("word"));
+            .contains("left_word"));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn word_matches_become_word_boundary_and_search_terms_are_dropped() {
+        let path =
+            std::env::temp_dir().join(format!("wayexpand-espanso-word-{}.yml", std::process::id()));
+        fs::write(
+            &path,
+            "matches:\n  - trigger: 'teh'\n    replace: the\n    word: true\n    search_terms: [typo, the]\n  - trigger: ':now'\n    replace: Now\n    word: false\n",
+        )
+        .unwrap();
+
+        let imported = import_espanso_with_mode(&path, EspansoImportMode::Strict).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(imported.report.fully_migrated, 2);
+        assert_eq!(imported.report.unsupported, 0);
+        assert!(imported.report.warnings.is_empty());
+        assert_eq!(
+            imported.config.expansion[0].match_mode,
+            MatchMode::WordBoundary
+        );
+        assert_eq!(
+            imported.config.expansion[1].match_mode,
+            MatchMode::Immediate
+        );
+    }
+
+    #[test]
+    fn hub_packages_drop_only_duplicate_and_unparsable_matches() {
+        let path =
+            std::env::temp_dir().join(format!("wayexpand-espanso-drop-{}.yml", std::process::id()));
+        fs::write(
+            &path,
+            "name: example\nparent: default\nmatches:\n  - trigger: ':dup'\n    replace: one\n  - trigger: ':ok'\n    replace: fine\n  - trigger: ':dup'\n    replace: two\n  - trigger: ':dup'\n    replace: three\n  - trigger: ':face'\n    replace: '{{(>_<)}}'\n",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            import_espanso_with_mode(&path, EspansoImportMode::Strict),
+            Err(MigrationError::Invalid(_))
+        ));
+        let imported = import_espanso_package_file(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        let triggers: Vec<_> = imported
+            .config
+            .expansion
+            .iter()
+            .map(|expansion| expansion.trigger.as_str())
+            .collect();
+        assert_eq!(triggers, [":ok"]);
+        assert_eq!(imported.report.fully_migrated, 1);
+        assert_eq!(imported.report.unsupported, 4);
+        assert!(imported
+            .report
+            .unsupported_matches
+            .iter()
+            .all(|unsupported| !unsupported.reason.contains("(>_<)")));
+    }
+
+    #[test]
+    fn hub_packages_drop_any_number_of_duplicates_in_one_pass() {
+        // More duplicates than the per-validation removal cap allows.
+        let mut yaml = String::from("matches:\n  - trigger: ':keep'\n    replace: kept\n");
+        for index in 0..300 {
+            for copy in 0..2 {
+                yaml.push_str(&format!(
+                    "  - trigger: ':d{index}'\n    replace: 'copy {copy}'\n"
+                ));
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "wayexpand-espanso-many-dups-{}.yml",
+            std::process::id()
+        ));
+        fs::write(&path, yaml).unwrap();
+        let imported = import_espanso_package_file(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(imported.config.expansion.len(), 1);
+        assert_eq!(imported.config.expansion[0].trigger, ":keep");
+        assert_eq!(imported.report.unsupported, 600);
+        assert_eq!(imported.report.fully_migrated, 1);
     }
 
     #[test]

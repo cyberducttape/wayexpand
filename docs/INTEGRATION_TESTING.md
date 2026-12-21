@@ -94,7 +94,10 @@ Inside each compositor session:
   capture or an active desktop has been certified.
 
 The JSON report includes the WayExpand build version, commit, and Unix run
-timestamp so an archived result can be tied to the tested binary. Its scope
+timestamp so an archived result can be tied to the tested binary. The report
+keeps one status per check; set `WAYEXPAND_CERTIFY_HARNESS_OUTPUT=FILE` to also
+save the harness's full output, which says why a scenario failed.
+`scripts/test-doctor-certify.sh` does this and prints the file on failure. Its scope
 and limitations are included in the report; a private headless result is not
 evidence of physical keyboard capture or certification on the active desktop.
 
@@ -301,12 +304,24 @@ Hyprland activates an input method only when a field enables text input,
 so its input-method cases start the daemon before the window, as at login.
 CI does not run this harness (no GPU, no parent compositor).
 
-## Nested COSMIC test
+## Nested or headless COSMIC test
 
 ```sh
 scripts/test-cosmic-e2e.sh [--keep] [SCENARIO...]
 E2E_INPUT_SOURCE=input-method scripts/test-cosmic-e2e.sh [--keep]
+E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-cosmic-e2e.sh [--keep]
 ```
+
+cosmic-comp has no headless backend. `E2E_HEADLESS=1` starts a private
+Weston on its headless backend and pixman renderer, and nests cosmic-comp in
+that with Mesa's software EGL, so the run needs `weston` (or `WESTON=`) but
+no GPU or desktop session.
+
+Keystroke output is blocked on COSMIC, because no protocol tells WayExpand
+which surface owns keyboard focus. Simulated capture (the default) therefore
+runs one scenario, `keystroke-route-blocked-without-focus-identity`. It
+checks that a typed trigger is refused and left untouched. The expansion
+scenarios run with `E2E_INPUT_SOURCE=input-method`.
 
 Like Hyprland, cosmic-comp runs here *nested* in your Wayland session (one
 window appears) with a private runtime directory and home. The scenarios are
@@ -348,8 +363,10 @@ release sends a virtual keyboard's keys past the input-method grab, so the
 other modes report capture failures there that hardware keys do not have.
 With `--layout de`, `--layout fr` or `--layout us,de:,` (before any scenario
 names), niri and the typist use those XKB layouts and the run checks capture
-of moved and AltGr characters, dead-key text, and a layout switch made while
-the daemon runs.
+of moved and AltGr characters, dead keys inside and outside triggers, and a
+layout switch made while the daemon runs. `--layout us:altgr-intl` covers a
+dead key that needs AltGr. `test-sway-e2e.sh` and `test-labwc-e2e.sh` take the
+same option with `E2E_INPUT_SOURCE=input-method`.
 
 ## Xvfb X11 test
 
@@ -361,8 +378,10 @@ Runs the shared scenarios in a private Xvfb (`XVFB=` names the binary),
 with output from the production XTEST backend, focus from the production
 EWMH tracker and the layout from the production X11 layout source.
 `wx-e2e-x11-focus` stands in for the window manager and `wx-e2e-x11-sink`
-decodes keys as a core-protocol client does. Capture is simulated on stdin;
-the clipboard scenarios are not run. CI runs this as `x11-e2e`.
+decodes keys as a core-protocol client does. Capture is simulated on stdin.
+The clipboard scenarios run as X11 variants: `wx-e2e-x11-clip` owns the
+`CLIPBOARD` selection (optionally answering with `INCR` in small chunks) and
+the daemon reads it. CI runs this as `x11-e2e`.
 
 ## Nested or headless labwc test
 
@@ -393,12 +412,16 @@ The Sway, Hyprland, COSMIC, niri, labwc and Wayfire harnesses accept
 `target`). Rebuild after source changes; skipping compilation does not
 verify that existing binaries match the checkout.
 
-## Nested Wayfire test
+## Nested or headless Wayfire test
 
 ```sh
 WAYFIRE=/path/to/wayfire scripts/test-wayfire-e2e.sh [--keep] [SCENARIO...]
 E2E_INPUT_SOURCE=input-method scripts/test-wayfire-e2e.sh [--keep]
+E2E_HEADLESS=1 E2E_INPUT_SOURCE=input-method scripts/test-wayfire-e2e.sh [--keep]
 ```
+
+`E2E_HEADLESS=1` uses wlroots' headless backend and pixman renderer, as the
+labwc harness does, so no GPU or parent compositor is needed.
 
 The labwc harness for Wayfire, with a private `wayfire.ini` that loads only
 the `foreign-toplevel` plugin, turns input-method-v2 on and turns

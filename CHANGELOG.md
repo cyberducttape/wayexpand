@@ -4,6 +4,223 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Sway's evdev layout source no longer assumes that keyboards sharing XKB
+  layout names share a keymap. When two different keymaps arrive under the
+  same names (for example one keyboard with Caps Lock as Escape), those
+  keyboards fail closed until Sway reports a keymap change. Keymaps and
+  devices now come only from the Wayland seat the shared seat selection
+  picks (honouring `WAYEXPAND_SEAT`), not the first seat advertised, on
+  niri too. The layout is withdrawn as soon as the Sway IPC subscription
+  drops, and a refresh racing the disconnect cannot bring it back.
+- `wayexpand shortcut set` and the first-run guide can give the Quick Picker
+  a shortcut on Sway, Hyprland and niri. The binding goes in a WayExpand-owned
+  file beside the main configuration, included once with a marked line. A
+  combination already bound is refused: the check follows nested and
+  pattern includes with variables carried across files, and on Hyprland
+  also asks the running compositor. When a conflict cannot be ruled out
+  (an unreadable file, an unresolvable include, a keycode binding with the
+  same modifiers, malformed syntax), nothing is written and the binding is
+  given for manual setup. The edit is a transaction: any failed step or
+  failed validation (Sway and niri) restores every changed file, and the
+  error says whether that worked and where the backup is. A WayExpand-named
+  file WayExpand did not write is never overwritten or removed, and reload
+  failures are reported. Unit-tested only on these compositors.
+- niri gains a keyboard layout source for raw evdev capture: the layout
+  names and active index from niri's event stream, paired with the keymap
+  niri sends over Wayland whose layout names match, so the evdev fallback
+  is now offered on niri. Keys fail closed while niri's layouts are unknown,
+  malformed, disconnected or unmatched. Unit-tested only; not yet run on a
+  real niri session.
+
+- On Sway and niri, the evdev layout source forgets the keymaps it cached
+  when its Wayland connection ends, and trusts one again only after the
+  next connection receives it. Before, a keymap cached before a reconnect
+  could be reused under the same layout names after its XKB options had
+  changed.
+- `{clipboard}` works on X11: the daemon reads the `CLIPBOARD` selection as
+  UTF-8 text, including large ICCCM `INCR` transfers, and fails closed on an
+  empty clipboard, a refused conversion, invalid UTF-8 or a timeout. The
+  read runs on its own thread, so an X server that stops answering cannot
+  hold it past its deadline, and at most two such threads exist at once.
+  Answers to other requests and `INCR` transfers announcing more than the
+  limit are refused. The X11 end-to-end harness gains clipboard scenarios,
+  including owners that refuse, never answer, stall or disconnect partway
+  through a transfer, serve invalid UTF-8, or exceed the limit.
+
+- On GNOME, the daemon no longer polls the Shell extension for the keyboard
+  layout twice a second while nothing needs it: the poll stops after 30 s
+  without a layout request, and the first request after that waits for a
+  fresh read. The control service, which only types for quick insert and
+  hotkeys, measured 0.65% idle CPU with the old poll.
+- A `regex_keystroke` benchmark measures the per-keystroke cost of regex
+  triggers (about 1 µs at the default buffer with 64 regex triggers); results
+  are in docs/BENCHMARKS.md.
+- uinput output checks a replacement against the character map for the
+  current Caps Lock state. Preflight checked the normal map while typing
+  used the Caps Lock map, so with Caps Lock on, a layout whose two maps
+  differ could erase the trigger and then stop at a character it could not
+  type. The layout, Caps Lock and every character are now checked again
+  immediately before the trigger is erased, which turns the text into the
+  exact keystrokes for that layout and lock state. Typing stops if the
+  layout changes before any keystroke, or Caps Lock does (checked before the
+  first keystroke after the erase and every eighth one after). Raw key
+  events cannot be atomic: a stop leaves the erased trigger and any typed
+  text in place, and the error says so.
+- On GNOME with IBus, the settings app no longer says it cannot verify the
+  active input source: the GNOME Shell extension now answers
+  `wayexpand-gui`, which it refused before, so the app's check always came
+  back unknown while `wayexpand doctor --gnome` passed. Takes effect after
+  the updated extension is installed and you log out and back in.
+- The settings app no longer judges snippets by the control service's
+  8-character keystroke limit. That service only types quick insert and
+  hotkey output; automatic expansions go through IBus, which inserts whole
+  text.
+
+- Espanso Hub search results show how each package converts (snippets kept
+  and left out, and the main reasons), worked out once when the hub copy is
+  added. Hub import now drops all duplicate triggers in one pass, so packages
+  with hundreds of duplicates (such as `air-codes`) convert, and adding a hub
+  copy no longer spends minutes revalidating one package per duplicate.
+- `scripts/test-ibus-e2e.sh` also switches input sources while a terminal
+  trigger is held and checks that ibus-daemon commits the held text; unit
+  tests cover configuration reloads and fields turning sensitive while text
+  is held.
+
+- The IBus engine now refuses replacements containing control characters
+  other than line breaks and tabs, like every other output route. Before, an
+  Escape in a replacement was committed as text, and in terminal preedit
+  `terminal_paste_allow_multiline_typing` let it through.
+- A libei worker that closes while a passed-through key is still pressed
+  (for example after a timeout between a modifier's press and release) now
+  releases it, instead of leaving it held until the compositor drops the
+  device.
+- The Espanso Hub conversion cleanup guard is disarmed instead of leaked
+  with `mem::forget`.
+- `scripts/test-ibus-e2e.sh` checks terminal preedit against a real
+  ibus-daemon: a trigger expands, and held text is committed at FocusOut and
+  Reset without the client's help.
+
+- When the compositor withdraws the input method because another one (such as
+  Fcitx5 on Omarchy) holds the seat, the daemon now records
+  `input_method_unavailable` instead of `transport_lost`, and `wayexpand why`
+  reports `WX-IM-TAKEN-001` with how to resolve it.
+
+- `wayexpand doctor` reports the optional Fcitx5 direct-commit bridge:
+  whether Fcitx5 runs, whether a compatible bridge answers, and whether the
+  setting and the current output route use it (JSON: `fcitx5`).
+- Fleet layers with more than about 2,000 snippet files failed to reload:
+  loading creates a `.<file>.wayexpand.lock` beside each file, and those
+  counted against the 4,096-entry directory limit. Lock files now have
+  their own limit, so the documented 4,096 files load and reload.
+- Espanso Hub packages: add an offline copy of the hub with `wayexpand
+  library add https://github.com/espanso/hub --name espanso-hub`, then
+  `wayexpand pack search`, `pack inspect espanso:<package>` and `pack install
+  espanso:<package>[@<version>]`. Only each package's manifest and match file
+  are checked out; matches go through the strict importer, so anything that
+  would run a command or needs a feature WayExpand lacks is left out and
+  listed. Converted packs are ordinary unsigned packs (`espanso.<package>`)
+  that keep every install check, and converting a package twice gives the
+  same fingerprint.
+- Espanso import: `word: true` now converts to the word-boundary match mode
+  instead of being reported as unmapped (and dropped under `--strict`);
+  `search_terms`, and the `name` and `parent` labels of older hub packages,
+  are accepted as metadata.
+
+- libei: when an output request times out, the abandoned session worker
+  now stops at its next key instead of finishing the expansion, which could
+  otherwise land in the middle of a replacement session's output.
+- GNOME: the daemon's keyboard-layout poller reuses one D-Bus connection
+  instead of opening and authenticating a new one twice a second. That
+  churn cost about 1.3% CPU while idle, plus work in GNOME Shell.
+- The daemon no longer rebuilds its full status up to every 2 ms while
+  non-atomic output is pending; after the first pending turn it refreshes
+  at the ordinary once-a-second cadence.
+- IBus can expand in terminals (experimental, opt-in): with
+  `ibus_terminal_preedit = true`, a field that reports the terminal input
+  purpose (Ptyxis, GNOME Terminal and other VTE terminals) holds a possible
+  trigger as preedit and commits the replacement instead of deleting text the
+  terminal never reports. Command and cursor-placing snippets are refused
+  there; line breaks also need `terminal_paste_allow_multiline_typing`. The
+  GNOME acceptance test checks it in a VTE terminal through both of GTK's
+  input paths. `wayexpand ibus status` no longer suggests the refused
+  `--terminals` route.
+- `scripts/test-wayfire-e2e.sh` and `scripts/test-cosmic-e2e.sh` accept
+  `E2E_HEADLESS=1`, so they run without a GPU or a desktop session (COSMIC
+  nests in a private headless Weston). COSMIC's simulated-capture run now
+  checks that keystroke output is refused while the focused surface cannot be
+  identified, instead of waiting for a route that is blocked by design.
+- Editor and coding-agent support (SE-007): `wayexpand schema --json-schema`
+  prints a JSON Schema for `expansions.toml` (also shipped as
+  `schemas/wayexpand-config.schema.json` and installed under
+  `/usr/share/wayexpand/schemas/`), and tests keep it identical to the
+  fields and enum values the parser accepts. `wayexpand agent-skill [--install
+  DIR]` prints or installs a `SKILL.md` that teaches agents to edit,
+  validate, import and diagnose snippets without typing text or running
+  snippet commands. `wayexpand schema` now lists every settings field; its
+  old list had fallen behind.
+- Snippet groups (SE-006): snippets take a `group`, and `wayexpand group
+  list|enable|disable|toggle` switches a whole group via
+  `settings.disabled_groups`, independent of profiles. Switched-off snippets
+  keep their own `enabled` state, are left out of the matcher and of
+  `{{snippet:...}}` includes, and `wayexpand explain` names the group.
+  Triggers stay unique across groups, so enabling one can never invalidate
+  the library, and content packs cannot switch groups off. The GUI editor
+  has a Group field.
+- Regex triggers: with `match_mode = "regex"`, the trigger is a regular
+  expression matched against the end of what was typed, and its named
+  groups fill `{{capture:NAME}}` in the replacement (SE-005). Matching is
+  linear-time and runs only when no literal trigger completes; a match that
+  may begin in evicted text, or that several regex triggers share, fails
+  closed. Patterns are bounded (64 per
+  library, 512 bytes, 256 KiB compiled), and regex snippets stay static: no
+  aliases, case propagation, commands or forms. The GUI editor, the TUI and
+  `wayexpand set-mode` know the new mode.
+- Date variables take an IANA time zone: `{{datetime@America/Denver}}`,
+  `{{time+1d@Asia/Tokyo}}`, `{{date@Europe/Berlin:%H:%M}}` (SE-009). Zones
+  come from the system tz database (`tzdata`, now a recommended package and a
+  build dependency for the tests); an unknown zone is a validation error.
+- Compositor detection checks the Sway, Hyprland, niri and miracle-wm IPC
+  sockets, and a GNOME or KDE desktop name, against the process serving this
+  session's Wayland display (WX-1218-02). An endpoint or label shown to
+  belong to another compositor, as when a nested session inherits its
+  parent's, no longer selects that compositor's window tracker or layout
+  source. When either side cannot be identified, the earlier checks decide as
+  before. KWin counts when its display socket comes from its wrapper process.
+- `scripts/test-wayfire-e2e.sh` and `scripts/test-cosmic-e2e.sh` accept
+  `E2E_HEADLESS=1`, so they run without a GPU or a desktop session (COSMIC
+  nests in a private headless Weston). COSMIC's simulated-capture run now
+  checks that keystroke output is refused while the focused surface cannot be
+  identified, instead of waiting for a route that is blocked by design.
+- Wayfire: `wayexpand setup` offers to turn on the two settings WayExpand
+  needs under `[workarounds]` in the `wayfire.ini` Wayfire loaded
+  (`enable_input_method_v2` and `keep_last_toplevel_activated = false`)
+  (WX-1216-07). It changes the file only after you agree, at an interactive
+  terminal, backs it up to `wayfire.ini.bak` first, changes only the values
+  and lines it needs (line endings, comments and spacing are kept), does not
+  overwrite a file edited meanwhile, and leaves a symbolic link alone with
+  instructions. Nothing is offered when you choose a route that does not use
+  the input method, and a non-interactive setup only prints the lines.
+- evdev capture asks the kernel for `CLOCK_BOOTTIME` key timestamps, which
+  keep counting through suspend, and does not match a key read more than a
+  second after it was pressed, as after the daemon was stalled or the system
+  resumed. Such a key still updates modifier state, and a stale press or
+  autorepeat ends the trigger being typed, since the application received it.
+  The new status counter `evdev_stale_key_events_total` (status schema 46)
+  and `wayexpand debug` report them. Keyboards that refuse the clock are not
+  judged.
+- Date variables take an IANA time zone: `{{datetime@America/Denver}}`,
+  `{{time+1d@Asia/Tokyo}}`, `{{date@Europe/Berlin:%H:%M}}` (SE-009). Zones
+  come from the system tz database (`tzdata`, now a recommended package and a
+  build dependency for the tests); an unknown zone is a validation error.
+- Compositor detection asks which process serves the session's Wayland
+  display (the socket's kernel peer credentials) before trusting another
+  compositor's endpoint. An inherited `LABWC_PID` counts only if that labwc
+  owns this display, so a nested session no longer follows its parent labwc
+  (WE-1217-02). With no desktop metadata, KWin or GNOME Shell is chosen only
+  if it serves this display; the IBus service used to take whichever of the
+  two answered first (WE-1217-01). `Compositor::resolve` reports why a
+  session is unresolved: missing metadata, conflicting endpoints, or an
+  endpoint it could not confirm.
 - niri: the last focus check before non-atomic output reads the window and
   overview state from one event-stream snapshot and refuses an incomplete or
   ambiguous one; separate requests could straddle a focus change.
@@ -15,6 +232,8 @@ All notable changes to WayExpand are documented here.
   a nested session with inherited compositor variables no longer follows its
   parent's windows (WE-1216-17). IBus checks use the shared desktop-name
   parser (WE-1216-16).
+- niri focus checks reject a window list with a malformed or duplicate record,
+  and malformed focus events, instead of skipping them (WX-1216-01).
 - Window-tracker discovery names the Sway, Hyprland, niri, COSMIC, labwc and
   Wayfire trackers; it used to say only KDE and GNOME had one.
 - The uinput route honours the configured layout fallback it is given on
@@ -28,7 +247,18 @@ All notable changes to WayExpand are documented here.
   niri's types into the compositor hosting it: niri 26.04 does not pass
   virtual keyboards through the input-method grab (WE-1216-02). That typist
   supports other XKB layouts, AltGr and dead keys, and `--layout` runs
-  German, French and layout-switch capture scenarios (WE-1216-13).
+  German, French and layout-switch capture scenarios (WE-1216-13). Sway and
+  labwc run the same scenarios with `--layout` (WE-1216-20).
+- A trigger may contain a character typed with a dead key or Compose sequence,
+  such as `;rêve`, on the input-method route; composing used to discard the
+  trigger typed so far (WE-1216-15). A cancelled sequence's leftover text
+  ends the trigger instead of completing it, and a focus change discards the
+  sequence (WE-1217-03). Composed text typed right behind a key still being
+  passed through now reaches the application after that key, not before it
+  (WE-1217-04).
+- A dead key typed with AltGr or Shift (`~` on many layouts) composes when the
+  modifier is released before the next letter; releasing AltGr used to cancel
+  it, and Shift could stay held in the application.
 
 - An unattended GNOME setup finish requires a complete preflight report
   (WX-1213-24). The checks a GNOME report contains, and what an unattended

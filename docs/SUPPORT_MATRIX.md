@@ -12,8 +12,8 @@ Wayland session alone does not imply that a backend is usable.
 **Product scope (current):** WayExpand is intended for direct keyboard input
 and text that an input method has already committed. Active external
 IME/preedit composition is explicitly unsupported. Local XKB dead-key and
-Compose sequences are treated as composition boundaries and are only matched
-after their committed Unicode text arrives. This is a scope boundary, not a claim
+Compose sequences are followed on the input-method route: the matcher sees only
+the character they commit, which may be part of a trigger (`;rêve`). This is a scope boundary, not a claim
 that any desktop is currently production-certified; certification applies only
 to the tested backend, compositor, client, and layout combinations.
 
@@ -38,7 +38,7 @@ complete right-to-left editing experience.
 | Global hotkeys | Experimental | Backend capture and action tests |
 | Focused-window tracking (`app_filter`) | Implemented on KDE/KWin, on GNOME Shell 46, 48, 50, and 51 through the WayExpand extension, and on Sway and Hyprland through their IPC sockets; GNOME and Sway runtime-tested headlessly in CI, Hyprland in a nested developer-run session, all awaiting real-session evidence. Other GNOME Shell majors are not declared compatible | Other wlroots compositors (river) report application filters unavailable rather than guessing; Sway and Hyprland need `SWAYSOCK` / `HYPRLAND_INSTANCE_SIGNATURE` in the service environment |
 | Key pass-through | Experimental | libei-assisted lifecycle-aware press/release pass-through exists for input-method-v2 (on Sway and Hyprland, which have no EIS server, the input method's own virtual keyboard carries it, mirroring the grab's keymap and modifiers; headless Sway CI covers it); modifier chords, repetition, reconnect, and compositor/client behavior still require certification |
-| Runtime keyboard-layout switching | Route-dependent | input-method-v2 and IBus expose layout-aware input paths; KDE evdev cross-checks KWin's active group against configured XKB settings; GNOME evdev reads Mutter's live input-source map, model, and options through the Shell extension (using Mutter's `pc105` model default on GNOME 45); Hyprland evdev matches compositor-reported XKB settings to each captured keyboard and maintains per-device state, refusing unknown or ambiguous device identities; Sway evdev uses the compiled keymap Sway sends over `wl_keyboard`, matched to each physical keyboard by the layout names and active index from `GET_INPUTS` (unit-tested; needs live certification). GNOME evdev layout tracking still requires live certification |
+| Runtime keyboard-layout switching | Route-dependent | input-method-v2 and IBus expose layout-aware input paths; KDE evdev cross-checks KWin's active group against configured XKB settings; GNOME evdev reads Mutter's live input-source map, model, and options through the Shell extension (using Mutter's `pc105` model default on GNOME 45); Hyprland evdev matches compositor-reported XKB settings to each captured keyboard and maintains per-device state, refusing unknown or ambiguous device identities; Sway evdev uses the compiled keymap Sway sends over `wl_keyboard`, matched to each physical keyboard by the layout names and active index from `GET_INPUTS` (unit-tested; needs live certification); niri evdev pairs the same `wl_keyboard` keymap with the layout names and index from niri's event stream (unit-tested only). GNOME evdev layout tracking still requires live certification |
 | External preedit/IME composition | **Not supported** | ⚠️ Affects CJK and active Fcitx/IBus/Rime composition (see below) |
 
 ## Desktop coverage

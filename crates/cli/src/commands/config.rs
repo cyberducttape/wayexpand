@@ -559,14 +559,28 @@ pub(crate) fn validate_command(args: Args) -> Result<()> {
 /// tools. This is intentionally descriptive; Config remains authoritative for
 /// defaults, limits, and unknown-field rejection.
 pub(crate) fn schema_command(mut args: Args) -> Result<()> {
+    let json_schema = match args.next().as_deref() {
+        None => false,
+        Some("--json-schema") => true,
+        Some(_) => usage_bail!("usage: wayexpand schema [--json-schema]"),
+    };
     if args.next().is_some() {
-        usage_bail!("usage: wayexpand schema");
+        usage_bail!("usage: wayexpand schema [--json-schema]");
     }
+    let schema = super::json_schema::config_schema();
+    if json_schema {
+        println!("{}", serde_json::to_string_pretty(&schema)?);
+        return Ok(());
+    }
+    // The original summary, with field lists taken from the JSON Schema so
+    // both stay in step with the configuration types.
+    let fields = |definition| super::json_schema::field_names(&schema, definition);
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "schema_version": 1,
             "format": "toml",
+            "json_schema": super::json_schema::SCHEMA_ID,
             "root": {
                 "expansion": { "type": "array", "items": "ExpansionConfig" },
                 "hotkey": { "type": "array", "items": "HotkeyConfig" },
@@ -576,21 +590,15 @@ pub(crate) fn schema_command(mut args: Args) -> Result<()> {
             "types": {
                 "ExpansionConfig": {
                     "required": ["trigger", "replacement"],
-                    "fields": ["id", "trigger", "replacement", "delivery", "description", "tags", "category", "enabled", "match_mode", "aliases", "app_filter", "propagate_case", "command", "output_file"]
+                    "fields": fields("ExpansionConfig")
                 },
                 "HotkeyConfig": {
                     "required": ["chord", "command"],
-                    "fields": ["chord", "description", "command", "enabled"]
+                    "fields": fields("HotkeyConfig")
                 },
-                "Settings": {
-                    "fields": ["max_buffer_chars", "undo_chord", "font_scale", "libei_token_persistence", "fcitx5_direct_commit", "template_env", "allow_clipboard", "clipboard_mode", "usage_stats", "terminal_paste", "terminal_paste_allow_clipboard_loss", "terminal_paste_allow_multiline_typing"]
-                },
-                "CommandConfig": {
-                    "fields": ["action", "program", "args", "timeout_ms", "cache_ms", "environment", "pass_env"]
-                },
-                "OrganizationPolicy": {
-                    "fields": ["safe_mode", "disable_commands", "require_broker_actions", "disable_hotkeys", "require_absolute_commands", "disable_title_matching", "allow_weak_app_filters", "require_atomic_replace", "require_exclusive_capture", "minimum_replacement_guarantee", "require_sensitive_focus", "require_composition_aware", "require_verified_insert_target", "allow_secret_clipboard_delivery", "disable_control_socket_mutations", "max_replacement_size", "allowed_backends", "allowed_packs", "require_signed_packs", "pack_signers_file", "disable_clipboard", "disable_template_env", "audit_prefix"]
-                }
+                "Settings": { "fields": fields("Settings") },
+                "CommandConfig": { "fields": fields("CommandConfig") },
+                "OrganizationPolicy": { "fields": fields("OrganizationPolicy") }
             }
         }))?
     );
@@ -1865,7 +1873,7 @@ fn collect_pack_review_files(
 }
 
 pub(crate) fn pack_command(args: Args) -> Result<()> {
-    const USAGE: &str = "usage: wayexpand pack lint <directory> [--json] [--require-signature] [--signers FILE]\n       wayexpand pack test <directory> [--json]\n       wayexpand pack inspect <directory-or-registered-catalog/pack-id> [--json] [--signers FILE]\n       wayexpand pack search <query> | <catalog-directory> [query] [--json] [--signers FILE]\n       wayexpand pack install <directory-or-registered-catalog/pack-id> [--replace [--allow-downgrade]] [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack diff <installed-id> <candidate-directory> [--json]\n       wayexpand pack rollback-review <installed-id> --json [--signers FILE]\n       wayexpand pack rollback <installed-id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack list [--json] | path <id> | remove <id>\n       wayexpand pack lock [--check [--json]] [--lock FILE]\n       wayexpand pack outdated <catalog-directory-or-name> [--json] [--signers FILE]\n       wayexpand pack update <catalog-directory> <id> | <registered-catalog>/<id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack sync <catalog-directory> [--lock FILE] [--allow-actions] [--signers FILE]\n       wayexpand pack sign <directory> --key FILE";
+    const USAGE: &str = "usage: wayexpand pack lint <directory> [--json] [--require-signature] [--signers FILE]\n       wayexpand pack test <directory> [--json]\n       wayexpand pack inspect <directory-or-registered-catalog/pack-id-or-espanso:package> [--json] [--signers FILE]\n       wayexpand pack search <query> | <catalog-directory> [query] [--json] [--signers FILE]\n       wayexpand pack install <directory-or-registered-catalog/pack-id-or-espanso:package> [--replace [--allow-downgrade]] [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack diff <installed-id> <candidate-directory> [--json]\n       wayexpand pack rollback-review <installed-id> --json [--signers FILE]\n       wayexpand pack rollback <installed-id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack list [--json] | path <id> | remove <id>\n       wayexpand pack lock [--check [--json]] [--lock FILE]\n       wayexpand pack outdated <catalog-directory-or-name> [--json] [--signers FILE]\n       wayexpand pack update <catalog-directory> <id> | <registered-catalog>/<id> [--allow-actions] [--expected-fingerprint SHA256] [--signers FILE]\n       wayexpand pack sync <catalog-directory> [--lock FILE] [--allow-actions] [--signers FILE]\n       wayexpand pack sign <directory> --key FILE";
     let mut rest: Vec<String> = args.collect();
     if rest
         .first()
@@ -2168,8 +2176,21 @@ pub(crate) fn pack_command(args: Args) -> Result<()> {
     if requested_json && action != "list" && action != "inspect" {
         usage_bail!("--json is only supported by `wayexpand pack list` and `pack inspect`");
     }
+    let hub_pack = if matches!(action.as_str(), "inspect" | "install") {
+        match super::espanso_hub::parse_reference(path) {
+            Some(reference) => {
+                let converted = super::espanso_hub::convert_reference(&reference?)?;
+                super::espanso_hub::print_conversion_summary(&converted);
+                Some(converted)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
     let requested_path = PathBuf::from(path);
     let path = match action.as_str() {
+        _ if hub_pack.is_some() => hub_pack.as_ref().unwrap().directory.clone(),
         "inspect" => {
             if requested_path.exists() {
                 resolve_pack_path(&requested_path)
@@ -2360,7 +2381,11 @@ pub(crate) fn pack_command(args: Args) -> Result<()> {
                     "{}",
                     serde_json::json!({
                         "manifest": inspection.manifest,
-                        "path": path.display().to_string(),
+                        "path": match &hub_pack {
+                            Some(_) => requested_path.display().to_string(),
+                            None => path.display().to_string(),
+                        },
+                        "espanso_conversion": hub_pack.as_ref().map(super::espanso_hub::conversion_json),
                         "fingerprint": inspection.fingerprint,
                         "snippet_files": inspection.snippet_files,
                         "expansion_count": inspection.expansion_count,
@@ -2512,16 +2537,27 @@ fn search_registered_pack_catalogs(query: &str, signers: &Path, json_output: boo
         }
         return Ok(());
     }
+    let (hubs, libraries): (Vec<_>, Vec<_>) = libraries
+        .into_iter()
+        .partition(|(_, path)| wayexpand_core::is_espanso_hub(path));
     if !json_output {
         println!(
             "Searching {} registered catalog(s); results are untrusted until reviewed:",
-            libraries.len()
+            libraries.len() + hubs.len()
         );
         for (name, catalog) in libraries {
             println!("\n{name}:");
             search_pack_catalog(&catalog, query, signers, false)?;
         }
+        for (name, hub) in hubs {
+            println!("\n{name}:");
+            super::espanso_hub::search_hub(&name, &hub, query, false)?;
+        }
         return Ok(());
+    }
+    let mut hub_packages = Vec::new();
+    for (name, hub) in &hubs {
+        hub_packages.extend(super::espanso_hub::search_hub(name, hub, query, true)?);
     }
 
     let normalized_query = query.trim().to_lowercase();
@@ -2599,6 +2635,7 @@ fn search_registered_pack_catalogs(query: &str, signers: &Path, json_output: boo
             "signers_file": signers.display().to_string(),
             "sources": sources,
             "packs": all_packs,
+            "espanso_hub_packages": hub_packages,
         })
     );
     Ok(())
@@ -2656,15 +2693,16 @@ pub(crate) fn set_enabled_command(mut args: Args) -> Result<()> {
 
 pub(crate) fn set_mode_command(mut args: Args) -> Result<()> {
     let trigger = args.next().ok_or_else(|| {
-        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]")
+        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary|regex> [config]")
     })?;
     let value = args.next().ok_or_else(|| {
-        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]")
+        usage_error("usage: wayexpand set-mode <trigger> <immediate|word-boundary|regex> [config]")
     })?;
     let mode = match value.as_str() {
         "immediate" => MatchMode::Immediate,
         "word-boundary" => MatchMode::WordBoundary,
-        _ => usage_bail!("match mode must be immediate or word-boundary, not {value:?}"),
+        "regex" => MatchMode::Regex,
+        _ => usage_bail!("match mode must be immediate, word-boundary or regex, not {value:?}"),
     };
     let path = args
         .next()
@@ -2672,7 +2710,7 @@ pub(crate) fn set_mode_command(mut args: Args) -> Result<()> {
         .transpose()?
         .unwrap_or_else(default_config_path);
     if args.next().is_some() {
-        usage_bail!("usage: wayexpand set-mode <trigger> <immediate|word-boundary> [config]");
+        usage_bail!("usage: wayexpand set-mode <trigger> <immediate|word-boundary|regex> [config]");
     }
     let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
     let Some(mut expansion) = loaded
@@ -3361,4 +3399,120 @@ mod pack_install_tests {
         assert!(install_local_pack_at(&source, &inspection, false, false, None, &root).is_err());
         std::fs::remove_dir_all(base).unwrap();
     }
+}
+
+/// `wayexpand group list [--json] [config]` and
+/// `wayexpand group enable|disable|toggle NAME [config]`.
+pub(crate) fn group_command(mut args: Args) -> Result<()> {
+    const USAGE: &str =
+        "usage: wayexpand group list [--json] [config] | group enable|disable|toggle <name> [config]";
+    let action = args.next().ok_or_else(|| usage_error(USAGE))?;
+    let mut rest: Vec<String> = args.collect();
+    if action == "list" {
+        let json = take_json_flag(&mut rest);
+        if rest.len() > 1 {
+            usage_bail!("{USAGE}");
+        }
+        let path = rest
+            .pop()
+            .map(crate::args::config_path_arg)
+            .transpose()?
+            .unwrap_or_else(default_config_path);
+        let config = Config::load_read_only(&path)
+            .map_err(|error| config_load_error(&path, error))?
+            .config;
+        let mut groups: Vec<(String, usize, bool)> = config
+            .groups()
+            .into_iter()
+            .map(|(name, count)| {
+                let enabled = config.group_enabled(&name);
+                (name, count, enabled)
+            })
+            .collect();
+        // A switched-off group with no snippets left still matters: it
+        // would switch off snippets added to it later.
+        for name in &config.settings.disabled_groups {
+            if !groups.iter().any(|(group, _, _)| group == name) {
+                groups.push((name.clone(), 0, false));
+            }
+        }
+        if json {
+            let groups: Vec<_> = groups
+                .iter()
+                .map(|(name, count, enabled)| {
+                    serde_json::json!({ "name": name, "snippets": count, "enabled": enabled })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({ "schema": 1, "config": path.display().to_string(), "groups": groups })
+            );
+        } else if groups.is_empty() {
+            println!("No snippet groups. Give snippets a group with `group = \"NAME\"`.");
+        } else {
+            for (name, count, enabled) in &groups {
+                let noun = if *count == 1 { "snippet" } else { "snippets" };
+                println!(
+                    "{:<4} {name} ({count} {noun})",
+                    if *enabled { "on" } else { "off" }
+                );
+            }
+        }
+        return Ok(());
+    }
+    let wanted = match action.as_str() {
+        "enable" => Some(true),
+        "disable" => Some(false),
+        "toggle" => None,
+        _ => usage_bail!("{USAGE}"),
+    };
+    if rest.is_empty() || rest.len() > 2 {
+        usage_bail!("{USAGE}");
+    }
+    let name = rest.remove(0);
+    let path = rest
+        .pop()
+        .map(crate::args::config_path_arg)
+        .transpose()?
+        .unwrap_or_else(default_config_path);
+    let loaded = Config::load_versioned(&path).map_err(|error| config_load_error(&path, error))?;
+    let config = &loaded.config;
+    let known = config.groups().iter().any(|(group, _)| *group == name)
+        || config.settings.disabled_groups.contains(&name);
+    if !known {
+        bail!("no snippet is in group {name:?} (see `wayexpand group list`)");
+    }
+    let enable = wanted.unwrap_or(!config.group_enabled(&name));
+    if config.group_enabled(&name) == enable {
+        println!(
+            "group {name} is already {}",
+            if enable { "on" } else { "off" }
+        );
+        return Ok(());
+    }
+    let mut disabled = config.settings.disabled_groups.clone();
+    disabled.retain(|group| *group != name);
+    if !enable {
+        disabled.push(name.clone());
+    }
+    let mutation = if disabled.is_empty() {
+        wayexpand_core::ConfigMutation::InheritSetting {
+            key: wayexpand_core::SettingKey::DisabledGroups,
+        }
+    } else {
+        wayexpand_core::ConfigMutation::SetSetting {
+            key: wayexpand_core::SettingKey::DisabledGroups,
+            value: toml::Value::Array(disabled.into_iter().map(toml::Value::String).collect()),
+        }
+    };
+    Config::apply_mutation_if_revision_matches(&path, &loaded.revision, mutation).map_err(
+        |error| {
+            config_error(format!(
+                "could not save configuration: {}",
+                error.safe_summary()
+            ))
+        },
+    )?;
+    println!("group {name} {}", if enable { "on" } else { "off" });
+    Ok(())
 }

@@ -78,6 +78,8 @@ fuzz_target!(|data: &[u8]| {
                             document.truncate(document.len() - count);
                         }
                         IbusAction::CommitText(text) => document.extend(text.chars()),
+                        // Preedit is shown, not part of the document.
+                        IbusAction::UpdatePreedit(_) => {}
                     }
                 }
             }

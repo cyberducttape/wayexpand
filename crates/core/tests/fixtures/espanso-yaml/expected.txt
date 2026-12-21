@@ -58,26 +58,25 @@ trigger=":escape" aliases=[] replacement="tab\there\nnewline" description="" tag
 report fully_migrated=7 with_warnings=0 unsupported=0
 === 03-structure.yml Permissive
 trigger=":a1" aliases=[":a2"] replacement="multi {{local_date:%Y-%m-%d}}" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
-trigger=":word" aliases=[] replacement="w" description="" tags=["imported"] match_mode=Immediate propagate_case=true enabled=true app_filter=[]
+trigger=":word" aliases=[] replacement="w" description="" tags=["imported"] match_mode=WordBoundary propagate_case=true enabled=true app_filter=[]
 trigger=":form" aliases=[] replacement="Hi {{field:name}}" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
 trigger=":vars" aliases=[] replacement="5" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
 trigger=":tagged" aliases=[] replacement="12" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
 trigger=":anchor" aliases=[] replacement="anchored" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
 trigger=":alias" aliases=[] replacement="anchored" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
 trigger=":filter" aliases=[] replacement="f" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
-report fully_migrated=6 with_warnings=2 unsupported=1
-warning EspansoImportWarning { trigger: ":word", details: ["option `word` is not mapped; review its semantics"] }
+report fully_migrated=7 with_warnings=1 unsupported=1
 warning EspansoImportWarning { trigger: ":filter", details: ["option `filter_class` is not mapped; review its semantics"] }
 unsupported EspansoUnsupportedMatch { trigger: ":img", reason: "match has no static `replace` value" }
 === 03-structure.yml Strict
 trigger=":a1" aliases=[":a2"] replacement="multi {{local_date:%Y-%m-%d}}" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
+trigger=":word" aliases=[] replacement="w" description="" tags=["imported"] match_mode=WordBoundary propagate_case=true enabled=true app_filter=[]
 trigger=":form" aliases=[] replacement="Hi {{field:name}}" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
 trigger=":vars" aliases=[] replacement="5" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
 trigger=":tagged" aliases=[] replacement="12" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
 trigger=":anchor" aliases=[] replacement="anchored" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
 trigger=":alias" aliases=[] replacement="anchored" description="" tags=["imported"] match_mode=Immediate propagate_case=false enabled=true app_filter=[]
-report fully_migrated=6 with_warnings=0 unsupported=3
-unsupported EspansoUnsupportedMatch { trigger: ":word", reason: "strict mode discarded the match because option `word` is not mapped; review its semantics" }
+report fully_migrated=7 with_warnings=0 unsupported=2
 unsupported EspansoUnsupportedMatch { trigger: ":img", reason: "match has no static `replace` value" }
 unsupported EspansoUnsupportedMatch { trigger: ":filter", reason: "strict mode discarded the match because option `filter_class` is not mapped; review its semantics" }
 === 04-keys.yml Permissive
