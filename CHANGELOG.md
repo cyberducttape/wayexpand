@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- uinput output can type characters the layout offers only through a dead
+  key: `ê`, `é`, `^` and `´` on German, `ê` and `â` on French, `ñ` and `ã`
+  on US international, Portuguese and Spanish. Such a character is typed as
+  the dead key and one more key, only when the session locale's Compose
+  table gives exactly that character and it is what the dead key means
+  (the letter with that accent, or the accent itself). Without a Compose
+  table these characters are still refused before anything is erased.
+  Output never stops between a dead key and the key after it, so no dead
+  key is left pending in the application. Unit-tested only.
 - `wayexpand shortcut set` and the first-run guide can give the Quick Picker
   a shortcut on Sway, Hyprland and niri. The binding goes in a WayExpand-owned
   file beside the main configuration, included once with a marked line. A
