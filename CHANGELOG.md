@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Quick Picker shortcut setup on Sway, Hyprland and niri reports saved
+  apart from working. `wayexpand shortcut set --json` gives a `state`
+  (`active`, `registered`, `saved_pending_reload`, `saved_unverified`), and
+  the first-run guide warns instead of claiming success when the compositor
+  did not reload or nothing confirmed the shortcut. A Hyprland whose loaded
+  bindings cannot be read now counts as a possible conflict, and Sway
+  includes separated by a tab are followed. Edits are serialized with a
+  lock, a file another program changed meanwhile is never overwritten, and
+  a rollback leaves alone any file changed after WayExpand wrote it.
 - `wayexpand shortcut set` and the first-run guide can give the Quick Picker
   a shortcut on Sway, Hyprland and niri. The binding goes in a WayExpand-owned
   file beside the main configuration, included once with a marked line. A
