@@ -911,7 +911,7 @@ fn status_json_matches_documented_stable_contract() {
          backend=input-method-v2\n\
          route_id=input-method-v2\n\
          backend_mode=unknown\n\
-         status_schema=46\n\
+         status_schema=47\n\
          daemon_commit=test-commit\n\
          daemon_version=1.3.3-dev+test-commit\n\
          daemon_instance_id=1234-5678\n\
@@ -1095,6 +1095,7 @@ fn status_json_matches_documented_stable_contract() {
          raw_capture_app_count=0\n\
          terminal_paste=off\n\
          terminal_paste_destination=none\n\
+         terminal_paste_shortcut=none\n\
          terminal_paste_total=0\n\
          terminal_paste_fallbacks_total=0\n\
          terminal_paste_unread_total=0\n\

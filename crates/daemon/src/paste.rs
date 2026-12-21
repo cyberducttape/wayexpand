@@ -208,6 +208,24 @@ pub(crate) fn active_destination() -> &'static str {
     }
 }
 
+/// Content-free name of the paste shortcut for the focused window:
+/// `ctrl_shift_v` (clipboard, listed terminal), `shift_insert` (primary
+/// selection, listed terminal), `ctrl_v` (clipboard, other app) or `none`.
+pub(crate) fn active_shortcut() -> &'static str {
+    let policy = focused_policy();
+    if policy.mode == TerminalPaste::Off {
+        return "none";
+    }
+    match paste_shortcut(PlannedDelivery {
+        route: DeliveryRoute::ClipboardPaste,
+        policy,
+    }) {
+        (PasteSelection::Primary, _, _) => "shift_insert",
+        (PasteSelection::Clipboard, _, modifiers) if modifiers.shift => "ctrl_shift_v",
+        (PasteSelection::Clipboard, _, _) => "ctrl_v",
+    }
+}
+
 static PASTED: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static UNREAD: AtomicU64 = AtomicU64::new(0);
@@ -1135,8 +1153,14 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         publish_mode(TerminalPaste::Always, false, false, false, true);
         assert!(!focused_policy().primary);
+        assert_eq!(active_shortcut(), "ctrl_v");
         publish_mode(TerminalPaste::Always, true, false, false, true);
         assert!(focused_policy().primary);
+        assert_eq!(active_shortcut(), "shift_insert");
+        publish_mode(TerminalPaste::Always, true, false, false, false);
+        assert_eq!(active_shortcut(), "ctrl_shift_v");
+        publish_mode(TerminalPaste::Off, true, false, false, true);
+        assert_eq!(active_shortcut(), "none");
         publish_mode(TerminalPaste::Off, false, false, false, false);
     }
 
