@@ -63,9 +63,17 @@ safe to recommend for everyday desktop use.
       GTK's IBus module, reordered with `CommitText` through GNOME's input
       method, and forwarded keys ignore the Shift state, so a replacement
       cannot be typed as keys either.
+- [x] Held preedit is committed, not dropped, when focus moves, the client
+      resets, or the user switches input source: `scripts/test-ibus-e2e.sh`
+      checks each against a real ibus-daemon. Unit tests cover a config
+      reload and a field turning sensitive while text is held.
 - [ ] Confirm terminal preedit on other GNOME Shell versions (CI's Ubuntu
-      jobs lack the VTE introspection data), in non-VTE terminals, and that
-      held preedit is committed, not dropped, when focus moves.
+      jobs lack the VTE introspection data), in non-VTE terminals, and in a
+      physical session. Not covered: ibus-daemon exiting while text is held.
+- [ ] The IBus+evdev ownership handoff (draft #339) stays disabled
+      (`EVDEV_FALLBACK_HANDOFF_ENABLED = false`); terminal preedit closes the
+      gap it was meant to fill. Revisit only for a front end where preedit
+      cannot work, after the draft's open questions are decided.
 
 ### 3. Sway and Hyprland certification
 
@@ -109,9 +117,12 @@ safe to recommend for everyday desktop use.
       `E2E_HEADLESS=1` needs no GPU or Wayland session, so it could run in CI.
 - [x] input-method-v2 with key pass-through on its own virtual keyboard,
       recommended by setup.
-- [ ] Keyboard layout source for raw evdev capture. niri's IPC reports only
-      layout names and the active index, so this needs the Sway approach:
-      the compositor's `wl_keyboard` keymap, matched by layout names.
+- [x] Keyboard layout source for raw evdev capture: niri's IPC layout names
+      and active index, paired with the compositor's `wl_keyboard` keymap
+      whose layout names match (the Sway approach). Unit-tested only.
+- [ ] Run evdev capture on niri with US and German layouts and a runtime
+      layout switch (nested `scripts/test-niri-e2e.sh` or a physical
+      session).
 - [ ] Certify on a physical niri desktop with real applications.
 
 ### 3c. labwc and Wayfire support
@@ -154,7 +165,9 @@ safe to recommend for everyday desktop use.
       Cinnamon, MATE) and record the result.
 - [ ] Exercise real evdev capture with XTest output on a physical X11
       desktop.
-- [ ] An X11 clipboard source for `{clipboard}`, which now fails closed.
+- [x] An X11 clipboard source for `{clipboard}`: the daemon reads the
+      `CLIPBOARD` selection (with `INCR`); headless Xvfb scenarios cover a
+      read, an incremental transfer and an empty clipboard.
 
 ### 4. Keyboard-layout and input correctness
 
@@ -556,11 +569,10 @@ against the current code; design them independently rather than porting.
       (93 without leaving anything out); the rest need scripts, shell
       commands, the clipboard or forms with dynamic variables, or exceed the
       10,000-snippet or size limits.
-- [ ] **Espanso Hub compatibility in search results.** `pack search` lists
-      hub packages by name only; `pack inspect espanso:<name>` shows what
-      converts before installing. Show the match counts (total, kept, left
-      out) and the main reasons in search results too, computed when the hub
-      copy is added or updated rather than on every search.
+- [x] **Espanso Hub compatibility in search results.** Search shows kept
+      and left-out counts and the main reasons, computed once per hub copy.
+      Of the 192 packages a hub copy holds (9 of 201 exceed the download
+      limits), 128 convert, 93 fully.
 - [ ] **Time zones in date variables** (`{{date:%H:%M|tz=UTC}}`, IANA
       names). Date variables use local time only today.
 - [ ] **Omarchy integration.** Diagnosis is in: when another input method

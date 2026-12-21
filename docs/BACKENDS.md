@@ -87,7 +87,12 @@ held text unchanged, and BackSpace edits the held text. At a reset or focus
 change the engine forgets the held text, and ibus-daemon commits it, because
 it was sent as commit-on-focus-out preedit. `scripts/test-ibus-e2e.sh` checks
 this against a real ibus-daemon with a client that never commits preedit
-itself (verified with IBus 1.5.35 and CI's Ubuntu IBus).
+itself, at FocusOut, at Reset, and when the input source is switched to
+another IBus engine mid-trigger (verified with IBus 1.5.35 and CI's Ubuntu
+IBus). Unit tests cover a configuration reload and a field turning into a
+password field while text is held: the held text is committed before the
+next key, in order. Not covered: ibus-daemon exiting while text is held,
+where what happens to the client's preedit depends on the toolkit.
 
 Limits:
 
@@ -808,6 +813,15 @@ never used. A keyboard whose keymap has not been received yet (for example,
 one not typed on since the daemon started) fails closed until the compositor
 sends it, and a keymap change that keeps the same layout names applies once
 the compositor re-sends that keyboard's keymap.
+
+niri works the same way with one keymap for the seat: its event stream
+reports the layout names and active index (`KeyboardLayoutsChanged`,
+`KeyboardLayoutSwitched`), and the keymap niri sends to `wl_keyboard` whose
+layout names are exactly those is used at that index. Until niri reports its
+layouts, after a malformed report or an index outside the names, while the
+IPC connection is down, and when no received keymap has niri's names, there
+is no snapshot and keys fail closed. This is unit-tested only; it has not
+been run against a real niri session.
 
 Other Wayland compositors do not yet have a live layout provider. Their evdev
 route remains unavailable by default. An operator who has verified that every

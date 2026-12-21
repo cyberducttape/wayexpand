@@ -415,6 +415,14 @@ conservatively:
   converted copy themselves.
 - Conversion is deterministic: converting the same package version again
   gives the same fingerprint, so `--expected-fingerprint` and pack locks work.
+- `pack search` and `library search` show how each package converts: how
+  many snippets are kept and left out, and the main reasons (for example
+  "runs scripts or shell commands"), or why the package cannot be converted
+  at all. JSON results carry this as `compatibility`. It is worked out once,
+  by converting every package, when the hub copy is added (or on the first
+  search of an older copy), and cached in the copy's
+  `.wayexpand-hub-compatibility.json`. A different commit or WayExpand build
+  recomputes it.
 
 Hub packages do not carry a machine-readable license; check the package's
 page before redistributing a converted copy.

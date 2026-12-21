@@ -17,6 +17,66 @@ All notable changes to WayExpand are documented here.
   error says whether that worked and where the backup is. A WayExpand-named
   file WayExpand did not write is never overwritten or removed, and reload
   failures are reported. Unit-tested only on these compositors.
+- niri gains a keyboard layout source for raw evdev capture: the layout
+  names and active index from niri's event stream, paired with the keymap
+  niri sends over Wayland whose layout names match, so the evdev fallback
+  is now offered on niri. Keys fail closed while niri's layouts are unknown,
+  malformed, disconnected or unmatched. Unit-tested only; not yet run on a
+  real niri session.
+
+- On Sway and niri, the evdev layout source forgets the keymaps it cached
+  when its Wayland connection ends, and trusts one again only after the
+  next connection receives it. Before, a keymap cached before a reconnect
+  could be reused under the same layout names after its XKB options had
+  changed.
+- `{clipboard}` works on X11: the daemon reads the `CLIPBOARD` selection as
+  UTF-8 text, including large ICCCM `INCR` transfers, and fails closed on an
+  empty clipboard, a refused conversion, invalid UTF-8 or a timeout. The
+  read runs on its own thread, so an X server that stops answering cannot
+  hold it past its deadline, and at most two such threads exist at once.
+  Answers to other requests and `INCR` transfers announcing more than the
+  limit are refused. The X11 end-to-end harness gains clipboard scenarios,
+  including owners that refuse, never answer, stall or disconnect partway
+  through a transfer, serve invalid UTF-8, or exceed the limit.
+
+- On GNOME, the daemon no longer polls the Shell extension for the keyboard
+  layout twice a second while nothing needs it: the poll stops after 30 s
+  without a layout request, and the first request after that waits for a
+  fresh read. The control service, which only types for quick insert and
+  hotkeys, measured 0.65% idle CPU with the old poll.
+- A `regex_keystroke` benchmark measures the per-keystroke cost of regex
+  triggers (about 1 µs at the default buffer with 64 regex triggers); results
+  are in docs/BENCHMARKS.md.
+- uinput output checks a replacement against the character map for the
+  current Caps Lock state. Preflight checked the normal map while typing
+  used the Caps Lock map, so with Caps Lock on, a layout whose two maps
+  differ could erase the trigger and then stop at a character it could not
+  type. The layout, Caps Lock and every character are now checked again
+  immediately before the trigger is erased, which turns the text into the
+  exact keystrokes for that layout and lock state. Typing stops if the
+  layout changes before any keystroke, or Caps Lock does (checked before the
+  first keystroke after the erase and every eighth one after). Raw key
+  events cannot be atomic: a stop leaves the erased trigger and any typed
+  text in place, and the error says so.
+- On GNOME with IBus, the settings app no longer says it cannot verify the
+  active input source: the GNOME Shell extension now answers
+  `wayexpand-gui`, which it refused before, so the app's check always came
+  back unknown while `wayexpand doctor --gnome` passed. Takes effect after
+  the updated extension is installed and you log out and back in.
+- The settings app no longer judges snippets by the control service's
+  8-character keystroke limit. That service only types quick insert and
+  hotkey output; automatic expansions go through IBus, which inserts whole
+  text.
+
+- Espanso Hub search results show how each package converts (snippets kept
+  and left out, and the main reasons), worked out once when the hub copy is
+  added. Hub import now drops all duplicate triggers in one pass, so packages
+  with hundreds of duplicates (such as `air-codes`) convert, and adding a hub
+  copy no longer spends minutes revalidating one package per duplicate.
+- `scripts/test-ibus-e2e.sh` also switches input sources while a terminal
+  trigger is held and checks that ibus-daemon commits the held text; unit
+  tests cover configuration reloads and fields turning sensitive while text
+  is held.
 
 - The IBus engine now refuses replacements containing control characters
   other than line breaks and tabs, like every other output route. Before, an
