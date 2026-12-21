@@ -11,9 +11,13 @@
 //! snapshot and no per-device one. There is no snapshot, so keys fail
 //! closed, while niri's layouts are unknown (before the first report, after
 //! a malformed one, or while its IPC is disconnected) or no received keymap
-//! has their names. Keymaps are forgotten when the Wayland connection ends
-//! and are trusted again only once the next connection receives them. Keymaps without named layouts, such as the ones virtual
-//! keyboards (including WayExpand's own) upload, are never cached.
+//! has their names. Because the keymap is seat-wide, the most recent one
+//! received under a set of names replaces the previous one. Keymaps are
+//! forgotten when the Wayland connection ends and are trusted again only
+//! once the next connection receives them. Keymaps without named layouts,
+//! such as the ones virtual keyboards (including WayExpand's own) upload,
+//! are never cached. The Wayland seat is chosen by the shared seat
+//! selection, as for capture and output.
 
 use super::sway_layout::{keymap_loop, KeymapCache};
 use super::{sleep_or_stop, INITIAL_SNAPSHOT_WAIT};
@@ -48,7 +52,7 @@ pub(crate) struct NiriKeyboardLayoutProvider {
 impl NiriKeyboardLayoutProvider {
     pub(crate) fn new() -> Self {
         let shared = Arc::new(Shared {
-            keymaps: Mutex::new(KeymapCache::default()),
+            keymaps: Mutex::new(KeymapCache::seat_wide()),
             layouts: Mutex::new(None),
             published: Mutex::new(None),
             first_attempt: Mutex::new(false),
@@ -115,7 +119,7 @@ fn snapshot_for(
     if layouts.current_idx as usize >= layouts.names.len() {
         return None;
     }
-    let keymap = keymaps.by_names.get(&layouts.names)?;
+    let keymap = keymaps.get(&layouts.names)?;
     let mut hasher = DefaultHasher::new();
     keymap.hash(&mut hasher);
     layouts.current_idx.hash(&mut hasher);
@@ -220,8 +224,8 @@ mod tests {
 
     fn cache_with(text: &str) -> (KeymapCache, Vec<String>) {
         let names = keymap_layout_names(text).unwrap();
-        let mut cache = KeymapCache::default();
-        cache.by_names.insert(names.clone(), Arc::from(text));
+        let mut cache = KeymapCache::seat_wide();
+        cache.insert(names.clone(), Arc::from(text));
         (cache, names)
     }
 
@@ -358,7 +362,7 @@ mod tests {
     fn a_lost_wayland_connection_forgets_keymaps_and_withdraws_the_snapshot() {
         let shared = shared_with_us_published();
         forget_keymaps(&shared.keymaps, &|| republish(&shared));
-        assert!(shared.keymaps.lock().unwrap().by_names.is_empty());
+        assert!(shared.keymaps.lock().unwrap().is_empty());
         assert!(shared.published.lock().unwrap().is_none());
     }
 }

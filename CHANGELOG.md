@@ -13,6 +13,14 @@ All notable changes to WayExpand are documented here.
   includes separated by a tab are followed. Edits are serialized with a
   lock, a file another program changed meanwhile is never overwritten, and
   a rollback leaves alone any file changed after WayExpand wrote it.
+- Sway's evdev layout source no longer assumes that keyboards sharing XKB
+  layout names share a keymap. When two different keymaps arrive under the
+  same names (for example one keyboard with Caps Lock as Escape), those
+  keyboards fail closed until Sway reports a keymap change. Keymaps and
+  devices now come only from the Wayland seat the shared seat selection
+  picks (honouring `WAYEXPAND_SEAT`), not the first seat advertised, on
+  niri too. The layout is withdrawn as soon as the Sway IPC subscription
+  drops, and a refresh racing the disconnect cannot bring it back.
 - `wayexpand shortcut set` and the first-run guide can give the Quick Picker
   a shortcut on Sway, Hyprland and niri. The binding goes in a WayExpand-owned
   file beside the main configuration, included once with a marked line. A
