@@ -8411,3 +8411,51 @@ fn regex_triggers_in_switched_off_groups_do_not_expand() {
     let mut engine = ExpansionEngine::new(library("")).unwrap();
     assert_eq!(type_text(&mut engine, ":n2")[0].insert, "#2");
 }
+
+#[test]
+fn delivered_enter_and_tab_never_complete_a_trigger() {
+    let config = Config::parse(
+        "[[expansion]]\ntrigger = \":sig\"\nreplacement = \"signature\"\nmatch_mode = \"word-boundary\"\n\
+         [[expansion]]\ntrigger = \":a\"\nreplacement = \"alpha\"\n[[expansion]]\ntrigger = \":ab\"\nreplacement = \"alphabet\"",
+    )
+    .unwrap();
+    // Every live source has already delivered the key: a terminal ran the
+    // line or Tab moved on, so the trigger stays as typed.
+    for key in ['\n', '\r', '\t'] {
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        assert!(engine.process(InputEvent::Text(":sig".into())).is_empty());
+        assert!(
+            engine.process(InputEvent::Delimiter(key)).is_empty(),
+            "{key:?} completed a word-boundary trigger"
+        );
+        // An immediate trigger waiting for a longer one is not completed
+        // by it either.
+        assert!(engine.process(InputEvent::Text(":a".into())).is_empty());
+        assert!(
+            engine.process(InputEvent::Delimiter(key)).is_empty(),
+            "{key:?} completed a waiting trigger"
+        );
+        // Typing goes on normally afterwards.
+        let result = engine
+            .process(InputEvent::Text(":sig ".into()))
+            .pop()
+            .unwrap();
+        assert_eq!(result.insert, "signature");
+    }
+    // Space and punctuation still complete it and are typed again.
+    let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+    let result = engine
+        .process(InputEvent::Text(":sig.".into()))
+        .pop()
+        .unwrap();
+    assert_eq!(result.reinsert_after, Some('.'));
+    // A source that withholds the key from the application may let it
+    // complete the trigger.
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    engine.set_reinsert_terminators(false);
+    let result = engine
+        .process(InputEvent::Text(":sig\n".into()))
+        .pop()
+        .unwrap();
+    assert_eq!(result.insert, "signature");
+}

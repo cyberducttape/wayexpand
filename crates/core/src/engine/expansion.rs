@@ -486,6 +486,13 @@ impl ExpansionEngine {
         {
             return None;
         }
+        if self.reinsert_terminators && acts_when_delivered(character) {
+            // The application already received this key: a terminal ran
+            // the line, a chat sent the message, Tab completed a word or
+            // moved focus. Erasing now would act on whatever that left, so
+            // the trigger stays as typed.
+            return None;
+        }
         Some((config_index, suffix.raw_length))
     }
 
@@ -868,6 +875,13 @@ impl ExpansionEngine {
         self.clear_buffer();
         self.buffer_truncated = true;
     }
+}
+
+/// Keys that do something in the application beyond inserting text (Enter
+/// runs or sends, Tab completes or moves focus). When the source has already
+/// delivered such a key, it must not complete a trigger.
+pub(super) fn acts_when_delivered(character: char) -> bool {
+    matches!(character, '\n' | '\r' | '\t')
 }
 
 #[cfg(test)]
