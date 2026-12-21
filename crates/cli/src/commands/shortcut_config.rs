@@ -31,7 +31,7 @@
 //! - niri needs `include` support (niri 25.11 or newer); older versions fail
 //!   the validation and nothing is kept.
 
-use super::{Keys, PICKER_COMMAND};
+use super::{Keys, ShortcutState, PICKER_COMMAND};
 use crate::*;
 use std::collections::HashMap;
 use std::fs;
@@ -353,7 +353,10 @@ impl<'a> Scan<'a> {
                         continue;
                     }
                     let line = expand_variables(&line, &self.variables);
-                    if let Some(spec) = line.strip_prefix("include ") {
+                    if let Some(spec) = line
+                        .strip_prefix("include")
+                        .filter(|rest| rest.starts_with(char::is_whitespace))
+                    {
                         if let Some(owner) = self.include(path, spec, depth)? {
                             return Ok(Some(owner));
                         }
@@ -683,12 +686,12 @@ const HYPR_CTRL: u64 = 4;
 const HYPR_ALT: u64 = 8;
 const HYPR_SUPER: u64 = 64;
 
-/// The bindings a running Hyprland has loaded, which also covers sources
-/// and plugins the file scan cannot follow. `Ok(None)` when Hyprland is not
-/// reachable: the file scan still applies.
+/// The bindings a running Hyprland has loaded, which also covers sources,
+/// plugins and `hyprctl keyword` bindings the file scan cannot see. A reply
+/// that is not a list of bindings cannot rule a conflict out.
 fn hyprland_loaded_binding(wanted: &Combo, binds: &serde_json::Value) -> ScanResult {
     let Some(binds) = binds.as_array() else {
-        return Ok(None);
+        return Err("Hyprland's list of loaded bindings could not be read".into());
     };
     for bind in binds {
         let field = |name| bind.get(name).and_then(serde_json::Value::as_str);
@@ -733,20 +736,67 @@ fn hyprland_loaded_binding(wanted: &Combo, binds: &serde_json::Value) -> ScanRes
     Ok(None)
 }
 
-fn hyprland_runtime_conflict(wanted: &Combo) -> ScanResult {
+fn hyprland_binds() -> std::result::Result<serde_json::Value, String> {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-        return Ok(None);
+        return Err(
+            "this session has no running Hyprland to ask (HYPRLAND_INSTANCE_SIGNATURE is unset)"
+                .into(),
+        );
     }
-    let Ok(output) = Command::new("hyprctl").args(["-j", "binds"]).output() else {
-        return Ok(None);
-    };
+    hyprland_binds_from(Command::new("hyprctl").args(["-j", "binds"]).output())
+}
+
+/// The loaded bindings from `hyprctl -j binds`. `Err` when hyprctl cannot
+/// run, fails, or replies with something that is not JSON.
+fn hyprland_binds_from(
+    output: std::io::Result<std::process::Output>,
+) -> std::result::Result<serde_json::Value, String> {
+    let output = output.map_err(|error| format!("`hyprctl -j binds` cannot run: {error}"))?;
     if !output.status.success() {
-        return Ok(None);
+        return Err(format!(
+            "`hyprctl -j binds` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-    match serde_json::from_slice(&output.stdout) {
-        Ok(binds) => hyprland_loaded_binding(wanted, &binds),
-        Err(_) => Ok(None),
-    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| "`hyprctl -j binds` gave a reply WayExpand cannot read".into())
+}
+
+/// Bindings can be added to a running Hyprland outside every file, so a
+/// Hyprland that cannot be asked makes the result uncertain.
+fn hyprland_runtime_conflict(wanted: &Combo) -> ScanResult {
+    hyprland_loaded_binding(wanted, &hyprland_binds()?)
+}
+
+/// Whether Hyprland's loaded bindings include WayExpand's picker binding for
+/// `wanted`.
+fn hyprland_has_picker_binding(wanted: &Combo, binds: &serde_json::Value) -> bool {
+    binds.as_array().is_some_and(|binds| {
+        binds.iter().any(|bind| {
+            let field = |name| bind.get(name).and_then(serde_json::Value::as_str);
+            let mask = bind
+                .get("modmask")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            field("dispatcher") == Some("exec")
+                && field("arg") == Some(PICKER_COMMAND)
+                && mask == hyprland_mask(wanted)
+                && field("key").map(str::to_ascii_lowercase).as_deref() == Some(&wanted.key)
+        })
+    })
+}
+
+fn hyprland_mask(combo: &Combo) -> u64 {
+    [
+        (combo.shift, HYPR_SHIFT),
+        (combo.ctrl, HYPR_CTRL),
+        (combo.alt, HYPR_ALT),
+        (combo.super_key, HYPR_SUPER),
+    ]
+    .iter()
+    .filter(|(held, _)| *held)
+    .map(|(_, bit)| bit)
+    .sum()
 }
 
 /// Add the include line unless it is already present. `None` when the main
@@ -867,13 +917,20 @@ impl ConfigFs for RealFs {
     }
 }
 
+/// How to undo one change, and what the change left in the file (`None`
+/// when it removed the file). The undo is applied only while the file still
+/// holds exactly that, so another program's later edit is never reverted.
 enum Undo {
     Restore {
         path: PathBuf,
         contents: String,
         mode: u32,
+        written: Option<String>,
     },
-    Remove(PathBuf),
+    Remove {
+        path: PathBuf,
+        written: String,
+    },
 }
 
 /// A configuration edit: every change is recorded with how to undo it, so
@@ -900,24 +957,33 @@ impl<'a> Transaction<'a> {
         mode: u32,
         previous: Option<(String, u32)>,
     ) -> Result<()> {
+        // Another program may have changed the file since it was read; an
+        // atomic replace would silently drop that edit.
+        unchanged_since_read(path, previous.as_ref().map(|(text, _)| text.as_str()))?;
         self.fs.write(path, contents, mode)?;
         self.undo.push(match previous {
-            Some((contents, mode)) => Undo::Restore {
+            Some((previous, mode)) => Undo::Restore {
                 path: path.into(),
-                contents,
+                contents: previous,
                 mode,
+                written: Some(contents.to_owned()),
             },
-            None => Undo::Remove(path.into()),
+            None => Undo::Remove {
+                path: path.into(),
+                written: contents.to_owned(),
+            },
         });
         Ok(())
     }
 
     fn remove(&mut self, path: &Path, previous: (String, u32)) -> Result<()> {
+        unchanged_since_read(path, Some(&previous.0))?;
         self.fs.remove(path)?;
         self.undo.push(Undo::Restore {
             path: path.into(),
             contents: previous.0,
             mode: previous.1,
+            written: None,
         });
         Ok(())
     }
@@ -929,18 +995,41 @@ impl<'a> Transaction<'a> {
             return error.context("nothing was changed");
         }
         let mut failures = Vec::new();
+        let mut left = Vec::new();
         for undo in self.undo.into_iter().rev() {
+            let (path, written) = match &undo {
+                Undo::Restore { path, written, .. } => (path, written.as_deref()),
+                Undo::Remove { path, written } => (path, Some(written.as_str())),
+            };
+            match read_with_mode(path) {
+                Ok(current) if current.as_ref().map(|(text, _)| text.as_str()) == written => {}
+                Ok(_) => {
+                    left.push(path.display().to_string());
+                    continue;
+                }
+                Err(failure) => {
+                    failures.push(format!("{failure:#}"));
+                    continue;
+                }
+            }
             let result = match &undo {
                 Undo::Restore {
                     path,
                     contents,
                     mode,
+                    ..
                 } => self.fs.write(path, contents, *mode),
-                Undo::Remove(path) => self.fs.remove(path),
+                Undo::Remove { path, .. } => self.fs.remove(path),
             };
             if let Err(failure) = result {
                 failures.push(format!("{failure:#}"));
             }
+        }
+        if !left.is_empty() {
+            failures.push(format!(
+                "{} changed after WayExpand wrote it, so WayExpand left it as it is",
+                left.join(" and ")
+            ));
         }
         if failures.is_empty() {
             return error.context("the previous configuration was restored");
@@ -960,6 +1049,55 @@ impl<'a> Transaction<'a> {
     }
 }
 
+/// Refuse to replace `path` unless it still holds `expected` (`None`: no
+/// file), as read at the start of the edit.
+fn unchanged_since_read(path: &Path, expected: Option<&str>) -> Result<()> {
+    let current = read_with_mode(path)?;
+    if current.as_ref().map(|(text, _)| text.as_str()) != expected {
+        bail!(
+            "{} changed while WayExpand was editing it, so WayExpand did not overwrite it; try again",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Held for the whole of a shortcut edit, so two WayExpand processes never
+/// edit the configuration at once. The kernel releases it if the process
+/// exits.
+struct EditLock(#[allow(dead_code)] fs::File);
+
+impl EditLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("cannot open the shortcut edit lock {}", path.display()))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+            bail!(
+                "the shortcut edit lock {} is not a regular file of yours",
+                path.display()
+            );
+        }
+        // SAFETY: the descriptor is open for the duration of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                bail!("another WayExpand shortcut change is in progress; nothing was changed");
+            }
+            return Err(error).context("cannot lock the shortcut configuration");
+        }
+        Ok(EditLock(file))
+    }
+}
+
 fn read_with_mode(path: &Path) -> Result<Option<(String, u32)>> {
     match fs::read_to_string(path) {
         Ok(text) => {
@@ -976,6 +1114,8 @@ struct Files {
     /// The main configuration, through any symlink.
     main: PathBuf,
     managed: PathBuf,
+    /// Serializes WayExpand's own edits.
+    lock: PathBuf,
 }
 
 impl Files {
@@ -1000,10 +1140,20 @@ impl Files {
                 managed.display()
             );
         }
+        let lock = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| managed.parent().unwrap_or(Path::new("/")).into())
+            .join(format!(
+                ".wayexpand-{}-shortcut.lock",
+                compositor.name().to_ascii_lowercase()
+            ));
         Ok(Files {
             compositor,
             main,
             managed,
+            lock,
         })
     }
 
@@ -1094,6 +1244,41 @@ impl Files {
         Ok(())
     }
 
+    /// Reload the compositor and check that the running compositor has the
+    /// shortcut: Hyprland lists the binding among those it loaded, and the
+    /// configuration Sway loaded has WayExpand's include (a Sway started
+    /// with `-c` reads another file). niri reloads on its own and cannot be
+    /// asked.
+    fn activate(&self, keys: &Keys) -> ShortcutState {
+        if let Err(error) = self.reload() {
+            return ShortcutState::SavedPendingReload {
+                reason: format!("{error:#}"),
+            };
+        }
+        let unverified = |reason: String| ShortcutState::SavedUnverified { reason };
+        match self.compositor {
+            Compositor::Hyprland => match hyprland_binds() {
+                Ok(binds) if hyprland_has_picker_binding(&Combo::of(keys), &binds) => {
+                    ShortcutState::Active
+                }
+                Ok(_) => unverified(
+                    "Hyprland reloaded but does not list the new binding; it may be reading another configuration file".into(),
+                ),
+                Err(why) => unverified(why),
+            },
+            Compositor::Sway => match sway_loaded_config() {
+                Ok(text) if has_include(&text) => ShortcutState::Active,
+                Ok(_) => unverified(
+                    "Sway reloaded a configuration without WayExpand's include; it may have been started with another configuration file".into(),
+                ),
+                Err(why) => unverified(why),
+            },
+            Compositor::Niri => unverified(
+                "niri loads a changed configuration by itself, and WayExpand cannot ask it whether it has".into(),
+            ),
+        }
+    }
+
     fn reload_or_warn(&self) {
         if let Err(error) = self.reload() {
             eprintln!(
@@ -1103,6 +1288,25 @@ impl Files {
             );
         }
     }
+}
+
+/// The main configuration text Sway has loaded (`swaymsg -t get_config`).
+fn sway_loaded_config() -> std::result::Result<String, String> {
+    let output = Command::new("swaymsg")
+        .args(["-r", "-t", "get_config"])
+        .output()
+        .map_err(|error| format!("`swaymsg -t get_config` cannot run: {error}"))?;
+    if !output.status.success() {
+        return Err("`swaymsg -t get_config` failed".into());
+    }
+    sway_config_text(&output.stdout)
+}
+
+fn sway_config_text(reply: &[u8]) -> std::result::Result<String, String> {
+    serde_json::from_slice::<serde_json::Value>(reply)
+        .ok()
+        .and_then(|reply| reply.get("config")?.as_str().map(str::to_owned))
+        .ok_or_else(|| "`swaymsg -t get_config` gave a reply WayExpand cannot read".into())
 }
 
 /// The shortcut WayExpand set: its own file, and the include that makes the
@@ -1129,15 +1333,17 @@ fn current_in(compositor: Compositor, main: &Path, managed: &Path) -> Result<Opt
     Ok(shortcut_in(compositor, &text))
 }
 
-pub(super) fn set(compositor: Compositor, keys: &Keys) -> Result<()> {
+pub(super) fn set(compositor: Compositor, keys: &Keys) -> Result<ShortcutState> {
     let files = Files::locate(compositor)?;
     let runtime = |wanted: &Combo| match compositor {
         Compositor::Hyprland => hyprland_runtime_conflict(wanted),
+        // A reload drops bindings added at runtime with `swaymsg bindsym`,
+        // and niri has none outside its configuration.
         Compositor::Sway | Compositor::Niri => Ok(None),
     };
+    let _lock = EditLock::acquire(&files.lock)?;
     set_with(&files, keys, &RealFs, &|files| files.validate(), &runtime)?;
-    files.reload_or_warn();
-    Ok(())
+    Ok(files.activate(keys))
 }
 
 fn set_with(
@@ -1192,6 +1398,7 @@ fn set_with(
 
 pub(super) fn remove(compositor: Compositor) -> Result<()> {
     let files = Files::locate(compositor)?;
+    let _lock = EditLock::acquire(&files.lock)?;
     remove_with(&files, &RealFs)?;
     files.reload_or_warn();
     Ok(())
@@ -1237,6 +1444,7 @@ mod tests {
             compositor,
             main: main.into(),
             managed: main.with_file_name("wayexpand-shortcut.conf"),
+            lock: main.with_file_name("edit.lock"),
         };
         let text = fs::read_to_string(main).unwrap();
         files.conflict(&keys(spec), &text, &|_| Ok(None))
@@ -1454,6 +1662,170 @@ mod tests {
         assert!(hyprland_loaded_binding(&wanted, &other).is_err());
         let other = serde_json::json!([{"modmask": 65, "key": "period", "keycode": 0}]);
         assert_eq!(hyprland_loaded_binding(&wanted, &other), Ok(None));
+        // A reply that is not a list of bindings rules nothing out.
+        assert!(hyprland_loaded_binding(&wanted, &serde_json::json!({"error": "x"})).is_err());
+    }
+
+    fn exited(code: i32, stdout: &str, stderr: &str) -> std::io::Result<std::process::Output> {
+        use std::os::unix::process::ExitStatusExt;
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        })
+    }
+
+    #[test]
+    fn a_hyprland_that_cannot_be_asked_never_counts_as_free() {
+        let wanted = Combo::of(&keys("Ctrl+Alt+Space"));
+        let check = |output| {
+            hyprland_binds_from(output).and_then(|binds| hyprland_loaded_binding(&wanted, &binds))
+        };
+        // hyprctl missing, failing, or replying with something unreadable.
+        assert!(check(Err(std::io::Error::from(std::io::ErrorKind::NotFound))).is_err());
+        assert!(check(exited(1, "", "HYPRLAND_INSTANCE_SIGNATURE was not set")).is_err());
+        assert!(check(exited(0, "not json", "")).is_err());
+        assert!(check(exited(0, "", "")).is_err());
+        // A readable reply without the combination is free.
+        assert_eq!(check(exited(0, "[]", "")), Ok(None));
+        // A binding added at runtime (`hyprctl keyword bind`) is in the reply.
+        let taken = r#"[{"modmask": 12, "key": "space", "keycode": 0, "dispatcher": "exec", "arg": "rofi"}]"#;
+        assert!(check(exited(0, taken, "")).unwrap().is_some());
+    }
+
+    #[test]
+    fn activation_is_confirmed_only_by_the_running_compositor() {
+        let wanted = Combo::of(&keys("Ctrl+Alt+Space"));
+        let ours = |modmask: u64, key: &str| serde_json::json!([{"modmask": modmask, "key": key, "keycode": 0, "dispatcher": "exec", "arg": PICKER_COMMAND}]);
+        assert!(hyprland_has_picker_binding(&wanted, &ours(12, "space")));
+        assert!(hyprland_has_picker_binding(&wanted, &ours(12, "SPACE")));
+        assert!(!hyprland_has_picker_binding(&wanted, &ours(76, "space")));
+        assert!(!hyprland_has_picker_binding(&wanted, &ours(12, "period")));
+        assert!(!hyprland_has_picker_binding(
+            &wanted,
+            &serde_json::json!([])
+        ));
+
+        let include = Compositor::Sway
+            .include_line(Path::new("/home/u/.config/sway/wayexpand-shortcut.conf"));
+        let loaded =
+            serde_json::json!({"config": format!("set $mod Mod4\n{include}\n")}).to_string();
+        assert!(has_include(&sway_config_text(loaded.as_bytes()).unwrap()));
+        // A Sway started with `-c` on another file loaded no include.
+        let other = serde_json::json!({"config": "set $mod Mod4\n"}).to_string();
+        assert!(!has_include(&sway_config_text(other.as_bytes()).unwrap()));
+        assert!(sway_config_text(b"{}").is_err());
+    }
+
+    #[test]
+    fn sway_includes_separated_by_tabs_are_followed() {
+        let directory = scratch(line!());
+        let main = directory.join("config");
+        fs::write(
+            directory.join("keys"),
+            "bindsym Ctrl+Mod1+space exec rofi\n",
+        )
+        .unwrap();
+        fs::write(&main, "include\tkeys\n").unwrap();
+        assert!(conflict_in(Compositor::Sway, &main, "Ctrl+Alt+Space")
+            .unwrap()
+            .is_some());
+        // `includes` is another word, not an include.
+        fs::write(&main, "includes keys\n").unwrap();
+        assert_eq!(
+            conflict_in(Compositor::Sway, &main, "Ctrl+Alt+Space"),
+            Ok(None)
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn only_one_shortcut_edit_runs_at_a_time() {
+        let directory = scratch(line!());
+        let lock = directory.join("edit.lock");
+        let held = EditLock::acquire(&lock).unwrap();
+        let error = EditLock::acquire(&lock)
+            .err()
+            .expect("a second edit is refused");
+        assert!(format!("{error:#}").contains("in progress"));
+        drop(held);
+        EditLock::acquire(&lock).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Real file operations, except that another program edits `path` just
+    /// before WayExpand's first write.
+    struct InterveningEdit<'a> {
+        path: &'a Path,
+        edit: &'a str,
+        done: Cell<bool>,
+    }
+
+    impl ConfigFs for InterveningEdit<'_> {
+        fn write(&self, path: &Path, contents: &str, mode: u32) -> Result<()> {
+            if !self.done.replace(true) {
+                fs::write(self.path, self.edit).unwrap();
+            }
+            RealFs.write(path, contents, mode)
+        }
+
+        fn remove(&self, path: &Path) -> Result<()> {
+            RealFs.remove(path)
+        }
+    }
+
+    #[test]
+    fn an_edit_made_by_another_program_meanwhile_is_never_overwritten() {
+        let setup = hyprland_setup(line!());
+        let files = &setup.files;
+        let theirs = "$mainMod = SUPER\nbind = $mainMod, period, exec, emoji\nbind = SUPER, k, exec, kitty\n";
+        // The user saves the main configuration after WayExpand read it.
+        let fs_ = InterveningEdit {
+            path: &files.main,
+            edit: theirs,
+            done: Cell::new(false),
+        };
+        let error =
+            set_with(files, &keys("Ctrl+Alt+Space"), &fs_, &valid, &no_runtime).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("changed while WayExpand was editing it"),
+            "{message}"
+        );
+        assert!(
+            message.contains("the previous configuration was restored"),
+            "{message}"
+        );
+        assert_eq!(fs::read_to_string(&files.main).unwrap(), theirs);
+        assert!(!files.managed.exists());
+        fs::remove_dir_all(&setup.directory).unwrap();
+    }
+
+    #[test]
+    fn a_rollback_never_reverts_an_edit_made_after_wayexpand_wrote() {
+        let setup = hyprland_setup(line!());
+        let files = &setup.files;
+        let theirs = "# edited by hand after WayExpand wrote\n";
+        // Validation fails after the user has already edited the main file.
+        let error = set_with(
+            files,
+            &keys("Ctrl+Alt+Space"),
+            &RealFs,
+            &|files| {
+                fs::write(&files.main, theirs).unwrap();
+                bail!("validator rejected it")
+            },
+            &no_runtime,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("left it as it is"), "{message}");
+        assert!(!message.contains("was restored"), "{message}");
+        assert!(message.contains(&files.backup().display().to_string()));
+        assert_eq!(fs::read_to_string(&files.main).unwrap(), theirs);
+        // WayExpand's own file, untouched by anyone else, was rolled back.
+        assert!(!files.managed.exists());
+        fs::remove_dir_all(&setup.directory).unwrap();
     }
 
     #[test]
@@ -1524,6 +1896,7 @@ mod tests {
                 compositor: Compositor::Hyprland,
                 main,
                 managed: directory.join("wayexpand-shortcut.conf"),
+                lock: directory.join("edit.lock"),
             },
             directory,
             original,

@@ -138,7 +138,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         .examples(&[("wayexpand insert ';sig'", "Type your signature where the cursor is")]),
     command("shortcut", Snippets, "Give the Quick Picker a keyboard shortcut", &[
         "shortcut [status] [--json]",
-        "shortcut set [KEYS]",
+        "shortcut set [KEYS] [--json]",
         "shortcut remove",
     ])
     .details("On KDE Plasma and GNOME, assigns a global shortcut that opens the Quick Picker (wayexpand-gui --picker) in any application; KEYS defaults to Ctrl+Alt+Space. A combination another action already uses is refused, never taken over. On other desktops, prints the command to bind in your keyboard settings.")
