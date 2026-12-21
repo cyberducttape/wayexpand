@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The daemon now uses the systemd service watchdog. Once its main loop
+  starts, it turns the watchdog on (30 s) and reports progress from each
+  pass of that loop, so a daemon whose loop is stuck is aborted and
+  restarted instead of silently doing nothing. Startup, which can wait on
+  a portal consent dialog, is not timed. The daemon units gain
+  `NotifyAccess=main` and stay `Type=simple`; a daemon started outside
+  systemd is unaffected, and no pending replacement survives a restart.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those

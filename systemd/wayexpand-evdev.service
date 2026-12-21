@@ -30,6 +30,9 @@ ExecStart=%h/.local/lib/wayexpand/current/bin/wayexpand-daemon --source=evdev --
 # Rate limiting prevents restart loops if evdev persistently fails
 # (max 5 restarts within 60 seconds before unit enters failed state).
 Restart=on-failure
+# The daemon arms the systemd watchdog itself once its main loop runs, and
+# that loop reports progress; a loop stuck for 30 s is aborted and restarted.
+NotifyAccess=main
 RestartSec=2s
 SuccessExitStatus=SIGTERM
 KillSignal=SIGTERM
