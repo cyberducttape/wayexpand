@@ -402,8 +402,10 @@ and PIN fields are refused.
   NIRI_SOCKET WAYLAND_DISPLAY XDG_CURRENT_DESKTOP"` to its config. A
   launcher or other layer surface with keyboard focus, and the overview,
   report no window, so app filters fail closed there.
-- ⏳ evdev capture is not offered: WayExpand has no niri keyboard layout
-  source yet, so raw keys could not be translated
+- ⏳ evdev capture is available as an explicit fallback (`wayexpand setup
+  --backend evdev`), with the layout read from niri's IPC and the keymap
+  niri sends over Wayland. It has not been tested on a real niri session;
+  keys fail closed when the two do not agree.
 
 ---
 

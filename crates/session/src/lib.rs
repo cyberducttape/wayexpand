@@ -187,7 +187,7 @@ impl Compositor {
     pub fn has_keyboard_layout_provider(self) -> bool {
         matches!(
             self,
-            Self::KdePlasma | Self::Sway | Self::Hyprland | Self::Gnome | Self::X11
+            Self::KdePlasma | Self::Sway | Self::Hyprland | Self::Niri | Self::Gnome | Self::X11
         )
     }
 
@@ -602,7 +602,7 @@ mod tests {
             );
         }
         assert!(Compositor::Sway.has_keyboard_layout_provider());
-        assert!(!Compositor::Niri.has_keyboard_layout_provider());
+        assert!(Compositor::Niri.has_keyboard_layout_provider());
         assert_eq!(
             Compositor::unique_endpoint([Compositor::Hyprland]),
             Some(Compositor::Hyprland)

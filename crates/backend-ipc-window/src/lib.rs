@@ -24,7 +24,7 @@ pub mod niri;
 pub mod sway;
 
 pub use hyprland::HyprlandWindowTracker;
-pub use niri::NiriWindowTracker;
+pub use niri::{NiriKeyboardLayoutEvents, NiriKeyboardLayouts, NiriWindowTracker};
 pub use sway::SwayWindowTracker;
 
 /// Bound on every request/reply exchange used for probes and snapshots.

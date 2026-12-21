@@ -618,7 +618,8 @@ been tested.
 - `app_filter` requires `NIRI_SOCKET` in the WayExpand service environment
   (`niri-session` exports it) and fails closed when focus cannot be
   established.
-- No raw evdev route: WayExpand has no niri keyboard layout source.
+- The raw evdev fallback's layout source (niri IPC layout names and index
+  plus the compositor's `wl_keyboard` keymap) is unit-tested only.
 - No physical keyboard, application matrix, lock/unlock, hotplug, or
   multi-seat session has been certified.
 

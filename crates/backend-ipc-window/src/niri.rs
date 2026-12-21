@@ -466,6 +466,145 @@ impl WindowTracker for NiriWindowTracker {
     }
 }
 
+/// niri's keyboard layouts: the XKB layout names of its keymap, in group
+/// order, and the active group. niri applies one keymap to every keyboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NiriKeyboardLayouts {
+    pub names: Vec<String>,
+    pub current_idx: u32,
+}
+
+/// Parse `{"names": [...], "current_idx": n}`. Anything unusable (no names,
+/// an empty name, an index outside the list) is `None`: a layout guessed
+/// from partial data would decode keys wrongly.
+fn parse_keyboard_layouts(value: &Value) -> Option<NiriKeyboardLayouts> {
+    let names = value
+        .get("names")?
+        .as_array()?
+        .iter()
+        .map(|name| name.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let current_idx = u32::try_from(value.get("current_idx")?.as_u64()?).ok()?;
+    (!names.is_empty()
+        && names.iter().all(|name| !name.is_empty())
+        && (current_idx as usize) < names.len())
+    .then_some(NiriKeyboardLayouts { names, current_idx })
+}
+
+/// What one event did to the keyboard layouts.
+#[derive(Debug, PartialEq, Eq)]
+enum LayoutUpdate {
+    Unchanged,
+    Changed,
+}
+
+fn apply_layout_event(
+    layouts: &mut Option<NiriKeyboardLayouts>,
+    event: &Value,
+) -> Result<LayoutUpdate, IpcWindowError> {
+    let Some(object) = event.as_object() else {
+        return Err(IpcWindowError::Protocol("event is not an object".into()));
+    };
+    let mut members = object.iter();
+    let (Some((kind, body)), None) = (members.next(), members.next()) else {
+        return Err(IpcWindowError::Protocol(
+            "event does not have exactly one variant".into(),
+        ));
+    };
+    let next = match kind.as_str() {
+        "KeyboardLayoutsChanged" => body
+            .get("keyboard_layouts")
+            .and_then(parse_keyboard_layouts),
+        "KeyboardLayoutSwitched" => {
+            let index = body
+                .get("idx")
+                .and_then(Value::as_u64)
+                .and_then(|index| u32::try_from(index).ok());
+            // A switch only makes sense against known names; an index
+            // outside them invalidates the layout until niri resends it.
+            layouts.as_ref().and_then(|known| {
+                index
+                    .filter(|index| (*index as usize) < known.names.len())
+                    .map(|current_idx| NiriKeyboardLayouts {
+                        names: known.names.clone(),
+                        current_idx,
+                    })
+            })
+        }
+        _ => return Ok(LayoutUpdate::Unchanged),
+    };
+    if *layouts == next {
+        return Ok(LayoutUpdate::Unchanged);
+    }
+    *layouts = next;
+    Ok(LayoutUpdate::Changed)
+}
+
+/// A subscription to niri's keyboard layout changes over its event stream.
+/// The stream starts with a replay of the current state; the layouts are
+/// `None` until niri reports them, and after any malformed or contradictory
+/// report.
+pub struct NiriKeyboardLayoutEvents {
+    stream: UnixStream,
+    buffer: Vec<u8>,
+    layouts: Option<NiriKeyboardLayouts>,
+}
+
+impl NiriKeyboardLayoutEvents {
+    pub fn subscribe(timeout: Duration) -> Result<Self, IpcWindowError> {
+        Self::subscribe_at(&socket_path()?, timeout)
+    }
+
+    fn subscribe_at(socket: &Path, timeout: Duration) -> Result<Self, IpcWindowError> {
+        let deadline = Instant::now() + timeout;
+        let mut stream = connect_until(socket, deadline)?;
+        let mut buffer = Vec::new();
+        exchange(&mut stream, &mut buffer, "EventStream", "Handled", deadline)
+            .map_err(|_| IpcWindowError::SubscriptionRefused)?;
+        let mut events = Self {
+            stream,
+            buffer,
+            layouts: None,
+        };
+        // Read the replay up to its end marker so the first `layouts()`
+        // reflects niri's current state rather than nothing.
+        loop {
+            let line = read_line_until(&mut events.stream, &mut events.buffer, deadline)?;
+            let event = parse_event(&line)?;
+            apply_layout_event(&mut events.layouts, &event)?;
+            if event.get("ConfigLoaded").is_some() {
+                break;
+            }
+        }
+        Ok(events)
+    }
+
+    pub fn layouts(&self) -> Option<&NiriKeyboardLayouts> {
+        self.layouts.as_ref()
+    }
+
+    /// Wait until `deadline` for the next event. `Ok(true)` means the
+    /// layouts changed; `Ok(false)` that the deadline passed or an
+    /// unrelated event arrived. An error means the stream ended.
+    pub fn next(&mut self, deadline: Instant) -> Result<bool, IpcWindowError> {
+        loop {
+            if let Some(line) = take_line(&mut self.buffer) {
+                let event = parse_event(&line)?;
+                return Ok(apply_layout_event(&mut self.layouts, &event)? == LayoutUpdate::Changed);
+            }
+            match fill_until(&mut self.stream, &mut self.buffer, deadline, LINE_LIMIT)? {
+                Filled::Data => {}
+                Filled::TimedOut => return Ok(false),
+            }
+        }
+    }
+}
+
+fn parse_event(line: &[u8]) -> Result<Value, IpcWindowError> {
+    serde_json::from_slice(line)
+        .map_err(|error| IpcWindowError::Protocol(format!("event is not JSON: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,6 +686,65 @@ mod tests {
             assert_eq!(context.as_ref().and_then(|c| c.app_id.as_deref()), expected);
             assert!(context.as_ref().is_none_or(|c| c.title.is_none()));
         }
+    }
+
+    #[test]
+    fn keyboard_layouts_follow_changes_and_switches() {
+        let dir = TempDir::new();
+        let mut events = initial(vec![]);
+        events.insert(
+            2,
+            json!({"KeyboardLayoutsChanged": {"keyboard_layouts": {
+                "names": ["English (US)", "German"], "current_idx": 0}}}),
+        );
+        let socket = fake_niri(
+            &dir,
+            events,
+            vec![
+                json!({"KeyboardLayoutSwitched": {"idx": 1}}),
+                // Outside the known names: invalid until niri resends.
+                json!({"KeyboardLayoutSwitched": {"idx": 5}}),
+                json!({"KeyboardLayoutsChanged": {"keyboard_layouts": {
+                    "names": ["French"], "current_idx": 0}}}),
+            ],
+        );
+        let mut layouts =
+            NiriKeyboardLayoutEvents::subscribe_at(&socket, Duration::from_secs(2)).unwrap();
+        let expect = |names: &[&str], current_idx| NiriKeyboardLayouts {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            current_idx,
+        };
+        assert_eq!(
+            layouts.layouts(),
+            Some(&expect(&["English (US)", "German"], 0))
+        );
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        assert!(layouts.next(deadline()).unwrap());
+        assert_eq!(
+            layouts.layouts(),
+            Some(&expect(&["English (US)", "German"], 1))
+        );
+        assert!(layouts.next(deadline()).unwrap());
+        assert_eq!(layouts.layouts(), None);
+        assert!(layouts.next(deadline()).unwrap());
+        assert_eq!(layouts.layouts(), Some(&expect(&["French"], 0)));
+    }
+
+    #[test]
+    fn unusable_keyboard_layouts_are_rejected() {
+        for body in [
+            json!({"names": [], "current_idx": 0}),
+            json!({"names": ["English (US)"], "current_idx": 1}),
+            json!({"names": [""], "current_idx": 0}),
+            json!({"names": ["English (US)", 3], "current_idx": 0}),
+            json!({"names": ["English (US)"]}),
+        ] {
+            assert_eq!(parse_keyboard_layouts(&body), None, "{body}");
+        }
+        // A switch with no known names stays unknown.
+        let mut layouts = None;
+        apply_layout_event(&mut layouts, &json!({"KeyboardLayoutSwitched": {"idx": 0}})).unwrap();
+        assert_eq!(layouts, None);
     }
 
     #[test]

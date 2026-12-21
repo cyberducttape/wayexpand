@@ -149,6 +149,11 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
             // the compositor over Wayland and matched to each keyboard by name.
             Box::new(sway_layout::SwayKeyboardLayoutProvider::new())
         }
+        LayoutProviderKind::Niri => {
+            // Like Sway: niri's IPC names the layouts and the active one;
+            // the keymap itself comes from the compositor over Wayland.
+            Box::new(niri_layout::NiriKeyboardLayoutProvider::new())
+        }
         LayoutProviderKind::Gnome => Box::new(GnomeKeyboardLayoutProvider::new()),
         LayoutProviderKind::Kde => Box::new(KwinKeyboardLayoutProvider::new()),
         LayoutProviderKind::StaticFallback => {
@@ -165,6 +170,7 @@ fn create_provider() -> Box<dyn KeyboardLayoutProvider> {
 enum LayoutProviderKind {
     Hyprland,
     Sway,
+    Niri,
     Gnome,
     Kde,
     X11,
@@ -177,6 +183,7 @@ fn layout_provider_kind(compositor: wayexpand_backend_selection::Compositor) -> 
     match compositor {
         Compositor::Hyprland => LayoutProviderKind::Hyprland,
         Compositor::Sway => LayoutProviderKind::Sway,
+        Compositor::Niri => LayoutProviderKind::Niri,
         Compositor::Gnome => LayoutProviderKind::Gnome,
         Compositor::KdePlasma => LayoutProviderKind::Kde,
         Compositor::X11 => LayoutProviderKind::X11,
@@ -185,7 +192,6 @@ fn layout_provider_kind(compositor: wayexpand_backend_selection::Compositor) -> 
         | Compositor::River
         | Compositor::Wayfire
         | Compositor::Labwc
-        | Compositor::Niri
         | Compositor::Unknown => LayoutProviderKind::StaticFallback,
     }
 }
@@ -340,6 +346,9 @@ impl KeyboardLayoutProvider for NoLayoutProvider {
 
 #[path = "evdev_layout_sway.rs"]
 mod sway_layout;
+
+#[path = "evdev_layout_niri.rs"]
+mod niri_layout;
 
 /// Tracks Hyprland's per-keyboard keymaps from compositor-owned device data.
 pub(crate) struct HyprlandKeyboardLayoutProvider {

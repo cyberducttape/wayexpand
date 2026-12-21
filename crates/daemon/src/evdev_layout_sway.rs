@@ -43,8 +43,8 @@ const MAX_CACHED_KEYMAPS: usize = 16;
 
 /// Keymaps received from the compositor, keyed by their layout names.
 #[derive(Default)]
-struct KeymapCache {
-    by_names: HashMap<Vec<String>, Arc<str>>,
+pub(super) struct KeymapCache {
+    pub(super) by_names: HashMap<Vec<String>, Arc<str>>,
 }
 
 #[derive(Default)]
@@ -327,7 +327,7 @@ fn decode_keymap(fd: OwnedFd, size: u32) -> Option<(Vec<String>, Arc<str>)> {
     Some((names, Arc::from(text)))
 }
 
-fn keymap_layout_names(text: &str) -> Option<Vec<String>> {
+pub(super) fn keymap_layout_names(text: &str) -> Option<Vec<String>> {
     let keymap =
         Keymap::new_from_string(Context::new(0).ok()?, text, KeymapFormat::TextV1, 0).ok()?;
     let names = (0..keymap.num_layouts())
@@ -398,15 +398,49 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
 }
 
 fn keymap_worker(shared: Arc<Shared>, stopping: Arc<AtomicBool>) {
+    let worker_shared = Arc::clone(&shared);
+    keymap_loop(
+        "Sway",
+        &shared.keymaps,
+        &move || refresh(&worker_shared),
+        &stopping,
+    );
+}
+
+/// Collect the compositor's named keymaps into `keymaps` until `stopping`,
+/// reconnecting after errors, and call `changed` after each batch. Shared by
+/// the compositors whose IPC names layouts but does not send the keymap.
+pub(super) fn keymap_loop(
+    compositor: &str,
+    keymaps: &Mutex<KeymapCache>,
+    changed: &dyn Fn(),
+    stopping: &AtomicBool,
+) {
     while !stopping.load(Ordering::Acquire) {
-        if let Err(error) = run_keymap_connection(&shared, &stopping) {
-            tracing::debug!(%error, "Sway keymap connection ended");
+        if let Err(error) = run_keymap_connection(keymaps, changed, stopping) {
+            tracing::debug!(%error, compositor, "keymap connection ended");
         }
-        sleep_or_stop(&stopping, RECONNECT_INTERVAL);
+        // Keymap changes are unseen until the next connection, which gets
+        // the current keymap when it creates its keyboard. Until then no
+        // cached keymap may be trusted, even under the same layout names:
+        // XKB options can change without changing them.
+        forget_keymaps(keymaps, changed);
+        sleep_or_stop(stopping, RECONNECT_INTERVAL);
     }
 }
 
-fn run_keymap_connection(shared: &Shared, stopping: &AtomicBool) -> anyhow::Result<()> {
+pub(super) fn forget_keymaps(keymaps: &Mutex<KeymapCache>, changed: &dyn Fn()) {
+    if let Ok(mut keymaps) = keymaps.lock() {
+        keymaps.by_names.clear();
+    }
+    changed();
+}
+
+fn run_keymap_connection(
+    cache: &Mutex<KeymapCache>,
+    changed: &dyn Fn(),
+    stopping: &AtomicBool,
+) -> anyhow::Result<()> {
     let connection = Connection::connect_to_env()?;
     let mut queue = connection.new_event_queue();
     let handle = queue.handle();
@@ -421,7 +455,7 @@ fn run_keymap_connection(shared: &Shared, stopping: &AtomicBool) -> anyhow::Resu
     queue.roundtrip(&mut state)?;
     while !stopping.load(Ordering::Acquire) {
         if !state.received.is_empty() {
-            if let Ok(mut keymaps) = shared.keymaps.lock() {
+            if let Ok(mut keymaps) = cache.lock() {
                 for (names, text) in state.received.drain(..) {
                     if !keymaps.by_names.contains_key(&names)
                         && keymaps.by_names.len() >= MAX_CACHED_KEYMAPS
@@ -433,7 +467,7 @@ fn run_keymap_connection(shared: &Shared, stopping: &AtomicBool) -> anyhow::Resu
                     keymaps.by_names.insert(names, text);
                 }
             }
-            refresh(shared);
+            changed();
         }
         queue.dispatch_pending(&mut state)?;
         connection.flush()?;

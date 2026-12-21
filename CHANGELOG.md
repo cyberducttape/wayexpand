@@ -4,6 +4,18 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- niri gains a keyboard layout source for raw evdev capture: the layout
+  names and active index from niri's event stream, paired with the keymap
+  niri sends over Wayland whose layout names match, so the evdev fallback
+  is now offered on niri. Keys fail closed while niri's layouts are unknown,
+  malformed, disconnected or unmatched. Unit-tested only; not yet run on a
+  real niri session.
+
+- On Sway and niri, the evdev layout source forgets the keymaps it cached
+  when its Wayland connection ends, and trusts one again only after the
+  next connection receives it. Before, a keymap cached before a reconnect
+  could be reused under the same layout names after its XKB options had
+  changed.
 - `{clipboard}` works on X11: the daemon reads the `CLIPBOARD` selection as
   UTF-8 text, including large ICCCM `INCR` transfers, and fails closed on an
   empty clipboard, a refused conversion, invalid UTF-8 or a timeout. The
