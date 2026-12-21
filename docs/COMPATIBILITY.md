@@ -1392,6 +1392,12 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   A complete clipboard transfer during key dispatch or after the ordering
   barrier is recorded as an acknowledged, non-retryable transfer observation;
   neither phase verifies which client consumed the bytes.
+- `Settings::terminal_paste_selection` (`"clipboard"` or `"primary"`,
+  default `"clipboard"`, omitted when default) chooses the selection terminal
+  paste uses in `terminal_apps`: the clipboard with Ctrl+Shift+V, or the
+  primary selection with Shift+Insert. Other apps always use the clipboard. A
+  content pack cannot set it. Older readers that reject unknown fields will
+  not load a config that sets it.
 - `Settings::terminal_paste_allow_multiline_typing` (bool, default `false`)
   explicitly allows synthetic Enter and Tab key delivery for terminal
   replacements containing line breaks or tabs, even when terminal paste mode

@@ -327,6 +327,7 @@ fn resolve_setting_candidates(
     resolve_field!(terminal_paste, non_pack_sources);
     resolve_field!(terminal_paste_allow_clipboard_loss, non_pack_sources);
     resolve_field!(terminal_paste_allow_multiline_typing, non_pack_sources);
+    resolve_field!(terminal_paste_selection, non_pack_sources);
     resolve_field!(refusal_notifications, all_sources);
     resolve_field!(ibus_terminal_preedit, non_pack_sources);
     // Which groups are on is the user's choice; a pack cannot switch off
@@ -352,6 +353,7 @@ fn resolve_setting_candidates(
         "terminal_paste",
         "terminal_paste_allow_clipboard_loss",
         "terminal_paste_allow_multiline_typing",
+        "terminal_paste_selection",
         "refusal_notifications",
         "ibus_terminal_preedit",
         "disabled_groups",

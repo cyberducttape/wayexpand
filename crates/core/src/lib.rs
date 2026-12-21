@@ -79,7 +79,7 @@ pub use config::{
     is_reserved_process_app_id, validate_command_config, AppFilter, ClipboardMode, CommandConfig,
     CommandEnvironment, CompatibilityMode, Config, ConfigError, ConfigMutation, ConfigRevision,
     ExpansionConfig, ExpansionDelivery, FontScale, HotkeyConfig, LoadedConfig, MatchMode,
-    OrganizationPolicy, SettingKey, Settings, TerminalPaste, ValidatedConfig,
+    OrganizationPolicy, PasteSelection, SettingKey, Settings, TerminalPaste, ValidatedConfig,
     DEFAULT_IBUS_COMMIT_MAX_CHARS, DEFAULT_KEYSTROKE_MAX_CHARS, MAX_IBUS_COMMIT_MAX_CHARS,
     MAX_KEYSTROKE_MAX_CHARS, PROCESS_EXECUTABLE_APP_ID_PREFIX, PROCESS_NAME_APP_ID_PREFIX,
 };
