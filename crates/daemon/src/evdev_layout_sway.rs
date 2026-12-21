@@ -984,15 +984,15 @@ mod tests {
 
         // A third keyboard changes to German, before or after its keymap.
         let later = start + Duration::from_secs(30);
-        cache.keymap_changed_at(Some(&[de.clone()]), later);
+        cache.keymap_changed_at(Some(std::slice::from_ref(&de)), later);
         cache.insert_at(de.clone(), Arc::from(german.as_str()), later);
-        cache.keymap_changed_at(Some(&[de.clone()]), later);
+        cache.keymap_changed_at(Some(std::slice::from_ref(&de)), later);
         assert!(cache.get(&us).is_none(), "the US keyboards still disagree");
         assert_eq!(cache.get(&de).map(|text| &**text), Some(german.as_str()));
 
         // A change reported for one of the US keyboards, long after the
         // disagreement arose, does not prove the other now agrees.
-        cache.keymap_changed_at(Some(&[us.clone()]), later);
+        cache.keymap_changed_at(Some(std::slice::from_ref(&us)), later);
         cache.insert_at(us.clone(), Arc::from(plain.as_str()), later);
         assert!(cache.get(&us).is_none());
 
