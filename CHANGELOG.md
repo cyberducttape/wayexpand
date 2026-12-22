@@ -4,6 +4,18 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- uinput output can type characters the layout offers only through a dead
+  key: `ê`, `é`, `^` and `´` on German, `ê` and `â` on French, `ñ` and `ã`
+  on US international, Portuguese and Spanish. Such a character is typed as
+  the dead key and one more key, only when the session locale's Compose
+  table gives exactly that character and it is what the dead key means
+  (the letter with that accent, or the accent itself). Without a Compose
+  table these characters are still refused before anything is erased.
+  Focus, cancellation and the layout are checked again between the dead key
+  and the key after it, so the second key never reaches another
+  application; a stop there is reported as possibly leaving the dead key
+  pending. The Compose table is the session locale's, which the receiving
+  application may not share. Unit-tested only.
 - `wayexpand doctor` no longer judges a GNOME/IBus setup by its control
   service. That service reads no keyboard and only types quick insert and
   hotkey output, but doctor reported capture as "simulated", replacement as
