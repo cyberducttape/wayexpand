@@ -234,16 +234,22 @@ pub(crate) fn print_json_diagnostics(path: &Path) -> Result<(bool, Option<String
         broker["healthy"].as_bool().unwrap_or(false),
         cleanup_degraded,
     );
+    // The control service beside IBus never erases: its keystroke route
+    // refusing to is not a failure of the expansion route.
+    let ibus_control_companion =
+        daemon["session_capabilities"]["service_role"].as_str() == Some("ibus-control-companion");
+    let replacement_blocked =
+        !ibus_control_companion && daemon["insertion"]["assurance"].as_str() == Some("blocked");
     let observed_daemon_failure = daemon["available"].as_bool() == Some(true)
         && (daemon["compatible"].as_bool() != Some(true)
             || daemon["build_matches"].as_bool() == Some(false)
             || daemon["output"]["health"].as_str() == Some("stalled")
-            || daemon["insertion"]["assurance"].as_str() == Some("blocked"));
+            || replacement_blocked);
     let live_session_healthy = (selection_ok
         || setup_recommendation["ready"].as_bool().unwrap_or(false))
         && socket_valid
         && daemon["output"]["health"].as_str() != Some("stalled")
-        && daemon["insertion"]["assurance"].as_str() != Some("blocked")
+        && !replacement_blocked
         && !selected_ibus_has_problem
         && !cleanup_degraded;
     // A headless runner cannot probe graphical-session services or live
