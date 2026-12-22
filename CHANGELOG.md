@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand doctor` no longer judges a GNOME/IBus setup by its control
+  service. That service reads no keyboard and only types quick insert and
+  hotkey output, but doctor reported capture as "simulated", replacement as
+  "blocked" and exited with an error on a working IBus route. With IBus
+  selected it now says expansions are captured and replaced by the IBus
+  engine, and the control service's keystroke route no longer fails the
+  check (`service_role: ibus-control-companion` in `--json`).
 - Quick Picker shortcut setup on Sway, Hyprland and niri reports saved
   apart from working. `wayexpand shortcut set --json` gives a `state`
   (`active`, `registered`, `saved_pending_reload`, `saved_unverified`), and
