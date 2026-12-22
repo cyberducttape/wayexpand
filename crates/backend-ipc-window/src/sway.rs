@@ -28,6 +28,7 @@ const SUBSCRIBE: u32 = 2;
 const GET_TREE: u32 = 4;
 const GET_VERSION: u32 = 7;
 const GET_INPUTS: u32 = 100;
+const GET_SEATS: u32 = 101;
 const EVENT_BIT: u32 = 0x8000_0000;
 const EVENT_WORKSPACE: u32 = EVENT_BIT;
 const EVENT_WINDOW: u32 = EVENT_BIT | 3;
@@ -137,6 +138,13 @@ pub fn query_inputs(timeout: Duration) -> Result<Value, IpcWindowError> {
     request_with_timeout(&socket_path()?, GET_INPUTS, timeout)
 }
 
+/// Sway's `GET_SEATS` reply: every seat with its name and its input devices,
+/// each in the same form as a `GET_INPUTS` entry. Used to keep a
+/// multi-seat session's keyboards apart.
+pub fn query_seats(timeout: Duration) -> Result<Value, IpcWindowError> {
+    request_with_timeout(&socket_path()?, GET_SEATS, timeout)
+}
+
 /// A subscription to Sway `input` events (devices added or removed, layout
 /// switched, keymap changed).
 pub struct SwayInputEvents {
@@ -149,6 +157,10 @@ pub struct SwayInputEvents {
 pub enum SwayInputEvent {
     /// Keyboard devices or their layouts may have changed.
     Changed,
+    /// A keyboard's compiled keymap changed (`xkb_keymap`), for example
+    /// because its XKB options were reconfigured. Devices or layouts may
+    /// have changed too.
+    KeymapChanged,
     /// Nothing arrived before the deadline.
     Idle,
 }
@@ -173,14 +185,21 @@ impl SwayInputEvents {
     pub fn next(&mut self, deadline: Instant) -> Result<SwayInputEvent, IpcWindowError> {
         loop {
             let mut changed = false;
-            while let Some((kind, _)) = take_message(&mut self.buffer)? {
+            let mut keymap_changed = false;
+            while let Some((kind, payload)) = take_message(&mut self.buffer)? {
                 match kind {
                     EVENT_SHUTDOWN => {
                         return Err(IpcWindowError::Protocol("Sway is shutting down".into()))
                     }
-                    EVENT_INPUT => changed = true,
+                    EVENT_INPUT => {
+                        changed = true;
+                        keymap_changed |= is_keymap_change(&payload);
+                    }
                     _ => {}
                 }
+            }
+            if keymap_changed {
+                return Ok(SwayInputEvent::KeymapChanged);
             }
             if changed {
                 return Ok(SwayInputEvent::Changed);
@@ -192,6 +211,20 @@ impl SwayInputEvents {
             }
         }
     }
+}
+
+/// Whether an `input` event payload reports a keymap change. A payload that
+/// cannot be read counts as one, so the caller reconsiders its keymaps.
+fn is_keymap_change(payload: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(payload)
+        .ok()
+        .and_then(|event| {
+            event
+                .get("change")?
+                .as_str()
+                .map(|change| change == "xkb_keymap")
+        })
+        .unwrap_or(true)
 }
 
 /// A focused application window, reduced to what the engine may use.
@@ -465,6 +498,14 @@ mod tests {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
     use std::thread;
+
+    #[test]
+    fn only_xkb_keymap_input_events_or_unreadable_ones_report_a_keymap_change() {
+        assert!(is_keymap_change(br#"{"change":"xkb_keymap","input":{}}"#));
+        assert!(!is_keymap_change(br#"{"change":"xkb_layout","input":{}}"#));
+        assert!(!is_keymap_change(br#"{"change":"added","input":{}}"#));
+        assert!(is_keymap_change(b"not json"));
+    }
 
     fn read_request(stream: &mut UnixStream) -> (u32, Vec<u8>) {
         let mut header = [0_u8; HEADER_LEN];
