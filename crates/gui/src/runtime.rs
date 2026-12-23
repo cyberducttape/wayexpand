@@ -49,7 +49,8 @@ pub(crate) enum Request {
         // Boxed: the candidate is large and would otherwise size every request.
         candidate: Box<Config>,
         expected_revision: wayexpand_core::ConfigRevision,
-        setting_mutation: Option<wayexpand_core::ConfigMutation>,
+        // Boxed for the same reason: a mutation can carry a whole snippet.
+        setting_mutation: Option<Box<wayexpand_core::ConfigMutation>>,
     },
 }
 
@@ -808,7 +809,7 @@ pub(crate) fn start() -> std::io::Result<(
                             path,
                             *candidate,
                             expected_revision,
-                            setting_mutation,
+                            setting_mutation.map(|mutation| *mutation),
                         )),
                     },
                     Request::Diagnostics { .. }

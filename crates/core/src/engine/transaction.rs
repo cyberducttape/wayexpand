@@ -346,11 +346,31 @@ impl ExpansionEngine {
         injector: &mut I,
         result: &ExpansionResult,
     ) -> Result<(), InjectorError> {
-        let capabilities = injector.capabilities();
+        let mut capabilities = injector.capabilities();
         // Checked first and before anything is typed, so a refusal is a clean
         // "not applied" rather than an uncertain partial write.
         let erases = !result.matched_text.is_empty() || result.reinsert_after.is_some();
         injector.admit(erases)?;
+        let preflight_owned = result.reinsert_after.map(|character| {
+            let mut text = String::with_capacity(result.insert.len() + character.len_utf8());
+            text.push_str(&result.insert);
+            text.push(character);
+            SensitiveText::from(text)
+        });
+        let preflight_text = preflight_owned
+            .as_ref()
+            .map_or_else(|| result.insert.as_str(), SensitiveText::as_str);
+        // A formatted snippet the injector will paste is not typed, so the
+        // typing limits below do not apply to it.
+        let rich_paste = match result.insert.html() {
+            Some(html) => injector.preflight_rich(preflight_text, html)?,
+            None => false,
+        };
+        if rich_paste {
+            capabilities.max_text_chars = 0;
+            capabilities.full_unicode = true;
+            capabilities.clipboard_assisted_replace = true;
+        }
         let replacement_chars =
             result.insert.chars().count() + usize::from(result.reinsert_after.is_some());
         let configured_limit = crate::keystroke_max_chars();
@@ -373,16 +393,9 @@ impl ExpansionEngine {
                 retryable: false,
             });
         }
-        let preflight_owned = result.reinsert_after.map(|character| {
-            let mut text = String::with_capacity(result.insert.len() + character.len_utf8());
-            text.push_str(&result.insert);
-            text.push(character);
-            SensitiveText::from(text)
-        });
-        let preflight_text = preflight_owned
-            .as_ref()
-            .map_or_else(|| result.insert.as_str(), SensitiveText::as_str);
-        injector.preflight_text(preflight_text)?;
+        if result.insert.html().is_none() {
+            injector.preflight_text(preflight_text)?;
+        }
         match route_limit(
             &capabilities,
             &result.insert,
@@ -429,34 +442,60 @@ impl ExpansionEngine {
         // new strings. The common case borrows the result directly rather than
         // copying the matched text and the whole replacement on every
         // expansion just to hand out references to the copies.
-        match result.reinsert_after {
-            None => {
-                if let Err(source) = injector.replace_classified(
-                    &result.matched_text,
-                    &result.insert,
-                    result.insert.clipboard_content_class(),
-                ) {
-                    let outcome = Self::classify_replace_failure(injector, source);
-                    return journal.finish(outcome, injector.output_progress());
-                }
-            }
-            Some(character) => {
-                let mut erase =
-                    String::with_capacity(result.matched_text.len() + character.len_utf8());
-                erase.push_str(&result.matched_text);
+        if let Some(html) = result.insert.html() {
+            // Characters folded in after the trigger, and a carried
+            // terminator, follow the snippet in both versions.
+            let mut tail = zeroize::Zeroizing::new(String::new());
+            tail.push_str(&result.insert[result.replacement_text().len()..]);
+            tail.extend(result.reinsert_after);
+            let mut erase = SensitiveText::from(result.matched_text.as_str().to_owned());
+            let mut insert = SensitiveText::from(result.insert.as_str().to_owned());
+            let mut rich = SensitiveText::from(html.to_owned());
+            rich.push_str(&zeroize::Zeroizing::new(escape_html(&tail)));
+            if let Some(character) = result.reinsert_after {
                 erase.push(character);
-                let mut insert = String::with_capacity(result.insert.len() + character.len_utf8());
-                insert.push_str(&result.insert);
                 insert.push(character);
-                let erase = SensitiveText::from(erase);
-                let insert = SensitiveText::from(insert);
-                if let Err(source) = injector.replace_classified(
-                    erase.as_str(),
-                    insert.as_str(),
-                    result.insert.clipboard_content_class(),
-                ) {
-                    let outcome = Self::classify_replace_failure(injector, source);
-                    return journal.finish(outcome, injector.output_progress());
+            }
+            if let Err(source) = injector.replace_rich(
+                erase.as_str(),
+                insert.as_str(),
+                rich.as_str(),
+                result.insert.clipboard_content_class(),
+            ) {
+                let outcome = Self::classify_replace_failure(injector, source);
+                return journal.finish(outcome, injector.output_progress());
+            }
+        } else {
+            match result.reinsert_after {
+                None => {
+                    if let Err(source) = injector.replace_classified(
+                        &result.matched_text,
+                        &result.insert,
+                        result.insert.clipboard_content_class(),
+                    ) {
+                        let outcome = Self::classify_replace_failure(injector, source);
+                        return journal.finish(outcome, injector.output_progress());
+                    }
+                }
+                Some(character) => {
+                    let mut erase =
+                        String::with_capacity(result.matched_text.len() + character.len_utf8());
+                    erase.push_str(&result.matched_text);
+                    erase.push(character);
+                    let mut insert =
+                        String::with_capacity(result.insert.len() + character.len_utf8());
+                    insert.push_str(&result.insert);
+                    insert.push(character);
+                    let erase = SensitiveText::from(erase);
+                    let insert = SensitiveText::from(insert);
+                    if let Err(source) = injector.replace_classified(
+                        erase.as_str(),
+                        insert.as_str(),
+                        result.insert.clipboard_content_class(),
+                    ) {
+                        let outcome = Self::classify_replace_failure(injector, source);
+                        return journal.finish(outcome, injector.output_progress());
+                    }
                 }
             }
         }
@@ -490,6 +529,23 @@ impl ExpansionEngine {
         };
         journal.finish(outcome, injector.output_progress())
     }
+}
+
+/// Escape text for inclusion in an HTML fragment.
+fn escape_html(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\n' => escaped.push_str("<br>"),
+            '\t' => escaped.push_str("&#9;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }
 
 #[cfg(test)]

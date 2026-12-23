@@ -332,6 +332,39 @@ snippets cannot run commands and cannot be included in other snippets. The IBus
 route drops its surrounding-text knowledge when focus moves to the form, so
 form snippets do not expand through IBus.
 
+## Formatted (rich-text) snippets
+
+A snippet can carry a formatted version of its text, as HTML, for email,
+chat, documents and other apps that accept formatted paste:
+
+```toml
+[[expansion]]
+trigger = ";sig"
+replacement = "Best regards,\nSam Example"
+html = "<p>Best regards,<br><b>Sam Example</b></p>"
+```
+
+Typing cannot carry formatting, so where WayExpand can paste, an app that
+WayExpand can identify and that is not one of your `terminal_apps` gets the
+snippet through the clipboard and Ctrl+V, with `html` and `replacement` offered together; the app picks the
+one it understands. The previous clipboard is restored afterwards, under the
+same rules as terminal paste. This happens whatever `terminal_paste` says.
+
+Pasting needs the daemon's own output route on a compositor with
+`ext-data-control-v1` (KDE Plasma, Sway, Hyprland, niri, COSMIC, labwc,
+Wayfire). Everywhere else, including GNOME and the IBus engine, the plain
+`replacement` is typed exactly as for any other snippet. Listed terminals,
+and windows whose application is unknown, always get `replacement`. The GUI
+editor shows the formatted version under the advanced options.
+
+Both versions are fixed text: a formatted snippet cannot use `{{...}}`
+templates (in either field), commands, forms, case propagation or a regex
+trigger. Characters carried after the trigger (the space or punctuation that
+completed it) are added to both versions.
+
+The HTML is pasted as written; WayExpand does not check or clean it. Write
+only HTML you trust, since the receiving app interprets it.
+
 ## Literal braces
 
 Write `{{{{` for a literal `{{` and `}}}}` for a literal `}}`. This lets a

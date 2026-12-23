@@ -95,6 +95,7 @@ pub(crate) fn dispatch_window_transfers_total() -> u64 {
 /// Never logs or retains the text.
 pub(crate) fn paste_text<E>(
     text: &str,
+    html: Option<&str>,
     allow_clipboard_loss: bool,
     selection: wayexpand_core::PasteSelection,
     mut paste_action: impl FnMut(PasteAction, &AtomicU8) -> Result<(), E>,
@@ -128,6 +129,7 @@ pub(crate) fn paste_text<E>(
     ));
     let worker_paste_dispatch_phase = Arc::clone(&paste_dispatch_phase);
     let owned = zeroize::Zeroizing::new(text.to_owned());
+    let owned_html = html.map(|html| zeroize::Zeroizing::new(html.to_owned()));
     let prepare_deadline = Instant::now() + PASTE_PREPARE_TIMEOUT;
     let prepare_event_deadline =
         Instant::now() + PASTE_PREPARE_TIMEOUT + Duration::from_millis(250);
@@ -135,7 +137,10 @@ pub(crate) fn paste_text<E>(
         .name("wayexpand-paste".into())
         .spawn(move || {
             data_control::paste_session(
-                owned,
+                data_control::PasteOffer {
+                    text: owned,
+                    html: owned_html,
+                },
                 events_sender,
                 command_receiver,
                 worker_paste_dispatch_phase,

@@ -85,6 +85,10 @@ impl Config {
                     replacement: Arc::from(expansion.replacement.as_str()),
                     command: expansion.command.clone().map(Arc::new),
                     template_dependencies: template_dependencies.clone(),
+                    html: expansion
+                        .html
+                        .clone()
+                        .map(|html| Arc::new(zeroize::Zeroizing::new(html))),
                 },
             )
             .collect();
@@ -389,6 +393,10 @@ impl Config {
                     length: expansion.replacement.len(),
                     maximum: MAX_REPLACEMENT_BYTES,
                 });
+            }
+            if let Some(html) = &expansion.html {
+                validate_html_snippet(expansion, html)
+                    .map_err(|reason| ConfigError::InvalidHtml { index, reason })?;
             }
             if expansion.description.chars().count() > MAX_DESCRIPTION_CHARS {
                 return Err(ConfigError::DescriptionTooLong {
@@ -791,4 +799,32 @@ fn valid_group_name(name: &str, allow_empty: bool) -> bool {
     name.chars().count() <= crate::limits::MAX_GROUP_CHARS
         && !name.chars().any(char::is_control)
         && name.trim() == name
+}
+
+/// A formatted snippet is delivered as a fixed pair of representations, so
+/// both must be static: nothing may change `replacement` (the plain-text
+/// fallback) without changing `html` the same way.
+fn validate_html_snippet(expansion: &ExpansionConfig, html: &str) -> Result<(), &'static str> {
+    if html.trim().is_empty() {
+        return Err("it is empty");
+    }
+    if html.len() > MAX_REPLACEMENT_BYTES {
+        return Err("it is larger than a replacement may be");
+    }
+    if html.contains('\0') {
+        return Err("it contains a NUL character");
+    }
+    if html.contains("{{") || expansion.replacement.contains("{{") {
+        return Err("formatted snippets cannot use templates in html or replacement");
+    }
+    if expansion.command.is_some() {
+        return Err("formatted snippets cannot run commands");
+    }
+    if expansion.propagate_case {
+        return Err("formatted snippets do not support propagate_case");
+    }
+    if expansion.is_regex() {
+        return Err("regex triggers cannot have html");
+    }
+    Ok(())
 }

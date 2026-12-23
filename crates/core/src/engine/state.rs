@@ -11,6 +11,10 @@ use zeroize::{Zeroize, Zeroizing};
 pub struct SensitiveText {
     text: Zeroizing<String>,
     clipboard_class: ClipboardContentClass,
+    /// The snippet's formatted (HTML) version, when it has one. It belongs
+    /// to the snippet's own text: characters later pushed onto `text` are
+    /// not in it.
+    html: Option<std::sync::Arc<Zeroizing<String>>>,
 }
 
 // Equality is about the payload. Privacy classification is separate metadata
@@ -29,6 +33,7 @@ impl SensitiveText {
         Self {
             text: Zeroizing::new(value.into()),
             clipboard_class: ClipboardContentClass::default(),
+            html: None,
         }
     }
 
@@ -58,6 +63,15 @@ impl SensitiveText {
 
     pub(crate) fn set_clipboard_content_class(&mut self, class: ClipboardContentClass) {
         self.clipboard_class = class;
+    }
+
+    /// The formatted (HTML) version of the snippet's own text, if any.
+    pub fn html(&self) -> Option<&str> {
+        self.html.as_deref().map(|html| html.as_str())
+    }
+
+    pub(crate) fn set_html(&mut self, html: Option<std::sync::Arc<Zeroizing<String>>>) {
+        self.html = html;
     }
 
     pub fn push(&mut self, character: char) {
@@ -91,6 +105,7 @@ impl SensitiveText {
 
     pub fn zeroize(&mut self) {
         self.text.zeroize();
+        self.html = None;
     }
 }
 

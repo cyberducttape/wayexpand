@@ -118,6 +118,7 @@ impl GuiApp {
             || draft.category != expansion.category
             || draft.group.trim() != expansion.group
             || draft.replacement != expansion.replacement
+            || draft.html.trim() != expansion.html.as_deref().unwrap_or_default()
             || draft.committed_tags() != expansion.tags
             || draft.committed_app_filter() != expansion.app_filter
             || draft.enabled != expansion.enabled
@@ -764,6 +765,24 @@ impl GuiApp {
                                 .hint_text(strings.snippet_group_hint())
                                 .desired_width(field_width),
                         );
+                    });
+
+                    form_row(ui, strings.formatted_html(), columns, |ui| {
+                        ui.vertical(|ui| {
+                            ui.add(
+                                TextEdit::multiline(&mut draft.html)
+                                    .margin(theme::FIELD_MARGIN)
+                                    .hint_text(strings.formatted_html_hint())
+                                    .desired_rows(2)
+                                    .desired_width(field_width),
+                            )
+                            .on_hover_text(strings.formatted_html_tooltip());
+                            if !draft.html.trim().is_empty()
+                                && ui.button(strings.formatted_html_remove()).clicked()
+                            {
+                                draft.html.clear();
+                            }
+                        });
                     });
 
                     form_row(ui, strings.output_file(), columns, |ui| {

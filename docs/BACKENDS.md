@@ -274,6 +274,19 @@ containing a line break or tab that the route would have to type as Enter
 or Tab keys is refused the same way, so a terminal never runs a half-typed
 command.
 
+**Formatted snippets.** A snippet with `html` (see
+[TEMPLATES.md](TEMPLATES.md#formatted-rich-text-snippets)) is pasted with
+Ctrl+V into any focused app that is not a listed terminal, offering
+`text/html` beside the plain text, through the same clipboard transaction as
+terminal paste: the trigger is erased only once the clipboard is known to be
+usable, focus is rechecked before the paste key, and the previous selection
+is restored. If the compositor has no `ext-data-control-v1`, nothing is
+erased and the plain text is delivered as for any snippet. Only a window
+whose application WayExpand knows is pasted into: in an unknown window,
+perhaps an unlisted terminal, Ctrl+V may not paste, so the plain text is
+typed there. List your terminals in `terminal_apps` as well, since a known
+but unlisted terminal is treated as an ordinary app.
+
 **Terminal paste mode.** In terminals, typing a multi-line replacement runs
 each line in the shell as its Enter arrives. With `terminal_paste` set, the
 libei and uinput routes paste replacements in `terminal_apps` instead:
