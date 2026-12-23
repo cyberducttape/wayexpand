@@ -4,6 +4,10 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Clipboard reading, temporary paste and clipboard restoration now use the
+  same Wayland seat as capture and output (`WAYEXPAND_SEAT`, or the shared
+  automatic choice) instead of the first seat the compositor advertises.
+  With several seats and no clear choice, the clipboard is not used.
 - Sway: a keymap change reported for one keyboard no longer makes WayExpand
   trust keymaps that two other keyboards disagree about. Only the entry for
   the changed keyboard's layout names is reconsidered, it is withheld until
