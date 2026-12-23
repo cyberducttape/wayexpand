@@ -12,6 +12,23 @@ All notable changes to WayExpand are documented here.
   and the previous clipboard is restored. Elsewhere, including GNOME and the
   IBus engine, the plain `replacement` is typed as before. Formatted snippets
   must be static text.
+- Paste mode now keeps an image or copied files on the clipboard. Previously
+  it refused to paste, and typed or refused the replacement instead, whenever
+  the clipboard held anything but text or HTML. Images (every format the
+  owner offers) and file-manager file lists are now saved and restored like
+  text, up to 16 MiB in all. A selection that cannot be saved completely
+  (too large, too slow to read, or another rich format) is still refused
+  unless `terminal_paste_allow_clipboard_loss` is set.
+- Terminal paste can use the primary selection: with
+  `terminal_paste_selection = "primary"`, a replacement in `terminal_apps`
+  goes on the primary selection and Shift+Insert is pressed, for terminals
+  such as xterm, urxvt and foot that paste it with that key. The clipboard is
+  then left alone; the previous primary selection is snapshotted and restored
+  like the clipboard. Other apps keep the clipboard and Ctrl+V. The default
+  is unchanged. Status gains `terminal_paste_shortcut` (status schema 47),
+  naming the key paste uses for the focused window (`ctrl_shift_v`,
+  `shift_insert`, `ctrl_v` or `none`), and `wayexpand why` names
+  primary-selection paste.
 - Clipboard reading, temporary paste and clipboard restoration now use the
   same Wayland seat as capture and output (`WAYEXPAND_SEAT`, or the shared
   automatic choice) instead of the first seat the compositor advertises.
@@ -72,13 +89,12 @@ All notable changes to WayExpand are documented here.
   naming the key paste uses for the focused window (`ctrl_shift_v`,
   `shift_insert`, `ctrl_v` or `none`), and `wayexpand why` names
   primary-selection paste.
-- Paste mode now keeps an image or copied files on the clipboard. Previously
-  it refused to paste, and typed or refused the replacement instead, whenever
-  the clipboard held anything but text or HTML. Images (every format the
-  owner offers) and file-manager file lists are now saved and restored like
-  text, up to 16 MiB in all. A selection that cannot be saved completely
-  (too large, too slow to read, or another rich format) is still refused
-  unless `terminal_paste_allow_clipboard_loss` is set.
+- Enter and Tab no longer complete a waiting trigger (a word-boundary
+  trigger, or an immediate one waiting for a longer trigger). Every capture
+  route has already delivered those keys by then, so a terminal had run
+  the line, a chat had sent the message, or Tab had moved focus before
+  WayExpand erased anything. The trigger now stays as typed; Space and
+  punctuation complete triggers as before. `wayexpand why` says so.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those
