@@ -245,6 +245,14 @@ impl Dispatch<ZwpInputMethodKeyboardGrabV2, ()> for StateData {
         use wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_keyboard_grab_v2::Event;
         match event {
             Event::Keymap { format, fd, size } => {
+                // The compositor sends a new grab its keymap before any key,
+                // so from here on keys reach the input method rather than
+                // the focused client. Test harnesses wait for this line
+                // before typing into a newly activated field.
+                tracing::debug!(
+                    code = "input_method_grab_ready",
+                    "keyboard grab received its keymap"
+                );
                 // Any keymap transition, including NoKeymap, ends the
                 // translation context for deferred input.
                 begin_keymap_generation(state);

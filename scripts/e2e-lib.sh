@@ -501,7 +501,10 @@ start_daemon() {
         exec 3>"$case_dir/stdin"
         stdin_open=1
     else
-        "$app_bin/wayexpand-daemon" --source=input-method \
+        # The input method's debug lines mark each keyboard grab; see
+        # input_method_grabs.
+        RUST_LOG="${RUST_LOG:-info},wayexpand_backend_input_method=debug" \
+            "$app_bin/wayexpand-daemon" --source=input-method \
             >>"$case_dir/daemon.log" 2>&1 &
         daemon_pid=$!
     fi
@@ -537,6 +540,18 @@ daemon_sees() {
     if [ "$e2e_input_source" = stdin ]; then
         printf '%s\n' "$1" >&3
     fi
+}
+
+# Keyboard grabs the input method has received a keymap for. Each
+# activation creates a grab; until its keymap arrives, keys go straight to
+# the focused client and bypass capture.
+input_method_grabs() {
+    grabs=$(grep -c 'input_method_grab_ready' "$case_dir/daemon.log" 2>/dev/null) || true
+    printf '%s\n' "${grabs:-0}"
+}
+
+input_method_grabs_exceed() {
+    [ "$(input_method_grabs)" -gt "$1" ]
 }
 
 daemon_alive() {
@@ -2711,6 +2726,7 @@ EOF
     }
     fs_text_a=
     fs_text_b=
+    fs_previous_sink=
     fs_round=0
     fs_rounds=${E2E_FOCUS_STRESS_ROUNDS:-12}
     fs_stable=0
@@ -2746,6 +2762,7 @@ EOF
         else
             fs_expect=either
         fi
+        fs_grabs=$(input_method_grabs)
         activate "$fs_sink" || return 2
         # Typing before the compositor moved keyboard focus would test the
         # harness, not WayExpand.
@@ -2753,6 +2770,20 @@ EOF
             printf 'round %s: compositor did not focus %s; ' "$fs_round" "$fs_sink"
             return 2
         }
+        if [ "$fs_phase" = stable ] && [ "$e2e_input_source" = input-method ] &&
+            [ "$fs_sink" != "${fs_previous_sink:-}" ]; then
+            # A stable round means the user typed after focus settled. On
+            # the input method route that includes the new activation's
+            # keyboard grab: keys typed before it reach the field directly,
+            # and a trigger split across that boundary cannot match.
+            wait_until 30 input_method_grabs_exceed "$fs_grabs" || {
+                printf 'round %s: the input method never grabbed the keyboard for %s; ' \
+                    "$fs_round" "$fs_sink"
+                describe "$fs_sink"
+                return 1
+            }
+        fi
+        fs_previous_sink=$fs_sink
         if [ "$fs_phase" = stable ]; then
             if [ "$fs_identity" = withheld ]; then
                 fs_settled=focused_app_unavailable
