@@ -159,8 +159,10 @@ pub enum SwayInputEvent {
     Changed,
     /// A keyboard's compiled keymap changed (`xkb_keymap`), for example
     /// because its XKB options were reconfigured. Devices or layouts may
-    /// have changed too.
-    KeymapChanged,
+    /// have changed too. Carries the layout names of each keyboard whose
+    /// keymap changed, or `None` when an event could not be read, so any
+    /// keymap may have changed.
+    KeymapChanged(Option<Vec<Vec<String>>>),
     /// Nothing arrived before the deadline.
     Idle,
 }
@@ -186,6 +188,7 @@ impl SwayInputEvents {
         loop {
             let mut changed = false;
             let mut keymap_changed = false;
+            let mut changed_layouts = Some(Vec::new());
             while let Some((kind, payload)) = take_message(&mut self.buffer)? {
                 match kind {
                     EVENT_SHUTDOWN => {
@@ -193,13 +196,27 @@ impl SwayInputEvents {
                     }
                     EVENT_INPUT => {
                         changed = true;
-                        keymap_changed |= is_keymap_change(&payload);
+                        match keymap_change(&payload) {
+                            KeymapChange::None => {}
+                            KeymapChange::Layouts(names) => {
+                                keymap_changed = true;
+                                if let Some(all) = changed_layouts.as_mut() {
+                                    if !all.contains(&names) {
+                                        all.push(names);
+                                    }
+                                }
+                            }
+                            KeymapChange::Unknown => {
+                                keymap_changed = true;
+                                changed_layouts = None;
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
             if keymap_changed {
-                return Ok(SwayInputEvent::KeymapChanged);
+                return Ok(SwayInputEvent::KeymapChanged(changed_layouts));
             }
             if changed {
                 return Ok(SwayInputEvent::Changed);
@@ -213,18 +230,39 @@ impl SwayInputEvents {
     }
 }
 
-/// Whether an `input` event payload reports a keymap change. A payload that
-/// cannot be read counts as one, so the caller reconsiders its keymaps.
-fn is_keymap_change(payload: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(payload)
-        .ok()
-        .and_then(|event| {
-            event
-                .get("change")?
-                .as_str()
-                .map(|change| change == "xkb_keymap")
+#[derive(Debug, PartialEq, Eq)]
+enum KeymapChange {
+    None,
+    /// The keymap of a keyboard with these layout names changed.
+    Layouts(Vec<String>),
+    /// A keymap may have changed, but not which one.
+    Unknown,
+}
+
+/// What an `input` event payload says about keymaps. A payload that cannot
+/// be read, or a keymap change without the keyboard's layout names, is
+/// `Unknown`, so the caller reconsiders every keymap.
+fn keymap_change(payload: &[u8]) -> KeymapChange {
+    let Ok(event) = serde_json::from_slice::<Value>(payload) else {
+        return KeymapChange::Unknown;
+    };
+    match event.get("change").and_then(Value::as_str) {
+        Some("xkb_keymap") => {}
+        Some(_) => return KeymapChange::None,
+        None => return KeymapChange::Unknown,
+    }
+    event
+        .get("input")
+        .and_then(|input| input.get("xkb_layout_names"))
+        .and_then(Value::as_array)
+        .and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
         })
-        .unwrap_or(true)
+        .filter(|names| !names.is_empty())
+        .map_or(KeymapChange::Unknown, KeymapChange::Layouts)
 }
 
 /// A focused application window, reduced to what the engine may use.
@@ -501,10 +539,25 @@ mod tests {
 
     #[test]
     fn only_xkb_keymap_input_events_or_unreadable_ones_report_a_keymap_change() {
-        assert!(is_keymap_change(br#"{"change":"xkb_keymap","input":{}}"#));
-        assert!(!is_keymap_change(br#"{"change":"xkb_layout","input":{}}"#));
-        assert!(!is_keymap_change(br#"{"change":"added","input":{}}"#));
-        assert!(is_keymap_change(b"not json"));
+        assert_eq!(
+            keymap_change(
+                br#"{"change":"xkb_keymap","input":{"xkb_layout_names":["English (US)","German"]}}"#
+            ),
+            KeymapChange::Layouts(vec!["English (US)".into(), "German".into()])
+        );
+        assert_eq!(
+            keymap_change(br#"{"change":"xkb_keymap","input":{}}"#),
+            KeymapChange::Unknown
+        );
+        assert_eq!(
+            keymap_change(br#"{"change":"xkb_layout","input":{}}"#),
+            KeymapChange::None
+        );
+        assert_eq!(
+            keymap_change(br#"{"change":"added","input":{}}"#),
+            KeymapChange::None
+        );
+        assert_eq!(keymap_change(b"not json"), KeymapChange::Unknown);
     }
 
     fn read_request(stream: &mut UnixStream) -> (u32, Vec<u8>) {

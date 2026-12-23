@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Sway: a keymap change reported for one keyboard no longer makes WayExpand
+  trust keymaps that two other keyboards disagree about. Only the entry for
+  the changed keyboard's layout names is reconsidered, it is withheld until
+  its new keymap arrives, and an existing disagreement between keyboards is
+  kept.
 - Enter and Tab no longer complete a waiting trigger (a word-boundary
   trigger, or an immediate one waiting for a longer trigger). Every capture
   route has already delivered those keys by then, so a terminal had run
