@@ -250,8 +250,8 @@ static LAST_STAGE: AtomicU8 = AtomicU8::new(0);
 /// content-free enum so a refusal can be diagnosed without logging the
 /// trigger, replacement, clipboard data, or backend error text.
 static LAST_FAILURE: AtomicU8 = AtomicU8::new(0);
-/// How the most recent replacement was sent: the method in the low two
-/// bits (`DELIVERY_*`), the paste shortcut above them (`SHORTCUT_*`).
+/// How the most recent successfully delivered replacement was sent: the
+/// method in the low two bits (`DELIVERY_*`), the paste shortcut above them (`SHORTCUT_*`).
 /// Content-free, and set only by [`PasteInjector`].
 static LAST_DELIVERY: AtomicU8 = AtomicU8::new(DELIVERY_NONE);
 const DELIVERY_NONE: u8 = 0;
@@ -267,9 +267,14 @@ fn record_delivery(method: u8, shortcut: u8) {
     LAST_DELIVERY.store(method | shortcut << 2, Ordering::Relaxed);
 }
 
-/// The replacement is being typed key by key.
-fn record_key_sequence() {
-    record_delivery(DELIVERY_KEY_SEQUENCE, SHORTCUT_NONE);
+/// Record a key-sequence delivery once the backend accepted it. A refusal
+/// (focus change, layout change, disconnect, cancellation) records nothing,
+/// so status keeps reporting the last replacement that was delivered.
+fn typed(result: Result<(), InjectorError>) -> Result<(), InjectorError> {
+    if result.is_ok() {
+        record_delivery(DELIVERY_KEY_SEQUENCE, SHORTCUT_NONE);
+    }
+    result
 }
 
 /// Whether the output backend `backend` (its status name) runs a
@@ -294,7 +299,8 @@ pub(crate) fn formatted_paste_shortcut(backend: &str) -> &'static str {
     }
 }
 
-/// How the most recent replacement was sent on `backend`: method
+/// How the most recent successfully delivered replacement was sent on
+/// `backend`, ignoring later refusals and uncertain outcomes: method
 /// (`none`, `key_sequence`, `clipboard_text`, `clipboard_html`, or
 /// `not_tracked` on a route that cannot paste) and paste shortcut
 /// (`none`, `ctrl_v`, `ctrl_shift_v`, `shift_insert`).
@@ -524,7 +530,6 @@ impl PasteInjector {
             // (and clipboard E2E assertions) attribute the wrong route.
             LAST_FAILURE.store(0, Ordering::Relaxed);
             LAST_STAGE.store(8, Ordering::Relaxed);
-            record_key_sequence();
         }
         tracing::debug!(
             mode = mode.as_str(),
@@ -710,7 +715,6 @@ impl PasteInjector {
                             return Err(annotate_failure(error, failure_code(15)));
                         }
                         LAST_STAGE.store(2, Ordering::Relaxed);
-                        record_delivery(delivered.0, delivered.1);
                         Ok(())
                     }
                 }
@@ -721,6 +725,9 @@ impl PasteInjector {
             PasteOutcome::TransferObserved(timing) => {
                 LAST_STAGE.store(3, Ordering::Relaxed);
                 PASTED.fetch_add(1, Ordering::Relaxed);
+                // Only a complete transfer counts as a delivery; a refused
+                // or uncertain paste leaves the previous one reported.
+                record_delivery(delivered.0, delivered.1);
                 self.delivery = wayexpand_core::ReplacementDelivery::ClipboardTransferObserved;
                 tracing::debug!(
                     ?timing,
@@ -1095,8 +1102,7 @@ impl TextInjector for PasteInjector {
         tracing::debug!("formatted snippet could not be pasted; typing its plain text");
         self.inner.preflight_text(text)?;
         LAST_STAGE.store(8, Ordering::Relaxed);
-        record_key_sequence();
-        self.inner.replace(trigger, text)
+        typed(self.inner.replace(trigger, text))
     }
 
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
@@ -1137,13 +1143,12 @@ impl TextInjector for PasteInjector {
                 // Clipboard setup made no mutation; recheck the key route
                 // immediately before falling back to it.
                 self.inner.preflight_text(text)?;
-                record_key_sequence();
             }
             DeliveryRoute::KeySequence => {}
         }
         // The backend refreshes mutable protocol and layout state before
         // emitting the direct key sequence.
-        self.inner.insert(text)
+        typed(self.inner.insert(text))
     }
 
     fn replace(&mut self, trigger: &str, text: &str) -> Result<(), InjectorError> {
@@ -1179,11 +1184,10 @@ impl TextInjector for PasteInjector {
             )? {
                 return Ok(());
             }
-            record_key_sequence();
         }
         // `replace` revalidates mutable protocol and layout state before it
         // erases the trigger or emits replacement text.
-        self.inner.replace(trigger, text)
+        typed(self.inner.replace(trigger, text))
     }
 
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {
@@ -1353,6 +1357,30 @@ mod tests {
         set_active_mode(TerminalPaste::Off, false, false, false);
         paste.replace(";hi", "Hello").unwrap();
         assert_eq!(last_delivery("uinput"), ("key_sequence", "none"));
+
+        // A replacement the backend refuses (here, focus changed) is not a
+        // delivery: the previous one stays reported.
+        struct Refusing;
+        impl TextInjector for Refusing {
+            fn name(&self) -> &'static str {
+                "refusing"
+            }
+            fn erase(&mut self, _trigger: &str) -> Result<(), InjectorError> {
+                Ok(())
+            }
+            fn insert(&mut self, _text: &str) -> Result<(), InjectorError> {
+                Err(InjectorError {
+                    backend: "refusing",
+                    message: wayexpand_core::InjectorError::REFUSAL_FOCUS_CHANGED.into(),
+                    retryable: false,
+                })
+            }
+        }
+        record_delivery(DELIVERY_CLIPBOARD_HTML, SHORTCUT_CTRL_V);
+        paste.inner = Box::new(Refusing);
+        assert!(paste.replace(";hi", "Hello").is_err());
+        assert!(paste.insert("Hello").is_err());
+        assert_eq!(last_delivery("uinput"), ("clipboard_html", "ctrl_v"));
     }
 
     #[test]
