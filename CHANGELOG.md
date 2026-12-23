@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The daemon now uses the systemd service watchdog. Once its main loop
+  starts, it turns the watchdog on (30 s) and reports progress from each
+  pass of that loop, so a daemon whose loop is stuck is aborted and
+  restarted instead of silently doing nothing. Startup, which can wait on
+  a portal consent dialog, is not timed. The daemon units gain
+  `NotifyAccess=main` and stay `Type=simple`; a daemon started outside
+  systemd is unaffected, and no pending replacement survives a restart.
 - uinput output can type characters the layout offers only through a dead
   key: `ê`, `é`, `^` and `´` on German, `ê` and `â` on French, `ñ` and `ã`
   on US international, Portuguese and Spanish. Such a character is typed as

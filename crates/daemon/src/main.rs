@@ -31,6 +31,7 @@ mod turn;
 mod uinput;
 mod usage;
 mod waker;
+mod watchdog;
 
 use anyhow::Result;
 use args::parse_args;
@@ -729,7 +730,12 @@ fn main() -> Result<()> {
         waker,
         usage,
     };
+    // Armed only now: startup may wait on the user (portal consent) or the
+    // compositor, and every pass of the loop below is short.
+    let mut watchdog = watchdog::Watchdog::from_env();
+    watchdog.arm(std::time::Instant::now());
     loop {
+        watchdog.beat(std::time::Instant::now());
         if daemon.pending_output.is_some() {
             match daemon.service_pending_output()? {
                 Step::Next => continue,
