@@ -1,6 +1,14 @@
 //! Explicit, layout-aware Linux uinput output. This is output only; it does
 //! not capture keys and therefore must be paired with an explicitly selected
 //! input source (normally evdev on GNOME).
+//!
+//! A character the layout cannot type directly may be typed as a dead key
+//! followed by one more key (`ê` as dead circumflex then `e` on German).
+//! Only a sequence the session locale's Compose table resolves to exactly
+//! that character is used, and only when the character is what the dead
+//! key means: the base letter with the dead key's accent, or the accent on
+//! its own. Output never stops between a dead key and the key after it, so
+//! no dead key is left pending in the application.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -246,15 +254,17 @@ fn effective_caps_lock(
     }
 }
 
-fn character_map(
+/// Call `visit` with each key, modifier combination and keysym the layout
+/// offers for typing, lowest modifier combination first.
+fn for_each_typing_symbol(
     keymap: &Keymap,
     group: usize,
     shift_key: u32,
     level3_key: Option<u32>,
     modifier_keys: &HashSet<u32>,
     locked_modifiers: u32,
-) -> HashMap<char, Stroke> {
-    let mut map = HashMap::new();
+    mut visit: impl FnMut(Stroke, xkbcommon::xkb::Keysym),
+) {
     let masks: &[u8] = if level3_key.is_some() {
         &[0, 1, 2, 3]
     } else {
@@ -284,30 +294,221 @@ fn character_map(
                 continue;
             }
             for sym in state.key_get_syms(xkb_code) {
-                if let Some(ch) = sym.key_char() {
-                    map.entry(ch).or_insert(Stroke {
+                visit(
+                    Stroke {
                         key,
                         modifiers: mask,
-                    });
-                }
+                    },
+                    sym,
+                );
             }
         }
     }
+}
+
+fn character_map(
+    keymap: &Keymap,
+    group: usize,
+    shift_key: u32,
+    level3_key: Option<u32>,
+    modifier_keys: &HashSet<u32>,
+    locked_modifiers: u32,
+) -> HashMap<char, Stroke> {
+    let mut map = HashMap::new();
+    for_each_typing_symbol(
+        keymap,
+        group,
+        shift_key,
+        level3_key,
+        modifier_keys,
+        locked_modifiers,
+        |stroke, sym| {
+            if let Some(ch) = sym.key_char() {
+                map.entry(ch).or_insert(stroke);
+            }
+        },
+    );
     map
 }
 
-#[derive(Clone, Copy)]
+/// The dead keys on the layout, each with the first stroke that types it.
+fn dead_key_strokes(
+    keymap: &Keymap,
+    group: usize,
+    shift_key: u32,
+    level3_key: Option<u32>,
+    modifier_keys: &HashSet<u32>,
+    locked_modifiers: u32,
+) -> Vec<(u32, Stroke)> {
+    let mut dead = Vec::<(u32, Stroke)>::new();
+    for_each_typing_symbol(
+        keymap,
+        group,
+        shift_key,
+        level3_key,
+        modifier_keys,
+        locked_modifiers,
+        |stroke, sym| {
+            let raw = sym.raw();
+            if DEAD_KEYS.iter().any(|(dead_sym, ..)| *dead_sym == raw)
+                && !dead.iter().any(|(seen, _)| *seen == raw)
+            {
+                dead.push((raw, stroke));
+            }
+        },
+    );
+    dead
+}
+
+/// Dead keys WayExpand types (keysym), the combining accent each adds to a
+/// base letter, and the spacing accent it stands for on its own.
+const DEAD_KEYS: &[(u32, char, char)] = &[
+    (0xfe50, '\u{300}', '`'),       // dead_grave
+    (0xfe51, '\u{301}', '\u{b4}'),  // dead_acute: ´
+    (0xfe52, '\u{302}', '^'),       // dead_circumflex
+    (0xfe53, '\u{303}', '~'),       // dead_tilde
+    (0xfe54, '\u{304}', '\u{af}'),  // dead_macron: ¯
+    (0xfe55, '\u{306}', '\u{2d8}'), // dead_breve: ˘
+    (0xfe56, '\u{307}', '\u{2d9}'), // dead_abovedot: ˙
+    (0xfe57, '\u{308}', '\u{a8}'),  // dead_diaeresis: ¨
+    (0xfe58, '\u{30a}', '\u{2da}'), // dead_abovering: ˚
+    (0xfe59, '\u{30b}', '\u{2dd}'), // dead_doubleacute: ˝
+    (0xfe5a, '\u{30c}', '\u{2c7}'), // dead_caron: ˇ
+    (0xfe5b, '\u{327}', '\u{b8}'),  // dead_cedilla: ¸
+    (0xfe5c, '\u{328}', '\u{2db}'), // dead_ogonek: ˛
+];
+const SPACE_KEYSYM: u32 = 0x20;
+
+/// Characters the layout cannot type directly but can as a dead key and
+/// one more key. `compose` resolves two keysyms through the Compose table.
+/// A sequence is used only when the table gives exactly the character the
+/// dead key means: a base letter (typed directly) with the dead key's
+/// accent, or the spacing accent itself, after Space or the dead key again.
+/// Unicode alone never decides: the application composes by the table.
+fn dead_key_sequences(
+    direct: &HashMap<char, Stroke>,
+    dead_keys: &[(u32, Stroke)],
+    compose: &dyn Fn(u32, u32) -> Option<String>,
+) -> HashMap<char, (Stroke, Stroke)> {
+    use unicode_normalization::UnicodeNormalization;
+    let single = |text: &str| {
+        let mut chars = text.chars();
+        chars.next().filter(|_| chars.next().is_none())
+    };
+    let mut sequences = HashMap::new();
+    for &(dead_sym, dead) in dead_keys {
+        let Some(&(_, accent, spacing)) = DEAD_KEYS.iter().find(|(sym, ..)| *sym == dead_sym)
+        else {
+            continue;
+        };
+        if !direct.contains_key(&spacing) {
+            let followers = direct
+                .get(&' ')
+                .map(|space| (SPACE_KEYSYM, *space))
+                .into_iter()
+                .chain([(dead_sym, dead)]);
+            for (follower_sym, follower) in followers {
+                if compose(dead_sym, follower_sym).as_deref().and_then(single) == Some(spacing) {
+                    sequences.entry(spacing).or_insert((dead, follower));
+                    break;
+                }
+            }
+        }
+        let mut bases: Vec<_> = direct
+            .iter()
+            .filter(|(base, _)| base.is_alphabetic())
+            .collect();
+        // Deterministic choice when two bases compose to one character.
+        bases.sort_by_key(|(base, _)| **base);
+        for (&base, &stroke) in bases {
+            let Some(composed) = single(&[base, accent].into_iter().nfc().collect::<String>())
+            else {
+                continue;
+            };
+            if composed == base
+                || direct.contains_key(&composed)
+                || sequences.contains_key(&composed)
+            {
+                continue;
+            }
+            let base_sym = xkbcommon::xkb::Keysym::from_char(base).raw();
+            if compose(dead_sym, base_sym).as_deref().and_then(single) == Some(composed) {
+                sequences.insert(composed, (dead, stroke));
+            }
+        }
+    }
+    sequences
+}
+
+/// Resolve two keysyms through the session locale's Compose table, as the
+/// applications receiving the keys do. `None` when the table cannot load:
+/// then no dead-key sequence is used.
+fn locale_compose() -> Option<impl Fn(u32, u32) -> Option<String>> {
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
+        .unwrap_or_else(|| "C.UTF-8".into());
+    compose_for_locale(&locale)
+}
+
+fn compose_for_locale(locale: &std::ffi::OsStr) -> Option<impl Fn(u32, u32) -> Option<String>> {
+    use xkbcommon::xkb::compose;
+    let context = xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_FLAGS);
+    let table =
+        compose::Table::new_from_locale(&context, locale, compose::COMPILE_NO_FLAGS).ok()?;
+    let state = std::cell::RefCell::new(compose::State::new(&table, compose::STATE_NO_FLAGS));
+    Some(move |first: u32, second: u32| {
+        let _context = &context;
+        let mut state = state.borrow_mut();
+        state.reset();
+        state.feed(xkbcommon::xkb::Keysym::new(first));
+        state.feed(xkbcommon::xkb::Keysym::new(second));
+        (state.status() == compose::Status::Composed)
+            .then(|| state.utf8())
+            .flatten()
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stroke {
     key: u32,
     modifiers: u8,
+}
+
+/// How one character is typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Typed {
+    Key(Stroke),
+    /// A dead key, then the key it composes with.
+    DeadKey(Stroke, Stroke),
+}
+
+/// Every character the layout can type, directly or through a dead key.
+fn typing_map(
+    direct: HashMap<char, Stroke>,
+    dead_keys: &[(u32, Stroke)],
+    compose: Option<&dyn Fn(u32, u32) -> Option<String>>,
+) -> HashMap<char, Typed> {
+    let sequences = compose.map_or_else(HashMap::new, |compose| {
+        dead_key_sequences(&direct, dead_keys, compose)
+    });
+    direct
+        .into_iter()
+        .map(|(ch, stroke)| (ch, Typed::Key(stroke)))
+        .chain(
+            sequences
+                .into_iter()
+                .map(|(ch, (dead, then))| (ch, Typed::DeadKey(dead, then))),
+        )
+        .collect()
 }
 
 pub(crate) struct UinputInjector {
     device: VirtualDevice,
     layout: Box<dyn KeyboardLayoutProvider>,
     generation: Option<u64>,
-    chars: HashMap<char, Stroke>,
-    caps_lock_chars: HashMap<char, Stroke>,
+    chars: HashMap<char, Typed>,
+    caps_lock_chars: HashMap<char, Typed>,
     caps_lock_active: bool,
     shift_key: Option<u32>,
     level3_key: Option<u32>,
@@ -400,26 +601,38 @@ impl UinputInjector {
         }
         let (shift_key, level3_key, modifier_keys) =
             discover_modifier_keys(&keymap, snapshot.group as usize)?;
-        self.chars = character_map(
-            &keymap,
-            snapshot.group as usize,
-            shift_key,
-            level3_key,
-            &modifier_keys,
-            0,
-        );
+        let compose = locale_compose();
+        let compose = compose
+            .as_ref()
+            .map(|compose| compose as &dyn Fn(u32, u32) -> Option<String>);
+        let maps_for = |locked: u32| {
+            let group = snapshot.group as usize;
+            typing_map(
+                character_map(
+                    &keymap,
+                    group,
+                    shift_key,
+                    level3_key,
+                    &modifier_keys,
+                    locked,
+                ),
+                &dead_key_strokes(
+                    &keymap,
+                    group,
+                    shift_key,
+                    level3_key,
+                    &modifier_keys,
+                    locked,
+                ),
+                compose,
+            )
+        };
+        self.chars = maps_for(0);
         let caps_mask = keymap
             .mod_get_index("Lock")
             .and_then(|index| 1u32.checked_shl(index as u32))
             .ok_or_else(|| error("active XKB map has no usable Caps Lock modifier"))?;
-        self.caps_lock_chars = character_map(
-            &keymap,
-            snapshot.group as usize,
-            shift_key,
-            level3_key,
-            &modifier_keys,
-            caps_mask,
-        );
+        self.caps_lock_chars = maps_for(caps_mask);
         self.shift_key = Some(shift_key);
         self.level3_key = level3_key;
         self.modifier_keys = modifier_keys;
@@ -493,7 +706,7 @@ impl UinputInjector {
     /// The character map for the Caps Lock state last read. Preflight and
     /// typing must use the same one: a layout can make different characters
     /// typable while Caps Lock is on.
-    fn active_chars(&self) -> &HashMap<char, Stroke> {
+    fn active_chars(&self) -> &HashMap<char, Typed> {
         active_character_map(self.caps_lock_active, &self.chars, &self.caps_lock_chars)
     }
 
@@ -512,7 +725,28 @@ impl UinputInjector {
         checked_key_tap(key, |key, value| self.key(key, value))
     }
 
-    fn tap(&mut self, stroke: Stroke) -> Result<(), InjectorError> {
+    /// Type one character. Between a dead key and the key after it the
+    /// layout and the output checkpoint (focus, cancellation) are checked
+    /// again, so the second key never reaches a different application or
+    /// layout; a stop there can leave the dead key pending (see
+    /// [`type_dead_key`]).
+    fn type_char(&mut self, typed: Typed, generation: Option<u64>) -> Result<(), InjectorError> {
+        match typed {
+            Typed::Key(stroke) => self.tap(stroke, true),
+            Typed::DeadKey(dead, then) => type_dead_key(
+                &mut PlanTarget {
+                    injector: self,
+                    generation,
+                },
+                dead,
+                then,
+            ),
+        }
+    }
+
+    /// Press one stroke. `inserts` says whether it completes a character,
+    /// for the output progress record.
+    fn tap(&mut self, stroke: Stroke, inserts: bool) -> Result<(), InjectorError> {
         let mut held = Vec::new();
         let mut press_error = None;
         let shift = self.shift_key.expect("layout initialized before typing");
@@ -534,9 +768,11 @@ impl UinputInjector {
         let cleanup = release_modifier_keys(held, |code| self.key(code, 0));
         combine_modifier_cleanup(result, cleanup)?;
         std::thread::sleep(Duration::from_micros(800));
-        self.progress = self.progress.saturating_add(1);
-        if let Some(checkpoint) = &self.checkpoint {
-            checkpoint.record_insertion(1);
+        if inserts {
+            self.progress = self.progress.saturating_add(1);
+            if let Some(checkpoint) = &self.checkpoint {
+                checkpoint.record_insertion(1);
+            }
         }
         Ok(())
     }
@@ -590,7 +826,7 @@ impl UinputInjector {
                 "{what} changed during output; remaining text was stopped{erased}"
             ))
         };
-        for (index, stroke) in plan.strokes.iter().enumerate() {
+        for (index, typed) in plan.strokes.iter().enumerate() {
             let current_generation = self.layout.snapshot().map(|snapshot| snapshot.generation);
             if current_generation != plan.generation {
                 return Err(stopped("keyboard layout"));
@@ -608,7 +844,7 @@ impl UinputInjector {
                     .check()
                     .map_err(|message| error(format!("output interrupted: {message}")))?;
             }
-            self.tap(*stroke)?;
+            self.type_char(*typed, plan.generation)?;
         }
         Ok(())
     }
@@ -619,11 +855,12 @@ impl UinputInjector {
     }
 }
 
-/// Keystrokes prepared for one layout generation and Caps Lock state.
+/// Keystrokes prepared for one layout generation and Caps Lock state, one
+/// entry per character.
 struct TextPlan {
     generation: Option<u64>,
     caps_lock_active: bool,
-    strokes: Vec<Stroke>,
+    strokes: Vec<Typed>,
 }
 
 /// Caps Lock is read from every input device, so it is re-read before the
@@ -634,11 +871,11 @@ fn caps_lock_recheck_due(index: usize) -> bool {
     index.is_multiple_of(CAPS_LOCK_RECHECK_EVERY)
 }
 
-fn active_character_map<'a>(
+fn active_character_map<'a, T>(
     caps_lock_active: bool,
-    chars: &'a HashMap<char, Stroke>,
-    caps_lock_chars: &'a HashMap<char, Stroke>,
-) -> &'a HashMap<char, Stroke> {
+    chars: &'a HashMap<char, T>,
+    caps_lock_chars: &'a HashMap<char, T>,
+) -> &'a HashMap<char, T> {
     if caps_lock_active {
         caps_lock_chars
     } else {
@@ -646,7 +883,7 @@ fn active_character_map<'a>(
     }
 }
 
-fn first_unrepresentable(text: &str, map: &HashMap<char, Stroke>) -> Option<char> {
+fn first_unrepresentable<T>(text: &str, map: &HashMap<char, T>) -> Option<char> {
     text.chars().find(|ch| !map.contains_key(ch))
 }
 
@@ -879,9 +1116,264 @@ fn shortcut_modifier_keys(modifiers: wayexpand_core::Modifiers) -> Vec<u32> {
     .collect()
 }
 
+/// Where a dead-key sequence is typed: strokes, and the checks that must
+/// still pass before the second one.
+trait StrokeTarget {
+    fn tap(&mut self, stroke: Stroke, inserts: bool) -> Result<(), InjectorError>;
+    fn still_safe(&mut self) -> Result<(), String>;
+}
+
+/// A plan being typed by the uinput injector.
+struct PlanTarget<'a> {
+    injector: &'a mut UinputInjector,
+    generation: Option<u64>,
+}
+
+impl StrokeTarget for PlanTarget<'_> {
+    fn tap(&mut self, stroke: Stroke, inserts: bool) -> Result<(), InjectorError> {
+        self.injector.tap(stroke, inserts)
+    }
+
+    fn still_safe(&mut self) -> Result<(), String> {
+        let current = self
+            .injector
+            .layout
+            .snapshot()
+            .map(|snapshot| snapshot.generation);
+        if current != self.generation {
+            return Err("the keyboard layout changed".to_owned());
+        }
+        match &self.injector.checkpoint {
+            Some(checkpoint) => checkpoint.check(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Type a dead key and the key it composes with. The second key is sent
+/// only if the target's checks pass after the first, so it cannot reach
+/// another application or layout. A stop or failure after the first is
+/// reported as possibly leaving the dead key pending in the application:
+/// raw key output cannot take it back, and the receiving application's
+/// own Compose rules decide what it does with it.
+fn type_dead_key(
+    target: &mut impl StrokeTarget,
+    dead: Stroke,
+    then: Stroke,
+) -> Result<(), InjectorError> {
+    target.tap(dead, false)?;
+    let pending = |reason: String| {
+        error(format!(
+            "output stopped after a dead key ({reason}); the dead key may still be pending in the application"
+        ))
+    };
+    target.still_safe().map_err(pending)?;
+    target
+        .tap(then, true)
+        .map_err(|failure| pending(failure.message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct RecordingTarget {
+        taps: Vec<(u32, bool)>,
+        fail_tap: Option<usize>,
+        safe: Result<(), String>,
+    }
+
+    impl StrokeTarget for RecordingTarget {
+        fn tap(&mut self, stroke: Stroke, inserts: bool) -> Result<(), InjectorError> {
+            if self.fail_tap == Some(self.taps.len()) {
+                return Err(error("uinput key delivery failed: test".to_owned()));
+            }
+            self.taps.push((stroke.key, inserts));
+            Ok(())
+        }
+
+        fn still_safe(&mut self) -> Result<(), String> {
+            self.safe.clone()
+        }
+    }
+
+    #[test]
+    fn a_dead_key_sequence_rechecks_before_its_second_key_and_reports_a_pending_dead_key() {
+        let dead = Stroke {
+            key: 13,
+            modifiers: 0,
+        };
+        let then = Stroke {
+            key: 18,
+            modifiers: 0,
+        };
+        let target = |fail_tap, safe| RecordingTarget {
+            taps: Vec::new(),
+            fail_tap,
+            safe,
+        };
+        // Both keys when everything holds; only the second inserts.
+        let mut ok = target(None, Ok(()));
+        type_dead_key(&mut ok, dead, then).unwrap();
+        assert_eq!(ok.taps, [(13, false), (18, true)]);
+
+        // Focus or layout changed after the dead key: the second key is
+        // not sent, and the error says the dead key may be pending.
+        for reason in ["focus changed", "the keyboard layout changed"] {
+            let mut moved = target(None, Err(reason.to_owned()));
+            let failure = type_dead_key(&mut moved, dead, then).unwrap_err();
+            assert_eq!(moved.taps, [(13, false)]);
+            assert!(failure.message.contains(reason), "{}", failure.message);
+            assert!(failure.message.contains("may still be pending"));
+        }
+
+        // The second key fails: reported the same way.
+        let mut broken = target(Some(1), Ok(()));
+        let failure = type_dead_key(&mut broken, dead, then).unwrap_err();
+        assert_eq!(broken.taps, [(13, false)]);
+        assert!(failure.message.contains("may still be pending"));
+
+        // The dead key itself fails: nothing is pending, plain failure.
+        let mut first = target(Some(0), Ok(()));
+        let failure = type_dead_key(&mut first, dead, then).unwrap_err();
+        assert!(first.taps.is_empty());
+        assert!(!failure.message.contains("pending"));
+    }
+
+    fn layout_map(
+        layout: &str,
+        variant: &str,
+        compose: Option<&dyn Fn(u32, u32) -> Option<String>>,
+    ) -> HashMap<char, Typed> {
+        let keymap = Keymap::new_from_names(
+            Context::new(0).unwrap(),
+            Some(RuleNames {
+                rules: Some("evdev".into()),
+                model: Some("pc105".into()),
+                layout: Some(layout.into()),
+                variant: Some(variant.into()),
+                options: None,
+            }),
+            0,
+        )
+        .unwrap();
+        let (shift, level3, modifiers) = discover_modifier_keys(&keymap, 0).unwrap();
+        typing_map(
+            character_map(&keymap, 0, shift, level3, &modifiers, 0),
+            &dead_key_strokes(&keymap, 0, shift, level3, &modifiers, 0),
+            compose,
+        )
+    }
+
+    fn en_us_compose() -> Option<impl Fn(u32, u32) -> Option<String>> {
+        let compose = compose_for_locale(std::ffi::OsStr::new("en_US.UTF-8"));
+        if compose.is_none() {
+            eprintln!("skipping: the en_US.UTF-8 Compose table is not installed");
+        }
+        compose
+    }
+
+    fn is_dead(map: &HashMap<char, Typed>, ch: char) -> bool {
+        matches!(map.get(&ch), Some(Typed::DeadKey(..)))
+    }
+
+    #[test]
+    fn european_layouts_type_dead_key_characters_through_the_compose_table() {
+        let Some(compose) = en_us_compose() else {
+            return;
+        };
+        let compose: &dyn Fn(u32, u32) -> Option<String> = &compose;
+        let german = layout_map("de", "", Some(compose));
+        // Direct on German, and still typed directly.
+        for ch in ['ä', 'ß', '€', 'Ü'] {
+            assert!(matches!(german.get(&ch), Some(Typed::Key(_))), "{ch}");
+        }
+        // Only through a dead key.
+        for ch in ['^', '´', '`', 'ê', 'é', 'è', 'Ê', 'á', 'ô'] {
+            assert!(is_dead(&german, ch), "German {ch}");
+        }
+        // Circumflex then Space gives the accent itself.
+        let Some(Typed::DeadKey(dead, then)) = german.get(&'^') else {
+            unreachable!()
+        };
+        assert_eq!(german.get(&' '), Some(&Typed::Key(*then)));
+        assert_ne!(dead, then);
+
+        let french = layout_map("fr", "", Some(compose));
+        for ch in ['é', 'è', 'à', 'ç'] {
+            assert!(
+                matches!(french.get(&ch), Some(Typed::Key(_))),
+                "French {ch}"
+            );
+        }
+        for ch in ['ê', 'â', 'î', 'ë'] {
+            assert!(is_dead(&french, ch), "French {ch}");
+        }
+
+        let international = layout_map("us", "intl", Some(compose));
+        for ch in ['ñ', 'ö', 'ã'] {
+            assert!(international.contains_key(&ch), "US international {ch}");
+        }
+        let portuguese = layout_map("pt", "", Some(compose));
+        for ch in ['ã', 'õ', 'ç', 'â'] {
+            assert!(portuguese.contains_key(&ch), "Portuguese {ch}");
+        }
+        let spanish = layout_map("es", "", Some(compose));
+        for ch in ['ñ', 'á', 'ü'] {
+            assert!(spanish.contains_key(&ch), "Spanish {ch}");
+        }
+    }
+
+    #[test]
+    fn without_a_compose_table_dead_key_characters_stay_refused() {
+        let german = layout_map("de", "", None);
+        assert!(german.contains_key(&'ä'));
+        for ch in ['^', 'ê', '´'] {
+            assert!(!german.contains_key(&ch), "{ch}");
+        }
+    }
+
+    #[test]
+    fn only_a_table_result_that_is_what_the_dead_key_means_is_used() {
+        let space = Stroke {
+            key: 57,
+            modifiers: 0,
+        };
+        let e = Stroke {
+            key: 18,
+            modifiers: 0,
+        };
+        let circumflex = Stroke {
+            key: 41,
+            modifiers: 0,
+        };
+        let acute = Stroke {
+            key: 13,
+            modifiers: 0,
+        };
+        let direct = HashMap::from([(' ', space), ('e', e)]);
+        let dead = [(0xfe52, circumflex), (0xfe51, acute)];
+        let e_sym = xkbcommon::xkb::Keysym::from_char('e').raw();
+        // A table like en_US: acute then Space is an apostrophe, so the
+        // acute accent needs acute twice; circumflex then e is ê.
+        let table = |first: u32, second: u32| match (first, second) {
+            (0xfe52, SPACE_KEYSYM) => Some("^".to_owned()),
+            (0xfe51, SPACE_KEYSYM) => Some("'".to_owned()),
+            (0xfe51, 0xfe51) => Some("\u{b4}".to_owned()),
+            (0xfe52, sym) if sym == e_sym => Some("ê".to_owned()),
+            (0xfe51, sym) if sym == e_sym => Some("x".to_owned()),
+            _ => None,
+        };
+        let sequences = dead_key_sequences(&direct, &dead, &table);
+        assert_eq!(sequences.get(&'^'), Some(&(circumflex, space)));
+        assert_eq!(sequences.get(&'\u{b4}'), Some(&(acute, acute)));
+        assert_eq!(sequences.get(&'ê'), Some(&(circumflex, e)));
+        // The table says acute then e is "x", not é: neither is typed.
+        assert!(!sequences.contains_key(&'é'));
+        assert!(!sequences.contains_key(&'x'));
+        // The apostrophe is not what the dead key means.
+        assert!(!sequences.contains_key(&'\''));
+    }
 
     #[test]
     fn preflight_and_typing_judge_text_by_the_map_for_the_current_lock_state() {

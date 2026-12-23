@@ -11,6 +11,66 @@ All notable changes to WayExpand are documented here.
   text, up to 16 MiB in all. A selection that cannot be saved completely
   (too large, too slow to read, or another rich format) is still refused
   unless `terminal_paste_allow_clipboard_loss` is set.
+- Terminal paste can use the primary selection: with
+  `terminal_paste_selection = "primary"`, a replacement in `terminal_apps`
+  goes on the primary selection and Shift+Insert is pressed, for terminals
+  such as xterm, urxvt and foot that paste it with that key. The clipboard is
+  then left alone; the previous primary selection is snapshotted and restored
+  like the clipboard. Other apps keep the clipboard and Ctrl+V. The default
+  is unchanged. Status gains `terminal_paste_shortcut` (status schema 47),
+  naming the key paste uses for the focused window (`ctrl_shift_v`,
+  `shift_insert`, `ctrl_v` or `none`), and `wayexpand why` names
+  primary-selection paste.
+- Clipboard reading, temporary paste and clipboard restoration now use the
+  same Wayland seat as capture and output (`WAYEXPAND_SEAT`, or the shared
+  automatic choice) instead of the first seat the compositor advertises.
+  With several seats and no clear choice, the clipboard is not used.
+- Sway: a keymap change reported for one keyboard no longer makes WayExpand
+  trust keymaps that two other keyboards disagree about. Only the entry for
+  the changed keyboard's layout names is reconsidered, it is withheld until
+  its new keymap arrives, and an existing disagreement between keyboards is
+  kept.
+- Enter and Tab no longer complete a waiting trigger (a word-boundary
+  trigger, or an immediate one waiting for a longer trigger). Every capture
+  route has already delivered those keys by then, so a terminal had run
+  the line, a chat had sent the message, or Tab had moved focus before
+  WayExpand erased anything. The trigger now stays as typed; Space and
+  punctuation complete triggers as before. `wayexpand why` says so.
+- The daemon now uses the systemd service watchdog. Once its main loop
+  starts, it turns the watchdog on (30 s) and reports progress from each
+  pass of that loop, so a daemon whose loop is stuck is aborted and
+  restarted instead of silently doing nothing. Startup, which can wait on
+  a portal consent dialog, is not timed. The daemon units gain
+  `NotifyAccess=main` and stay `Type=simple`; a daemon started outside
+  systemd is unaffected, and no pending replacement survives a restart.
+- uinput output can type characters the layout offers only through a dead
+  key: `ê`, `é`, `^` and `´` on German, `ê` and `â` on French, `ñ` and `ã`
+  on US international, Portuguese and Spanish. Such a character is typed as
+  the dead key and one more key, only when the session locale's Compose
+  table gives exactly that character and it is what the dead key means
+  (the letter with that accent, or the accent itself). Without a Compose
+  table these characters are still refused before anything is erased.
+  Focus, cancellation and the layout are checked again between the dead key
+  and the key after it, so the second key never reaches another
+  application; a stop there is reported as possibly leaving the dead key
+  pending. The Compose table is the session locale's, which the receiving
+  application may not share. Unit-tested only.
+- `wayexpand doctor` no longer judges a GNOME/IBus setup by its control
+  service. That service reads no keyboard and only types quick insert and
+  hotkey output, but doctor reported capture as "simulated", replacement as
+  "blocked" and exited with an error on a working IBus route. With IBus
+  selected it now says expansions are captured and replaced by the IBus
+  engine, and the control service's keystroke route no longer fails the
+  check (`service_role: ibus-control-companion` in `--json`).
+- Quick Picker shortcut setup on Sway, Hyprland and niri reports saved
+  apart from working. `wayexpand shortcut set --json` gives a `state`
+  (`active`, `registered`, `saved_pending_reload`, `saved_unverified`), and
+  the first-run guide warns instead of claiming success when the compositor
+  did not reload or nothing confirmed the shortcut. A Hyprland whose loaded
+  bindings cannot be read now counts as a possible conflict, and Sway
+  includes separated by a tab are followed. Edits are serialized with a
+  lock, a file another program changed meanwhile is never overwritten, and
+  a rollback leaves alone any file changed after WayExpand wrote it.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those

@@ -255,6 +255,8 @@ mod tests {
         "StandardOutput",
         "StandardError",
         "SyslogIdentifier",
+        "NotifyAccess",
+        "WatchdogSec",
         "ReadWritePaths",
     ];
 

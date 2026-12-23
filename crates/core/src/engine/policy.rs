@@ -74,6 +74,10 @@ impl ExpansionEngine {
         self.config.settings.terminal_paste_allow_multiline_typing
     }
 
+    pub fn terminal_paste_selection(&self) -> crate::PasteSelection {
+        self.config.settings.terminal_paste_selection
+    }
+
     /// Whether refused snippets are announced with a desktop notification.
     /// Whether the IBus engine may hold triggers as preedit in terminal
     /// fields (`ibus_terminal_preedit`).

@@ -230,7 +230,7 @@ impl ExpansionEngine {
                         "match mode",
                         CheckStatus::Warn,
                         format!(
-                            "immediate, but waits for the next key because {longer} starts with {variant}"
+                            "immediate, but waits for the next key because {longer} starts with {variant}; Enter or Tab as that key leaves it unexpanded"
                         ),
                     ),
                     None => explanation.push(
@@ -244,7 +244,8 @@ impl ExpansionEngine {
                 "match mode",
                 CheckStatus::Info,
                 "word boundary: fires when a space or punctuation follows, and the character \
-                 before the trigger must not be a letter or digit",
+                 before the trigger must not be a letter or digit. Enter and Tab do not \
+                 complete it: the application has already acted on them",
             ),
             // Regex triggers are not in the literal trie, so the lookup
             // above never selects one.

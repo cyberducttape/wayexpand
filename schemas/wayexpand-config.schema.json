@@ -540,6 +540,14 @@
           "description": "Allow typing multi-line replacements into terminals when paste is unavailable.",
           "type": "boolean"
         },
+        "terminal_paste_selection": {
+          "default": "clipboard",
+          "description": "Selection terminal paste uses: the clipboard with Ctrl+Shift+V, or the primary selection with Shift+Insert.",
+          "enum": [
+            "clipboard",
+            "primary"
+          ]
+        },
         "undo_chord": {
           "description": "Chord that reverts the last expansion right after it, for example `Ctrl+Z`; `off` disables it.",
           "type": "string"
