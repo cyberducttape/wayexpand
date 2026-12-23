@@ -1882,3 +1882,66 @@ replacement = "Best regards"
     assert!(!text.contains("html"));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn onboarding_pick(source: &str) -> Option<String> {
+    let config: Config = toml::from_str(source).unwrap();
+    config
+        .onboarding_test_expansion()
+        .map(|expansion| expansion.trigger.clone())
+}
+
+const TUTORIAL: &str =
+    "[[expansion]]\ntrigger = ';hello'\nreplacement = 'WayExpand is working!'\ntags = ['tutorial']\n";
+
+#[test]
+fn onboarding_accepts_the_immediate_tutorial_and_greeting() {
+    assert_eq!(onboarding_pick(TUTORIAL).as_deref(), Some(";hello"));
+    assert_eq!(
+        onboarding_pick(
+            "[[expansion]]\ntrigger = ';;hello'\nreplacement = 'Hello from Wayland!'\n"
+        )
+        .as_deref(),
+        Some(";;hello")
+    );
+}
+
+#[test]
+fn onboarding_rejects_snippets_a_single_typed_trigger_cannot_verify() {
+    for extra in [
+        "match_mode = 'word-boundary'\n",
+        "enabled = false\n",
+        "command = { program = '/usr/bin/printf', args = ['x'] }\n",
+        "html = '<b>WayExpand</b> is working!'\n",
+        "app_filter = ['org.kde.kate']\n",
+    ] {
+        assert_eq!(
+            onboarding_pick(&format!("{TUTORIAL}{extra}")),
+            None,
+            "{extra}"
+        );
+    }
+    assert_eq!(
+        onboarding_pick(
+            "[[expansion]]\ntrigger = ';;hello'\nreplacement = 'Hello from Wayland!'\nmatch_mode = 'word-boundary'\n"
+        ),
+        None
+    );
+}
+
+#[test]
+fn onboarding_finds_the_greeting_under_an_alias_and_prefers_the_tutorial() {
+    assert_eq!(
+        onboarding_pick(
+            "[[expansion]]\ntrigger = ';hi'\naliases = [';;hello']\nreplacement = 'Hello from Wayland!'\n"
+        )
+        .as_deref(),
+        Some(";hi")
+    );
+    assert_eq!(
+        onboarding_pick(&format!(
+            "[[expansion]]\ntrigger = ';;hello'\nreplacement = 'Hello from Wayland!'\n\n{TUTORIAL}"
+        ))
+        .as_deref(),
+        Some(";hello")
+    );
+}

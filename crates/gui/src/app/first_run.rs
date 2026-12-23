@@ -2,9 +2,6 @@ use crate::app::setup::onboarding_step;
 use crate::*;
 
 const ONBOARDING_TRIGGER: &str = ";hello";
-const ONBOARDING_REPLACEMENT: &str = "WayExpand is working!";
-const SHIPPED_GREETING_TRIGGER: &str = ";;hello";
-const SHIPPED_GREETING_REPLACEMENT: &str = "Hello from Wayland!";
 /// What `wayexpand shortcut set` assigns without an argument.
 const DEFAULT_PICKER_SHORTCUT: &str = "Ctrl+Alt+Space";
 
@@ -175,36 +172,8 @@ pub(super) fn desktop_testable(expansion: &ExpansionConfig) -> bool {
         && !expansion.replacement.contains("{{")
 }
 
-/// The harmless tutorial snippet the guide can create for the test.
-fn is_onboarding_snippet(expansion: &ExpansionConfig) -> bool {
-    desktop_testable(expansion)
-        && expansion.replacement == ONBOARDING_REPLACEMENT
-        && expansion.match_mode == MatchMode::Immediate
-        && expansion.tags.iter().any(|tag| tag == "tutorial")
-}
-
-/// The greeting every new library starts with (`expansions.toml`). It is as
-/// harmless as the tutorial, so a fresh library uses it for the first-run
-/// check instead of gaining a second, nearly identical `;hello` example. The
-/// CLI's argument-free desktop test accepts the same pair.
-fn is_shipped_greeting(expansion: &ExpansionConfig) -> bool {
-    desktop_testable(expansion)
-        && expansion.answers_to(SHIPPED_GREETING_TRIGGER)
-        && expansion.replacement == SHIPPED_GREETING_REPLACEMENT
-        && expansion.match_mode == MatchMode::Immediate
-}
-
 fn onboarding_snippet(config: &Config) -> Option<&ExpansionConfig> {
-    config
-        .expansion
-        .iter()
-        .find(|expansion| is_onboarding_snippet(expansion))
-        .or_else(|| {
-            config
-                .expansion
-                .iter()
-                .find(|expansion| is_shipped_greeting(expansion))
-        })
+    config.onboarding_test_expansion()
 }
 
 /// Only the dedicated harmless tutorial is used for the automatic first-run

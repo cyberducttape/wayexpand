@@ -599,19 +599,7 @@ pub(crate) fn debug_command(args: Args) -> Result<()> {
 /// explicit trigger choice even when they are otherwise static and global.
 pub(crate) fn safe_default_desktop_test_trigger(config: &wayexpand_core::Config) -> Option<String> {
     config
-        .expansion
-        .iter()
-        .find(|expansion| {
-            expansion.is_keyboard_matchable()
-                && expansion.app_filter.is_empty()
-                && expansion.command.is_none()
-                && !expansion.replacement.contains("{{")
-                && expansion.match_mode == wayexpand_core::MatchMode::Immediate
-                && (expansion.tags.iter().any(|tag| tag == "tutorial")
-                    && expansion.replacement == "WayExpand is working!"
-                    || expansion.answers_to(";;hello")
-                        && expansion.replacement == "Hello from Wayland!")
-        })
+        .onboarding_test_expansion()
         .map(|expansion| expansion.trigger.clone())
 }
 
