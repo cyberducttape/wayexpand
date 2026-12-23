@@ -1375,8 +1375,11 @@ These fields are guaranteed present and backward-compatible. Missing fields use 
   selection on a best-effort basis: it checks ownership immediately before
   restoring, but the protocol has no atomic conditional restore, so a user
   copy racing that final check can still be overwritten. Paste mode needs
-  `ext-data-control-v1`; it refuses selections advertising rich or non-text
-  representations that cannot be preserved. A selection carrying
+  `ext-data-control-v1`. It saves and restores text, HTML, file lists
+  (`text/uri-list`, `x-special/gnome-copied-files`,
+  `application/x-kde-cutselection`) and every offered image format, up to
+  16 MiB in all, and refuses selections it cannot save completely (other
+  rich representations, more than that limit, or not read in time). A selection carrying
   `x-kde-passwordManagerHint`, such as a password copied from a password
   manager, is never read or restored: paste replaces it and leaves the
   clipboard empty afterwards. It falls back to typing when
