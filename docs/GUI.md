@@ -250,13 +250,23 @@ for niri) beside the main configuration, which gains one marked include line;
 `wayexpand shortcut remove` takes out exactly those. A combination already
 bound in the main configuration or any file it includes (nested, through
 filename patterns, with variables carried across files) is refused; on
-Hyprland the bindings the running compositor has loaded are checked too.
+Hyprland the bindings the running compositor has loaded are checked too, and
+a Hyprland that cannot be asked counts as a possible conflict.
 If a conflict cannot be ruled out, for example because an included file is
 unreadable or a keycode binding uses the same modifiers, nothing is written
 and the binding is shown for you to add by hand. Sway and niri check the
 edited configuration with `sway --validate` and `niri validate`; a failed
 step or check restores every changed file, and the error says whether that
-worked. niri needs `include` support (25.11 or newer). The main
+worked. Only one WayExpand shortcut edit runs at a time, and a file another
+program changed during the edit is never overwritten, neither by the edit
+nor by its rollback. Saved is reported apart from working: the guide and
+`wayexpand shortcut set` (`--json` gives `state`: `active`, `registered`,
+`saved_pending_reload` or `saved_unverified`, with a `reason`) say when the
+compositor did not reload, or when nothing confirmed the running compositor
+uses the shortcut. It counts as active when Hyprland lists the binding or
+when the configuration Sway loaded has the include; niri reloads on its own
+and cannot be asked, so it stays unverified. niri needs `include` support
+(25.11 or newer). The main
 configuration is never created, a `wayexpand-shortcut` file WayExpand did not
 write is left alone, and the original is kept as
 `<config>.wayexpand-backup`. The

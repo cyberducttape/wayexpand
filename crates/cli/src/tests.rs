@@ -2372,3 +2372,49 @@ fn metrics_escape_labels_and_report_a_stopped_daemon() {
     assert!(stopped.contains("wayexpand_daemon_build_matches 0"));
     assert!(!stopped.contains("wayexpand_daemon_route_info"));
 }
+
+#[test]
+fn doctor_describes_the_control_service_beside_ibus_by_what_each_part_does() {
+    let control = serde_json::json!({
+        "state": "connected",
+        "source": "stdin",
+        "backend": "libei",
+        "capture_sensitive_focus": false,
+        "inject_insertion_mode": "libei keysym fallback",
+        "inject_full_unicode": false,
+        "replacement_assurance": "blocked",
+    });
+    let services = crate::services::ServiceInventory::default();
+    let beside_ibus =
+        crate::doctor::status::session_capabilities_with(&control, &services, &|| true);
+    assert_eq!(beside_ibus["service_role"], "ibus-control-companion");
+    assert_eq!(beside_ibus["capture"]["status"], "ibus-engine");
+    assert_eq!(
+        beside_ibus["password_field_protection"]["status"],
+        "ibus-content-type"
+    );
+    assert_eq!(
+        beside_ibus["replacement_assurance"]["status"],
+        "ibus-surrounding-text"
+    );
+    assert!(beside_ibus["injection"]["summary"]
+        .as_str()
+        .unwrap()
+        .starts_with("For quick insert and hotkeys only"));
+
+    // Without a selected IBus route nothing expands, and the report stays
+    // the daemon's own.
+    let alone = crate::doctor::status::session_capabilities_with(&control, &services, &|| false);
+    assert_eq!(alone["capture"]["status"], "simulated");
+    assert_eq!(alone["replacement_assurance"]["status"], "blocked");
+    assert!(alone.get("service_role").is_none());
+
+    // A capturing daemon is never relabelled, even with IBus selected.
+    let evdev = serde_json::json!({"state": "connected", "source": "evdev", "backend": "libei"});
+    let report = crate::doctor::status::session_capabilities_with(&evdev, &services, &|| true);
+    assert_ne!(report["capture"]["status"], "ibus-engine");
+    // Nor is a disconnected control service.
+    let down = serde_json::json!({"state": "disconnected", "source": "stdin"});
+    let report = crate::doctor::status::session_capabilities_with(&down, &services, &|| true);
+    assert!(report.get("service_role").is_none());
+}
