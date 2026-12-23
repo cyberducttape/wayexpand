@@ -1124,7 +1124,9 @@ wayexpand test ';;hello'
 
 If `wayexpand test` says `no expansion matched`, check the exact trigger,
 whether it is disabled, and whether `match_mode = "word-boundary"` is waiting
-for a boundary. If the one-shot test matches but typing does not, the remaining
+for a boundary. Enter and Tab never complete a trigger: the application has
+already acted on them (a terminal ran the line, a chat sent the message), so
+WayExpand leaves the trigger as typed. End it with Space or punctuation. If the one-shot test matches but typing does not, the remaining
 problem is input capture/output or the focused application.
 
 ### An app-filtered snippet never matches

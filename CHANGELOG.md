@@ -50,6 +50,12 @@ All notable changes to WayExpand are documented here.
   naming the key paste uses for the focused window (`ctrl_shift_v`,
   `shift_insert`, `ctrl_v` or `none`), and `wayexpand why` names
   primary-selection paste.
+- Enter and Tab no longer complete a waiting trigger (a word-boundary
+  trigger, or an immediate one waiting for a longer trigger). Every capture
+  route has already delivered those keys by then, so a terminal had run
+  the line, a chat had sent the message, or Tab had moved focus before
+  WayExpand erased anything. The trigger now stays as typed; Space and
+  punctuation complete triggers as before. `wayexpand why` says so.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those
