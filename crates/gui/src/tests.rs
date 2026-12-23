@@ -37,6 +37,7 @@ fn import_expansion(trigger: &str, replacement: &str) -> wayexpand_core::Expansi
         id: wayexpand_core::ExpansionConfig::new_id(),
         trigger: trigger.into(),
         replacement: replacement.into(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         description: String::new(),
         tags: vec!["imported".into()],
@@ -274,6 +275,7 @@ fn import_merge_deduplicates_and_keeps_existing_trigger_conflicts() {
             wayexpand_core::ExpansionConfig {
                 trigger: ":hello".into(),
                 replacement: "case variant wins".into(),
+                html: None,
                 delivery: wayexpand_core::ExpansionDelivery::Insert,
                 propagate_case: true,
                 aliases: Vec::new(),
@@ -318,6 +320,7 @@ fn draft() -> Draft {
         category: String::new(),
         app_filter: Vec::new(),
         replacement: "fallback".into(),
+        html: String::new(),
         enabled: true,
         match_mode: MatchMode::Immediate,
         propagate_case: false,
@@ -407,6 +410,7 @@ fn command_editor_round_trips_managed_action_configuration() {
         id: wayexpand_core::ExpansionConfig::new_id(),
         trigger: ":cluster".into(),
         replacement: String::new(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         description: String::new(),
         tags: Vec::new(),
@@ -440,6 +444,7 @@ fn command_editor_preserves_advanced_environment_settings() {
         id: wayexpand_core::ExpansionConfig::new_id(),
         trigger: ":foo".into(),
         replacement: String::new(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         description: String::new(),
         tags: Vec::new(),
@@ -845,6 +850,7 @@ fn invalid_command_draft_is_not_mistaken_for_clean_none() {
         id: wayexpand_core::ExpansionConfig::new_id(),
         trigger: ":foo".into(),
         replacement: String::new(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         description: String::new(),
         tags: Vec::new(),
@@ -870,6 +876,7 @@ fn editor_draft_preserves_tag_and_app_filter_tokens_verbatim() {
         id: wayexpand_core::ExpansionConfig::new_id(),
         trigger: ":foo".into(),
         replacement: String::new(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         description: String::new(),
         tags: vec!["customer, west".into(), " email ".into()],
@@ -964,6 +971,7 @@ fn switching_snippets_preserves_unsaved_draft_until_decision() {
                 id: ExpansionConfig::new_id(),
                 trigger: ":one".into(),
                 replacement: "one".into(),
+                html: None,
                 delivery: wayexpand_core::ExpansionDelivery::Insert,
                 description: String::new(),
                 tags: Vec::new(),
@@ -981,6 +989,7 @@ fn switching_snippets_preserves_unsaved_draft_until_decision() {
                 id: ExpansionConfig::new_id(),
                 trigger: ":two".into(),
                 replacement: "two".into(),
+                html: None,
                 delivery: wayexpand_core::ExpansionDelivery::Insert,
                 description: String::new(),
                 tags: Vec::new(),
@@ -1026,6 +1035,7 @@ fn gui_refuses_to_overwrite_an_external_config_change() {
             id: ExpansionConfig::new_id(),
             trigger: ":one".into(),
             replacement: "one".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: String::new(),
             tags: Vec::new(),
@@ -1084,6 +1094,7 @@ fn a_conflicting_save_merges_with_an_external_edit_of_another_snippet() {
         id: ExpansionConfig::new_id(),
         trigger: trigger.into(),
         replacement: "original".into(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         description: String::new(),
         tags: Vec::new(),
@@ -1131,6 +1142,7 @@ fn save_completion_then_external_edit_is_preserved_by_the_next_gui_save() {
         id: ExpansionConfig::new_id(),
         trigger: ":race".into(),
         replacement: "initial".into(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         description: String::new(),
         tags: Vec::new(),
@@ -1199,6 +1211,7 @@ fn changes_queued_behind_a_save_in_flight_are_all_kept() {
         id: ExpansionConfig::new_id(),
         trigger: trigger.into(),
         replacement: "original".into(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         description: String::new(),
         tags: Vec::new(),
@@ -1280,6 +1293,7 @@ fn failed_reload_leaves_the_loaded_editor_snapshot_untouched() {
             id: ExpansionConfig::new_id(),
             trigger: ":before".into(),
             replacement: "original text".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: "original description".into(),
             tags: vec!["preserve".into()],
@@ -1356,6 +1370,7 @@ fn reload_completion_cannot_overwrite_edits_made_while_loading() {
             id: ExpansionConfig::new_id(),
             trigger: ":before".into(),
             replacement: "original".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: String::new(),
             tags: Vec::new(),
@@ -1419,6 +1434,7 @@ fn gui_core_revision_guard_catches_a_write_after_the_early_check() {
             id: ExpansionConfig::new_id(),
             trigger: ":one".into(),
             replacement: "initial".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: String::new(),
             tags: Vec::new(),
@@ -1523,6 +1539,7 @@ fn undo_history_is_bounded() {
                 id: ExpansionConfig::new_id(),
                 trigger: ":undo-test".into(),
                 replacement: "previous value".into(),
+                html: None,
                 delivery: wayexpand_core::ExpansionDelivery::Insert,
                 description: String::new(),
                 tags: Vec::new(),
@@ -1567,6 +1584,7 @@ fn undo_history_respects_its_byte_budget() {
                 id: ExpansionConfig::new_id(),
                 trigger: ":large-undo".into(),
                 replacement: "x".repeat(300_000),
+                html: None,
                 delivery: wayexpand_core::ExpansionDelivery::Insert,
                 description: String::new(),
                 tags: Vec::new(),
@@ -1602,6 +1620,7 @@ fn saved_snippet_edit_can_be_undone_back_to_disk() {
             id: ExpansionConfig::new_id(),
             trigger: ":undo-save".into(),
             replacement: "before".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: String::new(),
             tags: Vec::new(),
@@ -1647,6 +1666,7 @@ fn undo_is_refused_while_a_save_is_in_flight() {
             id: ExpansionConfig::new_id(),
             trigger: ":undo-flight".into(),
             replacement: "before".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: String::new(),
             tags: Vec::new(),
@@ -1712,6 +1732,7 @@ fn a_save_that_finishes_after_newer_edits_still_updates_the_loaded_config() {
             id: ExpansionConfig::new_id(),
             trigger: ":race".into(),
             replacement: "before".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: String::new(),
             tags: Vec::new(),
@@ -1791,6 +1812,7 @@ fn undo_delta_restores_modified_deleted_inserted_and_reordered_snippets() {
         id: "stable-a".into(),
         trigger: ":before".into(),
         replacement: "old text".into(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         description: String::new(),
         tags: Vec::new(),
@@ -1807,6 +1829,7 @@ fn undo_delta_restores_modified_deleted_inserted_and_reordered_snippets() {
         id: "stable-b".into(),
         trigger: ":deleted".into(),
         replacement: "restore me".into(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         aliases: Vec::new(),
         ..existing.clone()
@@ -2629,6 +2652,7 @@ fn the_window_title_names_the_open_file_and_marks_unsaved_edits() {
             id: ExpansionConfig::new_id(),
             trigger: ":one".into(),
             replacement: "one".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: String::new(),
             tags: Vec::new(),
@@ -2695,6 +2719,7 @@ fn every_panel_and_dialog_renders_for_supported_languages_and_settings_tabs() {
                 id: ExpansionConfig::new_id(),
                 trigger: ":plain".into(),
                 replacement: "plain text".into(),
+                html: None,
                 delivery: wayexpand_core::ExpansionDelivery::Insert,
                 description: "A plain snippet".into(),
                 tags: vec!["demo".into()],
@@ -2712,6 +2737,7 @@ fn every_panel_and_dialog_renders_for_supported_languages_and_settings_tabs() {
                 id: ExpansionConfig::new_id(),
                 trigger: ":cmd".into(),
                 replacement: "fallback".into(),
+                html: None,
                 delivery: wayexpand_core::ExpansionDelivery::Insert,
                 description: String::new(),
                 tags: Vec::new(),
@@ -3925,6 +3951,7 @@ fn format_preserving_saves_keep_manual_comments() {
             id: ExpansionConfig::new_id(),
             trigger: ":sig".into(),
             replacement: "Regards".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: "Signature".into(),
             tags: Vec::new(),
@@ -4135,6 +4162,7 @@ fn duplicating_a_snippet_with_aliases_saves_a_copy_without_them() {
             id: ExpansionConfig::new_id(),
             trigger: ";sig".into(),
             replacement: "Best, Sam".into(),
+            html: None,
             delivery: wayexpand_core::ExpansionDelivery::Insert,
             description: String::new(),
             tags: Vec::new(),
@@ -4173,6 +4201,7 @@ fn save_rejects_an_alias_that_collides_with_another_snippet() {
         id: ExpansionConfig::new_id(),
         trigger: trigger.into(),
         replacement: "value".into(),
+        html: None,
         delivery: wayexpand_core::ExpansionDelivery::Insert,
         description: String::new(),
         tags: Vec::new(),
@@ -6872,6 +6901,26 @@ fn a_login_launch_never_continues_a_pause_that_replaced_its_own() {
     CLI_TASKS_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
     PENDING_TRANSACTION_FOR_TEST.with(|cell| *cell.borrow_mut() = None);
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn a_formatted_snippet_keeps_its_html_through_the_editor() {
+    let mut expansion = draft().to_expansion("id".into()).unwrap();
+    expansion.command = None;
+    expansion.replacement = "Best regards".into();
+    expansion.html = Some("<b>Best</b> regards".into());
+    let mut edited = Draft::from_expansion(&expansion);
+    assert_eq!(edited.html, "<b>Best</b> regards");
+    assert!(edited.uses_advanced_fields());
+    // An unrelated edit keeps the formatted version.
+    edited.description = "Signature".into();
+    assert_eq!(
+        edited.to_expansion("id".into()).unwrap().html.as_deref(),
+        Some("<b>Best</b> regards")
+    );
+    // Clearing the field removes it.
+    edited.html.clear();
+    assert_eq!(edited.to_expansion("id".into()).unwrap().html, None);
 }
 
 #[test]

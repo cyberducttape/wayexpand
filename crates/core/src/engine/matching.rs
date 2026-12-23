@@ -449,6 +449,7 @@ impl ExpansionEngine {
         };
         let clipboard_class = compiled.template_dependencies.clipboard_class;
         replacement_text.set_clipboard_content_class(clipboard_class);
+        replacement_text.set_html(compiled.html.clone());
         let start = self.buffer.len().saturating_sub(length);
         let matched_text: String = self.buffer.iter().skip(start).collect();
         Some(MatchPlan {

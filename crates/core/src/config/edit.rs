@@ -178,6 +178,7 @@ fn render_preserving_source_unvalidated(
         terminal_paste,
         terminal_paste_allow_clipboard_loss,
         terminal_paste_allow_multiline_typing,
+        terminal_paste_selection,
         refusal_notifications,
         ibus_terminal_preedit,
         disabled_groups,
@@ -282,11 +283,32 @@ fn patch_expansion_table(
             }
         })+};
     }
+    // Naming every field here makes a new one a compile error until it is
+    // added to the patch list below.
+    let ExpansionConfig {
+        id: _,
+        trigger: _,
+        aliases: _,
+        replacement: _,
+        html: _,
+        delivery: _,
+        description: _,
+        tags: _,
+        category: _,
+        group: _,
+        app_filter: _,
+        match_mode: _,
+        command: _,
+        enabled: _,
+        propagate_case: _,
+        output_file: _,
+    } = updated;
     patch_fields!(
         id,
         trigger,
         aliases,
         replacement,
+        html,
         delivery,
         description,
         tags,

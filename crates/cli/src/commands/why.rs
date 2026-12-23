@@ -33,6 +33,7 @@ struct DaemonRoute {
     window_process_identity_state: Option<String>,
     terminal_paste_mode: Option<String>,
     terminal_paste_destination: Option<String>,
+    terminal_paste_shortcut: Option<String>,
     terminal_paste_last_stage: Option<String>,
     terminal_paste_last_failure: Option<String>,
     terminal_paste_dispatch_window_transfers: Option<u64>,
@@ -81,6 +82,7 @@ fn daemon_route(status: &DaemonStatus) -> Option<DaemonRoute> {
         terminal_paste_destination: status
             .field("terminal_paste_destination")
             .map(str::to_owned),
+        terminal_paste_shortcut: status.field("terminal_paste_shortcut").map(str::to_owned),
         terminal_paste_last_stage: status.field("terminal_paste_last_stage").map(str::to_owned),
         terminal_paste_last_failure: status
             .field("terminal_paste_last_failure")
@@ -148,6 +150,11 @@ fn ibus_route_relevant(daemon: Option<&DaemonRoute>) -> bool {
 
 fn paste_destination_description(route: &DaemonRoute) -> &'static str {
     match route.terminal_paste_destination.as_deref() {
+        Some("listed_terminal")
+            if route.terminal_paste_shortcut.as_deref() == Some("shift_insert") =>
+        {
+            "primary-selection paste (Shift+Insert) applies to a configured terminal"
+        }
         Some("listed_terminal") => "clipboard paste applies to a configured terminal",
         Some("scoped_application") => "clipboard paste applies to a configured capture app",
         Some("none") => "clipboard paste is not active for the current focus",
@@ -706,6 +713,7 @@ fn report_json(
             "window_process_identity_state": route.window_process_identity_state.as_deref(),
             "terminal_paste_mode": route.terminal_paste_mode.as_deref(),
             "terminal_paste_destination": route.terminal_paste_destination.as_deref(),
+            "terminal_paste_shortcut": route.terminal_paste_shortcut.as_deref(),
             "terminal_paste_last_stage": route.terminal_paste_last_stage.as_deref(),
             "terminal_paste_dispatch_window_transfers_total": route.terminal_paste_dispatch_window_transfers,
             "terminal_paste_target_insertion": "not_observable",
@@ -1194,7 +1202,7 @@ fn verdict_text(
     ) {
         match terminal_paste_failure {
             Some("clipboard_rich_content") => return (
-                "WayExpand matched the trigger but left it in place because the current clipboard contains rich or non-text data it cannot restore. The replacement was not pasted.".into(),
+                "WayExpand matched the trigger but left it in place because the current clipboard contains rich data it cannot restore (images, copied files, text and HTML can be restored). The replacement was not pasted.".into(),
                 Some("Keep the safe default and copy plain text first, or add `terminal_paste_allow_clipboard_loss = true` under `[settings]` in config.toml. That option can discard the existing clipboard; it still refuses sensitive metadata and incomplete MIME offers.".into()),
             ),
             Some("clipboard_sensitive_metadata") => return (
@@ -1682,6 +1690,7 @@ mod tests {
             window_process_identity_state: Some("compositor-application-id".into()),
             terminal_paste_mode: Some("multiline".into()),
             terminal_paste_destination: Some("listed_terminal".into()),
+            terminal_paste_shortcut: None,
             terminal_paste_last_stage: None,
             terminal_paste_last_failure: None,
             terminal_paste_dispatch_window_transfers: None,
@@ -1837,6 +1846,7 @@ mod tests {
             window_process_identity_state: None,
             terminal_paste_mode: Some("off".into()),
             terminal_paste_destination: Some("none".into()),
+            terminal_paste_shortcut: None,
             terminal_paste_last_stage: None,
             terminal_paste_last_failure: None,
             terminal_paste_dispatch_window_transfers: Some(2),

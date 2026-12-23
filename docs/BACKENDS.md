@@ -274,6 +274,19 @@ containing a line break or tab that the route would have to type as Enter
 or Tab keys is refused the same way, so a terminal never runs a half-typed
 command.
 
+**Formatted snippets.** A snippet with `html` (see
+[TEMPLATES.md](TEMPLATES.md#formatted-rich-text-snippets)) is pasted with
+Ctrl+V into any focused app that is not a listed terminal, offering
+`text/html` beside the plain text, through the same clipboard transaction as
+terminal paste: the trigger is erased only once the clipboard is known to be
+usable, focus is rechecked before the paste key, and the previous selection
+is restored. If the compositor has no `ext-data-control-v1`, nothing is
+erased and the plain text is delivered as for any snippet. Only a window
+whose application WayExpand knows is pasted into: in an unknown window,
+perhaps an unlisted terminal, Ctrl+V may not paste, so the plain text is
+typed there. List your terminals in `terminal_apps` as well, since a known
+but unlisted terminal is treated as an ordinary app.
+
 **Terminal paste mode.** In terminals, typing a multi-line replacement runs
 each line in the shell as its Enter arrives. With `terminal_paste` set, the
 libei and uinput routes paste replacements in `terminal_apps` instead:
@@ -290,14 +303,37 @@ you press Enter. Pasted text is not limited by `keystroke_max_chars` or the
 keyboard layout. WayExpand attempts to restore the previous clipboard
 selection on a best-effort basis. It checks clipboard ownership immediately
 before restoring, but Wayland has no atomic ownership-conditional restore, so
-a user copy racing that final check can still be overwritten. Temporary paste
-is refused when the current selection includes rich or non-text MIME data
-that WayExpand cannot preserve. If the compositor lacks `ext-data-control-v1`,
+a user copy racing that final check can still be overwritten. Text, HTML,
+images and copied files are saved and restored. Every format an image is
+offered in is saved, since formats are not interchangeable (a GIF's
+animation, an SVG's vectors). Everything saved together may be up to 16 MiB
+and must be read within the one-second preparation budget. Temporary paste
+is refused, without touching the selection, when it cannot be saved
+completely: other rich data (an office document's native format, for
+example), more than that limit, or an owner too slow to provide every
+format. If the compositor lacks `ext-data-control-v1`,
 only replacements within the configured
 `keystroke_max_chars` limit can fall back to typing; longer ones are refused
 before the trigger is erased. A
 terminal whose paste shortcut is not Ctrl+Shift+V reports an uncertain outcome
 instead.
+
+Terminals that paste the primary selection with Shift+Insert (xterm, urxvt,
+foot, and others whose Ctrl+Shift+V does something else) can use that instead:
+
+```toml
+[settings]
+terminal_paste_selection = "primary"   # "clipboard" by default
+```
+
+The replacement then goes on the primary selection and Shift+Insert is
+pressed; the clipboard is not touched. The previous primary selection is
+snapshotted and restored under the same rules as the clipboard. This applies
+only to `terminal_apps`; `raw_capture_apps` always use the clipboard and
+Ctrl+V. A compositor without primary-selection support never announces one, so
+the paste is reported unavailable and the usual typing fallback applies. Check
+that your terminal's Shift+Insert pastes the primary selection, not the
+clipboard, before turning this on.
 
 Apps in `raw_capture_apps` on a standalone evdev route also use the clipboard once
 `terminal_paste` is not `"off"`: every replacement there is pasted with Ctrl+V,

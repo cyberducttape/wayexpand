@@ -463,6 +463,7 @@ fn convert_phrase(
         id: ExpansionConfig::new_id(),
         trigger,
         replacement: phrase,
+        html: None,
         delivery: crate::ExpansionDelivery::Insert,
         description: metadata.description.clone(),
         tags: Vec::new(),

@@ -15,13 +15,22 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use wayexpand_core::{
     InjectorCapabilities, InjectorError, KeyEventState, Modifiers, OutputCheckpoint,
-    OutputProgress, TerminalPaste, TextInjector,
+    OutputProgress, PasteSelection, TerminalPaste, TextInjector,
 };
 
 use crate::clipboard::{paste_text, PasteOutcome};
 
 /// Linux evdev code of the V key; terminals paste on Ctrl+Shift+V.
 const KEY_V: u32 = 47;
+/// Linux evdev code of the Insert key; Shift+Insert pastes the primary
+/// selection in xterm-style terminals.
+const KEY_INSERT: u32 = 110;
+const PRIMARY_PASTE_MODIFIERS: Modifiers = Modifiers {
+    ctrl: false,
+    alt: false,
+    shift: true,
+    super_key: false,
+};
 const PASTE_MODIFIERS: Modifiers = Modifiers {
     ctrl: true,
     alt: false,
@@ -29,11 +38,22 @@ const PASTE_MODIFIERS: Modifiers = Modifiers {
     super_key: false,
 };
 
+#[cfg(test)]
 fn paste_shortcut_modifiers(planned: PlannedDelivery) -> Modifiers {
-    Modifiers {
+    paste_shortcut(planned).2
+}
+
+/// The selection, key and modifiers of the paste, all from the
+/// transaction's checked destination.
+fn paste_shortcut(planned: PlannedDelivery) -> (PasteSelection, u32, Modifiers) {
+    if planned.policy.primary && planned.policy.terminal {
+        return (PasteSelection::Primary, KEY_INSERT, PRIMARY_PASTE_MODIFIERS);
+    }
+    let modifiers = Modifiers {
         shift: planned.policy.terminal,
         ..PASTE_MODIFIERS
-    }
+    };
+    (PasteSelection::Clipboard, KEY_V, modifiers)
 }
 
 /// All focus-dependent paste decisions are published together. Separate
@@ -45,6 +65,13 @@ struct FocusedPastePolicy {
     terminal: bool,
     allow_clipboard_loss: bool,
     allow_multiline_typing: bool,
+    /// Paste through the primary selection with Shift+Insert. Only ever set
+    /// for a listed terminal.
+    primary: bool,
+    /// The focused window's application is known. Formatted snippets are
+    /// pasted with Ctrl+V only then: in an unknown window, perhaps an
+    /// unlisted terminal, Ctrl+V may not paste.
+    known_app: bool,
 }
 
 static ACTIVE_POLICY: AtomicU8 = AtomicU8::new(0);
@@ -70,6 +97,8 @@ fn encode_policy(policy: FocusedPastePolicy) -> u8 {
         | (u8::from(policy.terminal) << 2)
         | (u8::from(policy.allow_clipboard_loss) << 3)
         | (u8::from(policy.allow_multiline_typing) << 4)
+        | (u8::from(policy.primary) << 5)
+        | (u8::from(policy.known_app) << 6)
 }
 
 fn decode_policy(code: u8) -> FocusedPastePolicy {
@@ -78,6 +107,8 @@ fn decode_policy(code: u8) -> FocusedPastePolicy {
         terminal: code & (1 << 2) != 0,
         allow_clipboard_loss: code & (1 << 3) != 0,
         allow_multiline_typing: code & (1 << 4) != 0,
+        primary: code & (1 << 5) != 0,
+        known_app: code & (1 << 6) != 0,
     }
 }
 
@@ -99,6 +130,11 @@ pub(crate) fn update_focused_mode(engine: &wayexpand_core::ExpansionEngine) {
         terminal,
         (terminal || gui_paste) && engine.terminal_paste_allow_clipboard_loss(),
         terminal && engine.terminal_paste_allow_multiline_typing(),
+        terminal && engine.terminal_paste_selection() == wayexpand_core::PasteSelection::Primary,
+        engine
+            .current_window()
+            .and_then(|window| window.app_id.as_deref())
+            .is_some_and(|app_id| !app_id.trim().is_empty()),
     );
 }
 
@@ -141,6 +177,8 @@ fn set_active_mode(
         focused_terminal,
         allow_clipboard_loss,
         allow_multiline_typing,
+        false,
+        true,
     );
 }
 
@@ -149,6 +187,8 @@ fn publish_mode(
     focused_terminal: bool,
     allow_clipboard_loss: bool,
     allow_multiline_typing: bool,
+    primary: bool,
+    known_app: bool,
 ) {
     ACTIVE_POLICY.store(
         encode_policy(FocusedPastePolicy {
@@ -156,6 +196,8 @@ fn publish_mode(
             terminal: focused_terminal,
             allow_clipboard_loss,
             allow_multiline_typing,
+            primary: primary && focused_terminal,
+            known_app,
         }),
         Ordering::Release,
     );
@@ -176,6 +218,24 @@ pub(crate) fn active_destination() -> &'static str {
         "listed_terminal"
     } else {
         "scoped_application"
+    }
+}
+
+/// Content-free name of the paste shortcut for the focused window:
+/// `ctrl_shift_v` (clipboard, listed terminal), `shift_insert` (primary
+/// selection, listed terminal), `ctrl_v` (clipboard, other app) or `none`.
+pub(crate) fn active_shortcut() -> &'static str {
+    let policy = focused_policy();
+    if policy.mode == TerminalPaste::Off {
+        return "none";
+    }
+    match paste_shortcut(PlannedDelivery {
+        route: DeliveryRoute::ClipboardPaste,
+        policy,
+    }) {
+        (PasteSelection::Primary, _, _) => "shift_insert",
+        (PasteSelection::Clipboard, _, modifiers) if modifiers.shift => "ctrl_shift_v",
+        (PasteSelection::Clipboard, _, _) => "ctrl_v",
     }
 }
 
@@ -290,6 +350,45 @@ pub(crate) fn adjust_capabilities(mut capabilities: InjectorCapabilities) -> Inj
     capabilities
 }
 
+/// Serializes tests that publish the process-wide paste policy.
+#[cfg(test)]
+pub(crate) static PASTE_MODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Publish a focused-window policy for a test elsewhere in the daemon.
+#[cfg(test)]
+pub(crate) fn publish_test_policy(listed_terminal: bool, known_app: bool) {
+    publish_mode(
+        TerminalPaste::Off,
+        listed_terminal,
+        false,
+        false,
+        false,
+        known_app,
+    );
+}
+
+/// Whether a formatted snippet is pasted (with Ctrl+V) under `policy`:
+/// only into a window whose application is known and is not a listed
+/// terminal. Anywhere else its plain text goes through the normal planner.
+fn rich_paste_policy(
+    backend: &'static str,
+    text: &str,
+    policy: FocusedPastePolicy,
+) -> Result<bool, InjectorError> {
+    wayexpand_core::validate_output_text(text).map_err(|error| InjectorError {
+        backend,
+        message: error.to_string(),
+        retryable: false,
+    })?;
+    Ok(policy.known_app && !policy.terminal)
+}
+
+/// The rich-paste decision for the focused window, for an output proxy
+/// whose worker runs a [`PasteInjector`].
+pub(crate) fn rich_paste_planned(backend: &'static str, text: &str) -> Result<bool, InjectorError> {
+    rich_paste_policy(backend, text, focused_policy())
+}
+
 /// Wraps a keystroke injector and pastes replacements when paste mode is
 /// active for the focused terminal.
 pub(crate) struct PasteInjector {
@@ -393,6 +492,7 @@ impl PasteInjector {
     fn paste(
         &mut self,
         text: &str,
+        html: Option<&str>,
         planned: PlannedDelivery,
         before_press: impl FnOnce(&mut dyn TextInjector) -> Result<(), InjectorError>,
         restore_trigger: impl FnOnce(&mut dyn TextInjector) -> Result<(), InjectorError>,
@@ -410,11 +510,13 @@ impl PasteInjector {
         let mut restore_trigger = Some(restore_trigger);
         let policy = planned.policy;
         let terminal = policy.terminal;
-        let modifiers = paste_shortcut_modifiers(planned);
+        let (selection, paste_key, modifiers) = paste_shortcut(planned);
         LAST_STAGE.store(0, Ordering::Relaxed);
         let outcome = paste_text(
             text,
+            html,
             policy.allow_clipboard_loss,
+            selection,
             |action, dispatch_phase| {
                 match action {
                     crate::clipboard::PasteAction::Prepare => {
@@ -522,7 +624,7 @@ impl PasteInjector {
                             ));
                         }
                         crate::clipboard::mark_paste_dispatching(dispatch_phase);
-                        if let Err(error) = inner.inject_key_with_modifiers(KEY_V, modifiers) {
+                        if let Err(error) = inner.inject_key_with_modifiers(paste_key, modifiers) {
                             LAST_FAILURE.store(15, Ordering::Relaxed);
                             tracing::warn!(stage = "paste_key", "paste key was not accepted");
                             return Err(annotate_failure(error, failure_code(15)));
@@ -746,6 +848,51 @@ fn allows_typing_fallback(text: &str, terminal: bool, allow_multiline_typing: bo
 }
 
 impl PasteInjector {
+    /// Organization policy for putting a replacement of origin `class` on
+    /// the clipboard for a moment.
+    fn check_clipboard_policy(
+        &self,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        let policy =
+            wayexpand_core::load_organization_policy().map_err(|message| InjectorError {
+                backend: self.inner.name(),
+                message: format!("clipboard delivery refused: {message}"),
+                retryable: false,
+            })?;
+        if !wayexpand_core::clipboard_action_allowed(
+            &policy,
+            class,
+            wayexpand_core::ClipboardAction::TemporaryDelivery {
+                // The output transaction's focus and cancellation
+                // checkpoints run immediately before erasing the trigger
+                // and again before the paste key.
+                verified_focus: true,
+            },
+        ) {
+            return Err(InjectorError {
+                backend: self.inner.name(),
+                message: "clipboard delivery is blocked by organization policy".into(),
+                retryable: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// The paste plan for a formatted snippet: in a window that is not a
+    /// listed terminal it is pasted with Ctrl+V, whatever `terminal_paste`
+    /// says, because typing cannot carry formatting. `None` in a listed
+    /// terminal, where the plain text is delivered as usual.
+    fn rich_plan(&self, text: &str) -> Result<Option<PlannedDelivery>, InjectorError> {
+        let policy = focused_policy();
+        Ok(
+            rich_paste_policy(self.inner.name(), text, policy)?.then_some(PlannedDelivery {
+                route: DeliveryRoute::ClipboardPaste,
+                policy,
+            }),
+        )
+    }
+
     fn refuse_terminal_control_typing(
         &self,
         text: &str,
@@ -804,6 +951,65 @@ impl TextInjector for PasteInjector {
         Ok(())
     }
 
+    fn preflight_rich(&mut self, text: &str, _html: &str) -> Result<bool, InjectorError> {
+        match self.rich_plan(text)? {
+            Some(planned) => {
+                self.pending_plan = Some(planned);
+                Ok(true)
+            }
+            None => {
+                self.preflight_text(text)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn replace_rich(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        html: &str,
+        class: wayexpand_core::ClipboardContentClass,
+    ) -> Result<(), InjectorError> {
+        let planned = match self.pending_plan.take() {
+            Some(planned) => Some(planned),
+            None => self.rich_plan(text)?,
+        };
+        let Some(planned) = planned.filter(|planned| {
+            planned.route == DeliveryRoute::ClipboardPaste && !planned.policy.terminal
+        }) else {
+            // A listed terminal: the plain text, exactly as for a plain
+            // snippet.
+            self.pending_plan = None;
+            return self.replace_classified(trigger, text, class);
+        };
+        if planned.policy != focused_policy() {
+            return Err(InjectorError {
+                backend: self.inner.name(),
+                message: "terminal delivery mode changed after output preflight".into(),
+                retryable: false,
+            });
+        }
+        LAST_FAILURE.store(0, Ordering::Relaxed);
+        self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
+        self.check_clipboard_policy(class)?;
+        self.inner.preflight_text(trigger)?;
+        if self.paste(
+            text,
+            Some(html),
+            planned,
+            |inner| inner.erase(trigger),
+            |inner| inner.insert(trigger),
+        )? {
+            return Ok(());
+        }
+        // Paste is unavailable (no data control here); nothing was erased.
+        // Deliver the plain text as a plain snippet would be, which may
+        // still refuse it before erasing anything.
+        tracing::debug!("formatted snippet could not be pasted; delivering its plain text");
+        self.replace_classified(trigger, text, class)
+    }
+
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
         self.checkpoint = checkpoint.clone();
         self.inner.set_output_checkpoint(checkpoint);
@@ -836,7 +1042,7 @@ impl TextInjector for PasteInjector {
         let planned = self.take_or_plan_delivery(text)?;
         match planned.route {
             DeliveryRoute::ClipboardPaste => {
-                if self.paste(text, planned, |_| Ok(()), |_| Ok(()))? {
+                if self.paste(text, None, planned, |_| Ok(()), |_| Ok(()))? {
                     return Ok(());
                 }
                 // Clipboard setup made no mutation; recheck the key route
@@ -868,28 +1074,7 @@ impl TextInjector for PasteInjector {
         self.delivery = wayexpand_core::ReplacementDelivery::Acknowledged;
         let planned = self.take_or_plan_delivery(text)?;
         if planned.route == DeliveryRoute::ClipboardPaste {
-            let policy =
-                wayexpand_core::load_organization_policy().map_err(|message| InjectorError {
-                    backend: self.inner.name(),
-                    message: format!("clipboard delivery refused: {message}"),
-                    retryable: false,
-                })?;
-            if !wayexpand_core::clipboard_action_allowed(
-                &policy,
-                class,
-                wayexpand_core::ClipboardAction::TemporaryDelivery {
-                    // The output transaction's focus and cancellation
-                    // checkpoints run immediately before erasing the trigger
-                    // and again before the paste key.
-                    verified_focus: true,
-                },
-            ) {
-                return Err(InjectorError {
-                    backend: self.inner.name(),
-                    message: "clipboard delivery is blocked by organization policy".into(),
-                    retryable: false,
-                });
-            }
+            self.check_clipboard_policy(class)?;
             // If clipboard ownership changes after trigger deletion, recovery
             // uses the same key sequence to restore the trigger. Validate
             // that sequence before making the destructive edit so a layout
@@ -897,6 +1082,7 @@ impl TextInjector for PasteInjector {
             self.inner.preflight_text(trigger)?;
             if self.paste(
                 text,
+                None,
                 planned,
                 |inner| inner.erase(trigger),
                 |inner| inner.insert(trigger),
@@ -938,9 +1124,8 @@ impl TextInjector for PasteInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    static PASTE_MODE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    use super::PASTE_MODE_TEST_LOCK;
 
     struct PreflightCounter {
         calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -1033,11 +1218,66 @@ mod tests {
                     terminal: false,
                     allow_clipboard_loss: false,
                     allow_multiline_typing: false,
+                    primary: false,
+                    known_app: true,
                 },
             }
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(paste.pending_plan.is_none());
+    }
+
+    #[test]
+    fn formatted_snippets_are_pasted_with_ctrl_v_outside_listed_terminals() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut paste = PasteInjector {
+            inner: Box::new(PreflightCounter {
+                calls: calls.clone(),
+            }),
+            checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
+        };
+        // An ordinary app with terminal paste off: still pasted, with
+        // Ctrl+V, and the typing route is not consulted.
+        set_active_mode(TerminalPaste::Off, false, false, false);
+        assert!(paste
+            .preflight_rich("Best regards", "<b>Best</b> regards")
+            .unwrap());
+        let planned = paste.pending_plan.unwrap();
+        assert_eq!(planned.route, DeliveryRoute::ClipboardPaste);
+        let modifiers = paste_shortcut_modifiers(planned);
+        assert!(modifiers.ctrl && !modifiers.shift);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        // A listed terminal gets the plain text the usual way.
+        paste.pending_plan = None;
+        set_active_mode(TerminalPaste::Off, true, false, false);
+        assert!(!paste
+            .preflight_rich("Best regards", "<b>Best</b> regards")
+            .unwrap());
+        assert_eq!(
+            paste.pending_plan.map(|planned| planned.route),
+            Some(DeliveryRoute::KeySequence)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // A window whose application is unknown (perhaps an unlisted
+        // terminal) is not assumed to paste on Ctrl+V: plain text.
+        paste.pending_plan = None;
+        publish_mode(TerminalPaste::Off, false, false, false, false, false);
+        assert!(!paste
+            .preflight_rich("Best regards", "<b>Best</b> regards")
+            .unwrap());
+        assert_eq!(
+            paste.pending_plan.map(|planned| planned.route),
+            Some(DeliveryRoute::KeySequence)
+        );
+        assert!(!rich_paste_planned("test", "Best regards").unwrap());
+        // Control characters are refused before anything else.
+        assert!(paste.preflight_rich("a\u{1b}[2J", "<b>a</b>").is_err());
+        set_active_mode(TerminalPaste::Off, false, false, false);
     }
 
     #[test]
@@ -1072,6 +1312,51 @@ mod tests {
     }
 
     #[test]
+    fn primary_selection_paste_uses_shift_insert_only_in_listed_terminals() {
+        let plan = |terminal, primary| PlannedDelivery {
+            route: DeliveryRoute::ClipboardPaste,
+            policy: FocusedPastePolicy {
+                mode: TerminalPaste::Always,
+                terminal,
+                allow_clipboard_loss: false,
+                allow_multiline_typing: false,
+                primary,
+                known_app: true,
+            },
+        };
+        let (selection, key, modifiers) = paste_shortcut(plan(true, true));
+        assert_eq!(selection, PasteSelection::Primary);
+        assert_eq!(key, KEY_INSERT);
+        assert!(modifiers.shift && !modifiers.ctrl && !modifiers.alt);
+        // The default stays the clipboard and Ctrl+Shift+V.
+        assert_eq!(
+            paste_shortcut(plan(true, false)),
+            (PasteSelection::Clipboard, KEY_V, PASTE_MODIFIERS)
+        );
+        // A GUI app never gets the primary selection, even if a stale
+        // policy said so.
+        let (selection, key, modifiers) = paste_shortcut(plan(false, true));
+        assert_eq!((selection, key), (PasteSelection::Clipboard, KEY_V));
+        assert!(modifiers.ctrl && !modifiers.shift);
+        // Publishing never records primary for a window that is not a
+        // listed terminal.
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        publish_mode(TerminalPaste::Always, false, false, false, true, true);
+        assert!(!focused_policy().primary);
+        assert_eq!(active_shortcut(), "ctrl_v");
+        publish_mode(TerminalPaste::Always, true, false, false, true, true);
+        assert!(focused_policy().primary);
+        assert_eq!(active_shortcut(), "shift_insert");
+        publish_mode(TerminalPaste::Always, true, false, false, false, true);
+        assert_eq!(active_shortcut(), "ctrl_shift_v");
+        publish_mode(TerminalPaste::Off, true, false, false, true, true);
+        assert_eq!(active_shortcut(), "none");
+        publish_mode(TerminalPaste::Off, false, false, false, false, true);
+    }
+
+    #[test]
     fn paste_shortcut_modifiers_come_from_the_planned_destination() {
         let _guard = PASTE_MODE_TEST_LOCK
             .lock()
@@ -1083,6 +1368,8 @@ mod tests {
                 terminal: true,
                 allow_clipboard_loss: false,
                 allow_multiline_typing: false,
+                primary: false,
+                known_app: true,
             },
         };
         let gui_plan = PlannedDelivery {
@@ -1092,6 +1379,8 @@ mod tests {
                 terminal: false,
                 allow_clipboard_loss: false,
                 allow_multiline_typing: false,
+                primary: false,
+                known_app: true,
             },
         };
         // Simulate a status publication after route planning. The actual key
@@ -1131,6 +1420,8 @@ mod tests {
                             terminal,
                             allow_clipboard_loss,
                             allow_multiline_typing,
+                            primary: terminal,
+                            known_app: !terminal,
                         };
                         assert_eq!(decode_policy(encode_policy(policy)), policy);
                     }
@@ -1143,7 +1434,7 @@ mod tests {
         set_active_mode(TerminalPaste::Multiline, true, false, false);
         assert_eq!(active_mode(), TerminalPaste::Multiline);
         assert_eq!(active_destination(), "listed_terminal");
-        publish_mode(TerminalPaste::Multiline, false, false, false);
+        publish_mode(TerminalPaste::Multiline, false, false, false, false, true);
         assert_eq!(active_destination(), "scoped_application");
         let adjusted = adjust_capabilities(InjectorCapabilities {
             max_text_chars: 8,
@@ -1201,7 +1492,7 @@ mod tests {
         let _guard = PASTE_MODE_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        publish_mode(TerminalPaste::Always, false, false, false);
+        publish_mode(TerminalPaste::Always, false, false, false, false, true);
         let limit = wayexpand_core::keystroke_max_chars();
         assert!(allows_typing_fallback(&"x".repeat(limit), false, false));
         assert!(!allows_typing_fallback(
@@ -1210,7 +1501,7 @@ mod tests {
             false
         ));
         assert!(allows_typing_fallback("a\tb", false, false));
-        publish_mode(TerminalPaste::Off, false, false, false);
+        publish_mode(TerminalPaste::Off, false, false, false, false, true);
     }
 
     #[test]

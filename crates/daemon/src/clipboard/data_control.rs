@@ -13,6 +13,7 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use wayexpand_core::PasteSelection;
 
 use wayland_client::{
     event_created_child,
@@ -36,6 +37,8 @@ const TEXT_TYPES: [&str; 5] = [
     "TEXT",
 ];
 const MAX_OFFERS: usize = 16;
+/// Seats bound while choosing one; a session has very few.
+const MAX_SEATS: usize = 16;
 const MAX_TYPES_PER_OFFER: usize = 64;
 
 pub(super) enum NativeRead {
@@ -47,7 +50,9 @@ pub(super) enum NativeRead {
 
 #[derive(Default)]
 struct State {
-    seat: Option<(u32, u32)>,
+    /// Every advertised seat, bound to learn its name and capabilities, so
+    /// clipboard access uses the same seat as capture and output.
+    seats: Vec<ClipboardSeat>,
     manager: Option<(u32, u32)>,
     next_sync_generation: u64,
     waiting_sync_generation: Option<u64>,
@@ -64,6 +69,17 @@ struct State {
     paste_dispatch_phase: Option<Arc<AtomicU8>>,
     /// Requests for data this client offers, tagged by source.
     source_events: Vec<(SourceTag, SourceEvent)>,
+    /// The selection this connection reads and replaces. `selection` and
+    /// `selection_generation` follow only this one; the other's offers are
+    /// destroyed as they are announced.
+    target: PasteSelection,
+}
+
+struct ClipboardSeat {
+    global: u32,
+    proxy: wl_seat::WlSeat,
+    name: Option<String>,
+    has_keyboard: bool,
 }
 
 #[derive(Default)]
@@ -100,11 +116,11 @@ enum SourceEvent {
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(
         state: &mut Self,
-        _: &wl_registry::WlRegistry,
+        registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        handle: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
             name,
@@ -113,7 +129,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         } = event
         {
             match interface.as_str() {
-                "wl_seat" if state.seat.is_none() => state.seat = Some((name, version)),
+                "wl_seat" if state.seats.len() < MAX_SEATS => {
+                    // Version 2 reports the seat's name.
+                    let proxy = registry.bind(name, version.min(2), handle, name);
+                    state.seats.push(ClipboardSeat {
+                        global: name,
+                        proxy,
+                        name: None,
+                        has_keyboard: false,
+                    });
+                }
                 "ext_data_control_manager_v1" => state.manager = Some((name, version)),
                 _ => {}
             }
@@ -136,16 +161,66 @@ impl Dispatch<wl_callback::WlCallback, u64> for State {
     }
 }
 
-impl Dispatch<wl_seat::WlSeat, ()> for State {
+impl Dispatch<wl_seat::WlSeat, u32> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_seat::WlSeat,
-        _: wl_seat::Event,
-        _: &(),
+        event: wl_seat::Event,
+        global: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(seat) = state.seats.iter_mut().find(|seat| seat.global == *global) else {
+            return;
+        };
+        match event {
+            wl_seat::Event::Name { name } => seat.name = Some(name),
+            wl_seat::Event::Capabilities { capabilities } => {
+                seat.has_keyboard = capabilities
+                    .into_result()
+                    .is_ok_and(|capabilities| capabilities.contains(wl_seat::Capability::Keyboard));
+            }
+            _ => {}
+        }
     }
+}
+
+/// The seat capture and output use (`WAYEXPAND_SEAT`, or the one shared
+/// choice made by `select_wayland_seat`), once the seats' names and
+/// capabilities have arrived. Never the first advertised seat by default.
+fn select_seat(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+) -> Result<wl_seat::WlSeat, &'static str> {
+    if state.seats.is_empty() {
+        return Err(NO_DATA_CONTROL);
+    }
+    // The globals were bound during the first round trip; their name and
+    // capability events follow in the next.
+    if !sync_offer_events(connection, queue, state, deadline) {
+        return Err("the compositor did not describe its seats");
+    }
+    let candidates: Vec<_> = state
+        .seats
+        .iter()
+        .map(|seat| wayexpand_core::WaylandSeatCandidate {
+            name: seat.name.as_deref(),
+            has_keyboard: seat.has_keyboard,
+        })
+        .collect();
+    let preferred = std::env::var("WAYEXPAND_SEAT").ok();
+    let index = wayexpand_core::select_wayland_seat(&candidates, preferred.as_deref()).map_err(
+        |error| match error {
+            wayexpand_core::WaylandSeatSelectionError::NoSeats => NO_DATA_CONTROL,
+            wayexpand_core::WaylandSeatSelectionError::PreferredSeatUnavailable => {
+                "the configured Wayland seat (WAYEXPAND_SEAT) is unavailable for the clipboard"
+            }
+            _ => "several Wayland seats could own the clipboard; configure WAYEXPAND_SEAT",
+        },
+    )?;
+    Ok(state.seats[index].proxy.clone())
 }
 
 impl Dispatch<ExtDataControlManagerV1, ()> for State {
@@ -193,10 +268,10 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
                 }
             }
             ext_data_control_device_v1::Event::Selection { id } => {
-                state.selection = Some(id);
-                state.selection_generation = state.selection_generation.saturating_add(1);
-                let selected = state.selection.clone().flatten();
-                prune_offers_to_selection(state, selected.as_ref());
+                state.selection_event(PasteSelection::Clipboard, id);
+            }
+            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                state.selection_event(PasteSelection::Primary, id);
             }
             ext_data_control_device_v1::Event::Finished => state.finished = true,
             _ => {}
@@ -206,6 +281,38 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
     event_created_child!(State, ExtDataControlDeviceV1, [
         ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
     ]);
+}
+
+impl State {
+    fn selection_event(&mut self, kind: PasteSelection, id: Option<ExtDataControlOfferV1>) {
+        if kind != self.target {
+            // Not the selection this connection works with: release its
+            // offer now instead of letting it fill the offer list.
+            if let Some(offer) = id {
+                if let Some(index) = self.offers.iter().position(|(known, _)| *known == offer) {
+                    self.offers.remove(index);
+                }
+                offer.destroy();
+            }
+            return;
+        }
+        self.selection = Some(id);
+        self.selection_generation = self.selection_generation.saturating_add(1);
+        let selected = self.selection.clone().flatten();
+        prune_offers_to_selection(self, selected.as_ref());
+    }
+}
+
+/// Set `source` as the target selection of `state`.
+fn set_target_selection(
+    device: &ExtDataControlDeviceV1,
+    target: PasteSelection,
+    source: Option<&ExtDataControlSourceV1>,
+) {
+    match target {
+        PasteSelection::Clipboard => device.set_selection(source),
+        PasteSelection::Primary => device.set_primary_selection(source),
+    }
 }
 
 /// Retain only the offer referenced by the latest clipboard selection. A
@@ -402,11 +509,12 @@ pub(super) fn read(deadline: Instant, max_bytes: usize) -> NativeRead {
     if !sync_offer_events(&connection, &mut queue, &mut state, deadline) {
         return NativeRead::Unsupported;
     }
-    let (Some((seat_name, seat_version)), Some((manager_name, _))) = (state.seat, state.manager)
-    else {
+    let Some((manager_name, _)) = state.manager else {
         return NativeRead::Unsupported;
     };
-    let seat: wl_seat::WlSeat = registry.bind(seat_name, seat_version.min(1), &handle, ());
+    let Ok(seat) = select_seat(&connection, &mut queue, &mut state, deadline) else {
+        return NativeRead::Unsupported;
+    };
     let manager: ExtDataControlManagerV1 = registry.bind(manager_name, 1, &handle, ());
     let device = manager.get_data_device(&seat, &handle, ());
     // The compositor announces the current selection right after the device
@@ -432,6 +540,7 @@ pub(super) fn read(deadline: Instant, max_bytes: usize) -> NativeRead {
 /// Asks KDE's Klipper (and compatible clipboard managers) not to record the
 /// offered text in clipboard history: snippets can be private.
 const SECRET_HINT_TYPE: &str = "x-kde-passwordManagerHint";
+const HTML_TYPE: &str = "text/html";
 
 /// Content-free clipboard representation category for trace diagnostics.
 /// Never include arbitrary MIME names or payload data in logs.
@@ -445,8 +554,16 @@ fn clipboard_mime_class(mime_type: &str) -> &'static str {
     }
 }
 
-/// Largest previous clipboard text that is saved and restored after a paste.
-const MAX_RESTORE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest previous clipboard selection, all saved representations
+/// together, that is saved and restored after a paste. Room for a large
+/// screenshot.
+const MAX_RESTORE_BYTES: usize = 16 * 1024 * 1024;
+/// Copied files, as file managers offer them (Nautilus, Dolphin, Thunar).
+const FILE_LIST_TYPES: [&str; 3] = [
+    "text/uri-list",
+    "x-special/gnome-copied-files",
+    "application/x-kde-cutselection",
+];
 /// Keep serving after a complete clipboard read because clipboard managers
 /// can prefetch the temporary offer before the focused application asks for
 /// it. Wayland does not identify the requesting client, so the offer must
@@ -698,12 +815,10 @@ impl DataDevice {
         if !sync_offer_events(&connection, &mut queue, &mut state, deadline) {
             return Err("the compositor did not answer");
         }
-        let (Some((seat_name, seat_version)), Some((manager_name, _))) =
-            (state.seat, state.manager)
-        else {
+        let Some((manager_name, _)) = state.manager else {
             return Err(NO_DATA_CONTROL);
         };
-        let seat: wl_seat::WlSeat = registry.bind(seat_name, seat_version.min(1), &handle, ());
+        let seat = select_seat(&connection, &mut queue, &mut state, deadline)?;
         let manager: ExtDataControlManagerV1 = registry.bind(manager_name, 1, &handle, ());
         let device = manager.get_data_device(&seat, &handle, ());
         Ok(Self {
@@ -873,18 +988,26 @@ fn bounded_copy_request_deadline(now: Instant, batch_deadline: Instant) -> Insta
     (now + PASTE_WRITE_TIMEOUT).min(batch_deadline)
 }
 
+/// What one paste session offers: the plain text, and optionally an HTML
+/// version offered beside it.
+pub(super) struct PasteOffer {
+    pub(super) text: zeroize::Zeroizing<String>,
+    pub(super) html: Option<zeroize::Zeroizing<String>>,
+}
+
 /// Run one paste session on this thread: save the current clipboard text,
 /// offer `text`, serve the application's request, then restore the saved
 /// text and keep serving it until another client takes the clipboard.
 /// `abort` stops the session early; restoration is best effort because the
 /// protocol has no atomic ownership-conditional selection request.
 pub(super) fn paste_session(
-    text: zeroize::Zeroizing<String>,
+    PasteOffer { text, html }: PasteOffer,
     events: std::sync::mpsc::Sender<PasteEvent>,
     commands: std::sync::mpsc::Receiver<PasteCommand>,
     paste_dispatch_phase: Arc<AtomicU8>,
     prepare_deadline: Instant,
     allow_clipboard_loss: bool,
+    target: PasteSelection,
 ) {
     let unavailable = |reason| {
         let _ = events.send(PasteEvent::Unavailable(reason));
@@ -900,6 +1023,9 @@ pub(super) fn paste_session(
         Err(reason) => return unavailable(reason),
     };
     state.paste_dispatch_phase = Some(Arc::clone(&paste_dispatch_phase));
+    // No device event has been dispatched yet, so every selection event is
+    // sorted by this target.
+    state.target = target;
     let handle = queue.handle();
     let announced = dispatch_until(
         &connection,
@@ -1004,6 +1130,11 @@ pub(super) fn paste_session(
     }
 
     let paste_source = manager.create_data_source(&handle, SourceTag::Paste);
+    // A formatted replacement is offered first, so applications that read
+    // HTML choose it; plain text stays available to every other reader.
+    if html.is_some() {
+        paste_source.offer(HTML_TYPE.to_owned());
+    }
     for mime_type in TEXT_TYPES {
         paste_source.offer(mime_type.to_owned());
     }
@@ -1021,7 +1152,7 @@ pub(super) fn paste_session(
     if events.send(PasteEvent::MutationStarted).is_err() {
         return;
     }
-    device.set_selection(Some(&paste_source));
+    set_target_selection(&device, target, Some(&paste_source));
     let sync_acknowledged =
         sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline);
     let selection_state = selection_state_after_sync(
@@ -1161,10 +1292,10 @@ pub(super) fn paste_session(
                         }
                         break;
                     }
-                    let payload: &[u8] = if mime_type == SECRET_HINT_TYPE {
-                        b"secret"
-                    } else {
-                        text.as_bytes()
+                    let payload: &[u8] = match (&html, mime_type.as_str()) {
+                        (_, SECRET_HINT_TYPE) => b"secret",
+                        (Some(html), HTML_TYPE) => html.as_bytes(),
+                        _ => text.as_bytes(),
                     };
                     let mime_class = clipboard_mime_class(&mime_type);
                     tracing::trace!(
@@ -1562,20 +1693,45 @@ fn selected_offer_has_unsupported_representation(state: &State) -> bool {
 /// (HTML context, private URLs, SAVE_TARGETS, COMPOUND_TEXT) are dropped:
 /// they add no content beyond the text and HTML kept here.
 fn is_restorable_mime_type(mime_type: &str) -> bool {
-    mime_type == "text/html" || TEXT_TYPES.contains(&mime_type)
+    mime_type == "text/html"
+        || TEXT_TYPES.contains(&mime_type)
+        || FILE_LIST_TYPES.contains(&mime_type)
+}
+
+fn is_image_type(mime_type: &str) -> bool {
+    mime_type.starts_with("image/")
+}
+
+/// The representations a snapshot of an offer with `mime_types` saves, in
+/// offer order: text, HTML, file lists and every image format. Image
+/// formats are not interchangeable (an animated GIF or an SVG is more than
+/// its PNG rendering), so all of them are saved, or the snapshot fails and
+/// paste is refused unless clipboard loss is allowed.
+fn representations_to_save(mime_types: &[String]) -> Vec<&str> {
+    let mut saved: Vec<&str> = Vec::new();
+    for mime in mime_types {
+        let wanted = is_restorable_mime_type(mime) || is_image_type(mime);
+        if wanted && !saved.contains(&mime.as_str()) {
+            saved.push(mime);
+        }
+    }
+    saved
 }
 
 fn has_unsupported_representation(mime_types: &[String]) -> bool {
     mime_types.iter().any(|mime_type| {
-        !matches!(
-            mime_type.as_str(),
-            "text/html"
-                | "text/_moz_htmlcontext"
-                | "text/_moz_htmlinfo"
-                | "COMPOUND_TEXT"
-                | "text/x-moz-url-priv"
-                | "SAVE_TARGETS"
-        ) && !TEXT_TYPES.contains(&mime_type.as_str())
+        !is_image_type(mime_type)
+            && !FILE_LIST_TYPES.contains(&mime_type.as_str())
+            && !matches!(
+                mime_type.as_str(),
+                "text/html"
+                    | "text/_moz_htmlcontext"
+                    | "text/_moz_htmlinfo"
+                    | "COMPOUND_TEXT"
+                    | "text/x-moz-url-priv"
+                    | "SAVE_TARGETS"
+            )
+            && !TEXT_TYPES.contains(&mime_type.as_str())
     })
 }
 
@@ -1611,7 +1767,7 @@ fn restore(
         }
     }
     let Some(previous) = previous else {
-        device.set_selection(None);
+        set_target_selection(device, state.target, None);
         let restored = sync_offer_events(
             connection,
             queue,
@@ -1632,7 +1788,7 @@ fn restore(
     for (mime_type, _) in &previous {
         source.offer(mime_type.to_owned());
     }
-    device.set_selection(Some(&source));
+    set_target_selection(device, state.target, Some(&source));
     let confirmed = sync_offer_events(
         connection,
         queue,
@@ -1661,7 +1817,7 @@ fn restore(
                     };
                     let transfer = write_all_with_deadline(
                         fd,
-                        data.as_bytes(),
+                        &data[..],
                         Instant::now() + PASTE_WRITE_TIMEOUT,
                     );
                     if !matches!(transfer, ClipboardTransfer::Complete { .. }) {
@@ -1839,7 +1995,7 @@ fn receive_text(
     receive_representation(connection, offer, mime_type, deadline, max_bytes)
 }
 
-type ClipboardSnapshot = Vec<(String, zeroize::Zeroizing<String>)>;
+type ClipboardSnapshot = Vec<(String, zeroize::Zeroizing<Vec<u8>>)>;
 
 fn snapshot_selection(
     connection: &Connection,
@@ -1850,13 +2006,10 @@ fn snapshot_selection(
     let (_, metadata) = state.offers.iter().find(|(offer, _)| offer == selected)?;
     let mut snapshot = Vec::new();
     let mut remaining = MAX_RESTORE_BYTES;
-    for mime in &metadata.mime_types {
-        if !is_restorable_mime_type(mime) || snapshot.iter().any(|(name, _)| name == mime) {
-            continue;
-        }
-        let data = receive_representation(connection, selected, mime, deadline, remaining)?;
+    for mime in representations_to_save(&metadata.mime_types) {
+        let data = receive_bytes(connection, selected, mime, deadline, remaining)?;
         remaining -= data.len();
-        snapshot.push((mime.clone(), zeroize::Zeroizing::new(data)));
+        snapshot.push((mime.to_owned(), data));
     }
     (!snapshot.is_empty()).then_some(snapshot)
 }
@@ -1868,18 +2021,41 @@ fn receive_representation(
     deadline: Instant,
     max_bytes: usize,
 ) -> Option<String> {
+    let mut bytes = receive_bytes(connection, offer, mime_type, deadline, max_bytes)?;
+    String::from_utf8(std::mem::take(&mut *bytes)).ok()
+}
+
+fn receive_bytes(
+    connection: &Connection,
+    offer: &ExtDataControlOfferV1,
+    mime_type: &str,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     let (reader, writer) = std::io::pipe().ok()?;
     offer.receive(mime_type.to_owned(), std::os::fd::AsFd::as_fd(&writer));
     connection.flush().ok()?;
     // Only the clipboard owner may hold the write end, or EOF never comes.
     drop(writer);
-    read_until_eof(OwnedFd::from(reader), deadline, max_bytes)
+    read_bytes_until_eof(OwnedFd::from(reader), deadline, max_bytes)
 }
 
+#[cfg(test)]
 fn read_until_eof(fd: OwnedFd, deadline: Instant, max_bytes: usize) -> Option<String> {
+    let mut bytes = read_bytes_until_eof(fd, deadline, max_bytes)?;
+    String::from_utf8(std::mem::take(&mut *bytes)).ok()
+}
+
+/// Read a representation, never more than `max_bytes`. The bytes are
+/// wiped when dropped, including after a read that fails part-way.
+fn read_bytes_until_eof(
+    fd: OwnedFd,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
     rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK).ok()?;
     let mut file = std::fs::File::from(fd);
-    let mut bytes = Vec::new();
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
     let mut buffer = [0_u8; 8192];
     loop {
         if Instant::now() >= deadline {
@@ -1919,7 +2095,7 @@ fn read_until_eof(fd: OwnedFd, deadline: Instant, max_bytes: usize) -> Option<St
             Err(_) => return None,
         }
     }
-    String::from_utf8(bytes).ok()
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -2172,6 +2348,30 @@ mod tests {
     }
 
     #[test]
+    fn only_the_target_selection_is_followed() {
+        let mut state = State {
+            target: PasteSelection::Primary,
+            ..State::default()
+        };
+        // A clipboard change must not count as the primary selection, nor
+        // make a primary snapshot look stale.
+        state.selection_event(PasteSelection::Clipboard, None);
+        assert!(state.selection.is_none());
+        assert_eq!(state.selection_generation, 0);
+        state.selection_event(PasteSelection::Primary, None);
+        assert!(matches!(state.selection, Some(None)));
+        assert_eq!(state.selection_generation, 1);
+        state.selection_event(PasteSelection::Clipboard, None);
+        assert_eq!(state.selection_generation, 1);
+        // The default target is the clipboard.
+        let mut state = State::default();
+        state.selection_event(PasteSelection::Primary, None);
+        assert!(state.selection.is_none());
+        state.selection_event(PasteSelection::Clipboard, None);
+        assert!(matches!(state.selection, Some(None)));
+    }
+
+    #[test]
     fn password_manager_hint_marks_a_selection_sensitive() {
         assert!(has_sensitive_privacy_metadata(&[
             "text/plain;charset=utf-8".to_owned(),
@@ -2197,14 +2397,11 @@ mod tests {
     fn rich_and_non_text_clipboard_representations_block_temporary_replacement() {
         for types in [
             vec![
-                "text/plain;charset=utf-8".to_owned(),
-                "text/uri-list".to_owned(),
-            ],
-            vec!["image/png".to_owned()],
-            vec![
                 "text/plain".to_owned(),
                 "application/x-office-selection".to_owned(),
             ],
+            vec!["application/x-qt-image".to_owned()],
+            vec!["application/vnd.oasis.opendocument.text".to_owned()],
         ] {
             assert!(has_unsupported_representation(&types), "{types:?}");
         }
@@ -2213,6 +2410,60 @@ mod tests {
             "text/plain;charset=utf-8".to_owned(),
             "UTF8_STRING".to_owned(),
         ]));
+    }
+
+    #[test]
+    fn images_and_copied_files_are_saved_and_restored() {
+        let owned = |types: &[&str]| types.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        // Every image format is saved: a GIF's animation or an SVG's
+        // vectors are not in its PNG rendering.
+        let image = owned(&["image/png", "image/gif", "image/svg+xml", "text/plain"]);
+        assert!(!has_unsupported_representation(&image));
+        assert_eq!(
+            representations_to_save(&image),
+            ["image/png", "image/gif", "image/svg+xml", "text/plain"]
+        );
+        // Files copied in a file manager.
+        let files = owned(&[
+            "x-special/gnome-copied-files",
+            "text/uri-list",
+            "text/plain;charset=utf-8",
+            "text/plain;charset=utf-8",
+        ]);
+        assert!(!has_unsupported_representation(&files));
+        assert_eq!(
+            representations_to_save(&files),
+            [
+                "x-special/gnome-copied-files",
+                "text/uri-list",
+                "text/plain;charset=utf-8"
+            ]
+        );
+        // Unknown rich formats still block a restore-or-refuse paste.
+        assert!(has_unsupported_representation(&owned(&[
+            "image/png",
+            "application/x-office-drawing"
+        ])));
+    }
+
+    #[test]
+    fn representations_are_read_as_bytes_within_the_limit() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let png_header = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00];
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&png_header).unwrap();
+        drop(writer);
+        let read = read_bytes_until_eof(reader.into(), deadline, 64).unwrap();
+        assert_eq!(&read[..], &png_header);
+        // Not UTF-8: the text reader refuses what the byte reader keeps.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&png_header).unwrap();
+        drop(writer);
+        assert_eq!(read_until_eof(reader.into(), deadline, 64), None);
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(&png_header).unwrap();
+        drop(writer);
+        assert!(read_bytes_until_eof(reader.into(), deadline, 9).is_none());
     }
 
     #[test]

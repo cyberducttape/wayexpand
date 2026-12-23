@@ -1527,6 +1527,7 @@ fn engine_rejects_manually_constructed_invalid_config() {
             id: crate::ExpansionConfig::new_id(),
             trigger: String::new(),
             replacement: "value".into(),
+            html: None,
             delivery: crate::ExpansionDelivery::Insert,
             description: String::new(),
             tags: Vec::new(),
@@ -8410,4 +8411,262 @@ fn regex_triggers_in_switched_off_groups_do_not_expand() {
     assert!(type_text(&mut engine, ":n1").is_empty());
     let mut engine = ExpansionEngine::new(library("")).unwrap();
     assert_eq!(type_text(&mut engine, ":n2")[0].insert, "#2");
+}
+
+struct RichInjector {
+    calls: Vec<String>,
+    pastes: bool,
+}
+
+impl crate::TextInjector for RichInjector {
+    fn name(&self) -> &'static str {
+        "rich-test"
+    }
+
+    fn capabilities(&self) -> crate::InjectorCapabilities {
+        crate::InjectorCapabilities {
+            insertion_mode: "test",
+            full_unicode: true,
+            max_text_chars: 8,
+            ..crate::InjectorCapabilities::default()
+        }
+    }
+
+    fn preflight_rich(&mut self, text: &str, html: &str) -> Result<bool, crate::InjectorError> {
+        self.calls.push(format!("preflight_rich:{text}|{html}"));
+        Ok(self.pastes)
+    }
+
+    fn replace_rich(
+        &mut self,
+        trigger: &str,
+        text: &str,
+        html: &str,
+        _class: crate::ClipboardContentClass,
+    ) -> Result<(), crate::InjectorError> {
+        self.calls.push(format!("rich:{trigger}|{text}|{html}"));
+        Ok(())
+    }
+
+    fn erase(&mut self, trigger: &str) -> Result<(), crate::InjectorError> {
+        self.calls.push(format!("erase:{trigger}"));
+        Ok(())
+    }
+
+    fn insert(&mut self, text: &str) -> Result<(), crate::InjectorError> {
+        self.calls.push(format!("insert:{text}"));
+        Ok(())
+    }
+}
+
+const RICH_CONFIG: &str = r#"[[expansion]]
+trigger = ";sig"
+replacement = "Best regards, Sam"
+html = "<p>Best <b>regards</b>, Sam</p>"
+match_mode = "word-boundary"
+"#;
+
+#[test]
+fn formatted_snippets_hand_both_versions_to_the_injector() {
+    let mut engine = ExpansionEngine::new(Config::parse(RICH_CONFIG).unwrap()).unwrap();
+    let result = engine
+        .process(InputEvent::Text(";sig.".into()))
+        .pop()
+        .unwrap();
+    assert_eq!(result.insert.as_str(), "Best regards, Sam");
+    assert_eq!(
+        result.insert.html(),
+        Some("<p>Best <b>regards</b>, Sam</p>")
+    );
+    // The paste route takes it whole: longer than the typing limit of 8,
+    // and the carried terminator follows in both versions.
+    let mut injector = RichInjector {
+        calls: Vec::new(),
+        pastes: true,
+    };
+    assert!(ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
+    assert_eq!(
+        injector.calls,
+        [
+            "preflight_rich:Best regards, Sam.|<p>Best <b>regards</b>, Sam</p>",
+            "rich:;sig.|Best regards, Sam.|<p>Best <b>regards</b>, Sam</p>.",
+        ]
+    );
+    // An injector that will not paste is held to its typing limits.
+    let mut injector = RichInjector {
+        calls: Vec::new(),
+        pastes: false,
+    };
+    assert!(!ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
+    // One that knows nothing of formatting delivers the plain text, under
+    // the same limits as a plain snippet (8 characters by default).
+    let mut injector = RecordingInjector { calls: Vec::new() };
+    assert!(!ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
+    assert!(injector.calls.is_empty());
+    let short = "[[expansion]]\ntrigger = \";b\"\nreplacement = \"bold\"\nhtml = \"<b>bold</b>\"\n";
+    let mut engine = ExpansionEngine::new(Config::parse(short).unwrap()).unwrap();
+    let result = engine.process(InputEvent::Text(";b".into())).pop().unwrap();
+    let mut injector = RecordingInjector { calls: Vec::new() };
+    let outcome = ExpansionEngine::apply(&mut injector, &result);
+    assert!(outcome.is_output_acknowledged(), "{outcome:?}");
+    assert_eq!(injector.calls, ["erase:;b", "insert:bold"]);
+}
+
+#[test]
+fn characters_after_a_formatted_snippet_are_escaped_into_its_html() {
+    let mut engine = ExpansionEngine::new(Config::parse(RICH_CONFIG).unwrap()).unwrap();
+    let mut result = engine.process(InputEvent::Text(";sig\n".into())).pop();
+    // Enter never completes a trigger on main after #412; use '<' instead
+    // when it is not returned.
+    if result.is_none() {
+        result = engine.process(InputEvent::Text(";sig<".into())).pop();
+    }
+    let mut result = result.unwrap();
+    result.fold_typed_suffix('&');
+    let mut injector = RichInjector {
+        calls: Vec::new(),
+        pastes: true,
+    };
+    assert!(ExpansionEngine::apply(&mut injector, &result).is_output_acknowledged());
+    let rich = injector.calls.last().unwrap();
+    let html = rich.rsplit('|').next().unwrap();
+    assert!(
+        html == "<p>Best <b>regards</b>, Sam</p>&amp;<br>"
+            || html == "<p>Best <b>regards</b>, Sam</p>&amp;&lt;",
+        "{html}"
+    );
+}
+
+#[test]
+fn formatted_snippets_must_be_static() {
+    for (extra, reason) in [
+        ("html = \"\"", "it is empty"),
+        (
+            "html = \"<b>{{date}}</b>\"",
+            "formatted snippets cannot use templates in html or replacement",
+        ),
+        (
+            "html = \"<b>x</b>\"\npropagate_case = true",
+            "formatted snippets do not support propagate_case",
+        ),
+        (
+            "html = \"<b>x</b>\"\n[expansion.command]\nprogram = \"/bin/true\"",
+            "formatted snippets cannot run commands",
+        ),
+    ] {
+        let source = format!("[[expansion]]\ntrigger = \";x\"\nreplacement = \"x\"\n{extra}\n");
+        match Config::parse(&source).and_then(|config| config.validate()) {
+            Err(ConfigError::InvalidHtml { reason: got, .. }) => {
+                assert_eq!(got, reason, "{source}")
+            }
+            other => panic!("{source}: {other:?}"),
+        }
+    }
+    let templated =
+        "[[expansion]]\ntrigger = \";x\"\nreplacement = \"{{date}}\"\nhtml = \"<b>x</b>\"\n";
+    assert!(matches!(
+        Config::parse(templated).and_then(|config| config.validate()),
+        Err(ConfigError::InvalidHtml { .. })
+    ));
+}
+
+#[test]
+fn delivered_enter_and_tab_never_complete_a_trigger() {
+    let config = Config::parse(
+        "[[expansion]]\ntrigger = \":sig\"\nreplacement = \"signature\"\nmatch_mode = \"word-boundary\"\n\
+         [[expansion]]\ntrigger = \":a\"\nreplacement = \"alpha\"\n[[expansion]]\ntrigger = \":ab\"\nreplacement = \"alphabet\"",
+    )
+    .unwrap();
+    // Every live source has already delivered the key: a terminal ran the
+    // line or Tab moved on, so the trigger stays as typed.
+    for key in ['\n', '\r', '\t'] {
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        assert!(engine.process(InputEvent::Text(":sig".into())).is_empty());
+        assert!(
+            engine.process(InputEvent::Delimiter(key)).is_empty(),
+            "{key:?} completed a word-boundary trigger"
+        );
+        // An immediate trigger waiting for a longer one is not completed
+        // by it either.
+        assert!(engine.process(InputEvent::Text(":a".into())).is_empty());
+        assert!(
+            engine.process(InputEvent::Delimiter(key)).is_empty(),
+            "{key:?} completed a waiting trigger"
+        );
+        // Typing goes on normally afterwards.
+        let result = engine
+            .process(InputEvent::Text(":sig ".into()))
+            .pop()
+            .unwrap();
+        assert_eq!(result.insert, "signature");
+    }
+    // Space and punctuation still complete it and are typed again.
+    let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+    let result = engine
+        .process(InputEvent::Text(":sig.".into()))
+        .pop()
+        .unwrap();
+    assert_eq!(result.reinsert_after, Some('.'));
+    // A source that withholds the key from the application may let it
+    // complete the trigger.
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    engine.set_reinsert_terminators(false);
+    let result = engine
+        .process(InputEvent::Text(":sig\n".into()))
+        .pop()
+        .unwrap();
+    assert_eq!(result.insert, "signature");
+}
+
+#[test]
+fn delivered_enter_and_tab_complete_no_trigger_in_any_match_mode() {
+    let config = Config::parse(
+        r#"[[expansion]]
+trigger = ':test\s'
+match_mode = "regex"
+replacement = "expanded"
+
+[[expansion]]
+trigger = ':nl\n'
+match_mode = "regex"
+replacement = "newline"
+
+[[expansion]]
+trigger = ":sig"
+replacement = "signature"
+match_mode = "word-boundary"
+"#,
+    )
+    .unwrap();
+    for key in ['\n', '\r', '\t'] {
+        // Immediate processing.
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        for typed in [":test", ":nl", ":sig"] {
+            assert!(engine.process(InputEvent::Text(typed.into())).is_empty());
+            assert!(
+                engine.process(InputEvent::Delimiter(key)).is_empty(),
+                "{key:?} completed {typed}"
+            );
+        }
+        // Deferred processing, and the key inside a longer text event.
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        for typed in [":test", ":nl", ":sig"] {
+            assert!(engine
+                .process_deferred(InputEvent::Text(format!("{typed}{key}")))
+                .is_empty());
+        }
+        // A space still completes the regex, and typing continues.
+        let result = engine
+            .process(InputEvent::Text(":test ".into()))
+            .pop()
+            .unwrap();
+        assert_eq!(result.insert, "expanded");
+        // A source that withholds the key lets the same regex fire, so the
+        // refusals above are the delivery rule, not a pattern mismatch.
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        engine.set_reinsert_terminators(false);
+        let fired = engine.process(InputEvent::Text(format!(":test{key}")));
+        assert_eq!(fired.len(), 1, "{key:?}");
+        assert_eq!(fired[0].insert, "expanded");
+    }
 }

@@ -85,6 +85,8 @@ pub enum ConfigError {
     InvalidOutputFile { index: usize, reason: &'static str },
     #[error("expansion {index} has an invalid regex trigger: {reason}")]
     InvalidRegexTrigger { index: usize, reason: &'static str },
+    #[error("expansion {index} has invalid html: {reason}")]
+    InvalidHtml { index: usize, reason: &'static str },
     #[error("too many regex triggers: {count} (maximum {maximum})")]
     TooManyRegexTriggers { count: usize, maximum: usize },
     #[error("expansion {index} has an invalid command: {reason}")]
@@ -242,6 +244,9 @@ impl ConfigError {
             }
             Self::InvalidRegexTrigger { index, reason } => {
                 format!("expansion {index} has an invalid regex trigger: {reason}")
+            }
+            Self::InvalidHtml { index, reason } => {
+                format!("expansion {index} has invalid html: {reason}")
             }
             Self::TooManyRegexTriggers { count, maximum } => {
                 format!("too many regex triggers: {count} (maximum {maximum})")

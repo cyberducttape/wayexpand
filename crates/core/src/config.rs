@@ -463,6 +463,14 @@ pub struct Settings {
     /// This can execute shell lines or trigger completion; disabled by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub terminal_paste_allow_multiline_typing: bool,
+    /// Which selection terminal paste uses. `clipboard` (the default) puts
+    /// the replacement on the clipboard and presses Ctrl+Shift+V. `primary`
+    /// uses the primary selection and Shift+Insert, for terminals that paste
+    /// the primary selection with that key (xterm, urxvt, foot); the
+    /// clipboard is then never touched. Applies only to `terminal_apps`;
+    /// other apps always use the clipboard. Omitted when `clipboard`.
+    #[serde(default, skip_serializing_if = "PasteSelection::is_clipboard")]
+    pub terminal_paste_selection: PasteSelection,
     /// Show a desktop notification when the typing route refuses a snippet
     /// it cannot type here (too long, a character the layout lacks, a cursor
     /// move it cannot make). The notification names only the reason, never
@@ -484,6 +492,30 @@ pub struct Settings {
     /// `enabled` state but do not expand. Omitted when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled_groups: Vec<String>,
+}
+
+/// The selection terminal paste puts a replacement on, and with it the
+/// paste key: the clipboard with Ctrl+Shift+V, or the primary selection
+/// with Shift+Insert.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PasteSelection {
+    #[default]
+    Clipboard,
+    Primary,
+}
+
+impl PasteSelection {
+    fn is_clipboard(&self) -> bool {
+        *self == Self::Clipboard
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Clipboard => "clipboard",
+            Self::Primary => "primary",
+        }
+    }
 }
 
 /// When replacements in terminal apps are pasted rather than typed.
@@ -685,6 +717,7 @@ impl Default for Settings {
             terminal_paste: TerminalPaste::Off,
             terminal_paste_allow_clipboard_loss: false,
             terminal_paste_allow_multiline_typing: false,
+            terminal_paste_selection: PasteSelection::Clipboard,
             refusal_notifications: true,
             ibus_terminal_preedit: false,
             disabled_groups: Vec::new(),
@@ -814,6 +847,14 @@ pub struct ExpansionConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     pub replacement: String,
+    /// Formatted version of `replacement`, as HTML. Where WayExpand can
+    /// paste (a compositor with `ext-data-control-v1`, through the daemon's
+    /// output route), an application that is not a terminal receives this
+    /// through the clipboard and Ctrl+V, with `replacement` offered beside it
+    /// as plain text; everywhere else `replacement` is typed. Both must be
+    /// static text: no templates, commands, forms or case propagation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
     /// How this entry is delivered. `generate_only` entries are available to
     /// `wayexpand new` for reviewed file/stdout generation, but are never
     /// considered by the passive keyboard matcher.
@@ -1118,6 +1159,8 @@ pub(crate) struct CompiledExpansionMetadata {
     pub(crate) replacement: Arc<str>,
     pub(crate) command: Option<Arc<CommandConfig>>,
     pub(crate) template_dependencies: crate::TemplateDependencyMetadata,
+    /// The snippet's formatted version, shared with every result it yields.
+    pub(crate) html: Option<Arc<zeroize::Zeroizing<String>>>,
 }
 
 pub(crate) struct ValidatedMetadata {

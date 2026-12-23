@@ -4,6 +4,46 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Formatted (rich-text) snippets: a snippet's new `html` field holds a
+  formatted version of its `replacement`. Where the daemon can paste (a
+  compositor with `ext-data-control-v1`: KDE Plasma, Sway, Hyprland, niri,
+  COSMIC, labwc, Wayfire), apps that are not listed terminals receive it
+  through the clipboard and Ctrl+V, with the plain text offered beside it,
+  and the previous clipboard is restored. Elsewhere, including GNOME and the
+  IBus engine, the plain `replacement` is typed as before. Formatted snippets
+  must be static text.
+- Paste mode now keeps an image or copied files on the clipboard. Previously
+  it refused to paste, and typed or refused the replacement instead, whenever
+  the clipboard held anything but text or HTML. Images (every format the
+  owner offers) and file-manager file lists are now saved and restored like
+  text, up to 16 MiB in all. A selection that cannot be saved completely
+  (too large, too slow to read, or another rich format) is still refused
+  unless `terminal_paste_allow_clipboard_loss` is set.
+- Terminal paste can use the primary selection: with
+  `terminal_paste_selection = "primary"`, a replacement in `terminal_apps`
+  goes on the primary selection and Shift+Insert is pressed, for terminals
+  such as xterm, urxvt and foot that paste it with that key. The clipboard is
+  then left alone; the previous primary selection is snapshotted and restored
+  like the clipboard. Other apps keep the clipboard and Ctrl+V. The default
+  is unchanged. Status gains `terminal_paste_shortcut` (status schema 47),
+  naming the key paste uses for the focused window (`ctrl_shift_v`,
+  `shift_insert`, `ctrl_v` or `none`), and `wayexpand why` names
+  primary-selection paste.
+- Clipboard reading, temporary paste and clipboard restoration now use the
+  same Wayland seat as capture and output (`WAYEXPAND_SEAT`, or the shared
+  automatic choice) instead of the first seat the compositor advertises.
+  With several seats and no clear choice, the clipboard is not used.
+- Sway: a keymap change reported for one keyboard no longer makes WayExpand
+  trust keymaps that two other keyboards disagree about. Only the entry for
+  the changed keyboard's layout names is reconsidered, it is withheld until
+  its new keymap arrives, and an existing disagreement between keyboards is
+  kept.
+- Enter and Tab no longer complete a waiting trigger (a word-boundary
+  trigger, or an immediate one waiting for a longer trigger). Every capture
+  route has already delivered those keys by then, so a terminal had run
+  the line, a chat had sent the message, or Tab had moved focus before
+  WayExpand erased anything. The trigger now stays as typed; Space and
+  punctuation complete triggers as before. `wayexpand why` says so.
 - The daemon now uses the systemd service watchdog. Once its main loop
   starts, it turns the watchdog on (30 s) and reports progress from each
   pass of that loop, so a daemon whose loop is stuck is aborted and
@@ -39,6 +79,22 @@ All notable changes to WayExpand are documented here.
   includes separated by a tab are followed. Edits are serialized with a
   lock, a file another program changed meanwhile is never overwritten, and
   a rollback leaves alone any file changed after WayExpand wrote it.
+- Terminal paste can use the primary selection: with
+  `terminal_paste_selection = "primary"`, a replacement in `terminal_apps`
+  goes on the primary selection and Shift+Insert is pressed, for terminals
+  such as xterm, urxvt and foot that paste it with that key. The clipboard is
+  then left alone; the previous primary selection is snapshotted and restored
+  like the clipboard. Other apps keep the clipboard and Ctrl+V. The default
+  is unchanged. Status gains `terminal_paste_shortcut` (status schema 47),
+  naming the key paste uses for the focused window (`ctrl_shift_v`,
+  `shift_insert`, `ctrl_v` or `none`), and `wayexpand why` names
+  primary-selection paste.
+- Enter and Tab no longer complete a waiting trigger (a word-boundary
+  trigger, or an immediate one waiting for a longer trigger). Every capture
+  route has already delivered those keys by then, so a terminal had run
+  the line, a chat had sent the message, or Tab had moved focus before
+  WayExpand erased anything. The trigger now stays as typed; Space and
+  punctuation complete triggers as before. `wayexpand why` says so.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those
