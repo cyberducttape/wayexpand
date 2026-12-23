@@ -63,6 +63,10 @@ All notable changes to WayExpand are documented here.
   text, up to 16 MiB in all. A selection that cannot be saved completely
   (too large, too slow to read, or another rich format) is still refused
   unless `terminal_paste_allow_clipboard_loss` is set.
+- Clipboard reading, temporary paste and clipboard restoration now use the
+  same Wayland seat as capture and output (`WAYEXPAND_SEAT`, or the shared
+  automatic choice) instead of the first seat the compositor advertises.
+  With several seats and no clear choice, the clipboard is not used.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those

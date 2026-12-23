@@ -37,6 +37,8 @@ const TEXT_TYPES: [&str; 5] = [
     "TEXT",
 ];
 const MAX_OFFERS: usize = 16;
+/// Seats bound while choosing one; a session has very few.
+const MAX_SEATS: usize = 16;
 const MAX_TYPES_PER_OFFER: usize = 64;
 
 pub(super) enum NativeRead {
@@ -48,7 +50,9 @@ pub(super) enum NativeRead {
 
 #[derive(Default)]
 struct State {
-    seat: Option<(u32, u32)>,
+    /// Every advertised seat, bound to learn its name and capabilities, so
+    /// clipboard access uses the same seat as capture and output.
+    seats: Vec<ClipboardSeat>,
     manager: Option<(u32, u32)>,
     next_sync_generation: u64,
     waiting_sync_generation: Option<u64>,
@@ -69,6 +73,13 @@ struct State {
     /// `selection_generation` follow only this one; the other's offers are
     /// destroyed as they are announced.
     target: PasteSelection,
+}
+
+struct ClipboardSeat {
+    global: u32,
+    proxy: wl_seat::WlSeat,
+    name: Option<String>,
+    has_keyboard: bool,
 }
 
 #[derive(Default)]
@@ -105,11 +116,11 @@ enum SourceEvent {
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
     fn event(
         state: &mut Self,
-        _: &wl_registry::WlRegistry,
+        registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        handle: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
             name,
@@ -118,7 +129,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         } = event
         {
             match interface.as_str() {
-                "wl_seat" if state.seat.is_none() => state.seat = Some((name, version)),
+                "wl_seat" if state.seats.len() < MAX_SEATS => {
+                    // Version 2 reports the seat's name.
+                    let proxy = registry.bind(name, version.min(2), handle, name);
+                    state.seats.push(ClipboardSeat {
+                        global: name,
+                        proxy,
+                        name: None,
+                        has_keyboard: false,
+                    });
+                }
                 "ext_data_control_manager_v1" => state.manager = Some((name, version)),
                 _ => {}
             }
@@ -141,16 +161,66 @@ impl Dispatch<wl_callback::WlCallback, u64> for State {
     }
 }
 
-impl Dispatch<wl_seat::WlSeat, ()> for State {
+impl Dispatch<wl_seat::WlSeat, u32> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &wl_seat::WlSeat,
-        _: wl_seat::Event,
-        _: &(),
+        event: wl_seat::Event,
+        global: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let Some(seat) = state.seats.iter_mut().find(|seat| seat.global == *global) else {
+            return;
+        };
+        match event {
+            wl_seat::Event::Name { name } => seat.name = Some(name),
+            wl_seat::Event::Capabilities { capabilities } => {
+                seat.has_keyboard = capabilities
+                    .into_result()
+                    .is_ok_and(|capabilities| capabilities.contains(wl_seat::Capability::Keyboard));
+            }
+            _ => {}
+        }
     }
+}
+
+/// The seat capture and output use (`WAYEXPAND_SEAT`, or the one shared
+/// choice made by `select_wayland_seat`), once the seats' names and
+/// capabilities have arrived. Never the first advertised seat by default.
+fn select_seat(
+    connection: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    deadline: Instant,
+) -> Result<wl_seat::WlSeat, &'static str> {
+    if state.seats.is_empty() {
+        return Err(NO_DATA_CONTROL);
+    }
+    // The globals were bound during the first round trip; their name and
+    // capability events follow in the next.
+    if !sync_offer_events(connection, queue, state, deadline) {
+        return Err("the compositor did not describe its seats");
+    }
+    let candidates: Vec<_> = state
+        .seats
+        .iter()
+        .map(|seat| wayexpand_core::WaylandSeatCandidate {
+            name: seat.name.as_deref(),
+            has_keyboard: seat.has_keyboard,
+        })
+        .collect();
+    let preferred = std::env::var("WAYEXPAND_SEAT").ok();
+    let index = wayexpand_core::select_wayland_seat(&candidates, preferred.as_deref()).map_err(
+        |error| match error {
+            wayexpand_core::WaylandSeatSelectionError::NoSeats => NO_DATA_CONTROL,
+            wayexpand_core::WaylandSeatSelectionError::PreferredSeatUnavailable => {
+                "the configured Wayland seat (WAYEXPAND_SEAT) is unavailable for the clipboard"
+            }
+            _ => "several Wayland seats could own the clipboard; configure WAYEXPAND_SEAT",
+        },
+    )?;
+    Ok(state.seats[index].proxy.clone())
 }
 
 impl Dispatch<ExtDataControlManagerV1, ()> for State {
@@ -439,11 +509,12 @@ pub(super) fn read(deadline: Instant, max_bytes: usize) -> NativeRead {
     if !sync_offer_events(&connection, &mut queue, &mut state, deadline) {
         return NativeRead::Unsupported;
     }
-    let (Some((seat_name, seat_version)), Some((manager_name, _))) = (state.seat, state.manager)
-    else {
+    let Some((manager_name, _)) = state.manager else {
         return NativeRead::Unsupported;
     };
-    let seat: wl_seat::WlSeat = registry.bind(seat_name, seat_version.min(1), &handle, ());
+    let Ok(seat) = select_seat(&connection, &mut queue, &mut state, deadline) else {
+        return NativeRead::Unsupported;
+    };
     let manager: ExtDataControlManagerV1 = registry.bind(manager_name, 1, &handle, ());
     let device = manager.get_data_device(&seat, &handle, ());
     // The compositor announces the current selection right after the device
@@ -744,12 +815,10 @@ impl DataDevice {
         if !sync_offer_events(&connection, &mut queue, &mut state, deadline) {
             return Err("the compositor did not answer");
         }
-        let (Some((seat_name, seat_version)), Some((manager_name, _))) =
-            (state.seat, state.manager)
-        else {
+        let Some((manager_name, _)) = state.manager else {
             return Err(NO_DATA_CONTROL);
         };
-        let seat: wl_seat::WlSeat = registry.bind(seat_name, seat_version.min(1), &handle, ());
+        let seat = select_seat(&connection, &mut queue, &mut state, deadline)?;
         let manager: ExtDataControlManagerV1 = registry.bind(manager_name, 1, &handle, ());
         let device = manager.get_data_device(&seat, &handle, ());
         Ok(Self {
