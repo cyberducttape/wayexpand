@@ -542,11 +542,11 @@ daemon_sees() {
     fi
 }
 
-# Keyboard grabs the input method has received a keymap for. Each
-# activation creates a grab; until its keymap arrives, keys go straight to
-# the focused client and bypass capture.
+# Keyboard grabs the input method has requested and flushed to the
+# compositor, one per activation. Keys typed before a new activation's grab
+# go straight to the focused client and bypass capture.
 input_method_grabs() {
-    grabs=$(grep -c 'input_method_grab_ready' "$case_dir/daemon.log" 2>/dev/null) || true
+    grabs=$(grep -c 'input_method_grab_requested' "$case_dir/daemon.log" 2>/dev/null) || true
     printf '%s\n' "${grabs:-0}"
 }
 
