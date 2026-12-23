@@ -6922,3 +6922,33 @@ fn a_formatted_snippet_keeps_its_html_through_the_editor() {
     edited.html.clear();
     assert_eq!(edited.to_expansion("id".into()).unwrap().html, None);
 }
+
+#[test]
+fn a_saved_but_unloaded_picker_shortcut_is_not_reported_as_working() {
+    use crate::app::setup::{picker_shortcut_outcome, PickerShortcutOutcome};
+    assert_eq!(
+        picker_shortcut_outcome(
+            r#"{"desktop":"Hyprland","shortcut":"Ctrl+Alt+Space","state":"active","reason":null}"#
+        ),
+        PickerShortcutOutcome::Working
+    );
+    assert_eq!(
+        picker_shortcut_outcome(r#"{"desktop":"GNOME","state":"registered","reason":null}"#),
+        PickerShortcutOutcome::Working
+    );
+    assert_eq!(
+        picker_shortcut_outcome(
+            "warning line\n{\"state\":\"saved_pending_reload\",\"reason\":\"`swaymsg reload` failed\"}\n"
+        ),
+        PickerShortcutOutcome::PendingReload("`swaymsg reload` failed".into())
+    );
+    assert_eq!(
+        picker_shortcut_outcome(r#"{"state":"saved_unverified","reason":"niri"}"#),
+        PickerShortcutOutcome::Unverified("niri".into())
+    );
+    // Output from an older CLI without --json is not taken as confirmation.
+    assert!(matches!(
+        picker_shortcut_outcome("Quick Picker shortcut set to Ctrl+Alt+Space on Sway."),
+        PickerShortcutOutcome::Unverified(_)
+    ));
+}
