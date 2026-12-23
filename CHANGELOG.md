@@ -4,6 +4,12 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Enter and Tab no longer complete a waiting trigger (a word-boundary
+  trigger, or an immediate one waiting for a longer trigger). Every capture
+  route has already delivered those keys by then, so a terminal had run
+  the line, a chat had sent the message, or Tab had moved focus before
+  WayExpand erased anything. The trigger now stays as typed; Space and
+  punctuation complete triggers as before. `wayexpand why` says so.
 - The daemon now uses the systemd service watchdog. Once its main loop
   starts, it turns the watchdog on (30 s) and reports progress from each
   pass of that loop, so a daemon whose loop is stuck is aborted and
