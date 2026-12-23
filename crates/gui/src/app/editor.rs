@@ -118,7 +118,7 @@ impl GuiApp {
             || draft.category != expansion.category
             || draft.group.trim() != expansion.group
             || draft.replacement != expansion.replacement
-            || draft.html.trim() != expansion.html.as_deref().unwrap_or_default()
+            || draft.committed_html() != expansion.html.as_deref()
             || draft.committed_tags() != expansion.tags
             || draft.committed_app_filter() != expansion.app_filter
             || draft.enabled != expansion.enabled

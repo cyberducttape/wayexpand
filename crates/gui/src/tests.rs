@@ -6952,3 +6952,31 @@ fn a_saved_but_unloaded_picker_shortcut_is_not_reported_as_working() {
         PickerShortcutOutcome::Unverified(_)
     ));
 }
+
+#[test]
+fn the_dirty_check_compares_html_exactly_as_a_save_would_write_it() {
+    let path = std::env::temp_dir().join(format!(
+        "wayexpand-gui-html-dirty-{}.toml",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&path);
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    let mut expansion = draft().to_expansion(ExpansionConfig::new_id()).unwrap();
+    expansion.command = None;
+    expansion.trigger = ";sig".into();
+    expansion.replacement = "Best regards".into();
+    expansion.html = Some("<b>Best</b> regards\n".into());
+    app.config.expansion = vec![expansion];
+    app.select(0);
+    // Surrounding whitespace is saved as typed, so an untouched draft of a
+    // snippet that has some is not "modified".
+    assert!(!app.draft_is_dirty());
+    // And removing it is a real edit that a save would write.
+    app.draft.as_mut().unwrap().html = "<b>Best</b> regards".into();
+    assert!(app.draft_is_dirty());
+    // A blank field saves as no formatted version at all.
+    app.config.expansion[0].html = None;
+    app.draft.as_mut().unwrap().html = "  \n".into();
+    assert!(!app.draft_is_dirty());
+    let _ = fs::remove_file(path);
+}
