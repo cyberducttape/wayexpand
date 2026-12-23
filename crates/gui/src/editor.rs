@@ -63,6 +63,14 @@ impl Draft {
             || !self.html.trim().is_empty()
     }
 
+    /// The formatted version a save writes: the HTML exactly as typed, or
+    /// none when it is blank. The dirty check compares the same value, so a
+    /// saved snippet with surrounding whitespace is not reported as changed
+    /// and a whitespace-only edit is.
+    pub(crate) fn committed_html(&self) -> Option<&str> {
+        (!self.html.trim().is_empty()).then_some(self.html.as_str())
+    }
+
     pub(crate) fn from_expansion(expansion: &ExpansionConfig) -> Self {
         let (
             command_enabled,
@@ -152,7 +160,7 @@ impl Draft {
             id,
             trigger: self.trigger.clone(),
             replacement: self.replacement.clone(),
-            html: (!self.html.trim().is_empty()).then(|| self.html.clone()),
+            html: self.committed_html().map(str::to_owned),
             delivery: self.delivery,
             description: self.description.clone(),
             tags: self.committed_tags(),
