@@ -48,6 +48,7 @@ fn key_code(name: &str) -> Option<u32> {
         "Right" => 106,
         "End" => 107,
         "Delete" => 111,
+        "Insert" => 110,
         "v" | "V" => 47,
         _ => return None,
     })
