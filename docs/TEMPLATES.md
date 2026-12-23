@@ -350,10 +350,15 @@ snippet through the clipboard and Ctrl+V, with `html` and `replacement` offered 
 one it understands. The previous clipboard is restored afterwards, under the
 same rules as terminal paste. This happens whatever `terminal_paste` says.
 
-Pasting needs the daemon's own output route on a compositor with
-`ext-data-control-v1` (KDE Plasma, Sway, Hyprland, niri, COSMIC, labwc,
-Wayfire). Everywhere else, including GNOME and the IBus engine, the plain
-`replacement` is typed exactly as for any other snippet. Listed terminals,
+Pasting needs both a compositor with `ext-data-control-v1` (KDE Plasma,
+Sway, Hyprland, niri, COSMIC, labwc, Wayfire) and an output route that can
+press the paste shortcut: libei output (KDE Plasma's usual route) or uinput
+output. The input-method route that Sway, Hyprland and the other wlroots
+compositors use by default, the wlroots virtual keyboard, GNOME and the IBus
+engine type or commit text only, so there the plain `replacement` is typed
+exactly as for any other snippet. `wayexpand status --json` shows which
+applies: `formatted_paste_route` for the route, `formatted_paste_shortcut`
+for the focused window, and `last_delivery_method` for the last replacement. Listed terminals,
 and windows whose application is unknown, always get `replacement`. The GUI
 editor shows the formatted version under the advanced options.
 

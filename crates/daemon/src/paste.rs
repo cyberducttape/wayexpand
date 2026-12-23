@@ -250,6 +250,73 @@ static LAST_STAGE: AtomicU8 = AtomicU8::new(0);
 /// content-free enum so a refusal can be diagnosed without logging the
 /// trigger, replacement, clipboard data, or backend error text.
 static LAST_FAILURE: AtomicU8 = AtomicU8::new(0);
+/// How the most recent replacement was sent: the method in the low two
+/// bits (`DELIVERY_*`), the paste shortcut above them (`SHORTCUT_*`).
+/// Content-free, and set only by [`PasteInjector`].
+static LAST_DELIVERY: AtomicU8 = AtomicU8::new(DELIVERY_NONE);
+const DELIVERY_NONE: u8 = 0;
+const DELIVERY_KEY_SEQUENCE: u8 = 1;
+const DELIVERY_CLIPBOARD_TEXT: u8 = 2;
+const DELIVERY_CLIPBOARD_HTML: u8 = 3;
+const SHORTCUT_NONE: u8 = 0;
+const SHORTCUT_CTRL_V: u8 = 1;
+const SHORTCUT_CTRL_SHIFT_V: u8 = 2;
+const SHORTCUT_SHIFT_INSERT: u8 = 3;
+
+fn record_delivery(method: u8, shortcut: u8) {
+    LAST_DELIVERY.store(method | shortcut << 2, Ordering::Relaxed);
+}
+
+/// The replacement is being typed key by key.
+fn record_key_sequence() {
+    record_delivery(DELIVERY_KEY_SEQUENCE, SHORTCUT_NONE);
+}
+
+/// Whether the output backend `backend` (its status name) runs a
+/// [`PasteInjector`], so it can paste at all, formatted snippets included.
+/// The wlroots virtual keyboard, the input method and IBus type or commit
+/// text only, so a formatted snippet arrives there as its plain text.
+pub(crate) fn route_pastes(backend: &str) -> bool {
+    matches!(backend, "libei" | "uinput")
+}
+
+/// Content-free name of the shortcut a formatted snippet would be pasted
+/// with in the focused window on `backend`: `ctrl_v`, or `none` when it
+/// would be typed as plain text. Unlike `terminal_paste_shortcut`, this
+/// does not depend on `terminal_paste`: formatted snippets are pasted into
+/// any identified application that is not a listed terminal.
+pub(crate) fn formatted_paste_shortcut(backend: &str) -> &'static str {
+    let policy = focused_policy();
+    if route_pastes(backend) && policy.known_app && !policy.terminal {
+        "ctrl_v"
+    } else {
+        "none"
+    }
+}
+
+/// How the most recent replacement was sent on `backend`: method
+/// (`none`, `key_sequence`, `clipboard_text`, `clipboard_html`, or
+/// `not_tracked` on a route that cannot paste) and paste shortcut
+/// (`none`, `ctrl_v`, `ctrl_shift_v`, `shift_insert`).
+pub(crate) fn last_delivery(backend: &str) -> (&'static str, &'static str) {
+    if !route_pastes(backend) {
+        return ("not_tracked", "none");
+    }
+    let value = LAST_DELIVERY.load(Ordering::Relaxed);
+    let method = match value & 0b11 {
+        DELIVERY_KEY_SEQUENCE => "key_sequence",
+        DELIVERY_CLIPBOARD_TEXT => "clipboard_text",
+        DELIVERY_CLIPBOARD_HTML => "clipboard_html",
+        _ => "none",
+    };
+    let shortcut = match value >> 2 {
+        SHORTCUT_CTRL_V => "ctrl_v",
+        SHORTCUT_CTRL_SHIFT_V => "ctrl_shift_v",
+        SHORTCUT_SHIFT_INSERT => "shift_insert",
+        _ => "none",
+    };
+    (method, shortcut)
+}
 
 /// Content-free paste counters for daemon status.
 pub(crate) struct PasteTotals {
@@ -457,6 +524,7 @@ impl PasteInjector {
             // (and clipboard E2E assertions) attribute the wrong route.
             LAST_FAILURE.store(0, Ordering::Relaxed);
             LAST_STAGE.store(8, Ordering::Relaxed);
+            record_key_sequence();
         }
         tracing::debug!(
             mode = mode.as_str(),
@@ -511,6 +579,18 @@ impl PasteInjector {
         let policy = planned.policy;
         let terminal = policy.terminal;
         let (selection, paste_key, modifiers) = paste_shortcut(planned);
+        let delivered = (
+            if html.is_some() {
+                DELIVERY_CLIPBOARD_HTML
+            } else {
+                DELIVERY_CLIPBOARD_TEXT
+            },
+            match selection {
+                PasteSelection::Primary => SHORTCUT_SHIFT_INSERT,
+                PasteSelection::Clipboard if modifiers.shift => SHORTCUT_CTRL_SHIFT_V,
+                PasteSelection::Clipboard => SHORTCUT_CTRL_V,
+            },
+        );
         LAST_STAGE.store(0, Ordering::Relaxed);
         let outcome = paste_text(
             text,
@@ -630,6 +710,7 @@ impl PasteInjector {
                             return Err(annotate_failure(error, failure_code(15)));
                         }
                         LAST_STAGE.store(2, Ordering::Relaxed);
+                        record_delivery(delivered.0, delivered.1);
                         Ok(())
                     }
                 }
@@ -1014,6 +1095,7 @@ impl TextInjector for PasteInjector {
         tracing::debug!("formatted snippet could not be pasted; typing its plain text");
         self.inner.preflight_text(text)?;
         LAST_STAGE.store(8, Ordering::Relaxed);
+        record_key_sequence();
         self.inner.replace(trigger, text)
     }
 
@@ -1055,6 +1137,7 @@ impl TextInjector for PasteInjector {
                 // Clipboard setup made no mutation; recheck the key route
                 // immediately before falling back to it.
                 self.inner.preflight_text(text)?;
+                record_key_sequence();
             }
             DeliveryRoute::KeySequence => {}
         }
@@ -1096,6 +1179,7 @@ impl TextInjector for PasteInjector {
             )? {
                 return Ok(());
             }
+            record_key_sequence();
         }
         // `replace` revalidates mutable protocol and layout state before it
         // erases the trigger or emits replacement text.
@@ -1232,6 +1316,43 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(paste.pending_plan.is_none());
+    }
+
+    #[test]
+    fn status_reports_formatted_delivery_apart_from_terminal_paste() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An identified ordinary app with terminal paste off: the terminal
+        // shortcut is none, but a formatted snippet is pasted with Ctrl+V
+        // on a route that can paste, and typed as plain text elsewhere.
+        set_active_mode(TerminalPaste::Off, false, false, false);
+        assert_eq!(active_shortcut(), "none");
+        assert_eq!(formatted_paste_shortcut("libei"), "ctrl_v");
+        assert_eq!(formatted_paste_shortcut("uinput"), "ctrl_v");
+        assert_eq!(formatted_paste_shortcut("wlroots"), "none");
+        assert_eq!(formatted_paste_shortcut("input-method-v2"), "none");
+        // Listed terminals and unidentified windows get plain text.
+        set_active_mode(TerminalPaste::Off, true, false, false);
+        assert_eq!(formatted_paste_shortcut("libei"), "none");
+        publish_mode(TerminalPaste::Off, false, false, false, false, false);
+        assert_eq!(formatted_paste_shortcut("libei"), "none");
+
+        // The last delivery is recorded by the paste wrapper only.
+        record_delivery(DELIVERY_CLIPBOARD_HTML, SHORTCUT_CTRL_V);
+        assert_eq!(last_delivery("libei"), ("clipboard_html", "ctrl_v"));
+        assert_eq!(last_delivery("wlroots"), ("not_tracked", "none"));
+        let mut paste = PasteInjector {
+            inner: Box::new(PreflightCounter {
+                calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
+        };
+        set_active_mode(TerminalPaste::Off, false, false, false);
+        paste.replace(";hi", "Hello").unwrap();
+        assert_eq!(last_delivery("uinput"), ("key_sequence", "none"));
     }
 
     #[test]

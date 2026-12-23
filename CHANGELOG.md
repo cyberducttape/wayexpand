@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Status schema 48 reports formatted-snippet delivery apart from terminal
+  paste: `formatted_paste_route` (whether the output route can paste),
+  `formatted_paste_shortcut` (`ctrl_v` or `none` for the focused window,
+  which can be `ctrl_v` while `terminal_paste_shortcut` is `none`), and
+  `last_delivery_method` / `last_delivery_shortcut` for the most recent
+  replacement. All are content-free. The formatted-snippet docs now say that
+  only libei and uinput output paste; the input-method and wlroots routes
+  that wlroots compositors use type the plain text.
 - A formatted snippet whose clipboard paste cannot start (no data control,
   or a selection that cannot be saved) now types its plain text directly,
   within the usual typing limits. It no longer prepares the clipboard a
