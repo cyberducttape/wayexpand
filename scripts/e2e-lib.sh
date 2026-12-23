@@ -1161,9 +1161,9 @@ terminal_paste_selection = "primary"'
         return 2
     }
     status=$(daemon_status 2>/dev/null || true)
-    shortcut=$(status_field "$status" terminal_paste_shortcut)
-    [ "$shortcut" = shift_insert ] || {
-        printf 'status reports terminal_paste_shortcut=%s, not shift_insert' "${shortcut:-missing}"
+    paste_key=$(status_field "$status" terminal_paste_shortcut)
+    [ "$paste_key" = shift_insert ] || {
+        printf 'status reports terminal_paste_shortcut=%s, not shift_insert' "${paste_key:-missing}"
         return 1
     }
     konsole_expands ";ml" "first line

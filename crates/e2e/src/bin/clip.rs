@@ -7,6 +7,8 @@
 //!     Own the selection, offering each TYPE with FILE's bytes. Prints
 //!     "ready" once the selection is set and exits 0 when another client
 //!     replaces it.
+//!     FILE is everything after the last `=`, since a TYPE such as
+//!     `text/plain;charset=utf-8` can contain one.
 //! wx-e2e-clip [--primary] types
 //!     Print the selection's MIME types, one per line; nothing when empty.
 //! wx-e2e-clip [--primary] read TYPE
@@ -157,7 +159,7 @@ fn main() -> Result<()> {
     match (command.as_str(), operands.len()) {
         ("offer", 1..) => {
             for operand in operands {
-                let Some((mime_type, path)) = operand.split_once('=') else {
+                let Some((mime_type, path)) = operand.rsplit_once('=') else {
                     bail!(USAGE);
                 };
                 let payload = std::fs::read(path).with_context(|| format!("reading {path}"))?;
