@@ -444,6 +444,7 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
     let terminal_apps_only = TERMINAL_APPS_ONLY.load(std::sync::atomic::Ordering::Relaxed);
     let terminal_paste = crate::paste::active_mode().as_str();
     let terminal_paste_destination = crate::paste::active_destination();
+    let terminal_paste_shortcut = crate::paste::active_shortcut();
     let paste_totals = crate::paste::totals();
     let terminal_paste_total = paste_totals.pasted;
     let terminal_paste_dispatch_window_transfers_total = paste_totals.dispatch_window_transfers;
@@ -669,7 +670,7 @@ pub(crate) fn daemon_status_body_with_runtime_capabilities_config_state_and_poli
         crate::latency::queue_dropped_samples(),
     );
     body.push_str(&format!(
-        "\nterminal_paste_destination={terminal_paste_destination}\n"
+        "\nterminal_paste_destination={terminal_paste_destination}\nterminal_paste_shortcut={terminal_paste_shortcut}\n"
     ));
     body.push_str(&format!(
         "terminal_paste_last_stage={terminal_paste_last_stage}\nterminal_paste_target_insertion=not_observable\n"

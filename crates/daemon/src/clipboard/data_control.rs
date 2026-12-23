@@ -13,6 +13,7 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use wayexpand_core::PasteSelection;
 
 use wayland_client::{
     event_created_child,
@@ -64,6 +65,10 @@ struct State {
     paste_dispatch_phase: Option<Arc<AtomicU8>>,
     /// Requests for data this client offers, tagged by source.
     source_events: Vec<(SourceTag, SourceEvent)>,
+    /// The selection this connection reads and replaces. `selection` and
+    /// `selection_generation` follow only this one; the other's offers are
+    /// destroyed as they are announced.
+    target: PasteSelection,
 }
 
 #[derive(Default)]
@@ -193,10 +198,10 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
                 }
             }
             ext_data_control_device_v1::Event::Selection { id } => {
-                state.selection = Some(id);
-                state.selection_generation = state.selection_generation.saturating_add(1);
-                let selected = state.selection.clone().flatten();
-                prune_offers_to_selection(state, selected.as_ref());
+                state.selection_event(PasteSelection::Clipboard, id);
+            }
+            ext_data_control_device_v1::Event::PrimarySelection { id } => {
+                state.selection_event(PasteSelection::Primary, id);
             }
             ext_data_control_device_v1::Event::Finished => state.finished = true,
             _ => {}
@@ -206,6 +211,38 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for State {
     event_created_child!(State, ExtDataControlDeviceV1, [
         ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
     ]);
+}
+
+impl State {
+    fn selection_event(&mut self, kind: PasteSelection, id: Option<ExtDataControlOfferV1>) {
+        if kind != self.target {
+            // Not the selection this connection works with: release its
+            // offer now instead of letting it fill the offer list.
+            if let Some(offer) = id {
+                if let Some(index) = self.offers.iter().position(|(known, _)| *known == offer) {
+                    self.offers.remove(index);
+                }
+                offer.destroy();
+            }
+            return;
+        }
+        self.selection = Some(id);
+        self.selection_generation = self.selection_generation.saturating_add(1);
+        let selected = self.selection.clone().flatten();
+        prune_offers_to_selection(self, selected.as_ref());
+    }
+}
+
+/// Set `source` as the target selection of `state`.
+fn set_target_selection(
+    device: &ExtDataControlDeviceV1,
+    target: PasteSelection,
+    source: Option<&ExtDataControlSourceV1>,
+) {
+    match target {
+        PasteSelection::Clipboard => device.set_selection(source),
+        PasteSelection::Primary => device.set_primary_selection(source),
+    }
 }
 
 /// Retain only the offer referenced by the latest clipboard selection. A
@@ -887,6 +924,7 @@ pub(super) fn paste_session(
     paste_dispatch_phase: Arc<AtomicU8>,
     prepare_deadline: Instant,
     allow_clipboard_loss: bool,
+    target: PasteSelection,
 ) {
     let unavailable = |reason| {
         let _ = events.send(PasteEvent::Unavailable(reason));
@@ -902,6 +940,9 @@ pub(super) fn paste_session(
         Err(reason) => return unavailable(reason),
     };
     state.paste_dispatch_phase = Some(Arc::clone(&paste_dispatch_phase));
+    // No device event has been dispatched yet, so every selection event is
+    // sorted by this target.
+    state.target = target;
     let handle = queue.handle();
     let announced = dispatch_until(
         &connection,
@@ -1028,7 +1069,7 @@ pub(super) fn paste_session(
     if events.send(PasteEvent::MutationStarted).is_err() {
         return;
     }
-    device.set_selection(Some(&paste_source));
+    set_target_selection(&device, target, Some(&paste_source));
     let sync_acknowledged =
         sync_offer_events(&connection, &mut queue, &mut state, prepare_deadline);
     let selection_state = selection_state_after_sync(
@@ -1618,7 +1659,7 @@ fn restore(
         }
     }
     let Some(previous) = previous else {
-        device.set_selection(None);
+        set_target_selection(device, state.target, None);
         let restored = sync_offer_events(
             connection,
             queue,
@@ -1639,7 +1680,7 @@ fn restore(
     for (mime_type, _) in &previous {
         source.offer(mime_type.to_owned());
     }
-    device.set_selection(Some(&source));
+    set_target_selection(device, state.target, Some(&source));
     let confirmed = sync_offer_events(
         connection,
         queue,
@@ -2176,6 +2217,30 @@ mod tests {
             ..State::default()
         };
         assert!(restore_wait_should_wake(&state));
+    }
+
+    #[test]
+    fn only_the_target_selection_is_followed() {
+        let mut state = State {
+            target: PasteSelection::Primary,
+            ..State::default()
+        };
+        // A clipboard change must not count as the primary selection, nor
+        // make a primary snapshot look stale.
+        state.selection_event(PasteSelection::Clipboard, None);
+        assert!(state.selection.is_none());
+        assert_eq!(state.selection_generation, 0);
+        state.selection_event(PasteSelection::Primary, None);
+        assert!(matches!(state.selection, Some(None)));
+        assert_eq!(state.selection_generation, 1);
+        state.selection_event(PasteSelection::Clipboard, None);
+        assert_eq!(state.selection_generation, 1);
+        // The default target is the clipboard.
+        let mut state = State::default();
+        state.selection_event(PasteSelection::Primary, None);
+        assert!(state.selection.is_none());
+        state.selection_event(PasteSelection::Clipboard, None);
+        assert!(matches!(state.selection, Some(None)));
     }
 
     #[test]

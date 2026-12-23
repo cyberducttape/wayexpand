@@ -312,6 +312,23 @@ before the trigger is erased. A
 terminal whose paste shortcut is not Ctrl+Shift+V reports an uncertain outcome
 instead.
 
+Terminals that paste the primary selection with Shift+Insert (xterm, urxvt,
+foot, and others whose Ctrl+Shift+V does something else) can use that instead:
+
+```toml
+[settings]
+terminal_paste_selection = "primary"   # "clipboard" by default
+```
+
+The replacement then goes on the primary selection and Shift+Insert is
+pressed; the clipboard is not touched. The previous primary selection is
+snapshotted and restored under the same rules as the clipboard. This applies
+only to `terminal_apps`; `raw_capture_apps` always use the clipboard and
+Ctrl+V. A compositor without primary-selection support never announces one, so
+the paste is reported unavailable and the usual typing fallback applies. Check
+that your terminal's Shift+Insert pastes the primary selection, not the
+clipboard, before turning this on.
+
 Apps in `raw_capture_apps` on a standalone evdev route also use the clipboard once
 `terminal_paste` is not `"off"`: every replacement there is pasted with Ctrl+V,
 which is far more reliable in browsers than synthetic typing. If the clipboard

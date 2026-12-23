@@ -97,6 +97,7 @@ pub(crate) fn paste_text<E>(
     text: &str,
     html: Option<&str>,
     allow_clipboard_loss: bool,
+    selection: wayexpand_core::PasteSelection,
     mut paste_action: impl FnMut(PasteAction, &AtomicU8) -> Result<(), E>,
 ) -> Result<PasteOutcome, E> {
     // A session that has not restored the clipboard yet still offers its
@@ -143,6 +144,7 @@ pub(crate) fn paste_text<E>(
                 worker_paste_dispatch_phase,
                 prepare_deadline,
                 allow_clipboard_loss,
+                selection,
             )
         });
     if spawned.is_err() {

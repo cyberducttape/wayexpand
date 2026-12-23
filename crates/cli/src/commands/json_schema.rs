@@ -69,6 +69,7 @@ pub(crate) const FONT_SCALES: &[&str] = &["small", "normal", "large", "extra-lar
 pub(crate) const CLIPBOARD_MODES: &[&str] = &["prefetch", "fresh", "disabled"];
 pub(crate) const COMPATIBILITY_MODES: &[&str] = &["off", "tracked-focus", "untracked-focus"];
 pub(crate) const TERMINAL_PASTE: &[&str] = &["off", "multiline", "always"];
+pub(crate) const PASTE_SELECTIONS: &[&str] = &["clipboard", "primary"];
 pub(crate) const COMMAND_ENVIRONMENTS: &[&str] = &["minimal", "inherit"];
 pub(crate) const REPLACEMENT_GUARANTEES: &[&str] =
     &["unsupported", "best-effort", "verified", "atomic"];
@@ -323,6 +324,10 @@ fn settings() -> Value {
             (
                 "terminal_paste_allow_multiline_typing",
                 boolean("Allow typing multi-line replacements into terminals when paste is unavailable.", false),
+            ),
+            (
+                "terminal_paste_selection",
+                one_of("Selection terminal paste uses: the clipboard with Ctrl+Shift+V, or the primary selection with Shift+Insert.", PASTE_SELECTIONS, "clipboard"),
             ),
             (
                 "refusal_notifications",
@@ -613,6 +618,10 @@ mod tests {
                 "[settings]\ncompatibility_mode = 'unknown-probe'\n".to_owned(),
             ),
             (TERMINAL_PASTE, "[settings]\nterminal_paste = 'unknown-probe'\n".to_owned()),
+            (
+                PASTE_SELECTIONS,
+                "[settings]\nterminal_paste_selection = 'unknown-probe'\n".to_owned(),
+            ),
             (
                 REPLACEMENT_GUARANTEES,
                 "[organization]\nminimum_replacement_guarantee = 'unknown-probe'\n".to_owned(),

@@ -15,13 +15,22 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use wayexpand_core::{
     InjectorCapabilities, InjectorError, KeyEventState, Modifiers, OutputCheckpoint,
-    OutputProgress, TerminalPaste, TextInjector,
+    OutputProgress, PasteSelection, TerminalPaste, TextInjector,
 };
 
 use crate::clipboard::{paste_text, PasteOutcome};
 
 /// Linux evdev code of the V key; terminals paste on Ctrl+Shift+V.
 const KEY_V: u32 = 47;
+/// Linux evdev code of the Insert key; Shift+Insert pastes the primary
+/// selection in xterm-style terminals.
+const KEY_INSERT: u32 = 110;
+const PRIMARY_PASTE_MODIFIERS: Modifiers = Modifiers {
+    ctrl: false,
+    alt: false,
+    shift: true,
+    super_key: false,
+};
 const PASTE_MODIFIERS: Modifiers = Modifiers {
     ctrl: true,
     alt: false,
@@ -29,11 +38,22 @@ const PASTE_MODIFIERS: Modifiers = Modifiers {
     super_key: false,
 };
 
+#[cfg(test)]
 fn paste_shortcut_modifiers(planned: PlannedDelivery) -> Modifiers {
-    Modifiers {
+    paste_shortcut(planned).2
+}
+
+/// The selection, key and modifiers of the paste, all from the
+/// transaction's checked destination.
+fn paste_shortcut(planned: PlannedDelivery) -> (PasteSelection, u32, Modifiers) {
+    if planned.policy.primary && planned.policy.terminal {
+        return (PasteSelection::Primary, KEY_INSERT, PRIMARY_PASTE_MODIFIERS);
+    }
+    let modifiers = Modifiers {
         shift: planned.policy.terminal,
         ..PASTE_MODIFIERS
-    }
+    };
+    (PasteSelection::Clipboard, KEY_V, modifiers)
 }
 
 /// All focus-dependent paste decisions are published together. Separate
@@ -45,6 +65,9 @@ struct FocusedPastePolicy {
     terminal: bool,
     allow_clipboard_loss: bool,
     allow_multiline_typing: bool,
+    /// Paste through the primary selection with Shift+Insert. Only ever set
+    /// for a listed terminal.
+    primary: bool,
     /// The focused window's application is known. Formatted snippets are
     /// pasted with Ctrl+V only then: in an unknown window, perhaps an
     /// unlisted terminal, Ctrl+V may not paste.
@@ -74,6 +97,7 @@ fn encode_policy(policy: FocusedPastePolicy) -> u8 {
         | (u8::from(policy.terminal) << 2)
         | (u8::from(policy.allow_clipboard_loss) << 3)
         | (u8::from(policy.allow_multiline_typing) << 4)
+        | (u8::from(policy.primary) << 5)
         | (u8::from(policy.known_app) << 6)
 }
 
@@ -83,6 +107,7 @@ fn decode_policy(code: u8) -> FocusedPastePolicy {
         terminal: code & (1 << 2) != 0,
         allow_clipboard_loss: code & (1 << 3) != 0,
         allow_multiline_typing: code & (1 << 4) != 0,
+        primary: code & (1 << 5) != 0,
         known_app: code & (1 << 6) != 0,
     }
 }
@@ -105,6 +130,7 @@ pub(crate) fn update_focused_mode(engine: &wayexpand_core::ExpansionEngine) {
         terminal,
         (terminal || gui_paste) && engine.terminal_paste_allow_clipboard_loss(),
         terminal && engine.terminal_paste_allow_multiline_typing(),
+        terminal && engine.terminal_paste_selection() == wayexpand_core::PasteSelection::Primary,
         engine
             .current_window()
             .and_then(|window| window.app_id.as_deref())
@@ -151,6 +177,7 @@ fn set_active_mode(
         focused_terminal,
         allow_clipboard_loss,
         allow_multiline_typing,
+        false,
         true,
     );
 }
@@ -160,6 +187,7 @@ fn publish_mode(
     focused_terminal: bool,
     allow_clipboard_loss: bool,
     allow_multiline_typing: bool,
+    primary: bool,
     known_app: bool,
 ) {
     ACTIVE_POLICY.store(
@@ -168,6 +196,7 @@ fn publish_mode(
             terminal: focused_terminal,
             allow_clipboard_loss,
             allow_multiline_typing,
+            primary: primary && focused_terminal,
             known_app,
         }),
         Ordering::Release,
@@ -189,6 +218,24 @@ pub(crate) fn active_destination() -> &'static str {
         "listed_terminal"
     } else {
         "scoped_application"
+    }
+}
+
+/// Content-free name of the paste shortcut for the focused window:
+/// `ctrl_shift_v` (clipboard, listed terminal), `shift_insert` (primary
+/// selection, listed terminal), `ctrl_v` (clipboard, other app) or `none`.
+pub(crate) fn active_shortcut() -> &'static str {
+    let policy = focused_policy();
+    if policy.mode == TerminalPaste::Off {
+        return "none";
+    }
+    match paste_shortcut(PlannedDelivery {
+        route: DeliveryRoute::ClipboardPaste,
+        policy,
+    }) {
+        (PasteSelection::Primary, _, _) => "shift_insert",
+        (PasteSelection::Clipboard, _, modifiers) if modifiers.shift => "ctrl_shift_v",
+        (PasteSelection::Clipboard, _, _) => "ctrl_v",
     }
 }
 
@@ -310,7 +357,14 @@ pub(crate) static PASTE_MODE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex:
 /// Publish a focused-window policy for a test elsewhere in the daemon.
 #[cfg(test)]
 pub(crate) fn publish_test_policy(listed_terminal: bool, known_app: bool) {
-    publish_mode(TerminalPaste::Off, listed_terminal, false, false, known_app);
+    publish_mode(
+        TerminalPaste::Off,
+        listed_terminal,
+        false,
+        false,
+        false,
+        known_app,
+    );
 }
 
 /// Whether a formatted snippet is pasted (with Ctrl+V) under `policy`:
@@ -456,12 +510,13 @@ impl PasteInjector {
         let mut restore_trigger = Some(restore_trigger);
         let policy = planned.policy;
         let terminal = policy.terminal;
-        let modifiers = paste_shortcut_modifiers(planned);
+        let (selection, paste_key, modifiers) = paste_shortcut(planned);
         LAST_STAGE.store(0, Ordering::Relaxed);
         let outcome = paste_text(
             text,
             html,
             policy.allow_clipboard_loss,
+            selection,
             |action, dispatch_phase| {
                 match action {
                     crate::clipboard::PasteAction::Prepare => {
@@ -569,7 +624,7 @@ impl PasteInjector {
                             ));
                         }
                         crate::clipboard::mark_paste_dispatching(dispatch_phase);
-                        if let Err(error) = inner.inject_key_with_modifiers(KEY_V, modifiers) {
+                        if let Err(error) = inner.inject_key_with_modifiers(paste_key, modifiers) {
                             LAST_FAILURE.store(15, Ordering::Relaxed);
                             tracing::warn!(stage = "paste_key", "paste key was not accepted");
                             return Err(annotate_failure(error, failure_code(15)));
@@ -1163,6 +1218,7 @@ mod tests {
                     terminal: false,
                     allow_clipboard_loss: false,
                     allow_multiline_typing: false,
+                    primary: false,
                     known_app: true,
                 },
             }
@@ -1210,7 +1266,7 @@ mod tests {
         // A window whose application is unknown (perhaps an unlisted
         // terminal) is not assumed to paste on Ctrl+V: plain text.
         paste.pending_plan = None;
-        publish_mode(TerminalPaste::Off, false, false, false, false);
+        publish_mode(TerminalPaste::Off, false, false, false, false, false);
         assert!(!paste
             .preflight_rich("Best regards", "<b>Best</b> regards")
             .unwrap());
@@ -1256,6 +1312,51 @@ mod tests {
     }
 
     #[test]
+    fn primary_selection_paste_uses_shift_insert_only_in_listed_terminals() {
+        let plan = |terminal, primary| PlannedDelivery {
+            route: DeliveryRoute::ClipboardPaste,
+            policy: FocusedPastePolicy {
+                mode: TerminalPaste::Always,
+                terminal,
+                allow_clipboard_loss: false,
+                allow_multiline_typing: false,
+                primary,
+                known_app: true,
+            },
+        };
+        let (selection, key, modifiers) = paste_shortcut(plan(true, true));
+        assert_eq!(selection, PasteSelection::Primary);
+        assert_eq!(key, KEY_INSERT);
+        assert!(modifiers.shift && !modifiers.ctrl && !modifiers.alt);
+        // The default stays the clipboard and Ctrl+Shift+V.
+        assert_eq!(
+            paste_shortcut(plan(true, false)),
+            (PasteSelection::Clipboard, KEY_V, PASTE_MODIFIERS)
+        );
+        // A GUI app never gets the primary selection, even if a stale
+        // policy said so.
+        let (selection, key, modifiers) = paste_shortcut(plan(false, true));
+        assert_eq!((selection, key), (PasteSelection::Clipboard, KEY_V));
+        assert!(modifiers.ctrl && !modifiers.shift);
+        // Publishing never records primary for a window that is not a
+        // listed terminal.
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        publish_mode(TerminalPaste::Always, false, false, false, true, true);
+        assert!(!focused_policy().primary);
+        assert_eq!(active_shortcut(), "ctrl_v");
+        publish_mode(TerminalPaste::Always, true, false, false, true, true);
+        assert!(focused_policy().primary);
+        assert_eq!(active_shortcut(), "shift_insert");
+        publish_mode(TerminalPaste::Always, true, false, false, false, true);
+        assert_eq!(active_shortcut(), "ctrl_shift_v");
+        publish_mode(TerminalPaste::Off, true, false, false, true, true);
+        assert_eq!(active_shortcut(), "none");
+        publish_mode(TerminalPaste::Off, false, false, false, false, true);
+    }
+
+    #[test]
     fn paste_shortcut_modifiers_come_from_the_planned_destination() {
         let _guard = PASTE_MODE_TEST_LOCK
             .lock()
@@ -1267,6 +1368,7 @@ mod tests {
                 terminal: true,
                 allow_clipboard_loss: false,
                 allow_multiline_typing: false,
+                primary: false,
                 known_app: true,
             },
         };
@@ -1277,6 +1379,7 @@ mod tests {
                 terminal: false,
                 allow_clipboard_loss: false,
                 allow_multiline_typing: false,
+                primary: false,
                 known_app: true,
             },
         };
@@ -1317,6 +1420,7 @@ mod tests {
                             terminal,
                             allow_clipboard_loss,
                             allow_multiline_typing,
+                            primary: terminal,
                             known_app: !terminal,
                         };
                         assert_eq!(decode_policy(encode_policy(policy)), policy);
@@ -1330,7 +1434,7 @@ mod tests {
         set_active_mode(TerminalPaste::Multiline, true, false, false);
         assert_eq!(active_mode(), TerminalPaste::Multiline);
         assert_eq!(active_destination(), "listed_terminal");
-        publish_mode(TerminalPaste::Multiline, false, false, false, true);
+        publish_mode(TerminalPaste::Multiline, false, false, false, false, true);
         assert_eq!(active_destination(), "scoped_application");
         let adjusted = adjust_capabilities(InjectorCapabilities {
             max_text_chars: 8,
@@ -1388,7 +1492,7 @@ mod tests {
         let _guard = PASTE_MODE_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        publish_mode(TerminalPaste::Always, false, false, false, true);
+        publish_mode(TerminalPaste::Always, false, false, false, false, true);
         let limit = wayexpand_core::keystroke_max_chars();
         assert!(allows_typing_fallback(&"x".repeat(limit), false, false));
         assert!(!allows_typing_fallback(
@@ -1397,7 +1501,7 @@ mod tests {
             false
         ));
         assert!(allows_typing_fallback("a\tb", false, false));
-        publish_mode(TerminalPaste::Off, false, false, false, true);
+        publish_mode(TerminalPaste::Off, false, false, false, false, true);
     }
 
     #[test]

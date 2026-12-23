@@ -40,6 +40,16 @@ All notable changes to WayExpand are documented here.
   includes separated by a tab are followed. Edits are serialized with a
   lock, a file another program changed meanwhile is never overwritten, and
   a rollback leaves alone any file changed after WayExpand wrote it.
+- Terminal paste can use the primary selection: with
+  `terminal_paste_selection = "primary"`, a replacement in `terminal_apps`
+  goes on the primary selection and Shift+Insert is pressed, for terminals
+  such as xterm, urxvt and foot that paste it with that key. The clipboard is
+  then left alone; the previous primary selection is snapshotted and restored
+  like the clipboard. Other apps keep the clipboard and Ctrl+V. The default
+  is unchanged. Status gains `terminal_paste_shortcut` (status schema 47),
+  naming the key paste uses for the focused window (`ctrl_shift_v`,
+  `shift_insert`, `ctrl_v` or `none`), and `wayexpand why` names
+  primary-selection paste.
 - Sway's evdev layout source no longer assumes that keyboards sharing XKB
   layout names share a keymap. When two different keymaps arrive under the
   same names (for example one keyboard with Caps Lock as Escape), those
