@@ -1003,11 +1003,18 @@ impl TextInjector for PasteInjector {
         )? {
             return Ok(());
         }
-        // Paste is unavailable (no data control here); nothing was erased.
-        // Deliver the plain text as a plain snippet would be, which may
-        // still refuse it before erasing anything.
-        tracing::debug!("formatted snippet could not be pasted; delivering its plain text");
-        self.replace_classified(trigger, text, class)
+        // Clipboard preparation failed before any mutation, and nothing was
+        // erased. Its reasons (no data control, a selection that cannot be
+        // saved, ownership moving) do not depend on the HTML offered, so
+        // planning the plain text afresh could only prepare the clipboard a
+        // second time and fail the same way. `paste` has already checked
+        // the typing limits for this text; recheck the key route right
+        // before typing, as `insert` does, so it may still be refused
+        // before anything is erased.
+        tracing::debug!("formatted snippet could not be pasted; typing its plain text");
+        self.inner.preflight_text(text)?;
+        LAST_STAGE.store(8, Ordering::Relaxed);
+        self.inner.replace(trigger, text)
     }
 
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
@@ -1225,6 +1232,41 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(paste.pending_plan.is_none());
+    }
+
+    #[test]
+    fn an_unavailable_rich_paste_types_its_text_without_preparing_the_clipboard_again() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut paste = PasteInjector {
+            inner: Box::new(PreflightCounter {
+                calls: calls.clone(),
+            }),
+            checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
+        };
+        // An app in raw_capture_apps with terminal_paste = "always" (see
+        // focused_mode): the plain planner would choose the clipboard too.
+        publish_mode(TerminalPaste::Always, false, false, false, false, true);
+        crate::clipboard::UNAVAILABLE_PASTES_FOR_TEST.with(|cell| cell.set(Some(0)));
+        let result = paste.replace_rich(
+            ";br",
+            "Thanks!",
+            "<b>Thanks!</b>",
+            wayexpand_core::ClipboardContentClass::default(),
+        );
+        let attempts =
+            crate::clipboard::UNAVAILABLE_PASTES_FOR_TEST.with(|cell| cell.replace(None));
+        result.unwrap();
+        assert_eq!(attempts, Some(1), "one failed preparation, not two");
+        // A short text within the typing limit: the trigger, then the
+        // text, were checked on the key route.
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(LAST_STAGE.load(Ordering::Relaxed), 8);
+        set_active_mode(TerminalPaste::Off, false, false, false);
     }
 
     #[test]
