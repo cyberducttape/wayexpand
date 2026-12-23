@@ -29,6 +29,7 @@ wayexpand-backend-input-method = { path = "../backend-input-method" }
 wayexpand-backend-evdev = { path = "../backend-evdev" }
 evdev = "0.13"
 unicode-segmentation.workspace = true
+unicode-normalization.workspace = true
 wayexpand-backend-kwin-window = { path = "../backend-kwin-window" }
 wayexpand-backend-gnome-window = { path = "../backend-gnome-window" }
 wayexpand-backend-ipc-window = { path = "../backend-ipc-window" }
@@ -43,6 +44,7 @@ wayland-protocols = { workspace = true, features = ["client", "staging"] }
 async-io.workspace = true
 futures-lite.workspace = true
 xkbcommon-rs.workspace = true
+xkbcommon.workspace = true
 
 [features]
 loom-tests = []

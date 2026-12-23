@@ -22,6 +22,9 @@ ExecStartPre=%h/.local/lib/wayexpand/current/bin/wayexpand validate
 ExecStart=%h/.local/lib/wayexpand/current/bin/wayexpand-daemon --source=control --backend=libei
 StandardInput=null
 Restart=on-failure
+# The daemon arms the systemd watchdog itself once its main loop runs, and
+# that loop reports progress; a loop stuck for 30 s is aborted and restarted.
+NotifyAccess=main
 RestartSec=2s
 SuccessExitStatus=SIGTERM
 KillSignal=SIGTERM

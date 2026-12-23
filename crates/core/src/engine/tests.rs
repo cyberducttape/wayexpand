@@ -8411,3 +8411,104 @@ fn regex_triggers_in_switched_off_groups_do_not_expand() {
     let mut engine = ExpansionEngine::new(library("")).unwrap();
     assert_eq!(type_text(&mut engine, ":n2")[0].insert, "#2");
 }
+
+#[test]
+fn delivered_enter_and_tab_never_complete_a_trigger() {
+    let config = Config::parse(
+        "[[expansion]]\ntrigger = \":sig\"\nreplacement = \"signature\"\nmatch_mode = \"word-boundary\"\n\
+         [[expansion]]\ntrigger = \":a\"\nreplacement = \"alpha\"\n[[expansion]]\ntrigger = \":ab\"\nreplacement = \"alphabet\"",
+    )
+    .unwrap();
+    // Every live source has already delivered the key: a terminal ran the
+    // line or Tab moved on, so the trigger stays as typed.
+    for key in ['\n', '\r', '\t'] {
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        assert!(engine.process(InputEvent::Text(":sig".into())).is_empty());
+        assert!(
+            engine.process(InputEvent::Delimiter(key)).is_empty(),
+            "{key:?} completed a word-boundary trigger"
+        );
+        // An immediate trigger waiting for a longer one is not completed
+        // by it either.
+        assert!(engine.process(InputEvent::Text(":a".into())).is_empty());
+        assert!(
+            engine.process(InputEvent::Delimiter(key)).is_empty(),
+            "{key:?} completed a waiting trigger"
+        );
+        // Typing goes on normally afterwards.
+        let result = engine
+            .process(InputEvent::Text(":sig ".into()))
+            .pop()
+            .unwrap();
+        assert_eq!(result.insert, "signature");
+    }
+    // Space and punctuation still complete it and are typed again.
+    let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+    let result = engine
+        .process(InputEvent::Text(":sig.".into()))
+        .pop()
+        .unwrap();
+    assert_eq!(result.reinsert_after, Some('.'));
+    // A source that withholds the key from the application may let it
+    // complete the trigger.
+    let mut engine = ExpansionEngine::new(config).unwrap();
+    engine.set_reinsert_terminators(false);
+    let result = engine
+        .process(InputEvent::Text(":sig\n".into()))
+        .pop()
+        .unwrap();
+    assert_eq!(result.insert, "signature");
+}
+
+#[test]
+fn delivered_enter_and_tab_complete_no_trigger_in_any_match_mode() {
+    let config = Config::parse(
+        r#"[[expansion]]
+trigger = ':test\s'
+match_mode = "regex"
+replacement = "expanded"
+
+[[expansion]]
+trigger = ':nl\n'
+match_mode = "regex"
+replacement = "newline"
+
+[[expansion]]
+trigger = ":sig"
+replacement = "signature"
+match_mode = "word-boundary"
+"#,
+    )
+    .unwrap();
+    for key in ['\n', '\r', '\t'] {
+        // Immediate processing.
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        for typed in [":test", ":nl", ":sig"] {
+            assert!(engine.process(InputEvent::Text(typed.into())).is_empty());
+            assert!(
+                engine.process(InputEvent::Delimiter(key)).is_empty(),
+                "{key:?} completed {typed}"
+            );
+        }
+        // Deferred processing, and the key inside a longer text event.
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        for typed in [":test", ":nl", ":sig"] {
+            assert!(engine
+                .process_deferred(InputEvent::Text(format!("{typed}{key}")))
+                .is_empty());
+        }
+        // A space still completes the regex, and typing continues.
+        let result = engine
+            .process(InputEvent::Text(":test ".into()))
+            .pop()
+            .unwrap();
+        assert_eq!(result.insert, "expanded");
+        // A source that withholds the key lets the same regex fire, so the
+        // refusals above are the delivery rule, not a pattern mismatch.
+        let mut engine = ExpansionEngine::new(config.clone()).unwrap();
+        engine.set_reinsert_terminators(false);
+        let fired = engine.process(InputEvent::Text(format!(":test{key}")));
+        assert_eq!(fired.len(), 1, "{key:?}");
+        assert_eq!(fired[0].insert, "expanded");
+    }
+}
