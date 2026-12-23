@@ -1140,7 +1140,29 @@ terminal_paste_selection = "primary"'
     printf '%s\n' '[[expansion]]' 'trigger = ";ml"' \
         'replacement = "first line\nsecond line"' | write_config
     e2e_extra_settings=''
-    start_konsole_recorder || return 2
+    # Konsole's Shift+Insert pastes the clipboard; its "Paste Selection"
+    # action (paste-selection, Ctrl+Shift+Insert by default) pastes the
+    # primary selection. Bind Shift+Insert to it the way a user of this mode
+    # would. A user ui file older than the shipped one contributes only its
+    # shortcuts, which KXMLGUI merges into the shipped interface. The
+    # session HOME is private; an existing file is never overwritten.
+    konsole_ui="${XDG_DATA_HOME:-$HOME/.local/share}/kxmlgui5/konsole/sessionui.rc"
+    [ ! -e "$konsole_ui" ] || {
+        printf 'refusing to replace an existing %s' "$konsole_ui"
+        return 2
+    }
+    mkdir -p "${konsole_ui%/*}"
+    printf '%s\n' '<!DOCTYPE gui SYSTEM "kpartgui.dtd">' \
+        '<gui name="session" version="1">' \
+        ' <ActionProperties scheme="Default">' \
+        '  <Action name="edit_paste" shortcut="Ctrl+Shift+V"/>' \
+        '  <Action name="paste-selection" shortcut="Shift+Ins"/>' \
+        ' </ActionProperties>' \
+        '</gui>' >"$konsole_ui"
+    start_konsole_recorder
+    konsole_started=$?
+    rm -f "$konsole_ui"
+    [ "$konsole_started" -eq 0 ] || return 2
     printf 'keep-me' >"$case_dir/clipboard.txt"
     printf 'old-primary' >"$case_dir/primary.txt"
     clip_offer offer "text/plain;charset=utf-8=$case_dir/clipboard.txt"
@@ -1155,6 +1177,16 @@ terminal_paste_selection = "primary"'
         return 2
     }
     activate org.kde.konsole || :
+    # Before WayExpand runs: Shift+Insert must paste the primary selection
+    # in this Konsole, or the scenario would test Konsole, not WayExpand.
+    probe_before=$(wc -c <"$out")
+    "$bin/wx-e2e-type" chord Insert shift >>"$case_dir/type.log" 2>&1 || return 2
+    if ! wait_until 30 file_has_at_least "$out" $((probe_before + 11)) ||
+        [ "$(tail -c 11 "$out")" != old-primary ]; then
+        printf 'Konsole did not paste the primary selection with Shift+Insert (got %s bytes)' \
+            "$(($(wc -c <"$out") - probe_before))"
+        return 2
+    fi
     start_daemon || return 2
     wait_until 50 terminal_paste_active || {
         printf 'WayExpand did not confirm Konsole paste mode before input'

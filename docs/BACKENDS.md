@@ -333,7 +333,10 @@ only to `terminal_apps`; `raw_capture_apps` always use the clipboard and
 Ctrl+V. A compositor without primary-selection support never announces one, so
 the paste is reported unavailable and the usual typing fallback applies. Check
 that your terminal's Shift+Insert pastes the primary selection, not the
-clipboard, before turning this on.
+clipboard, before turning this on. Konsole's Shift+Insert pastes the
+clipboard, so WayExpand would insert whatever is on the clipboard instead of
+the replacement; bind Shift+Insert to Konsole's "Paste Selection" action
+first (Settings → Configure Keyboard Shortcuts).
 
 Apps in `raw_capture_apps` on a standalone evdev route also use the clipboard once
 `terminal_paste` is not `"off"`: every replacement there is pasted with Ctrl+V,
