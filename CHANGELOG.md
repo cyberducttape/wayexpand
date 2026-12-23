@@ -4,6 +4,9 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The GUI editor no longer marks a formatted snippet as modified when its
+  saved HTML has leading or trailing whitespace, and it now notices an edit
+  that only changes that whitespace.
 - Formatted (rich-text) snippets: a snippet's new `html` field holds a
   formatted version of its `replacement`. Where the daemon can paste (a
   compositor with `ext-data-control-v1`: KDE Plasma, Sway, Hyprland, niri,
