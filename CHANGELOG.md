@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Terminal paste can use the primary selection: with
+  `terminal_paste_selection = "primary"`, a replacement in `terminal_apps`
+  goes on the primary selection and Shift+Insert is pressed, for terminals
+  such as xterm, urxvt and foot that paste it with that key. The clipboard is
+  then left alone; the previous primary selection is snapshotted and restored
+  like the clipboard. Other apps keep the clipboard and Ctrl+V. The default
+  is unchanged. Status gains `terminal_paste_shortcut` (status schema 47),
+  naming the key paste uses for the focused window (`ctrl_shift_v`,
+  `shift_insert`, `ctrl_v` or `none`), and `wayexpand why` names
+  primary-selection paste.
 - Clipboard reading, temporary paste and clipboard restoration now use the
   same Wayland seat as capture and output (`WAYEXPAND_SEAT`, or the shared
   automatic choice) instead of the first seat the compositor advertises.
