@@ -217,6 +217,35 @@ pub(super) fn current_guided_setup_backend(
 /// the next login. This is an expected step, not a failure, and is
 /// recognized only by setup's exact pause line: a real failure's
 /// remediation can also mention logging out.
+/// What `wayexpand shortcut set --json` reported.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PickerShortcutOutcome {
+    /// The desktop accepted the shortcut, or the compositor reports it
+    /// loaded.
+    Working,
+    PendingReload(String),
+    Unverified(String),
+}
+
+pub(crate) fn picker_shortcut_outcome(output: &str) -> PickerShortcutOutcome {
+    let reply = output
+        .lines()
+        .rev()
+        .find_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok());
+    let field = |name: &str| {
+        reply
+            .as_ref()
+            .and_then(|reply| reply.get(name)?.as_str().map(str::to_owned))
+    };
+    let reason = || field("reason").unwrap_or_default();
+    match field("state").as_deref() {
+        Some("active" | "registered") => PickerShortcutOutcome::Working,
+        Some("saved_pending_reload") => PickerShortcutOutcome::PendingReload(reason()),
+        // Anything else, including an unreadable reply, is not confirmed.
+        _ => PickerShortcutOutcome::Unverified(reason()),
+    }
+}
+
 pub(crate) fn setup_paused_for_logout(output: &str) -> bool {
     wayexpand_core::setup_output_paused_for_logout(output)
 }
@@ -1455,7 +1484,7 @@ impl GuiApp {
     pub(crate) fn set_picker_shortcut(&mut self) {
         self.picker_shortcut_error = None;
         self.start_cli_task(
-            vec!["shortcut".into(), "set".into()],
+            vec!["shortcut".into(), "set".into(), "--json".into()],
             self.strings.shortcut_setting().into(),
             self.strings.shortcut_set_done().into(),
         );
@@ -2278,8 +2307,26 @@ impl GuiApp {
                                 None => Status::success(success_message),
                             }
                         } else if task_kind.as_deref() == Some("picker-shortcut") {
-                            self.picker_shortcut_error = None;
-                            Status::success(success_message)
+                            // Saved is not the same as working: say so when
+                            // the compositor did not load the shortcut or
+                            // could not confirm it.
+                            match picker_shortcut_outcome(&output) {
+                                PickerShortcutOutcome::Working => {
+                                    self.picker_shortcut_error = None;
+                                    Status::success(success_message)
+                                }
+                                PickerShortcutOutcome::PendingReload(reason) => {
+                                    let message =
+                                        self.strings.shortcut_saved_pending_reload(&reason);
+                                    self.picker_shortcut_error = Some(message.clone());
+                                    Status::warning(message)
+                                }
+                                PickerShortcutOutcome::Unverified(reason) => {
+                                    let message = self.strings.shortcut_saved_unverified(&reason);
+                                    self.picker_shortcut_error = Some(message.clone());
+                                    Status::warning(message)
+                                }
+                            }
                         } else if task_kind.as_deref() == Some("gnome-source-repair") {
                             self.desktop_test_verified = false;
                             self.desktop_test_verified_application = None;

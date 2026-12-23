@@ -189,9 +189,13 @@ safe to recommend for everyday desktop use.
       by CI): `de`, `fr`, `us(altgr-intl)`, `us(intl)`, `ru`, and a runtime `us,de`
       switch. Remaining for this item: Compose, physical keyboards, and live
       sessions. Keystroke routes type every character the active layout
-      produces directly (umlauts, accents, Cyrillic) and still refuse
-      characters available only through a dead key (`^`, `` ` ``, `ê` on
-      German); composing dead keys is not supported.
+      produces directly (umlauts, accents, Cyrillic). uinput also types a
+      character available only through a dead key (`^`, `` ` ``, `ê` on
+      German) as the dead key and one more key, when the session locale's
+      Compose table gives exactly that character; it is unit-tested against
+      real `de`, `fr`, `us(intl)`, `pt` and `es` keymaps, not yet in a live
+      session. The libei and wlroots keysym routes still refuse such
+      characters.
 - [x] Multi-layout and unrepresentable-text refusals are checked during
       transaction preflight, before a non-atomic route erases the trigger;
       these failures are classified as "not applied". The fallback still
