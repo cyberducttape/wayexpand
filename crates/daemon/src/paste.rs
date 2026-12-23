@@ -1323,6 +1323,90 @@ mod tests {
     }
 
     #[test]
+    fn an_unavailable_rich_paste_never_erases_what_it_cannot_type() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        /// Records erasures; refuses text containing '¤' in preflight, and
+        /// fails `insert` with `insert_error` when set.
+        struct Scripted {
+            erased: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            insert_error: Option<(&'static str, bool)>,
+        }
+        impl TextInjector for Scripted {
+            fn name(&self) -> &'static str {
+                "scripted"
+            }
+            fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
+                if text.contains('¤') {
+                    return Err(InjectorError {
+                        backend: "scripted",
+                        message: "the active layout cannot type this character".into(),
+                        retryable: false,
+                    });
+                }
+                Ok(())
+            }
+            fn erase(&mut self, _trigger: &str) -> Result<(), InjectorError> {
+                self.erased.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn insert(&mut self, _text: &str) -> Result<(), InjectorError> {
+                match self.insert_error {
+                    Some((message, retryable)) => Err(InjectorError {
+                        backend: "scripted",
+                        message: message.into(),
+                        retryable,
+                    }),
+                    None => Ok(()),
+                }
+            }
+        }
+        let run = |text: &str, insert_error| {
+            let erased = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut paste = PasteInjector {
+                inner: Box::new(Scripted {
+                    erased: erased.clone(),
+                    insert_error,
+                }),
+                checkpoint: OutputCheckpoint::default(),
+                delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+                pending_plan: None,
+            };
+            set_active_mode(TerminalPaste::Off, false, false, false);
+            crate::clipboard::UNAVAILABLE_PASTES_FOR_TEST.with(|cell| cell.set(Some(0)));
+            let result = paste.replace_rich(
+                ";br",
+                text,
+                "<b>x</b>",
+                wayexpand_core::ClipboardContentClass::default(),
+            );
+            crate::clipboard::UNAVAILABLE_PASTES_FOR_TEST.with(|cell| cell.set(None));
+            (result, erased.load(Ordering::Relaxed))
+        };
+        // Short ASCII: typed.
+        let (result, erased) = run("Thanks!", None);
+        assert!(result.is_ok());
+        assert_eq!(erased, 1);
+        // Longer than the typing limit, or a character the layout cannot
+        // type: refused, and the trigger is left in place.
+        for text in ["Best regards, Sam", "Grüße ¤"] {
+            let (result, erased) = run(text, None);
+            assert!(result.is_err(), "{text}");
+            assert_eq!(erased, 0, "{text}");
+        }
+        // A focus change or a disconnect while typing is reported as it
+        // happened: not retryable for focus, retryable for the connection.
+        let focus = wayexpand_core::InjectorError::REFUSAL_FOCUS_CHANGED;
+        let (result, _) = run("Thanks!", Some((focus, false)));
+        let error = result.unwrap_err();
+        assert_eq!(error.message, focus);
+        assert!(!error.retryable);
+        let (result, _) = run("Thanks!", Some(("libei server disconnected: EOF", true)));
+        assert!(result.unwrap_err().retryable);
+    }
+
+    #[test]
     fn status_reports_formatted_delivery_apart_from_terminal_paste() {
         let _guard = PASTE_MODE_TEST_LOCK
             .lock()
