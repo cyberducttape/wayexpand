@@ -30,8 +30,23 @@ if [ -z "$version" ]; then
 fi
 
 tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/wayexpand-launchpad-branch.XXXXXXXX")
+# Cleanup never changes the result: a publication that succeeded stays a
+# success, and a failure keeps its classified exit code. A leftover
+# directory (a Git process that has not exited yet, say) is retried briefly
+# and then reported on its own.
 cleanup() {
-    rm -rf "$tmpdir"
+    local status=$? attempt
+    for attempt in 1 2 3 4 5; do
+        if rm -rf "$tmpdir" 2>/dev/null; then
+            break
+        fi
+        sleep "$attempt"
+    done
+    if [ -e "$tmpdir" ]; then
+        printf '::warning title=Launchpad cleanup::could not remove %s; the publication result above is unaffected.\n' \
+            "$tmpdir" >&2
+    fi
+    exit "$status"
 }
 trap cleanup EXIT
 
@@ -143,6 +158,14 @@ remote_commit=$(awk -v ref="$remote_ref" '$2 == ref { print $1; exit }' "$remote
 (
     run_checked 'prepare local build branch' 60 "$tmpdir/git-init.stdout" \
         git -C "$source_dir" init --quiet || exit $?
+    # No background maintenance in a repository that is deleted when this
+    # script exits: an auto-gc still running would keep files open in it.
+    for setting in 'gc.auto 0' 'gc.autoDetach false' 'maintenance.auto false' \
+        'fetch.writeCommitGraph false'; do
+        # shellcheck disable=SC2086 # each setting is a key and a value
+        run_checked 'prepare local build branch' 60 "$tmpdir/git-config.stdout" \
+            git -C "$source_dir" config $setting || exit $?
+    done
     run_checked 'prepare local build branch' 60 "$tmpdir/git-config-name.stdout" \
         git -C "$source_dir" config user.name 'Stephan Loesevitz' || exit $?
     run_checked 'prepare local build branch' 60 "$tmpdir/git-config-email.stdout" \
