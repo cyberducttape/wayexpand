@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A formatted snippet whose clipboard paste cannot start (no data control,
+  or a selection that cannot be saved) now types its plain text directly,
+  within the usual typing limits. It no longer prepares the clipboard a
+  second time for the plain text first, which could happen in a
+  `raw_capture_apps` window with `terminal_paste = "always"`.
 - The GUI editor no longer marks a formatted snippet as modified when its
   saved HTML has leading or trailing whitespace, and it now notices an edit
   that only changes that whitespace.
