@@ -911,14 +911,20 @@ fn bounded_copy_request_deadline(now: Instant, batch_deadline: Instant) -> Insta
     (now + PASTE_WRITE_TIMEOUT).min(batch_deadline)
 }
 
+/// What one paste session offers: the plain text, and optionally an HTML
+/// version offered beside it.
+pub(super) struct PasteOffer {
+    pub(super) text: zeroize::Zeroizing<String>,
+    pub(super) html: Option<zeroize::Zeroizing<String>>,
+}
+
 /// Run one paste session on this thread: save the current clipboard text,
 /// offer `text`, serve the application's request, then restore the saved
 /// text and keep serving it until another client takes the clipboard.
 /// `abort` stops the session early; restoration is best effort because the
 /// protocol has no atomic ownership-conditional selection request.
 pub(super) fn paste_session(
-    text: zeroize::Zeroizing<String>,
-    html: Option<zeroize::Zeroizing<String>>,
+    PasteOffer { text, html }: PasteOffer,
     events: std::sync::mpsc::Sender<PasteEvent>,
     commands: std::sync::mpsc::Receiver<PasteCommand>,
     paste_dispatch_phase: Arc<AtomicU8>,

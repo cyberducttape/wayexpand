@@ -137,8 +137,10 @@ pub(crate) fn paste_text<E>(
         .name("wayexpand-paste".into())
         .spawn(move || {
             data_control::paste_session(
-                owned,
-                owned_html,
+                data_control::PasteOffer {
+                    text: owned,
+                    html: owned_html,
+                },
                 events_sender,
                 command_receiver,
                 worker_paste_dispatch_phase,
