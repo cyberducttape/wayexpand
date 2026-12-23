@@ -86,6 +86,15 @@ pub(crate) fn dispatch_window_transfers_total() -> u64 {
     DISPATCH_WINDOW_TRANSFERS.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// While `Some`, [`paste_text`] on this thread counts the call and reports
+    /// that paste is unavailable, without connecting to any compositor (a
+    /// unit test must never touch the session clipboard).
+    pub(crate) static UNAVAILABLE_PASTES_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Put `text` on the clipboard, call `press_paste` to send the paste key
 /// once it is offered, and wait for a complete text transfer to a clipboard
 /// reader. This cannot prove that the intended application inserted it.
@@ -100,6 +109,11 @@ pub(crate) fn paste_text<E>(
     selection: wayexpand_core::PasteSelection,
     mut paste_action: impl FnMut(PasteAction, &AtomicU8) -> Result<(), E>,
 ) -> Result<PasteOutcome, E> {
+    #[cfg(test)]
+    if let Some(calls) = UNAVAILABLE_PASTES_FOR_TEST.with(std::cell::Cell::get) {
+        UNAVAILABLE_PASTES_FOR_TEST.with(|cell| cell.set(Some(calls + 1)));
+        return Ok(PasteOutcome::Unavailable("test: no data control"));
+    }
     // A session that has not restored the clipboard yet still offers its
     // snippet. Starting another now would save that snippet as the
     // "previous" clipboard and put it back afterwards.

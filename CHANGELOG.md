@@ -4,6 +4,11 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A formatted snippet whose clipboard paste cannot start (no data control,
+  or a selection that cannot be saved) now types its plain text directly,
+  within the usual typing limits. It no longer prepares the clipboard a
+  second time for the plain text first, which could happen in a
+  `raw_capture_apps` window with `terminal_paste = "always"`.
 - Formatted (rich-text) snippets: a snippet's new `html` field holds a
   formatted version of its `replacement`. Where the daemon can paste (a
   compositor with `ext-data-control-v1`: KDE Plasma, Sway, Hyprland, niri,
