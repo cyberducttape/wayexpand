@@ -336,6 +336,9 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
     let live_source = live_status
         .as_ref()
         .and_then(|status| status["source"].as_str().map(str::to_owned));
+    let companion = live_status
+        .as_ref()
+        .is_some_and(crate::doctor::status::is_ibus_control_companion);
     let live_route = live_status.and_then(|status| {
         Some(format!(
             "{} capture → {} injection",
@@ -343,7 +346,11 @@ pub(crate) fn print_backend_diagnostics(include_experimental_input_method: bool)
             status["backend"].as_str()?
         ))
     });
-    if let Some(route) = &live_route {
+    if live_route.is_some() && companion {
+        println!(
+            "Capture readiness: ACTIVE (the IBus engine is selected for expansions and the control service is connected for quick insert and hotkeys; typing in each application is not verified)"
+        );
+    } else if let Some(route) = &live_route {
         println!(
             "Capture readiness: ACTIVE (the running daemon reports {route} connected; end-to-end typing is not verified)"
         );

@@ -364,10 +364,95 @@ pub(crate) fn insertion_from_status(snapshot: &serde_json::Value) -> serde_json:
     })
 }
 
+/// Whether the GNOME/IBus route is the selected input method, from the IBus
+/// chain diagnosis (read once per process).
+pub(crate) fn ibus_route_selected() -> bool {
+    static SELECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SELECTED.get_or_init(|| {
+        wayexpand_backend_ibus::chain::diagnose()
+            .checks
+            .iter()
+            .any(|check| {
+                check.id == "selected"
+                    && check.state == wayexpand_backend_ibus::chain::IbusCheckState::Pass
+            })
+    })
+}
+
+/// The running daemon is the control service (it reads no keyboard: source
+/// `stdin`) beside a selected IBus route. Expansions are then matched and
+/// committed by the IBus engine, and this daemon only types quick insert and
+/// hotkey output, so its capture and replacement reports say nothing about
+/// expansions. The IBus selection is read only when the source qualifies.
+pub(crate) fn is_ibus_control_companion(snapshot: &serde_json::Value) -> bool {
+    is_control_service(snapshot) && ibus_route_selected()
+}
+
+fn is_control_service(snapshot: &serde_json::Value) -> bool {
+    matches!(
+        snapshot.get("source").and_then(serde_json::Value::as_str),
+        Some("stdin" | "control")
+    ) && matches!(
+        snapshot.get("state").and_then(serde_json::Value::as_str),
+        Some("connected" | "running")
+    )
+}
+
 /// Explain the five operational capabilities users most need to understand.
 /// These describe the daemon's current report and deliberately do not claim
 /// real-client certification based on protocol discovery alone.
 pub(crate) fn session_capabilities_from_status(
+    snapshot: &serde_json::Value,
+    services: &crate::services::ServiceInventory,
+) -> serde_json::Value {
+    session_capabilities_with(snapshot, services, &ibus_route_selected)
+}
+
+/// [`session_capabilities_from_status`] with the IBus selection supplied,
+/// so tests need no desktop session.
+pub(crate) fn session_capabilities_with(
+    snapshot: &serde_json::Value,
+    services: &crate::services::ServiceInventory,
+    ibus_selected: &dyn Fn() -> bool,
+) -> serde_json::Value {
+    let mut report = daemon_session_capabilities(snapshot, services);
+    if is_control_service(snapshot) && ibus_selected() {
+        describe_ibus_control_companion(&mut report);
+    }
+    report
+}
+
+/// Rewrite the capabilities of a control service beside IBus so they
+/// describe what each part does: IBus captures and replaces for expansions,
+/// the control service only types quick insert and hotkey output.
+fn describe_ibus_control_companion(report: &mut serde_json::Value) {
+    report["service_role"] = serde_json::json!("ibus-control-companion");
+    report["capture"] = capability(
+        "ibus-engine",
+        "Expansions are captured by the WayExpand IBus engine in each application, not by this service.",
+        "The running service is the control service: it reads no keyboard and handles the control socket, quick insert and hotkeys.",
+        vec!["The IBus route report below covers the engine; check an application with `wayexpand ibus watch`."],
+    );
+    if let Some(summary) = report["injection"]["summary"].as_str() {
+        report["injection"]["summary"] = serde_json::json!(format!(
+            "For quick insert and hotkeys only: {summary} Expansions are committed by IBus."
+        ));
+    }
+    report["password_field_protection"] = capability(
+        "ibus-content-type",
+        "IBus capture stays off until the focused field reports a non-sensitive content type.",
+        "This relies on each application reporting its fields correctly; the control service captures no keys.",
+        vec!["Never test with real credentials; check a password field with `wayexpand ibus watch`."],
+    );
+    report["replacement_assurance"] = capability(
+        "ibus-surrounding-text",
+        "IBus replaces a trigger only when the application's surrounding text matches it, then commits the expansion.",
+        "The control service captures no keys and erases nothing; its keystroke-route assurance does not apply to expansions.",
+        vec!["Replacement in each application is not verified; try a harmless snippet in the apps you use."],
+    );
+}
+
+fn daemon_session_capabilities(
     snapshot: &serde_json::Value,
     services: &crate::services::ServiceInventory,
 ) -> serde_json::Value {
@@ -747,12 +832,19 @@ pub(crate) fn print_output_health_diagnostics() -> bool {
         );
     }
     let route = runtime_route_summary(&snapshot);
+    let companion = is_ibus_control_companion(&snapshot);
     print_session_capabilities(&snapshot);
     if let (Some(source), Some(backend)) = (
         route["capture_source"].as_str(),
         route["injection_backend"].as_str(),
     ) {
-        println!("Active route: {source} capture → {backend} injection");
+        if companion {
+            println!(
+                "Active route: IBus engine for expansions; control service ({backend} output) for quick insert and hotkeys"
+            );
+        } else {
+            println!("Active route: {source} capture → {backend} injection");
+        }
     }
     if let Some(mode) = route["insertion_mode"].as_str() {
         println!("Injection mode: {mode}");
@@ -790,6 +882,9 @@ pub(crate) fn print_output_health_diagnostics() -> bool {
         );
     }
     match route["sensitive_field_detection"].as_bool() {
+        _ if companion => println!(
+            "Sensitive-field detection: through IBus content types; the control service captures no keys"
+        ),
         Some(true) => println!("Sensitive-field detection: available on the active capture route"),
         Some(false) if terminal_apps_only => println!(
             "Sensitive-field warning: the active capture route cannot identify password fields; it acts only in {}",
@@ -815,7 +910,11 @@ pub(crate) fn print_output_health_diagnostics() -> bool {
         );
     }
     let insertion = insertion_from_status(&snapshot);
-    if let Some(explanation) = insertion["explanation"].as_str() {
+    if companion {
+        println!(
+            "Replacement assurance: expansions are replaced by IBus; the control service captures no keys and erases nothing"
+        );
+    } else if let Some(explanation) = insertion["explanation"].as_str() {
         println!("Replacement assurance: {explanation}");
     }
     if let Some(refused) = insertion["refused_total"]
@@ -828,7 +927,9 @@ pub(crate) fn print_output_health_diagnostics() -> bool {
             insertion["last_refusal"].as_str().unwrap_or("unknown")
         );
     }
-    let insertion_ok = insertion["assurance"].as_str() != Some("blocked");
+    // The control service beside IBus never erases, so a keystroke route
+    // refusing to erase is not a problem there.
+    let insertion_ok = companion || insertion["assurance"].as_str() != Some("blocked");
     let output = output_health_from_status(&snapshot, &crate::services::ServiceInventory::probe());
     let Some(health) = output["health"].as_str() else {
         return insertion_ok && !cleanup_degraded;
