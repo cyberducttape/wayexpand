@@ -37,6 +37,10 @@ name = "wx-e2e-secret-clip"
 path = "src/bin/secret_clip.rs"
 
 [[bin]]
+name = "wx-e2e-clip"
+path = "src/bin/clip.rs"
+
+[[bin]]
 name = "wx-e2e-cosmic-activate"
 path = "src/bin/cosmic_activate.rs"
 

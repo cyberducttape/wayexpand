@@ -200,5 +200,9 @@ if [ "$run_default_suite" -eq 1 ]; then
     # Ctrl+Shift+V chord from a clipboard ownership/lifetime failure.
     scenarios=all
     run_scenarios terminal-paste-shortcut
+    # Clipboard features of the paste route, in real applications.
+    scenarios=all
+    run_scenarios "terminal-paste-primary-selection terminal-paste-keeps-image-clipboard
+        rich-snippet-pastes-html"
 fi
 fi

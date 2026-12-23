@@ -1047,6 +1047,291 @@ scenario_terminal_paste_shortcut() {
     printf 'Ctrl+Shift+V inserted the exact clipboard payload into Konsole'
 }
 
+# --- clipboard features on the paste route (KWin: libei + ext-data-control)
+
+# clip_offer [--primary] offer TYPE=FILE...: own the selection in the
+# background with wx-e2e-clip; sets clip_offer_pid.
+clip_offer() {
+    "$bin/wx-e2e-clip" "$@" >>"$case_dir/clip.log" 2>&1 &
+    clip_offer_pid=$!
+    sink_pids="$sink_pids $clip_offer_pid"
+}
+
+# clip_types_include [--primary] TYPE
+clip_types_include() {
+    if [ "$1" = --primary ]; then
+        "$bin/wx-e2e-clip" --primary types 2>/dev/null | grep -Fxq "$2"
+    else
+        "$bin/wx-e2e-clip" types 2>/dev/null | grep -Fxq "$1"
+    fi
+}
+
+# clip_text_is [--primary] TEXT
+clip_text_is() {
+    if [ "$1" = --primary ]; then
+        [ "$("$bin/wx-e2e-clip" --primary read 'text/plain;charset=utf-8' 2>/dev/null)" = "$2" ]
+    else
+        [ "$("$bin/wx-e2e-clip" read 'text/plain;charset=utf-8' 2>/dev/null)" = "$1" ]
+    fi
+}
+
+# start_konsole_recorder: a Konsole whose terminal writes every byte it
+# receives to $out, raw. Sets out and konsole_pid.
+start_konsole_recorder() {
+    out="$case_dir/terminal.bin"
+    : >"$out"
+    recorder="$case_dir/record.sh"
+    printf '#!/bin/sh\nstty -icanon -echo min 1\nexec cat > "%s"\n' "$out" >"$recorder"
+    chmod +x "$recorder"
+    QT_QPA_PLATFORM=wayland konsole --nofork --separate -e "$recorder" \
+        >>"$case_dir/konsole.log" 2>&1 &
+    konsole_pid=$!
+    sink_pids="$sink_pids $konsole_pid"
+    sleep 4
+    kill -0 "$konsole_pid" 2>/dev/null || {
+        printf 'Konsole did not start: %s' "$(tail -n 1 "$case_dir/konsole.log" | cut -c 1-200)"
+        return 1
+    }
+}
+
+# konsole_expands TRIGGER EXPECTED: type TRIGGER into the focused Konsole
+# and check that, after the trigger and its erasure, EXPECTED arrived byte
+# for byte.
+konsole_expands() {
+    output_before=$(wc -c <"$out")
+    "$bin/wx-e2e-type" text "$1" >>"$case_dir/type.log" 2>&1 || return 2
+    sleep 0.3
+    daemon_sees "$1" || return 2
+    # The trigger's bytes, one DEL per trigger character, then the paste.
+    trigger_bytes=$(printf '%s' "$1" | wc -c)
+    expected_bytes=$(printf '%s' "$2" | wc -c)
+    expected_len=$((output_before + 2 * trigger_bytes + expected_bytes))
+    if ! wait_until 50 file_has_at_least "$out" "$expected_len"; then
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-after-input.txt"
+        terminal_paste_output_timeout "$out" "$expected_len" "$status"
+        return 1
+    fi
+    sleep 0.5
+    tail -c +$((output_before + 2 * trigger_bytes + 1)) "$out" >"$case_dir/got.txt"
+    printf '%s' "$2" >"$case_dir/expected.txt"
+    cmp -s "$case_dir/expected.txt" "$case_dir/got.txt" || {
+        status=$(daemon_status 2>/dev/null || true)
+        printf 'pasted bytes differ: expected=%s got=%s (stage=%s failure=%s)' \
+            "$expected_bytes" "$(wc -c <"$case_dir/got.txt")" \
+            "$(status_field "$status" terminal_paste_last_stage)" \
+            "$(status_field "$status" terminal_paste_last_failure)"
+        return 1
+    }
+}
+
+scenario_terminal_paste_primary_selection() {
+    # With terminal_paste_selection = "primary", a listed terminal gets the
+    # replacement through the primary selection and Shift+Insert. The
+    # clipboard is never touched (its owner keeps it), and the previous
+    # primary selection is restored afterwards.
+    command -v konsole >/dev/null 2>&1 || {
+        printf 'konsole is not installed'
+        return 2
+    }
+    e2e_extra_settings='terminal_apps = ["org.kde.konsole"]
+terminal_paste = "multiline"
+terminal_paste_selection = "primary"'
+    printf '%s\n' '[[expansion]]' 'trigger = ";ml"' \
+        'replacement = "first line\nsecond line"' | write_config
+    e2e_extra_settings=''
+    start_konsole_recorder || return 2
+    printf 'keep-me' >"$case_dir/clipboard.txt"
+    printf 'old-primary' >"$case_dir/primary.txt"
+    clip_offer offer "text/plain;charset=utf-8=$case_dir/clipboard.txt"
+    clipboard_owner=$clip_offer_pid
+    wait_until 30 clip_text_is keep-me || {
+        printf 'could not seed the session clipboard'
+        return 2
+    }
+    clip_offer --primary offer "text/plain;charset=utf-8=$case_dir/primary.txt"
+    wait_until 30 clip_text_is --primary old-primary || {
+        printf 'the compositor offers no primary selection over ext-data-control'
+        return 2
+    }
+    activate org.kde.konsole || :
+    start_daemon || return 2
+    wait_until 50 terminal_paste_active || {
+        printf 'WayExpand did not confirm Konsole paste mode before input'
+        return 2
+    }
+    status=$(daemon_status 2>/dev/null || true)
+    shortcut=$(status_field "$status" terminal_paste_shortcut)
+    [ "$shortcut" = shift_insert ] || {
+        printf 'status reports terminal_paste_shortcut=%s, not shift_insert' "${shortcut:-missing}"
+        return 1
+    }
+    konsole_expands ";ml" "first line
+second line" || return $?
+    if ! kill -0 "$clipboard_owner" 2>/dev/null || ! clip_text_is keep-me; then
+        printf 'the clipboard was taken or changed; it should not be touched'
+        return 1
+    fi
+    wait_until 30 clip_text_is --primary old-primary || {
+        printf 'the previous primary selection was not restored (now: %s)' \
+            "$("$bin/wx-e2e-clip" --primary read 'text/plain;charset=utf-8' 2>/dev/null |
+                cut -c 1-40)"
+        return 1
+    }
+    printf 'pasted with Shift+Insert from the primary selection; clipboard untouched; primary restored'
+}
+
+scenario_terminal_paste_keeps_image_clipboard() {
+    # The clipboard holds an image with a text version. A terminal paste
+    # borrows the clipboard and must give back both, the image byte for
+    # byte.
+    command -v konsole >/dev/null 2>&1 || {
+        printf 'konsole is not installed'
+        return 2
+    }
+    e2e_extra_settings='terminal_apps = ["org.kde.konsole"]
+terminal_paste = "multiline"'
+    printf '%s\n' '[[expansion]]' 'trigger = ";ml"' \
+        'replacement = "first line\nsecond line"' | write_config
+    e2e_extra_settings=''
+    start_konsole_recorder || return 2
+    # A 1x1 PNG.
+    printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' |
+        base64 -d >"$case_dir/image.png"
+    printf 'image caption' >"$case_dir/caption.txt"
+    clip_offer offer "image/png=$case_dir/image.png" \
+        "text/plain;charset=utf-8=$case_dir/caption.txt"
+    wait_until 30 clip_types_include image/png || {
+        printf 'could not seed an image on the session clipboard'
+        return 2
+    }
+    activate org.kde.konsole || :
+    start_daemon || return 2
+    wait_until 50 terminal_paste_active || {
+        printf 'WayExpand did not confirm Konsole paste mode before input'
+        return 2
+    }
+    konsole_expands ";ml" "first line
+second line" || return $?
+    wait_until 30 clip_types_include image/png || {
+        printf 'the image was not restored; clipboard types: %s' \
+            "$("$bin/wx-e2e-clip" types 2>/dev/null | tr '\n' ' ')"
+        return 1
+    }
+    "$bin/wx-e2e-clip" read image/png >"$case_dir/restored.png" 2>>"$case_dir/clip.log"
+    cmp -s "$case_dir/image.png" "$case_dir/restored.png" || {
+        printf 'the restored image differs: %s bytes, expected %s' \
+            "$(wc -c <"$case_dir/restored.png")" "$(wc -c <"$case_dir/image.png")"
+        return 1
+    }
+    clip_text_is 'image caption' || {
+        printf 'the restored text version differs'
+        return 1
+    }
+    printf 'pasted exactly; image/png restored byte for byte with its text version'
+}
+
+scenario_rich_snippet_pastes_html() {
+    # A snippet with an html version reaches a browser's editable area as
+    # formatted text through the clipboard and Ctrl+V, and the previous
+    # clipboard comes back.
+    browser_bin=${E2E_BROWSER_PATH:-}
+    if [ -z "$browser_bin" ]; then
+        browser_bin=$(command -v google-chrome-stable || command -v google-chrome ||
+            command -v chromium || true)
+    fi
+    if [ -z "$browser_bin" ] || ! command -v python3 >/dev/null 2>&1; then
+        printf 'Google Chrome or Chromium, or Python 3, is not installed'
+        return 2
+    fi
+    e2e_extra_settings='raw_capture_fallback_enabled = true
+raw_capture_apps = ["app_id_glob:*"]'
+    printf '%s\n' '[[expansion]]' 'trigger = ";;r"' 'replacement = "Best regards"' \
+        'html = "<b>Best</b> regards"' | write_config
+    e2e_extra_settings=''
+    start_sink e2e-a || return 2
+    start_daemon || return 2
+    activate e2e-a || return 2
+    wait_until 30 focused_app_is e2e-a || {
+        printf 'KWin tracker did not confirm the neutral starting window'
+        return 2
+    }
+    cat >"$case_dir/browser.html" <<'HTML'
+<!doctype html>
+<meta charset="utf-8">
+<div id="rich" contenteditable="true" style="min-height:4em"></div>
+<script>
+const rich = document.querySelector("#rich");
+function bold() {
+  return [...rich.querySelectorAll("*")].some(
+    (element) => Number(getComputedStyle(element).fontWeight) >= 600);
+}
+function report() {
+  const text = rich.textContent.replace(/\u00a0/g, " ");
+  if (text === "Best regards" && bold()) document.title = "WX-RICH-OK";
+  else if (text === "Best regards") document.title = "WX-RICH-PLAIN";
+  else if (text.includes(";;r")) document.title = "WX-RICH-TRIGGER";
+  else document.title = "WX-OTHER";
+}
+rich.addEventListener("input", report);
+document.title = "WX-READY";
+rich.focus();
+</script>
+HTML
+    browser_url_file="$work/rich.html"
+    cp "$case_dir/browser.html" "$browser_url_file"
+    browser_profile="$case_dir/chromium-profile"
+    "$browser_bin" --no-sandbox --ozone-platform=wayland \
+        --user-data-dir="$browser_profile" --no-first-run --no-default-browser-check \
+        --disable-features=DialMediaRouteProvider --remote-debugging-port=0 \
+        --remote-allow-origins='*' --app="file://$browser_url_file" \
+        >>"$case_dir/chromium.log" 2>&1 &
+    sink_pids="$sink_pids $!"
+    wait_until 100 browser_title_is WX-READY || {
+        printf 'Chromium did not expose the controlled editable area'
+        return 2
+    }
+    activate_browser_window || {
+        printf 'could not focus the controlled browser window'
+        return 2
+    }
+    wait_until 30 browser_is_focused || {
+        printf 'controlled browser was not the tracked focus'
+        return 2
+    }
+    printf 'clipboard-sentinel' >"$case_dir/sentinel.txt"
+    clip_offer offer "text/plain;charset=utf-8=$case_dir/sentinel.txt"
+    wait_until 30 clip_text_is clipboard-sentinel || {
+        printf 'could not seed the session clipboard'
+        return 2
+    }
+    wait_until 50 focused_app_known || {
+        printf 'WayExpand could not confirm browser focus'
+        return 2
+    }
+    "$bin/wx-e2e-type" text ";;r" >>"$case_dir/type.log" 2>&1 || return 2
+    daemon_sees ";;r"
+    wait_until 50 browser_title_is WX-RICH-OK || {
+        status=$(daemon_status 2>/dev/null || true)
+        printf '%s\n' "$status" >"$case_dir/status-after-rich.txt"
+        if browser_title_is WX-RICH-PLAIN; then
+            printf 'the snippet arrived as plain text, without its formatting'
+        elif browser_title_is WX-RICH-TRIGGER; then
+            printf 'the trigger remained in the editable area'
+        else
+            printf 'the editable area did not receive the snippet (stage=%s failure=%s)' \
+                "$(status_field "$status" terminal_paste_last_stage)" \
+                "$(status_field "$status" terminal_paste_last_failure)"
+        fi
+        return 1
+    }
+    wait_until 30 clip_text_is clipboard-sentinel || {
+        printf 'the previous clipboard was not restored after the formatted paste'
+        return 1
+    }
+    printf 'formatted snippet pasted as bold HTML into Chromium; clipboard restored'
+}
+
 scenario_browser_expansion_does_not_paste_stale_clipboard() {
     browser_short_trigger=';;h'
     browser_multiline_trigger=';;ml'
