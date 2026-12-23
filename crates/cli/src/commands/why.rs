@@ -1202,7 +1202,7 @@ fn verdict_text(
     ) {
         match terminal_paste_failure {
             Some("clipboard_rich_content") => return (
-                "WayExpand matched the trigger but left it in place because the current clipboard contains rich or non-text data it cannot restore. The replacement was not pasted.".into(),
+                "WayExpand matched the trigger but left it in place because the current clipboard contains rich data it cannot restore (images, copied files, text and HTML can be restored). The replacement was not pasted.".into(),
                 Some("Keep the safe default and copy plain text first, or add `terminal_paste_allow_clipboard_loss = true` under `[settings]` in config.toml. That option can discard the existing clipboard; it still refuses sensitive metadata and incomplete MIME offers.".into()),
             ),
             Some("clipboard_sensitive_metadata") => return (
