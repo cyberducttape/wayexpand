@@ -68,13 +68,25 @@ pub(super) struct KeymapCache {
 
 struct KeymapEntry {
     latest: Arc<str>,
+    /// When `latest` arrived.
+    received: Instant,
     /// Different keymaps arrived under these names: no keyboard with them
     /// can be translated.
     conflicting: bool,
-    /// The compositor reported a keymap change, so the next different
-    /// keymap replaces this one instead of conflicting with it.
-    replaceable: bool,
+    /// `latest` is what made the entry conflicting; an earlier
+    /// disagreement did not. Only such a conflict can be explained by a
+    /// keyboard's reported keymap change.
+    conflict_from_latest: bool,
+    /// The compositor reported that a keyboard with these names changed
+    /// its keymap, and no keymap has arrived since: `latest` may be the
+    /// old one, so it is not used, and the next keymap replaces it.
+    awaiting_fresh: bool,
 }
+
+/// A keymap that arrived this shortly before the compositor reported the
+/// change is taken as the changed keymap: the Wayland keymap event and the
+/// IPC event travel separately and either can come first.
+const FRESH_KEYMAP_WINDOW: Duration = Duration::from_secs(1);
 
 impl KeymapCache {
     /// A cache for a compositor that applies one keymap to every keyboard.
@@ -99,20 +111,30 @@ impl KeymapCache {
     pub(super) fn get(&self, names: &[String]) -> Option<&Arc<str>> {
         self.by_names
             .get(names)
-            .filter(|entry| !entry.conflicting)
+            .filter(|entry| !entry.conflicting && !entry.awaiting_fresh)
             .map(|entry| &entry.latest)
     }
 
     pub(super) fn insert(&mut self, names: Vec<String>, text: Arc<str>) {
+        self.insert_at(names, text, Instant::now());
+    }
+
+    fn insert_at(&mut self, names: Vec<String>, text: Arc<str>, now: Instant) {
         let seat_wide = self.seat_wide;
         if let Some(entry) = self.by_names.get_mut(&names) {
-            if entry.latest != text {
-                if !seat_wide && !entry.replaceable {
-                    entry.conflicting = true;
-                }
-                entry.replaceable = false;
-                entry.latest = text;
+            if entry.awaiting_fresh {
+                // The first keymap after a reported change is the changed
+                // keyboard's: it replaces the one it had. (An entry is
+                // only withheld this way while it has no conflict.)
+                entry.awaiting_fresh = false;
+            } else if entry.latest != text && !seat_wide {
+                entry.conflict_from_latest = !entry.conflicting;
+                entry.conflicting = true;
+            } else if entry.latest != text {
+                entry.conflict_from_latest = false;
             }
+            entry.latest = text;
+            entry.received = now;
             return;
         }
         if self.by_names.len() >= MAX_CACHED_KEYMAPS {
@@ -122,18 +144,45 @@ impl KeymapCache {
             names,
             KeymapEntry {
                 latest: text,
+                received: now,
                 conflicting: false,
-                replaceable: false,
+                conflict_from_latest: false,
+                awaiting_fresh: false,
             },
         );
     }
 
-    /// The compositor changed a keymap: trust the most recent keymap for
-    /// each set of names again, and let the next different one replace it.
-    pub(super) fn keymap_changed(&mut self) {
-        for entry in self.by_names.values_mut() {
-            entry.conflicting = false;
-            entry.replaceable = true;
+    /// The compositor changed the keymap of a keyboard with each of these
+    /// layout names, or of an unknown keyboard (`None`). Only those entries
+    /// are reconsidered: a change elsewhere says nothing about keyboards
+    /// that already disagree, so their conflicts stay.
+    ///
+    /// For an affected entry, a keymap that arrived just before the report
+    /// is the changed keyboard's new one: a conflict it alone caused is
+    /// cleared. A conflict that was already there stays, since the other
+    /// keyboard may still differ. An entry without a conflict is withheld
+    /// until the next keymap arrives, unless that keymap already did. An
+    /// unknown change withholds every entry without a conflict.
+    pub(super) fn keymap_changed(&mut self, layouts: Option<&[Vec<String>]>) {
+        self.keymap_changed_at(layouts, Instant::now());
+    }
+
+    fn keymap_changed_at(&mut self, layouts: Option<&[Vec<String>]>, now: Instant) {
+        for (names, entry) in &mut self.by_names {
+            let affected = layouts.is_none_or(|layouts| layouts.contains(names));
+            if !affected {
+                continue;
+            }
+            let fresh = layouts.is_some()
+                && now.saturating_duration_since(entry.received) <= FRESH_KEYMAP_WINDOW;
+            if entry.conflicting {
+                if fresh && entry.conflict_from_latest {
+                    entry.conflicting = false;
+                    entry.conflict_from_latest = false;
+                }
+            } else if !fresh {
+                entry.awaiting_fresh = true;
+            }
         }
     }
 
@@ -438,9 +487,9 @@ fn layout_worker(shared: Arc<Shared>, stopping: Arc<AtomicBool>) {
                     let deadline =
                         reconcile_at.min(Instant::now() + super::LAYOUT_STOP_CHECK_INTERVAL);
                     match events.next(deadline) {
-                        Ok(SwayInputEvent::KeymapChanged) => {
+                        Ok(SwayInputEvent::KeymapChanged(layouts)) => {
                             if let Ok(mut keymaps) = shared.keymaps.lock() {
-                                keymaps.keymap_changed();
+                                keymaps.keymap_changed(layouts.as_deref());
                             }
                             refresh(&shared);
                             reconcile_at = Instant::now() + RECONCILE_INTERVAL;
@@ -882,12 +931,20 @@ mod tests {
         let caps_escape = keymap_with_options("us", Some("caps:escape"));
         let swapped = keymap_with_options("us", Some("ctrl:swapcaps"));
         let names = keymap_layout_names(&plain).unwrap();
+        let changed = [names.clone()];
+        let start = Instant::now();
 
-        // The IPC event arrives before the new keymap.
+        // The IPC event arrives well after the old keymap and before the
+        // new one: nothing is used until the new keymap comes.
         let mut cache = KeymapCache::per_device();
-        cache.insert(names.clone(), Arc::from(plain.as_str()));
-        cache.keymap_changed();
-        cache.insert(names.clone(), Arc::from(caps_escape.as_str()));
+        cache.insert_at(names.clone(), Arc::from(plain.as_str()), start);
+        cache.keymap_changed_at(Some(&changed), start + Duration::from_secs(10));
+        assert!(cache.get(&names).is_none());
+        cache.insert_at(
+            names.clone(),
+            Arc::from(caps_escape.as_str()),
+            start + Duration::from_secs(10),
+        );
         assert_eq!(
             cache.get(&names).map(|text| &**text),
             Some(caps_escape.as_str())
@@ -896,16 +953,56 @@ mod tests {
         cache.insert(names.clone(), Arc::from(swapped.as_str()));
         assert!(cache.get(&names).is_none());
 
-        // The new keymap arrives before the IPC event.
+        // The new keymap arrives just before the IPC event: the conflict
+        // it caused is the change itself.
         let mut cache = KeymapCache::per_device();
-        cache.insert(names.clone(), Arc::from(plain.as_str()));
-        cache.insert(names.clone(), Arc::from(caps_escape.as_str()));
+        cache.insert_at(names.clone(), Arc::from(plain.as_str()), start);
+        let new_at = start + Duration::from_secs(10);
+        cache.insert_at(names.clone(), Arc::from(caps_escape.as_str()), new_at);
         assert!(cache.get(&names).is_none());
-        cache.keymap_changed();
+        cache.keymap_changed_at(Some(&changed), new_at + Duration::from_millis(20));
         assert_eq!(
             cache.get(&names).map(|text| &**text),
             Some(caps_escape.as_str())
         );
+    }
+
+    #[test]
+    fn a_keymap_change_elsewhere_never_clears_an_existing_ambiguity() {
+        // Two US keyboards with different XKB options disagree.
+        let plain = keymap_with_options("us", None);
+        let caps_escape = keymap_with_options("us", Some("caps:escape"));
+        let us = keymap_layout_names(&plain).unwrap();
+        let german = keymap_with_options("de", None);
+        let de = keymap_layout_names(&german).unwrap();
+        assert_ne!(us, de);
+        let start = Instant::now();
+        let mut cache = KeymapCache::per_device();
+        cache.insert_at(us.clone(), Arc::from(plain.as_str()), start);
+        cache.insert_at(us.clone(), Arc::from(caps_escape.as_str()), start);
+        assert!(cache.get(&us).is_none());
+
+        // A third keyboard changes to German, before or after its keymap.
+        let later = start + Duration::from_secs(30);
+        cache.keymap_changed_at(Some(std::slice::from_ref(&de)), later);
+        cache.insert_at(de.clone(), Arc::from(german.as_str()), later);
+        cache.keymap_changed_at(Some(std::slice::from_ref(&de)), later);
+        assert!(cache.get(&us).is_none(), "the US keyboards still disagree");
+        assert_eq!(cache.get(&de).map(|text| &**text), Some(german.as_str()));
+
+        // A change reported for one of the US keyboards, long after the
+        // disagreement arose, does not prove the other now agrees.
+        cache.keymap_changed_at(Some(std::slice::from_ref(&us)), later);
+        cache.insert_at(us.clone(), Arc::from(plain.as_str()), later);
+        assert!(cache.get(&us).is_none());
+
+        // An event naming no keyboard withholds every usable keymap until
+        // a keymap arrives again.
+        cache.keymap_changed_at(None, later);
+        assert!(cache.get(&de).is_none());
+        cache.insert_at(de.clone(), Arc::from(german.as_str()), later);
+        assert_eq!(cache.get(&de).map(|text| &**text), Some(german.as_str()));
+        assert!(cache.get(&us).is_none());
     }
 
     fn seat(name: &str, devices: Value) -> Value {

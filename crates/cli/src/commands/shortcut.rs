@@ -21,7 +21,40 @@ use crate::*;
 /// Plasma's emoji selector.
 pub(crate) const DEFAULT_SHORTCUT: &str = "Ctrl+Alt+Space";
 const PICKER_COMMAND: &str = "wayexpand-gui --picker";
-const USAGE: &str = "usage: wayexpand shortcut [status] [--json] | set [KEYS] | remove";
+const USAGE: &str = "usage: wayexpand shortcut [status] [--json] | set [KEYS] [--json] | remove";
+
+/// What `set` achieved beyond refusing conflicts (a conflict is an error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShortcutState {
+    /// The running compositor reports the shortcut as loaded.
+    Active,
+    /// The desktop's own shortcut service (KDE, GNOME) accepted it.
+    Registered,
+    /// The configuration is saved, but the compositor did not reload it.
+    SavedPendingReload { reason: String },
+    /// The configuration is saved and reloaded, but nothing confirmed that
+    /// the running compositor uses it.
+    SavedUnverified { reason: String },
+}
+
+impl ShortcutState {
+    fn name(&self) -> &'static str {
+        match self {
+            ShortcutState::Active => "active",
+            ShortcutState::Registered => "registered",
+            ShortcutState::SavedPendingReload { .. } => "saved_pending_reload",
+            ShortcutState::SavedUnverified { .. } => "saved_unverified",
+        }
+    }
+
+    fn reason(&self) -> Option<&str> {
+        match self {
+            ShortcutState::Active | ShortcutState::Registered => None,
+            ShortcutState::SavedPendingReload { reason }
+            | ShortcutState::SavedUnverified { reason } => Some(reason),
+        }
+    }
+}
 
 pub(crate) fn shortcut_command(args: Args) -> Result<()> {
     let mut rest: Vec<String> = args.collect();
@@ -55,18 +88,43 @@ pub(crate) fn shortcut_command(args: Args) -> Result<()> {
             }
             Ok(())
         }
-        Some("set") if !json && rest.len() <= 2 => {
+        Some("set") if rest.len() <= 2 => {
             let spec = rest.get(1).map_or(DEFAULT_SHORTCUT, String::as_str);
             let keys = Keys::parse(spec).map_err(|reason| usage_error(&reason))?;
             if !desktop.supported() {
                 bail!("{}", desktop.manual_instructions());
             }
-            desktop.set(&keys)?;
-            println!(
-                "Quick Picker shortcut set to {} on {}. Press it in any text field to search and insert a snippet.",
-                keys.display(),
-                desktop.name()
-            );
+            let state = desktop.set(&keys)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "desktop": desktop.name(),
+                        "shortcut": keys.display(),
+                        "state": state.name(),
+                        "reason": state.reason(),
+                    })
+                );
+                return Ok(());
+            }
+            match &state {
+                ShortcutState::Active | ShortcutState::Registered => println!(
+                    "Quick Picker shortcut set to {} on {}. Press it in any text field to search and insert a snippet.",
+                    keys.display(),
+                    desktop.name()
+                ),
+                ShortcutState::SavedPendingReload { reason } => println!(
+                    "Quick Picker shortcut {} is saved, but {} has not loaded it ({reason}). Reload {} to use it.",
+                    keys.display(),
+                    desktop.name(),
+                    desktop.name()
+                ),
+                ShortcutState::SavedUnverified { reason } => println!(
+                    "Quick Picker shortcut {} is saved, but WayExpand could not confirm that {} is using it ({reason}). Press it to check.",
+                    keys.display(),
+                    desktop.name()
+                ),
+            }
             Ok(())
         }
         Some("remove") if !json && rest.len() == 1 => {
@@ -450,10 +508,10 @@ impl Desktop {
         }
     }
 
-    fn set(&self, keys: &Keys) -> Result<()> {
+    fn set(&self, keys: &Keys) -> Result<ShortcutState> {
         match self {
-            Desktop::Kde => kde::set(keys),
-            Desktop::Gnome => gnome::set(keys),
+            Desktop::Kde => kde::set(keys).map(|()| ShortcutState::Registered),
+            Desktop::Gnome => gnome::set(keys).map(|()| ShortcutState::Registered),
             Desktop::ConfigFile(compositor) => config_file::set(*compositor, keys),
             Desktop::Other(_) => unreachable!("checked by supported()"),
         }
