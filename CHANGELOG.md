@@ -10,7 +10,9 @@ All notable changes to WayExpand are documented here.
   the trigger is typed once as instructed, and it ignored the greeting under
   an alias. All three now require an enabled, global, static, plain-text
   snippet that expands immediately; a formatted (`html`) snippet is no longer
-  used for the test.
+  used for the test, nor one whose trigger a longer trigger or alias extends
+  (`;;hello` beside `;;hello-world`), since typing it once leaves WayExpand
+  waiting for the longer one.
 - Formatted (rich-text) snippets: a snippet's new `html` field holds a
   formatted version of its `replacement`. Where the daemon can paste (a
   compositor with `ext-data-control-v1`: KDE Plasma, Sway, Hyprland, niri,

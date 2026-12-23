@@ -1258,16 +1258,35 @@ impl ValidatedConfig {
 impl Config {
     /// The snippet a first-run or setup test may type: the tutorial if
     /// present, otherwise the shipped greeting. See
-    /// [`ExpansionConfig::is_onboarding_candidate`].
+    /// [`ExpansionConfig::is_onboarding_candidate`]. The test types the
+    /// snippet's `trigger` once, so a candidate whose trigger some longer
+    /// trigger or alias extends (`;;hello` beside `;;hello-world`) is
+    /// skipped: the engine waits for the longer one instead of expanding.
     pub fn onboarding_test_expansion(&self) -> Option<&ExpansionConfig> {
+        let usable =
+            |expansion: &ExpansionConfig| !self.trigger_waits_for_longer(&expansion.trigger);
         self.expansion
             .iter()
-            .find(|expansion| expansion.is_onboarding_tutorial())
+            .find(|expansion| expansion.is_onboarding_tutorial() && usable(expansion))
             .or_else(|| {
                 self.expansion
                     .iter()
-                    .find(|expansion| expansion.is_shipped_greeting())
+                    .find(|expansion| expansion.is_shipped_greeting() && usable(expansion))
             })
+    }
+
+    /// Whether typing `trigger` leaves the engine waiting because a longer
+    /// trigger could still complete. Uses the engine's own matcher over the
+    /// same effective triggers (aliases and case variants of every enabled
+    /// literal snippet), so the answer follows matching exactly.
+    fn trigger_waits_for_longer(&self, trigger: &str) -> bool {
+        let triggers = self
+            .expansion
+            .iter()
+            .filter(|expansion| expansion.is_keyboard_matchable() && !expansion.is_regex())
+            .flat_map(ExpansionConfig::effective_triggers);
+        crate::matcher::Matcher::try_new(triggers)
+            .map_or(true, |matcher| matcher.has_continuation(trigger.chars()))
     }
 
     /// Validate and merge the primary configuration with every portable layer

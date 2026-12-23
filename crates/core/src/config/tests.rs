@@ -1945,3 +1945,40 @@ fn onboarding_finds_the_greeting_under_an_alias_and_prefers_the_tutorial() {
         Some(";hello")
     );
 }
+
+#[test]
+fn onboarding_skips_a_trigger_that_a_longer_trigger_extends() {
+    const GREETING: &str =
+        "[[expansion]]\ntrigger = ';;hello'\nreplacement = 'Hello from Wayland!'\n";
+    // The greeting would wait for ;;hello-world, so nothing is chosen.
+    assert_eq!(
+        onboarding_pick(&format!(
+            "{GREETING}\n[[expansion]]\ntrigger = ';;hello-world'\nreplacement = 'Hello World!'\n"
+        )),
+        None
+    );
+    // The tutorial overlapped by a longer alias of another snippet.
+    assert_eq!(
+        onboarding_pick(&format!(
+            "{TUTORIAL}\n[[expansion]]\ntrigger = ';x'\naliases = [';hello-there']\nreplacement = 'x'\n"
+        )),
+        None
+    );
+    // A disabled longer trigger does not make the engine wait.
+    assert_eq!(
+        onboarding_pick(&format!(
+            "{GREETING}\n[[expansion]]\ntrigger = ';;hello-world'\nreplacement = 'Hello World!'\nenabled = false\n"
+        ))
+        .as_deref(),
+        Some(";;hello")
+    );
+    // An unambiguous alternative is chosen: the tutorial is overlapped, the
+    // greeting is not.
+    assert_eq!(
+        onboarding_pick(&format!(
+            "{TUTORIAL}\n{GREETING}\n[[expansion]]\ntrigger = ';hello!'\nreplacement = 'x'\n"
+        ))
+        .as_deref(),
+        Some(";;hello")
+    );
+}
