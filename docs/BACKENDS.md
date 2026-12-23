@@ -290,9 +290,15 @@ you press Enter. Pasted text is not limited by `keystroke_max_chars` or the
 keyboard layout. WayExpand attempts to restore the previous clipboard
 selection on a best-effort basis. It checks clipboard ownership immediately
 before restoring, but Wayland has no atomic ownership-conditional restore, so
-a user copy racing that final check can still be overwritten. Temporary paste
-is refused when the current selection includes rich or non-text MIME data
-that WayExpand cannot preserve. If the compositor lacks `ext-data-control-v1`,
+a user copy racing that final check can still be overwritten. Text, HTML,
+images and copied files are saved and restored. Every format an image is
+offered in is saved, since formats are not interchangeable (a GIF's
+animation, an SVG's vectors). Everything saved together may be up to 16 MiB
+and must be read within the one-second preparation budget. Temporary paste
+is refused, without touching the selection, when it cannot be saved
+completely: other rich data (an office document's native format, for
+example), more than that limit, or an owner too slow to provide every
+format. If the compositor lacks `ext-data-control-v1`,
 only replacements within the configured
 `keystroke_max_chars` limit can fall back to typing; longer ones are refused
 before the trigger is erased. A

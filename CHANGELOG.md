@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Paste mode now keeps an image or copied files on the clipboard. Previously
+  it refused to paste, and typed or refused the replacement instead, whenever
+  the clipboard held anything but text or HTML. Images (every format the
+  owner offers) and file-manager file lists are now saved and restored like
+  text, up to 16 MiB in all. A selection that cannot be saved completely
+  (too large, too slow to read, or another rich format) is still refused
+  unless `terminal_paste_allow_clipboard_loss` is set.
 - Terminal paste can use the primary selection: with
   `terminal_paste_selection = "primary"`, a replacement in `terminal_apps`
   goes on the primary selection and Shift+Insert is pressed, for terminals
