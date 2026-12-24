@@ -4,6 +4,13 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Validation now refuses a snippet whose trigger and aliases are all longer
+  than `max_buffer_chars`, since the rolling buffer evicts characters before
+  such a trigger can be typed in full. The error names the snippet and how
+  far to raise `max_buffer_chars`. Each spelling counts in its composed
+  form, regex triggers are exempt, and snippets in disabled groups are
+  checked too, so enabling a group cannot make the library invalid.
+
 - The onboarding check now types the trigger into the real matching engine
   (`OnboardingMatcher`) instead of a copy of its rules, over a sanitized
   configuration with no commands, templates, formatted text or output
