@@ -13,7 +13,10 @@ All notable changes to WayExpand are documented here.
   so a cluster whose start the rolling buffer later evicts still counts as
   one cluster, and independent characters on either side of an eviction
   stay separate. Backspace deletes the cluster recorded while typing, so a
-  deleted half of a flag pair no longer stays behind to complete a trigger.
+  deleted half of a flag pair no longer stays behind to complete a trigger. Flags pair
+  by the parity of the whole run of regional indicators, counted as typed,
+  so a long run of flags is segmented correctly after the buffer evicts its
+  start.
 - A trigger that was already typed when the window's title changed can now
   complete only if the window allowed it when it was typed, too. Before,
   with `;sig` waiting for a word boundary and `;;sig` limited to an

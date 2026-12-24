@@ -9275,6 +9275,10 @@ fn backspace_follows_the_clusters_recorded_while_typing() {
             "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}",
             3,
         ),
+        // WE-NEW-004: runs of flags longer than the buffer.
+        (4, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}\u{1f1ea}\u{1f1f8}", 4),
+        (6, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}\u{1f1ea}\u{1f1f8}\u{1f1f3}\u{1f1f1}", 5),
+        (3, "x\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}", 3),
         (4, "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 1),
         (5, "x\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2),
         (2, "ae\u{301}\u{302}", 2),
@@ -9336,4 +9340,47 @@ fn a_deleted_half_flag_does_not_complete_a_trigger() {
     replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}");
     engine.process(InputEvent::Backspace);
     assert_eq!(replaced_while_typing(&mut engine, ";x"), [";x"]);
+}
+
+/// WE-NEW-004: flag pairing follows the whole run of regional indicators,
+/// even after the buffer evicted its start.
+#[test]
+fn flags_pair_by_the_whole_run_after_eviction() {
+    let flags = "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}";
+    let spain = "\u{1f1ea}\u{1f1f8}";
+    let config = |trigger: &str| {
+        format!(
+            "[settings]\nmax_buffer_chars = 4\n\n\
+             [[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n"
+        )
+    };
+    // A trigger starting with a whole flag after three others expands.
+    let trigger = format!("{spain};");
+    for deferred in [false, true] {
+        let mut engine = engine_for(&config(&trigger));
+        let mut fired = 0;
+        for character in flags.chars().chain(trigger.chars()) {
+            fired += if deferred {
+                engine
+                    .process_deferred(InputEvent::TextChar(character))
+                    .len()
+            } else {
+                engine.process(InputEvent::TextChar(character)).len()
+            };
+        }
+        assert_eq!(fired, 1, "deferred={deferred}");
+    }
+    // One starting with the second half of a flag does not.
+    let mut engine = engine_for(&config("\u{1f1f8};"));
+    assert!(replaced_while_typing(&mut engine, &format!("{flags}{spain};")).is_empty());
+    // After Backspace deletes Spain, a trigger on the flag before it works.
+    let italy = "\u{1f1ee}\u{1f1f9}";
+    let mut engine = engine_for(&config(&format!("{italy};")));
+    replaced_while_typing(&mut engine, &format!("{flags}{spain}"));
+    engine.process(InputEvent::Backspace);
+    assert_eq!(engine.buffer.iter().collect::<String>(), italy);
+    assert_eq!(
+        replaced_while_typing(&mut engine, ";"),
+        [format!("{italy};")]
+    );
 }
