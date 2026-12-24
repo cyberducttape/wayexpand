@@ -8778,3 +8778,142 @@ app_filter = ["org.kde.kate"]
     engine.process(window("org.kde.kate"));
     assert!(type_text(&mut engine, ";addr").is_empty());
 }
+
+fn typed_in(engine: &mut ExpansionEngine, text: &str) -> Vec<String> {
+    let mut inserted = Vec::new();
+    for character in text.chars() {
+        for result in engine.process(InputEvent::TextChar(character)) {
+            inserted.push(result.replacement_text().to_owned());
+        }
+    }
+    inserted
+}
+
+fn focus_window(engine: &mut ExpansionEngine, app: &str, title: Option<&str>) {
+    engine.process(InputEvent::WindowChanged(Some(WindowContext {
+        app_id: Some(app.into()),
+        title: title.map(Into::into),
+        instance_id: Some("window-1".into()),
+    })));
+}
+
+/// WE-010: a trigger the window does not allow, ending partway through a
+/// global trigger, must not throw away what was typed of the global one.
+#[test]
+fn restricted_suffix_does_not_destroy_global_prefix() {
+    let mut engine = ExpansionEngine::new(
+        Config::parse(
+            r#"[[expansion]]
+trigger = ";hello"
+replacement = "Hello!"
+
+[[expansion]]
+trigger = "he"
+replacement = "Kate only"
+app_filter = ["org.kde.kate"]
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    focus_window(&mut engine, "firefox", None);
+    assert_eq!(typed_in(&mut engine, ";hello"), ["Hello!"]);
+}
+
+/// A trigger completed while the window did not allow it must not expand on
+/// the next keystroke once a retitle makes a `title_contains:` filter allow
+/// it. (A trigger only partly typed before the retitle still matches; see
+/// `republished_focus_keeps_a_partly_typed_trigger`.)
+#[test]
+fn a_retitle_that_allows_a_trigger_does_not_revive_one_typed_before() {
+    let mut engine = ExpansionEngine::new(
+        Config::parse(
+            r#"[[expansion]]
+trigger = ";sig"
+replacement = "Mail signature"
+app_filter = ["title_contains:inbox"]
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";sig").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    assert!(typed_in(&mut engine, " ").is_empty());
+    assert_eq!(typed_in(&mut engine, ";sig"), ["Mail signature"]);
+}
+
+/// WE-012: a retitle that no filter reads keeps eligibility and typed
+/// context as they were.
+#[test]
+fn a_retitle_no_filter_reads_keeps_typed_context() {
+    let mut engine = ExpansionEngine::new(
+        Config::parse(
+            r#"[[expansion]]
+trigger = ";addr"
+replacement = "Home address"
+
+[[expansion]]
+trigger = ";address"
+replacement = "Work address"
+app_filter = ["org.kde.kate"]
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    focus_window(&mut engine, "firefox", Some("Page one"));
+    let inputs = engine.eligibility_inputs.clone();
+    assert!(typed_in(&mut engine, ";ad").is_empty());
+    focus_window(&mut engine, "firefox", Some("Page two"));
+    assert_eq!(engine.eligibility_inputs, inputs);
+    assert_eq!(typed_in(&mut engine, "dr"), ["Home address"]);
+}
+
+/// WE-011: diagnostics report what the matcher does in the focused window.
+#[test]
+fn diagnostics_follow_the_focused_windows_trigger_eligibility() {
+    let source = r#"[[expansion]]
+trigger = ";addr"
+replacement = "Home address"
+
+[[expansion]]
+trigger = ";address"
+replacement = "Work address"
+app_filter = ["org.kde.kate"]
+"#;
+    let explain = |app: &str, typed: &str| {
+        let mut engine = ExpansionEngine::new(Config::parse(source).unwrap()).unwrap();
+        focus_window(&mut engine, app, None);
+        engine.explain(typed, "libei")
+    };
+    let mode = |explanation: &Explanation| {
+        explanation
+            .checks
+            .iter()
+            .find(|check| check.name == "match mode")
+            .map(|check| check.status)
+    };
+    let firefox = explain("firefox", ";addr");
+    assert_eq!(mode(&firefox), Some(CheckStatus::Info), "{firefox:?}");
+    let kate = explain("org.kde.kate", ";addr");
+    assert_eq!(mode(&kate), Some(CheckStatus::Warn), "{kate:?}");
+
+    // The longer Kate-only trigger is not offered as the match in Firefox.
+    let overlap = r#"[[expansion]]
+trigger = "dr"
+replacement = "Doctor"
+
+[[expansion]]
+trigger = ";addr"
+replacement = "Kate only"
+app_filter = ["org.kde.kate"]
+"#;
+    let mut engine = ExpansionEngine::new(Config::parse(overlap).unwrap()).unwrap();
+    focus_window(&mut engine, "firefox", None);
+    assert_eq!(
+        engine.explain(";addr", "libei").snippet.as_deref(),
+        Some("dr")
+    );
+}

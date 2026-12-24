@@ -440,6 +440,10 @@ impl ExpansionEngine {
     /// case: `:a` matches only once the next character rules out `:address`.
     /// Returns the configured expansion and the matched suffix length.
     fn match_completed_by(&mut self, character: char) -> Option<(usize, usize)> {
+        if std::mem::take(&mut self.rejected_trigger_pending) {
+            // What ends the buffer was refused for this window when typed.
+            return None;
+        }
         let suffix = self
             .find_match_suffix()
             .filter(|suffix| !self.suffix_is_restored_reservation(suffix.raw_length))?;
@@ -530,29 +534,29 @@ impl ExpansionEngine {
     }
 
     /// Whether the buffer, with `character` already appended, now ends in a
-    /// complete literal trigger that nothing can extend.
+    /// complete literal trigger that nothing can extend. Only triggers the
+    /// focused window allows are considered; text typed while one was not
+    /// allowed cannot complete it later, because a change in what the window
+    /// allows clears the buffer (see `refresh_trigger_eligibility`).
     fn settled_literal_match(&mut self) -> SettledMatch {
-        if let Some(settled) = self.settled_literal_match_among_eligible() {
-            return settled;
+        if let Some(suffix) = self.find_match_suffix() {
+            return self.settle_suffix(suffix);
         }
-        if self.eligible_triggers.is_none() {
-            return SettledMatch::Continue;
+        if self.eligible_triggers.is_some() {
+            // No trigger the window allows ends here. If one it does not
+            // allow does, remember that: should the window come to allow it
+            // before the next keystroke (a retitle, or window context
+            // restored after a reload), that keystroke must not complete it.
+            // The buffer is kept, so a global trigger this text begins (";he"
+            // of ";hello") still matches.
+            let eligible = self.eligible_triggers.take();
+            let ineligible_ends_here = self.find_match_suffix().is_some();
+            self.eligible_triggers = eligible;
+            if ineligible_ends_here {
+                self.rejected_trigger_pending = true;
+            }
         }
-        // No trigger the focused window allows ends here. A complete trigger
-        // limited to another application is still taken, so `match_allowed`
-        // refuses it and its text is consumed: left in the buffer, it would
-        // expand on the next keystroke after focus moved to its application.
-        let eligible = self.eligible_triggers.take();
-        let settled = self.settled_literal_match_among_eligible();
-        self.eligible_triggers = eligible;
-        settled.unwrap_or(SettledMatch::Continue)
-    }
-
-    /// [`Self::settled_literal_match`] over the triggers
-    /// `eligible_triggers` allows; `None` when none ends the buffer.
-    fn settled_literal_match_among_eligible(&mut self) -> Option<SettledMatch> {
-        let suffix = self.find_match_suffix()?;
-        Some(self.settle_suffix(suffix))
+        SettledMatch::Continue
     }
 
     fn settle_suffix(&mut self, suffix: MatchSuffix) -> SettledMatch {

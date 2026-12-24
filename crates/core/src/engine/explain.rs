@@ -122,15 +122,20 @@ impl ExpansionEngine {
                 if !typed.ends_with(&variant) {
                     continue;
                 }
+                // As the matcher does, a trigger the focused window allows
+                // wins over a longer one it does not.
                 let key = (
                     expansion.is_keyboard_matchable(),
+                    self.app_filter_allows(index, expansion),
                     expansion.enabled,
                     variant.chars().count(),
                 );
                 let replaces = candidate.as_ref().is_none_or(|(previous_index, previous)| {
+                    let previous_expansion = &self.config.expansion[*previous_index];
                     key >= (
-                        self.config.expansion[*previous_index].is_keyboard_matchable(),
-                        self.config.expansion[*previous_index].enabled,
+                        previous_expansion.is_keyboard_matchable(),
+                        self.app_filter_allows(*previous_index, previous_expansion),
+                        previous_expansion.enabled,
                         previous.chars().count(),
                     )
                 });
@@ -215,9 +220,15 @@ impl ExpansionEngine {
                     .config
                     .expansion
                     .iter()
+                    .enumerate()
                     .take_while(|_| deadline.is_none_or(|deadline| Instant::now() < deadline))
-                    .filter(|other| other.is_keyboard_matchable())
-                    .find_map(|other| {
+                    // Only what the runtime matcher would wait for: active
+                    // snippets the focused window allows.
+                    .filter(|(other_index, other)| {
+                        self.config.expansion_is_active(other)
+                            && self.app_filter_allows(*other_index, other)
+                    })
+                    .find_map(|(_, other)| {
                         other.effective_triggers().into_iter().find(|trigger| {
                             trigger.len() > variant.len() && trigger.starts_with(variant.as_str())
                         })

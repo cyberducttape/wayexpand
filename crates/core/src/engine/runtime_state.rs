@@ -32,7 +32,7 @@ impl ExpansionEngine {
             instance_id: window.instance_id.clone(),
         });
         self.current_window = window;
-        self.refresh_trigger_eligibility();
+        self.refresh_trigger_eligibility(false);
     }
 
     /// Returns whether the user has manually paused text expansion.
