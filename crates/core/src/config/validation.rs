@@ -130,8 +130,7 @@ impl Config {
             snippets: metadata.snippets,
             undo_chord: metadata.undo_chord,
             hotkeys: metadata.hotkeys,
-            regex_triggers: crate::regex_trigger::RegexTriggers::new(metadata.regex_triggers)
-                .map(Arc::new),
+            regex_triggers: metadata.regex_triggers.map(Arc::new),
         })
     }
 
@@ -638,11 +637,56 @@ impl Config {
             }
         }
 
+        // The rolling buffer evicts its oldest character once it holds
+        // max_buffer_chars, so a snippet with no spelling that fits can never
+        // match. Each configured spelling (trigger or alias) can be typed in
+        // its composed form, the shortest; generated case variants and
+        // decomposed forms are alternatives, not requirements. Checked for
+        // every enabled snippet, as duplicates are, so switching a group on
+        // cannot make the library invalid.
+        for (index, expansion) in self.expansion.iter().enumerate() {
+            if !expansion.is_keyboard_matchable() || expansion.is_regex() {
+                continue;
+            }
+            let shortest = std::iter::once(&expansion.trigger)
+                .chain(&expansion.aliases)
+                .map(|spelling| {
+                    use unicode_normalization::UnicodeNormalization;
+                    spelling.nfc().count()
+                })
+                .min()
+                .unwrap_or(0);
+            if shortest > self.settings.max_buffer_chars {
+                return Err(ConfigError::TriggerLongerThanBuffer {
+                    index,
+                    length: shortest,
+                    maximum: self.settings.max_buffer_chars,
+                });
+            }
+        }
+
         // Triggers stay unique across groups, checked above over every
         // enabled snippet, so switching a group on can never make the
         // library invalid. Only the matcher leaves switched-off groups out.
         enabled.retain(|(index, _)| self.group_enabled(&self.expansion[*index].group));
+        // The combined regex program must fit with every group switched on,
+        // for the same reason. The set used is then built without the
+        // switched-off ones (a subset, which fits too).
+        let all_regex_count = regex_triggers.len();
+        let all_regex_set = crate::regex_trigger::RegexTriggers::new(regex_triggers.clone())
+            .map_err(|_| ConfigError::RegexTriggersTooLarge {
+                count: all_regex_count,
+            })?;
         regex_triggers.retain(|(index, _)| self.group_enabled(&self.expansion[*index].group));
+        let regex_triggers = if regex_triggers.len() == all_regex_count {
+            all_regex_set
+        } else {
+            crate::regex_trigger::RegexTriggers::new(regex_triggers).map_err(|_| {
+                ConfigError::RegexTriggersTooLarge {
+                    count: all_regex_count,
+                }
+            })?
+        };
 
         // Validate organization policies
         if self.organization.max_replacement_size > 0

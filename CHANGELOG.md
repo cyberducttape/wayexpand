@@ -24,6 +24,29 @@ All notable changes to WayExpand are documented here.
   Space. End of input follows the same rule.
 - Terminal preedit no longer holds back typing that could only become a
   trigger limited to another application.
+- A regex trigger must now be a valid pattern on its own. One such as
+  `x)|(y` could close the group that anchors it to the end of what was
+  typed and match in the middle of ordinary text, deleting from there to
+  the end. Matches that do not end at the end of the buffer are also
+  dropped. Regex triggers whose combined program is too large now refuse
+  the configuration with `RegexTriggersTooLarge`, instead of silently
+  disabling every regex trigger.
+
+- Validation now refuses a snippet whose trigger and aliases are all longer
+  than `max_buffer_chars`, since the rolling buffer evicts characters before
+  such a trigger can be typed in full. The error names the snippet and how
+  far to raise `max_buffer_chars`. Each spelling counts in its composed
+  form, regex triggers are exempt, and snippets in disabled groups are
+  checked too, so enabling a group cannot make the library invalid.
+- Backspace in terminal preedit now removes a whole grapheme cluster from
+  the held text, as the matching engine does, instead of one Unicode
+  scalar. A decomposed accent or an emoji with a skin-tone modifier no
+  longer leaves the visible preedit out of step with what can still match.
+  The shared `remove_last_grapheme` helper in `wayexpand-core` wipes what it
+  removes.
+- The IBus engine no longer starts its evdev-handoff health worker while
+  the handoff is switched off, so it no longer wakes twice a second to query
+  the daemon for a result nothing reads.
 
 - The onboarding check now types the trigger into the real matching engine
   (`OnboardingMatcher`) instead of a copy of its rules, over a sanitized

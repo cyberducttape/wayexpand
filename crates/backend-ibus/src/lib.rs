@@ -1129,9 +1129,10 @@ impl IbusEngineAdapter {
             self.engine.process(InputEvent::Backspace);
             if hold && !self.held.is_empty() {
                 // The deleted character was still held: shrink the preedit
-                // instead of sending BackSpace to the terminal.
+                // instead of sending BackSpace to the terminal, by the same
+                // whole grapheme cluster the engine just dropped.
                 self.held_settled = true;
-                self.held.pop();
+                wayexpand_core::remove_last_grapheme(&mut self.held);
                 return IbusKeyResult {
                     handled: true,
                     actions: vec![IbusAction::UpdatePreedit(self.held.clone().into())],
@@ -3310,6 +3311,45 @@ replacement = "Hello there"
             "{:?}",
             terminal.sent
         );
+    }
+
+    /// WE-AUDIT-003: Backspace shrinks held preedit by the same whole
+    /// grapheme cluster the engine drops, so the two never disagree.
+    #[test]
+    fn backspace_removes_a_whole_held_grapheme_like_the_engine() {
+        fn type_unicode(terminal: &mut Terminal, adapter: &mut IbusEngineAdapter, text: &str) {
+            for character in text.chars() {
+                let keysym = if (character as u32) < 0x100 {
+                    character as u32
+                } else {
+                    0x0100_0000 | character as u32
+                };
+                terminal.key(adapter, keysym, 0);
+            }
+        }
+        let mut adapter = terminal_adapter(
+            "[settings]\nibus_terminal_preedit = true\n\n\
+             [[expansion]]\ntrigger = \":\u{e9}crit\"\nreplacement = \"written\"\n\n\
+             [[expansion]]\ntrigger = \":\u{1f44d}\u{1f3fd}ok\"\nreplacement = \"fine\"\n",
+            GNOME_TERMINAL_CAPS,
+        );
+        let mut terminal = Terminal::default();
+        type_unicode(&mut terminal, &mut adapter, ":e\u{301}");
+        assert_eq!(terminal.preedit, ":e\u{301}");
+        terminal.key(&mut adapter, xkeysym::key::BackSpace, 0);
+        assert_eq!(terminal.preedit, ":");
+        type_unicode(&mut terminal, &mut adapter, "\u{e9}crit");
+        assert_eq!(terminal.sent, "written");
+
+        // Repeated Backspace through an emoji with a skin-tone modifier.
+        type_unicode(&mut terminal, &mut adapter, " :\u{1f44d}\u{1f3fd}");
+        assert_eq!(terminal.preedit, ":\u{1f44d}\u{1f3fd}");
+        terminal.key(&mut adapter, xkeysym::key::BackSpace, 0);
+        assert_eq!(terminal.preedit, ":");
+        terminal.key(&mut adapter, xkeysym::key::BackSpace, 0);
+        assert!(terminal.preedit.is_empty());
+        type_unicode(&mut terminal, &mut adapter, ":\u{1f44d}\u{1f3fd}ok");
+        assert_eq!(terminal.sent, "written fine");
     }
 
     #[test]
