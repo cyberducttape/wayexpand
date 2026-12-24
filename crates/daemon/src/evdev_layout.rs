@@ -1800,9 +1800,18 @@ mod tests {
         // so does the next one: neither may fall back to the cached US.
         assert!(provider.snapshot().is_none());
         assert!(provider.snapshot().is_none());
-        // Once the fresh read lands, requests see German.
-        thread::sleep(Duration::from_millis(250));
-        let snapshot = provider.snapshot().expect("the fresh layout");
+        // Once the fresh read lands, requests see German. Keep asking rather
+        // than sleeping a fixed time, so a loaded runner that delays the read
+        // cannot fail the test, and every answer before then must still be
+        // "no layout", never the cached US.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let snapshot = loop {
+            if let Some(snapshot) = provider.snapshot() {
+                break snapshot;
+            }
+            assert!(Instant::now() < deadline, "the fresh read never landed");
+            thread::sleep(Duration::from_millis(10));
+        };
         assert_eq!(snapshot.layout.as_deref(), Some("de"));
     }
 
