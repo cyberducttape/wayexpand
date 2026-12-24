@@ -730,7 +730,7 @@ impl TextInjector for AsyncInjector {
     fn preflight_rich(&mut self, text: &str, html: &str) -> Result<bool, InjectorError> {
         // The worker's backend for these routes is a PasteInjector, which
         // pastes formatted snippets; plan as it will.
-        if matches!(self.name, "libei" | "uinput") {
+        if crate::paste::route_pastes(self.name) {
             return crate::paste::rich_paste_planned(self.name, text);
         }
         let _ = html;
