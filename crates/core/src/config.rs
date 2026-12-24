@@ -1214,7 +1214,7 @@ pub(crate) struct ValidatedMetadata {
     pub(crate) template_dependencies: Vec<crate::TemplateDependencyMetadata>,
     pub(crate) undo_chord: Option<KeyChord>,
     pub(crate) hotkeys: HashMap<KeyChord, usize>,
-    pub(crate) regex_triggers: Vec<(usize, regex::Regex)>,
+    pub(crate) regex_triggers: Option<crate::regex_trigger::RegexTriggers>,
 }
 
 impl ValidatedConfig {

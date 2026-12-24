@@ -9389,20 +9389,10 @@ fn diagnostics_reuse_one_sanitized_engine() {
     let engine =
         explained_engine("[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello\"\n");
     let first = engine.explain_diagnostic(";;hello", "libei");
-    let built = engine
-        .diagnostic_matcher
-        .lock()
-        .unwrap()
-        .as_deref()
-        .map(|cached| std::ptr::from_ref(cached) as usize);
+    let built = ready_diagnostic_matcher(&engine);
     assert!(built.is_some());
     let second = engine.explain_diagnostic(";;hello", "libei");
-    let reused = engine
-        .diagnostic_matcher
-        .lock()
-        .unwrap()
-        .as_deref()
-        .map(|cached| std::ptr::from_ref(cached) as usize);
+    let reused = ready_diagnostic_matcher(&engine);
     assert_eq!(built, reused);
     assert_eq!(first, second);
     assert!(first.would_expand(), "{first:?}");
@@ -9517,6 +9507,10 @@ fn backspace_follows_the_clusters_recorded_while_typing() {
             "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}",
             3,
         ),
+        // WE-NEW-004: runs of flags longer than the buffer.
+        (4, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}\u{1f1ea}\u{1f1f8}", 4),
+        (6, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}\u{1f1ea}\u{1f1f8}\u{1f1f3}\u{1f1f1}", 5),
+        (3, "x\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}", 3),
         (4, "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 1),
         (5, "x\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2),
         (2, "ae\u{301}\u{302}", 2),
@@ -9627,4 +9621,99 @@ fn diagnostics_timing() {
             warm.would_expand()
         );
     }
+}
+
+/// WE-NEW-004: flag pairing follows the whole run of regional indicators,
+/// even after the buffer evicted its start.
+#[test]
+fn flags_pair_by_the_whole_run_after_eviction() {
+    let flags = "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}";
+    let spain = "\u{1f1ea}\u{1f1f8}";
+    let config = |trigger: &str| {
+        format!(
+            "[settings]\nmax_buffer_chars = 4\n\n\
+             [[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n"
+        )
+    };
+    // A trigger starting with a whole flag after three others expands.
+    let trigger = format!("{spain};");
+    for deferred in [false, true] {
+        let mut engine = engine_for(&config(&trigger));
+        let mut fired = 0;
+        for character in flags.chars().chain(trigger.chars()) {
+            fired += if deferred {
+                engine
+                    .process_deferred(InputEvent::TextChar(character))
+                    .len()
+            } else {
+                engine.process(InputEvent::TextChar(character)).len()
+            };
+        }
+        assert_eq!(fired, 1, "deferred={deferred}");
+    }
+    // One starting with the second half of a flag does not.
+    let mut engine = engine_for(&config("\u{1f1f8};"));
+    assert!(replaced_while_typing(&mut engine, &format!("{flags}{spain};")).is_empty());
+    // After Backspace deletes Spain, a trigger on the flag before it works.
+    let italy = "\u{1f1ee}\u{1f1f9}";
+    let mut engine = engine_for(&config(&format!("{italy};")));
+    replaced_while_typing(&mut engine, &format!("{flags}{spain}"));
+    engine.process(InputEvent::Backspace);
+    assert_eq!(engine.buffer.iter().collect::<String>(), italy);
+    assert_eq!(
+        replaced_while_typing(&mut engine, ";"),
+        [format!("{italy};")]
+    );
+}
+
+/// The address of the ready diagnostics engine, if there is one.
+fn ready_diagnostic_matcher(engine: &ExpansionEngine) -> Option<usize> {
+    match &*engine.diagnostic_matcher.lock().unwrap() {
+        super::DiagnosticCache::Ready(cached) => Some(std::ptr::from_ref(&**cached) as usize),
+        _ => None,
+    }
+}
+
+/// WE-NEW-006: the diagnostics engine is built once per configuration
+/// generation, a failed build is not retried for the same generation, and a
+/// new generation never uses the old engine. (Diagnoses on one engine cannot
+/// run at the same time: `ExpansionEngine` is not `Sync`.)
+#[test]
+fn diagnoses_build_the_engine_once_per_generation() {
+    let builds = |engine: &ExpansionEngine| {
+        engine
+            .diagnostic_builds
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let mut engine =
+        explained_engine("[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello\"\n");
+    for _ in 0..10 {
+        assert!(engine.explain(";;hello", "libei").would_expand());
+    }
+    assert_eq!(builds(&engine), 1);
+    let first = ready_diagnostic_matcher(&engine);
+
+    engine
+        .apply_administrator_policy(&crate::OrganizationPolicy::default())
+        .unwrap();
+    assert!(engine.explain(";;hello", "libei").would_expand());
+    assert_eq!(builds(&engine), 2);
+    assert_ne!(ready_diagnostic_matcher(&engine), None);
+    assert!(first.is_some());
+
+    // A generation whose engine cannot be built is answered as unknown
+    // without building again.
+    *engine.diagnostic_matcher.lock().unwrap() =
+        super::DiagnosticCache::Failed(Arc::clone(&engine.validated));
+    for _ in 0..3 {
+        let explanation = engine.explain(";;hello", "libei");
+        assert!(
+            explanation
+                .checks
+                .iter()
+                .any(|check| check.name == "engine check"),
+            "{explanation:?}"
+        );
+    }
+    assert_eq!(builds(&engine), 2);
 }

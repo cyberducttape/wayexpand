@@ -128,6 +128,18 @@ pub(crate) struct DiagnosticMatcher {
     pub(crate) matcher: crate::OnboardingMatcher,
 }
 
+/// The sanitized diagnostics engine for one configuration generation (the
+/// validated snapshot it belongs to), built at most once per generation.
+/// `ExpansionEngine` is not `Sync`, so diagnoses on one engine never run
+/// at the same time (the daemon runs them on one worker thread) and
+/// cannot build it twice.
+pub(crate) enum DiagnosticCache {
+    Empty,
+    Ready(Box<DiagnosticMatcher>),
+    /// The engine cannot be built for this configuration.
+    Failed(Arc<crate::ValidatedConfig>),
+}
+
 pub struct ExpansionEngine {
     config: Arc<Config>,
     /// The validated source snapshot remains alive for this engine's entire
@@ -196,7 +208,10 @@ pub struct ExpansionEngine {
     buffer_truncated: bool,
     /// The sanitized engine diagnostics trace text with, built on first use
     /// for the current validated configuration and rebuilt when it changes.
-    diagnostic_matcher: std::sync::Mutex<Option<Box<DiagnosticMatcher>>>,
+    diagnostic_matcher: std::sync::Mutex<DiagnosticCache>,
+    /// How many times the diagnostics engine was built, for tests.
+    #[cfg(test)]
+    diagnostic_builds: std::sync::atomic::AtomicUsize,
     /// For each buffered character, whether it begins an extended grapheme
     /// cluster, decided when it was typed. Boundary rules look only at a
     /// character and what precedes it, and at that moment up to
@@ -204,6 +219,11 @@ pub struct ExpansionEngine {
     /// cannot later hide context a boundary depended on (`👩` before `‍💻`, or
     /// regional-indicator parity).
     grapheme_starts: VecDeque<bool>,
+    /// How many regional indicators directly precede the cursor in the
+    /// document, counted as typed so the count outlives eviction; `None`
+    /// when the run began in unknown text. Flag pairing depends on the
+    /// parity of the whole run, which the retained text alone may not show.
+    regional_indicator_run: Option<usize>,
     /// User-initiated pause state. Independent from sensitive field detection.
     user_paused: bool,
     /// Compositor/backend signal that focused field is sensitive (password,
@@ -462,8 +482,11 @@ impl ExpansionEngine {
             non_ascii_buffer_chars: 0,
             max_buffer_chars,
             buffer_truncated: false,
-            diagnostic_matcher: std::sync::Mutex::new(None),
+            diagnostic_matcher: std::sync::Mutex::new(DiagnosticCache::Empty),
+            #[cfg(test)]
+            diagnostic_builds: std::sync::atomic::AtomicUsize::new(0),
             grapheme_starts: VecDeque::new(),
+            regional_indicator_run: Some(0),
             user_paused: false,
             sensitive_focus: false,
             composition_active: false,
@@ -1291,6 +1314,19 @@ impl ExpansionEngine {
         // Decided before eviction, while the preceding context is present.
         let starts = self.last_buffered_starts_grapheme();
         self.grapheme_starts.push_back(starts);
+        self.regional_indicator_run = if !is_regional_indicator(character) {
+            Some(0)
+        } else if self.buffer.len() >= 2 {
+            if is_regional_indicator(self.buffer[self.buffer.len() - 2]) {
+                self.regional_indicator_run.map(|run| run + 1)
+            } else {
+                Some(1)
+            }
+        } else if self.buffer_truncated {
+            None
+        } else {
+            Some(1)
+        };
         while self.buffer.len() > self.max_buffer_chars {
             let mut evicted =
                 pop_front_zeroized(&mut self.buffer).expect("buffer length exceeded its cap");
@@ -1308,6 +1344,18 @@ impl ExpansionEngine {
         let mut removed = pop_back_zeroized(&mut self.buffer)
             .expect("grapheme cleanup exceeded the buffer length");
         self.grapheme_starts.pop_back();
+        self.regional_indicator_run = if is_regional_indicator(removed) {
+            self.regional_indicator_run.map(|run| run.saturating_sub(1))
+        } else {
+            // The run now ends at the new last character; count it.
+            let run = self
+                .buffer
+                .iter()
+                .rev()
+                .take_while(|character| is_regional_indicator(**character))
+                .count();
+            (run < self.buffer.len() || !self.buffer_truncated).then_some(run)
+        };
         if !removed.is_ascii() {
             self.non_ascii_buffer_chars -= 1;
         }
@@ -1700,6 +1748,7 @@ impl ExpansionEngine {
         self.non_ascii_buffer_chars = 0;
         self.buffer_truncated = false;
         self.grapheme_starts.clear();
+        self.regional_indicator_run = Some(0);
         self.clipboard_prefetch_armed = false;
     }
 
@@ -1787,3 +1836,8 @@ fn pop_back_zeroized(buffer: &mut VecDeque<char>) -> Option<char> {
 
 #[cfg(test)]
 mod tests;
+
+/// A regional indicator symbol: two in a row form one flag.
+pub(super) fn is_regional_indicator(character: char) -> bool {
+    ('\u{1f1e6}'..='\u{1f1ff}').contains(&character)
+}

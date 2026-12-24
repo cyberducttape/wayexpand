@@ -13,7 +13,10 @@ All notable changes to WayExpand are documented here.
   so a cluster whose start the rolling buffer later evicts still counts as
   one cluster, and independent characters on either side of an eviction
   stay separate. Backspace deletes the cluster recorded while typing, so a
-  deleted half of a flag pair no longer stays behind to complete a trigger.
+  deleted half of a flag pair no longer stays behind to complete a trigger. Flags pair
+  by the parity of the whole run of regional indicators, counted as typed,
+  so a long run of flags is segmented correctly after the buffer evicts its
+  start.
 - A trigger that was already typed when the window's title changed can now
   complete only if the window allowed it when it was typed, too. Before,
   with `;sig` waiting for a word boundary and `;;sig` limited to an
@@ -37,12 +40,35 @@ All notable changes to WayExpand are documented here.
   line says it is waiting, and the JSON answer has `would_expand: false`,
   a new `pending: true` field and `suppression_reason: "pending"`. The
   alias that fired is named even when several characters follow it. An
-  immediate trigger followed by a space
-  or punctuation counts as expanded, not interrupted. The sanitized engine
-  is built once per configuration and reused, never while holding the cache
-  lock, and a diagnosis waits for that lock only until its deadline, the time budget is checked
-  while tracing, and if the engine cannot be built the explanation says
-  the result is unknown.
+  immediate trigger followed by a space or punctuation counts as expanded,
+  not interrupted. The sanitized engine is built at most once per
+  configuration, never while holding the cache lock, and a diagnosis waits
+  for that lock only until its deadline. The time budget is checked while
+  tracing, and if the engine cannot be built the explanation says the
+  result is unknown, without trying to build it again.
+- A regex trigger must now be a valid pattern on its own. One such as
+  `x)|(y` could close the group that anchors it to the end of what was
+  typed and match in the middle of ordinary text, deleting from there to
+  the end. Matches that do not end at the end of the buffer are also
+  dropped. Regex triggers whose combined program is too large now refuse
+  the configuration with `RegexTriggersTooLarge`, instead of silently
+  disabling every regex trigger.
+
+- Validation now refuses a snippet whose trigger and aliases are all longer
+  than `max_buffer_chars`, since the rolling buffer evicts characters before
+  such a trigger can be typed in full. The error names the snippet and how
+  far to raise `max_buffer_chars`. Each spelling counts in its composed
+  form, regex triggers are exempt, and snippets in disabled groups are
+  checked too, so enabling a group cannot make the library invalid.
+- Backspace in terminal preedit now removes a whole grapheme cluster from
+  the held text, as the matching engine does, instead of one Unicode
+  scalar. A decomposed accent or an emoji with a skin-tone modifier no
+  longer leaves the visible preedit out of step with what can still match.
+  The shared `remove_last_grapheme` helper in `wayexpand-core` wipes what it
+  removes.
+- The IBus engine no longer starts its evdev-handoff health worker while
+  the handoff is switched off, so it no longer wakes twice a second to query
+  the daemon for a result nothing reads.
 
 - The onboarding check now types the trigger into the real matching engine
   (`OnboardingMatcher`) instead of a copy of its rules, over a sanitized

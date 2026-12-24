@@ -563,10 +563,12 @@ impl ExpansionEngine {
         typed: &str,
         deadline: Option<Instant>,
     ) -> Result<Option<crate::onboarding::MatchTrace>, ()> {
+        use super::DiagnosticCache;
         // The cache lock is never held while the sanitized matcher is built,
         // and is waited for only until the deadline, so a cold build or a
         // concurrent diagnosis cannot hold a request past its budget.
-        let lock = || -> Result<std::sync::MutexGuard<'_, _>, ()> {
+        let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        let lock = || -> Result<std::sync::MutexGuard<'_, DiagnosticCache>, ()> {
             loop {
                 match self.diagnostic_matcher.try_lock() {
                     Ok(guard) => return Ok(guard),
@@ -575,37 +577,38 @@ impl ExpansionEngine {
                     }
                     Err(std::sync::TryLockError::WouldBlock) => {}
                 }
-                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                if expired() {
                     return Err(());
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
-        let is_current = |cache: &Option<Box<super::DiagnosticMatcher>>| {
-            cache
-                .as_ref()
-                .is_some_and(|cached| std::sync::Arc::ptr_eq(&cached.validated, &self.validated))
+        let ours = |validated: &std::sync::Arc<crate::ValidatedConfig>| {
+            std::sync::Arc::ptr_eq(validated, &self.validated)
         };
         let mut cache = lock()?;
-        if !is_current(&cache) {
-            drop(cache);
-            let built = crate::OnboardingMatcher::new(&self.config).map(|matcher| {
-                Box::new(super::DiagnosticMatcher {
-                    validated: std::sync::Arc::clone(&self.validated),
-                    matcher,
-                })
-            });
-            if built.is_none() {
-                return Ok(None);
-            }
-            cache = lock()?;
-            // Keep a matcher built for this configuration even if the
-            // budget ran out building it, so a retry is fast.
-            if !is_current(&cache) {
-                *cache = built;
+        match &*cache {
+            DiagnosticCache::Ready(cached) if ours(&cached.validated) => {}
+            DiagnosticCache::Failed(validated) if ours(validated) => return Ok(None),
+            _ => {
+                drop(cache);
+                #[cfg(test)]
+                self.diagnostic_builds
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let built = crate::OnboardingMatcher::new(&self.config);
+                // Kept even if the budget ran out while building, so a
+                // retry is fast.
+                cache = lock()?;
+                *cache = match built {
+                    Some(matcher) => DiagnosticCache::Ready(Box::new(super::DiagnosticMatcher {
+                        validated: std::sync::Arc::clone(&self.validated),
+                        matcher,
+                    })),
+                    None => DiagnosticCache::Failed(std::sync::Arc::clone(&self.validated)),
+                };
             }
         }
-        let Some(cached) = cache.as_mut() else {
+        let DiagnosticCache::Ready(cached) = &mut *cache else {
             return Ok(None);
         };
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {

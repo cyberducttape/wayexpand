@@ -370,6 +370,12 @@ impl ExpansionEngine {
         if previous.is_ascii() && current.is_ascii() {
             return !(previous == '\r' && current == '\n');
         }
+        // Between two regional indicators the boundary depends on the parity
+        // of the whole run, which may extend into evicted text: use the
+        // count kept as they were typed (still the run before `current`).
+        if super::is_regional_indicator(previous) && super::is_regional_indicator(current) {
+            return self.regional_indicator_run.is_some_and(|run| run % 2 == 0);
+        }
         // Text before the buffer exists but is unknown once it was evicted:
         // place the buffer after a gap so that a rule needing it asks for
         // more context instead of treating the front as the start of text.

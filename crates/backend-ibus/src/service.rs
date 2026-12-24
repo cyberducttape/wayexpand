@@ -1088,12 +1088,16 @@ pub fn run_service(config_path: Option<std::path::PathBuf>) -> Result<(), IbusSe
     let evdev_fallback_ready = Arc::new(crate::EvdevFallbackReadiness::new(Arc::clone(
         &config_generation,
     )));
-    spawn_evdev_fallback_health(
-        Arc::clone(&evdev_fallback_ready),
-        Arc::clone(&config_generation),
-        Arc::clone(&factory_config),
-        path.clone(),
-    )?;
+    // The handoff is switched off, so nothing reads this readiness: do not
+    // wake twice a second to keep it fresh.
+    if crate::EVDEV_FALLBACK_HANDOFF_ENABLED {
+        spawn_evdev_fallback_health(
+            Arc::clone(&evdev_fallback_ready),
+            Arc::clone(&config_generation),
+            Arc::clone(&factory_config),
+            path.clone(),
+        )?;
+    }
     let instances: Instances = Arc::new(Mutex::new(HashMap::new()));
     let gnome_focus = Arc::new(Mutex::new(None));
     // App-scoped evdev ownership and app-filtered snippets require a live,
