@@ -2,7 +2,7 @@ use super::{
     input_generation_matches, CommandError, CommandMetricsState, ExpansionEngine, ExpansionResult,
     HotkeyError, HotkeyResult,
 };
-use crate::{CommandConfig, CommandEnvironment, FormFieldKind};
+use crate::CommandConfig;
 use std::{
     collections::VecDeque,
     sync::{
@@ -777,59 +777,22 @@ fn process_command_job(
             mut result,
         } => {
             let _in_flight = InFlightGuard::new(Arc::clone(&context.metrics));
+            // A Kubernetes snippet's context is chosen in the form, never
+            // read from `kubectl` (docs/TEMPLATES.md): desktop expansion
+            // runs no program the snippet did not configure, so command
+            // policy (`disable_commands`, safe mode) needs no exception.
             let kubernetes_context = template.contains("--context {{shellq:context");
-            let mut form_fields = fields.as_ref().clone();
-            let active_context = if kubernetes_context {
-                let context_probe = CommandConfig {
-                    action: None,
-                    program: "kubectl".into(),
-                    args: vec!["config".into(), "current-context".into()],
-                    timeout_ms: 2_000,
-                    cache_ms: 0,
-                    environment: CommandEnvironment::Minimal,
-                    pass_env: vec!["KUBECONFIG".into()],
-                };
-                super::command_runtime::run_command_with_parameters(
-                    &context_probe,
-                    &std::collections::HashMap::new(),
-                    Some(&context.shutdown),
-                )
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| {
-                    !value.is_empty()
-                        && value.chars().count() <= 253
-                        && !value.chars().any(char::is_control)
-                })
-            } else {
-                None
-            };
-            if kubernetes_context {
-                if let Some(field) = form_fields.iter_mut().find(|field| field.key == "context") {
-                    if let (Some(active), FormFieldKind::Text { default }) =
-                        (&active_context, &mut field.kind)
-                    {
-                        *default = active.clone();
-                    }
-                }
-            }
-            let context_notice = if kubernetes_context {
-                Some(match active_context.as_deref() {
-                    Some(active) => {
-                        format!("Active kubectl context: {active}. Verify it before inserting.")
-                    }
-                    None => "Active kubectl context could not be read. Enter the intended context explicitly.".into(),
-                })
-            } else {
-                None
-            };
+            let context_notice = kubernetes_context.then_some(
+                "The Kubernetes context is not verified. Enter the intended context explicitly \
+                 and check it before inserting.",
+            );
             let preview_template = (command.is_none() && form_template_uses_only_fields(&template))
                 .then_some(template.as_ref());
             let output = match super::command_runtime::run_form_helper_with_preview(
                 &title,
-                &form_fields,
+                fields.as_ref(),
                 preview_template,
-                context_notice.as_deref(),
+                context_notice,
                 &context.shutdown,
             ) {
                 Ok(values) => {

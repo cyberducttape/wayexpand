@@ -89,6 +89,8 @@ pub enum ConfigError {
     InvalidHtml { index: usize, reason: &'static str },
     #[error("too many regex triggers: {count} (maximum {maximum})")]
     TooManyRegexTriggers { count: usize, maximum: usize },
+    #[error("the {count} regex triggers together compile to a program that is too large; simplify or remove some")]
+    RegexTriggersTooLarge { count: usize },
     #[error("expansion {index} has an invalid command: {reason}")]
     InvalidCommand { index: usize, reason: &'static str },
     #[error("expansion {index} uses generate_only delivery with a command; generate-only entries must contain static text")]
@@ -127,6 +129,12 @@ pub enum ConfigError {
     },
     #[error("hotkey {index} collides with settings.undo_chord ({chord:?})")]
     UndoHotkeyCollision { chord: String, index: usize },
+    #[error("expansion {index}'s trigger needs {length} characters, but max_buffer_chars is {maximum}, so it can never be typed in full; increase max_buffer_chars to at least {length}")]
+    TriggerLongerThanBuffer {
+        index: usize,
+        length: usize,
+        maximum: usize,
+    },
     #[error("enabled triggers contain {length} characters; maximum is {maximum}")]
     TriggerDataTooLarge { length: usize, maximum: usize },
     #[error(
@@ -248,6 +256,9 @@ impl ConfigError {
             Self::InvalidHtml { index, reason } => {
                 format!("expansion {index} has invalid html: {reason}")
             }
+            Self::RegexTriggersTooLarge { count } => format!(
+                "the {count} regex triggers together compile to a program that is too large"
+            ),
             Self::TooManyRegexTriggers { count, maximum } => {
                 format!("too many regex triggers: {count} (maximum {maximum})")
             }
@@ -292,6 +303,13 @@ impl ConfigError {
             Self::UndoHotkeyCollision { index, .. } => {
                 format!("hotkey {index} collides with settings.undo_chord")
             }
+            Self::TriggerLongerThanBuffer {
+                index,
+                length,
+                maximum,
+            } => format!(
+                "expansion {index}'s trigger needs {length} characters, but max_buffer_chars is {maximum}; increase max_buffer_chars to at least {length}"
+            ),
             Self::TriggerDataTooLarge { length, maximum } => {
                 format!("enabled trigger data is too large ({length}; maximum {maximum})")
             }
