@@ -10,6 +10,15 @@ All notable changes to WayExpand are documented here.
   far to raise `max_buffer_chars`. Each spelling counts in its composed
   form, regex triggers are exempt, and snippets in disabled groups are
   checked too, so enabling a group cannot make the library invalid.
+- Backspace in terminal preedit now removes a whole grapheme cluster from
+  the held text, as the matching engine does, instead of one Unicode
+  scalar. A decomposed accent or an emoji with a skin-tone modifier no
+  longer leaves the visible preedit out of step with what can still match.
+  The shared `remove_last_grapheme` helper in `wayexpand-core` wipes what it
+  removes.
+- The IBus engine no longer starts its evdev-handoff health worker while
+  the handoff is switched off, so it no longer wakes twice a second to query
+  the daemon for a result nothing reads.
 
 - The onboarding check now types the trigger into the real matching engine
   (`OnboardingMatcher`) instead of a copy of its rules, over a sanitized

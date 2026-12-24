@@ -58,7 +58,7 @@ fn choose_tutorial_trigger(candidate: &mut wayexpand_core::Config) -> bool {
         .expansion
         .iter()
         .flat_map(ExpansionConfig::effective_triggers)
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<std::collections::BTreeSet<_>>();
     let screener = wayexpand_core::OnboardingMatcher::new(candidate);
     candidate.expansion.push(tutorial);
     let Some(mut screener) = screener else {
@@ -74,10 +74,13 @@ fn choose_tutorial_trigger(candidate: &mut wayexpand_core::Config) -> bool {
             } else {
                 format!("{base}-{attempt}")
             };
-            // Disabled snippets keep their triggers reserved too.
+            // Disabled snippets keep their triggers reserved too. In sorted
+            // order, the first trigger not below this one starts with it if
+            // any does.
             if used
-                .iter()
-                .any(|existing| existing.starts_with(trigger.as_str()))
+                .range(trigger.clone()..)
+                .next()
+                .is_some_and(|existing| existing.starts_with(trigger.as_str()))
             {
                 continue;
             }
