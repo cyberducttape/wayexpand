@@ -169,6 +169,7 @@ impl ExpansionEngine {
 
     pub fn set_title_matching_disabled(&mut self, disabled: bool) {
         self.runtime_policy.disable_title_matching = disabled;
+        self.refresh_trigger_eligibility(true);
     }
 
     pub fn title_matching_disabled(&self) -> bool {

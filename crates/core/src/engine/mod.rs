@@ -148,6 +148,19 @@ pub struct ExpansionEngine {
     /// Host restriction: expand automatically only in `terminal_apps`.
     terminal_apps_only: bool,
     matcher: Arc<Matcher>,
+    /// Which triggers the focused window allows, so a trigger limited to
+    /// another application neither holds back a shorter one nor hides it as
+    /// the longest match. `None` when no active snippet has an `app_filter`:
+    /// then every trigger is eligible and nothing is computed.
+    eligible_triggers: Option<crate::EligibleTriggers>,
+    /// What `eligible_triggers` was computed from, to skip recomputing it
+    /// for window updates no filter reads (a retitle with no title filter).
+    eligibility_inputs: Option<EligibilityInputs>,
+    /// A trigger the focused window did not allow ended the buffer on the
+    /// last keystroke. The next keystroke must not complete it, even if the
+    /// window allows it by then. Cleared by that keystroke or any buffer
+    /// change.
+    rejected_trigger_pending: bool,
     /// Reused temporary storage for NFC normalization and raw-offset mapping
     /// of decomposed input suffixes.
     match_scratch: MatchScratch,
@@ -253,6 +266,15 @@ pub struct ExpansionEngine {
     /// backend); forms are opened and applied only when the route refuses to
     /// replace unless the trigger is still at the cursor.
     form_replacement_guarantee: crate::ReplacementGuarantee,
+}
+
+/// The window details trigger eligibility was computed from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EligibilityInputs {
+    window_known: bool,
+    app_id: Option<String>,
+    /// Only when some active filter reads the title.
+    title: Option<String>,
 }
 
 impl ExpansionEngine {
@@ -397,7 +419,7 @@ impl ExpansionEngine {
         let command_cache = std::iter::repeat_with(|| None)
             .take(config.expansion.len())
             .collect();
-        Self {
+        let mut engine = Self {
             config,
             validated: Arc::clone(&validated),
             runtime_policy: validated.resolved_policy.clone(),
@@ -410,6 +432,9 @@ impl ExpansionEngine {
             raw_capture_fallback_enabled,
             terminal_apps_only: false,
             matcher,
+            eligible_triggers: None,
+            eligibility_inputs: None,
+            rejected_trigger_pending: false,
             match_scratch: MatchScratch::default(),
             regex_captures: Default::default(),
             buffer: VecDeque::new(),
@@ -451,7 +476,74 @@ impl ExpansionEngine {
             usage_events_dropped: 0,
             form_active: false,
             form_replacement_guarantee: crate::ReplacementGuarantee::Unsupported,
+        };
+        engine.refresh_trigger_eligibility(true);
+        engine
+    }
+
+    /// Recompute [`ExpansionEngine::eligible_triggers`] after anything an
+    /// `app_filter` reads may have changed. Skipped when the inputs the
+    /// filters actually read (application ID, and the title only if some
+    /// filter reads it) are unchanged; `force` after a policy or snippet
+    /// change. A trigger typed while it was not allowed cannot complete
+    /// once it is: see `rejected_trigger_pending`.
+    pub(super) fn refresh_trigger_eligibility(&mut self, force: bool) {
+        let active_filtered = || {
+            self.config.expansion.iter().filter(|expansion| {
+                !expansion.app_filter.is_empty() && self.config.expansion_is_active(expansion)
+            })
+        };
+        if active_filtered().next().is_none() {
+            self.eligible_triggers = None;
+            self.eligibility_inputs = None;
+            return;
         }
+        let reads_title = !self.runtime_policy.disable_title_matching
+            && self
+                .config
+                .expansion
+                .iter()
+                .zip(self.validated.app_filters.iter())
+                .filter(|(expansion, _)| self.config.expansion_is_active(expansion))
+                .flat_map(|(_, filters)| filters.iter())
+                .any(|filter| matches!(filter, AppFilter::TitleContains(_)));
+        let inputs = EligibilityInputs {
+            window_known: self.normalized_window.is_some(),
+            app_id: self
+                .normalized_window
+                .as_ref()
+                .and_then(|window| window.app_id.clone()),
+            title: reads_title
+                .then(|| {
+                    self.normalized_window
+                        .as_ref()
+                        .and_then(|window| window.title.clone())
+                })
+                .flatten(),
+        };
+        if !force
+            && self.eligible_triggers.is_some()
+            && self.eligibility_inputs.as_ref() == Some(&inputs)
+        {
+            return;
+        }
+        // One filter evaluation per snippet, shared by its aliases and case
+        // variants.
+        let allowed: Vec<bool> = self
+            .config
+            .expansion
+            .iter()
+            .enumerate()
+            .map(|(index, expansion)| self.app_filter_allows(index, expansion))
+            .collect();
+        let eligible = self.matcher.eligible_triggers(|index| {
+            self.validated
+                .effective_triggers
+                .get(index)
+                .is_some_and(|(config_index, _)| allowed[*config_index])
+        });
+        self.eligible_triggers = Some(eligible);
+        self.eligibility_inputs = Some(inputs);
     }
 
     /// Replace the library portion of template context without rebuilding the
@@ -477,6 +569,7 @@ impl ExpansionEngine {
         self.config = Arc::clone(&validated.config);
         self.runtime_policy = validated.resolved_policy.clone();
         self.validated = validated;
+        self.refresh_trigger_eligibility(true);
         Ok(())
     }
 
@@ -1175,6 +1268,7 @@ impl ExpansionEngine {
     }
 
     fn pop_buffered_back(&mut self) {
+        self.rejected_trigger_pending = false;
         let mut removed = pop_back_zeroized(&mut self.buffer)
             .expect("grapheme cleanup exceeded the buffer length");
         if !removed.is_ascii() {
@@ -1560,6 +1654,7 @@ impl ExpansionEngine {
     /// `buffer_truncated`, since a fresh boundary means whatever preceded it
     /// is no longer relevant to word-boundary checks.
     fn clear_buffer(&mut self) {
+        self.rejected_trigger_pending = false;
         self.zeroize_buffer_contents();
         self.buffer.clear();
         self.match_scratch.clear();
