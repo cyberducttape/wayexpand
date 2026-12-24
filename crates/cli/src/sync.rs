@@ -255,6 +255,16 @@ fn run_git(
             .env_remove("GIT_SSH_COMMAND")
             .env_remove("GIT_ASKPASS")
             .env_remove("SSH_ASKPASS");
+    } else {
+        // The user's own library keeps their identity, credentials and
+        // remotes, but sync's automatic commits, fetches and rebases run no
+        // hooks: a global `core.hooksPath` must not act on them unasked.
+        // (The fetched tree is checked first and can hold only plain
+        // snippet files, so it cannot bring a `.gitattributes` filter.)
+        command
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", "/dev/null");
     }
     if no_lazy_fetch {
         command.env("GIT_NO_LAZY_FETCH", "1");
@@ -1869,6 +1879,64 @@ mod tests {
 
         assert!(report.pulled && report.pushed);
         assert!(directory.join("snippets.d/team.toml").is_file());
+        let _ = std::fs::remove_dir_all(directory);
+        let _ = std::fs::remove_dir_all(remote_directory);
+    }
+
+    #[test]
+    fn sync_runs_no_git_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (directory, config_path) = prepare_repository();
+        let remote_directory = test_directory();
+        std::fs::create_dir_all(&remote_directory).expect("create remote directory");
+        git_ok(&remote_directory, &["init", "--quiet", "--bare"]).expect("init bare remote");
+        let remote_url = remote_directory.display().to_string();
+        init(&config_path, Some(&remote_url)).expect("initialize library");
+        assert!(sync(&config_path).expect("initial sync").pushed);
+
+        let marker = remote_directory.with_extension("hook-ran");
+        let hooks = directory.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).expect("create hooks directory");
+        for hook in [
+            "pre-commit",
+            "commit-msg",
+            "post-commit",
+            "post-checkout",
+            "post-rewrite",
+            "pre-rebase",
+            "pre-push",
+            "reference-transaction",
+        ] {
+            let path = hooks.join(hook);
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\necho {hook} >> '{}'\n", marker.display()),
+            )
+            .expect("write hook");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("make hook executable");
+        }
+        push_from_another_clone(
+            &remote_url,
+            &[(
+                "snippets.d/team.toml",
+                "[[expansion]]\ntrigger = \";team\"\nreplacement = \"ok\"\n",
+                false,
+            )],
+        );
+        let mut library = std::fs::read_to_string(&config_path).expect("read library");
+        library.push_str("\n[[expansion]]\ntrigger = \";mine\"\nreplacement = \"local\"\n");
+        std::fs::write(&config_path, library).expect("change library");
+
+        let report = sync(&config_path).expect("sync with hooks present");
+
+        assert!(report.committed && report.pulled && report.pushed);
+        assert!(
+            !marker.exists(),
+            "sync ran git hooks: {}",
+            std::fs::read_to_string(&marker).unwrap_or_default()
+        );
         let _ = std::fs::remove_dir_all(directory);
         let _ = std::fs::remove_dir_all(remote_directory);
     }

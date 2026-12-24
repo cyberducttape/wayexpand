@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand sync` runs no Git hooks during its automatic commits,
+  fetches and rebases (`core.hooksPath=/dev/null`). Your identity,
+  credentials and remotes are still used.
+- The Action Broker refuses an action whose `client_forward_env` names a
+  variable that is also in `server_env`. Before, the client's value was
+  applied last and replaced the server-owned one. At run time, a client
+  value never replaces a server-owned name.
+
 - Backspace in terminal preedit now removes a whole grapheme cluster from
   the held text, as the matching engine does, instead of one Unicode
   scalar. A decomposed accent or an emoji with a skin-tone modifier no
