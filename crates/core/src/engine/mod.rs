@@ -121,6 +121,13 @@ struct DeferredMatchReservation {
 /// Maximum accepted size for opaque backend-provided toplevel identities.
 pub const MAX_WINDOW_INSTANCE_ID_BYTES: usize = 192;
 
+/// A cached [`crate::OnboardingMatcher`] and the configuration generation
+/// it was built for.
+pub(crate) struct DiagnosticMatcher {
+    pub(crate) validated: Arc<crate::ValidatedConfig>,
+    pub(crate) matcher: crate::OnboardingMatcher,
+}
+
 pub struct ExpansionEngine {
     config: Arc<Config>,
     /// The validated source snapshot remains alive for this engine's entire
@@ -191,6 +198,9 @@ pub struct ExpansionEngine {
     /// begins a grapheme cluster given the character evicted before it.
     /// `None` when nothing was evicted since the buffer was last empty.
     front_seam_starts_grapheme: Option<bool>,
+    /// The sanitized engine diagnostics trace text with, built on first use
+    /// for the current validated configuration and rebuilt when it changes.
+    diagnostic_matcher: std::sync::Mutex<Option<Box<DiagnosticMatcher>>>,
     /// User-initiated pause state. Independent from sensitive field detection.
     user_paused: bool,
     /// Compositor/backend signal that focused field is sensitive (password,
@@ -450,6 +460,7 @@ impl ExpansionEngine {
             max_buffer_chars,
             buffer_truncated: false,
             front_seam_starts_grapheme: None,
+            diagnostic_matcher: std::sync::Mutex::new(None),
             user_paused: false,
             sensitive_focus: false,
             composition_active: false,

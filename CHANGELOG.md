@@ -28,7 +28,15 @@ All notable changes to WayExpand are documented here.
   is complete. Regex triggers are recognized by matching, and their pattern
   is no longer compared as text. A longer trigger in a disabled group no
   longer takes the diagnosis from the active snippet that expands. A
-  word-boundary trigger completed by punctuation is recognized.
+  word-boundary trigger completed by punctuation is recognized. Text the
+  engine refuses is never reported as expanding: a failing `engine check`
+  says why (a letter or digit before a word-boundary trigger, or a trigger
+  starting inside a larger character). A trigger still waiting gets a
+  `result` warning saying so, and an immediate trigger followed by a space
+  or punctuation counts as expanded, not interrupted. The sanitized engine
+  is built once per configuration and reused, the time budget is checked
+  while tracing, and if the engine cannot be built the explanation says
+  the result is unknown.
 
 - The onboarding check now types the trigger into the real matching engine
   (`OnboardingMatcher`) instead of a copy of its rules, over a sanitized

@@ -9306,3 +9306,104 @@ fn end_of_input_after_a_retitle_does_not_revive_a_trigger() {
     focus_window(&mut engine, "mail", Some("Inbox"));
     assert_eq!(end_of_input(&mut engine), ["personal"]);
 }
+
+/// WE-PR-434-01: when the engine refuses the text, the diagnosis says so
+/// and does not report it as expanding.
+#[test]
+fn diagnostics_never_pass_text_the_engine_refuses() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \"sig\"\nreplacement = \"Kind regards\"\nmatch_mode = \"word-boundary\"\n",
+    );
+    for typed in ["designsig ", "designsig"] {
+        let explanation = engine.explain(typed, "libei");
+        assert!(!explanation.would_expand(), "{typed:?}: {explanation:?}");
+        assert!(
+            explanation
+                .suppressed_by()
+                .is_some_and(|check| check.detail.contains("letter or digit")),
+            "{typed:?}: {explanation:?}"
+        );
+    }
+
+    let engine =
+        explained_engine("[[expansion]]\ntrigger = \"\u{1f4bb}\"\nreplacement = \"computer\"\n");
+    let explanation = engine.explain("\u{1f469}\u{200d}\u{1f4bb}", "libei");
+    assert!(!explanation.would_expand(), "{explanation:?}");
+    assert!(
+        explanation
+            .suppressed_by()
+            .is_some_and(|check| check.detail.contains("inside a larger character")),
+        "{explanation:?}"
+    );
+    assert!(engine.explain("\u{1f4bb}", "libei").would_expand());
+}
+
+/// WE-PR-434-01: a trigger still waiting is reported as waiting, in words
+/// distinct from an expansion.
+#[test]
+fn diagnostics_describe_a_pending_trigger_as_waiting() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"signature\"\nmatch_mode = \"word-boundary\"\n",
+    );
+    let explanation = engine.explain(";sig", "libei");
+    assert_eq!(explanation.snippet.as_deref(), Some(";sig"));
+    assert_eq!(
+        check_status(&explanation, "result"),
+        Some(CheckStatus::Warn)
+    );
+    assert!(explanation
+        .render_text()
+        .contains("nothing has expanded yet"));
+}
+
+/// WE-PR-434-02: an immediate trigger followed by a space or punctuation
+/// expanded; it was not interrupted. Text that continues the word was.
+#[test]
+fn diagnostics_treat_trailing_punctuation_as_following_an_expansion() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello from Wayland!\"\n\n\
+         [[expansion]]\ntrigger = 'ticket[0-9]+'\nmatch_mode = \"regex\"\nreplacement = \"Ticket\"\n",
+    );
+    for typed in [";;hello", ";;hello ", ";;hello."] {
+        let explanation = engine.explain(typed, "libei");
+        assert_eq!(explanation.snippet.as_deref(), Some(";;hello"), "{typed:?}");
+        assert!(explanation.would_expand(), "{typed:?}: {explanation:?}");
+        assert_eq!(check_status(&explanation, "interrupted"), None, "{typed:?}");
+    }
+    let explanation = engine.explain("ticket123", "libei");
+    assert!(!explanation.would_expand());
+    assert!(
+        explanation
+            .checks
+            .iter()
+            .any(|check| check.name == "interrupted"
+                && check.detail.contains("ticket[0-9]+ expands first, after 7")),
+        "{explanation:?}"
+    );
+}
+
+/// WE-PR-434-03: the sanitized engine is built once per configuration and
+/// reused, and repeated explanations agree.
+#[test]
+fn diagnostics_reuse_one_sanitized_engine() {
+    let engine =
+        explained_engine("[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello\"\n");
+    let first = engine.explain_diagnostic(";;hello", "libei");
+    let built = engine
+        .diagnostic_matcher
+        .lock()
+        .unwrap()
+        .as_deref()
+        .map(|cached| std::ptr::from_ref(cached) as usize);
+    assert!(built.is_some());
+    let second = engine.explain_diagnostic(";;hello", "libei");
+    let reused = engine
+        .diagnostic_matcher
+        .lock()
+        .unwrap()
+        .as_deref()
+        .map(|cached| std::ptr::from_ref(cached) as usize);
+    assert_eq!(built, reused);
+    assert_eq!(first, second);
+    assert!(first.would_expand(), "{first:?}");
+}
