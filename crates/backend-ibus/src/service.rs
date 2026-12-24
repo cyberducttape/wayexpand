@@ -346,12 +346,24 @@ impl Factory {
                 },
             );
         }
-        if let Err(error) = connection
-            .inner()
-            .object_server()
-            .at(path.as_str(), engine)
-            .await
-        {
+        let properties = OrderedEngineProperties {
+            adapter: Arc::clone(&engine.adapter),
+        };
+        let object_server = connection.inner().object_server();
+        let registered = async {
+            object_server.at(path.as_str(), engine).await?;
+            // See `OrderedEngineProperties`: replace the built-in handler,
+            // which runs each Set in a separately spawned task, before IBus
+            // learns this path and can set a content type on it.
+            object_server
+                .remove::<zbus::fdo::Properties, _>(path.as_str())
+                .await?;
+            object_server.at(path.as_str(), properties).await?;
+            Ok::<(), zbus::Error>(())
+        }
+        .await;
+        if let Err(error) = registered {
+            let _ = object_server.remove::<EngineObject, _>(path.as_str()).await;
             let removed = self
                 .instances
                 .lock()
@@ -891,6 +903,57 @@ fn ibus_text_string(value: &Value<'_>) -> Option<String> {
     }
 }
 
+/// `org.freedesktop.DBus.Properties` on an engine object, in place of zbus's
+/// built-in handler. IBus sets the field's content type as the `ContentType`
+/// property during FocusIn, before it forwards any key of the new field, but
+/// only when the type changed. The built-in handler dispatches each `Set` in
+/// a newly spawned task, so a key handled in order (see `EngineObject`) could
+/// run first, with the previous field's type: moving from a text field to a
+/// password field would leave capture on for that key. Like the engine
+/// interface, this one is dispatched in arrival order, so the new type is
+/// always applied before the next key. Only the write-only `ContentType` is
+/// supported; nothing on the engine is readable.
+struct OrderedEngineProperties {
+    adapter: Arc<Mutex<IbusEngineAdapter>>,
+}
+
+#[interface(name = "org.freedesktop.DBus.Properties", spawn = false)]
+impl OrderedEngineProperties {
+    fn get(&self, interface_name: &str, property_name: &str) -> zbus::fdo::Result<OwnedValue> {
+        Err(zbus::fdo::Error::UnknownProperty(format!(
+            "{interface_name}.{property_name} is not readable"
+        )))
+    }
+
+    fn get_all(&self, _interface_name: &str) -> HashMap<String, OwnedValue> {
+        HashMap::new()
+    }
+
+    fn set(
+        &self,
+        interface_name: &str,
+        property_name: &str,
+        value: Value<'_>,
+    ) -> zbus::fdo::Result<()> {
+        if interface_name != "org.freedesktop.IBus.Engine" || property_name != "ContentType" {
+            return Err(zbus::fdo::Error::UnknownProperty(format!(
+                "{interface_name}.{property_name} is not writable"
+            )));
+        }
+        let value = match value {
+            Value::Value(inner) => *inner,
+            value => value,
+        };
+        let (purpose, hints) = <(u32, u32)>::try_from(value).map_err(|_| {
+            zbus::fdo::Error::InvalidArgs("ContentType must be (purpose, hints)".into())
+        })?;
+        if let Ok(mut adapter) = self.adapter.lock() {
+            adapter.set_content_type(purpose, hints);
+        }
+        Ok(())
+    }
+}
+
 /// `spawn = false` handles calls to engine objects one at a time, in arrival
 /// order, so key events and the signals they emit cannot be reordered. The
 /// adapter lock is never held across an `.await`.
@@ -1000,20 +1063,11 @@ impl EngineObject {
             adapter.set_capabilities(caps);
         }
     }
-    /// Capture is enabled only by a known non-sensitive content type; see
-    /// [`crate::content_type_is_sensitive`].
-    ///
-    /// IBus delivers the content type as the write-only `ContentType`
-    /// property, set through `org.freedesktop.DBus.Properties.Set`; the
-    /// engine interface has no `SetContentType` method. A method here is
-    /// never called, which leaves capture disabled in every field.
-    #[zbus(property)]
-    fn set_content_type(&self, content_type: (u32, u32)) {
-        let (purpose, hints) = content_type;
-        if let Ok(mut adapter) = self.adapter.lock() {
-            adapter.set_content_type(purpose, hints);
-        }
-    }
+    // Capture is enabled only by a known non-sensitive content type (see
+    // [`crate::content_type_is_sensitive`]). IBus delivers it as the
+    // write-only `ContentType` property, handled in order by
+    // `OrderedEngineProperties`; the engine interface has no
+    // `SetContentType` method.
     fn set_surrounding_text(&self, text: OwnedValue, cursor_pos: u32, anchor_pos: u32) {
         let Ok(mut adapter) = self.adapter.lock() else {
             return;
