@@ -8960,3 +8960,102 @@ app_filter = ["org.kde.kate"]
         Some("dr")
     );
 }
+
+fn explained_engine(config: &str) -> ExpansionEngine {
+    ExpansionEngine::new(Config::parse(config).unwrap()).unwrap()
+}
+
+fn check_status(explanation: &Explanation, name: &str) -> Option<CheckStatus> {
+    explanation
+        .checks
+        .iter()
+        .find(|check| check.name == name)
+        .map(|check| check.status)
+}
+
+/// WE-AUDIT-005 A: a longer trigger in a disabled group does not take the
+/// diagnosis from the shorter active snippet the engine expands.
+#[test]
+fn diagnostics_prefer_what_expands_over_a_disabled_group() {
+    let engine = explained_engine(
+        "[settings]\ndisabled_groups = [\"work\"]\n\n\
+         [[expansion]]\ntrigger = \";sig\"\nreplacement = \"personal\"\n\n\
+         [[expansion]]\ntrigger = \";;sig\"\nreplacement = \"corporate\"\ngroup = \"work\"\n",
+    );
+    let explanation = engine.explain(";;sig", "libei");
+    assert_eq!(
+        explanation.snippet.as_deref(),
+        Some(";sig"),
+        "{explanation:?}"
+    );
+    assert!(explanation.would_expand(), "{explanation:?}");
+    // Typed alone, the disabled snippet is still diagnosed as switched off.
+    let engine = explained_engine(
+        "[settings]\ndisabled_groups = [\"work\"]\n\n\
+         [[expansion]]\ntrigger = \";;corp\"\nreplacement = \"corporate\"\ngroup = \"work\"\n",
+    );
+    let explanation = engine.explain(";;corp", "libei");
+    assert_eq!(explanation.snippet.as_deref(), Some(";;corp"));
+    assert_eq!(check_status(&explanation, "group"), Some(CheckStatus::Fail));
+}
+
+/// WE-AUDIT-005 B: regex triggers are diagnosed by what they match, not by
+/// comparing their pattern as text.
+#[test]
+fn diagnostics_recognize_regex_triggers_by_matching() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = 'ticket[0-9]+'\nmatch_mode = \"regex\"\nreplacement = \"Ticket\"\n",
+    );
+    let explanation = engine.explain("ticket1", "libei");
+    assert_eq!(
+        explanation.snippet.as_deref(),
+        Some("ticket[0-9]+"),
+        "{explanation:?}"
+    );
+    assert!(explanation.would_expand(), "{explanation:?}");
+    // The pattern's source text is not a trigger, nor the start of one.
+    let explanation = engine.explain("ticket[0-9]+", "libei");
+    assert_ne!(explanation.snippet.as_deref(), Some("ticket[0-9]+"));
+    assert!(!engine
+        .explain("ticket[", "libei")
+        .render_text()
+        .contains("only the start of"));
+}
+
+/// WE-AUDIT-005 C: a snippet that fires before the text is complete is
+/// reported, and the text is not shown as expanding.
+#[test]
+fn diagnostics_report_an_earlier_expansion() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \"abc\"\nreplacement = \"first\"\n\n\
+         [[expansion]]\ntrigger = \"xabc123\"\nreplacement = \"second\"\n",
+    );
+    let explanation = engine.explain("xabc123", "libei");
+    assert_eq!(explanation.snippet.as_deref(), Some("xabc123"));
+    assert_eq!(
+        check_status(&explanation, "interrupted"),
+        Some(CheckStatus::Fail),
+        "{explanation:?}"
+    );
+    assert!(!explanation.would_expand());
+    assert!(explanation.suppressed_by().is_some_and(|check| check
+        .detail
+        .contains("abc expands first, after 4 characters")));
+}
+
+/// WE-AUDIT-005 D: the boundary character that completes a word-boundary
+/// trigger is kept, so punctuation after the trigger is diagnosed.
+#[test]
+fn diagnostics_keep_the_completing_boundary_character() {
+    let engine = explained_engine(
+        "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"signature\"\nmatch_mode = \"word-boundary\"\n",
+    );
+    for typed in [";sig.", ";sig ", ";sig"] {
+        let explanation = engine.explain(typed, "libei");
+        assert_eq!(
+            explanation.snippet.as_deref(),
+            Some(";sig"),
+            "{typed:?}: {explanation:?}"
+        );
+    }
+}

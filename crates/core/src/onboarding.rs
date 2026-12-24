@@ -160,6 +160,24 @@ impl OnboardingMatcher {
         clean
     }
 
+    /// Type `typed` into an empty field focused on `window`, as the daemon
+    /// would match it, and return the character position and snippet index
+    /// of each expansion. Diagnostics use this to report what really fires
+    /// rather than reapplying the matching rules.
+    pub(crate) fn trace(
+        &mut self,
+        typed: &str,
+        window: Option<WindowContext>,
+        title_matching_disabled: bool,
+    ) -> Vec<(usize, Option<usize>)> {
+        self.engine
+            .set_title_matching_disabled(title_matching_disabled);
+        self.engine.set_current_window(window);
+        let fired = self.type_trigger(typed);
+        self.engine.set_current_window(None);
+        fired
+    }
+
     fn verify_here(&mut self, trigger: &str, owner: usize) -> OnboardingTriggerResult {
         let fired = self.type_trigger(trigger);
         let last = trigger.chars().count().saturating_sub(1);

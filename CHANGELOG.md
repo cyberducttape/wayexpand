@@ -4,6 +4,16 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand debug --trigger` and the control socket's explain request now
+  type the text into the real matching engine, over the same sanitized
+  configuration the onboarding check uses, in the focused window. Nothing
+  is run, rendered or read. They report the snippet that actually fires,
+  and a new `interrupted` check when another snippet fires before the text
+  is complete. Regex triggers are recognized by matching, and their pattern
+  is no longer compared as text. A longer trigger in a disabled group no
+  longer takes the diagnosis from the active snippet that expands. A
+  word-boundary trigger completed by punctuation is recognized.
+
 - The onboarding check now types the trigger into the real matching engine
   (`OnboardingMatcher`) instead of a copy of its rules, over a sanitized
   configuration with no commands, templates, formatted text or output

@@ -104,7 +104,53 @@ impl ExpansionEngine {
         render_replacement: bool,
         deadline: Option<Instant>,
     ) -> Explanation {
-        let typed = typed.trim_end().to_owned();
+        // What the engine really does with this text, typed into an empty
+        // field in the focused window, over a sanitized configuration (no
+        // commands, templates, clipboard or output): which snippet fires on
+        // the last character, and whether one fires earlier. The text is
+        // traced as given; trailing whitespace can complete a word-boundary
+        // trigger.
+        let raw = typed;
+        let trace = crate::OnboardingMatcher::new(&self.config)
+            .map(|mut matcher| {
+                matcher.trace(
+                    raw,
+                    self.current_window.clone(),
+                    self.runtime_policy.disable_title_matching,
+                )
+            })
+            .unwrap_or_default();
+        let typed = raw.trim_end().to_owned();
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return diagnostic_budget_exceeded(&typed);
+        }
+        let last = raw.chars().count().saturating_sub(1);
+        let interruption =
+            trace
+                .iter()
+                .find(|(position, _)| *position < last)
+                .map(|(position, index)| {
+                    let first = index
+                        .and_then(|index| self.config.expansion.get(index))
+                        .map_or_else(
+                            || "another snippet".to_owned(),
+                            |other| other.trigger.clone(),
+                        );
+                    format!(
+                        "{first} expands first, after {} characters, so the rest is typed after \
+                     its replacement",
+                        position + 1
+                    )
+                });
+        let fired_at_end = if interruption.is_none() {
+            trace
+                .iter()
+                .find(|(position, _)| *position == last)
+                .and_then(|(_, index)| *index)
+                .filter(|index| *index < self.config.expansion.len())
+        } else {
+            None
+        };
         let mut explanation = Explanation {
             typed: typed.clone(),
             snippet: None,
@@ -113,18 +159,29 @@ impl ExpansionEngine {
 
         // The snippet whose trigger, alias, or variant the text ends with;
         // the longest such trigger wins, as it would for the matcher.
-        let mut candidate: Option<(usize, String)> = None;
+        let mut candidate: Option<(usize, String)> =
+            fired_at_end.map(|index| (index, self.fired_variant(index, raw)));
         for (index, expansion) in self.config.expansion.iter().enumerate() {
+            if candidate.is_some() && fired_at_end.is_some() {
+                break;
+            }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return diagnostic_budget_exceeded(&typed);
+            }
+            // A regex trigger's source is a pattern, not text to compare;
+            // one that matches is found by the trace above.
+            if expansion.is_regex() {
+                continue;
             }
             for variant in expansion.effective_triggers() {
                 if !typed.ends_with(&variant) {
                     continue;
                 }
-                // As the matcher does, a trigger the focused window allows
-                // wins over a longer one it does not.
+                // As the matcher does, an active trigger the focused window
+                // allows wins over a longer one in a disabled group or one
+                // it does not allow.
                 let key = (
+                    self.config.expansion_is_active(expansion),
                     expansion.is_keyboard_matchable(),
                     self.app_filter_allows(index, expansion),
                     expansion.enabled,
@@ -133,6 +190,7 @@ impl ExpansionEngine {
                 let replaces = candidate.as_ref().is_none_or(|(previous_index, previous)| {
                     let previous_expansion = &self.config.expansion[*previous_index];
                     key >= (
+                        self.config.expansion_is_active(previous_expansion),
                         previous_expansion.is_keyboard_matchable(),
                         self.app_filter_allows(*previous_index, previous_expansion),
                         previous_expansion.enabled,
@@ -157,11 +215,16 @@ impl ExpansionEngine {
                 self.no_match_hint(&typed)
             };
             explanation.push("trigger", CheckStatus::Fail, hint);
+            if let Some(interruption) = interruption {
+                explanation.push("interrupted", CheckStatus::Fail, interruption);
+            }
             return explanation;
         };
         let expansion = &self.config.expansion[index];
         explanation.snippet = Some(expansion.trigger.clone());
-        let how = if variant == expansion.trigger {
+        let how = if expansion.is_regex() {
+            " (regex trigger)".to_owned()
+        } else if variant == expansion.trigger {
             String::new()
         } else if expansion.aliases.contains(&variant) {
             format!(" (alias of {})", expansion.trigger)
@@ -176,6 +239,9 @@ impl ExpansionEngine {
             CheckStatus::Pass,
             format!("recognized as {variant}{how}"),
         );
+        if let Some(interruption) = interruption {
+            explanation.push("interrupted", CheckStatus::Fail, interruption);
+        }
 
         if expansion.enabled {
             explanation.push("enabled", CheckStatus::Pass, "snippet is enabled");
@@ -225,7 +291,8 @@ impl ExpansionEngine {
                     // Only what the runtime matcher would wait for: active
                     // snippets the focused window allows.
                     .filter(|(other_index, other)| {
-                        self.config.expansion_is_active(other)
+                        !other.is_regex()
+                            && self.config.expansion_is_active(other)
                             && self.app_filter_allows(*other_index, other)
                     })
                     .find_map(|(_, other)| {
@@ -258,8 +325,7 @@ impl ExpansionEngine {
                  before the trigger must not be a letter or digit. Enter and Tab do not \
                  complete it: the application has already acted on them",
             ),
-            // Regex triggers are not in the literal trie, so the lookup
-            // above never selects one.
+            // Selected only when the trace saw the regex fire.
             MatchMode::Regex => explanation.push(
                 "match mode",
                 CheckStatus::Info,
@@ -437,6 +503,31 @@ impl ExpansionEngine {
         explanation_with_policy(self, explanation, expansion, backend)
     }
 
+    /// The trigger, alias or variant of snippet `index` that `typed` ends
+    /// with (before a word-boundary character, if one completed it), or the
+    /// configured trigger (a regex's pattern) when none does.
+    fn fired_variant(&self, index: usize, typed: &str) -> String {
+        let expansion = &self.config.expansion[index];
+        if expansion.is_regex() {
+            return expansion.trigger.clone();
+        }
+        let before_last = typed
+            .char_indices()
+            .next_back()
+            .map_or("", |(start, _)| &typed[..start]);
+        let variants = expansion.effective_triggers();
+        [typed, before_last]
+            .into_iter()
+            .find_map(|text| {
+                variants
+                    .iter()
+                    .filter(|variant| text.ends_with(variant.as_str()))
+                    .max_by_key(|variant| variant.len())
+                    .cloned()
+            })
+            .unwrap_or_else(|| expansion.trigger.clone())
+    }
+
     fn explain_app_filter(&self, explanation: &mut Explanation, index: usize) {
         let expansion = &self.config.expansion[index];
         if expansion.app_filter.is_empty() {
@@ -486,7 +577,7 @@ impl ExpansionEngine {
 
     fn no_match_hint_until(&self, typed: &str, deadline: Option<Instant>) -> Option<String> {
         let lowered = typed.to_lowercase();
-        for expansion in &self.config.expansion {
+        for expansion in self.config.expansion.iter().filter(|e| !e.is_regex()) {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return None;
             }
@@ -500,7 +591,7 @@ impl ExpansionEngine {
             }
         }
         let mut prefix_of = None;
-        for expansion in &self.config.expansion {
+        for expansion in self.config.expansion.iter().filter(|e| !e.is_regex()) {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return None;
             }
