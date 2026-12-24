@@ -893,7 +893,10 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("; ")
         };
-        assert!(reason(":sig").contains("expands only at the start of input"), "{risks:?}");
+        assert!(
+            reason(":sig").contains("expands only at the start of input"),
+            "{risks:?}"
+        );
         assert!(reason(":sig").contains("at least 5"), "{risks:?}");
         assert!(reason(";address").contains("never expands"), "{risks:?}");
         assert!(!reason(";ad").contains("max_buffer_chars"), "{risks:?}");
