@@ -129,6 +129,12 @@ pub enum ConfigError {
     },
     #[error("hotkey {index} collides with settings.undo_chord ({chord:?})")]
     UndoHotkeyCollision { chord: String, index: usize },
+    #[error("expansion {index}'s trigger needs {length} characters, but max_buffer_chars is {maximum}, so it can never be typed in full; increase max_buffer_chars to at least {length}")]
+    TriggerLongerThanBuffer {
+        index: usize,
+        length: usize,
+        maximum: usize,
+    },
     #[error("enabled triggers contain {length} characters; maximum is {maximum}")]
     TriggerDataTooLarge { length: usize, maximum: usize },
     #[error(
@@ -297,6 +303,13 @@ impl ConfigError {
             Self::UndoHotkeyCollision { index, .. } => {
                 format!("hotkey {index} collides with settings.undo_chord")
             }
+            Self::TriggerLongerThanBuffer {
+                index,
+                length,
+                maximum,
+            } => format!(
+                "expansion {index}'s trigger needs {length} characters, but max_buffer_chars is {maximum}; increase max_buffer_chars to at least {length}"
+            ),
             Self::TriggerDataTooLarge { length, maximum } => {
                 format!("enabled trigger data is too large ({length}; maximum {maximum})")
             }

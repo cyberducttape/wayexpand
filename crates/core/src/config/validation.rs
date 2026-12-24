@@ -637,6 +637,34 @@ impl Config {
             }
         }
 
+        // The rolling buffer evicts its oldest character once it holds
+        // max_buffer_chars, so a snippet with no spelling that fits can never
+        // match. Each configured spelling (trigger or alias) can be typed in
+        // its composed form, the shortest; generated case variants and
+        // decomposed forms are alternatives, not requirements. Checked for
+        // every enabled snippet, as duplicates are, so switching a group on
+        // cannot make the library invalid.
+        for (index, expansion) in self.expansion.iter().enumerate() {
+            if !expansion.is_keyboard_matchable() || expansion.is_regex() {
+                continue;
+            }
+            let shortest = std::iter::once(&expansion.trigger)
+                .chain(&expansion.aliases)
+                .map(|spelling| {
+                    use unicode_normalization::UnicodeNormalization;
+                    spelling.nfc().count()
+                })
+                .min()
+                .unwrap_or(0);
+            if shortest > self.settings.max_buffer_chars {
+                return Err(ConfigError::TriggerLongerThanBuffer {
+                    index,
+                    length: shortest,
+                    maximum: self.settings.max_buffer_chars,
+                });
+            }
+        }
+
         // Triggers stay unique across groups, checked above over every
         // enabled snippet, so switching a group on can never make the
         // library invalid. Only the matcher leaves switched-off groups out.
