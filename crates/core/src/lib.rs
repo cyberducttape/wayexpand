@@ -32,6 +32,7 @@ mod fleet;
 #[cfg(any(test, feature = "fuzzing"))]
 #[doc(hidden)]
 pub mod fuzzing;
+mod grapheme;
 mod insertion_plan;
 mod keys;
 pub mod limits;
@@ -115,6 +116,7 @@ pub use expansion_diagnosis::{
     ExpansionDiagnosis, MatchingBlock, OutcomeKind, RecentOutcome, Verdict, RECENT_OUTCOME_SECS,
 };
 pub use fleet::{FleetConfig, FleetError, Layer, MergeStats, Provenance};
+pub use grapheme::remove_last_grapheme;
 pub use insertion_plan::{
     paced_output_duration_ms, paced_replacement_event_count, plan_insertion, plan_replacement,
     InsertionRouteCapabilities, InsertionStrategy,
