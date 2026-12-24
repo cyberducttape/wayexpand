@@ -9118,3 +9118,92 @@ fn held_prefix_ignores_triggers_the_window_does_not_allow() {
     assert!(typed_in(&mut engine, "git").is_empty());
     assert_eq!(engine.held_trigger_prefix_chars(), 3);
 }
+
+/// WE-PR-431-01: regex triggers never match inside a grapheme cluster
+/// either, on the same cases as literal triggers.
+#[test]
+fn regex_triggers_never_match_inside_a_grapheme_cluster() {
+    let cases: &[(&str, &str)] = &[
+        ("\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        ("\u{1f4bb}", "e\u{301}\u{1f469}\u{200d}\u{1f4bb}"),
+        ("\u{1f3fd}", "\u{1f44d}\u{1f3fd}"),
+        ("\u{1f1ea}\u{1f1eb}", "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        ("\u{93f}", "\u{915}\u{93f}"),
+        ("\u{301}", "e\u{301}"),
+    ];
+    for (trigger, typed) in cases {
+        let mut engine = engine_for(&format!(
+            "[[expansion]]\ntrigger = \"{trigger}\"\nmatch_mode = \"regex\"\nreplacement = \"x\"\n"
+        ));
+        assert!(
+            replaced_while_typing(&mut engine, typed).is_empty(),
+            "regex {trigger:?} matched inside {typed:?}"
+        );
+    }
+    // A whole flag still matches.
+    let mut engine = engine_for(
+        "[[expansion]]\ntrigger = \"\u{1f1eb}\u{1f1f7}\"\nmatch_mode = \"regex\"\nreplacement = \"France\"\n",
+    );
+    assert_eq!(
+        replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        ["\u{1f1eb}\u{1f1f7}"]
+    );
+}
+
+/// WE-PR-431-02: when eviction cuts a cluster, its retained tail is not a
+/// boundary; a cut between clusters still lets an exact-length trigger fire.
+#[test]
+fn eviction_inside_a_cluster_is_not_a_boundary() {
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 1\n\n\
+         [[expansion]]\ntrigger = \"\u{1f4bb}\"\nreplacement = \"computer\"\n",
+    );
+    assert!(replaced_while_typing(&mut engine, "\u{1f469}\u{200d}\u{1f4bb}").is_empty());
+    // After a space the same trigger fills the buffer and fires.
+    assert_eq!(
+        replaced_while_typing(&mut engine, " \u{1f4bb}"),
+        ["\u{1f4bb}"]
+    );
+
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 4\n\n\
+         [[expansion]]\ntrigger = \";adr\"\nreplacement = \"address\"\n",
+    );
+    assert_eq!(replaced_while_typing(&mut engine, "hello ;adr"), [";adr"]);
+
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 2\n\n\
+         [[expansion]]\ntrigger = \"\u{2192}x\"\nreplacement = \"arrow\"\n",
+    );
+    assert_eq!(
+        replaced_while_typing(&mut engine, "ab\u{2192}x"),
+        ["\u{2192}x"]
+    );
+}
+
+/// WE-PR-431-03: end of input honours the eligibility the text was typed
+/// under, as the next character does.
+#[test]
+fn end_of_input_after_a_retitle_does_not_revive_a_trigger() {
+    let end_of_input = |engine: &mut ExpansionEngine| -> Vec<String> {
+        engine
+            .process(InputEvent::EndOfInput)
+            .iter()
+            .map(|result| result.replacement_text().to_owned())
+            .collect()
+    };
+    let mut engine = engine_for(
+        "[[expansion]]\ntrigger = \";sig\"\nreplacement = \"Mail signature\"\n\
+         app_filter = [\"title_contains:inbox\"]\n",
+    );
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";sig").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    assert!(end_of_input(&mut engine).is_empty());
+
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";;sig").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    assert_eq!(end_of_input(&mut engine), ["personal"]);
+}
