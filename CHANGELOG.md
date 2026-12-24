@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A trigger limited to other applications no longer holds back a global
+  one. With `;addr` global and `;address` limited to Kate, typing `;addr` in
+  Firefox waited for a `;address` that could never expand there; it now
+  expands at once, and in Kate it still waits. Likewise, a longer trigger
+  limited to another application no longer hides a shorter one that ends
+  the typed text. The engine recomputes which triggers the focused window
+  allows on each focus change, only when some active snippet has an
+  `app_filter`, so per-keystroke matching stays a trie walk.
 - The setup test also skips a snippet that another snippet would interrupt
   while its trigger is being typed: a shorter trigger inside it (`;he` while
   typing `;;hello`), a word-boundary trigger before punctuation, or a regex

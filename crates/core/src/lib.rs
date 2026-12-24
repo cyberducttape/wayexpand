@@ -120,7 +120,7 @@ pub use insertion_plan::{
     InsertionRouteCapabilities, InsertionStrategy,
 };
 pub use keys::{KeyChord, KeyChordError, Modifiers};
-pub use matcher::{Matcher, MatcherBuildError};
+pub use matcher::{EligibleTriggers, Matcher, MatcherBuildError};
 pub use migration::{
     import_espanso, import_espanso_with_mode, EspansoImport, EspansoImportMode,
     EspansoImportReport, EspansoImportWarning, EspansoUnsupportedMatch, MigrationError,

@@ -455,7 +455,7 @@ impl ExpansionEngine {
         // suffix is read straight out of the rolling buffer; collecting it
         // into a `String` first cost one allocation per keystroke.
         let can_continue = if suffix.uses_normalized_scratch {
-            self.matcher.can_continue(
+            self.matcher.can_continue_where(
                 self.match_scratch
                     .normalized
                     .iter()
@@ -467,14 +467,16 @@ impl ExpansionEngine {
                     )
                     .copied(),
                 character,
+                self.eligible_triggers.as_ref(),
             )
         } else {
-            self.matcher.can_continue(
+            self.matcher.can_continue_where(
                 self.buffer
                     .iter()
                     .skip(self.buffer.len().saturating_sub(suffix.raw_length))
                     .copied(),
                 character,
+                self.eligible_triggers.as_ref(),
             )
         };
         if can_continue {
@@ -530,9 +532,30 @@ impl ExpansionEngine {
     /// Whether the buffer, with `character` already appended, now ends in a
     /// complete literal trigger that nothing can extend.
     fn settled_literal_match(&mut self) -> SettledMatch {
-        let Some(suffix) = self.find_match_suffix() else {
+        if let Some(settled) = self.settled_literal_match_among_eligible() {
+            return settled;
+        }
+        if self.eligible_triggers.is_none() {
             return SettledMatch::Continue;
-        };
+        }
+        // No trigger the focused window allows ends here. A complete trigger
+        // limited to another application is still taken, so `match_allowed`
+        // refuses it and its text is consumed: left in the buffer, it would
+        // expand on the next keystroke after focus moved to its application.
+        let eligible = self.eligible_triggers.take();
+        let settled = self.settled_literal_match_among_eligible();
+        self.eligible_triggers = eligible;
+        settled.unwrap_or(SettledMatch::Continue)
+    }
+
+    /// [`Self::settled_literal_match`] over the triggers
+    /// `eligible_triggers` allows; `None` when none ends the buffer.
+    fn settled_literal_match_among_eligible(&mut self) -> Option<SettledMatch> {
+        let suffix = self.find_match_suffix()?;
+        Some(self.settle_suffix(suffix))
+    }
+
+    fn settle_suffix(&mut self, suffix: MatchSuffix) -> SettledMatch {
         let Some(config_index) = self
             .validated
             .effective_triggers
@@ -542,7 +565,7 @@ impl ExpansionEngine {
             return SettledMatch::Stale;
         };
         let has_continuation = if suffix.uses_normalized_scratch {
-            self.matcher.has_continuation(
+            self.matcher.has_continuation_where(
                 self.match_scratch
                     .normalized
                     .iter()
@@ -553,13 +576,15 @@ impl ExpansionEngine {
                             .saturating_sub(suffix.normalized_length),
                     )
                     .copied(),
+                self.eligible_triggers.as_ref(),
             )
         } else {
-            self.matcher.has_continuation(
+            self.matcher.has_continuation_where(
                 self.buffer
                     .iter()
                     .skip(self.buffer.len().saturating_sub(suffix.raw_length))
                     .copied(),
+                self.eligible_triggers.as_ref(),
             )
         };
         if has_continuation {
@@ -589,9 +614,10 @@ impl ExpansionEngine {
             || unicode_normalization::is_nfc_quick(self.buffer.iter().copied())
                 == unicode_normalization::IsNormalized::Yes
         {
-            let (index, length) = self
-                .matcher
-                .find_suffix(self.buffer.iter().rev().copied())?;
+            let (index, length) = self.matcher.find_suffix_where(
+                self.buffer.iter().rev().copied(),
+                self.eligible_triggers.as_ref(),
+            )?;
             return Some(MatchSuffix {
                 index,
                 raw_length: length,
@@ -624,9 +650,10 @@ impl ExpansionEngine {
         }
         self.match_scratch.normalized.reverse();
         self.match_scratch.source_starts.reverse();
-        let (index, length) = self
-            .matcher
-            .find_suffix(self.match_scratch.normalized.iter().rev().copied())?;
+        let (index, length) = self.matcher.find_suffix_where(
+            self.match_scratch.normalized.iter().rev().copied(),
+            self.eligible_triggers.as_ref(),
+        )?;
         let normalized_start = self.match_scratch.normalized.len().checked_sub(length)?;
         let raw_start = *self.match_scratch.source_starts.get(normalized_start)?;
         Some(MatchSuffix {

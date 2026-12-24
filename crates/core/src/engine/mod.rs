@@ -148,6 +148,11 @@ pub struct ExpansionEngine {
     /// Host restriction: expand automatically only in `terminal_apps`.
     terminal_apps_only: bool,
     matcher: Arc<Matcher>,
+    /// Which triggers the focused window allows, so a trigger limited to
+    /// another application neither holds back a shorter one nor hides it as
+    /// the longest match. `None` when no active snippet has an `app_filter`:
+    /// then every trigger is eligible and nothing is computed.
+    eligible_triggers: Option<crate::EligibleTriggers>,
     /// Reused temporary storage for NFC normalization and raw-offset mapping
     /// of decomposed input suffixes.
     match_scratch: MatchScratch,
@@ -397,7 +402,7 @@ impl ExpansionEngine {
         let command_cache = std::iter::repeat_with(|| None)
             .take(config.expansion.len())
             .collect();
-        Self {
+        let mut engine = Self {
             config,
             validated: Arc::clone(&validated),
             runtime_policy: validated.resolved_policy.clone(),
@@ -410,6 +415,7 @@ impl ExpansionEngine {
             raw_capture_fallback_enabled,
             terminal_apps_only: false,
             matcher,
+            eligible_triggers: None,
             match_scratch: MatchScratch::default(),
             regex_captures: Default::default(),
             buffer: VecDeque::new(),
@@ -451,7 +457,28 @@ impl ExpansionEngine {
             usage_events_dropped: 0,
             form_active: false,
             form_replacement_guarantee: crate::ReplacementGuarantee::Unsupported,
-        }
+        };
+        engine.refresh_trigger_eligibility();
+        engine
+    }
+
+    /// Recompute [`ExpansionEngine::eligible_triggers`] after anything an
+    /// `app_filter` reads changes: the focused window, title matching, or
+    /// the snippet set.
+    pub(super) fn refresh_trigger_eligibility(&mut self) {
+        let filtered = self.config.expansion.iter().any(|expansion| {
+            !expansion.app_filter.is_empty() && self.config.expansion_is_active(expansion)
+        });
+        self.eligible_triggers = filtered.then(|| {
+            self.matcher.eligible_triggers(|index| {
+                self.validated
+                    .effective_triggers
+                    .get(index)
+                    .is_some_and(|(config_index, _)| {
+                        self.app_filter_allows(*config_index, &self.config.expansion[*config_index])
+                    })
+            })
+        });
     }
 
     /// Replace the library portion of template context without rebuilding the
@@ -477,6 +504,7 @@ impl ExpansionEngine {
         self.config = Arc::clone(&validated.config);
         self.runtime_policy = validated.resolved_policy.clone();
         self.validated = validated;
+        self.refresh_trigger_eligibility();
         Ok(())
     }
 

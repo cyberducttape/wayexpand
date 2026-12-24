@@ -285,6 +285,11 @@ with the desktop's window-inspection tools and confirm support in
 [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md); use a global snippet if the tracker is
 experimental or unavailable.
 
+A snippet limited to other applications never gets in the way of a global
+one: with `;addr` global and `;address` limited to Kate, typing `;addr` in
+Firefox expands at once, while in Kate WayExpand waits to see whether you
+type `;address`.
+
 For the output-driven recovery flow, go directly to the
 [Troubleshooting guide](TROUBLESHOOTING.md).
 

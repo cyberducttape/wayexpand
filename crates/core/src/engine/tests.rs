@@ -8670,3 +8670,111 @@ match_mode = "word-boundary"
         assert_eq!(fired[0].insert, "expanded");
     }
 }
+
+/// WE-003: a trigger limited to another application neither makes a global
+/// trigger wait for it nor hides a shorter eligible one as the longest match.
+#[test]
+fn triggers_limited_to_other_applications_do_not_hold_back_global_ones() {
+    let source = r#"[[expansion]]
+trigger = ";addr"
+replacement = "Home address"
+
+[[expansion]]
+trigger = ";address"
+replacement = "Work address"
+app_filter = ["org.kde.kate"]
+"#;
+    let typed = |app: Option<&str>, text: &str| -> Vec<String> {
+        let mut engine = ExpansionEngine::new(Config::parse(source).unwrap()).unwrap();
+        engine.process(InputEvent::WindowChanged(app.map(|app| WindowContext {
+            app_id: Some(app.into()),
+            title: None,
+            instance_id: None,
+        })));
+        let mut inserted = Vec::new();
+        for character in text.chars() {
+            for result in engine.process(InputEvent::TextChar(character)) {
+                inserted.push(result.replacement_text().to_owned());
+            }
+        }
+        inserted
+    };
+    // Firefox: ;addr expands at once; ;address is not Kate's to complete.
+    assert_eq!(typed(Some("firefox"), ";addr"), ["Home address"]);
+    assert!(!typed(Some("firefox"), ";address")
+        .iter()
+        .any(|text| text == "Work address"));
+    // Kate: ;addr waits for ;address, which then wins.
+    assert!(typed(Some("org.kde.kate"), ";addr").is_empty());
+    assert_eq!(typed(Some("org.kde.kate"), ";address"), ["Work address"]);
+    // Unknown focus: the global snippet stays available.
+    assert_eq!(typed(None, ";addr"), ["Home address"]);
+
+    // A longer trigger for another application does not hide a shorter
+    // eligible suffix: "x;addr" style overlap through the reversed trie.
+    let overlap = r#"[[expansion]]
+trigger = "dr"
+replacement = "Doctor"
+
+[[expansion]]
+trigger = ";addr"
+replacement = "Kate only"
+app_filter = ["org.kde.kate"]
+"#;
+    let mut engine = ExpansionEngine::new(Config::parse(overlap).unwrap()).unwrap();
+    engine.process(InputEvent::WindowChanged(Some(WindowContext {
+        app_id: Some("firefox".into()),
+        title: None,
+        instance_id: None,
+    })));
+    let mut inserted = Vec::new();
+    for character in ";addr".chars() {
+        for result in engine.process(InputEvent::TextChar(character)) {
+            inserted.push(result.replacement_text().to_owned());
+        }
+    }
+    assert_eq!(inserted, ["Doctor"]);
+}
+
+/// Moving between applications recomputes which triggers may match.
+#[test]
+fn trigger_eligibility_follows_focus_changes() {
+    let mut engine = ExpansionEngine::new(
+        Config::parse(
+            r#"[[expansion]]
+trigger = ";addr"
+replacement = "Home address"
+
+[[expansion]]
+trigger = ";address"
+replacement = "Work address"
+app_filter = ["org.kde.kate"]
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let window = |app: &str| {
+        InputEvent::WindowChanged(Some(WindowContext {
+            app_id: Some(app.into()),
+            title: None,
+            instance_id: None,
+        }))
+    };
+    let type_text = |engine: &mut ExpansionEngine, text: &str| {
+        let mut inserted = Vec::new();
+        for character in text.chars() {
+            for result in engine.process(InputEvent::TextChar(character)) {
+                inserted.push(result.replacement_text().to_owned());
+            }
+        }
+        inserted
+    };
+    engine.process(window("org.kde.kate"));
+    assert!(type_text(&mut engine, ";addr").is_empty());
+    engine.process(InputEvent::Reset);
+    engine.process(window("firefox"));
+    assert_eq!(type_text(&mut engine, ";addr"), ["Home address"]);
+    engine.process(window("org.kde.kate"));
+    assert!(type_text(&mut engine, ";addr").is_empty());
+}
