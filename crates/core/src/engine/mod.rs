@@ -156,11 +156,14 @@ pub struct ExpansionEngine {
     /// What `eligible_triggers` was computed from, to skip recomputing it
     /// for window updates no filter reads (a retitle with no title filter).
     eligibility_inputs: Option<EligibilityInputs>,
-    /// A trigger the focused window did not allow ended the buffer on the
-    /// last keystroke. The next keystroke must not complete it, even if the
-    /// window allows it by then. Cleared by that keystroke or any buffer
-    /// change.
-    rejected_trigger_pending: bool,
+    /// The trigger eligibility the buffered text was typed under, kept when
+    /// eligibility changes between keystrokes (a retitle, or window context
+    /// restored after a reload) until the next character is buffered. A
+    /// trigger already complete when the change came may then only complete
+    /// if it was allowed both when typed and now: a change cannot revive a
+    /// refused trigger, nor promote a longer one over the shorter one that
+    /// was pending. The inner `None` means every trigger was eligible.
+    eligibility_when_typed: Option<Option<crate::EligibleTriggers>>,
     /// Reused temporary storage for NFC normalization and raw-offset mapping
     /// of decomposed input suffixes.
     match_scratch: MatchScratch,
@@ -184,6 +187,10 @@ pub struct ExpansionEngine {
     /// character existed but was evicted" -- the two cases an empty
     /// `rev().nth(length)` cannot tell apart on its own.
     buffer_truncated: bool,
+    /// After an eviction, whether the oldest retained character certainly
+    /// begins a grapheme cluster given the character evicted before it.
+    /// `None` when nothing was evicted since the buffer was last empty.
+    front_seam_starts_grapheme: Option<bool>,
     /// User-initiated pause state. Independent from sensitive field detection.
     user_paused: bool,
     /// Compositor/backend signal that focused field is sensitive (password,
@@ -434,7 +441,7 @@ impl ExpansionEngine {
             matcher,
             eligible_triggers: None,
             eligibility_inputs: None,
-            rejected_trigger_pending: false,
+            eligibility_when_typed: None,
             match_scratch: MatchScratch::default(),
             regex_captures: Default::default(),
             buffer: VecDeque::new(),
@@ -442,6 +449,7 @@ impl ExpansionEngine {
             non_ascii_buffer_chars: 0,
             max_buffer_chars,
             buffer_truncated: false,
+            front_seam_starts_grapheme: None,
             user_paused: false,
             sensitive_focus: false,
             composition_active: false,
@@ -486,7 +494,7 @@ impl ExpansionEngine {
     /// filters actually read (application ID, and the title only if some
     /// filter reads it) are unchanged; `force` after a policy or snippet
     /// change. A trigger typed while it was not allowed cannot complete
-    /// once it is: see `rejected_trigger_pending`.
+    /// once it is: see `eligibility_when_typed`.
     pub(super) fn refresh_trigger_eligibility(&mut self, force: bool) {
         let active_filtered = || {
             self.config.expansion.iter().filter(|expansion| {
@@ -494,7 +502,7 @@ impl ExpansionEngine {
             })
         };
         if active_filtered().next().is_none() {
-            self.eligible_triggers = None;
+            self.remember_eligibility_when_typed(None);
             self.eligibility_inputs = None;
             return;
         }
@@ -542,8 +550,18 @@ impl ExpansionEngine {
                 .get(index)
                 .is_some_and(|(config_index, _)| allowed[*config_index])
         });
-        self.eligible_triggers = Some(eligible);
+        self.remember_eligibility_when_typed(Some(eligible));
         self.eligibility_inputs = Some(inputs);
+    }
+
+    /// Install `eligible`, keeping what the buffered text was typed under
+    /// (see `eligibility_when_typed`) if this is the first change since the
+    /// last buffered character.
+    fn remember_eligibility_when_typed(&mut self, eligible: Option<crate::EligibleTriggers>) {
+        let previous = std::mem::replace(&mut self.eligible_triggers, eligible);
+        if self.eligibility_when_typed.is_none() && !self.buffer.is_empty() {
+            self.eligibility_when_typed = Some(previous);
+        }
     }
 
     /// Replace the library portion of template context without rebuilding the
@@ -1249,6 +1267,7 @@ impl ExpansionEngine {
     /// Append one character while maintaining the configured rolling-buffer
     /// bound and its word-boundary truncation metadata.
     fn push_buffered(&mut self, character: char) {
+        self.eligibility_when_typed = None;
         self.restored_reservation_chars = 0;
         self.buffered_bytes = self.buffered_bytes.saturating_add(character.len_utf8());
         if !character.is_ascii() {
@@ -1262,15 +1281,39 @@ impl ExpansionEngine {
                 self.non_ascii_buffer_chars -= 1;
             }
             self.buffered_bytes -= evicted.len_utf8();
+            self.front_seam_starts_grapheme = self
+                .buffer
+                .front()
+                .map(|front| expansion::starts_grapheme_after(Some(evicted), *front));
             evicted.zeroize();
             self.buffer_truncated = true;
         }
     }
 
+    /// Whether the oldest buffered character begins a grapheme cluster, so a
+    /// match may start there. Certain when nothing preceded it; after an
+    /// eviction, decided from the evicted neighbour; after unknown text (a
+    /// replacement, a reset over existing text), refused only for a
+    /// character that never starts a cluster. A match covering the whole
+    /// buffer is thus refused only when the cut may have split a cluster.
+    pub(super) fn front_starts_grapheme(&self) -> bool {
+        if !self.buffer_truncated {
+            return true;
+        }
+        match (self.front_seam_starts_grapheme, self.buffer.front()) {
+            (Some(known), _) => known,
+            (None, Some(front)) => expansion::starts_grapheme_after(None, *front),
+            (None, None) => true,
+        }
+    }
+
     fn pop_buffered_back(&mut self) {
-        self.rejected_trigger_pending = false;
         let mut removed = pop_back_zeroized(&mut self.buffer)
             .expect("grapheme cleanup exceeded the buffer length");
+        if self.buffer.is_empty() {
+            // The next character follows whatever preceded the old front.
+            self.front_seam_starts_grapheme = None;
+        }
         if !removed.is_ascii() {
             self.non_ascii_buffer_chars -= 1;
         }
@@ -1654,7 +1697,7 @@ impl ExpansionEngine {
     /// `buffer_truncated`, since a fresh boundary means whatever preceded it
     /// is no longer relevant to word-boundary checks.
     fn clear_buffer(&mut self) {
-        self.rejected_trigger_pending = false;
+        self.eligibility_when_typed = None;
         self.zeroize_buffer_contents();
         self.buffer.clear();
         self.match_scratch.clear();
@@ -1662,6 +1705,7 @@ impl ExpansionEngine {
         self.restored_reservation_chars = 0;
         self.non_ascii_buffer_chars = 0;
         self.buffer_truncated = false;
+        self.front_seam_starts_grapheme = None;
         self.clipboard_prefetch_armed = false;
     }
 
