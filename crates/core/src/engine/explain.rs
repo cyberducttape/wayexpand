@@ -32,6 +32,11 @@ pub struct Explanation {
     /// The configured trigger of the snippet the text resolves to, if any.
     pub snippet: Option<String>,
     pub checks: Vec<ExplainCheck>,
+    /// The trigger is recognized but has not expanded yet: it waits for a
+    /// space or punctuation, or for the next key in case a longer trigger
+    /// follows. Not a failure, but not an expansion either.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 impl Explanation {
@@ -50,8 +55,10 @@ impl Explanation {
             .find(|check| check.status == CheckStatus::Fail)
     }
 
+    /// Whether typing the text expands it, now: no check fails and the
+    /// trigger is not still waiting to be completed.
     pub fn would_expand(&self) -> bool {
-        self.suppressed_by().is_none()
+        self.suppressed_by().is_none() && !self.pending
     }
 
     /// A checklist for terminals: one line per check and a result line.
@@ -69,6 +76,9 @@ impl Explanation {
         text.push('\n');
         match self.suppressed_by() {
             Some(check) => text.push_str(&format!("Result: suppressed by {}.\n", check.name)),
+            None if self.pending => {
+                text.push_str("Result: not yet expanded; the trigger is waiting to be completed.\n")
+            }
             None => text.push_str("Result: would expand.\n"),
         }
         text
@@ -89,6 +99,9 @@ struct TraceVerdict {
     interruption: Option<String>,
     /// The snippet still waiting at the end of the text.
     pending: Option<usize>,
+    /// How many characters of the text the engine had seen when the result
+    /// expanded (the whole text while pending).
+    matched_chars: usize,
 }
 
 impl ExpansionEngine {
@@ -140,13 +153,19 @@ impl ExpansionEngine {
             typed: typed.clone(),
             snippet: None,
             checks: Vec::new(),
+            pending: false,
         };
 
         // The snippet whose trigger, alias, or variant the text ends with;
         // the longest such trigger wins, as it would for the matcher.
         let engine_choice = fired.or(pending);
+        let matched_text = verdict.as_ref().map_or(raw, |verdict| {
+            raw.char_indices()
+                .nth(verdict.matched_chars)
+                .map_or(raw, |(end, _)| &raw[..end])
+        });
         let mut candidate: Option<(usize, String)> =
-            engine_choice.map(|index| (index, self.fired_variant(index, raw)));
+            engine_choice.map(|index| (index, self.fired_variant(index, matched_text)));
         for (index, expansion) in self.config.expansion.iter().enumerate() {
             if engine_choice.is_some() {
                 break;
@@ -245,7 +264,9 @@ impl ExpansionEngine {
                     );
                 }
             }
-            (Some(_), None, Some(_)) => explanation.push(
+            (Some(_), None, Some(_)) => {
+                explanation.pending = true;
+                explanation.push(
                 "result",
                 CheckStatus::Warn,
                 if expansion.match_mode == MatchMode::WordBoundary {
@@ -254,7 +275,8 @@ impl ExpansionEngine {
                     "nothing has expanded yet: a longer trigger could still follow, so it waits \
                      for the next key"
                 },
-            ),
+                );
+            }
             // The engine did not expand the text. If nothing below explains
             // why (the snippet is active and allowed here), say what the
             // engine refused.
@@ -606,6 +628,7 @@ impl ExpansionEngine {
             followed_by_text: result.is_some_and(|(position, _)| position + 1 < characters.len()),
             interruption,
             pending: known(trace.pending),
+            matched_chars: result.map_or(characters.len(), |(position, _)| position + 1),
         }
     }
 
@@ -640,7 +663,9 @@ impl ExpansionEngine {
 
     /// The trigger, alias or variant of snippet `index` that `typed` ends
     /// with (before a word-boundary character, if one completed it), or the
-    /// configured trigger (a regex's pattern) when none does.
+    /// configured trigger (a regex's pattern) when none does. `typed` is the
+    /// text up to where the engine expanded, so what was typed after the
+    /// expansion cannot hide the alias that fired.
     fn fired_variant(&self, index: usize, typed: &str) -> String {
         let expansion = &self.config.expansion[index];
         if expansion.is_regex() {
@@ -751,6 +776,7 @@ fn diagnostic_budget_exceeded(typed: &str) -> Explanation {
         typed: typed.to_owned(),
         snippet: None,
         checks: Vec::new(),
+        pending: false,
     };
     explanation.push(
         "diagnostics",

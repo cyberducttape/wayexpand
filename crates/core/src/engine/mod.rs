@@ -194,13 +194,16 @@ pub struct ExpansionEngine {
     /// character existed but was evicted" -- the two cases an empty
     /// `rev().nth(length)` cannot tell apart on its own.
     buffer_truncated: bool,
-    /// After an eviction, whether the oldest retained character certainly
-    /// begins a grapheme cluster given the character evicted before it.
-    /// `None` when nothing was evicted since the buffer was last empty.
-    front_seam_starts_grapheme: Option<bool>,
     /// The sanitized engine diagnostics trace text with, built on first use
     /// for the current validated configuration and rebuilt when it changes.
     diagnostic_matcher: std::sync::Mutex<Option<Box<DiagnosticMatcher>>>,
+    /// For each buffered character, whether it begins an extended grapheme
+    /// cluster, decided when it was typed. Boundary rules look only at a
+    /// character and what precedes it, and at that moment up to
+    /// `max_buffer_chars` of preceding text is still buffered, so eviction
+    /// cannot later hide context a boundary depended on (`👩` before `‍💻`, or
+    /// regional-indicator parity).
+    grapheme_starts: VecDeque<bool>,
     /// User-initiated pause state. Independent from sensitive field detection.
     user_paused: bool,
     /// Compositor/backend signal that focused field is sensitive (password,
@@ -459,8 +462,8 @@ impl ExpansionEngine {
             non_ascii_buffer_chars: 0,
             max_buffer_chars,
             buffer_truncated: false,
-            front_seam_starts_grapheme: None,
             diagnostic_matcher: std::sync::Mutex::new(None),
+            grapheme_starts: VecDeque::new(),
             user_paused: false,
             sensitive_focus: false,
             composition_active: false,
@@ -1285,46 +1288,26 @@ impl ExpansionEngine {
             self.non_ascii_buffer_chars += 1;
         }
         self.buffer.push_back(character);
+        // Decided before eviction, while the preceding context is present.
+        let starts = self.last_buffered_starts_grapheme();
+        self.grapheme_starts.push_back(starts);
         while self.buffer.len() > self.max_buffer_chars {
             let mut evicted =
                 pop_front_zeroized(&mut self.buffer).expect("buffer length exceeded its cap");
+            self.grapheme_starts.pop_front();
             if !evicted.is_ascii() {
                 self.non_ascii_buffer_chars -= 1;
             }
             self.buffered_bytes -= evicted.len_utf8();
-            self.front_seam_starts_grapheme = self
-                .buffer
-                .front()
-                .map(|front| expansion::starts_grapheme_after(Some(evicted), *front));
             evicted.zeroize();
             self.buffer_truncated = true;
-        }
-    }
-
-    /// Whether the oldest buffered character begins a grapheme cluster, so a
-    /// match may start there. Certain when nothing preceded it; after an
-    /// eviction, decided from the evicted neighbour; after unknown text (a
-    /// replacement, a reset over existing text), refused only for a
-    /// character that never starts a cluster. A match covering the whole
-    /// buffer is thus refused only when the cut may have split a cluster.
-    pub(super) fn front_starts_grapheme(&self) -> bool {
-        if !self.buffer_truncated {
-            return true;
-        }
-        match (self.front_seam_starts_grapheme, self.buffer.front()) {
-            (Some(known), _) => known,
-            (None, Some(front)) => expansion::starts_grapheme_after(None, *front),
-            (None, None) => true,
         }
     }
 
     fn pop_buffered_back(&mut self) {
         let mut removed = pop_back_zeroized(&mut self.buffer)
             .expect("grapheme cleanup exceeded the buffer length");
-        if self.buffer.is_empty() {
-            // The next character follows whatever preceded the old front.
-            self.front_seam_starts_grapheme = None;
-        }
+        self.grapheme_starts.pop_back();
         if !removed.is_ascii() {
             self.non_ascii_buffer_chars -= 1;
         }
@@ -1716,7 +1699,7 @@ impl ExpansionEngine {
         self.restored_reservation_chars = 0;
         self.non_ascii_buffer_chars = 0;
         self.buffer_truncated = false;
-        self.front_seam_starts_grapheme = None;
+        self.grapheme_starts.clear();
         self.clipboard_prefetch_armed = false;
     }
 

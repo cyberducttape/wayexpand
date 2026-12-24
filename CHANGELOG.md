@@ -9,10 +9,10 @@ All notable changes to WayExpand are documented here.
   a flag pair, or a combining mark. Previously the normalized matching
   path, taken after any decomposed accent, could erase the whole cluster
   for such a match. A shorter trigger that starts on a cluster boundary
-  still matches. Regex triggers follow the same rule. When the rolling
-  buffer evicts part of a cluster, a match no longer starts at its
-  retained tail; a trigger that fills the buffer after a clean cut still
-  matches.
+  still matches. Regex triggers follow the same rule. Whether each typed character begins a cluster is decided as it is typed,
+  so a cluster whose start the rolling buffer later evicts still counts as
+  one cluster, and independent characters on either side of an eviction
+  stay separate.
 - A trigger that was already typed when the window's title changed can now
   complete only if the window allowed it when it was typed, too. Before,
   with `;sig` waiting for a word boundary and `;;sig` limited to an
@@ -32,7 +32,11 @@ All notable changes to WayExpand are documented here.
   engine refuses is never reported as expanding: a failing `engine check`
   says why (a letter or digit before a word-boundary trigger, or a trigger
   starting inside a larger character). A trigger still waiting gets a
-  `result` warning saying so, and an immediate trigger followed by a space
+  `result` warning saying so and is not reported as expanding: the result
+  line says it is waiting, and the JSON answer has `would_expand: false`,
+  a new `pending: true` field and `suppression_reason: "pending"`. The
+  alias that fired is named even when several characters follow it. An
+  immediate trigger followed by a space
   or punctuation counts as expanded, not interrupted. The sanitized engine
   is built once per configuration and reused, the time budget is checked
   while tracing, and if the engine cannot be built the explanation says
