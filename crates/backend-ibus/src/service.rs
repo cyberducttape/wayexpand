@@ -1063,11 +1063,22 @@ impl EngineObject {
             adapter.set_capabilities(caps);
         }
     }
-    // Capture is enabled only by a known non-sensitive content type (see
-    // [`crate::content_type_is_sensitive`]). IBus delivers it as the
-    // write-only `ContentType` property, handled in order by
-    // `OrderedEngineProperties`; the engine interface has no
-    // `SetContentType` method.
+    /// Capture is enabled only by a known non-sensitive content type; see
+    /// [`crate::content_type_is_sensitive`].
+    ///
+    /// IBus delivers the content type as the write-only `ContentType`
+    /// property, set through `org.freedesktop.DBus.Properties.Set`; the
+    /// engine interface has no `SetContentType` method. Declared here so
+    /// introspection advertises it; the write itself arrives through
+    /// `OrderedEngineProperties`, which replaces the built-in handler that
+    /// would otherwise call this.
+    #[zbus(property)]
+    fn set_content_type(&self, content_type: (u32, u32)) {
+        let (purpose, hints) = content_type;
+        if let Ok(mut adapter) = self.adapter.lock() {
+            adapter.set_content_type(purpose, hints);
+        }
+    }
     fn set_surrounding_text(&self, text: OwnedValue, cursor_pos: u32, anchor_pos: u32) {
         let Ok(mut adapter) = self.adapter.lock() else {
             return;
@@ -1889,10 +1900,41 @@ mod tests {
             telemetry: None,
             gnome_focus: Arc::new(Mutex::new(None)),
         };
-        engine.set_content_type((8, 0));
+        let properties = OrderedEngineProperties {
+            adapter: Arc::clone(&engine.adapter),
+        };
+        let content_type = |purpose: u32| {
+            Value::new(
+                StructureBuilder::new()
+                    .add_field(purpose)
+                    .add_field(0u32)
+                    .build()
+                    .unwrap(),
+            )
+        };
+        properties
+            .set(
+                "org.freedesktop.IBus.Engine",
+                "ContentType",
+                content_type(8),
+            )
+            .unwrap();
         assert!(!zbus::block_on(engine.process_key_event('a' as u32, 0, 0)));
-        engine.set_content_type((0, 0));
+        properties
+            .set(
+                "org.freedesktop.IBus.Engine",
+                "ContentType",
+                content_type(0),
+            )
+            .unwrap();
         assert!(!engine.adapter.lock().unwrap().engine().is_sensitive_focus());
+        // Nothing else is writable or readable.
+        assert!(properties
+            .set("org.freedesktop.IBus.Engine", "Other", content_type(0))
+            .is_err());
+        assert!(properties
+            .get("org.freedesktop.IBus.Engine", "ContentType")
+            .is_err());
     }
 
     #[test]
