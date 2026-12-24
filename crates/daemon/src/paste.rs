@@ -250,6 +250,79 @@ static LAST_STAGE: AtomicU8 = AtomicU8::new(0);
 /// content-free enum so a refusal can be diagnosed without logging the
 /// trigger, replacement, clipboard data, or backend error text.
 static LAST_FAILURE: AtomicU8 = AtomicU8::new(0);
+/// How the most recent successfully delivered replacement was sent: the
+/// method in the low two bits (`DELIVERY_*`), the paste shortcut above them (`SHORTCUT_*`).
+/// Content-free, and set only by [`PasteInjector`].
+static LAST_DELIVERY: AtomicU8 = AtomicU8::new(DELIVERY_NONE);
+const DELIVERY_NONE: u8 = 0;
+const DELIVERY_KEY_SEQUENCE: u8 = 1;
+const DELIVERY_CLIPBOARD_TEXT: u8 = 2;
+const DELIVERY_CLIPBOARD_HTML: u8 = 3;
+const SHORTCUT_NONE: u8 = 0;
+const SHORTCUT_CTRL_V: u8 = 1;
+const SHORTCUT_CTRL_SHIFT_V: u8 = 2;
+const SHORTCUT_SHIFT_INSERT: u8 = 3;
+
+fn record_delivery(method: u8, shortcut: u8) {
+    LAST_DELIVERY.store(method | shortcut << 2, Ordering::Relaxed);
+}
+
+/// Record a key-sequence delivery once the backend accepted it. A refusal
+/// (focus change, layout change, disconnect, cancellation) records nothing,
+/// so status keeps reporting the last replacement that was delivered.
+fn typed(result: Result<(), InjectorError>) -> Result<(), InjectorError> {
+    if result.is_ok() {
+        record_delivery(DELIVERY_KEY_SEQUENCE, SHORTCUT_NONE);
+    }
+    result
+}
+
+/// Whether the output backend `backend` (its status name) runs a
+/// [`PasteInjector`], so it can paste at all, formatted snippets included.
+/// The wlroots virtual keyboard, the input method and IBus type or commit
+/// text only, so a formatted snippet arrives there as its plain text.
+pub(crate) fn route_pastes(backend: &str) -> bool {
+    matches!(backend, "libei" | "uinput")
+}
+
+/// Content-free name of the shortcut a formatted snippet would be pasted
+/// with in the focused window on `backend`: `ctrl_v`, or `none` when it
+/// would be typed as plain text. Unlike `terminal_paste_shortcut`, this
+/// does not depend on `terminal_paste`: formatted snippets are pasted into
+/// any identified application that is not a listed terminal.
+pub(crate) fn formatted_paste_shortcut(backend: &str) -> &'static str {
+    let policy = focused_policy();
+    if route_pastes(backend) && policy.known_app && !policy.terminal {
+        "ctrl_v"
+    } else {
+        "none"
+    }
+}
+
+/// How the most recent successfully delivered replacement was sent on
+/// `backend`, ignoring later refusals and uncertain outcomes: method
+/// (`none`, `key_sequence`, `clipboard_text`, `clipboard_html`, or
+/// `not_tracked` on a route that cannot paste) and paste shortcut
+/// (`none`, `ctrl_v`, `ctrl_shift_v`, `shift_insert`).
+pub(crate) fn last_delivery(backend: &str) -> (&'static str, &'static str) {
+    if !route_pastes(backend) {
+        return ("not_tracked", "none");
+    }
+    let value = LAST_DELIVERY.load(Ordering::Relaxed);
+    let method = match value & 0b11 {
+        DELIVERY_KEY_SEQUENCE => "key_sequence",
+        DELIVERY_CLIPBOARD_TEXT => "clipboard_text",
+        DELIVERY_CLIPBOARD_HTML => "clipboard_html",
+        _ => "none",
+    };
+    let shortcut = match value >> 2 {
+        SHORTCUT_CTRL_V => "ctrl_v",
+        SHORTCUT_CTRL_SHIFT_V => "ctrl_shift_v",
+        SHORTCUT_SHIFT_INSERT => "shift_insert",
+        _ => "none",
+    };
+    (method, shortcut)
+}
 
 /// Content-free paste counters for daemon status.
 pub(crate) struct PasteTotals {
@@ -511,6 +584,18 @@ impl PasteInjector {
         let policy = planned.policy;
         let terminal = policy.terminal;
         let (selection, paste_key, modifiers) = paste_shortcut(planned);
+        let delivered = (
+            if html.is_some() {
+                DELIVERY_CLIPBOARD_HTML
+            } else {
+                DELIVERY_CLIPBOARD_TEXT
+            },
+            match selection {
+                PasteSelection::Primary => SHORTCUT_SHIFT_INSERT,
+                PasteSelection::Clipboard if modifiers.shift => SHORTCUT_CTRL_SHIFT_V,
+                PasteSelection::Clipboard => SHORTCUT_CTRL_V,
+            },
+        );
         LAST_STAGE.store(0, Ordering::Relaxed);
         let outcome = paste_text(
             text,
@@ -640,6 +725,9 @@ impl PasteInjector {
             PasteOutcome::TransferObserved(timing) => {
                 LAST_STAGE.store(3, Ordering::Relaxed);
                 PASTED.fetch_add(1, Ordering::Relaxed);
+                // Only a complete transfer counts as a delivery; a refused
+                // or uncertain paste leaves the previous one reported.
+                record_delivery(delivered.0, delivered.1);
                 self.delivery = wayexpand_core::ReplacementDelivery::ClipboardTransferObserved;
                 tracing::debug!(
                     ?timing,
@@ -1014,7 +1102,7 @@ impl TextInjector for PasteInjector {
         tracing::debug!("formatted snippet could not be pasted; typing its plain text");
         self.inner.preflight_text(text)?;
         LAST_STAGE.store(8, Ordering::Relaxed);
-        self.inner.replace(trigger, text)
+        typed(self.inner.replace(trigger, text))
     }
 
     fn set_output_checkpoint(&mut self, checkpoint: OutputCheckpoint) {
@@ -1060,7 +1148,7 @@ impl TextInjector for PasteInjector {
         }
         // The backend refreshes mutable protocol and layout state before
         // emitting the direct key sequence.
-        self.inner.insert(text)
+        typed(self.inner.insert(text))
     }
 
     fn replace(&mut self, trigger: &str, text: &str) -> Result<(), InjectorError> {
@@ -1099,7 +1187,7 @@ impl TextInjector for PasteInjector {
         }
         // `replace` revalidates mutable protocol and layout state before it
         // erases the trigger or emits replacement text.
-        self.inner.replace(trigger, text)
+        typed(self.inner.replace(trigger, text))
     }
 
     fn move_cursor_left(&mut self, count: usize) -> Result<(), InjectorError> {
@@ -1232,6 +1320,151 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(paste.pending_plan.is_none());
+    }
+
+    #[test]
+    fn an_unavailable_rich_paste_never_erases_what_it_cannot_type() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        /// Records erasures; refuses text containing '¤' in preflight, and
+        /// fails `insert` with `insert_error` when set.
+        struct Scripted {
+            erased: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            insert_error: Option<(&'static str, bool)>,
+        }
+        impl TextInjector for Scripted {
+            fn name(&self) -> &'static str {
+                "scripted"
+            }
+            fn preflight_text(&mut self, text: &str) -> Result<(), InjectorError> {
+                if text.contains('¤') {
+                    return Err(InjectorError {
+                        backend: "scripted",
+                        message: "the active layout cannot type this character".into(),
+                        retryable: false,
+                    });
+                }
+                Ok(())
+            }
+            fn erase(&mut self, _trigger: &str) -> Result<(), InjectorError> {
+                self.erased.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn insert(&mut self, _text: &str) -> Result<(), InjectorError> {
+                match self.insert_error {
+                    Some((message, retryable)) => Err(InjectorError {
+                        backend: "scripted",
+                        message: message.into(),
+                        retryable,
+                    }),
+                    None => Ok(()),
+                }
+            }
+        }
+        let run = |text: &str, insert_error| {
+            let erased = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut paste = PasteInjector {
+                inner: Box::new(Scripted {
+                    erased: erased.clone(),
+                    insert_error,
+                }),
+                checkpoint: OutputCheckpoint::default(),
+                delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+                pending_plan: None,
+            };
+            set_active_mode(TerminalPaste::Off, false, false, false);
+            crate::clipboard::UNAVAILABLE_PASTES_FOR_TEST.with(|cell| cell.set(Some(0)));
+            let result = paste.replace_rich(
+                ";br",
+                text,
+                "<b>x</b>",
+                wayexpand_core::ClipboardContentClass::default(),
+            );
+            crate::clipboard::UNAVAILABLE_PASTES_FOR_TEST.with(|cell| cell.set(None));
+            (result, erased.load(Ordering::Relaxed))
+        };
+        // Short ASCII: typed.
+        let (result, erased) = run("Thanks!", None);
+        assert!(result.is_ok());
+        assert_eq!(erased, 1);
+        // Longer than the typing limit, or a character the layout cannot
+        // type: refused, and the trigger is left in place.
+        for text in ["Best regards, Sam", "Grüße ¤"] {
+            let (result, erased) = run(text, None);
+            assert!(result.is_err(), "{text}");
+            assert_eq!(erased, 0, "{text}");
+        }
+        // A focus change or a disconnect while typing is reported as it
+        // happened: not retryable for focus, retryable for the connection.
+        let focus = wayexpand_core::InjectorError::REFUSAL_FOCUS_CHANGED;
+        let (result, _) = run("Thanks!", Some((focus, false)));
+        let error = result.unwrap_err();
+        assert_eq!(error.message, focus);
+        assert!(!error.retryable);
+        let (result, _) = run("Thanks!", Some(("libei server disconnected: EOF", true)));
+        assert!(result.unwrap_err().retryable);
+    }
+
+    #[test]
+    fn status_reports_formatted_delivery_apart_from_terminal_paste() {
+        let _guard = PASTE_MODE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An identified ordinary app with terminal paste off: the terminal
+        // shortcut is none, but a formatted snippet is pasted with Ctrl+V
+        // on a route that can paste, and typed as plain text elsewhere.
+        set_active_mode(TerminalPaste::Off, false, false, false);
+        assert_eq!(active_shortcut(), "none");
+        assert_eq!(formatted_paste_shortcut("libei"), "ctrl_v");
+        assert_eq!(formatted_paste_shortcut("uinput"), "ctrl_v");
+        assert_eq!(formatted_paste_shortcut("wlroots"), "none");
+        assert_eq!(formatted_paste_shortcut("input-method-v2"), "none");
+        // Listed terminals and unidentified windows get plain text.
+        set_active_mode(TerminalPaste::Off, true, false, false);
+        assert_eq!(formatted_paste_shortcut("libei"), "none");
+        publish_mode(TerminalPaste::Off, false, false, false, false, false);
+        assert_eq!(formatted_paste_shortcut("libei"), "none");
+
+        // The last delivery is recorded by the paste wrapper only.
+        record_delivery(DELIVERY_CLIPBOARD_HTML, SHORTCUT_CTRL_V);
+        assert_eq!(last_delivery("libei"), ("clipboard_html", "ctrl_v"));
+        assert_eq!(last_delivery("wlroots"), ("not_tracked", "none"));
+        let mut paste = PasteInjector {
+            inner: Box::new(PreflightCounter {
+                calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+            checkpoint: OutputCheckpoint::default(),
+            delivery: wayexpand_core::ReplacementDelivery::Acknowledged,
+            pending_plan: None,
+        };
+        set_active_mode(TerminalPaste::Off, false, false, false);
+        paste.replace(";hi", "Hello").unwrap();
+        assert_eq!(last_delivery("uinput"), ("key_sequence", "none"));
+
+        // A replacement the backend refuses (here, focus changed) is not a
+        // delivery: the previous one stays reported.
+        struct Refusing;
+        impl TextInjector for Refusing {
+            fn name(&self) -> &'static str {
+                "refusing"
+            }
+            fn erase(&mut self, _trigger: &str) -> Result<(), InjectorError> {
+                Ok(())
+            }
+            fn insert(&mut self, _text: &str) -> Result<(), InjectorError> {
+                Err(InjectorError {
+                    backend: "refusing",
+                    message: wayexpand_core::InjectorError::REFUSAL_FOCUS_CHANGED.into(),
+                    retryable: false,
+                })
+            }
+        }
+        record_delivery(DELIVERY_CLIPBOARD_HTML, SHORTCUT_CTRL_V);
+        paste.inner = Box::new(Refusing);
+        assert!(paste.replace(";hi", "Hello").is_err());
+        assert!(paste.insert("Hello").is_err());
+        assert_eq!(last_delivery("uinput"), ("clipboard_html", "ctrl_v"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "schema_version": 29,
-  "daemon_control_schema": 47,
+  "daemon_control_schema": 48,
   "fields": {
     "response": "string",
     "source": "string",
@@ -193,6 +193,10 @@
     "terminal_paste": "string",
     "terminal_paste_destination": "string",
     "terminal_paste_shortcut": "string",
+    "formatted_paste_route": "boolean",
+    "formatted_paste_shortcut": "string",
+    "last_delivery_method": "string",
+    "last_delivery_shortcut": "string",
     "terminal_paste_total": "integer",
     "terminal_paste_fallbacks_total": "integer",
     "terminal_paste_dispatch_window_transfers_total": "integer",
