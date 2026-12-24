@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- `wayexpand setup` now uses the same rule as the GUI's first-run check and
+  the argument-free desktop test when it picks a snippet to test with. It
+  could pick a word-boundary tutorial or greeting, which does not expand when
+  the trigger is typed once as instructed, and it ignored the greeting under
+  an alias. All three now require an enabled, global, static, plain-text
+  snippet that expands immediately; a formatted (`html`) snippet is no longer
+  used for the test, nor one whose trigger a longer trigger or alias extends
+  (`;;hello` beside `;;hello-world`), since typing it once leaves WayExpand
+  waiting for the longer one.
 - Status schema 48 reports formatted-snippet delivery apart from terminal
   paste: `formatted_paste_route` (whether the output route can paste),
   `formatted_paste_shortcut` (`ctrl_v` or `none` for the focused window,

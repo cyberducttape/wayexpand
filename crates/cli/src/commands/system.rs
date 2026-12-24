@@ -1002,24 +1002,8 @@ fn remove_finish_setup_reopen() {
 /// client test. Never execute an arbitrary user snippet merely because it is
 /// static: its text may still be surprising or sensitive.
 pub(crate) fn setup_test_trigger(config: &Config) -> Option<String> {
-    const TUTORIAL_REPLACEMENT: &str = "WayExpand is working!";
-    const SHIPPED_GREETING_REPLACEMENT: &str = "Hello from Wayland!";
-    let is_testable = |expansion: &&wayexpand_core::ExpansionConfig| {
-        expansion.is_keyboard_matchable()
-            && expansion.app_filter.is_empty()
-            && expansion.command.is_none()
-            && !expansion.replacement.contains("{{")
-    };
     config
-        .expansion
-        .iter()
-        .find(|expansion| {
-            is_testable(expansion)
-                && (expansion.replacement == TUTORIAL_REPLACEMENT
-                    && expansion.tags.iter().any(|tag| tag == "tutorial")
-                    || expansion.trigger == ";;hello"
-                        && expansion.replacement == SHIPPED_GREETING_REPLACEMENT)
-        })
+        .onboarding_test_expansion()
         .map(|expansion| expansion.trigger.clone())
 }
 

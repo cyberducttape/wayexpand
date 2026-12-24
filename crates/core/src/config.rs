@@ -917,6 +917,12 @@ impl ExpansionDelivery {
     }
 }
 
+/// Replacement of the tutorial snippet the first-run guide creates.
+pub const ONBOARDING_TUTORIAL_REPLACEMENT: &str = "WayExpand is working!";
+/// Trigger and replacement of the greeting a new library starts with.
+pub const SHIPPED_GREETING_TRIGGER: &str = ";;hello";
+pub const SHIPPED_GREETING_REPLACEMENT: &str = "Hello from Wayland!";
+
 impl ExpansionConfig {
     /// Whether `trigger` is a regular expression rather than literal text.
     pub fn is_regex(&self) -> bool {
@@ -926,6 +932,41 @@ impl ExpansionConfig {
     /// Whether this entry is enabled for passive keyboard matching.
     pub fn is_keyboard_matchable(&self) -> bool {
         self.enabled && self.delivery == ExpansionDelivery::Insert
+    }
+
+    /// Whether a first-run or setup test may type this snippet's trigger on
+    /// its own: an enabled, global, static, plain-text snippet that expands
+    /// the moment its trigger is typed (the tests tell the user to type the
+    /// trigger once, with nothing after it), and one of the two known
+    /// harmless snippets. Arbitrary user snippets are never repurposed: their
+    /// text may be private or surprising. The CLI's setup and
+    /// argument-free desktop test and the GUI's first-run check all use this.
+    pub fn is_onboarding_candidate(&self) -> bool {
+        self.is_onboarding_tutorial() || self.is_shipped_greeting()
+    }
+
+    /// The tutorial snippet the first-run guide creates.
+    pub fn is_onboarding_tutorial(&self) -> bool {
+        self.is_onboarding_safe()
+            && self.replacement == ONBOARDING_TUTORIAL_REPLACEMENT
+            && self.tags.iter().any(|tag| tag == "tutorial")
+    }
+
+    /// The greeting every new library starts with, under its trigger or an
+    /// alias.
+    pub fn is_shipped_greeting(&self) -> bool {
+        self.is_onboarding_safe()
+            && self.answers_to(SHIPPED_GREETING_TRIGGER)
+            && self.replacement == SHIPPED_GREETING_REPLACEMENT
+    }
+
+    fn is_onboarding_safe(&self) -> bool {
+        self.is_keyboard_matchable()
+            && self.match_mode == MatchMode::Immediate
+            && self.app_filter.is_empty()
+            && self.command.is_none()
+            && self.html.is_none()
+            && !self.replacement.contains("{{")
     }
 
     /// Whether `trigger` is this snippet's trigger or one of its aliases,
@@ -1215,6 +1256,39 @@ impl ValidatedConfig {
 }
 
 impl Config {
+    /// The snippet a first-run or setup test may type: the tutorial if
+    /// present, otherwise the shipped greeting. See
+    /// [`ExpansionConfig::is_onboarding_candidate`]. The test types the
+    /// snippet's `trigger` once, so a candidate whose trigger some longer
+    /// trigger or alias extends (`;;hello` beside `;;hello-world`) is
+    /// skipped: the engine waits for the longer one instead of expanding.
+    pub fn onboarding_test_expansion(&self) -> Option<&ExpansionConfig> {
+        let usable =
+            |expansion: &ExpansionConfig| !self.trigger_waits_for_longer(&expansion.trigger);
+        self.expansion
+            .iter()
+            .find(|expansion| expansion.is_onboarding_tutorial() && usable(expansion))
+            .or_else(|| {
+                self.expansion
+                    .iter()
+                    .find(|expansion| expansion.is_shipped_greeting() && usable(expansion))
+            })
+    }
+
+    /// Whether typing `trigger` leaves the engine waiting because a longer
+    /// trigger could still complete. Uses the engine's own matcher over the
+    /// same effective triggers (aliases and case variants of every enabled
+    /// literal snippet), so the answer follows matching exactly.
+    fn trigger_waits_for_longer(&self, trigger: &str) -> bool {
+        let triggers = self
+            .expansion
+            .iter()
+            .filter(|expansion| expansion.is_keyboard_matchable() && !expansion.is_regex())
+            .flat_map(ExpansionConfig::effective_triggers);
+        crate::matcher::Matcher::try_new(triggers)
+            .map_or(true, |matcher| matcher.has_continuation(trigger.chars()))
+    }
+
     /// Validate and merge the primary configuration with every portable layer
     /// file next to it, so malformed files and cross-file collisions cannot be
     /// synchronized or reported valid unnoticed.
