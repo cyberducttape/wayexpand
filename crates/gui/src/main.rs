@@ -483,6 +483,10 @@ struct GuiApp {
     search_fields: library::SearchFields,
     search_index: library::SearchIndex,
     library_revision: u64,
+    /// The onboarding snippet's index in `config`, keyed by
+    /// `library_revision` and the library size, so drawing the first-run
+    /// guide does not re-check every trigger each frame.
+    onboarding_test_cache: std::cell::Cell<Option<(u64, usize, Option<usize>)>>,
     /// The Quick Picker's global shortcut, from the last diagnostics run.
     picker_shortcut: Option<runtime::PickerShortcut>,
     picker_start_receiver:
@@ -1123,6 +1127,7 @@ impl GuiApp {
             search_fields: library::SearchFields::default(),
             search_index,
             library_revision: 0,
+            onboarding_test_cache: std::cell::Cell::new(None),
             picker_shortcut: None,
             picker_start_receiver: None,
             picker_start_waiting_for_save: false,

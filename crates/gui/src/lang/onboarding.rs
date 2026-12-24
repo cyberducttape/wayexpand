@@ -125,6 +125,20 @@ impl Strings {
         }
     }
 
+    pub(crate) fn onboarding_snippet_no_free_trigger(&self) -> &'static str {
+        match self.lang {
+            Language::English => {
+                "One of your snippets would expand part of the way through every test trigger WayExpand tried (;hello, ;wxtest and numbered variants). Disable the snippet that overlaps them to create the test example."
+            }
+            Language::German => {
+                "Eines Ihrer Snippets würde jeden Test-Auslöser, den WayExpand versucht hat (;hello, ;wxtest und nummerierte Varianten), vorzeitig erweitern. Deaktivieren Sie das Snippet, das sich mit ihnen überschneidet, um das Testbeispiel zu erstellen."
+            }
+            Language::Indonesian => {
+                "Salah satu cuplikan Anda akan berekspansi di tengah setiap pemicu uji yang dicoba WayExpand (;hello, ;wxtest, dan varian bernomornya). Nonaktifkan cuplikan yang tumpang tindih dengannya untuk membuat contoh uji."
+            }
+        }
+    }
+
     /// Describe the actual persisted consent mode. In particular, do not
     /// label `untracked-focus` as `tracked-focus`: users need to know which
     /// non-atomic replacement policy is already active before continuing.

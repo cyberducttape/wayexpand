@@ -1982,3 +1982,158 @@ fn onboarding_skips_a_trigger_that_a_longer_trigger_extends() {
         Some(";;hello")
     );
 }
+
+fn onboarding_check(source: &str, trigger: &str) -> crate::OnboardingTriggerResult {
+    let config: Config = toml::from_str(source).unwrap();
+    config.verify_onboarding_trigger(trigger)
+}
+
+#[test]
+fn onboarding_refuses_a_trigger_another_snippet_interrupts() {
+    use crate::OnboardingTriggerResult::*;
+    const GREETING: &str =
+        "[[expansion]]\ntrigger = ';;hello'\nreplacement = 'Hello from Wayland!'\n";
+    let with = |extra: &str| format!("{GREETING}\n[[expansion]]\n{extra}\n");
+    // ;he completes after the fourth character, and nothing typed next
+    // extends it: it expands before the greeting is complete.
+    let earlier = with("trigger = ';he'\nreplacement = 'x'");
+    assert_eq!(onboarding_check(&earlier, ";;hello"), EarlierLiteralMatch);
+    assert_eq!(onboarding_pick(&earlier), None);
+    // The same holds for a snippet limited to some application, since the
+    // test may be typed there.
+    assert_eq!(
+        onboarding_check(
+            &with("trigger = ';he'\nreplacement = 'x'\napp_filter = ['org.kde.kate']"),
+            ";;hello"
+        ),
+        EarlierLiteralMatch
+    );
+    // A regex matching part of the way through.
+    let regex = with("trigger = ';;h'\nmatch_mode = 'regex'\nreplacement = 'x'");
+    assert_eq!(onboarding_check(&regex, ";;hello"), EarlierRegexMatch);
+    assert_eq!(onboarding_pick(&regex), None);
+    // A word-boundary trigger followed by a non-word character fires...
+    assert_eq!(
+        onboarding_check(
+            "[[expansion]]\ntrigger = ';a-b'\nreplacement = 'x'\n\n\
+             [[expansion]]\ntrigger = 'a'\nmatch_mode = 'word-boundary'\nreplacement = 'y'\n",
+            ";a-b"
+        ),
+        EarlierLiteralMatch
+    );
+    // ...but not one followed by a letter that continues its word.
+    assert_eq!(
+        onboarding_check(
+            &with("trigger = 'he'\nmatch_mode = 'word-boundary'\nreplacement = 'x'"),
+            ";;hello"
+        ),
+        Ready
+    );
+    // A disabled interrupting snippet does not count.
+    assert_eq!(
+        onboarding_check(
+            &with("trigger = ';he'\nreplacement = 'x'\nenabled = false"),
+            ";;hello"
+        ),
+        Ready
+    );
+}
+
+#[test]
+fn onboarding_follows_the_engines_longest_match_rules() {
+    use crate::OnboardingTriggerResult::*;
+    // A shorter trigger the greeting extends waits for it, as the engine
+    // does for trigger families such as :a and :address.
+    assert_eq!(
+        onboarding_check(
+            &format!("{TUTORIAL}\n[[expansion]]\ntrigger = ';he'\nreplacement = 'x'\n"),
+            ";hello"
+        ),
+        Ready
+    );
+    // A shorter trigger that ends the typed text loses to the longer one.
+    assert_eq!(
+        onboarding_check(
+            &format!("{TUTORIAL}\n[[expansion]]\ntrigger = 'hello'\nreplacement = 'x'\n"),
+            ";hello"
+        ),
+        Ready
+    );
+    assert_eq!(
+        onboarding_check(
+            &format!("{TUTORIAL}\n[[expansion]]\ntrigger = ';hello-world'\nreplacement = 'x'\n"),
+            ";hello"
+        ),
+        RequiresContinuation
+    );
+    assert_eq!(onboarding_check(TUTORIAL, ";nothing"), Unavailable);
+    assert_eq!(
+        onboarding_check(&format!("{TUTORIAL}enabled = false\n"), ";hello"),
+        Unavailable
+    );
+}
+
+/// The simulation must agree with the engine itself: typing the trigger
+/// into a fresh engine expands it on the last character, and nothing
+/// before, exactly when the check reports `Ready`.
+#[test]
+fn onboarding_check_agrees_with_the_engine() {
+    const GREETING: &str =
+        "[[expansion]]\ntrigger = ';;hello'\nreplacement = 'Hello from Wayland!'\n";
+    let cases: Vec<(String, &str)> = [
+        ("", ";;hello"),
+        ("trigger = ';he'\nreplacement = 'x'", ";;hello"),
+        (
+            "trigger = ';;h'\nmatch_mode = 'regex'\nreplacement = 'x'",
+            ";;hello",
+        ),
+        (
+            "trigger = ';'\nmatch_mode = 'word-boundary'\nreplacement = 'x'",
+            ";;hello",
+        ),
+        (
+            "trigger = 'he'\nmatch_mode = 'word-boundary'\nreplacement = 'x'",
+            ";;hello",
+        ),
+        ("trigger = ';;he'\nreplacement = 'x'", ";;hello"),
+        ("trigger = 'hello'\nreplacement = 'x'", ";;hello"),
+        ("trigger = 'l'\nreplacement = 'x'", ";;hello"),
+        ("trigger = ';;hello-world'\nreplacement = 'x'", ";;hello"),
+        (
+            "trigger = ';x'\naliases = ['ell']\nreplacement = 'x'",
+            ";;hello",
+        ),
+        (
+            "trigger = 'el'\nreplacement = 'x'\npropagate_case = true",
+            ";;hello",
+        ),
+    ]
+    .into_iter()
+    .map(|(extra, trigger)| {
+        let source = if extra.is_empty() {
+            GREETING.to_owned()
+        } else {
+            format!("{GREETING}\n[[expansion]]\n{extra}\n")
+        };
+        (source, trigger)
+    })
+    .collect();
+    for (source, trigger) in cases {
+        let config: Config = toml::from_str(&source).unwrap();
+        let simulated = config.verify_onboarding_trigger(trigger);
+        let mut engine = crate::ExpansionEngine::new(config).unwrap();
+        let count = trigger.chars().count();
+        let mut fired = Vec::new();
+        for (position, character) in trigger.chars().enumerate() {
+            for result in engine.process(crate::InputEvent::TextChar(character)) {
+                fired.push((position, result.trigger.to_string()));
+            }
+        }
+        let engine_ready = fired == [(count - 1, trigger.to_owned())];
+        assert_eq!(
+            simulated == crate::OnboardingTriggerResult::Ready,
+            engine_ready,
+            "{source}: simulated {simulated:?}, engine fired {fired:?}"
+        );
+    }
+}
