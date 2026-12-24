@@ -130,8 +130,7 @@ impl Config {
             snippets: metadata.snippets,
             undo_chord: metadata.undo_chord,
             hotkeys: metadata.hotkeys,
-            regex_triggers: crate::regex_trigger::RegexTriggers::new(metadata.regex_triggers)
-                .map(Arc::new),
+            regex_triggers: metadata.regex_triggers.map(Arc::new),
         })
     }
 
@@ -642,7 +641,24 @@ impl Config {
         // enabled snippet, so switching a group on can never make the
         // library invalid. Only the matcher leaves switched-off groups out.
         enabled.retain(|(index, _)| self.group_enabled(&self.expansion[*index].group));
+        // The combined regex program must fit with every group switched on,
+        // for the same reason. The set used is then built without the
+        // switched-off ones (a subset, which fits too).
+        let all_regex_count = regex_triggers.len();
+        let all_regex_set = crate::regex_trigger::RegexTriggers::new(regex_triggers.clone())
+            .map_err(|_| ConfigError::RegexTriggersTooLarge {
+                count: all_regex_count,
+            })?;
         regex_triggers.retain(|(index, _)| self.group_enabled(&self.expansion[*index].group));
+        let regex_triggers = if regex_triggers.len() == all_regex_count {
+            all_regex_set
+        } else {
+            crate::regex_trigger::RegexTriggers::new(regex_triggers).map_err(|_| {
+                ConfigError::RegexTriggersTooLarge {
+                    count: all_regex_count,
+                }
+            })?
+        };
 
         // Validate organization policies
         if self.organization.max_replacement_size > 0
