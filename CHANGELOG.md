@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Opening a Kubernetes snippet's form no longer runs
+  `kubectl config current-context`. That probe was not a configured
+  command, so `disable_commands`, safe mode and
+  `require_absolute_commands` never applied to it. It also contradicted
+  the documentation, and its result never reached the form (it looked
+  for a field named `context` instead of `field:context`). The form now
+  shows a static notice that the context is not verified.
+
 - A regex trigger must now be a valid pattern on its own. One such as
   `x)|(y` could close the group that anchors it to the end of what was
   typed and match in the middle of ordinary text, deleting from there to
