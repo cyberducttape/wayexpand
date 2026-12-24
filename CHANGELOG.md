@@ -12,7 +12,8 @@ All notable changes to WayExpand are documented here.
   still matches. Regex triggers follow the same rule. Whether each typed character begins a cluster is decided as it is typed,
   so a cluster whose start the rolling buffer later evicts still counts as
   one cluster, and independent characters on either side of an eviction
-  stay separate.
+  stay separate. Backspace deletes the cluster recorded while typing, so a
+  deleted half of a flag pair no longer stays behind to complete a trigger.
 - A trigger that was already typed when the window's title changed can now
   complete only if the window allowed it when it was typed, too. Before,
   with `;sig` waiting for a word boundary and `;;sig` limited to an
