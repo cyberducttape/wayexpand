@@ -789,17 +789,19 @@ pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
                 continue;
             }
             let length = normalized.chars().count();
+            // A word-boundary trigger also needs the character before it.
+            let word_boundary = expansion.match_mode == MatchMode::WordBoundary;
+            let required = length + usize::from(word_boundary);
             let reason = if length > buffer {
                 format!(
                     "needs {length} characters but max_buffer_chars is {buffer}, so this \
-                     spelling never expands; raise max_buffer_chars to at least {length}"
+                     spelling never expands; raise max_buffer_chars to at least {required}"
                 )
-            } else if length == buffer && expansion.match_mode == MatchMode::WordBoundary {
+            } else if required > buffer {
                 format!(
                     "fills max_buffer_chars ({buffer}), so the character before it is not \
                      kept and this word-boundary trigger expands only at the start of input; \
-                     raise max_buffer_chars to at least {}",
-                    length + 1
+                     raise max_buffer_chars to at least {required}"
                 )
             } else {
                 continue;
@@ -899,11 +901,44 @@ mod tests {
         );
         assert!(reason(":sig").contains("at least 5"), "{risks:?}");
         assert!(reason(";address").contains("never expands"), "{risks:?}");
+        assert!(reason(";address").contains("at least 8"), "{risks:?}");
         assert!(!reason(";ad").contains("max_buffer_chars"), "{risks:?}");
         assert!(!reason(";ab").contains("max_buffer_chars"), "{risks:?}");
         // The uppercase case variant of ab;ß is AB;SS, one character longer.
         assert!(reason("AB;SS").contains("never expands"), "{risks:?}");
         assert!(!reason("ab;\u{df}").contains("never expands"), "{risks:?}");
+    }
+
+    /// WE-NEW-005: the recommended size already includes the character a
+    /// word-boundary trigger needs before it, so following it once is enough.
+    #[test]
+    fn buffer_recommendations_include_word_boundary_context() {
+        let config = Config::parse(
+            "[settings]\nmax_buffer_chars = 4\n\n\
+             [[expansion]]\ntrigger = ';a'\naliases = [';address']\n\
+             match_mode = 'word-boundary'\nreplacement = 'x'\n",
+        )
+        .unwrap();
+        let risks = trigger_risks(&config);
+        let address = risks
+            .iter()
+            .find(|risk| risk.trigger == ";address")
+            .expect("a risk for ;address");
+        assert!(address.reason.contains("at least 9"), "{risks:?}");
+
+        let fixed = Config::parse(
+            "[settings]\nmax_buffer_chars = 9\n\n\
+             [[expansion]]\ntrigger = ';a'\naliases = [';address']\n\
+             match_mode = 'word-boundary'\nreplacement = 'x'\n",
+        )
+        .unwrap();
+        assert!(
+            !trigger_risks(&fixed)
+                .iter()
+                .any(|risk| risk.reason.contains("max_buffer_chars")),
+            "{:?}",
+            trigger_risks(&fixed)
+        );
     }
 
     #[test]
