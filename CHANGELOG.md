@@ -9,10 +9,10 @@ All notable changes to WayExpand are documented here.
   a flag pair, or a combining mark. Previously the normalized matching
   path, taken after any decomposed accent, could erase the whole cluster
   for such a match. A shorter trigger that starts on a cluster boundary
-  still matches. Regex triggers follow the same rule. When the rolling
-  buffer evicts part of a cluster, a match no longer starts at its
-  retained tail; a trigger that fills the buffer after a clean cut still
-  matches.
+  still matches. Regex triggers follow the same rule. Whether each typed character begins a cluster is decided as it is typed,
+  so a cluster whose start the rolling buffer later evicts still counts as
+  one cluster, and independent characters on either side of an eviction
+  stay separate.
 - A trigger that was already typed when the window's title changed can now
   complete only if the window allowed it when it was typed, too. Before,
   with `;sig` waiting for a word boundary and `;;sig` limited to an

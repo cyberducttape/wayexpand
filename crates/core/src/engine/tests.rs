@@ -9207,3 +9207,56 @@ fn end_of_input_after_a_retitle_does_not_revive_a_trigger() {
     focus_window(&mut engine, "mail", Some("Inbox"));
     assert_eq!(end_of_input(&mut engine), ["personal"]);
 }
+
+/// WE-435-02: a cluster whose start was evicted still counts as one cluster,
+/// for literal and regex triggers, with ZWJ sequences and flag pairs.
+#[test]
+fn eviction_preserves_grapheme_context() {
+    let cases: &[(usize, &str, &str)] = &[
+        (2, "\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        (3, "\u{200d}\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        // DE then FR: with two characters kept, `🇪🇫` straddles the flags.
+        (
+            2,
+            "\u{1f1ea}\u{1f1eb}",
+            "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}",
+        ),
+        (2, "\u{1f3fd}", "x\u{1f44d}\u{1f3fd}"),
+    ];
+    for (buffer, trigger, typed) in cases {
+        for mode in ["", "match_mode = \"regex\"\n"] {
+            let mut engine = engine_for(&format!(
+                "[settings]\nmax_buffer_chars = {buffer}\n\n\
+                 [[expansion]]\ntrigger = \"{trigger}\"\n{mode}replacement = \"x\"\n"
+            ));
+            assert!(
+                replaced_while_typing(&mut engine, typed).is_empty(),
+                "{trigger:?} matched inside {typed:?} with a {buffer}-character buffer {mode}"
+            );
+        }
+    }
+}
+
+/// WE-435-03: independent non-ASCII characters on either side of an
+/// eviction stay separate clusters, so a trigger filling the buffer fires.
+#[test]
+fn eviction_between_independent_characters_keeps_triggers_working() {
+    let cases: &[(&str, &str)] = &[
+        ("\u{e4}", "\u{fc}s"),
+        ("\u{e9}", "\u{f6}x"),
+        ("\u{65e5}", "\u{672c}\u{8a9e}"),
+        ("\u{416}", "\u{414}x"),
+        ("\u{1f469}", "\u{1f4bb}x"),
+    ];
+    for (previous, trigger) in cases {
+        let mut engine = engine_for(&format!(
+            "[settings]\nmax_buffer_chars = 2\n\n\
+             [[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n"
+        ));
+        assert_eq!(
+            replaced_while_typing(&mut engine, &format!("{previous}{trigger}")),
+            [*trigger],
+            "{trigger:?} after {previous:?}"
+        );
+    }
+}

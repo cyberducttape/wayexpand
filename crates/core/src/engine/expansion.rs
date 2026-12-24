@@ -7,7 +7,6 @@ use super::matching;
 use super::{ExpansionEngine, ExpansionResult, InputEvent, PendingExpansionResult};
 use super::{MAX_RESULTS_PER_EVENT, MAX_RESULT_BYTES_PER_EVENT};
 use crate::MatchMode;
-use std::collections::VecDeque;
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use zeroize::{Zeroize, Zeroizing};
@@ -356,6 +355,46 @@ impl ExpansionEngine {
         }
     }
 
+    /// Whether the character just appended to the buffer begins an extended
+    /// grapheme cluster, given everything buffered before it. Two ASCII
+    /// scalars are separate clusters except CR LF; anything else is
+    /// segmented from a bounded suffix, then the whole buffer if the rules
+    /// need more. When the needed context was evicted or never seen (text
+    /// before a replacement or reset), the answer is unknown and counts as
+    /// no boundary, except that a first character after unknown text is
+    /// refused only if it can never start a cluster.
+    pub(super) fn last_buffered_starts_grapheme(&self) -> bool {
+        let len = self.buffer.len();
+        let Some(&current) = self.buffer.back() else {
+            return true;
+        };
+        if len == 1 {
+            return !self.buffer_truncated || starts_grapheme_after_unknown_text(current);
+        }
+        let previous = self.buffer[len - 2];
+        if previous.is_ascii() && current.is_ascii() {
+            return !(previous == '\r' && current == '\n');
+        }
+        // Text before the buffer exists but is unknown once it was evicted:
+        // place the buffer after a gap so that a rule needing it asks for
+        // more context instead of treating the front as the start of text.
+        let gap = if self.buffer_truncated { 4 } else { 0 };
+        let total = self.buffered_bytes + gap;
+        let offset = total - current.len_utf8();
+        let chunk_start = len.saturating_sub(GRAPHEME_CHUNK_CHARS);
+        let chunk_start_byte = total - self.buffer_range_byte_len(chunk_start, len);
+        let chunk = Zeroizing::new(self.buffer_range_string(chunk_start, len));
+        match GraphemeCursor::new(offset, total, true).is_boundary(&chunk, chunk_start_byte) {
+            Ok(boundary) => return boundary,
+            Err(_) if chunk_start == 0 => return false,
+            Err(_) => {}
+        }
+        let whole = Zeroizing::new(self.buffer.iter().collect::<String>());
+        GraphemeCursor::new(offset, total, true)
+            .is_boundary(&whole, gap)
+            .unwrap_or(false)
+    }
+
     /// Find the scalar count of the final extended grapheme cluster from a
     /// bounded suffix. Fall back to the complete retained buffer only when the
     /// grapheme cursor needs earlier context or the cluster crosses the suffix
@@ -528,10 +567,11 @@ impl ExpansionEngine {
             let may_begin_in_evicted_text = start == 0 && self.buffer_truncated;
             // As for literal triggers, a match must not begin inside a
             // grapheme cluster (`💻` at the end of `👩‍💻`).
-            let on_boundary = start == 0
-                || GraphemeCursor::new(start, text.len(), true)
-                    .is_boundary(&text, 0)
-                    .unwrap_or(false);
+            let on_boundary = self
+                .grapheme_starts
+                .get(text[..start].chars().count())
+                .copied()
+                .unwrap_or(false);
             on_boundary
                 && !may_begin_in_evicted_text
                 && !self.suffix_is_restored_reservation(length)
@@ -635,20 +675,11 @@ impl ExpansionEngine {
             || unicode_normalization::is_nfc_quick(self.buffer.iter().copied())
                 == unicode_normalization::IsNormalized::Yes
         {
-            let mut whole_buffer = None;
-            let front_starts = self.front_starts_grapheme();
+            let starts = &self.grapheme_starts;
             let (index, length) = self.matcher.find_suffix_accepting(
                 self.buffer.iter().rev().copied(),
                 self.eligible_triggers.as_ref(),
-                |index, length| {
-                    allowed_when_typed(index)
-                        && starts_on_grapheme_boundary(
-                            &self.buffer,
-                            self.buffer.len() - length,
-                            front_starts,
-                            &mut whole_buffer,
-                        )
-                },
+                |index, length| allowed_when_typed(index) && starts[starts.len() - length],
             )?;
             return Some(MatchSuffix {
                 index,
@@ -684,21 +715,18 @@ impl ExpansionEngine {
         self.match_scratch.source_starts.reverse();
         // Each normalized scalar maps to the start of its source grapheme,
         // so a match starting inside a cluster shares that start with the
-        // scalar before it.
-        let front_starts = self.front_starts_grapheme();
+        // scalar before it. Segmenting only the retained text can split a
+        // cluster whose start was evicted, so the source position must also
+        // have begun a cluster when it was typed.
+        let typed_starts = &self.grapheme_starts;
         let starts = &self.match_scratch.source_starts;
         let (index, length) = self.matcher.find_suffix_accepting(
             self.match_scratch.normalized.iter().rev().copied(),
             self.eligible_triggers.as_ref(),
             |index, length| {
                 let start = starts.len() - length;
-                let on_boundary = if start == 0 {
-                    // The scratch starts on a cluster found with the whole
-                    // buffer as context, unless that is the buffer's front.
-                    starts[0] != 0 || front_starts
-                } else {
-                    starts[start - 1] != starts[start]
-                };
+                let on_boundary = (start == 0 || starts[start - 1] != starts[start])
+                    && typed_starts[starts[start]];
                 allowed_when_typed(index) && on_boundary
             },
         )?;
@@ -736,60 +764,17 @@ impl ExpansionEngine {
     }
 }
 
-/// Whether the buffered character at `start` begins an extended grapheme
-/// cluster. Two ASCII scalars always fall in separate clusters except CR LF;
-/// anything else is segmented with the whole buffer as context, collected
-/// once into `whole_buffer` (wiped on drop). For the oldest retained
-/// character, whose predecessor may be gone, `front_starts` decides (see
-/// `ExpansionEngine::front_starts_grapheme`).
-fn starts_on_grapheme_boundary(
-    buffer: &VecDeque<char>,
-    start: usize,
-    front_starts: bool,
-    whole_buffer: &mut Option<Zeroizing<String>>,
-) -> bool {
-    if start == 0 {
-        return front_starts;
-    }
-    if start >= buffer.len() {
+/// Whether `current` begins a grapheme cluster after some unknown text:
+/// refused only for a scalar that never starts a cluster on its own (a
+/// combining mark, a joiner, a spacing mark).
+fn starts_grapheme_after_unknown_text(current: char) -> bool {
+    if current.is_ascii() {
         return true;
     }
-    let (previous, current) = (buffer[start - 1], buffer[start]);
-    if previous.is_ascii() && current.is_ascii() {
-        return !(previous == '\r' && current == '\n');
-    }
-    let text = whole_buffer.get_or_insert_with(|| Zeroizing::new(buffer.iter().collect()));
-    let offset: usize = buffer
-        .iter()
-        .take(start)
-        .map(|character| character.len_utf8())
-        .sum();
-    GraphemeCursor::new(offset, text.len(), true)
-        .is_boundary(text, 0)
-        .unwrap_or(false)
-}
-
-/// Whether `current` certainly begins a grapheme cluster after `previous`
-/// (`None`: some unknown text). Exact when either is ASCII, since every
-/// segmentation rule that needs more context than the pair (emoji ZWJ
-/// sequences, regional-indicator parity, Indic conjuncts) involves only
-/// non-ASCII scalars on both sides; two non-ASCII scalars are therefore
-/// treated as possibly joined. After unknown text, only a scalar that never
-/// starts a cluster on its own (a combining mark, a joiner) is refused.
-pub(super) fn starts_grapheme_after(previous: Option<char>, current: char) -> bool {
-    let previous = match previous {
-        Some(previous) if previous.is_ascii() && current.is_ascii() => {
-            return !(previous == '\r' && current == '\n');
-        }
-        Some(previous) if !previous.is_ascii() && !current.is_ascii() => return false,
-        Some(previous) => previous,
-        None if current.is_ascii() => return true,
-        None => 'a',
-    };
-    let mut pair = String::with_capacity(previous.len_utf8() + current.len_utf8());
-    pair.push(previous);
+    let mut pair = String::with_capacity(1 + current.len_utf8());
+    pair.push('a');
     pair.push(current);
-    GraphemeCursor::new(previous.len_utf8(), pair.len(), true)
+    GraphemeCursor::new(1, pair.len(), true)
         .is_boundary(&pair, 0)
         .unwrap_or(false)
 }
