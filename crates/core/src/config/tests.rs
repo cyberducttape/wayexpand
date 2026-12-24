@@ -2137,3 +2137,90 @@ fn onboarding_check_agrees_with_the_engine() {
         );
     }
 }
+
+#[test]
+fn onboarding_follows_disabled_groups_like_the_engine() {
+    use crate::OnboardingTriggerResult::*;
+    const GREETING: &str =
+        "[[expansion]]\ntrigger = ';;hello'\nreplacement = 'Hello from Wayland!'\n";
+    let disabled =
+        |groups: &str, body: &str| format!("[settings]\ndisabled_groups = [{groups}]\n\n{body}");
+    // The greeting or tutorial in a disabled group never expands.
+    let greeting_off = disabled("'work'", &format!("{GREETING}group = 'work'\n"));
+    assert_eq!(onboarding_check(&greeting_off, ";;hello"), Unavailable);
+    assert_eq!(onboarding_pick(&greeting_off), None);
+    let tutorial_off = disabled("'work'", &format!("{TUTORIAL}group = 'work'\n"));
+    assert_eq!(onboarding_pick(&tutorial_off), None);
+    // A longer trigger or an interrupting regex in a disabled group does
+    // not get in the way.
+    let longer_off = disabled(
+        "'work'",
+        &format!(
+            "{GREETING}\n[[expansion]]\ntrigger = ';;hello-world'\nreplacement = 'x'\ngroup = 'work'\n"
+        ),
+    );
+    assert_eq!(onboarding_pick(&longer_off).as_deref(), Some(";;hello"));
+    let regex_off = disabled(
+        "'work'",
+        &format!(
+            "{GREETING}\n[[expansion]]\ntrigger = ';;h'\nmatch_mode = 'regex'\nreplacement = 'x'\ngroup = 'work'\n"
+        ),
+    );
+    assert_eq!(onboarding_pick(&regex_off).as_deref(), Some(";;hello"));
+    // Re-enabling the group restores the conflicts and the greeting.
+    let regex_on = disabled(
+        "",
+        &format!(
+            "{GREETING}\n[[expansion]]\ntrigger = ';;h'\nmatch_mode = 'regex'\nreplacement = 'x'\ngroup = 'work'\n"
+        ),
+    );
+    assert_eq!(onboarding_check(&regex_on, ";;hello"), EarlierRegexMatch);
+    let greeting_on = disabled("", &format!("{GREETING}group = 'work'\n"));
+    assert_eq!(onboarding_pick(&greeting_on).as_deref(), Some(";;hello"));
+}
+
+/// WE-002: a longer trigger in a disabled group must not be counted as the
+/// continuation that holds back a shorter, interrupting one.
+#[test]
+fn onboarding_does_not_rely_on_a_disabled_continuation() {
+    let source = "[settings]\ndisabled_groups = ['inactive']\n\n\
+        [[expansion]]\ntrigger = ';;hello'\nreplacement = 'Hello from Wayland!'\n\n\
+        [[expansion]]\ntrigger = ';he'\nreplacement = 'Unexpected expansion'\n\n\
+        [[expansion]]\ntrigger = ';hellx'\nreplacement = 'Inactive expansion'\ngroup = 'inactive'\n";
+    assert_eq!(
+        onboarding_check(source, ";;hello"),
+        crate::OnboardingTriggerResult::EarlierLiteralMatch
+    );
+    assert_eq!(onboarding_pick(source), None);
+    // With the group enabled, ;he waits for ;hellx and then gives way.
+    let enabled = source.replace("disabled_groups = ['inactive']", "disabled_groups = []");
+    assert_eq!(
+        onboarding_check(&enabled, ";;hello"),
+        crate::OnboardingTriggerResult::Ready
+    );
+}
+
+#[test]
+fn one_onboarding_matcher_checks_several_triggers_independently() {
+    let config: Config = toml::from_str(&format!(
+        "{TUTORIAL}\n[[expansion]]\ntrigger = ';;bye'\nreplacement = 'Bye'\n\n\
+         [[expansion]]\ntrigger = 'by'\nreplacement = 'x'\n"
+    ))
+    .unwrap();
+    let mut matcher = crate::OnboardingMatcher::new(&config).unwrap();
+    for _ in 0..2 {
+        // by expands partway through ;;bye; ;hello is unaffected.
+        assert_eq!(
+            matcher.verify(";hello"),
+            crate::OnboardingTriggerResult::Ready
+        );
+        assert_eq!(
+            matcher.verify(";;bye"),
+            crate::OnboardingTriggerResult::EarlierLiteralMatch
+        );
+    }
+    // A new trigger may be added only where typing it expands nothing.
+    assert!(matcher.can_add(";wxtest"));
+    assert!(!matcher.can_add(";h"), "an existing trigger starts with it");
+    assert!(!matcher.can_add(";goodbye"), "by expands partway");
+}

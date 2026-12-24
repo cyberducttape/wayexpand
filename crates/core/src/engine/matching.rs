@@ -250,7 +250,7 @@ fn is_apostrophe(character: char) -> bool {
 /// Whether `character` continues a word at the edge of `preceding`.
 /// Combining/format characters are continuations even though they are not
 /// alphanumeric themselves; apostrophes continue a word only after one.
-pub(crate) fn continues_word_after(preceding: Option<char>, character: char) -> bool {
+pub(super) fn continues_word_after(preceding: Option<char>, character: char) -> bool {
     is_word_character(character)
         || (preceding.is_some_and(is_word_character) && is_apostrophe(character))
 }

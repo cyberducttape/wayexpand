@@ -35,24 +35,28 @@ const TUTORIAL_TRIGGER_ATTEMPTS: usize = 32;
 const ALTERNATE_TUTORIAL_TRIGGER: &str = ";wxtest";
 
 /// Give the tutorial just pushed onto `candidate` a trigger the setup test
-/// can type: unused, and expanding on its last character with nothing
-/// before it (no longer trigger it waits for, no shorter or regex trigger
-/// that fires part of the way). Ordinary new and duplicated snippets keep
-/// [`unique_trigger`], since overlapping triggers are fine outside the
-/// test. False when every attempt is interrupted, so no tutorial the guide
-/// cannot use is saved.
+/// can type: unused, and expanding alone on its last character (no longer
+/// trigger it waits for, no shorter or regex trigger that fires part of the
+/// way). Ordinary new and duplicated snippets keep [`unique_trigger`], since
+/// overlapping triggers are fine outside the test. One engine over the
+/// existing library screens every attempt; only the first that passes is
+/// checked again with the tutorial added. False when every attempt is
+/// interrupted, so no tutorial the guide cannot use is saved.
 fn choose_tutorial_trigger(candidate: &mut wayexpand_core::Config) -> bool {
-    let Some(base) = candidate
-        .expansion
-        .last()
-        .map(|tutorial| tutorial.trigger.clone())
-    else {
+    let Some(tutorial) = candidate.expansion.pop() else {
         return false;
     };
-    let used = candidate.expansion[..candidate.expansion.len() - 1]
+    let base = tutorial.trigger.clone();
+    let used = candidate
+        .expansion
         .iter()
         .flat_map(ExpansionConfig::effective_triggers)
         .collect::<std::collections::HashSet<_>>();
+    let Some(mut existing) = wayexpand_core::OnboardingMatcher::new(candidate) else {
+        candidate.expansion.push(tutorial);
+        return false;
+    };
+    candidate.expansion.push(tutorial);
     for base in [base.as_str(), ALTERNATE_TUTORIAL_TRIGGER] {
         for attempt in 1..=TUTORIAL_TRIGGER_ATTEMPTS {
             let trigger = if attempt == 1 {
@@ -60,10 +64,11 @@ fn choose_tutorial_trigger(candidate: &mut wayexpand_core::Config) -> bool {
             } else {
                 format!("{base}-{attempt}")
             };
-            // Cheap filter first: taken, or the start of an existing trigger.
+            // Disabled snippets keep their triggers reserved too.
             if used
                 .iter()
                 .any(|existing| existing.starts_with(trigger.as_str()))
+                || !existing.can_add(&trigger)
             {
                 continue;
             }

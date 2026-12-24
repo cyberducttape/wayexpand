@@ -164,9 +164,10 @@ pub(super) fn uses_gnome_ibus_route_with_scope(
 }
 
 /// Whether a saved snippet can drive the real-application test: enabled,
-/// global, static text with no command or template to render.
-pub(super) fn desktop_testable(expansion: &ExpansionConfig) -> bool {
-    expansion.is_keyboard_matchable()
+/// outside any disabled group, global, static text with no command or
+/// template to render.
+pub(super) fn desktop_testable(config: &Config, expansion: &ExpansionConfig) -> bool {
+    config.expansion_is_active(expansion)
         && expansion.app_filter.is_empty()
         && expansion.command.is_none()
         && !expansion.replacement.contains("{{")

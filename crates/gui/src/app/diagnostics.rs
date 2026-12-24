@@ -25,7 +25,7 @@ pub(crate) fn desktop_test_indices(config: &Config, first_run: bool) -> Vec<usiz
         .expansion
         .iter()
         .enumerate()
-        .filter(|(_, expansion)| super::first_run::desktop_testable(expansion))
+        .filter(|(_, expansion)| super::first_run::desktop_testable(config, expansion))
         .map(|(index, _)| index)
         .collect();
     indices

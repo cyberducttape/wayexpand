@@ -786,7 +786,7 @@ fn desktop_test_for(
     let Some(expansion) = config
         .expansion
         .iter()
-        .find(|item| item.is_keyboard_matchable() && item.answers_to(trigger))
+        .find(|item| config.expansion_is_active(item) && item.answers_to(trigger))
     else {
         bail!("{}", runnable_cli_suggestion(
             "no enabled expansion matches that trigger; replace `TRIGGER` with the exact text you typed, then run `wayexpand debug --trigger 'TRIGGER'` to inspect matching (keep the quotes for punctuation)"

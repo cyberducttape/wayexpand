@@ -37,6 +37,7 @@ mod keys;
 pub mod limits;
 mod matcher;
 mod migration;
+mod onboarding;
 mod output_text;
 #[cfg(test)]
 mod ownership_model;
@@ -79,10 +80,9 @@ pub use config::{
     is_reserved_process_app_id, validate_command_config, AppFilter, ClipboardMode, CommandConfig,
     CommandEnvironment, CompatibilityMode, Config, ConfigError, ConfigMutation, ConfigRevision,
     ExpansionConfig, ExpansionDelivery, FontScale, HotkeyConfig, LoadedConfig, MatchMode,
-    OnboardingTriggerResult, OrganizationPolicy, PasteSelection, SettingKey, Settings,
-    TerminalPaste, ValidatedConfig, DEFAULT_IBUS_COMMIT_MAX_CHARS, DEFAULT_KEYSTROKE_MAX_CHARS,
-    MAX_IBUS_COMMIT_MAX_CHARS, MAX_KEYSTROKE_MAX_CHARS, PROCESS_EXECUTABLE_APP_ID_PREFIX,
-    PROCESS_NAME_APP_ID_PREFIX,
+    OrganizationPolicy, PasteSelection, SettingKey, Settings, TerminalPaste, ValidatedConfig,
+    DEFAULT_IBUS_COMMIT_MAX_CHARS, DEFAULT_KEYSTROKE_MAX_CHARS, MAX_IBUS_COMMIT_MAX_CHARS,
+    MAX_KEYSTROKE_MAX_CHARS, PROCESS_EXECUTABLE_APP_ID_PREFIX, PROCESS_NAME_APP_ID_PREFIX,
 };
 pub use config_identity::config_fingerprint;
 pub use daemon_client::{
@@ -125,6 +125,7 @@ pub use migration::{
     import_espanso, import_espanso_with_mode, EspansoImport, EspansoImportMode,
     EspansoImportReport, EspansoImportWarning, EspansoUnsupportedMatch, MigrationError,
 };
+pub use onboarding::{OnboardingMatcher, OnboardingTriggerResult};
 pub use output_text::{validate_output_text, OutputTextError};
 pub use pack::{
     import_pack, inspect_pack, is_valid_pack_id, pack_digest, pack_fingerprint, sign_pack,
