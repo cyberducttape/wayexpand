@@ -2271,3 +2271,48 @@ fn onboarding_checks_every_focus_context_application_filters_create() {
     );
     assert_eq!(onboarding_check(&glob, ";;hello"), EarlierLiteralMatch);
 }
+
+/// WE-AUDIT-006: a snippet none of whose spellings fit in the rolling
+/// buffer is refused with the length needed; one spelling that fits is
+/// enough, counted in its composed form.
+#[test]
+fn triggers_longer_than_the_buffer_are_refused() {
+    let error = Config::parse(
+        "[settings]\nmax_buffer_chars = 4\n\n\
+         [[expansion]]\ntrigger = \";;address\"\nreplacement = \"123 Example Street\"\n",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ConfigError::TriggerLongerThanBuffer {
+            index: 0,
+            length: 9,
+            maximum: 4
+        }
+    ));
+    assert!(error.to_string().contains("at least 9"));
+    assert!(!error.safe_summary().contains("address"));
+
+    // An alias that fits, a trigger exactly as long as the buffer, and a
+    // decomposed spelling whose composed form fits are all reachable.
+    for config in [
+        "[settings]\nmax_buffer_chars = 4\n\n\
+         [[expansion]]\ntrigger = \";;address\"\naliases = [\";adr\"]\nreplacement = \"x\"\n",
+        "[settings]\nmax_buffer_chars = 4\n\n\
+         [[expansion]]\ntrigger = \";adr\"\nreplacement = \"x\"\n",
+        "[settings]\nmax_buffer_chars = 4\n\n\
+         [[expansion]]\ntrigger = \":e\u{301}t\u{e9}\"\nreplacement = \"x\"\n",
+        // Regex triggers have no fixed length.
+        "[settings]\nmax_buffer_chars = 4\n\n\
+         [[expansion]]\ntrigger = 'ticket[0-9]+'\nmatch_mode = \"regex\"\nreplacement = \"x\"\n",
+    ] {
+        assert!(Config::parse(config).is_ok(), "{config}");
+    }
+
+    // Disabled groups are checked too, so enabling one stays valid.
+    assert!(Config::parse(
+        "[settings]\nmax_buffer_chars = 4\ndisabled_groups = [\"work\"]\n\n\
+         [[expansion]]\ntrigger = \";;address\"\ngroup = \"work\"\nreplacement = \"x\"\n",
+    )
+    .is_err());
+}

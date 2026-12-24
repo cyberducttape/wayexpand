@@ -43,6 +43,10 @@ does more bounded work per event. If the buffer is too small, a
 word-boundary match fails closed when the preceding context has been evicted;
 it does not guess and expand unsafely.
 
+Validation refuses a snippet whose trigger and aliases are all longer than
+`max_buffer_chars`, because such a trigger could never be typed in full. The
+error names the snippet and the smallest value that would work.
+
 ## Large snippet libraries
 
 The supported ceiling is 10,000 expansions. For a large library:
