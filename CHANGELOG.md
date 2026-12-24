@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- Opening a Kubernetes snippet's form no longer runs
+  `kubectl config current-context`. That probe was not a configured
+  command, so `disable_commands`, safe mode and
+  `require_absolute_commands` never applied to it. It also contradicted
+  the documentation, and its result never reached the form (it looked
+  for a field named `context` instead of `field:context`). The form now
+  shows a static notice that the context is not verified.
+
 - Backspace in terminal preedit now removes a whole grapheme cluster from
   the held text, as the matching engine does, instead of one Unicode
   scalar. A decomposed accent or an emoji with a skin-tone modifier no
