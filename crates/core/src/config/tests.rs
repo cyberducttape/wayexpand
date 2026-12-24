@@ -2224,3 +2224,50 @@ fn one_onboarding_matcher_checks_several_triggers_independently() {
     assert!(!matcher.can_add(";h"), "an existing trigger starts with it");
     assert!(!matcher.can_add(";goodbye"), "by expands partway");
 }
+
+/// WE-007: application filters are kept, and the trigger must work in every
+/// focus context, not in an imaginary one where every filter applies.
+#[test]
+fn onboarding_checks_every_focus_context_application_filters_create() {
+    use crate::OnboardingTriggerResult::*;
+    const GREETING: &str =
+        "[[expansion]]\ntrigger = ';;hello'\nreplacement = 'Hello from Wayland!'\n";
+    // ;he waits for ;hellx only in Kate; elsewhere it fires partway.
+    let kate_continuation = format!(
+        "{GREETING}\n[[expansion]]\ntrigger = ';he'\nreplacement = 'x'\n\n\
+         [[expansion]]\ntrigger = ';hellx'\nreplacement = 'Kate only'\napp_filter = ['org.kde.kate']\n"
+    );
+    assert_eq!(
+        onboarding_check(&kate_continuation, ";;hello"),
+        EarlierLiteralMatch
+    );
+    assert_eq!(onboarding_pick(&kate_continuation), None);
+    // An interrupter limited to Kate, with its continuation limited to
+    // another application: in Kate alone it fires partway.
+    let split = format!(
+        "{GREETING}\n[[expansion]]\ntrigger = ';he'\nreplacement = 'x'\napp_filter = ['org.kde.kate']\n\n\
+         [[expansion]]\ntrigger = ';hellx'\nreplacement = 'y'\napp_filter = ['org.gnome.gedit']\n"
+    );
+    assert_eq!(onboarding_check(&split, ";;hello"), EarlierLiteralMatch);
+    // The same through a title filter and a process filter.
+    for filter in ["title_contains:inbox", "process_name_exact:konsole"] {
+        let source = format!(
+            "{GREETING}\n[[expansion]]\ntrigger = ';he'\nreplacement = 'x'\napp_filter = ['{filter}']\n"
+        );
+        assert_eq!(
+            onboarding_check(&source, ";;hello"),
+            EarlierLiteralMatch,
+            "{filter}"
+        );
+    }
+    // A filtered snippet that typing never reaches does not matter.
+    let unrelated = format!(
+        "{GREETING}\n[[expansion]]\ntrigger = 'zz'\nreplacement = 'x'\napp_filter = ['org.kde.kate']\n"
+    );
+    assert_eq!(onboarding_check(&unrelated, ";;hello"), Ready);
+    // A simple glob is posed and checked like an exact ID.
+    let glob = format!(
+        "{GREETING}\n[[expansion]]\ntrigger = ';he'\nreplacement = 'x'\napp_filter = ['app_id_glob:org.kde.*']\n"
+    );
+    assert_eq!(onboarding_check(&glob, ";;hello"), EarlierLiteralMatch);
+}

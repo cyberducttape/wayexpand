@@ -7083,3 +7083,23 @@ fn the_cached_onboarding_snippet_follows_library_changes() {
     assert!(app.current_onboarding_test_snippet().is_some());
     let _ = fs::remove_file(path);
 }
+
+/// WE-008: a lone `;` trigger fails every `;` attempt in screening, but it
+/// waits once the tutorial exists, so the full check still finds `;hello`.
+#[test]
+fn the_guide_finds_a_tutorial_trigger_screening_alone_would_refuse() {
+    let (mut app, path) = onboarding_app(
+        "tutorial-trigger-semicolon",
+        "[[expansion]]\ntrigger = ';'\nreplacement = 'semicolon'\n",
+    );
+    assert!(app.create_test_snippet(), "{}", app.status.text());
+    let triggers = tutorial_triggers(&app);
+    assert_eq!(triggers.len(), 1);
+    assert_eq!(
+        app.config
+            .onboarding_test_expansion()
+            .map(|expansion| expansion.trigger.clone()),
+        Some(triggers[0].clone())
+    );
+    let _ = fs::remove_file(path);
+}

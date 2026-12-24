@@ -35,6 +35,15 @@ impl ExpansionEngine {
         self.refresh_trigger_eligibility(false);
     }
 
+    /// Whether snippet `index`'s application filter allows the window set
+    /// last. For checks such as onboarding that pose a window and ask.
+    pub(crate) fn snippet_allowed_in_current_window(&self, index: usize) -> bool {
+        self.config
+            .expansion
+            .get(index)
+            .is_some_and(|expansion| self.app_filter_allows(index, expansion))
+    }
+
     /// Returns whether the user has manually paused text expansion.
     /// This must be preserved across config reloads to maintain pause state.
     pub fn is_user_paused(&self) -> bool {

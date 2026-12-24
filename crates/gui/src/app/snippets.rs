@@ -30,18 +30,25 @@ fn unique_trigger(config: &wayexpand_core::Config, candidate: &ExpansionConfig) 
 /// Numbered variants tried per base trigger for a new tutorial.
 const TUTORIAL_TRIGGER_ATTEMPTS: usize = 32;
 
-/// A second base for the tutorial trigger. A short trigger inside `;hello`
-/// (`hel`, say) would interrupt every `;hello-N` variant as well.
-const ALTERNATE_TUTORIAL_TRIGGER: &str = ";wxtest";
+/// Further bases for the tutorial trigger. A short trigger inside `;hello`
+/// (`hel`, say) interrupts every `;hello-N` variant as well, and one that
+/// begins every `;` trigger affects all of them, so the bases differ in
+/// both their text and their first character.
+const ALTERNATE_TUTORIAL_TRIGGERS: [&str; 2] = [";wxtest", ":wxtest"];
 
 /// Give the tutorial just pushed onto `candidate` a trigger the setup test
-/// can type: unused, and expanding alone on its last character (no longer
-/// trigger it waits for, no shorter or regex trigger that fires part of the
-/// way). Ordinary new and duplicated snippets keep [`unique_trigger`], since
-/// overlapping triggers are fine outside the test. One engine over the
-/// existing library screens every attempt; only the first that passes is
-/// checked again with the tutorial added. False when every attempt is
-/// interrupted, so no tutorial the guide cannot use is saved.
+/// can type: unused, and expanding alone on its last character in every
+/// focus context (no longer trigger it waits for, no shorter or regex
+/// trigger that fires part of the way). Ordinary new and duplicated snippets
+/// keep [`unique_trigger`], since overlapping triggers are fine outside the
+/// test.
+///
+/// One engine over the existing library screens every attempt; the first
+/// that passes is checked again with the tutorial added. Screening is
+/// conservative (a lone `;` trigger fails every `;` attempt, though it would
+/// wait once `;hello` exists), so if nothing passes, the first unused
+/// attempt of each base is checked in full as well. False when all of that
+/// fails, so no tutorial the guide cannot use is saved.
 fn choose_tutorial_trigger(candidate: &mut wayexpand_core::Config) -> bool {
     let Some(tutorial) = candidate.expansion.pop() else {
         return false;
@@ -52,12 +59,15 @@ fn choose_tutorial_trigger(candidate: &mut wayexpand_core::Config) -> bool {
         .iter()
         .flat_map(ExpansionConfig::effective_triggers)
         .collect::<std::collections::HashSet<_>>();
-    let Some(mut existing) = wayexpand_core::OnboardingMatcher::new(candidate) else {
-        candidate.expansion.push(tutorial);
+    let screener = wayexpand_core::OnboardingMatcher::new(candidate);
+    candidate.expansion.push(tutorial);
+    let Some(mut screener) = screener else {
         return false;
     };
-    candidate.expansion.push(tutorial);
-    for base in [base.as_str(), ALTERNATE_TUTORIAL_TRIGGER] {
+    let bases = std::iter::once(base.as_str()).chain(ALTERNATE_TUTORIAL_TRIGGERS);
+    let mut unused_firsts = Vec::new();
+    for base in bases {
+        let mut first_unused = None;
         for attempt in 1..=TUTORIAL_TRIGGER_ATTEMPTS {
             let trigger = if attempt == 1 {
                 base.to_owned()
@@ -68,21 +78,27 @@ fn choose_tutorial_trigger(candidate: &mut wayexpand_core::Config) -> bool {
             if used
                 .iter()
                 .any(|existing| existing.starts_with(trigger.as_str()))
-                || !existing.can_add(&trigger)
             {
                 continue;
             }
-            if let Some(tutorial) = candidate.expansion.last_mut() {
-                tutorial.trigger.clone_from(&trigger);
-            }
-            if candidate.verify_onboarding_trigger(&trigger)
-                == wayexpand_core::OnboardingTriggerResult::Ready
-            {
+            first_unused.get_or_insert_with(|| trigger.clone());
+            if screener.can_add(&trigger) && tutorial_trigger_ready(candidate, &trigger) {
                 return true;
             }
         }
+        unused_firsts.extend(first_unused);
     }
-    false
+    unused_firsts
+        .iter()
+        .any(|trigger| tutorial_trigger_ready(candidate, trigger))
+}
+
+/// Give the tutorial (the last snippet) `trigger` and check it in full.
+fn tutorial_trigger_ready(candidate: &mut wayexpand_core::Config, trigger: &str) -> bool {
+    if let Some(tutorial) = candidate.expansion.last_mut() {
+        tutorial.trigger = trigger.to_owned();
+    }
+    candidate.verify_onboarding_trigger(trigger) == wayexpand_core::OnboardingTriggerResult::Ready
 }
 
 impl GuiApp {
