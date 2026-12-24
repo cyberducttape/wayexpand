@@ -4,6 +4,18 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The setup test also skips a snippet that another snippet would interrupt
+  while its trigger is being typed: a shorter trigger inside it (`;he` while
+  typing `;;hello`), a word-boundary trigger before punctuation, or a regex
+  trigger matching part of the way. The new
+  `Config::verify_onboarding_trigger` simulates the engine's matching
+  without running, rendering or typing anything, and a test checks it
+  against the engine itself. The GUI no longer creates a tutorial the setup
+  test cannot use: it skips `;hello` beside `;hello-world` or an alias like
+  it, tries `;wxtest` when a shorter trigger interrupts every `;hello`
+  variant, and saves nothing (with a message saying why) when every attempt
+  is interrupted. The first-run guide checks this once per library change
+  instead of on every frame.
 - `wayexpand setup` now uses the same rule as the GUI's first-run check and
   the argument-free desktop test when it picks a snippet to test with. It
   could pick a word-boundary tutorial or greeting, which does not expand when

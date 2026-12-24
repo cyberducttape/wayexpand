@@ -1255,16 +1255,33 @@ impl ValidatedConfig {
     }
 }
 
+/// What [`Config::verify_onboarding_trigger`] found when simulating one
+/// typed trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardingTriggerResult {
+    /// The trigger's own snippet expands on its last character.
+    Ready,
+    /// A longer trigger extends it, so the engine waits instead of expanding.
+    RequiresContinuation,
+    /// Another literal trigger expands before the trigger is complete.
+    EarlierLiteralMatch,
+    /// A regex trigger expands before the trigger is complete.
+    EarlierRegexMatch,
+    /// No enabled, typed snippet answers to this trigger.
+    Unavailable,
+}
+
 impl Config {
     /// The snippet a first-run or setup test may type: the tutorial if
     /// present, otherwise the shipped greeting. See
     /// [`ExpansionConfig::is_onboarding_candidate`]. The test types the
-    /// snippet's `trigger` once, so a candidate whose trigger some longer
-    /// trigger or alias extends (`;;hello` beside `;;hello-world`) is
-    /// skipped: the engine waits for the longer one instead of expanding.
+    /// snippet's `trigger` once, so only a candidate whose trigger
+    /// [`Config::verify_onboarding_trigger`] reports
+    /// [`OnboardingTriggerResult::Ready`] is chosen.
     pub fn onboarding_test_expansion(&self) -> Option<&ExpansionConfig> {
-        let usable =
-            |expansion: &ExpansionConfig| !self.trigger_waits_for_longer(&expansion.trigger);
+        let usable = |expansion: &ExpansionConfig| {
+            self.verify_onboarding_trigger(&expansion.trigger) == OnboardingTriggerResult::Ready
+        };
         self.expansion
             .iter()
             .find(|expansion| expansion.is_onboarding_tutorial() && usable(expansion))
@@ -1275,18 +1292,93 @@ impl Config {
             })
     }
 
-    /// Whether typing `trigger` leaves the engine waiting because a longer
-    /// trigger could still complete. Uses the engine's own matcher over the
-    /// same effective triggers (aliases and case variants of every enabled
-    /// literal snippet), so the answer follows matching exactly.
-    fn trigger_waits_for_longer(&self, trigger: &str) -> bool {
-        let triggers = self
+    /// Whether typing `trigger` once, character by character into an empty
+    /// field, expands exactly that trigger's snippet on its last character.
+    ///
+    /// A side-effect-free simulation of the engine's matching rules over
+    /// every enabled snippet (aliases and case variants included): the
+    /// longest literal suffix wins, a match waits while a longer trigger can
+    /// still complete and is taken by the next character that cannot,
+    /// a word-boundary trigger fires before a non-word character, and a
+    /// regex trigger fires on any keystroke that completes no literal one.
+    /// Snippets limited to some applications count too, since the test may
+    /// be typed into one of them. Nothing is rendered, run or typed.
+    pub fn verify_onboarding_trigger(&self, trigger: &str) -> OnboardingTriggerResult {
+        let mut literal: Vec<(String, MatchMode)> = Vec::new();
+        let mut regexes = Vec::new();
+        let mut available = false;
+        for expansion in self
             .expansion
             .iter()
-            .filter(|expansion| expansion.is_keyboard_matchable() && !expansion.is_regex())
-            .flat_map(ExpansionConfig::effective_triggers);
-        crate::matcher::Matcher::try_new(triggers)
-            .map_or(true, |matcher| matcher.has_continuation(trigger.chars()))
+            .filter(|expansion| expansion.is_keyboard_matchable())
+        {
+            if expansion.is_regex() {
+                // An invalid pattern never loads, so it cannot fire either.
+                if let Ok(regex) = crate::regex_trigger::compile(&expansion.trigger) {
+                    regexes.push(regex);
+                }
+                continue;
+            }
+            for effective in expansion.effective_triggers() {
+                available |= effective == trigger;
+                literal.push((effective, expansion.match_mode));
+            }
+        }
+        if !available || trigger.is_empty() {
+            return OnboardingTriggerResult::Unavailable;
+        }
+        literal.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let mode_of = |text: &str| {
+            literal
+                .binary_search_by(|(candidate, _)| candidate.as_str().cmp(text))
+                .ok()
+                .map(|index| literal[index].1)
+        };
+        let extends = |prefix: &str, strictly: bool| {
+            let start = literal.partition_point(|(candidate, _)| candidate.as_str() < prefix);
+            literal[start..]
+                .iter()
+                .take_while(|(candidate, _)| candidate.starts_with(prefix))
+                .any(|(candidate, _)| !strictly || candidate.len() > prefix.len())
+        };
+        let ends: Vec<usize> = trigger
+            .char_indices()
+            .map(|(index, character)| index + character.len_utf8())
+            .collect();
+        for (position, &end) in ends.iter().enumerate() {
+            let typed = &trigger[..end];
+            let Some(next) = trigger[end..].chars().next() else {
+                break;
+            };
+            // The longest trigger the typed text ends in, as the engine's
+            // reversed trie finds it.
+            let longest = std::iter::once(0)
+                .chain(ends[..position].iter().copied())
+                .map(|start| &typed[start..])
+                .find_map(|suffix| mode_of(suffix).map(|mode| (suffix, mode)));
+            if let Some((suffix, mode)) = longest {
+                let mut grown = String::with_capacity(suffix.len() + next.len_utf8());
+                grown.push_str(suffix);
+                grown.push(next);
+                let waits_for_longer = extends(&grown, false);
+                let waits_for_word = mode == MatchMode::WordBoundary
+                    && crate::engine::matching::continues_word_after(
+                        suffix.chars().next_back(),
+                        next,
+                    );
+                let waits_now = extends(suffix, true) || mode == MatchMode::WordBoundary;
+                if !waits_now || !(waits_for_longer || waits_for_word) {
+                    return OnboardingTriggerResult::EarlierLiteralMatch;
+                }
+            }
+            if regexes.iter().any(|regex| regex.is_match(typed)) {
+                return OnboardingTriggerResult::EarlierRegexMatch;
+            }
+        }
+        if extends(trigger, true) {
+            return OnboardingTriggerResult::RequiresContinuation;
+        }
+        OnboardingTriggerResult::Ready
     }
 
     /// Validate and merge the primary configuration with every portable layer

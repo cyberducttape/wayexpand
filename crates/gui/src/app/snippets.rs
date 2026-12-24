@@ -27,6 +27,59 @@ fn unique_trigger(config: &wayexpand_core::Config, candidate: &ExpansionConfig) 
     }
 }
 
+/// Numbered variants tried per base trigger for a new tutorial.
+const TUTORIAL_TRIGGER_ATTEMPTS: usize = 32;
+
+/// A second base for the tutorial trigger. A short trigger inside `;hello`
+/// (`hel`, say) would interrupt every `;hello-N` variant as well.
+const ALTERNATE_TUTORIAL_TRIGGER: &str = ";wxtest";
+
+/// Give the tutorial just pushed onto `candidate` a trigger the setup test
+/// can type: unused, and expanding on its last character with nothing
+/// before it (no longer trigger it waits for, no shorter or regex trigger
+/// that fires part of the way). Ordinary new and duplicated snippets keep
+/// [`unique_trigger`], since overlapping triggers are fine outside the
+/// test. False when every attempt is interrupted, so no tutorial the guide
+/// cannot use is saved.
+fn choose_tutorial_trigger(candidate: &mut wayexpand_core::Config) -> bool {
+    let Some(base) = candidate
+        .expansion
+        .last()
+        .map(|tutorial| tutorial.trigger.clone())
+    else {
+        return false;
+    };
+    let used = candidate.expansion[..candidate.expansion.len() - 1]
+        .iter()
+        .flat_map(ExpansionConfig::effective_triggers)
+        .collect::<std::collections::HashSet<_>>();
+    for base in [base.as_str(), ALTERNATE_TUTORIAL_TRIGGER] {
+        for attempt in 1..=TUTORIAL_TRIGGER_ATTEMPTS {
+            let trigger = if attempt == 1 {
+                base.to_owned()
+            } else {
+                format!("{base}-{attempt}")
+            };
+            // Cheap filter first: taken, or the start of an existing trigger.
+            if used
+                .iter()
+                .any(|existing| existing.starts_with(trigger.as_str()))
+            {
+                continue;
+            }
+            if let Some(tutorial) = candidate.expansion.last_mut() {
+                tutorial.trigger.clone_from(&trigger);
+            }
+            if candidate.verify_onboarding_trigger(&trigger)
+                == wayexpand_core::OnboardingTriggerResult::Ready
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl GuiApp {
     pub(crate) fn save_selected(&mut self) {
         let Some(draft) = self.draft.as_ref().cloned() else {
@@ -143,7 +196,7 @@ impl GuiApp {
             self.status = Status::warning(self.strings.onboarding_snippet_capacity_reached());
             return false;
         }
-        let mut example = ExpansionConfig {
+        let example = ExpansionConfig {
             group: String::new(),
             id: ExpansionConfig::new_id(),
             trigger: ";hello".into(),
@@ -161,9 +214,12 @@ impl GuiApp {
             aliases: Vec::new(),
             output_file: None,
         };
-        example.trigger = unique_trigger(&self.config, &example);
         let mut candidate = self.config.clone();
         candidate.expansion.push(example);
+        if !choose_tutorial_trigger(&mut candidate) {
+            self.status = Status::warning(self.strings.onboarding_snippet_no_free_trigger());
+            return false;
+        }
         self.onboarding_visible = show_onboarding;
         self.queue_save_config(candidate, SaveIntent::Created { record_undo })
     }

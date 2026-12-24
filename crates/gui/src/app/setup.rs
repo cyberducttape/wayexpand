@@ -1918,7 +1918,7 @@ impl GuiApp {
     }
 
     pub(crate) fn select_default_desktop_test(&mut self) -> bool {
-        if let Some(expansion) = super::first_run::onboarding_test_snippet(&self.config) {
+        if let Some(expansion) = self.current_onboarding_test_snippet() {
             self.desktop_test_trigger = expansion.trigger.clone();
             true
         } else {
@@ -2046,7 +2046,7 @@ impl GuiApp {
             self.status = Status::warning(self.strings.status_save_before_matcher_preview());
             return;
         }
-        let Some(expansion) = super::first_run::onboarding_test_snippet(&self.config) else {
+        let Some(expansion) = self.current_onboarding_test_snippet() else {
             self.status = Status::warning(self.strings.status_create_test_expansion_first());
             return;
         };

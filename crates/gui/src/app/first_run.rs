@@ -249,8 +249,28 @@ impl GuiApp {
             .is_some_and(|pending| onboarding_test_snippet(&pending.candidate).is_some())
     }
 
+    /// [`onboarding_test_snippet`] for the loaded library, checked once per
+    /// library change rather than on every frame.
+    pub(crate) fn current_onboarding_test_snippet(&self) -> Option<&ExpansionConfig> {
+        let key = (self.library_revision, self.config.expansion.len());
+        let index = match self.onboarding_test_cache.get() {
+            Some((revision, length, index)) if (revision, length) == key => index,
+            _ => {
+                let index = onboarding_test_snippet(&self.config).and_then(|chosen| {
+                    self.config
+                        .expansion
+                        .iter()
+                        .position(|expansion| std::ptr::eq(expansion, chosen))
+                });
+                self.onboarding_test_cache.set(Some((key.0, key.1, index)));
+                index
+            }
+        };
+        index.and_then(|index| self.config.expansion.get(index))
+    }
+
     pub(super) fn onboarding_test_snippet_exists_or_queued(&self) -> bool {
-        onboarding_test_snippet(&self.config).is_some()
+        self.current_onboarding_test_snippet().is_some()
             || self.onboarding_test_snippet_save_pending()
             || self.onboarding_test_snippet_save_failed()
     }
@@ -281,7 +301,7 @@ impl GuiApp {
                 .onboarding_test_snippet_created_for
                 .iter()
                 .any(|identity| crate::settings::matches_config_identity(identity, &self.path))
-            || onboarding_test_snippet(&self.config).is_none()
+            || self.current_onboarding_test_snippet().is_none()
         {
             return Ok(());
         }
@@ -895,7 +915,8 @@ impl GuiApp {
                         daemon_build == Some(runtime::DaemonBuildState::Current),
                     )
             });
-        let test_snippet = onboarding_test_snippet(&self.config)
+        let test_snippet = self
+            .current_onboarding_test_snippet()
             .map(|expansion| (expansion.trigger.clone(), expansion.replacement.clone()));
         let test_snippet_save_pending =
             test_snippet.is_none() && self.onboarding_test_snippet_save_pending();

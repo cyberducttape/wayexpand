@@ -6980,3 +6980,106 @@ fn the_dirty_check_compares_html_exactly_as_a_save_would_write_it() {
     assert!(!app.draft_is_dirty());
     let _ = fs::remove_file(path);
 }
+
+/// Load a GUI over `source` with the first-run guide open and no tutorial
+/// recorded yet.
+fn onboarding_app(name: &str, source: &str) -> (GuiApp, std::path::PathBuf) {
+    let path =
+        std::env::temp_dir().join(format!("wayexpand-gui-{name}-{}.toml", std::process::id()));
+    fs::write(&path, source).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut app = GuiApp::load(path.clone()).unwrap();
+    app.onboarding_completed = false;
+    app.onboarding_visible = true;
+    app.onboarding_test_snippet_created_for = Vec::new();
+    (app, path)
+}
+
+fn tutorial_triggers(app: &GuiApp) -> Vec<String> {
+    app.config
+        .expansion
+        .iter()
+        .filter(|expansion| expansion.tags.iter().any(|tag| tag == "tutorial"))
+        .map(|expansion| expansion.trigger.clone())
+        .collect()
+}
+
+#[test]
+fn the_guide_gives_its_example_a_trigger_the_test_can_type() {
+    for (name, existing) in [
+        // A longer trigger would make ;hello wait.
+        (
+            "longer",
+            "[[expansion]]\ntrigger = ';hello-world'\nreplacement = 'Hello World'\n",
+        ),
+        // The same through another snippet's alias.
+        (
+            "alias",
+            "[[expansion]]\ntrigger = ';hw'\naliases = [';hello-world']\nreplacement = 'Hello World'\n",
+        ),
+        // A shorter trigger would expand part of the way through.
+        (
+            "earlier",
+            "[[expansion]]\ntrigger = 'hel'\nreplacement = 'help'\n",
+        ),
+    ] {
+        let (mut app, path) = onboarding_app(&format!("tutorial-trigger-{name}"), existing);
+        app.ensure_onboarding_test_snippet();
+        let triggers = tutorial_triggers(&app);
+        assert_eq!(triggers.len(), 1, "{name}: {}", app.status.text());
+        let chosen = app
+            .config
+            .onboarding_test_expansion()
+            .map(|expansion| expansion.trigger.clone());
+        assert_eq!(chosen.as_ref(), Some(&triggers[0]), "{name}");
+        assert_ne!(triggers[0], ";hello", "{name}");
+
+        // Opening the guide again adds nothing more.
+        app.onboarding_test_snippet_created_for = Vec::new();
+        app.ensure_onboarding_test_snippet();
+        assert_eq!(tutorial_triggers(&app).len(), 1, "{name}");
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn the_guide_saves_no_example_when_every_trigger_is_interrupted() {
+    // A regex for any lowercase letter fires part of the way through any
+    // test trigger.
+    let (mut app, path) = onboarding_app(
+        "tutorial-trigger-blocked",
+        "[[expansion]]\ntrigger = '[a-z]'\nmatch_mode = 'regex'\nreplacement = 'letter'\n",
+    );
+    assert!(!app.create_test_snippet());
+    assert!(tutorial_triggers(&app).is_empty());
+    assert_eq!(
+        app.status.text(),
+        app.strings.onboarding_snippet_no_free_trigger()
+    );
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn the_cached_onboarding_snippet_follows_library_changes() {
+    let (mut app, path) = onboarding_app(
+        "tutorial-cache",
+        "[[expansion]]\ntrigger = ';hello'\nreplacement = 'WayExpand is working!'\ntags = ['tutorial']\n",
+    );
+    assert_eq!(
+        app.current_onboarding_test_snippet()
+            .map(|expansion| expansion.trigger.as_str()),
+        Some(";hello")
+    );
+    // A same-size change is seen once the library is marked replaced, as
+    // every save and reload does.
+    app.config.expansion[0].enabled = false;
+    app.library_replaced();
+    assert!(app.current_onboarding_test_snippet().is_none());
+    app.config.expansion[0].enabled = true;
+    app.library_replaced();
+    assert!(app.current_onboarding_test_snippet().is_some());
+    let _ = fs::remove_file(path);
+}
