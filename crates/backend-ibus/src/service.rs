@@ -2713,6 +2713,61 @@ replacement = "signature"
         assert_eq!(harness.commits(Duration::from_millis(500)), ["o", "k"]);
     }
 
+    /// A ContentType write and the key after it are applied in arrival
+    /// order even when the client sends both without waiting for a reply,
+    /// as ibus-daemon does on FocusIn. Each round leaves `:` typed in a text
+    /// field, then queues "this is a password field" and `x`: had `x` been
+    /// handled first, `:x` would expand. The control at the end shows the
+    /// same keys expand in a text field, so a reordering would be seen.
+    #[test]
+    fn a_queued_content_type_applies_before_the_next_key() {
+        let harness = Harness::start(
+            "[settings]\ncompatibility_mode = \"tracked-focus\"\n\
+             [[expansion]]\ntrigger = \":x\"\nreplacement = \"ok\"\n",
+        );
+        harness.focus_text_field();
+        let queued = |message: zbus::Message| {
+            zbus::block_on(harness.client.inner().send(&message)).unwrap();
+        };
+        for _ in 0..100 {
+            harness.set_content_type(0, 0);
+            harness.call("Reset", &());
+            assert!(!harness.key(':', ""));
+            harness.call(
+                "SetSurroundingText",
+                &(Value::from(ibus_text_value(":")), 1_u32, 1_u32),
+            );
+            queued(
+                zbus::Message::method_call(harness.engine.as_str(), "Set")
+                    .unwrap()
+                    .interface("org.freedesktop.DBus.Properties")
+                    .unwrap()
+                    .build(&(
+                        "org.freedesktop.IBus.Engine",
+                        "ContentType",
+                        Value::from((8_u32, 0_u32)),
+                    ))
+                    .unwrap(),
+            );
+            queued(
+                zbus::Message::method_call(harness.engine.as_str(), "ProcessKeyEvent")
+                    .unwrap()
+                    .interface("org.freedesktop.IBus.Engine")
+                    .unwrap()
+                    .build(&('x' as u32, 0_u32, 0_u32))
+                    .unwrap(),
+            );
+        }
+        // An ordered round trip: everything queued before it has run.
+        harness.set_content_type(0, 0);
+        assert!(harness.commits(Duration::from_millis(300)).is_empty());
+
+        harness.call("Reset", &());
+        assert!(!harness.key(':', ""));
+        harness.key('x', ":");
+        assert!(!harness.commits(Duration::from_millis(500)).is_empty());
+    }
+
     /// The sequence captured from ibus-daemon 1.5.34 when focus returns to a
     /// field whose content type equals the last one it set: FocusOut,
     /// FocusIn and SetCapabilities, with no ContentType property write.
