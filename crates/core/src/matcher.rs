@@ -36,9 +36,30 @@ fn trigger_index(index: usize) -> Result<u32, MatcherBuildError> {
 #[derive(Debug, Clone)]
 pub struct Matcher {
     root: Trie,
+    /// Prefix trie; a node's value is the trigger that ends there.
     forward: Trie,
     /// Longest trigger in scalar values: the most `find_suffix` can consume.
     max_trigger_chars: usize,
+    trigger_count: usize,
+}
+
+/// Which triggers may match in the current context (for example the focused
+/// window's application), precomputed for one [`Matcher`] so per-keystroke
+/// queries stay a trie walk. Continuation queries ignore triggers that are
+/// not eligible, and [`Matcher::find_suffix_where`] falls back to a shorter
+/// eligible trigger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EligibleTriggers {
+    triggers: Vec<bool>,
+    /// Whether any eligible trigger ends at or below each prefix-trie node.
+    forward_nodes: Vec<bool>,
+}
+
+impl EligibleTriggers {
+    /// Whether trigger `index` may match.
+    pub fn allows(&self, index: usize) -> bool {
+        self.triggers.get(index).copied().unwrap_or(false)
+    }
 }
 
 impl Default for Matcher {
@@ -55,6 +76,7 @@ impl Default for Matcher {
             root: empty.clone(),
             forward: empty,
             max_trigger_chars: 0,
+            trigger_count: 0,
         }
     }
 }
@@ -182,17 +204,20 @@ impl Matcher {
         let mut root = TrieBuilder::new();
         let mut forward = TrieBuilder::new();
         let mut max_trigger_chars = 0;
+        let mut trigger_count = 0;
         for (index, trigger) in triggers.into_iter().enumerate() {
             let trigger = trigger.as_ref();
             max_trigger_chars = max_trigger_chars.max(trigger.chars().count());
             let index = trigger_index(index)?;
             root.insert(trigger.chars().rev(), index);
-            forward.insert(trigger.chars(), NO_VALUE);
+            forward.insert(trigger.chars(), index);
+            trigger_count += 1;
         }
         Ok(Self {
             root: root.freeze()?,
             forward: forward.freeze()?,
             max_trigger_chars,
+            trigger_count,
         })
     }
 
@@ -231,8 +256,23 @@ impl Matcher {
     where
         I: IntoIterator<Item = char>,
     {
+        self.can_continue_where(trigger, next, None)
+    }
+
+    /// [`Matcher::can_continue`], counting only eligible triggers when
+    /// `eligible` is given.
+    pub fn can_continue_where<I>(
+        &self,
+        trigger: I,
+        next: char,
+        eligible: Option<&EligibleTriggers>,
+    ) -> bool
+    where
+        I: IntoIterator<Item = char>,
+    {
         self.forward_node(trigger)
-            .is_some_and(|node| self.forward.child(node, next).is_some())
+            .and_then(|node| self.forward.child(node, next))
+            .is_some_and(|child| Self::node_eligible(eligible, child))
     }
 
     /// Whether some configured trigger extends `trigger` by any character.
@@ -240,8 +280,53 @@ impl Matcher {
     where
         I: IntoIterator<Item = char>,
     {
-        self.forward_node(trigger)
-            .is_some_and(|node| !self.forward.edges(node).is_empty())
+        self.has_continuation_where(trigger, None)
+    }
+
+    /// [`Matcher::has_continuation`], counting only eligible triggers when
+    /// `eligible` is given.
+    pub fn has_continuation_where<I>(&self, trigger: I, eligible: Option<&EligibleTriggers>) -> bool
+    where
+        I: IntoIterator<Item = char>,
+    {
+        self.forward_node(trigger).is_some_and(|node| {
+            self.forward
+                .edges(node)
+                .iter()
+                .any(|edge| Self::node_eligible(eligible, edge.target))
+        })
+    }
+
+    fn node_eligible(eligible: Option<&EligibleTriggers>, node: u32) -> bool {
+        eligible.is_none_or(|eligible| {
+            eligible
+                .forward_nodes
+                .get(node as usize)
+                .copied()
+                .unwrap_or(false)
+        })
+    }
+
+    /// Precompute which triggers may match: `allowed(index)` for each
+    /// trigger index, in configuration order. One pass over the prefix trie,
+    /// whose children always follow their parent in the arena.
+    pub fn eligible_triggers(&self, allowed: impl Fn(usize) -> bool) -> EligibleTriggers {
+        let triggers: Vec<bool> = (0..self.trigger_count).map(allowed).collect();
+        let mut forward_nodes = vec![false; self.forward.nodes.len()];
+        for node in (0..self.forward.nodes.len()).rev() {
+            let value = self.forward.nodes[node].value;
+            let ends_eligible = value != NO_VALUE && triggers[value as usize];
+            forward_nodes[node] = ends_eligible
+                || self
+                    .forward
+                    .edges(node as u32)
+                    .iter()
+                    .any(|edge| forward_nodes[edge.target as usize]);
+        }
+        EligibleTriggers {
+            triggers,
+            forward_nodes,
+        }
     }
 
     /// Returns the expansion index when the buffer ends in a trigger.
@@ -250,6 +335,19 @@ impl Matcher {
     /// first) so callers can walk a `VecDeque<char>` directly instead of
     /// materializing the whole buffer into a `String` on every call.
     pub fn find_suffix<I>(&self, chars_rev: I) -> Option<(usize, usize)>
+    where
+        I: IntoIterator<Item = char>,
+    {
+        self.find_suffix_where(chars_rev, None)
+    }
+
+    /// [`Matcher::find_suffix`] over eligible triggers only, so an ineligible
+    /// longer trigger never hides a shorter eligible one.
+    pub fn find_suffix_where<I>(
+        &self,
+        chars_rev: I,
+        eligible: Option<&EligibleTriggers>,
+    ) -> Option<(usize, usize)>
     where
         I: IntoIterator<Item = char>,
     {
@@ -263,7 +361,8 @@ impl Matcher {
             node = next;
             length += 1;
             let value = self.root.nodes[node as usize].value;
-            if value != NO_VALUE {
+            if value != NO_VALUE && eligible.is_none_or(|eligible| eligible.allows(value as usize))
+            {
                 // Keep walking so `:address` wins over `:a` when both are
                 // configured. The old first-match behavior made useful
                 // trigger families impossible to express.
@@ -312,6 +411,24 @@ mod tests {
     fn matches_unicode_by_scalar_value() {
         let matcher = Matcher::try_new(["🙂x"]).unwrap();
         assert_eq!(matcher.find_suffix("a🙂x".chars().rev()), Some((0, 2)));
+    }
+
+    #[test]
+    fn eligibility_limits_continuation_and_longest_match() {
+        let matcher = Matcher::try_new([":a", ":address", "ss"]).unwrap();
+        // Only ":address" (index 1) is ineligible.
+        let eligible = matcher.eligible_triggers(|index| index != 1);
+        assert!(!matcher.has_continuation_where(":a".chars(), Some(&eligible)));
+        assert!(!matcher.can_continue_where(":a".chars(), 'd', Some(&eligible)));
+        assert!(matcher.has_continuation_where(":a".chars(), None));
+        // The ineligible longest suffix gives way to the shorter "ss".
+        assert_eq!(
+            matcher.find_suffix_where(":address".chars().rev(), Some(&eligible)),
+            Some((2, 2))
+        );
+        assert_eq!(matcher.find_suffix(":address".chars().rev()), Some((1, 8)));
+        let all = matcher.eligible_triggers(|_| true);
+        assert!(matcher.can_continue_where(":a".chars(), 'd', Some(&all)));
     }
 
     #[test]

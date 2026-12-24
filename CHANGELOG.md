@@ -16,6 +16,21 @@ All notable changes to WayExpand are documented here.
   revalidating the library for each attempt.
 - Snippets in a disabled group no longer make the daemon request window
   titles or process identities, or start command workers.
+- A trigger limited to other applications no longer holds back a global
+  one. With `;addr` global and `;address` limited to Kate, typing `;addr` in
+  Firefox waited for a `;address` that could never expand there; it now
+  expands at once, and in Kate it still waits. Likewise, a longer trigger
+  limited to another application no longer hides a shorter one that ends
+  the typed text, and one it does not allow never discards what was typed
+  of a global trigger (`he` limited to Kate inside `;hello` in Firefox). A
+  trigger completed while the window did not allow it still cannot expand on
+  the next keystroke if a retitle or reload makes it allowed. The engine
+  recomputes which triggers the window allows only when some active snippet
+  has an `app_filter`, and only when what those filters read changed (a
+  retitle is ignored unless a `title_contains:` filter exists), so
+  per-keystroke matching stays a trie walk. `wayexpand debug --trigger`
+  explains the same decision: it no longer reports waiting for, or
+  matching, a trigger limited to another application.
 - The setup test also skips a snippet that another snippet would interrupt
   while its trigger is being typed: a shorter trigger inside it (`;he` while
   typing `;;hello`), a word-boundary trigger before punctuation, or a regex

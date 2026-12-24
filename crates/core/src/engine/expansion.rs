@@ -440,6 +440,10 @@ impl ExpansionEngine {
     /// case: `:a` matches only once the next character rules out `:address`.
     /// Returns the configured expansion and the matched suffix length.
     fn match_completed_by(&mut self, character: char) -> Option<(usize, usize)> {
+        if std::mem::take(&mut self.rejected_trigger_pending) {
+            // What ends the buffer was refused for this window when typed.
+            return None;
+        }
         let suffix = self
             .find_match_suffix()
             .filter(|suffix| !self.suffix_is_restored_reservation(suffix.raw_length))?;
@@ -455,7 +459,7 @@ impl ExpansionEngine {
         // suffix is read straight out of the rolling buffer; collecting it
         // into a `String` first cost one allocation per keystroke.
         let can_continue = if suffix.uses_normalized_scratch {
-            self.matcher.can_continue(
+            self.matcher.can_continue_where(
                 self.match_scratch
                     .normalized
                     .iter()
@@ -467,14 +471,16 @@ impl ExpansionEngine {
                     )
                     .copied(),
                 character,
+                self.eligible_triggers.as_ref(),
             )
         } else {
-            self.matcher.can_continue(
+            self.matcher.can_continue_where(
                 self.buffer
                     .iter()
                     .skip(self.buffer.len().saturating_sub(suffix.raw_length))
                     .copied(),
                 character,
+                self.eligible_triggers.as_ref(),
             )
         };
         if can_continue {
@@ -528,11 +534,32 @@ impl ExpansionEngine {
     }
 
     /// Whether the buffer, with `character` already appended, now ends in a
-    /// complete literal trigger that nothing can extend.
+    /// complete literal trigger that nothing can extend. Only triggers the
+    /// focused window allows are considered; text typed while one was not
+    /// allowed cannot complete it later, because a change in what the window
+    /// allows clears the buffer (see `refresh_trigger_eligibility`).
     fn settled_literal_match(&mut self) -> SettledMatch {
-        let Some(suffix) = self.find_match_suffix() else {
-            return SettledMatch::Continue;
-        };
+        if let Some(suffix) = self.find_match_suffix() {
+            return self.settle_suffix(suffix);
+        }
+        if self.eligible_triggers.is_some() {
+            // No trigger the window allows ends here. If one it does not
+            // allow does, remember that: should the window come to allow it
+            // before the next keystroke (a retitle, or window context
+            // restored after a reload), that keystroke must not complete it.
+            // The buffer is kept, so a global trigger this text begins (";he"
+            // of ";hello") still matches.
+            let eligible = self.eligible_triggers.take();
+            let ineligible_ends_here = self.find_match_suffix().is_some();
+            self.eligible_triggers = eligible;
+            if ineligible_ends_here {
+                self.rejected_trigger_pending = true;
+            }
+        }
+        SettledMatch::Continue
+    }
+
+    fn settle_suffix(&mut self, suffix: MatchSuffix) -> SettledMatch {
         let Some(config_index) = self
             .validated
             .effective_triggers
@@ -542,7 +569,7 @@ impl ExpansionEngine {
             return SettledMatch::Stale;
         };
         let has_continuation = if suffix.uses_normalized_scratch {
-            self.matcher.has_continuation(
+            self.matcher.has_continuation_where(
                 self.match_scratch
                     .normalized
                     .iter()
@@ -553,13 +580,15 @@ impl ExpansionEngine {
                             .saturating_sub(suffix.normalized_length),
                     )
                     .copied(),
+                self.eligible_triggers.as_ref(),
             )
         } else {
-            self.matcher.has_continuation(
+            self.matcher.has_continuation_where(
                 self.buffer
                     .iter()
                     .skip(self.buffer.len().saturating_sub(suffix.raw_length))
                     .copied(),
+                self.eligible_triggers.as_ref(),
             )
         };
         if has_continuation {
@@ -589,9 +618,10 @@ impl ExpansionEngine {
             || unicode_normalization::is_nfc_quick(self.buffer.iter().copied())
                 == unicode_normalization::IsNormalized::Yes
         {
-            let (index, length) = self
-                .matcher
-                .find_suffix(self.buffer.iter().rev().copied())?;
+            let (index, length) = self.matcher.find_suffix_where(
+                self.buffer.iter().rev().copied(),
+                self.eligible_triggers.as_ref(),
+            )?;
             return Some(MatchSuffix {
                 index,
                 raw_length: length,
@@ -624,9 +654,10 @@ impl ExpansionEngine {
         }
         self.match_scratch.normalized.reverse();
         self.match_scratch.source_starts.reverse();
-        let (index, length) = self
-            .matcher
-            .find_suffix(self.match_scratch.normalized.iter().rev().copied())?;
+        let (index, length) = self.matcher.find_suffix_where(
+            self.match_scratch.normalized.iter().rev().copied(),
+            self.eligible_triggers.as_ref(),
+        )?;
         let normalized_start = self.match_scratch.normalized.len().checked_sub(length)?;
         let raw_start = *self.match_scratch.source_starts.get(normalized_start)?;
         Some(MatchSuffix {
