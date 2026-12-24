@@ -4,6 +4,20 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A trigger no longer matches when it starts partway through a grapheme
+  cluster, such as `💻` at the end of `👩‍💻`, a skin-tone modifier, half of
+  a flag pair, or a combining mark. Previously the normalized matching
+  path, taken after any decomposed accent, could erase the whole cluster
+  for such a match. A shorter trigger that starts on a cluster boundary
+  still matches.
+- A trigger that was already typed when the window's title changed can now
+  complete only if the window allowed it when it was typed, too. Before,
+  with `;sig` waiting for a word boundary and `;;sig` limited to an
+  "Inbox" title, a retitle to Inbox let `;;sig` take over on the next
+  Space.
+- Terminal preedit no longer holds back typing that could only become a
+  trigger limited to another application.
+
 - The onboarding check now types the trigger into the real matching engine
   (`OnboardingMatcher`) instead of a copy of its rules, over a sanitized
   configuration with no commands, templates, formatted text or output

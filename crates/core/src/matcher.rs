@@ -248,7 +248,17 @@ impl Matcher {
     where
         I: IntoIterator<Item = char>,
     {
-        self.forward_node(text).is_some()
+        self.is_trigger_prefix_where(text, None)
+    }
+
+    /// [`Matcher::is_trigger_prefix`], counting only eligible triggers when
+    /// `eligible` is given.
+    pub fn is_trigger_prefix_where<I>(&self, text: I, eligible: Option<&EligibleTriggers>) -> bool
+    where
+        I: IntoIterator<Item = char>,
+    {
+        self.forward_node(text)
+            .is_some_and(|node| Self::node_eligible(eligible, node))
     }
 
     /// Whether some configured trigger extends `trigger` with `next`.
@@ -351,6 +361,22 @@ impl Matcher {
     where
         I: IntoIterator<Item = char>,
     {
+        self.find_suffix_accepting(chars_rev, eligible, |_, _| true)
+    }
+
+    /// [`Matcher::find_suffix_where`], keeping only matches `accept` allows,
+    /// given the trigger index and the suffix length (for example, only
+    /// suffixes that start on a grapheme boundary). The longest accepted
+    /// suffix wins.
+    pub fn find_suffix_accepting<I>(
+        &self,
+        chars_rev: I,
+        eligible: Option<&EligibleTriggers>,
+        mut accept: impl FnMut(usize, usize) -> bool,
+    ) -> Option<(usize, usize)>
+    where
+        I: IntoIterator<Item = char>,
+    {
         let mut node = 0;
         let mut length = 0;
         let mut best = None;
@@ -361,7 +387,9 @@ impl Matcher {
             node = next;
             length += 1;
             let value = self.root.nodes[node as usize].value;
-            if value != NO_VALUE && eligible.is_none_or(|eligible| eligible.allows(value as usize))
+            if value != NO_VALUE
+                && eligible.is_none_or(|eligible| eligible.allows(value as usize))
+                && accept(value as usize, length)
             {
                 // Keep walking so `:address` wins over `:a` when both are
                 // configured. The old first-match behavior made useful

@@ -8960,3 +8960,161 @@ app_filter = ["org.kde.kate"]
         Some("dr")
     );
 }
+
+fn engine_for(config: &str) -> ExpansionEngine {
+    ExpansionEngine::new(Config::parse(config).unwrap()).unwrap()
+}
+
+/// The text each expansion typed while `text` was entered would replace.
+fn replaced_while_typing(engine: &mut ExpansionEngine, text: &str) -> Vec<String> {
+    let mut replaced = Vec::new();
+    for character in text.chars() {
+        for result in engine.process(InputEvent::TextChar(character)) {
+            replaced.push(result.matched_text.as_str().to_owned());
+        }
+    }
+    replaced
+}
+
+/// WE-AUDIT-001: composed and decomposed forms of an accented trigger both
+/// expand, replacing exactly what was typed.
+#[test]
+fn accented_triggers_expand_in_either_normal_form() {
+    let config = "[[expansion]]\ntrigger = \":caf\u{e9}\"\nreplacement = \"coffee\"\n";
+    let mut engine = engine_for(config);
+    assert_eq!(
+        replaced_while_typing(&mut engine, ":caf\u{e9}"),
+        [":caf\u{e9}"]
+    );
+    let mut engine = engine_for(config);
+    assert_eq!(
+        replaced_while_typing(&mut engine, ":cafe\u{301}"),
+        [":cafe\u{301}"]
+    );
+}
+
+/// WE-AUDIT-001: a trigger matching only the end of a larger grapheme
+/// cluster never fires, whichever matching path the earlier text selects,
+/// so no expansion erases part of a cluster or the text before it.
+#[test]
+fn triggers_never_match_inside_a_grapheme_cluster() {
+    let cases: &[(&str, &str)] = &[
+        // Zero-width-joiner emoji, on the NFC path and, after a decomposed
+        // accent, the normalized path.
+        ("\u{1f4bb}", "\u{1f469}\u{200d}\u{1f4bb}"),
+        ("\u{1f4bb}", "e\u{301}\u{1f469}\u{200d}\u{1f4bb}"),
+        // A skin-tone modifier after its emoji.
+        ("\u{1f3fd}", "\u{1f44d}\u{1f3fd}"),
+        ("\u{1f3fd}", "e\u{301}\u{1f44d}\u{1f3fd}"),
+        // A regional-indicator pair straddling two flags: DE then FR.
+        ("\u{1f1ea}\u{1f1eb}", "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        // A Devanagari vowel sign after its consonant.
+        ("\u{93f}", "\u{915}\u{93f}"),
+        ("\u{93f}", "e\u{301}\u{915}\u{93f}"),
+    ];
+    for (trigger, typed) in cases {
+        let mut engine = engine_for(&format!(
+            "[[expansion]]\ntrigger = \"{trigger}\"\nreplacement = \"x\"\n"
+        ));
+        assert!(
+            replaced_while_typing(&mut engine, typed).is_empty(),
+            "{trigger:?} matched inside {typed:?}"
+        );
+    }
+}
+
+/// WE-AUDIT-001: whole clusters still match, and a shorter trigger that
+/// starts on a boundary wins over a longer one that starts inside a cluster.
+#[test]
+fn grapheme_aligned_triggers_still_match() {
+    let mut engine =
+        engine_for("[[expansion]]\ntrigger = \"\u{1f1eb}\u{1f1f7}\"\nreplacement = \"France\"\n");
+    assert_eq!(
+        replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}"),
+        ["\u{1f1eb}\u{1f1f7}"]
+    );
+
+    for prefix in ["", "e\u{301}"] {
+        let mut engine = engine_for(
+            "[[expansion]]\ntrigger = \"\u{1f4bb}ab\"\nreplacement = \"long\"\n\n\
+             [[expansion]]\ntrigger = \"ab\"\nreplacement = \"short\"\n",
+        );
+        assert_eq!(
+            typed_in(
+                &mut engine,
+                &format!("{prefix}\u{1f469}\u{200d}\u{1f4bb}ab")
+            ),
+            ["short"],
+            "after {prefix:?}"
+        );
+    }
+}
+
+const OVERLAPPING_SIGNATURES: &str = r#"[[expansion]]
+trigger = ";sig"
+replacement = "personal"
+match_mode = "word-boundary"
+
+[[expansion]]
+trigger = ";;sig"
+replacement = "corporate"
+app_filter = ["title_contains:inbox"]
+"#;
+
+/// WE-AUDIT-002: a retitle that allows a longer trigger does not let it
+/// take over from the shorter one that was pending when it was typed.
+#[test]
+fn retitle_does_not_promote_a_restricted_longer_suffix() {
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";;sig").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    assert_eq!(typed_in(&mut engine, " "), ["personal"]);
+    // Typed while allowed, the longer trigger expands as usual.
+    assert_eq!(typed_in(&mut engine, ";;sig"), ["corporate"]);
+}
+
+/// WE-AUDIT-002, through the deferred path the daemon uses.
+#[test]
+fn retitle_does_not_promote_a_restricted_longer_suffix_when_deferred() {
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    let mut triggers = Vec::new();
+    for character in ";;sig".chars() {
+        assert!(engine.process_deferred_char(character).is_empty());
+    }
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    for pending in engine.process_deferred_char(' ') {
+        triggers.push(pending.trigger.to_string());
+    }
+    assert_eq!(triggers, [";sig"]);
+}
+
+/// WE-AUDIT-002: the protection lasts until the next typed character, and
+/// survives a Backspace (the remaining text was still typed before).
+#[test]
+fn retitle_protection_survives_backspace() {
+    let mut engine = engine_for(OVERLAPPING_SIGNATURES);
+    focus_window(&mut engine, "mail", Some("Drafts"));
+    assert!(typed_in(&mut engine, ";;sigx").is_empty());
+    focus_window(&mut engine, "mail", Some("Inbox"));
+    engine.process(InputEvent::Backspace);
+    assert_eq!(typed_in(&mut engine, " "), ["personal"]);
+}
+
+/// WE-AUDIT-004: terminal preedit holds back only what could still become a
+/// trigger the focused window allows.
+#[test]
+fn held_prefix_ignores_triggers_the_window_does_not_allow() {
+    let mut engine = engine_for(
+        "[[expansion]]\ntrigger = \"gitstatus\"\nreplacement = \"x\"\n\
+         app_filter = [\"org.mozilla.firefox\"]\n",
+    );
+    focus_window(&mut engine, "org.gnome.Ptyxis", None);
+    assert!(typed_in(&mut engine, "git").is_empty());
+    assert_eq!(engine.held_trigger_prefix_chars(), 0);
+
+    focus_window(&mut engine, "org.mozilla.firefox", None);
+    assert!(typed_in(&mut engine, "git").is_empty());
+    assert_eq!(engine.held_trigger_prefix_chars(), 3);
+}
