@@ -563,20 +563,47 @@ impl ExpansionEngine {
         typed: &str,
         deadline: Option<Instant>,
     ) -> Result<Option<crate::onboarding::MatchTrace>, ()> {
-        let mut cache = self
-            .diagnostic_matcher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = cache
-            .as_ref()
-            .is_some_and(|cached| std::sync::Arc::ptr_eq(&cached.validated, &self.validated));
-        if !current {
-            *cache = crate::OnboardingMatcher::new(&self.config).map(|matcher| {
+        // The cache lock is never held while the sanitized matcher is built,
+        // and is waited for only until the deadline, so a cold build or a
+        // concurrent diagnosis cannot hold a request past its budget.
+        let lock = || -> Result<std::sync::MutexGuard<'_, _>, ()> {
+            loop {
+                match self.diagnostic_matcher.try_lock() {
+                    Ok(guard) => return Ok(guard),
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                        return Ok(poisoned.into_inner())
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {}
+                }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Err(());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let is_current = |cache: &Option<Box<super::DiagnosticMatcher>>| {
+            cache
+                .as_ref()
+                .is_some_and(|cached| std::sync::Arc::ptr_eq(&cached.validated, &self.validated))
+        };
+        let mut cache = lock()?;
+        if !is_current(&cache) {
+            drop(cache);
+            let built = crate::OnboardingMatcher::new(&self.config).map(|matcher| {
                 Box::new(super::DiagnosticMatcher {
                     validated: std::sync::Arc::clone(&self.validated),
                     matcher,
                 })
             });
+            if built.is_none() {
+                return Ok(None);
+            }
+            cache = lock()?;
+            // Keep a matcher built for this configuration even if the
+            // budget ran out building it, so a retry is fast.
+            if !is_current(&cache) {
+                *cache = built;
+            }
         }
         let Some(cached) = cache.as_mut() else {
             return Ok(None);

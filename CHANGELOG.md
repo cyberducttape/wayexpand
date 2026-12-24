@@ -12,7 +12,8 @@ All notable changes to WayExpand are documented here.
   still matches. Regex triggers follow the same rule. Whether each typed character begins a cluster is decided as it is typed,
   so a cluster whose start the rolling buffer later evicts still counts as
   one cluster, and independent characters on either side of an eviction
-  stay separate.
+  stay separate. Backspace deletes the cluster recorded while typing, so a
+  deleted half of a flag pair no longer stays behind to complete a trigger.
 - A trigger that was already typed when the window's title changed can now
   complete only if the window allowed it when it was typed, too. Before,
   with `;sig` waiting for a word boundary and `;;sig` limited to an
@@ -38,7 +39,8 @@ All notable changes to WayExpand are documented here.
   alias that fired is named even when several characters follow it. An
   immediate trigger followed by a space
   or punctuation counts as expanded, not interrupted. The sanitized engine
-  is built once per configuration and reused, the time budget is checked
+  is built once per configuration and reused, never while holding the cache
+  lock, and a diagnosis waits for that lock only until its deadline, the time budget is checked
   while tracing, and if the engine cannot be built the explanation says
   the result is unknown.
 

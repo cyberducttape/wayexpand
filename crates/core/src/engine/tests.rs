@@ -9502,3 +9502,129 @@ fn diagnostics_name_the_alias_that_fired_before_trailing_punctuation() {
         );
     }
 }
+
+/// WE-NEW-001: Backspace removes exactly the scalars of the deleted cluster
+/// that are still buffered, judged against the whole document, even when the
+/// cluster's start was evicted. Re-segmenting only the retained text used to
+/// leave half a flag pair behind as a phantom character.
+#[test]
+fn backspace_follows_the_clusters_recorded_while_typing() {
+    use unicode_segmentation::UnicodeSegmentation;
+    let cases: &[(usize, &str, usize)] = &[
+        (3, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}", 2),
+        (
+            2,
+            "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}\u{1f1ee}\u{1f1f9}",
+            3,
+        ),
+        (4, "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 1),
+        (5, "x\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}", 2),
+        (2, "ae\u{301}\u{302}", 2),
+        (3, "be\u{301}c", 3),
+        (8, "a\r\nb", 3),
+    ];
+    for &(max, typed, backspaces) in cases {
+        for deferred in [false, true] {
+            let mut engine = engine_for(&format!(
+                "[settings]\nmax_buffer_chars = {max}\n\n\
+                 [[expansion]]\ntrigger = \";;\"\nreplacement = \"x\"\n"
+            ));
+            for character in typed.chars() {
+                if deferred {
+                    engine.process_deferred(InputEvent::TextChar(character));
+                } else {
+                    engine.process(InputEvent::TextChar(character));
+                }
+            }
+            let clusters: Vec<&str> = typed.graphemes(true).collect();
+            let mut retained: Vec<char> = engine.buffer.iter().copied().collect();
+            for deleted in 1..=backspaces {
+                if deferred {
+                    engine.process_deferred(InputEvent::Backspace);
+                } else {
+                    engine.process(InputEvent::Backspace);
+                }
+                let removed = clusters[clusters.len() - deleted].chars().count();
+                retained.truncate(retained.len().saturating_sub(removed));
+                assert_eq!(
+                    engine.buffer.iter().copied().collect::<Vec<_>>(),
+                    retained,
+                    "{typed:?} with a {max}-character buffer after {deleted} Backspace(s), \
+                     deferred={deferred}"
+                );
+                assert_eq!(engine.grapheme_starts.len(), engine.buffer.len());
+            }
+        }
+    }
+}
+
+/// WE-NEW-001: a deleted regional indicator cannot complete a trigger.
+#[test]
+fn a_deleted_half_flag_does_not_complete_a_trigger() {
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 3\n\n\
+         [[expansion]]\ntrigger = \"\u{1f1eb}x\"\nreplacement = \"wrong\"\n\n\
+         [[expansion]]\ntrigger = \"\u{1f1ea}x\"\nreplacement = \"also wrong\"\n",
+    );
+    // The document is 🇩🇪🇫🇷; Backspace deletes 🇫🇷, leaving 🇩🇪.
+    replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}");
+    engine.process(InputEvent::Backspace);
+    assert!(replaced_while_typing(&mut engine, "x").is_empty());
+
+    let mut engine = engine_for(
+        "[settings]\nmax_buffer_chars = 3\n\n\
+         [[expansion]]\ntrigger = \";x\"\nreplacement = \"right\"\n",
+    );
+    replaced_while_typing(&mut engine, "\u{1f1e9}\u{1f1ea}\u{1f1eb}\u{1f1f7}");
+    engine.process(InputEvent::Backspace);
+    assert_eq!(replaced_while_typing(&mut engine, ";x"), [";x"]);
+}
+
+/// WE-NEW-003: a diagnosis never waits past its budget for the matcher
+/// cache, and a matcher finished after the budget ran out is kept.
+#[test]
+fn diagnostics_do_not_wait_past_the_budget_for_the_cache() {
+    let engine =
+        explained_engine("[[expansion]]\ntrigger = \";;hello\"\nreplacement = \"Hello\"\n");
+    let held = engine.diagnostic_matcher.lock().unwrap();
+    let started = std::time::Instant::now();
+    let explanation = engine.explain_diagnostic(";;hello", "libei");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(
+        explanation
+            .checks
+            .iter()
+            .any(|check| check.name == "diagnostics"),
+        "{explanation:?}"
+    );
+    drop(held);
+    assert!(engine.explain_diagnostic(";;hello", "libei").would_expand());
+}
+
+/// Cold and warm diagnosis timings for large libraries. Run with
+/// `cargo test --release -p wayexpand-core -- --ignored diagnostics_timing --nocapture`.
+#[test]
+#[ignore = "timing report, not a pass/fail check"]
+fn diagnostics_timing() {
+    for count in [1_000usize, 10_000] {
+        let mut config = String::new();
+        for index in 0..count {
+            config.push_str(&format!(
+                "[[expansion]]\ntrigger = \";;s{index}\"\nreplacement = \"snippet {index}\"\n"
+            ));
+        }
+        let engine = explained_engine(&config);
+        let typed = format!(";;s{}", count / 2);
+        let started = std::time::Instant::now();
+        let cold = engine.explain_diagnostic(&typed, "libei");
+        let cold_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let warm = engine.explain_diagnostic(&typed, "libei");
+        let warm_time = started.elapsed();
+        println!(
+            "{count} snippets: cold {cold_time:?} (expands: {}), warm {warm_time:?} (expands: {})",
+            cold.would_expand(),
+            warm.would_expand()
+        );
+    }
+}

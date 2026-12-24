@@ -335,21 +335,16 @@ impl ExpansionEngine {
         // cluster (the input-method route derives its byte deletion from
         // surrounding text). Keep matcher state aligned with the document,
         // including decomposed accents and emoji sequences.
-        let mut trailing = self.buffer.iter().rev();
-        let scalar_count = match (trailing.next(), trailing.next()) {
-            (None, _) => 0,
-            // Two ASCII scalars form one cluster only as CR LF, so the common
-            // case needs no segmentation of the whole buffer.
-            (Some(last), previous)
-                if last.is_ascii()
-                    && previous.is_none_or(|previous| {
-                        previous.is_ascii() && !(*previous == '\r' && *last == '\n')
-                    }) =>
-            {
-                1
-            }
-            _ => self.trailing_grapheme_scalar_count(),
-        };
+        // The cluster starts at the last character recorded as starting one
+        // when it was typed. Segmenting the retained text again could split
+        // a cluster whose start was evicted (half a flag pair) and leave a
+        // deleted character behind. If no retained character starts a
+        // cluster, the whole buffer belongs to the deleted one.
+        let scalar_count = self
+            .grapheme_starts
+            .iter()
+            .rposition(|starts| *starts)
+            .map_or(self.buffer.len(), |start| self.buffer.len() - start);
         for _ in 0..scalar_count {
             self.pop_buffered_back();
         }
@@ -395,36 +390,6 @@ impl ExpansionEngine {
             .unwrap_or(false)
     }
 
-    /// Find the scalar count of the final extended grapheme cluster from a
-    /// bounded suffix. Fall back to the complete retained buffer only when the
-    /// grapheme cursor needs earlier context or the cluster crosses the suffix
-    /// boundary. This keeps ordinary Unicode backspaces independent of input
-    /// history length without guessing at RI, Indic, or emoji boundaries.
-    fn trailing_grapheme_scalar_count(&self) -> usize {
-        let len = self.buffer.len();
-        if len == 0 {
-            return 0;
-        }
-
-        let chunk_start = len.saturating_sub(GRAPHEME_CHUNK_CHARS);
-        let chunk_start_byte = self.buffered_bytes - self.buffer_range_byte_len(chunk_start, len);
-        let chunk = Zeroizing::new(self.buffer_range_string(chunk_start, len));
-        let mut cursor = GraphemeCursor::new(self.buffered_bytes, self.buffered_bytes, true);
-        if let Ok(Some(boundary)) = cursor.prev_boundary(&chunk, chunk_start_byte) {
-            if boundary >= chunk_start_byte {
-                return self.buffered_scalars_after_byte(boundary);
-            }
-        }
-        // Any request for context or a preceding chunk means the suffix alone
-        // is insufficient. This uncommon path favors exact deletion over a
-        // guessed scalar or grapheme boundary.
-        let buffered = Zeroizing::new(self.buffer.iter().collect::<String>());
-        buffered
-            .graphemes(true)
-            .next_back()
-            .map_or(0, |grapheme| grapheme.chars().count())
-    }
-
     fn buffer_range_string(&self, start: usize, end: usize) -> String {
         let mut text = String::with_capacity(self.buffer_range_byte_len(start, end));
         for index in start..end {
@@ -437,19 +402,6 @@ impl ExpansionEngine {
         (start..end)
             .map(|index| self.buffer[index].len_utf8())
             .sum()
-    }
-
-    fn buffered_scalars_after_byte(&self, byte_offset: usize) -> usize {
-        let mut bytes = self.buffered_bytes;
-        let mut scalars = 0;
-        for character in self.buffer.iter().rev() {
-            if bytes <= byte_offset {
-                break;
-            }
-            bytes -= character.len_utf8();
-            scalars += 1;
-        }
-        scalars
     }
 
     pub(super) fn on_reset(&mut self) {
