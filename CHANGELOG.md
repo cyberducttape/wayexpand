@@ -4,6 +4,25 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The onboarding check now types the trigger into the real matching engine
+  (`OnboardingMatcher`) instead of a copy of its rules, over a sanitized
+  configuration with no commands, templates, formatted text or output
+  files, so nothing is run, rendered or typed. Application filters are kept,
+  and the trigger must work with no known window and in a window for each
+  filter that could affect it, so a continuation that exists only in Kate no
+  longer hides a snippet that interrupts the test everywhere else; a filter
+  no window can be posed for refuses the trigger. That makes it follow disabled
+  groups: a greeting or tutorial in a disabled group is no longer offered
+  for the setup test, and a longer trigger in a disabled group no longer
+  counts as holding back a shorter snippet that would interrupt the test.
+  The GUI and CLI desktop tests skip snippets in disabled groups too. The
+  GUI screens new tutorial triggers against one engine instead of
+  revalidating the library for each attempt, also tries `:wxtest`, and
+  when screening refuses everything (a lone `;` trigger, which would wait
+  once `;hello` exists) checks the first unused trigger of each base in
+  full before giving up.
+- Snippets in a disabled group no longer make the daemon request window
+  titles or process identities, or start command workers.
 - A trigger limited to other applications no longer holds back a global
   one. With `;addr` global and `;address` limited to Kate, typing `;addr` in
   Firefox waited for a `;address` that could never expand there; it now

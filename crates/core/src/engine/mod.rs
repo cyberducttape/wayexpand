@@ -288,7 +288,7 @@ impl ExpansionEngine {
                 .expansion
                 .iter()
                 .zip(self.validated.app_filters.iter())
-                .filter(|(expansion, _)| expansion.is_keyboard_matchable())
+                .filter(|(expansion, _)| self.config.expansion_is_active(expansion))
                 .flat_map(|(_, filters)| filters.iter())
                 .any(|filter| matches!(filter, AppFilter::TitleContains(_)))
     }
@@ -302,7 +302,7 @@ impl ExpansionEngine {
             .expansion
             .iter()
             .zip(self.validated.app_filters.iter())
-            .filter(|(expansion, _)| expansion.is_keyboard_matchable())
+            .filter(|(expansion, _)| self.config.expansion_is_active(expansion))
             .flat_map(|(_, filters)| filters.iter())
             .any(|filter| {
                 matches!(
@@ -730,7 +730,7 @@ impl ExpansionEngine {
             .iter()
             .enumerate()
             .any(|(index, expansion)| {
-                expansion.is_keyboard_matchable()
+                self.config.expansion_is_active(expansion)
                     && (expansion.command.is_some()
                         || self
                             .validated

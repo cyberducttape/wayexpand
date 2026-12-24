@@ -8671,6 +8671,49 @@ match_mode = "word-boundary"
     }
 }
 
+/// Snippets in a disabled group never match, so they must not ask the host
+/// for window titles, process identities or command workers either.
+#[test]
+fn disabled_groups_request_no_window_metadata_or_workers() {
+    let engine = |disabled: &str| {
+        ExpansionEngine::new(
+            Config::parse(&format!(
+                r#"[settings]
+disabled_groups = [{disabled}]
+
+[[expansion]]
+trigger = ":title"
+replacement = "x"
+app_filter = ["title_contains:mail"]
+group = "work"
+
+[[expansion]]
+trigger = ":proc"
+replacement = "x"
+app_filter = ["process_executable_exact:/usr/bin/example"]
+group = "work"
+
+[[expansion]]
+trigger = ":cmd"
+replacement = "{{{{output}}}}"
+command = {{ program = "/usr/bin/printf", args = ["x"] }}
+group = "work"
+"#
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let off = engine("\"work\"");
+    assert!(!off.requires_window_titles());
+    assert!(!off.requires_process_executable_identity());
+    assert!(!off.requires_async_workers());
+    let on = engine("");
+    assert!(on.requires_window_titles());
+    assert!(on.requires_process_executable_identity());
+    assert!(on.requires_async_workers());
+}
+
 /// WE-003: a trigger limited to another application neither makes a global
 /// trigger wait for it nor hides a shorter eligible one as the longest match.
 #[test]
