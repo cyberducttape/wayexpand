@@ -554,6 +554,18 @@ input_method_grabs_exceed() {
     [ "$(input_method_grabs)" -gt "$1" ]
 }
 
+# await_input_method_grab GRABS_BEFORE SINK: on the input method route, wait
+# until a keyboard grab newer than GRABS_BEFORE exists, so keys typed next in
+# SINK reach the input method and not the field directly. Nothing to wait for
+# on other routes.
+await_input_method_grab() {
+    [ "$e2e_input_source" = input-method ] || return 0
+    wait_until 30 input_method_grabs_exceed "$1" && return 0
+    printf 'the input method never grabbed the keyboard for %s; ' "$2"
+    describe "$2"
+    return 1
+}
+
 daemon_alive() {
     [ -n "$daemon_pid" ] && kill -0 "$daemon_pid" 2>/dev/null
 }
@@ -2643,12 +2655,15 @@ EOF
         describe e2e-b
         return 1
     fi
+    af_grabs=$(input_method_grabs)
     activate e2e-a || return 2
     wait_until 30 focused_app_is e2e-a || {
         printf 'WayExpand tracker did not confirm A after activation; '
         describe e2e-a
         return 1
     }
+    # Typed after the move to A settled, including A's keyboard grab.
+    await_input_method_grab "$af_grabs" e2e-a || return 1
     expand_in e2e-a "" ";o" || return 2
     wait_until 30 sink_text_is e2e-a "A"
     result=$?
@@ -2727,6 +2742,15 @@ EOF
     fs_text_a=
     fs_text_b=
     fs_previous_sink=
+    # The sink started last already has focus, and on the input method route
+    # its keyboard grab, before round 1. Activating it again changes nothing,
+    # so a round 1 in that sink must not wait for a new grab.
+    await_input_method_grab 0 e2e-b || return 1
+    for fs_sink in e2e-a e2e-b; do
+        if sink_focused "$fs_sink"; then
+            fs_previous_sink=$fs_sink
+        fi
+    done
     fs_round=0
     fs_rounds=${E2E_FOCUS_STRESS_ROUNDS:-12}
     fs_stable=0
