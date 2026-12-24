@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- The IBus engine now applies a field's content type in the order IBus
+  sends it. IBus sets `ContentType` during FocusIn, before any key of the
+  new field, but zbus's built-in property handler applied it in a
+  separately spawned task. A key handled in order could therefore run
+  first, with the previous field's type, leaving capture on for the first
+  keystroke in a password field. Each engine object now has its own
+  in-order `org.freedesktop.DBus.Properties` handler that accepts only the
+  write-only `ContentType`.
+
 - Opening a Kubernetes snippet's form no longer runs
   `kubectl config current-context`. That probe was not a configured
   command, so `disable_commands`, safe mode and
