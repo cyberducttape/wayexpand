@@ -47,6 +47,14 @@ Validation refuses a snippet whose trigger and aliases are all longer than
 `max_buffer_chars`, because such a trigger could never be typed in full. The
 error names the snippet and the smallest value that would work.
 
+Trigger risk checks (`wayexpand validate` and `wayexpand stats`) also name
+two softer cases: an individual alias or case variant (`propagate_case`) that
+is longer than the buffer while another spelling fits, and a word-boundary
+trigger exactly as long as the buffer. The character before such a trigger is
+never kept, so the engine cannot confirm a word boundary and expands it only at
+the start of input. Keep `max_buffer_chars` at least one character longer than
+your longest word-boundary trigger.
+
 ## Large snippet libraries
 
 The supported ceiling is 10,000 expansions. For a large library:
