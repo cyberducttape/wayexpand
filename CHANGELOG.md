@@ -4,6 +4,14 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- A regex trigger must now be a valid pattern on its own. One such as
+  `x)|(y` could close the group that anchors it to the end of what was
+  typed and match in the middle of ordinary text, deleting from there to
+  the end. Matches that do not end at the end of the buffer are also
+  dropped. Regex triggers whose combined program is too large now refuse
+  the configuration with `RegexTriggersTooLarge`, instead of silently
+  disabling every regex trigger.
+
 - Validation now refuses a snippet whose trigger and aliases are all longer
   than `max_buffer_chars`, since the rolling buffer evicts characters before
   such a trigger can be typed in full. The error names the snippet and how
