@@ -1885,7 +1885,7 @@ replacement = "Incident {{field:hostname}}"
     /// every key press, inserts keys the engine does not handle, and applies
     /// the engine's delete/commit actions to its own document.
     #[derive(Default)]
-    struct Client {
+    pub(crate) struct Client {
         text: Vec<char>,
         cursor: usize,
     }
@@ -1918,7 +1918,11 @@ replacement = "Incident {{field:hostname}}"
             result
         }
 
-        fn type_text(&mut self, adapter: &mut IbusEngineAdapter, text: &str) -> Vec<IbusAction> {
+        pub(crate) fn type_text(
+            &mut self,
+            adapter: &mut IbusEngineAdapter,
+            text: &str,
+        ) -> Vec<IbusAction> {
             text.chars()
                 .flat_map(|character| self.key(adapter, character as u32, 0).actions)
                 .collect()
@@ -1943,7 +1947,7 @@ replacement = "Incident {{field:hostname}}"
             }
         }
 
-        fn text(&self) -> String {
+        pub(crate) fn text(&self) -> String {
             self.text.iter().collect()
         }
     }
@@ -3589,6 +3593,47 @@ replacement = "Hello there"
         terminal.type_text(&mut adapter, " ;123");
         terminal.reset(&mut adapter);
         assert_eq!(terminal.sent, " literal");
+    }
+
+    #[test]
+    fn regex_matching_follows_the_focused_field_across_focus_changes_and_reloads() {
+        const TOML: &str = "[settings]\ncompatibility_mode = \"tracked-focus\"\nibus_terminal_preedit = true\n[[expansion]]\ntrigger = '[0-9]kg'\nmatch_mode = \"regex\"\nreplacement = \"weight\"\n";
+        let config = || Config::parse(TOML).unwrap();
+        let mut adapter = IbusEngineAdapter::new(ExpansionEngine::new(config()).unwrap());
+        let terminal_field = |adapter: &mut IbusEngineAdapter| {
+            adapter.focus_out();
+            adapter.focus_in();
+            adapter.set_capabilities(GNOME_TERMINAL_CAPS);
+            adapter.set_content_type(IBUS_INPUT_PURPOSE_TERMINAL, 0);
+            let mut terminal = Terminal::default();
+            terminal.type_text(adapter, "5kg");
+            terminal.reset(adapter);
+            terminal.sent
+        };
+        let text_field = |adapter: &mut IbusEngineAdapter| {
+            adapter.focus_out();
+            adapter.focus_in();
+            adapter.set_capabilities(IBUS_CAP_SURROUNDING_TEXT);
+            adapter.set_content_type(0, 0);
+            let mut client = crate::tests::Client::default();
+            client.type_text(adapter, "5kg");
+            client.text()
+        };
+        for round in ["initial", "replace_config", "replace_validated_config"] {
+            match round {
+                "replace_config" => adapter.replace_config(config()).unwrap(),
+                "replace_validated_config" => adapter
+                    .replace_validated_config(Arc::new(config().validate_snapshot().unwrap())),
+                _ => {}
+            }
+            assert_eq!(terminal_field(&mut adapter), "5kg", "{round}: terminal");
+            assert_eq!(text_field(&mut adapter), "weight", "{round}: text field");
+            assert_eq!(
+                terminal_field(&mut adapter),
+                "5kg",
+                "{round}: terminal again"
+            );
+        }
     }
 
     #[test]
