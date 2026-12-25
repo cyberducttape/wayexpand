@@ -3338,7 +3338,7 @@ fn activate_and_verify(
     if let Some(readiness_error) = ibus_engine_readiness_error(&report) {
         bail!("IBus engine readiness failed: {readiness_error}");
     }
-    if let Some(failure) = report.first_failure() {
+    if let Some(failure) = report.first_route_failure() {
         bail!(
             "verification failed at \"{}\": {}{}",
             failure.title,
@@ -3622,7 +3622,7 @@ pub(crate) fn configure_ibus(options: IbusSetupOptions, test_trigger: Option<&st
         let rollback = transaction.rollback();
         let summary = transaction_rollback_summary(rollback);
         println!("SETUP RESULT: ACTION REQUIRED ({problem_id})");
-        if let Some(failure) = report.first_failure() {
+        if let Some(failure) = report.first_route_failure() {
             println!("A required route check failed: {}.", failure.title);
             if let Some(fix) = &failure.fix {
                 println!("Repair: {fix}");
@@ -3722,7 +3722,7 @@ fn setup_route_failure_problem_id(
     report: &chain::IbusChainReport,
     overlap: &crate::commands::ibus::RouteOverlap,
 ) -> Option<&'static str> {
-    if let Some(check) = report.first_failure() {
+    if let Some(check) = report.first_route_failure() {
         return Some(check.problem_id.unwrap_or("WX-IBUS-SETUP-001"));
     }
     let ibus_active = report
@@ -4128,6 +4128,47 @@ mod tests {
                 "missing IBus setup consent warning: {required_warning}"
             );
         }
+    }
+
+    /// Setup runs from a terminal or the settings window. When that window
+    /// is a normal IBus field without surrounding text, the field checks
+    /// fail, but the route is fine: setup must not roll back for it.
+    #[test]
+    fn setup_ignores_the_field_it_was_launched_from() {
+        let check = |id: &'static str, state| chain::IbusCheck {
+            id,
+            title: "test",
+            state,
+            problem_id: None,
+            detail: "test".into(),
+            fix: None,
+            remediation: None,
+        };
+        let launched_from_terminal = chain::IbusChainReport {
+            desktop: chain::IbusDesktop::Gnome,
+            checks: vec![
+                check("selected", chain::IbusCheckState::Pass),
+                check("field-input", chain::IbusCheckState::Pass),
+                check("surrounding-text", chain::IbusCheckState::Fail),
+                check("target-insertion", chain::IbusCheckState::Fail),
+            ],
+            activity: None,
+        };
+        assert!(launched_from_terminal.first_failure().is_some());
+        assert!(launched_from_terminal.first_route_failure().is_none());
+        assert_eq!(
+            setup_route_failure_problem_id(
+                &launched_from_terminal,
+                &crate::commands::ibus::RouteOverlap::None
+            ),
+            None
+        );
+        // A route failure after them is still found.
+        let mut broken = launched_from_terminal;
+        broken
+            .checks
+            .push(check("engine-running", chain::IbusCheckState::Fail));
+        assert_eq!(broken.first_route_failure().unwrap().id, "engine-running");
     }
 
     #[test]

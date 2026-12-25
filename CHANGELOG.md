@@ -4,6 +4,15 @@ All notable changes to WayExpand are documented here.
 
 ## [Unreleased]
 
+- IBus setup no longer fails and rolls back because of the window it was
+  run from. Right after activating WayExpand, setup judged the focused field,
+  which is the terminal or settings window you typed the command in; when
+  that window does not report its text to IBus, setup stopped with
+  "Replacement context observed" even though expansions worked in real text
+  fields. The checks about recent fields (keys received, surrounding text,
+  last replacement result) no longer decide whether setup succeeded; the
+  first-run test still checks a real text field.
+
 - `wayexpand validate` prints a `trigger note` (and `--json` lists
   `trigger_notes`) for a word-boundary trigger exactly one character
   shorter than `max_buffer_chars`: it expands normally, but not right after
