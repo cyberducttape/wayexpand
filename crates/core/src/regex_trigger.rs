@@ -16,14 +16,21 @@ pub(crate) fn compile(pattern: &str) -> Result<Regex, &'static str> {
     if pattern.len() > MAX_REGEX_PATTERN_BYTES {
         return Err("pattern is longer than 512 bytes");
     }
-    let regex = RegexBuilder::new(&anchored(pattern))
-        .size_limit(MAX_REGEX_PROGRAM_BYTES)
-        .dfa_size_limit(MAX_REGEX_PROGRAM_BYTES)
-        .build()
-        .map_err(|error| match error {
-            regex::Error::CompiledTooBig(_) => "pattern compiles to more than 256 KiB",
-            _ => "pattern is not a valid regular expression",
-        })?;
+    let build = |source: &str| {
+        RegexBuilder::new(source)
+            .size_limit(MAX_REGEX_PROGRAM_BYTES)
+            .dfa_size_limit(MAX_REGEX_PROGRAM_BYTES)
+            .build()
+            .map_err(|error| match error {
+                regex::Error::CompiledTooBig(_) => "pattern compiles to more than 256 KiB",
+                _ => "pattern is not a valid regular expression",
+            })
+    };
+    // The pattern must be valid on its own. Otherwise it can close the
+    // anchoring group early: `x)|(y` becomes `(?:x)|(y)\z`, whose first
+    // branch matches anywhere.
+    build(pattern)?;
+    let regex = build(&anchored(pattern))?;
     if regex.is_match("") {
         // It would match at every keystroke.
         return Err("pattern can match empty text");
@@ -58,18 +65,20 @@ pub(crate) struct RegexMatch {
 }
 
 impl RegexTriggers {
-    /// `entries` are already validated with [`compile`]. `None` when there
-    /// are none, so a configuration without regex triggers costs nothing.
-    pub(crate) fn new(entries: Vec<(usize, Regex)>) -> Option<Self> {
+    /// `entries` are already validated with [`compile`]. `Ok(None)` when
+    /// there are none, so a configuration without regex triggers costs
+    /// nothing; `Err` when the combined program is too large, which must
+    /// refuse the configuration rather than silently drop every regex
+    /// trigger.
+    pub(crate) fn new(entries: Vec<(usize, Regex)>) -> Result<Option<Self>, regex::Error> {
         if entries.is_empty() {
-            return None;
+            return Ok(None);
         }
         let set = RegexSetBuilder::new(entries.iter().map(|(_, regex)| regex.as_str()))
             .size_limit(MAX_REGEX_PROGRAM_BYTES.saturating_mul(entries.len()))
             .dfa_size_limit(MAX_REGEX_PROGRAM_BYTES.saturating_mul(entries.len()))
-            .build()
-            .ok()?;
-        Some(Self { set, entries })
+            .build()?;
+        Ok(Some(Self { set, entries }))
     }
 
     /// The one trigger that matches a non-empty suffix of `text` and that
@@ -87,7 +96,12 @@ impl RegexTriggers {
             let Some(whole) = regex.find(text) else {
                 continue;
             };
-            if whole.is_empty() || !allowed(self.entries[slot].0, whole.start()) {
+            // Anchoring makes every match end at the buffer's end; check it
+            // anyway, since deletion runs from the start to the end.
+            if whole.is_empty()
+                || whole.end() != text.len()
+                || !allowed(self.entries[slot].0, whole.start())
+            {
                 continue;
             }
             if found.replace(slot).is_some() {
@@ -126,6 +140,22 @@ mod tests {
                 .collect(),
         )
         .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_pattern_cannot_close_the_anchoring_group() {
+        for pattern in [r"x)|(y", r"a)(?:b", r"x)|(?:"] {
+            assert_eq!(
+                compile(pattern).err(),
+                Some("pattern is not a valid regular expression"),
+                "{pattern}"
+            );
+        }
+        // Ordinary alternation stays anchored as a whole.
+        let set = triggers(&[r"foo|bar"]);
+        assert!(set.find("foo x", |_, _| true).is_none());
+        assert_eq!(set.find("x bar", |_, _| true).unwrap().start, 2);
     }
 
     #[test]

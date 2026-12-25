@@ -89,6 +89,8 @@ pub enum ConfigError {
     InvalidHtml { index: usize, reason: &'static str },
     #[error("too many regex triggers: {count} (maximum {maximum})")]
     TooManyRegexTriggers { count: usize, maximum: usize },
+    #[error("the {count} regex triggers together compile to a program that is too large; simplify or remove some")]
+    RegexTriggersTooLarge { count: usize },
     #[error("expansion {index} has an invalid command: {reason}")]
     InvalidCommand { index: usize, reason: &'static str },
     #[error("expansion {index} uses generate_only delivery with a command; generate-only entries must contain static text")]
@@ -254,6 +256,9 @@ impl ConfigError {
             Self::InvalidHtml { index, reason } => {
                 format!("expansion {index} has invalid html: {reason}")
             }
+            Self::RegexTriggersTooLarge { count } => format!(
+                "the {count} regex triggers together compile to a program that is too large"
+            ),
             Self::TooManyRegexTriggers { count, maximum } => {
                 format!("too many regex triggers: {count} (maximum {maximum})")
             }

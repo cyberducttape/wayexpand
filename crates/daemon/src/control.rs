@@ -1250,13 +1250,17 @@ fn explain_summary(explanation: &wayexpand_core::Explanation) -> (bool, bool, &'
         .checks
         .iter()
         .any(|check| check.name == "diagnostics");
-    let would_expand = matched && explanation.suppressed_by().is_none();
+    // `would_expand` means it expands now; a trigger still waiting to be
+    // completed is `pending`, never reported as an expansion.
+    let would_expand = matched && explanation.would_expand();
     let suppression_reason = if unavailable {
         "unavailable"
     } else if !matched {
         "no_match"
     } else if would_expand {
         "none"
+    } else if explanation.pending && explanation.suppressed_by().is_none() {
+        "pending"
     } else {
         "blocked"
     };
@@ -1274,6 +1278,7 @@ fn detailed_explain_response(explanation: &wayexpand_core::Explanation, json: bo
             serde_json::json!({
                 "matched": matched,
                 "would_expand": would_expand,
+                "pending": explanation.pending,
                 "suppression_reason": suppression_reason,
                 "suppressed_by": explanation.suppressed_by().map(|check| check.name),
                 "typed": explanation.typed,
@@ -1297,6 +1302,7 @@ fn restricted_explain_response(explanation: &wayexpand_core::Explanation, json: 
             serde_json::json!({
                 "matched": matched,
                 "would_expand": would_expand,
+                "pending": explanation.pending,
                 "suppression_reason": suppression_reason,
             })
         )
@@ -1812,6 +1818,7 @@ mod tests {
                     serde_json::json!({
                         "matched": true,
                         "would_expand": true,
+                        "pending": false,
                         "suppression_reason": "none",
                     })
                 );
@@ -1845,6 +1852,7 @@ mod tests {
                     detail: "renders to 47 characters; Unicode U+202F at character 12".to_owned(),
                 },
             ],
+            pending: false,
         };
 
         let response = restricted_explain_response(&explanation, true);
@@ -1854,6 +1862,7 @@ mod tests {
             serde_json::json!({
                 "matched": true,
                 "would_expand": true,
+                "pending": false,
                 "suppression_reason": "none",
             })
         );
