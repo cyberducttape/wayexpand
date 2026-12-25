@@ -777,6 +777,41 @@ pub fn trigger_risks(config: &Config) -> Vec<TriggerRisk> {
             }
         }
     }
+    // Spellings the rolling buffer cannot hold with their context.
+    // Validation refuses a snippet none of whose spellings fit; these are
+    // the ones that pass because another spelling is shorter.
+    let buffer = config.settings.max_buffer_chars;
+    for expansion in enabled.iter().filter(|expansion| !expansion.is_regex()) {
+        let mut seen = std::collections::HashSet::new();
+        for spelling in expansion.effective_triggers() {
+            let normalized: String = spelling.nfc().collect();
+            if !seen.insert(normalized.clone()) {
+                continue;
+            }
+            let length = normalized.chars().count();
+            // A word-boundary trigger also needs the character before it.
+            let word_boundary = expansion.match_mode == MatchMode::WordBoundary;
+            let required = length + usize::from(word_boundary);
+            let reason = if length > buffer {
+                format!(
+                    "needs {length} characters but max_buffer_chars is {buffer}, so this \
+                     spelling never expands; raise max_buffer_chars to at least {required}"
+                )
+            } else if required > buffer {
+                format!(
+                    "fills max_buffer_chars ({buffer}), so the character before it is not \
+                     kept and this word-boundary trigger expands only at the start of input; \
+                     raise max_buffer_chars to at least {required}"
+                )
+            } else {
+                continue;
+            };
+            risks.push(TriggerRisk {
+                trigger: normalized,
+                reason,
+            });
+        }
+    }
     for (short, short_index) in &all_triggers {
         let expansion = enabled[*short_index];
         if expansion.match_mode != MatchMode::Immediate {
@@ -840,6 +875,71 @@ fn app_filters_may_overlap(left: &AppFilter, right: &AppFilter) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trigger_risks_report_spellings_the_buffer_cannot_hold_with_context() {
+        let config = Config::parse(
+            "[settings]\nmax_buffer_chars = 4\n\n\
+             [[expansion]]\ntrigger = ':sig'\nmatch_mode = 'word-boundary'\nreplacement = 'x'\n\n\
+             [[expansion]]\ntrigger = ';ad'\naliases = [';address']\nreplacement = 'y'\n\n\
+             [[expansion]]\ntrigger = ';ab'\nmatch_mode = 'word-boundary'\nreplacement = 'z'\n\n\
+             [[expansion]]\ntrigger = 'ab;\u{df}'\npropagate_case = true\nreplacement = 'w'\n",
+        )
+        .unwrap();
+        let risks = trigger_risks(&config);
+        let reason = |trigger: &str| {
+            risks
+                .iter()
+                .filter(|risk| risk.trigger == trigger)
+                .map(|risk| risk.reason.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        assert!(
+            reason(":sig").contains("expands only at the start of input"),
+            "{risks:?}"
+        );
+        assert!(reason(":sig").contains("at least 5"), "{risks:?}");
+        assert!(reason(";address").contains("never expands"), "{risks:?}");
+        assert!(reason(";address").contains("at least 8"), "{risks:?}");
+        assert!(!reason(";ad").contains("max_buffer_chars"), "{risks:?}");
+        assert!(!reason(";ab").contains("max_buffer_chars"), "{risks:?}");
+        // The uppercase case variant of ab;ß is AB;SS, one character longer.
+        assert!(reason("AB;SS").contains("never expands"), "{risks:?}");
+        assert!(!reason("ab;\u{df}").contains("never expands"), "{risks:?}");
+    }
+
+    /// WE-NEW-005: the recommended size already includes the character a
+    /// word-boundary trigger needs before it, so following it once is enough.
+    #[test]
+    fn buffer_recommendations_include_word_boundary_context() {
+        let config = Config::parse(
+            "[settings]\nmax_buffer_chars = 4\n\n\
+             [[expansion]]\ntrigger = ';a'\naliases = [';address']\n\
+             match_mode = 'word-boundary'\nreplacement = 'x'\n",
+        )
+        .unwrap();
+        let risks = trigger_risks(&config);
+        let address = risks
+            .iter()
+            .find(|risk| risk.trigger == ";address")
+            .expect("a risk for ;address");
+        assert!(address.reason.contains("at least 9"), "{risks:?}");
+
+        let fixed = Config::parse(
+            "[settings]\nmax_buffer_chars = 9\n\n\
+             [[expansion]]\ntrigger = ';a'\naliases = [';address']\n\
+             match_mode = 'word-boundary'\nreplacement = 'x'\n",
+        )
+        .unwrap();
+        assert!(
+            !trigger_risks(&fixed)
+                .iter()
+                .any(|risk| risk.reason.contains("max_buffer_chars")),
+            "{:?}",
+            trigger_risks(&fixed)
+        );
+    }
 
     #[test]
     fn trigger_prefix_risks_ignore_disjoint_exact_app_scopes() {

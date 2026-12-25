@@ -159,6 +159,75 @@ PY
     wmctrl -l 2>/dev/null | grep -Fq -- "$1"
 }
 
+# Print the controlled test page's published state (see browser.html in
+# scenario_browser_expansion_does_not_paste_stale_clipboard) as JSON.
+browser_page_state() {
+    [ -n "${browser_profile:-}" ] && [ -r "$browser_profile/DevToolsActivePort" ] || return 1
+    python3 - "$browser_profile" <<'PY'
+import json
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+profile = Path(sys.argv[1])
+try:
+    port = int((profile / "DevToolsActivePort").read_text().splitlines()[0])
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as response:
+        targets = json.load(response)
+except (OSError, ValueError, IndexError, json.JSONDecodeError):
+    raise SystemExit(1)
+for target in targets:
+    url = target.get("url", "")
+    if target.get("type") == "page" and url.startswith("file://") and "#" in url:
+        try:
+            state = json.loads(urllib.parse.unquote(url.split("#", 1)[1]))
+        except json.JSONDecodeError:
+            continue
+        print(json.dumps(state))
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+# The page has focus, its short field is the focused element, and it is
+# still empty: the precondition for typing the short trigger.
+browser_short_field_ready() {
+    state=$(browser_page_state) || return 1
+    printf '%s' "$state" | python3 -c '
+import json, sys
+state = json.load(sys.stdin)
+ready = state.get("documentFocused") and state.get("focused") == "short" and state.get("short") == ""
+raise SystemExit(0 if ready else 1)'
+}
+
+# Save the page state for the artifact and print a one-line summary.
+browser_page_diagnosis() {
+    state=$(browser_page_state) || {
+        printf 'page state unavailable'
+        return 0
+    }
+    printf '%s\n' "$state" >"$case_dir/browser-page-state.json"
+    printf '%s' "$state" | python3 -c '
+import json, sys
+state = json.load(sys.stdin)
+events = state.get("events", [])
+inputs = [event for event in events if event[1] in ("beforeinput", "input", "paste")]
+keys = sum(1 for event in events if event[1] == "keydown")
+print(
+    "page focused=%s element=%s short=%r keydowns=%d input_events=%d last=%s"
+    % (
+        state.get("documentFocused"),
+        state.get("focused"),
+        state.get("short"),
+        keys,
+        len(inputs),
+        events[-1][1:4] if events else None,
+    ),
+    end="",
+)'
+}
+
 terminal_paste_count_at_least() {
     status=$(daemon_status 2>/dev/null || true)
     pasted=$(printf '%s\n' "$status" | sed -n 's/^terminal_paste_total=//p')
@@ -1456,8 +1525,42 @@ function report() {
 }
 shortField.addEventListener("input", report);
 multilineField.addEventListener("input", report);
+// Diagnostics: a bounded history of input and focus events, published with
+// the focus state in the URL fragment, which DevTools' /json/list reports.
+// Only the synthetic test text appears in it.
+const events = [];
+function publish() {
+  const active = document.activeElement;
+  const state = {
+    focused: active ? active.id || active.tagName : null,
+    documentFocused: document.hasFocus(),
+    short: shortField.value,
+    multiline: multilineField.value,
+    events,
+  };
+  history.replaceState(null, "", "#" + encodeURIComponent(JSON.stringify(state)));
+}
+function record(event) {
+  const target = event.target;
+  events.push([
+    Math.round(performance.now()),
+    event.type,
+    target && target.id ? target.id : null,
+    event.inputType || event.key || null,
+    target && "value" in target ? target.value : null,
+  ]);
+  if (events.length > 40) events.shift();
+  publish();
+}
+for (const name of ["focus", "blur", "keydown", "keyup", "beforeinput", "input", "paste"]) {
+  document.addEventListener(name, record, true);
+}
+window.addEventListener("focus", publish);
+window.addEventListener("blur", publish);
+setInterval(publish, 100);
 document.title = "WX-READY";
 shortField.focus();
+publish();
 </script>
 EOF
     # Chromium derives its native resource class from the file URL. Keep the
@@ -1502,6 +1605,11 @@ EOF
         printf 'WayExpand could not confirm browser focus'
         return 2
     }
+    wait_until 50 browser_short_field_ready || {
+        printf 'the browser field was not focused and empty before typing (%s)' \
+            "$(browser_page_diagnosis)"
+        return 2
+    }
 
     "$bin/wx-e2e-type" text "$browser_short_trigger" >>"$case_dir/type.log" 2>&1 || return 2
     daemon_sees "$browser_short_trigger"
@@ -1511,6 +1619,7 @@ EOF
         else
             printf 'short browser expansion did not reach the expected field'
         fi
+        printf ' (%s)' "$(browser_page_diagnosis)"
         return 1
     }
     wait_until 30 session_clipboard_is 'clipboard-sentinel' || {

@@ -346,12 +346,24 @@ impl Factory {
                 },
             );
         }
-        if let Err(error) = connection
-            .inner()
-            .object_server()
-            .at(path.as_str(), engine)
-            .await
-        {
+        let properties = OrderedEngineProperties {
+            adapter: Arc::clone(&engine.adapter),
+        };
+        let object_server = connection.inner().object_server();
+        let registered = async {
+            object_server.at(path.as_str(), engine).await?;
+            // See `OrderedEngineProperties`: replace the built-in handler,
+            // which runs each Set in a separately spawned task, before IBus
+            // learns this path and can set a content type on it.
+            object_server
+                .remove::<zbus::fdo::Properties, _>(path.as_str())
+                .await?;
+            object_server.at(path.as_str(), properties).await?;
+            Ok::<(), zbus::Error>(())
+        }
+        .await;
+        if let Err(error) = registered {
+            let _ = object_server.remove::<EngineObject, _>(path.as_str()).await;
             let removed = self
                 .instances
                 .lock()
@@ -891,6 +903,57 @@ fn ibus_text_string(value: &Value<'_>) -> Option<String> {
     }
 }
 
+/// `org.freedesktop.DBus.Properties` on an engine object, in place of zbus's
+/// built-in handler. IBus sets the field's content type as the `ContentType`
+/// property during FocusIn, before it forwards any key of the new field, but
+/// only when the type changed. The built-in handler dispatches each `Set` in
+/// a newly spawned task, so a key handled in order (see `EngineObject`) could
+/// run first, with the previous field's type: moving from a text field to a
+/// password field would leave capture on for that key. Like the engine
+/// interface, this one is dispatched in arrival order, so the new type is
+/// always applied before the next key. Only the write-only `ContentType` is
+/// supported; nothing on the engine is readable.
+struct OrderedEngineProperties {
+    adapter: Arc<Mutex<IbusEngineAdapter>>,
+}
+
+#[interface(name = "org.freedesktop.DBus.Properties", spawn = false)]
+impl OrderedEngineProperties {
+    fn get(&self, interface_name: &str, property_name: &str) -> zbus::fdo::Result<OwnedValue> {
+        Err(zbus::fdo::Error::UnknownProperty(format!(
+            "{interface_name}.{property_name} is not readable"
+        )))
+    }
+
+    fn get_all(&self, _interface_name: &str) -> HashMap<String, OwnedValue> {
+        HashMap::new()
+    }
+
+    fn set(
+        &self,
+        interface_name: &str,
+        property_name: &str,
+        value: Value<'_>,
+    ) -> zbus::fdo::Result<()> {
+        if interface_name != "org.freedesktop.IBus.Engine" || property_name != "ContentType" {
+            return Err(zbus::fdo::Error::UnknownProperty(format!(
+                "{interface_name}.{property_name} is not writable"
+            )));
+        }
+        let value = match value {
+            Value::Value(inner) => *inner,
+            value => value,
+        };
+        let (purpose, hints) = <(u32, u32)>::try_from(value).map_err(|_| {
+            zbus::fdo::Error::InvalidArgs("ContentType must be (purpose, hints)".into())
+        })?;
+        if let Ok(mut adapter) = self.adapter.lock() {
+            adapter.set_content_type(purpose, hints);
+        }
+        Ok(())
+    }
+}
+
 /// `spawn = false` handles calls to engine objects one at a time, in arrival
 /// order, so key events and the signals they emit cannot be reordered. The
 /// adapter lock is never held across an `.await`.
@@ -1005,8 +1068,10 @@ impl EngineObject {
     ///
     /// IBus delivers the content type as the write-only `ContentType`
     /// property, set through `org.freedesktop.DBus.Properties.Set`; the
-    /// engine interface has no `SetContentType` method. A method here is
-    /// never called, which leaves capture disabled in every field.
+    /// engine interface has no `SetContentType` method. Declared here so
+    /// introspection advertises it; the write itself arrives through
+    /// `OrderedEngineProperties`, which replaces the built-in handler that
+    /// would otherwise call this.
     #[zbus(property)]
     fn set_content_type(&self, content_type: (u32, u32)) {
         let (purpose, hints) = content_type;
@@ -1835,10 +1900,41 @@ mod tests {
             telemetry: None,
             gnome_focus: Arc::new(Mutex::new(None)),
         };
-        engine.set_content_type((8, 0));
+        let properties = OrderedEngineProperties {
+            adapter: Arc::clone(&engine.adapter),
+        };
+        let content_type = |purpose: u32| {
+            Value::new(
+                StructureBuilder::new()
+                    .add_field(purpose)
+                    .add_field(0u32)
+                    .build()
+                    .unwrap(),
+            )
+        };
+        properties
+            .set(
+                "org.freedesktop.IBus.Engine",
+                "ContentType",
+                content_type(8),
+            )
+            .unwrap();
         assert!(!zbus::block_on(engine.process_key_event('a' as u32, 0, 0)));
-        engine.set_content_type((0, 0));
+        properties
+            .set(
+                "org.freedesktop.IBus.Engine",
+                "ContentType",
+                content_type(0),
+            )
+            .unwrap();
         assert!(!engine.adapter.lock().unwrap().engine().is_sensitive_focus());
+        // Nothing else is writable or readable.
+        assert!(properties
+            .set("org.freedesktop.IBus.Engine", "Other", content_type(0))
+            .is_err());
+        assert!(properties
+            .get("org.freedesktop.IBus.Engine", "ContentType")
+            .is_err());
     }
 
     #[test]
@@ -2615,6 +2711,61 @@ replacement = "signature"
         harness.set_content_type(8, 0);
         broker.answered();
         assert_eq!(harness.commits(Duration::from_millis(500)), ["o", "k"]);
+    }
+
+    /// A ContentType write and the key after it are applied in arrival
+    /// order even when the client sends both without waiting for a reply,
+    /// as ibus-daemon does on FocusIn. Each round leaves `:` typed in a text
+    /// field, then queues "this is a password field" and `x`: had `x` been
+    /// handled first, `:x` would expand. The control at the end shows the
+    /// same keys expand in a text field, so a reordering would be seen.
+    #[test]
+    fn a_queued_content_type_applies_before_the_next_key() {
+        let harness = Harness::start(
+            "[settings]\ncompatibility_mode = \"tracked-focus\"\n\
+             [[expansion]]\ntrigger = \":x\"\nreplacement = \"ok\"\n",
+        );
+        harness.focus_text_field();
+        let queued = |message: zbus::Message| {
+            zbus::block_on(harness.client.inner().send(&message)).unwrap();
+        };
+        for _ in 0..100 {
+            harness.set_content_type(0, 0);
+            harness.call("Reset", &());
+            assert!(!harness.key(':', ""));
+            harness.call(
+                "SetSurroundingText",
+                &(Value::from(ibus_text_value(":")), 1_u32, 1_u32),
+            );
+            queued(
+                zbus::Message::method_call(harness.engine.as_str(), "Set")
+                    .unwrap()
+                    .interface("org.freedesktop.DBus.Properties")
+                    .unwrap()
+                    .build(&(
+                        "org.freedesktop.IBus.Engine",
+                        "ContentType",
+                        Value::from((8_u32, 0_u32)),
+                    ))
+                    .unwrap(),
+            );
+            queued(
+                zbus::Message::method_call(harness.engine.as_str(), "ProcessKeyEvent")
+                    .unwrap()
+                    .interface("org.freedesktop.IBus.Engine")
+                    .unwrap()
+                    .build(&('x' as u32, 0_u32, 0_u32))
+                    .unwrap(),
+            );
+        }
+        // An ordered round trip: everything queued before it has run.
+        harness.set_content_type(0, 0);
+        assert!(harness.commits(Duration::from_millis(300)).is_empty());
+
+        harness.call("Reset", &());
+        assert!(!harness.key(':', ""));
+        harness.key('x', ":");
+        assert!(!harness.commits(Duration::from_millis(500)).is_empty());
     }
 
     /// The sequence captured from ibus-daemon 1.5.34 when focus returns to a

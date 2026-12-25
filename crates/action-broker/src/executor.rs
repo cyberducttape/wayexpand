@@ -532,6 +532,11 @@ impl ActionExecutor {
         }
         let allowed_vars = self.build_env_map(&request.env_vars, &action_config.client_forward_env);
         for (key, value) in allowed_vars {
+            // Validation refuses overlapping allowlists; never let a client
+            // value replace a server-owned one regardless.
+            if action_config.server_env.contains(&key) {
+                continue;
+            }
             cmd.env(&key, value);
         }
 
