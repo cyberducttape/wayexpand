@@ -1,6 +1,6 @@
 # WayExpand Compositor Certification Matrix
 
-**WayExpand version scope:** 1.3.7 release line
+**WayExpand version scope:** 1.3.8 release line
 **Matrix revision:** 2026-12-16.1
 **Last Updated:** 2026-12-16
 **Status:** No compositor route is production-certified

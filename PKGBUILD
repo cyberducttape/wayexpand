@@ -1,6 +1,6 @@
 # Maintainer: Stephan Loesevitz <stephan.loesevitz at gmail dot com>
 pkgname=wayexpand
-pkgver=1.3.7
+pkgver=1.3.8
 pkgrel=1
 pkgdesc="A privacy-first, Wayland-native text expander for Linux"
 arch=('x86_64' 'aarch64')
@@ -27,8 +27,8 @@ optdepends=(
 )
 # The tests read the system tz database.
 checkdepends=('tzdata')
-source=("https://github.com/cyberducttape/wayexpand/releases/download/1.3.7/wayexpand-1.3.7.tar.gz")
-sha256sums=('bb8ccf2ff063b794a5d32278784c10114b5ae24a98bfa636c8bbb7c7642911c9')
+source=("https://github.com/cyberducttape/wayexpand/releases/download/1.3.8/wayexpand-1.3.8.tar.gz")
+sha256sums=('d99d35d55cc37ba813afe483b44f52560d6cec2ecaee39d75bbf553aa8d25a64')
 conflicts=('wayexpand-git')
 
 prepare() {
